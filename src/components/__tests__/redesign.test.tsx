@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { SkillMethodsWidget } from "../../features/calculator/SkillMethodsWidget";
 import { RankingsView } from "../../features/rankings/RankingsView";
 import { createDefaultProfile, type CatalogIndexDto, type SkillRankingRow, type SyncStatusDto } from "../../lib/types";
 
@@ -606,5 +607,48 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     await waitFor(() => {
       expect(seenReqs[seenReqs.length - 1].use_bank_stock).toBe(false);
     });
+  });
+
+  it("displays computed Combat Level and unlocked enemies for synthetic MelvorBase:Combat skill", () => {
+    const catalog = buildCatalog();
+    catalog.enemies = [
+      {
+        id: "MelvorBase:RedSlime",
+        display_name: "Red Slime",
+        icon_url: "mi2icon://localhost/red_slime.webp",
+        levels: { "MelvorBase:Attack": 30 },
+        damage_type: "MelvorBase:Physical",
+        element: "MelvorBase:Neutral",
+        area_ids: [],
+        drop_item_ids: [],
+        requirements: [],
+      },
+    ];
+    const profile = createDefaultProfile("hero", "Eclipse", catalog);
+    profile.skills["MelvorBase:Attack"] = { level: 50, xp: 103659 };
+    profile.skills["MelvorBase:Strength"] = { level: 59, xp: 248448 };
+    profile.skills["MelvorBase:Defence"] = { level: 50, xp: 107140 };
+    profile.skills["MelvorBase:Hitpoints"] = { level: 55, xp: 166751 };
+    profile.skills["MelvorBase:Prayer"] = { level: 43, xp: 52057 };
+
+    render(
+      <SkillMethodsWidget
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        activeSkillId="MelvorBase:Combat"
+        selectedTarget={{ Combat: { Enemy: "MelvorBase:RedSlime" } }}
+        onSelectTarget={() => {}}
+        mode="SteadyState"
+        onChangeMode={() => {}}
+        objective="TrueNetGpPerHr"
+        report={null}
+      />,
+    );
+
+    expect(screen.getByText(/Combat Level/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lv 66/i)).toBeInTheDocument();
+    expect(screen.getByText("Red Slime")).toBeInTheDocument();
+    expect(screen.getByText(/1 unlocked/i)).toBeInTheDocument();
   });
 });

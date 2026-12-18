@@ -70,6 +70,20 @@ function cleanCategoryLabel(raw: string | null | undefined, fallback: string): s
   return stripped.trim() || fallback;
 }
 
+function computePlayerCombatLevel(profile: PlayerProfile): number {
+  const lv = (id: string, fallback = 1) => Math.max(1, profile.skills[id]?.level ?? fallback);
+  const atk = lv("MelvorBase:Attack");
+  const str = lv("MelvorBase:Strength");
+  const def = lv("MelvorBase:Defence");
+  const hp = lv("MelvorBase:Hitpoints", 10);
+  const rng = lv("MelvorBase:Ranged");
+  const mag = lv("MelvorBase:Magic");
+  const pray = lv("MelvorBase:Prayer");
+  const base = 0.25 * (def + hp + Math.floor(pray / 2));
+  const offense = Math.max(0.325 * (atk + str), 0.4875 * rng, 0.4875 * mag);
+  return Math.max(1, Math.floor(base + offense));
+}
+
 export function SkillMethodsWidget({
   catalog,
   profile,
@@ -104,9 +118,19 @@ export function SkillMethodsWidget({
     [catalog?.skills, effectiveSkillId],
   );
 
+  const isAggregateCombat = effectiveSkillId === "MelvorBase:Combat";
+  const isCombatView = isAggregateCombat || Boolean(skillSummary?.is_combat);
+  const combatSkills = useMemo(
+    () => (catalog?.skills ?? []).filter((s) => s.is_combat),
+    [catalog?.skills],
+  );
+
   const skillProg = effectiveSkillId ? profile.skills[effectiveSkillId] : undefined;
-  const currentLevel = Math.max(1, skillProg?.level ?? 1);
-  const currentXp = Math.max(standardXpForLevel(currentLevel), skillProg?.xp ?? 0);
+  const combatLevel = useMemo(() => computePlayerCombatLevel(profile), [profile]);
+  const currentLevel = isAggregateCombat ? combatLevel : Math.max(1, skillProg?.level ?? 1);
+  const currentXp = isAggregateCombat
+    ? combatSkills.reduce((sum, s) => sum + (profile.skills[s.id]?.xp ?? 0), 0)
+    : Math.max(standardXpForLevel(currentLevel), skillProg?.xp ?? 0);
 
   const modeTargetLevel =
     typeof mode === "object" && "TargetLevel" in mode && mode.TargetLevel.skill_id === effectiveSkillId
@@ -164,7 +188,7 @@ export function SkillMethodsWidget({
       return out.sort((a, b) => a.reqLevel - b.reqLevel || a.name.localeCompare(b.name));
     }
 
-    if (skillSummary?.is_combat) {
+    if (isCombatView) {
       for (const e of catalog.enemies) {
         if (isTier1DisabledEntity(e.id, e.display_name)) continue;
         const evalReq = evaluateRequirementsLocal(e.requirements, profile, catalog);
@@ -243,7 +267,7 @@ export function SkillMethodsWidget({
     }
 
     return out.sort((a, b) => a.reqLevel - b.reqLevel || a.name.localeCompare(b.name));
-  }, [catalog, effectiveSkillId, skillSummary, profile, includeLockedRows, itemById]);
+  }, [catalog, effectiveSkillId, isCombatView, skillSummary, profile, includeLockedRows, itemById]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -344,76 +368,121 @@ export function SkillMethodsWidget({
         </div>
 
         {/* Live Current -> Target XP Bar (oldschool.tools / RuneHQ style) */}
-        <div className="mt-3 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/75 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1">
-                <span className="text-[10.5px] text-[var(--mi2-text-dim)]">Current</span>
-                <strong className="mi2-mono text-[var(--mi2-text)]">Lv {currentLevel}</strong>
-                <span className="mi2-mono text-[10.5px] text-[var(--mi2-text-muted)]">
-                  ({formatCompact(currentXp)} XP)
+        {isAggregateCombat ? (
+          <div className="mt-3 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/75 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1">
+                  <span className="text-[10.5px] text-[#f5d388]">Combat Level</span>
+                  <strong className="mi2-mono text-sm text-[var(--mi2-text)]">
+                    Lv {combatLevel}
+                  </strong>
                 </span>
+                <span className="text-[11px] text-[var(--mi2-text-dim)]">
+                  Pick a combat skill to set a level goal:
+                </span>
+              </div>
+              <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
+                Total Combat XP: <strong className="text-[var(--mi2-gold)]">{formatCompact(currentXp)}</strong>
               </span>
+            </div>
+            {combatSkills.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {combatSkills.map((cs) => (
+                  <button
+                    key={cs.id}
+                    type="button"
+                    onClick={() => onSelectSkillId?.(cs.id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
+                  >
+                    <GameIcon
+                      iconUrl={cs.icon_url}
+                      label={cs.display_name}
+                      size={14}
+                      decorative
+                      className="mi2-sprite"
+                    />
+                    <span>{cs.display_name}</span>
+                    <span className="mi2-mono text-[var(--mi2-gold)]">
+                      {profile.skills[cs.id]?.level ?? (cs.id === "MelvorBase:Hitpoints" ? 10 : 1)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-3 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/75 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1">
+                  <span className="text-[10.5px] text-[var(--mi2-text-dim)]">Current</span>
+                  <strong className="mi2-mono text-[var(--mi2-text)]">Lv {currentLevel}</strong>
+                  <span className="mi2-mono text-[10.5px] text-[var(--mi2-text-muted)]">
+                    ({formatCompact(currentXp)} XP)
+                  </span>
+                </span>
 
-              <ArrowRight className="h-3.5 w-3.5 text-[var(--mi2-text-dim)]" aria-hidden="true" />
+                <ArrowRight className="h-3.5 w-3.5 text-[var(--mi2-text-dim)]" aria-hidden="true" />
 
-              <label className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2 py-0.5">
-                <span className="text-[10.5px] text-[#f5d388]">Target Lv</span>
-                <input
-                  type="number"
-                  min={Math.min(120, currentLevel + 1)}
-                  max={120}
-                  value={targetLevel}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (Number.isFinite(v) && v >= 2) applyTargetLevel(v);
-                  }}
-                  aria-label="Goal target level"
-                  className="mi2-mono w-12 bg-transparent text-right text-xs font-semibold text-[var(--mi2-text)] focus:outline-none"
-                />
-              </label>
+                <label className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2 py-0.5">
+                  <span className="text-[10.5px] text-[#f5d388]">Target Lv</span>
+                  <input
+                    type="number"
+                    min={Math.min(120, currentLevel + 1)}
+                    max={120}
+                    value={targetLevel}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 2) applyTargetLevel(v);
+                    }}
+                    aria-label="Goal target level"
+                    className="mi2-mono w-12 bg-transparent text-right text-xs font-semibold text-[var(--mi2-text)] focus:outline-none"
+                  />
+                </label>
 
-              <div className="hidden items-center gap-1 sm:inline-flex">
-                {[currentLevel + 1, 60, 80, 99]
-                  .filter((lvl, i, arr) => lvl > currentLevel && lvl <= 120 && arr.indexOf(lvl) === i)
-                  .slice(0, 3)
-                  .map((lvl) => (
-                    <button
-                      key={lvl}
-                      type="button"
-                      onClick={() => applyTargetLevel(lvl)}
-                      className={`mi2-mono rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${
-                        targetLevel === lvl
-                          ? "bg-[var(--mi2-gold)] text-[#16120b]"
-                          : "border border-[var(--mi2-border)] bg-[var(--mi2-surface)] text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
-                      }`}
-                    >
-                      {lvl}
-                    </button>
-                  ))}
+                <div className="hidden items-center gap-1 sm:inline-flex">
+                  {[currentLevel + 1, 60, 80, 99]
+                    .filter((lvl, i, arr) => lvl > currentLevel && lvl <= 120 && arr.indexOf(lvl) === i)
+                    .slice(0, 3)
+                    .map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => applyTargetLevel(lvl)}
+                        className={`mi2-mono rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${
+                          targetLevel === lvl
+                            ? "bg-[var(--mi2-gold)] text-[#16120b]"
+                            : "border border-[var(--mi2-border)] bg-[var(--mi2-surface)] text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              <div className="mi2-mono text-[11.5px] text-[var(--mi2-text-muted)]">
+                Remaining:{" "}
+                <strong className="text-[var(--mi2-gold)]">{formatNumber(xpRemaining)} XP</strong>
               </div>
             </div>
 
-            <div className="mi2-mono text-[11.5px] text-[var(--mi2-text-muted)]">
-              Remaining:{" "}
-              <strong className="text-[var(--mi2-gold)]">{formatNumber(xpRemaining)} XP</strong>
+            <div
+              role="progressbar"
+              aria-label="Level goal progress"
+              aria-valuenow={Math.round(progressPct)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--mi2-surface-elevated)]"
+            >
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#cf9938] to-[#f0c766] transition-all duration-300"
+                style={{ width: `${Math.max(2, progressPct)}%` }}
+              />
             </div>
           </div>
-
-          <div
-            role="progressbar"
-            aria-label="Level goal progress"
-            aria-valuenow={Math.round(progressPct)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--mi2-surface-elevated)]"
-          >
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-[#cf9938] to-[#f0c766] transition-all duration-300"
-              style={{ width: `${Math.max(2, progressPct)}%` }}
-            />
-          </div>
-        </div>
+        )}
 
         {/* Category Pills + Search Filter */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">

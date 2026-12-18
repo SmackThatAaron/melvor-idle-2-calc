@@ -2794,11 +2794,18 @@ fn display_name_for_item_or_currency(catalog: &GameCatalog, id: &str, is_currenc
             .currencies
             .get(id)
             .map_or_else(|| id.to_string(), |c| c.display_name.clone())
+    } else if let Some(it) = catalog.items.get(id) {
+        it.display_name.clone()
+    } else if let Some(enemy) = catalog.enemies.get(id) {
+        enemy.display_name.clone()
+    } else if let Some(dungeon) = catalog.dungeons.get(id) {
+        dungeon.display_name.clone()
+    } else if let Some(master) = catalog.slayer_masters.get(id) {
+        master.display_name.clone()
+    } else if let Some(course) = catalog.agility_courses.get(id) {
+        course.display_name.clone()
     } else {
-        catalog
-            .items
-            .get(id)
-            .map_or_else(|| id.to_string(), |i| i.display_name.clone())
+        id.to_string()
     }
 }
 
