@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { UpgradeRoiWidget } from "../../features/calculator/UpgradeRoiWidget";
 import { RankingsView } from "../../features/rankings/RankingsView";
+import { prewarmProfileCache, type PrewarmStatus } from "../prewarmCache";
 import {
   buildProfileCatalogFingerprint,
   buildRankingsCacheKey,
@@ -672,5 +673,70 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     // Click Refresh button -> bypasses cache and runs fresh evaluation
     await user.click(screen.getByRole("button", { name: /Recalculate upgrade ROI/i }));
     await waitFor(() => expect(roiCalls).toBe(2));
+  });
+
+  it("prewarmProfileCache populates all ranking + ROI buckets on load, skips 0ms when already cached, and force-refreshes on save import", async () => {
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("hero", "Hero", catalog);
+    let prewarmRankCalls = 0;
+    let prewarmRoiCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "prewarm_skill_rankings") {
+        prewarmRankCalls += 1;
+        return buildRows();
+      }
+      if (cmd === "prewarm_upgrade_roi") {
+        prewarmRoiCalls += 1;
+        return {
+          target_label: "Red Dragon",
+          baseline_gp_per_hr: 48_000,
+          baseline_xp_per_hr: 95_000,
+          candidates_evaluated: 5,
+          entries: [],
+        } satisfies UpgradeRoiReport;
+      }
+      return null;
+    });
+
+    const statuses: Array<PrewarmStatus | null> = [];
+    const first = await prewarmProfileCache({
+      profile,
+      catalog,
+      previewLocked: false,
+      isCancelled: () => false,
+      onStatus: (s) => statuses.push(s),
+    });
+
+    expect(prewarmRankCalls).toBe(4);
+    expect(prewarmRoiCalls).toBe(1);
+    expect(first.populated).toBe(5);
+    expect(statuses.some((s) => s?.running === true)).toBe(true);
+    expect(statuses[statuses.length - 1]).toBeNull();
+
+    // Second run with identical profile -> 100% cache hit, ZERO backend calls!
+    const second = await prewarmProfileCache({
+      profile,
+      catalog,
+      previewLocked: false,
+      isCancelled: () => false,
+      onStatus: () => {},
+    });
+    expect(prewarmRankCalls).toBe(4);
+    expect(prewarmRoiCalls).toBe(1);
+    expect(second.populated).toBe(0);
+
+    // Force refresh (on save import or Refresh All Sims button) -> recalculates all buckets fresh
+    const third = await prewarmProfileCache({
+      profile,
+      catalog,
+      previewLocked: false,
+      forceRefresh: true,
+      isCancelled: () => false,
+      onStatus: () => {},
+    });
+    expect(prewarmRankCalls).toBe(8);
+    expect(prewarmRoiCalls).toBe(2);
+    expect(third.populated).toBe(5);
   });
 });

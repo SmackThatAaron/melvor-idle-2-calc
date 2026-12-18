@@ -634,6 +634,36 @@ impl AppState {
             .map_err(|e| e.to_string())
     }
 
+    pub fn prewarm_skill_rankings_with_token(
+        &self,
+        req: RankingRequest,
+        token: SimJobToken,
+    ) -> Result<Vec<SkillRankingRow>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let runner = SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
+        let mut rows = runner
+            .rank_skill_methods_with_config(
+                &req.profile,
+                req.skill_id.as_deref(),
+                req.objective,
+                mi2_sim::runner::RankingSimOptions {
+                    schedule_aware: req.schedule_aware,
+                    preview_locked: req.preview_locked,
+                    use_bank_stock: req.use_bank_stock,
+                    optimize_owned_gear: req.optimize_owned_gear,
+                    include_craft_ups: req.include_craft_ups,
+                    dynamic_leveling: true,
+                    steady_state_hours: 24.0,
+                    trials: 48,
+                },
+                &token,
+                |_| {},
+            )
+            .map_err(|e| e.to_string())?;
+        crate::jobs::rewrite_ranking_icons(&catalog, &mut rows);
+        Ok(rows)
+    }
+
     pub fn cancel_sim_core(&self, channel: SimChannel) -> CancelSimDto {
         self.jobs.cancel(channel)
     }
@@ -860,6 +890,26 @@ pub async fn optimize_afk_schedule(
     let token = state.jobs().bump_next_token(SimChannel::AfkSchedule);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.optimize_afk_schedule_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn prewarm_skill_rankings(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: RankingRequest,
+) -> Result<Vec<SkillRankingRow>, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.prewarm_skill_rankings_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn prewarm_upgrade_roi(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: UpgradeRoiRequest,
+) -> Result<UpgradeRoiReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

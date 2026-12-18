@@ -21,6 +21,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { formatAfkScheduleSummary, formatNumber } from "../lib/format";
 import { getGameUiIcon, getSkillIconUrl, type GameUiIconKey } from "../lib/gameIcons";
 import { pickSteamDirectory } from "../lib/ipc";
+import type { PrewarmStatus } from "../lib/prewarmCache";
 import type {
   CatalogIndexDto,
   PlayerProfile,
@@ -59,6 +60,9 @@ export interface GlobalHeaderProps {
   onChangeTrialDepth: (depth: TrialDepth) => void;
   simProgress: SimProgressState | null;
   onCancelSim: () => void;
+  prewarmStatus?: PrewarmStatus | null;
+  onRefreshAllSims?: () => void;
+  onCancelPrewarm?: () => void;
   onOpenAfkSchedule: () => void;
   onChangeTimeWeather: (next: TimeWeatherConfig) => void;
   // Optional App-shell topbar integration props
@@ -124,6 +128,9 @@ export function GlobalHeader({
   onChangeTrialDepth,
   simProgress,
   onCancelSim,
+  prewarmStatus = null,
+  onRefreshAllSims,
+  onCancelPrewarm,
   onOpenAfkSchedule,
   onChangeTimeWeather,
   layout = "standalone",
@@ -700,6 +707,44 @@ export function GlobalHeader({
                   <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
+            )}
+
+            {/* Active Background Prewarm Status Pill / Refresh All Sims button */}
+            {prewarmStatus?.running ? (
+              <div
+                role="status"
+                data-testid="prewarm-status-pill"
+                className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-200 tabular-nums"
+              >
+                <RefreshCw className="h-3 w-3 animate-spin text-emerald-300" aria-hidden="true" />
+                <span>
+                  Prewarming {Math.min(prewarmStatus.completedSteps + 1, prewarmStatus.totalSteps)}/
+                  {prewarmStatus.totalSteps} · {prewarmStatus.currentLabel}
+                </span>
+                {onCancelPrewarm && (
+                  <button
+                    type="button"
+                    onClick={onCancelPrewarm}
+                    aria-label="Cancel background prewarm"
+                    className="text-emerald-300 hover:text-[var(--mi2-crimson)]"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              onRefreshAllSims &&
+              catalog && (
+                <button
+                  type="button"
+                  onClick={onRefreshAllSims}
+                  title="Recalculate and cache all Money Guides, Combat Leveling, and Upgrades ROI for your current character"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] transition hover:border-emerald-500/45 hover:text-emerald-200"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden md:inline">Refresh All Sims</span>
+                </button>
+              )
             )}
 
             {/* Quiet override badges so defaults stay calm */}

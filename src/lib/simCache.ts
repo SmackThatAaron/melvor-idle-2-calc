@@ -32,6 +32,26 @@ const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> 
 };
 
 const hydratedBuckets = new Set<CacheBucketName>();
+const cacheListeners = new Set<(bucket: CacheBucketName, key: string) => void>();
+
+export function subscribeSimCache(
+  listener: (bucket: CacheBucketName, key: string) => void,
+): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
+function notifySimCacheListeners(bucket: CacheBucketName, key: string) {
+  for (const fn of [...cacheListeners]) {
+    try {
+      fn(bucket, key);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
 
 function getStorage(): Storage | null {
   try {
@@ -269,6 +289,7 @@ function setInBucket<T>(
   map.delete(key);
   map.set(key, entry);
   persistBucket(bucket, maxEntries);
+  notifySimCacheListeners(bucket, key);
   return entry;
 }
 

@@ -32,7 +32,12 @@ import {
   saveProfile,
   syncSteamData,
 } from "./lib/ipc";
-import { clearSimCache, invalidateSimCacheForProfile } from "./lib/simCache";
+import { prewarmProfileCache, type PrewarmStatus } from "./lib/prewarmCache";
+import {
+  buildProfileCatalogFingerprint,
+  clearSimCache,
+  invalidateSimCacheForProfile,
+} from "./lib/simCache";
 import {
   buildDefaultSkills,
   createDefaultProfile,
@@ -94,6 +99,8 @@ export function App() {
   const [trialDepth, setTrialDepth] = useState<TrialDepth>(10000);
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
+  const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
+  const [initialProfileReady, setInitialProfileReady] = useState(false);
 
   // Shared cross-tab navigation state reserved for Task 11 (Calculator) & Task 12 (Rankings/Combat Lab).
   const [selectedCalculatorTarget, setSelectedCalculatorTarget] = useState<ChainTarget | null>(
@@ -148,6 +155,9 @@ export function App() {
   const manualSyncInFlightRef = useRef(false);
   const latestChainJobIdRef = useRef(0);
   const latestRankingsJobIdRef = useRef(0);
+  const prewarmSeqRef = useRef(0);
+  const prewarmRunningRef = useRef(false);
+  const prewarmForceNextRef = useRef(false);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const createPressedOutsideRef = useRef(false);
   const createTitleId = useId();
@@ -253,6 +263,10 @@ export function App() {
         }
       } catch {
         // Keep starter profile.
+      } finally {
+        if (active && isMountedRef.current) {
+          setInitialProfileReady(true);
+        }
       }
     };
 
@@ -264,6 +278,11 @@ export function App() {
       catalogReqSeqRef.current += 1;
       profileLoadSeqRef.current += 1;
       createSeqRef.current += 1;
+      prewarmSeqRef.current += 1;
+      if (prewarmRunningRef.current) {
+        prewarmRunningRef.current = false;
+        void cancelSim("prewarm").catch(() => {});
+      }
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -604,9 +623,70 @@ export function App() {
     [setDirtyState],
   );
 
+  const runBackgroundPrewarm = useCallback(
+    (targetProfile: PlayerProfile, targetCatalog: CatalogIndexDto, forceRefresh = false) => {
+      const seq = ++prewarmSeqRef.current;
+      if (prewarmRunningRef.current) {
+        void cancelSim("prewarm").catch(() => {});
+      }
+      prewarmRunningRef.current = true;
+      void prewarmProfileCache({
+        profile: targetProfile,
+        catalog: targetCatalog,
+        previewLocked,
+        forceRefresh,
+        isCancelled: () => !isMountedRef.current || seq !== prewarmSeqRef.current,
+        onStatus: (status) => {
+          if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+          prewarmRunningRef.current = Boolean(status?.running);
+          setPrewarmStatus(status);
+        },
+      }).then((res) => {
+        if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+        prewarmRunningRef.current = false;
+        setPrewarmStatus(null);
+        if (forceRefresh && res.populated > 0) {
+          setStatusNotice({
+            kind: "info",
+            text: `All simulations refreshed and cached for "${targetProfile.name}".`,
+          });
+        }
+      });
+    },
+    [previewLocked],
+  );
+
+  // Auto-populate all cached sims on startup, profile switch, save import, or stat/catalog update.
+  const prewarmKey =
+    initialProfileReady && catalog
+      ? `${buildProfileCatalogFingerprint(activeProfile, catalog)}:${previewLocked ? 1 : 0}`
+      : null;
+
+  useEffect(() => {
+    if (!prewarmKey || !catalog) return;
+    const force = prewarmForceNextRef.current;
+    prewarmForceNextRef.current = false;
+    runBackgroundPrewarm(activeProfileRef.current, catalog, force);
+  }, [prewarmKey, catalog, runBackgroundPrewarm]);
+
+  const handleRefreshAllSims = useCallback(() => {
+    if (!catalog) return;
+    const prof = activeProfileRef.current;
+    invalidateSimCacheForProfile(prof.id);
+    runBackgroundPrewarm(prof, catalog, true);
+  }, [catalog, runBackgroundPrewarm]);
+
+  const handleCancelPrewarm = useCallback(() => {
+    prewarmSeqRef.current += 1;
+    prewarmRunningRef.current = false;
+    setPrewarmStatus(null);
+    void cancelSim("prewarm").catch(() => {});
+  }, []);
+
   const handleImportedSave = useCallback(
     (result: SaveImportDto, savedToProfiles: boolean) => {
       invalidateSimCacheForProfile(result.profile.id);
+      prewarmForceNextRef.current = true;
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
       setActiveProfile(result.profile);
@@ -802,6 +882,9 @@ export function App() {
           onChangeTrialDepth={setTrialDepth}
           simProgress={simProgress}
           onCancelSim={handleCancelSim}
+          prewarmStatus={prewarmStatus}
+          onRefreshAllSims={handleRefreshAllSims}
+          onCancelPrewarm={handleCancelPrewarm}
           onOpenAfkSchedule={() => setAfkModalOpen(true)}
           onChangeTimeWeather={handleChangeTimeWeather}
         />

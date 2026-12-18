@@ -34,6 +34,7 @@ pub enum SimChannel {
     CombatLab,
     AfkSchedule,
     AutoEquip,
+    Prewarm,
     All,
 }
 
@@ -264,6 +265,7 @@ pub struct JobCoordinator {
     combat_lab: Arc<ChannelControl>,
     afk_schedule: Arc<ChannelControl>,
     auto_equip: Arc<ChannelControl>,
+    prewarm: Arc<ChannelControl>,
 }
 
 impl Default for JobCoordinator {
@@ -281,6 +283,7 @@ impl JobCoordinator {
             combat_lab: Arc::new(ChannelControl::new()),
             afk_schedule: Arc::new(ChannelControl::new()),
             auto_equip: Arc::new(ChannelControl::new()),
+            prewarm: Arc::new(ChannelControl::new()),
         }
     }
 
@@ -292,10 +295,11 @@ impl JobCoordinator {
             SimChannel::CombatLab => &self.combat_lab,
             SimChannel::AfkSchedule => &self.afk_schedule,
             SimChannel::AutoEquip => &self.auto_equip,
+            SimChannel::Prewarm => &self.prewarm,
         }
     }
 
-    fn all_controls(&self) -> [&Arc<ChannelControl>; 6] {
+    fn all_controls(&self) -> [&Arc<ChannelControl>; 7] {
         [
             &self.chain,
             &self.rankings,
@@ -303,6 +307,7 @@ impl JobCoordinator {
             &self.combat_lab,
             &self.afk_schedule,
             &self.auto_equip,
+            &self.prewarm,
         ]
     }
 
@@ -671,7 +676,7 @@ fn rewrite_icon_field(catalog: &GameCatalog, icon: &mut String) {
     }
 }
 
-fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRankingRow]) {
+pub(crate) fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRankingRow]) {
     for row in rows {
         rewrite_icon_field(catalog, &mut row.icon);
         for step in &mut row.chain_steps {

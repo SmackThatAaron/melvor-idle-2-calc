@@ -49,6 +49,8 @@ pub fn run() {
             commands::preview_alternatives,
             commands::start_skill_rankings,
             commands::evaluate_upgrade_roi,
+            commands::prewarm_skill_rankings,
+            commands::prewarm_upgrade_roi,
             commands::run_auto_equip,
             commands::run_combat_lab,
             commands::optimize_afk_schedule,

@@ -1141,6 +1141,7 @@ export type SimChannel =
   | "combat_lab"
   | "afk_schedule"
   | "auto_equip"
+  | "prewarm"
   | "all";
 
 export interface JobStartedDto {

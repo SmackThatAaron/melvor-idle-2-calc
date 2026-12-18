@@ -45,6 +45,7 @@ import {
   formatCacheAge,
   getCachedRankings,
   setCachedRankings,
+  subscribeSimCache,
 } from "../../lib/simCache";
 import type {
   CatalogIndexDto,
@@ -750,6 +751,46 @@ export function RankingsView({
     if (!listenersReady || !catalog) return;
     void launchRankings(rankingRequest);
   }, [listenersReady, catalog, rankingRequest, launchRankings]);
+
+  // If background prewarming finishes the exact view we are currently scanning/viewing, adopt it immediately!
+  useEffect(() => {
+    if (!catalog) return;
+    const expectedKey = buildRankingsCacheKey(rankingRequest, catalog);
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "rankings" || key !== expectedKey) return;
+      if (!isScanningRef.current) return;
+      const hit = getCachedRankings(expectedKey);
+      if (!hit) return;
+      const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+      launchSeqRef.current += 1;
+      pendingLaunchRef.current = false;
+      eventBufferRef.current.clear();
+      if (activeJobIdRef.current !== null) {
+        maxRetiredJobIdRef.current = Math.max(
+          maxRetiredJobIdRef.current,
+          activeJobIdRef.current,
+        );
+      }
+      activeJobIdRef.current = null;
+      isScanningRef.current = false;
+      const nextMap = new Map<string, SkillRankingRow>();
+      for (const r of hit.value) {
+        if (isTier1ForbiddenRow(r)) continue;
+        nextMap.set(rankingRowKey(r), r);
+      }
+      rowMapRef.current = nextMap;
+      setRows(Array.from(nextMap.values()));
+      setIsScanning(false);
+      setWasCancelled(false);
+      setBatchesReceived(0);
+      setRankError(null);
+      setCachedFromAtMs(hit.savedAtMs);
+      onSimProgressChangeRef.current?.(null);
+      if (wasScanning) {
+        void cancelSim("rankings").catch(() => {});
+      }
+    });
+  }, [catalog, rankingRequest]);
 
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;

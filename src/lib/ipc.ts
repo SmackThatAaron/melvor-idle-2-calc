@@ -26,6 +26,7 @@ import type {
   SimErrorPayload,
   SimProgressPayload,
   SimStage1Payload,
+  SkillRankingRow,
   SteamInstallDto,
   SyncStatusDto,
   UpgradeRoiReport,
@@ -140,6 +141,14 @@ export function startSkillRankings(req: RankingRequest): Promise<JobStartedDto> 
 
 export function evaluateUpgradeRoi(req: UpgradeRoiRequest): Promise<UpgradeRoiReport> {
   return invoke<UpgradeRoiReport>("evaluate_upgrade_roi", { req });
+}
+
+export function prewarmSkillRankings(req: RankingRequest): Promise<SkillRankingRow[]> {
+  return invoke<SkillRankingRow[]>("prewarm_skill_rankings", { req });
+}
+
+export function prewarmUpgradeRoi(req: UpgradeRoiRequest): Promise<UpgradeRoiReport> {
+  return invoke<UpgradeRoiReport>("prewarm_upgrade_roi", { req });
 }
 
 export function runAutoEquip(req: AutoEquipRequest): Promise<AutoEquipResult> {
