@@ -1,11 +1,13 @@
-import { CopyPlus, Shield, SlidersHorizontal, Trophy, X } from "lucide-react";
+import { CopyPlus, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { AfkScheduleModal } from "./components/AfkScheduleModal";
 import { GlobalHeader } from "./components/GlobalHeader";
 import { CalculatorView } from "./features/calculator/CalculatorView";
+import { CombatLabView } from "./features/combat/CombatLabView";
 import { ProfileView } from "./features/profile/ProfileView";
 import { SaveImportModal } from "./features/profile/SaveImportModal";
+import { RankingsView } from "./features/rankings/RankingsView";
 import {
   slugifyProfileId,
   validateProfileIdClient,
@@ -495,10 +497,6 @@ export function App() {
     setActiveTab("combat");
   }, []);
 
-  // Expose reserved handlers cleanly for upcoming Task 12 (Rankings & Combat Lab) without unused-var warnings.
-  void selectedCombatTarget;
-  void handleNavigateCalculator;
-
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
   return (
@@ -619,24 +617,28 @@ export function App() {
             role="tabpanel"
             id="workspace-panel-rankings"
             aria-labelledby="workspace-tab-rankings"
-            className="mx-auto max-w-2xl rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center"
           >
-            <Trophy className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
-            <h1 className="text-lg font-bold text-slate-100">Skill Ranking Browser</h1>
-            <p className="mt-2 text-xs text-slate-400">
-              Configure your skill levels, owned gear, and AFK schedule in Profile &amp; Loadouts to
-              rank every unlocked method accurately.
-            </p>
-            <div className="mt-5 flex justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setActiveTab("profile")}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                Configure Profile &amp; Loadouts
-              </button>
-            </div>
+            <RankingsView
+              catalog={catalog}
+              profile={activeProfile}
+              previewLocked={previewLocked}
+              cancelGeneration={simCancelGeneration}
+              onSelectTarget={handleNavigateCalculator}
+              onOpenAfkSchedule={() => setAfkModalOpen(true)}
+              onSimProgressChange={(prog) => {
+                if (prog) {
+                  latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, prog.jobId);
+                }
+                setSimProgress(prog);
+              }}
+              onSimCancelled={() => {
+                latestSimJobIdRef.current = Math.max(
+                  latestSimJobIdRef.current,
+                  simProgress?.jobId ?? 0,
+                ) + 1;
+                setSimProgress(null);
+              }}
+            />
           </div>
         )}
 
@@ -645,24 +647,20 @@ export function App() {
             role="tabpanel"
             id="workspace-panel-combat"
             aria-labelledby="workspace-tab-combat"
-            className="mx-auto max-w-2xl rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center"
           >
-            <Shield className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
-            <h1 className="text-lg font-bold text-slate-100">Combat &amp; Auto-Eat Lab</h1>
-            <p className="mt-2 text-xs text-slate-400">
-              Set up your Combat loadout, prayers, food, and Auto-Eat shop unlocks in Profile &amp;
-              Loadouts.
-            </p>
-            <div className="mt-5 flex justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setActiveTab("profile")}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                Configure Profile &amp; Loadouts
-              </button>
-            </div>
+            <CombatLabView
+              catalog={catalog}
+              profile={activeProfile}
+              syncStatus={syncStatus}
+              previewLocked={previewLocked}
+              trialDepth={trialDepth}
+              selectedTarget={selectedCombatTarget}
+              cancelGeneration={simCancelGeneration}
+              onSelectTarget={setSelectedCombatTarget}
+              onChangeProfile={handleChangeProfile}
+              onSaveProfile={handleSaveProfile}
+              onOpenCalculator={handleNavigateCalculator}
+            />
           </div>
         )}
       </main>

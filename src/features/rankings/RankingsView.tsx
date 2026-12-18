@@ -1,0 +1,1127 @@
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Calculator,
+  Clock,
+  Lock,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trophy,
+  X,
+  XCircle,
+} from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+
+import { GameIcon } from "../../components/GameIcon";
+import {
+  formatAfkScheduleSummary,
+  formatCompact,
+  formatNumber,
+  formatPercent,
+  shortEntityId,
+} from "../../lib/format";
+import {
+  cancelSim,
+  onRankingsBatch,
+  onRankingsComplete,
+  onRankingsError,
+  startSkillRankings,
+} from "../../lib/ipc";
+import type {
+  CatalogIndexDto,
+  ChainTarget,
+  ObjectiveMetric,
+  PlayerProfile,
+  RankingRequest,
+  RankingsBatchPayload,
+  RankingsCompletePayload,
+  SimErrorPayload,
+  SimProgressState,
+  SkillRankingRow,
+} from "../../lib/types";
+import {
+  chainTargetKey,
+  isTier1DisabledEntity,
+  resolveIconForEntity,
+} from "../calculator/TargetPicker";
+
+export interface RankingsViewProps {
+  catalog: CatalogIndexDto | null;
+  profile: PlayerProfile;
+  previewLocked: boolean;
+  cancelGeneration?: number;
+  onSelectTarget: (target: ChainTarget) => void;
+  onOpenAfkSchedule: () => void;
+  onSimProgressChange?: (progress: SimProgressState | null) => void;
+  onSimCancelled?: () => void;
+}
+
+export type RankingSortColumn =
+  | "TrueNetGpPerHr"
+  | "EffectiveTargetXpPerHr"
+  | "TotalXpPerHr"
+  | "StepOnlyXpPerHr"
+  | "SafeCombatKph"
+  | "BestAfkSchedule"
+  | "Method";
+
+type SortDirection = "ascending" | "descending";
+
+type BufferedRankingEvent =
+  | { kind: "batch"; payload: RankingsBatchPayload }
+  | { kind: "complete"; payload: RankingsCompletePayload }
+  | { kind: "error"; payload: SimErrorPayload };
+
+const SORT_SELECTOR_OPTIONS: Array<{ value: RankingSortColumn; label: string }> = [
+  { value: "TrueNetGpPerHr", label: "True Net GP/hr" },
+  { value: "EffectiveTargetXpPerHr", label: "Effective Target XP/hr" },
+  { value: "TotalXpPerHr", label: "Total XP/hr" },
+  { value: "StepOnlyXpPerHr", label: "Step-Only XP/hr" },
+  { value: "SafeCombatKph", label: "Safe Combat KPH" },
+  { value: "BestAfkSchedule", label: "Best for My AFK Schedule" },
+];
+
+const TEXT_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+export function isTier1ForbiddenRow(row: SkillRankingRow): boolean {
+  if (isTier1DisabledEntity(row.target_id, row.display_name, row.skill_id)) {
+    return true;
+  }
+  const combined = `${row.target_id} ${row.display_name} ${row.skill_id}`.toLowerCase();
+  return combined.includes("ringslot2") || combined.includes("uniquecombatslot");
+}
+
+export function normalizeRankingSkillId(
+  skillId: string,
+  catalog: CatalogIndexDto | null,
+): string | null {
+  const trimmed = skillId.trim();
+  if (!trimmed) return null;
+  if (trimmed === "MelvorBase:Slayer") return "MelvorBase:Slayer";
+  if (trimmed === "MelvorBase:Combat") return "MelvorBase:Combat";
+  const matched = catalog?.skills.find((s) => s.id === trimmed);
+  if (matched?.is_combat) {
+    return "MelvorBase:Combat";
+  }
+  return trimmed;
+}
+
+function rankingRowKey(row: SkillRankingRow): string {
+  return `${row.skill_id}::${row.target_id}::${chainTargetKey(row.target)}`;
+}
+
+function sortColumnToObjective(col: RankingSortColumn): ObjectiveMetric {
+  if (col === "TrueNetGpPerHr") return "TrueNetGpPerHr";
+  if (col === "TotalXpPerHr") return "TotalXpPerHr";
+  if (col === "BestAfkSchedule") return "BestAfkSchedule";
+  return "EffectiveTargetXpPerHr";
+}
+
+function computeAfkScheduleScore(row: SkillRankingRow): number {
+  const dayXp = row.afk_xp_per_day ?? row.effective_target_xp_per_hr * 24;
+  const dayGp = row.afk_net_gp_per_day ?? row.true_net_gp_per_hr * 24;
+  const wastePenalty = (row.afk_idle_waste_fraction ?? 0) * 1_000_000;
+  const lethalPenalty = row.lethal_oneshot_warning ? 1_000_000_000 : 0;
+  const deathPenalty = row.death_probability * 1_000_000_000;
+  return dayXp + dayGp - wastePenalty - lethalPenalty - deathPenalty;
+}
+
+function compareSafeCombatRows(a: SkillRankingRow, b: SkillRankingRow): number {
+  const aIsCombat = a.kills_per_hr != null;
+  const bIsCombat = b.kills_per_hr != null;
+  if (aIsCombat !== bIsCombat) return aIsCombat ? 1 : -1;
+  if (!aIsCombat && !bIsCombat) {
+    return a.effective_target_xp_per_hr - b.effective_target_xp_per_hr;
+  }
+  const safetyTier = (r: SkillRankingRow): number => {
+    if (r.lethal_oneshot_warning) return 0;
+    if (r.death_probability > 0.0001) return 1;
+    return 2;
+  };
+  const tierDiff = safetyTier(a) - safetyTier(b);
+  if (tierDiff !== 0) return tierDiff;
+  const aKph = (a.kills_per_hr ?? 0) * (1 - a.death_probability);
+  const bKph = (b.kills_per_hr ?? 0) * (1 - b.death_probability);
+  return aKph - bKph;
+}
+
+function compareRankingRows(
+  a: SkillRankingRow,
+  b: SkillRankingRow,
+  col: RankingSortColumn,
+  direction: SortDirection,
+): number {
+  const factor = direction === "ascending" ? 1 : -1;
+  let diff = 0;
+
+  if (col === "Method") {
+    diff = TEXT_COLLATOR.compare(a.display_name, b.display_name);
+  } else if (col === "TrueNetGpPerHr") {
+    diff = a.true_net_gp_per_hr - b.true_net_gp_per_hr;
+  } else if (col === "EffectiveTargetXpPerHr") {
+    diff = a.effective_target_xp_per_hr - b.effective_target_xp_per_hr;
+  } else if (col === "TotalXpPerHr") {
+    diff = a.total_combined_xp_per_hr - b.total_combined_xp_per_hr;
+  } else if (col === "StepOnlyXpPerHr") {
+    diff = a.step_only_xp_per_hr - b.step_only_xp_per_hr;
+  } else if (col === "SafeCombatKph") {
+    diff = compareSafeCombatRows(a, b);
+  } else {
+    diff = computeAfkScheduleScore(a) - computeAfkScheduleScore(b);
+  }
+
+  if (Math.abs(diff) > 1e-9) {
+    return diff * factor;
+  }
+  return TEXT_COLLATOR.compare(a.display_name, b.display_name);
+}
+
+function extractLockTooltip(row: SkillRankingRow): string {
+  if (row.requirement_status === "Unlocked") return "";
+  const reasons = row.requirement_status.Locked.map((u) => u.description).filter(Boolean);
+  return reasons.length > 0 ? reasons.join(" · ") : "Locked";
+}
+
+function extractPrimaryLockBadge(row: SkillRankingRow): string {
+  if (row.requirement_status === "Unlocked") return "";
+  return row.requirement_status.Locked[0]?.description ?? "Locked";
+}
+
+function SortDirectionIcon({ active, direction }: { active: boolean; direction: SortDirection }) {
+  if (!active) {
+    return <ArrowUpDown className="h-3 w-3 shrink-0 opacity-45" aria-hidden="true" />;
+  }
+  return direction === "ascending" ? (
+    <ArrowUp className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+  ) : (
+    <ArrowDown className="h-3 w-3 shrink-0 text-amber-300" aria-hidden="true" />
+  );
+}
+
+export function RankingsView({
+  catalog,
+  profile,
+  previewLocked,
+  cancelGeneration = 0,
+  onSelectTarget,
+  onOpenAfkSchedule,
+  onSimProgressChange,
+  onSimCancelled,
+}: RankingsViewProps) {
+  const [selectedSkillFilter, setSelectedSkillFilter] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [scheduleAware, setScheduleAware] = useState<boolean>(false);
+  const [sortColumn, setSortColumn] = useState<RankingSortColumn>("TrueNetGpPerHr");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("descending");
+  const [sortAnnouncement, setSortAnnouncement] = useState<string>("");
+
+  const [listenersReady, setListenersReady] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [wasCancelled, setWasCancelled] = useState(false);
+  const [batchesReceived, setBatchesReceived] = useState(0);
+  const [rows, setRows] = useState<SkillRankingRow[]>([]);
+  const [rankError, setRankError] = useState<string | null>(null);
+
+  const captionId = useId();
+  const skillSelectId = useId();
+  const sortSelectId = useId();
+  const searchInputId = useId();
+
+  // StrictMode, fast-job buffering, and stale-job suppression refs (Task 11 lesson applied)
+  const isMountedRef = useRef(true);
+  const activeJobIdRef = useRef<number | null>(null);
+  const maxRetiredJobIdRef = useRef(0);
+  const pendingLaunchRef = useRef(false);
+  const isScanningRef = useRef(false);
+  const launchSeqRef = useRef(0);
+  const rowMapRef = useRef<Map<string, SkillRankingRow>>(new Map());
+  const eventBufferRef = useRef<Map<number, BufferedRankingEvent[]>>(new Map());
+  const prevCancelGenRef = useRef(cancelGeneration);
+  const onSimProgressChangeRef = useRef(onSimProgressChange);
+  const onSimCancelledRef = useRef(onSimCancelled);
+
+  useEffect(() => {
+    onSimProgressChangeRef.current = onSimProgressChange;
+  }, [onSimProgressChange]);
+
+  useEffect(() => {
+    onSimCancelledRef.current = onSimCancelled;
+  }, [onSimCancelled]);
+
+  const applyRankingEvent = useCallback(
+    (ev: BufferedRankingEvent): "batch" | "terminal" => {
+      if (ev.kind === "batch") {
+        let addedAny = false;
+        for (const r of ev.payload.rows) {
+          if (isTier1ForbiddenRow(r)) continue;
+          rowMapRef.current.set(rankingRowKey(r), r);
+          addedAny = true;
+        }
+        const merged = Array.from(rowMapRef.current.values());
+        if (addedAny || merged.length > 0) {
+          setRows(merged);
+        }
+        setBatchesReceived((n) => n + 1);
+        onSimProgressChangeRef.current?.({
+          channel: "rankings",
+          jobId: ev.payload.job_id,
+          trialsCompleted: merged.length,
+          trialsTotal: Math.max(merged.length + 16, 16),
+          fraction: 0.5,
+          label: "Rankings",
+        });
+        return "batch";
+      }
+      if (ev.kind === "complete") {
+        const finalMap = new Map<string, SkillRankingRow>();
+        for (const r of ev.payload.rows) {
+          if (isTier1ForbiddenRow(r)) continue;
+          finalMap.set(rankingRowKey(r), r);
+        }
+        rowMapRef.current = finalMap;
+        isScanningRef.current = false;
+        setRows(Array.from(finalMap.values()));
+        setIsScanning(false);
+        setRankError(null);
+        onSimProgressChangeRef.current?.(null);
+        return "terminal";
+      }
+      isScanningRef.current = false;
+      setIsScanning(false);
+      setRankError(ev.payload.message);
+      onSimProgressChangeRef.current?.(null);
+      return "terminal";
+    },
+    [],
+  );
+
+  // Bind all 3 Tauri ranking listeners concurrently BEFORE calling startSkillRankings,
+  // buffering incoming events by job_id while the invoke IPC is still awaiting its job_id.
+  useEffect(() => {
+    isMountedRef.current = true;
+    let active = true;
+    let unlisteners: Array<() => void> = [];
+
+    const handleIncoming = (ev: BufferedRankingEvent) => {
+      if (!isMountedRef.current) return;
+      const jobId = ev.payload.job_id;
+      const activeId = activeJobIdRef.current;
+      if (activeId !== null) {
+        if (jobId !== activeId) return;
+        applyRankingEvent(ev);
+        return;
+      }
+      if (pendingLaunchRef.current && jobId > maxRetiredJobIdRef.current) {
+        let bucket = eventBufferRef.current.get(jobId);
+        if (!bucket) {
+          bucket = [];
+          eventBufferRef.current.set(jobId, bucket);
+        }
+        bucket.push(ev);
+      }
+    };
+
+    const bind = async () => {
+      const bound = await Promise.all([
+        onRankingsBatch((payload) => handleIncoming({ kind: "batch", payload })),
+        onRankingsComplete((payload) => handleIncoming({ kind: "complete", payload })),
+        onRankingsError((payload) => handleIncoming({ kind: "error", payload })),
+      ]);
+      if (!active) {
+        for (const unlisten of bound) unlisten();
+        return;
+      }
+      unlisteners = bound;
+      setListenersReady(true);
+    };
+
+    void bind();
+
+    return () => {
+      active = false;
+      const wasScanning = isScanningRef.current;
+      isMountedRef.current = false;
+      isScanningRef.current = false;
+      pendingLaunchRef.current = false;
+      if (activeJobIdRef.current !== null) {
+        maxRetiredJobIdRef.current = Math.max(
+          maxRetiredJobIdRef.current,
+          activeJobIdRef.current,
+        );
+      }
+      activeJobIdRef.current = null;
+      eventBufferRef.current.clear();
+      launchSeqRef.current += 1;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+      if (wasScanning) {
+        onSimProgressChangeRef.current?.(null);
+        onSimCancelledRef.current?.();
+        void cancelSim("rankings").catch(() => {});
+      }
+    };
+  }, [applyRankingEvent]);
+
+  const effectiveScheduleAware = scheduleAware || sortColumn === "BestAfkSchedule";
+  const backendObjective = useMemo(
+    () => sortColumnToObjective(sortColumn),
+    [sortColumn],
+  );
+  const normalizedSkillId = useMemo(
+    () => normalizeRankingSkillId(selectedSkillFilter, catalog),
+    [selectedSkillFilter, catalog],
+  );
+
+  const rankingRequest = useMemo<RankingRequest>(
+    () => ({
+      profile,
+      skill_id: normalizedSkillId,
+      objective: backendObjective,
+      schedule_aware: effectiveScheduleAware,
+      preview_locked: previewLocked,
+    }),
+    [profile, normalizedSkillId, backendObjective, effectiveScheduleAware, previewLocked],
+  );
+
+  const launchRankings = useCallback(
+    async (req: RankingRequest) => {
+      const seq = ++launchSeqRef.current;
+      if (activeJobIdRef.current !== null) {
+        maxRetiredJobIdRef.current = Math.max(
+          maxRetiredJobIdRef.current,
+          activeJobIdRef.current,
+        );
+      }
+      activeJobIdRef.current = null;
+      pendingLaunchRef.current = true;
+      eventBufferRef.current.clear();
+      rowMapRef.current = new Map();
+      isScanningRef.current = true;
+      setIsScanning(true);
+      setWasCancelled(false);
+      setBatchesReceived(0);
+      setRankError(null);
+      setRows([]);
+      onSimProgressChangeRef.current?.(null);
+
+      try {
+        const started = await startSkillRankings(req);
+        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        pendingLaunchRef.current = false;
+        activeJobIdRef.current = started.job_id;
+
+        const buffered = eventBufferRef.current.get(started.job_id) ?? [];
+        eventBufferRef.current.clear();
+
+        let reachedTerminal = false;
+        let sawBatch = false;
+        for (const ev of buffered) {
+          const outcome = applyRankingEvent(ev);
+          if (outcome === "terminal") reachedTerminal = true;
+          if (outcome === "batch") sawBatch = true;
+        }
+
+        if (!reachedTerminal && !sawBatch) {
+          onSimProgressChangeRef.current?.({
+            channel: "rankings",
+            jobId: started.job_id,
+            trialsCompleted: 0,
+            trialsTotal: 16,
+            fraction: 0.1,
+            label: "Rankings",
+          });
+        }
+      } catch (err) {
+        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        pendingLaunchRef.current = false;
+        eventBufferRef.current.clear();
+        isScanningRef.current = false;
+        setIsScanning(false);
+        onSimProgressChangeRef.current?.(null);
+        setRankError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyRankingEvent],
+  );
+
+  useEffect(() => {
+    if (!listenersReady || !catalog) return;
+    void launchRankings(rankingRequest);
+  }, [listenersReady, catalog, rankingRequest, launchRankings]);
+
+  const stopLocalScanState = useCallback(() => {
+    launchSeqRef.current += 1;
+    pendingLaunchRef.current = false;
+    eventBufferRef.current.clear();
+    if (activeJobIdRef.current !== null) {
+      maxRetiredJobIdRef.current = Math.max(
+        maxRetiredJobIdRef.current,
+        activeJobIdRef.current,
+      );
+    }
+    activeJobIdRef.current = null;
+    const hadActiveScan = isScanningRef.current;
+    isScanningRef.current = false;
+    setIsScanning(false);
+    if (hadActiveScan) {
+      setWasCancelled(true);
+    }
+    onSimProgressChangeRef.current?.(null);
+  }, []);
+
+  // Respond immediately when GlobalHeader's Cancel button is clicked
+  useEffect(() => {
+    if (cancelGeneration === prevCancelGenRef.current) return;
+    prevCancelGenRef.current = cancelGeneration;
+    stopLocalScanState();
+  }, [cancelGeneration, stopLocalScanState]);
+
+  const handleCancelScan = useCallback(() => {
+    stopLocalScanState();
+    onSimCancelledRef.current?.();
+    void cancelSim("rankings").catch(() => {});
+  }, [stopLocalScanState]);
+
+  // Skill filter dropdown options: All Skills + Combat + Slayer + every non-combat skill in catalog
+  const skillFilterOptions = useMemo(() => {
+    const out: Array<{ id: string; label: string }> = [{ id: "", label: "All Skills" }];
+    if (!catalog) return out;
+
+    const hasCombat =
+      catalog.skills.some((s) => s.is_combat && s.id !== "MelvorBase:Slayer") ||
+      catalog.enemies.length > 0 ||
+      catalog.dungeons.length > 0;
+    const hasSlayer =
+      catalog.skills.some((s) => s.id === "MelvorBase:Slayer") ||
+      catalog.slayer_masters.length > 0;
+
+    if (hasCombat) {
+      out.push({ id: "MelvorBase:Combat", label: "Combat (Enemies & Dungeons)" });
+    }
+    if (hasSlayer) {
+      out.push({ id: "MelvorBase:Slayer", label: "Slayer" });
+    }
+
+    const seen = new Set(out.map((o) => o.id));
+    for (const s of catalog.skills) {
+      if (s.is_combat || s.id === "MelvorBase:Combat" || s.id === "MelvorBase:Slayer") {
+        continue;
+      }
+      if (isTier1DisabledEntity(s.id, s.display_name, s.category)) continue;
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push({ id: s.id, label: s.display_name });
+    }
+
+    return out;
+  }, [catalog]);
+
+  const skillNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    map.set("MelvorBase:Combat", "Combat");
+    map.set("MelvorBase:Slayer", "Slayer");
+    for (const s of catalog?.skills ?? []) {
+      map.set(s.id, s.display_name);
+    }
+    return map;
+  }, [catalog?.skills]);
+
+  const visibleRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = rows.filter((row) => {
+      if (isTier1ForbiddenRow(row)) return false;
+      if (!previewLocked && row.requirement_status !== "Unlocked") return false;
+      if (!q) return true;
+      const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
+      return (
+        row.display_name.toLowerCase().includes(q) ||
+        row.target_id.toLowerCase().includes(q) ||
+        skillLabel.includes(q)
+      );
+    });
+
+    const sorted = [...filtered].sort((a, b) =>
+      compareRankingRows(a, b, sortColumn, sortDirection),
+    );
+    return sorted;
+  }, [rows, searchQuery, previewLocked, skillNameMap, sortColumn, sortDirection]);
+
+  const handleSelectSortMetric = (col: RankingSortColumn) => {
+    const defaultDir: SortDirection = col === "Method" ? "ascending" : "descending";
+    setSortColumn(col);
+    setSortDirection(defaultDir);
+    if (col === "BestAfkSchedule") {
+      setScheduleAware(true);
+    }
+    const label =
+      SORT_SELECTOR_OPTIONS.find((o) => o.value === col)?.label ?? "Method";
+    setSortAnnouncement(`Sorted by ${label}, ${defaultDir}, ${visibleRows.length} rows`);
+  };
+
+  const handleToggleColumnSort = (col: RankingSortColumn, label: string) => {
+    const nextDir: SortDirection =
+      sortColumn === col
+        ? sortDirection === "descending"
+          ? "ascending"
+          : "descending"
+        : col === "Method"
+          ? "ascending"
+          : "descending";
+    setSortColumn(col);
+    setSortDirection(nextDir);
+    if (col === "BestAfkSchedule") {
+      setScheduleAware(true);
+    }
+    setSortAnnouncement(`Sorted by ${label}, ${nextDir}, ${visibleRows.length} rows`);
+  };
+
+  if (!catalog) {
+    return (
+      <section className="mx-auto max-w-2xl rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center">
+        <Trophy className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
+        <h1 className="text-base font-bold text-slate-100">Skill Ranking Browser</h1>
+        <p className="mt-2 text-xs text-slate-400">
+          Sync your Melvor Idle 2 Steam installation in the top bar to rank every live skilling,
+          passive, combat, and Slayer method against your profile.
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {/* Filter & Objective Toolbar */}
+      <section
+        aria-label="Skill ranking filters and sort controls"
+        className="rounded-xl border border-slate-800 bg-slate-900/75 p-3.5 shadow-sm"
+      >
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Skill Filter */}
+          <div className="flex items-center gap-1.5">
+            <label htmlFor={skillSelectId} className="text-[11px] font-medium text-slate-400">
+              Skill
+            </label>
+            <select
+              id={skillSelectId}
+              aria-label="Filter by skill"
+              value={selectedSkillFilter}
+              onChange={(e) => setSelectedSkillFilter(e.target.value)}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
+            >
+              {skillFilterOptions.map((opt) => (
+                <option key={opt.id || "__all__"} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Text Search */}
+          <div className="flex min-w-[210px] flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 focus-within:border-amber-500/70">
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+            <label htmlFor={searchInputId} className="visually-hidden">
+              Search ranked methods
+            </label>
+            <input
+              id={searchInputId}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search recipes, enemies, dungeons, skills…"
+              className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="Clear ranking search"
+                onClick={() => setSearchQuery("")}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+
+          {/* Objective / Sort Selector */}
+          <div className="flex items-center gap-1.5">
+            <label htmlFor={sortSelectId} className="text-[11px] font-medium text-slate-400">
+              Sort
+            </label>
+            <select
+              id={sortSelectId}
+              aria-label="Sort objective"
+              value={sortColumn === "Method" ? "TrueNetGpPerHr" : sortColumn}
+              onChange={(e) => handleSelectSortMetric(e.target.value as RankingSortColumn)}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
+            >
+              {SORT_SELECTOR_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Best for My AFK Schedule Toggle */}
+          <button
+            type="button"
+            aria-pressed={effectiveScheduleAware}
+            onClick={() => {
+              if (effectiveScheduleAware) {
+                setScheduleAware(false);
+                if (sortColumn === "BestAfkSchedule") {
+                  setSortColumn("TrueNetGpPerHr");
+                  setSortDirection("descending");
+                }
+              } else {
+                setScheduleAware(true);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition ${
+              effectiveScheduleAware
+                ? "border-amber-500/70 bg-amber-500/15 text-amber-200"
+                : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Best for My AFK Schedule</span>
+          </button>
+
+          {/* Active Schedule Chip */}
+          <button
+            type="button"
+            onClick={onOpenAfkSchedule}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 tabular-nums transition hover:border-amber-500/50 hover:text-amber-200"
+            title="Edit your active AFK check-in schedule"
+          >
+            <Clock className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+            <span>
+              {formatAfkScheduleSummary(profile.afk_schedule, profile.offline_cap_hours)}
+            </span>
+          </button>
+
+          {/* Re-rank / Cancel Action */}
+          {isScanning ? (
+            <button
+              type="button"
+              onClick={handleCancelScan}
+              className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/45 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25"
+            >
+              <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              Cancel Scan
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void launchRankings(rankingRequest)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Re-Rank
+            </button>
+          )}
+        </div>
+
+        {/* Status Summary Strip */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px] text-slate-400 tabular-nums">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>
+              Showing <strong className="text-slate-100">{formatNumber(visibleRows.length)}</strong>{" "}
+              of <strong className="text-slate-200">{formatNumber(rows.length)}</strong> ranked
+              method(s)
+            </span>
+            {isScanning && (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1.5 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-sky-200"
+              >
+                <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                Scanning methods{batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}
+              </span>
+            )}
+            {effectiveScheduleAware && (
+              <span className="rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-amber-200">
+                AFK Schedule-Aware Active
+              </span>
+            )}
+          </div>
+          <span className="text-slate-500">
+            Click any row to open its full supply chain in Calculator
+          </span>
+        </div>
+      </section>
+
+      {/* Error Banner */}
+      {rankError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            {rankError}
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss ranking error"
+            onClick={() => setRankError(null)}
+            className="rounded p-0.5 hover:bg-rose-500/20"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Single visually-hidden live sort announcement (Modern Web Guidance) */}
+      <div role="status" className="visually-hidden">
+        {sortAnnouncement}
+      </div>
+
+      {/* Responsive Sortable Rankings Table (Modern Web Guidance) */}
+      <div
+        tabIndex={0}
+        role="region"
+        aria-labelledby={captionId}
+        className="mi2-table-wrapper rounded-xl border border-slate-800 bg-slate-900/75"
+      >
+        <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
+          <caption id={captionId} className="visually-hidden">
+            Skill ranking browser comparing true net GP/hr, effective target XP/hr, total multi-skill
+            XP/hr, step-only XP/hr, safe combat kills/hr, and AFK schedule daily yields
+          </caption>
+          <thead className="sticky top-0 z-10 bg-slate-950/95 text-[11px] font-semibold tracking-wide text-slate-400 uppercase backdrop-blur">
+            <tr>
+              <th
+                scope="col"
+                aria-sort={sortColumn === "Method" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() => handleToggleColumnSort("Method", "Method")}
+                  className="flex min-h-9 w-full items-center gap-1.5 px-3 py-2 text-left text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>Method / Skill</span>
+                  <SortDirectionIcon active={sortColumn === "Method"} direction={sortDirection} />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "TrueNetGpPerHr" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() => handleToggleColumnSort("TrueNetGpPerHr", "True Net GP/hr")}
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>True Net GP/hr</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "TrueNetGpPerHr"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "EffectiveTargetXpPerHr" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() =>
+                    handleToggleColumnSort("EffectiveTargetXpPerHr", "Effective Target XP/hr")
+                  }
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>Effective Target XP/hr</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "EffectiveTargetXpPerHr"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "TotalXpPerHr" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() => handleToggleColumnSort("TotalXpPerHr", "Total XP/hr")}
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>Total XP/hr</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "TotalXpPerHr"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "StepOnlyXpPerHr" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() => handleToggleColumnSort("StepOnlyXpPerHr", "Step-Only XP/hr")}
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>Step-Only XP/hr</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "StepOnlyXpPerHr"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "SafeCombatKph" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() => handleToggleColumnSort("SafeCombatKph", "Safe Combat KPH")}
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>Safe Combat KPH</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "SafeCombatKph"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+
+              <th
+                scope="col"
+                aria-sort={sortColumn === "BestAfkSchedule" ? sortDirection : undefined}
+                className="border-b border-slate-800 p-0"
+              >
+                <button
+                  type="button"
+                  aria-description="Sortable"
+                  onClick={() =>
+                    handleToggleColumnSort("BestAfkSchedule", "Best for My AFK Schedule")
+                  }
+                  className="flex min-h-9 w-full items-center justify-end gap-1.5 px-3 py-2 text-right text-[11px] font-semibold tracking-wide text-slate-300 uppercase hover:bg-slate-900 hover:text-slate-100"
+                >
+                  <span>AFK Schedule / day</span>
+                  <SortDirectionIcon
+                    active={sortColumn === "BestAfkSchedule"}
+                    direction={sortDirection}
+                  />
+                </button>
+              </th>
+            </tr>
+          </thead>
+
+          <tbody className="tabular-nums">
+            {visibleRows.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="px-4 py-10 text-center text-xs text-slate-400">
+                  {isScanning
+                    ? "Streaming skill rankings from simulation engine…"
+                    : wasCancelled && rows.length === 0
+                      ? "Ranking scan cancelled — click Re-Rank to run again."
+                      : rows.length === 0
+                        ? "No unlocked methods matched this skill filter. Try switching skills or enabling Preview Locked."
+                        : `No methods match "${searchQuery}".`}
+                </td>
+              </tr>
+            ) : (
+              visibleRows.map((row) => {
+                const rowKey = rankingRowKey(row);
+                const skillLabel = skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id);
+                const iconUrl =
+                  row.icon || resolveIconForEntity(catalog, row.target_id, row.skill_id);
+                const isLocked = row.requirement_status !== "Unlocked";
+                const lockBadge = extractPrimaryLockBadge(row);
+                const lockTooltip = extractLockTooltip(row);
+                const isCombat = row.kills_per_hr != null;
+                const isSafeCombat =
+                  isCombat && !row.lethal_oneshot_warning && row.death_probability <= 0.0001;
+
+                return (
+                  <tr
+                    key={rowKey}
+                    data-target-name={row.display_name}
+                    data-testid={`ranking-row-${row.target_id}`}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("button")) return;
+                      onSelectTarget(row.target);
+                    }}
+                    className="cursor-pointer border-b border-slate-800/70 transition hover:bg-slate-800/45"
+                  >
+                    {/* Method / Skill */}
+                    <th
+                      scope="row"
+                      className="border-b border-slate-800/70 px-3 py-2.5 text-left font-normal"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectTarget(row.target)}
+                        className="group flex w-full items-center gap-2.5 text-left"
+                      >
+                        <GameIcon
+                          iconUrl={iconUrl}
+                          label={row.display_name}
+                          size={24}
+                          decorative
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate font-semibold text-slate-100 group-hover:text-amber-200">
+                              {row.display_name}
+                            </span>
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                              {skillLabel}
+                            </span>
+                            {isLocked && (
+                              <span
+                                title={lockTooltip}
+                                className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                              >
+                                <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                                {lockBadge}
+                              </span>
+                            )}
+                            {row.lethal_oneshot_warning && (
+                              <span className="inline-flex items-center gap-0.5 rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                                <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
+                                Lethal
+                              </span>
+                            )}
+                            {row.afk_stall_warning && (
+                              <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
+                                AFK Stall
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-slate-500">
+                            <Calculator className="h-2.5 w-2.5 opacity-60" aria-hidden="true" />
+                            <span>Inspect full chain</span>
+                          </div>
+                        </div>
+                      </button>
+                    </th>
+
+                    {/* True Net GP/hr */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
+                      <div
+                        className={`font-semibold ${
+                          row.true_net_gp_per_hr > 0
+                            ? "text-emerald-300"
+                            : row.true_net_gp_per_hr < 0
+                              ? "text-rose-300"
+                              : "text-slate-300"
+                        }`}
+                      >
+                        {formatCompact(row.true_net_gp_per_hr)} GP/hr
+                      </div>
+                      {Math.abs(row.step_only_gp_per_hr - row.true_net_gp_per_hr) > 1 && (
+                        <div className="text-[10px] text-slate-500">
+                          Step: {formatCompact(row.step_only_gp_per_hr)} GP/hr
+                        </div>
+                      )}
+                    </td>
+
+                    {/* Effective Target XP/hr */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
+                      <span className="font-semibold text-sky-200">
+                        {formatCompact(row.effective_target_xp_per_hr)} XP/hr
+                      </span>
+                    </td>
+
+                    {/* Total XP/hr */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle text-slate-200">
+                      {formatCompact(row.total_combined_xp_per_hr)} XP/hr
+                    </td>
+
+                    {/* Step-Only XP/hr */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle text-slate-300">
+                      {formatCompact(row.step_only_xp_per_hr)} XP/hr
+                    </td>
+
+                    {/* Safe Combat KPH / Death Risk */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
+                      {isCombat ? (
+                        <div className="flex flex-col items-end gap-0.5">
+                          <span className="font-semibold text-slate-100">
+                            {formatCompact(row.kills_per_hr ?? 0)} KPH
+                          </span>
+                          {isSafeCombat ? (
+                            <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
+                              0% death
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-0.5 rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                              <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
+                              {formatPercent(row.death_probability, 1)} death
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-600">—</span>
+                      )}
+                    </td>
+
+                    {/* AFK Schedule Daily Projections */}
+                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
+                      {row.afk_xp_per_day != null || row.afk_net_gp_per_day != null ? (
+                        <div className="flex flex-col items-end gap-0.5">
+                          <span className="font-semibold text-amber-200">
+                            {formatCompact(row.afk_xp_per_day ?? 0)} XP/day
+                          </span>
+                          <span
+                            className={`text-[10px] ${
+                              (row.afk_net_gp_per_day ?? 0) >= 0
+                                ? "text-emerald-300"
+                                : "text-rose-300"
+                            }`}
+                          >
+                            {formatCompact(row.afk_net_gp_per_day ?? 0)} GP/day
+                          </span>
+                          {row.afk_idle_waste_fraction != null &&
+                            row.afk_idle_waste_fraction > 0.005 && (
+                              <span className="text-[10px] text-amber-300">
+                                {formatPercent(row.afk_idle_waste_fraction, 0)} idle waste
+                              </span>
+                            )}
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-slate-500">Enable AFK mode</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

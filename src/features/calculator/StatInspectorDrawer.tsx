@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
 import { formatNumber, shortEntityId } from "../../lib/format";
 import type {
+  AggregatedStats,
   CatalogIndexDto,
   ChainSimulationReport,
   NodeReport,
@@ -16,12 +17,15 @@ import { resolveIconForEntity } from "./TargetPicker";
 
 export interface StatInspectorDrawerProps {
   open: boolean;
-  node: NodeReport | null;
-  report: ChainSimulationReport | null;
+  node?: NodeReport | null;
+  report?: ChainSimulationReport | null;
+  directStats?: AggregatedStats | null;
+  directContextLabel?: string | null;
+  directIconUrl?: string | null;
   catalog: CatalogIndexDto | null;
   syncStatus: SyncStatusDto | null;
   onClose: () => void;
-  onSelectNode: (node: NodeReport) => void;
+  onSelectNode?: (node: NodeReport) => void;
 }
 
 function formatStatVal(val: number): string {
@@ -169,8 +173,11 @@ function StatBreakdownCard({
 
 export function StatInspectorDrawer({
   open,
-  node,
-  report,
+  node = null,
+  report = null,
+  directStats = null,
+  directContextLabel = null,
+  directIconUrl = null,
   catalog,
   syncStatus,
   onClose,
@@ -221,7 +228,7 @@ export function StatInspectorDrawer({
     [report],
   );
   const activeNode = node ?? report?.root ?? null;
-  const stats = activeNode?.stat_breakdown ?? null;
+  const stats = directStats ?? activeNode?.stat_breakdown ?? null;
 
   const combinedWarnings = useMemo<SchemaWarning[]>(() => {
     const raw: SchemaWarning[] = [
@@ -301,7 +308,7 @@ export function StatInspectorDrawer({
 
         {/* Node Selector & Filter Bar */}
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900/90 px-5 py-2.5 text-xs">
-          {activeNode && (
+          {activeNode && allNodes.length > 0 && onSelectNode ? (
             <div className="flex items-center gap-2">
               <GameIcon
                 iconUrl={resolveIconForEntity(catalog, activeNode.item_id, activeNode.skill_id)}
@@ -328,7 +335,17 @@ export function StatInspectorDrawer({
                 ))}
               </select>
             </div>
-          )}
+          ) : directContextLabel ? (
+            <div className="flex items-center gap-2">
+              <GameIcon
+                iconUrl={directIconUrl}
+                label={directContextLabel}
+                size={20}
+                decorative
+              />
+              <span className="font-semibold text-slate-100">{directContextLabel}</span>
+            </div>
+          ) : null}
 
           <div className="flex min-w-[200px] flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1">
             <Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />

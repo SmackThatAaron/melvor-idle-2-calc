@@ -106,7 +106,9 @@ export function isTier1DisabledEntity(
   return (
     combined.includes("distillery") ||
     combined.includes("bonfire") ||
-    combined.includes("miningglobalbonus")
+    combined.includes("miningglobalbonus") ||
+    combined.includes("ringslot2") ||
+    combined.includes("uniquecombatslot")
   );
 }
 
