@@ -5937,8 +5937,10 @@ fn test_wave_b_cache_bonus_event_non_poisoning_hash_env_and_equip_ammo_depletion
         "MelvorBase:TestFood",
         DepletionMode::Infinite,
     ));
-    let mut cfg = CombatSimConfig::default();
-    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
 
     let mut rng1 = Xoshiro256PlusPlus::seed_from_u64(9001);
     let out_star = simulate_combat_trial_with_config(
@@ -6276,8 +6278,10 @@ fn test_wave_b_unaffordable_secondary_prayer_and_imbuement_deactivation() {
         let mut imb_ld = base_ld.clone();
         imb_ld.magic_imbuement = Some("MelvorBase:MegaImbue".to_string());
 
-        let mut cfg = CombatSimConfig::default();
-        cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+        let cfg = CombatSimConfig {
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..CombatSimConfig::default()
+        };
         let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(9005);
         let out_base = simulate_combat_trial_with_config(
             &catalog,
@@ -6570,8 +6574,10 @@ fn test_wave_b_effect_and_reflect_lifesteal_min1_and_reflect_food_eaten() {
         DepletionMode::Infinite,
     ));
 
-    let mut cfg = CombatSimConfig::default();
-    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(9006);
     // Run 4.7s (3.0s initial spawn + 1.7s fight):
     // fight t=0.8s: Enemy deals 180 (500 -> 320).
@@ -6937,8 +6943,10 @@ fn test_wave_b_spawn_tick180_dot_cnf_extra_consumables_lantern_and_equip_pres() 
         "MelvorBase:ExtraSlot2".to_string(),
         ConsumableSlotConfig::new("MelvorBase:ExtraTruePot", DepletionMode::Infinite),
     );
-    let mut cfg = CombatSimConfig::default();
-    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
     let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(9008);
     let out_zero = simulate_combat_trial_with_config(
         &catalog,
@@ -7204,8 +7212,10 @@ fn test_wave_b_slayer_mid_task_potion_depletion_unlock_blocks_and_telemetry() {
     low_prof
         .skill_loadouts
         .insert("MelvorBase:Combat".to_string(), base_ld.clone());
-    let mut cfg = CombatSimConfig::default();
-    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
     let mut rng_locked = Xoshiro256PlusPlus::seed_from_u64(9010);
     let out_locked = simulate_slayer_master_trial_with_config(
         &catalog,
@@ -7224,13 +7234,15 @@ fn test_wave_b_slayer_mid_task_potion_depletion_unlock_blocks_and_telemetry() {
     ok_prof
         .skill_loadouts
         .insert("MelvorBase:Combat".to_string(), base_ld.clone());
-    let mut master_cfg = SlayerMasterConfig::default();
     // ForeignMob is NOT in GatedMaster's areas -> must be filtered out BEFORE enforcing max_blocks=1,
     // so SlMobB still fits in the 1 block slot and EVERY task assigns ONLY SlMobA!
-    master_cfg.blocked_enemies = BTreeSet::from([
-        "MelvorBase:ForeignMob".to_string(),
-        "MelvorBase:SlMobB".to_string(),
-    ]);
+    let master_cfg = SlayerMasterConfig {
+        blocked_enemies: BTreeSet::from([
+            "MelvorBase:ForeignMob".to_string(),
+            "MelvorBase:SlMobB".to_string(),
+        ]),
+        ..SlayerMasterConfig::default()
+    };
     ok_prof.slayer_preferences = SlayerPreferences {
         masters: BTreeMap::from([("MelvorBase:GatedMaster".to_string(), master_cfg)]),
         ..Default::default()

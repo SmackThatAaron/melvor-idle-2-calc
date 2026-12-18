@@ -3552,11 +3552,13 @@ fn test_wave_b_stats_trap_compat_context_sets_food_cross_comp_farming_and_clampi
         );
 
         let profile = PlayerProfile::default();
-        let mut loadout = SkillLoadout::default();
-        loadout.trap = Some(ConsumableSlotConfig::new(
-            "MelvorBase:SnareTrap",
-            DepletionMode::Infinite,
-        ));
+        let loadout = SkillLoadout {
+            trap: Some(ConsumableSlotConfig::new(
+                "MelvorBase:SnareTrap",
+                DepletionMode::Infinite,
+            )),
+            ..SkillLoadout::default()
+        };
         let mut base_ctx = ModifierContext::for_skill("MelvorBase:Hunting");
         base_ctx.hunting_trap_fail_count = 1;
 
@@ -3702,11 +3704,13 @@ fn test_wave_b_stats_trap_compat_context_sets_food_cross_comp_farming_and_clampi
             .shop_purchases
             .insert("MelvorBase:FireBoost".to_string(), 1);
 
-        let mut loadout = SkillLoadout::default();
-        loadout.ammo = Some(ConsumableSlotConfig::new(
-            "MelvorBase:TestArrow",
-            DepletionMode::Infinite,
-        ));
+        let mut loadout = SkillLoadout {
+            ammo: Some(ConsumableSlotConfig::new(
+                "MelvorBase:TestArrow",
+                DepletionMode::Infinite,
+            )),
+            ..SkillLoadout::default()
+        };
         loadout.equipment.insert(
             "MelvorBase:Ring1".to_string(),
             "MelvorBase:LockedFireRing".to_string(),
@@ -3908,11 +3912,13 @@ fn test_wave_b_stats_trap_compat_context_sets_food_cross_comp_farming_and_clampi
         catalog.items.insert(combat_food.id.clone(), combat_food);
 
         let profile = PlayerProfile::default();
-        let mut loadout = SkillLoadout::default();
-        loadout.food = Some(ConsumableSlotConfig::new(
-            "MelvorBase:CombatPie",
-            DepletionMode::Infinite,
-        ));
+        let loadout = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(
+                "MelvorBase:CombatPie",
+                DepletionMode::Infinite,
+            )),
+            ..SkillLoadout::default()
+        };
         let combat_stats =
             aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_combat());
         let agility_stats = aggregate_stats(

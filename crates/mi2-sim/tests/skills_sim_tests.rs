@@ -5129,12 +5129,14 @@ fn test_wave_b_astrology_can_occur_slot_and_non_meta_counting() {
 
     // (a) Pre-existing UNACTIVATED bonus event with charges_left > 0 occupies the single slot ->
     //     CanOccur == false for all 10 actions (0 new BonusEv rolls!), and MetaTable is never counted!
-    let mut prof_unact = PlayerProfile::default();
-    prof_unact.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
-        event_id: "MelvorBase:BonusEv".to_string(),
-        charges_left: 3,
-        is_activated: false,
-    });
+    let prof_unact = PlayerProfile {
+        active_astrology_bonus_event: Some(ActiveAstrologyBonusEvent {
+            event_id: "MelvorBase:BonusEv".to_string(),
+            charges_left: 3,
+            is_activated: false,
+        }),
+        ..PlayerProfile::default()
+    };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(808);
     let out_unact = simulate_skill_trial(
         &catalog,
@@ -5171,12 +5173,14 @@ fn test_wave_b_astrology_can_occur_slot_and_non_meta_counting() {
 
     // (b) Pre-existing ACTIVATED bonus event with charges_left = 2 drains to 0 on action 2 ->
     //     slot becomes free -> action 3 rolls 1 new BonusEv, which occupies the slot for actions 4..=10!
-    let mut prof_act = PlayerProfile::default();
-    prof_act.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
-        event_id: "MelvorBase:BonusEv".to_string(),
-        charges_left: 2,
-        is_activated: true,
-    });
+    let prof_act = PlayerProfile {
+        active_astrology_bonus_event: Some(ActiveAstrologyBonusEvent {
+            event_id: "MelvorBase:BonusEv".to_string(),
+            charges_left: 2,
+            is_activated: true,
+        }),
+        ..PlayerProfile::default()
+    };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(809);
     let out_act = simulate_skill_trial(
         &catalog,

@@ -16,7 +16,8 @@ use crate::combat::{
     simulate_combat_trial_with_config, simulate_slayer_master_trial_with_config,
 };
 use crate::passive::{
-    PassiveDemand, PassiveTarget, partition_passive_slots, simulate_passive_trial,
+    PassiveDemand, PassiveSlotRef, PassiveTarget, PassiveTrialOutcome, SlotPartitionPlan,
+    partition_passive_slots, simulate_passive_trial,
 };
 use crate::schedule::AfkScheduleReport;
 use crate::skills::{
@@ -24,7 +25,8 @@ use crate::skills::{
     standard_xp_for_level,
 };
 use crate::stats::{
-    AggregatedStats, ModifierContext, aggregate_stats, populate_profile_bonus_events,
+    AggregatedStats, ModifierContext, aggregate_stats, combine_group_a, combine_group_c,
+    populate_profile_bonus_events,
 };
 
 const DEFAULT_STAGE1_TRIALS: usize = 150;
@@ -172,7 +174,11 @@ pub struct ChainNodeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passive_slots: Option<usize>,
     /// Manual Farming compost override (`Some(None)` disables compost).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::passive::double_option"
+    )]
     pub compost_override: Option<Option<String>>,
     /// Manual Farming watering override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,6 +766,16 @@ pub(crate) fn source_can_produce_item(
             return stats.component_value("MelvorBase:MiningAction", "EssenceItemChance") > 0.0;
         }
     }
+    if let SourceKind::Passive {
+        skill_id,
+        recipe_id,
+    } = kind
+        && skill_id == "MelvorBase:Farming"
+        && let Some(r) = catalog.farming_recipes.get(recipe_id)
+        && (r.bonuses_when_grown.is_some() || r.product.quantity <= 0)
+    {
+        return false;
+    }
     true
 }
 
@@ -774,10 +790,13 @@ fn is_repeatable_source(catalog: &GameCatalog, src: &CandidateSource) -> bool {
         SourceKind::Passive {
             skill_id,
             recipe_id,
-        } if skill_id == "MelvorBase:Farming" => catalog
-            .farming_recipes
-            .get(recipe_id)
-            .is_none_or(|r| r.category != DISABLED_DISTILLERY_CATEGORY),
+        } if skill_id == "MelvorBase:Farming" => {
+            catalog.farming_recipes.get(recipe_id).is_none_or(|r| {
+                r.category != DISABLED_DISTILLERY_CATEGORY
+                    && r.bonuses_when_grown.is_none()
+                    && r.product.quantity > 0
+            })
+        }
         SourceKind::ShopPurchase { purchase_id } => catalog
             .shop_purchases
             .get(purchase_id)
@@ -800,6 +819,7 @@ fn is_leaf_farm_source(kind: &SourceKind) -> bool {
 }
 
 fn effective_loadout_for_source(
+    catalog: &GameCatalog,
     profile: &PlayerProfile,
     kind: &SourceKind,
     skill_id: Option<&str>,
@@ -837,8 +857,72 @@ fn effective_loadout_for_source(
                 cfg.depletion_mode = m;
             }
         }
+        // Also propagate `consumable_modes` to equipped toolbelt consumables not yet in `extra_consumables`
+        let potion_id = loadout.potion.as_ref().map(|p| p.item_id.clone());
+        let toolbelt_overrides: Vec<(String, String, DepletionMode)> = loadout
+            .toolbelt
+            .iter()
+            .filter_map(|(slot_id, item_id)| {
+                if potion_id.as_deref() == Some(item_id.as_str()) {
+                    return None;
+                }
+                if loadout.extra_consumables.contains_key(slot_id)
+                    || loadout
+                        .extra_consumables
+                        .values()
+                        .any(|c| c.item_id == *item_id)
+                {
+                    return None;
+                }
+                modes
+                    .get(item_id)
+                    .copied()
+                    .map(|m| (slot_id.clone(), item_id.clone(), m))
+            })
+            .collect();
+        for (slot_id, item_id, mode) in toolbelt_overrides {
+            loadout.extra_consumables.insert(
+                slot_id,
+                ConsumableSlotConfig {
+                    item_id,
+                    depletion_mode: mode,
+                    quantity_override: None,
+                    enabled: true,
+                },
+            );
+        }
         if let Some(&m) = modes.get("MelvorBase:PrayerPoints") {
             loadout.prayer_depletion_mode = m;
+        }
+        // Check active spell & imbuement rune item IDs against `override_cfg.consumable_modes`
+        let mut rune_mode_override: Option<DepletionMode> = None;
+        let mut check_rune = |rune_id: &str| {
+            if let Some(&m) = modes.get(rune_id) {
+                rune_mode_override = Some(match rune_mode_override {
+                    None => m,
+                    Some(DepletionMode::SelfSustain) => DepletionMode::SelfSustain,
+                    Some(_) if m == DepletionMode::SelfSustain => DepletionMode::SelfSustain,
+                    Some(DepletionMode::Deplete) => DepletionMode::Deplete,
+                    Some(_) => m,
+                });
+            }
+        };
+        if let Some(spell_id) = &loadout.magic_spell
+            && let Some(spell) = catalog.magic_spells.get(spell_id)
+        {
+            for rc in &spell.rune_costs {
+                check_rune(&rc.item_id);
+            }
+        }
+        if let Some(imb_id) = &loadout.magic_imbuement
+            && let Some(imb) = catalog.imbuements.get(imb_id)
+        {
+            for rc in &imb.rune_costs {
+                check_rune(&rc.item_id);
+            }
+        }
+        if let Some(m) = rune_mode_override {
+            loadout.rune_depletion_mode = m;
         }
     }
     loadout
@@ -957,6 +1041,44 @@ fn collect_finite_deplete_consumables(
             set.insert(cfg.item_id.clone());
         }
     }
+    for (slot_id, item_id) in &loadout.toolbelt {
+        if loadout
+            .potion
+            .as_ref()
+            .is_some_and(|p| p.item_id == *item_id)
+        {
+            continue;
+        }
+        if loadout.extra_consumables.contains_key(slot_id)
+            || loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == *item_id)
+        {
+            continue;
+        }
+        if catalog
+            .items
+            .get(item_id)
+            .and_then(|it| it.capabilities.toolbelt.as_ref())
+            .is_some_and(|tb| !tb.consumes_on.is_empty())
+        {
+            set.insert(item_id.clone());
+        }
+    }
+    for item_id in loadout.equipment.values() {
+        if loadout.ammo.as_ref().is_some_and(|a| a.item_id == *item_id) {
+            continue;
+        }
+        if catalog
+            .items
+            .get(item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_some_and(|eq| !eq.consumes_on.is_empty())
+        {
+            set.insert(item_id.clone());
+        }
+    }
     if matches!(
         kind,
         SourceKind::CombatDrop { .. }
@@ -1035,8 +1157,14 @@ pub(crate) fn source_direct_costs(catalog: &GameCatalog, kind: &SourceKind) -> C
                 .get(recipe_id)
                 .map(|a| {
                     let mut costs = a.purchase_costs.clone();
-                    if let Some(eat) = a.eats.first() {
+                    for eat in &a.eats {
                         costs.items.push(eat.clone());
+                    }
+                    for treat in &a.treats {
+                        costs.items.push(ItemQty {
+                            item_id: treat.item_id.clone(),
+                            quantity: treat.quantity.max(1),
+                        });
                     }
                     costs
                 })
@@ -1249,6 +1377,58 @@ fn source_would_cycle(
     false
 }
 
+fn expected_currency_per_action(
+    catalog: &GameCatalog,
+    kind: &SourceKind,
+    currency_id: &str,
+) -> f64 {
+    match kind {
+        SourceKind::Gathering {
+            skill_id,
+            recipe_id,
+        } if skill_id == "MelvorBase:Thieving" => catalog
+            .thieving_recipes
+            .get(recipe_id)
+            .and_then(|r| {
+                r.currency_reward
+                    .as_ref()
+                    .filter(|c| c.currency_id == currency_id)
+                    .map(|c| {
+                        let avg = (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64 * 0.5;
+                        (avg * r.base_currency_loot_chance.clamp(0.01, 1.0)).max(1.0)
+                    })
+            })
+            .unwrap_or(1.0),
+        SourceKind::CombatDrop { enemy_id, .. } => catalog
+            .enemies
+            .get(enemy_id)
+            .map(|e| {
+                e.drops
+                    .fixed_currencies
+                    .iter()
+                    .filter(|c| c.currency_id == currency_id)
+                    .map(|c| (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64 * 0.5)
+                    .sum::<f64>()
+                    .max(1.0)
+            })
+            .unwrap_or(1.0),
+        SourceKind::DungeonReward { dungeon_id } => catalog
+            .dungeons
+            .get(dungeon_id)
+            .map(|d| {
+                d.rewards
+                    .fixed_currencies
+                    .iter()
+                    .filter(|c| c.currency_id == currency_id)
+                    .map(|c| (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64 * 0.5)
+                    .sum::<f64>()
+                    .max(1.0)
+            })
+            .unwrap_or(1.0),
+        _ => 1.0,
+    }
+}
+
 /// Converts a [`SourceKind`] to a [`SkillActionTarget`] when it corresponds to an active non-combat skill.
 pub(crate) fn source_kind_to_skill_target(
     catalog: &GameCatalog,
@@ -1429,6 +1609,35 @@ type RootSourceResolution = (
     Option<String>,
 );
 
+/// Returns the minimum lifecycle duration (in hours, capped at 168h) required to amortize
+/// Child-phase ramp-up (Ranching) or multi-regrow cycles (regrowing Farming crops) accurately.
+fn passive_lifecycle_probe_hours(catalog: &GameCatalog, target: &PassiveTarget) -> Option<f64> {
+    match target {
+        PassiveTarget::Ranching { animal_id, .. } => {
+            let animal = catalog.ranching_animals.get(animal_id)?;
+            let life_h = animal.lifespan_interval / 3_600_000.0;
+            if life_h.is_finite() && life_h > 0.0 {
+                Some(life_h.clamp(1.0, 168.0))
+            } else {
+                Some(24.0)
+            }
+        }
+        PassiveTarget::Farming { recipe_id } => {
+            let recipe = catalog.farming_recipes.get(recipe_id)?;
+            if recipe.regrows > 0 && recipe.regrow_interval > 0.0 {
+                let cycle_h = (recipe.base_interval
+                    + (recipe.regrows as f64) * recipe.regrow_interval)
+                    / 3_600_000.0;
+                if cycle_h.is_finite() && cycle_h > 0.0 {
+                    return Some(cycle_h.clamp(1.0, 168.0));
+                }
+            }
+            None
+        }
+        PassiveTarget::GrainMill { .. } => None,
+    }
+}
+
 /// Fast analytical unit-rate estimator for a single source (per 1 unit of `item_id`), used by
 /// bottom-up memoized auto-expansion optimization and `TargetDuration` initial seeding.
 #[allow(clippy::too_many_arguments)]
@@ -1442,6 +1651,8 @@ fn estimate_source_unit_standalone(
     target_skill_id: Option<&str>,
     schedule: &AfkSchedule,
     cache: Option<&MicroBracketCache>,
+    override_cfg: Option<&ChainNodeOverride>,
+    displace_global_buffs: bool,
 ) -> StandaloneProbeResult {
     let mut est = UnitEstimate::default();
     let mut item_deps: Vec<(String, f64)> = Vec::new();
@@ -1452,9 +1663,17 @@ fn estimate_source_unit_standalone(
         return (est, item_deps, curr_deps);
     }
 
+    let is_currency = catalog.currencies.contains_key(item_id);
+    let is_activity_root = !is_currency && !catalog.items.contains_key(item_id);
+    let is_gp_target = is_currency && is_gp_currency(item_id);
+
     match kind {
         SourceKind::UseBankStock => {
-            est.net_gp = -item_opportunity_value_gp(catalog, item_id);
+            est.net_gp = if is_currency {
+                0.0
+            } else {
+                -item_opportunity_value_gp(catalog, item_id)
+            };
             return (est, item_deps, curr_deps);
         }
         SourceKind::ShopPurchase { purchase_id } => {
@@ -1465,6 +1684,13 @@ fn estimate_source_unit_standalone(
                     .iter()
                     .filter(|i| i.item_id == item_id)
                     .map(|i| i.quantity.max(1) as f64)
+                    .chain(
+                        sp.provides
+                            .currencies
+                            .iter()
+                            .filter(|c| c.currency_id == item_id)
+                            .map(|c| c.quantity.max(1) as f64),
+                    )
                     .sum::<f64>()
                     .max(1.0);
                 for c in &sp.costs.currencies {
@@ -1550,12 +1776,39 @@ fn estimate_source_unit_standalone(
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E571);
         let out = simulate_skill_trial(catalog, profile, loadout, &skill_target, &cfg, &mut rng);
-        let produced = out.total_produced(item_id) as f64;
-        let is_activity_root = !catalog.items.contains_key(item_id);
-        let denom_qty = if produced > 0.0 {
+        let produced = if is_currency {
+            out.currency_gained.get(item_id).copied().unwrap_or(0) as f64
+        } else {
+            out.total_produced(item_id) as f64
+        };
+        if out.elapsed_hours <= 0.0
+            || (!is_activity_root && !is_currency && produced <= 0.0 && out.actions_completed == 0)
+        {
+            est.active_hours = 1e9;
+            est.net_gp = -1e12;
+            return (est, item_deps, curr_deps);
+        }
+        let denom_qty = if is_currency {
+            if produced > 0.0 {
+                produced
+            } else if let Some(hint) = expected_per_action_hint.filter(|&h| h > 1e-9)
+                && out.actions_completed > 0
+            {
+                (out.actions_completed as f64) * hint
+            } else {
+                est.active_hours = 1e9;
+                est.net_gp = -1e12;
+                return (est, item_deps, curr_deps);
+            }
+        } else if produced > 0.0 {
             produced
         } else if is_activity_root {
-            out.actions_completed.max(1) as f64
+            if out.actions_completed == 0 {
+                est.active_hours = 1e9;
+                est.net_gp = -1e12;
+                return (est, item_deps, curr_deps);
+            }
+            out.actions_completed as f64
         } else if let Some(hint) = expected_per_action_hint.filter(|&h| h > 1e-9) {
             (out.actions_completed.max(1) as f64) * hint
         } else {
@@ -1577,7 +1830,7 @@ fn estimate_source_unit_standalone(
             }
         }
         for (cid, &q) in &out.currency_gained {
-            if is_gp_currency(cid) {
+            if is_gp_currency(cid) && !is_gp_target {
                 est.net_gp += q as f64 / denom_qty;
             }
         }
@@ -1595,68 +1848,198 @@ fn estimate_source_unit_standalone(
         return (est, item_deps, curr_deps);
     }
 
-    // Passive quick probe
+    // Passive quick probe (amortizing full Ranching / regrowing Farming lifecycles & honoring overrides)
     if let Some(passive_target) = source_kind_to_passive_target(kind, Some(item_id)) {
-        let demand = PassiveDemand {
+        let lifecycle_h = passive_lifecycle_probe_hours(catalog, &passive_target);
+        let mut demand = PassiveDemand {
             demand_id: format!("est:{item_id}"),
             target: passive_target,
-            target_quantity: 10,
+            target_quantity: if lifecycle_h.is_some() { 0 } else { 10 },
+            duration_hours_cap: lifecycle_h,
             ..PassiveDemand::farming("", 10)
         };
-        let plan = partition_passive_slots(catalog, profile, &[demand], schedule, false);
+        if let Some(ov) = override_cfg {
+            demand.slot_override = ov.passive_slots;
+            demand.compost_override = ov.compost_override.clone();
+            demand.water_override = ov.water_override;
+            demand.automated_override = ov.automated_override;
+        }
+        demand.loadout_override = Some(loadout.clone());
+        let pplan =
+            partition_passive_slots(catalog, profile, &[demand], schedule, displace_global_buffs);
+        if pplan.allocations.is_empty()
+            || pplan
+                .allocations
+                .iter()
+                .all(|a| a.assigned_slots.is_empty())
+        {
+            est.active_hours = 1e9;
+            est.passive_hours = 1e9;
+            est.net_gp = -1e12;
+            return (est, item_deps, curr_deps);
+        }
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E572);
-        let out = simulate_passive_trial(catalog, profile, &plan, &mut rng);
+        let out = simulate_passive_trial(catalog, profile, &pplan, &mut rng);
         let produced = out.products.get(item_id).copied().unwrap_or(0) as f64;
-        let denom_qty = produced.max(1.0);
-        est.passive_hours = out.passive_wall_hours / denom_qty;
-        est.active_hours = out.active_overhead_hours / denom_qty;
-        est.net_gp -= out.direct_gp_cost as f64 / denom_qty;
-        est.total_xp = out.xp_by_skill.values().sum::<f64>() / denom_qty;
+        if produced <= 0.0 {
+            est.active_hours = 1e9;
+            est.passive_hours = 1e9;
+            est.net_gp = -1e12;
+            return (est, item_deps, curr_deps);
+        }
+        est.passive_hours = out.passive_wall_hours / produced;
+        est.active_hours = out.active_overhead_hours / produced;
+        est.net_gp -= out.direct_gp_cost as f64 / produced;
+        for (bid, &q) in &out.byproducts {
+            if bid != item_id {
+                est.net_gp += (q as f64 * item_sell_price_gp(catalog, bid)) / produced;
+            }
+        }
+        for (cid, &q) in out
+            .automation_items_consumed
+            .iter()
+            .chain(out.compost_consumed.iter())
+            .chain(out.consumables_consumed.iter())
+        {
+            est.net_gp -= (q as f64 * item_opportunity_value_gp(catalog, cid)) / produced;
+        }
+        est.total_xp = out.xp_by_skill.values().sum::<f64>() / produced;
         if let Some(ts) = target_skill_id {
-            est.target_xp = out.xp_by_skill.get(ts).copied().unwrap_or(0.0) / denom_qty;
+            est.target_xp = out.xp_by_skill.get(ts).copied().unwrap_or(0.0) / produced;
         }
         for (iid, &q) in &out.ingredients_consumed {
-            item_deps.push((iid.clone(), q as f64 / denom_qty));
+            item_deps.push((iid.clone(), q as f64 / produced));
         }
         return (est, item_deps, curr_deps);
     }
 
-    // Combat quick probe
+    // Combat / Slayer quick probe
     if let Some(combat_target) = source_kind_to_combat_target(catalog, profile, kind) {
         let cfg = CombatSimConfig {
             progression_mode: ProgressionMode::FrozenSnapshot,
             stop_on_death: true,
-            max_duration_hours: 1.0,
+            max_duration_hours: 4.0,
             ignore_unlock_requirements: true,
+            populate_bracket_cache: false,
             ..CombatSimConfig::default()
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E573);
+
+        if let CombatTarget::SlayerMaster(mid) = &combat_target
+            && is_currency
+            && item_id == "MelvorBase:SlayerCoins"
+        {
+            let mut slayer_profile = profile.clone();
+            slayer_profile
+                .skill_loadouts
+                .insert("MelvorBase:Combat".to_string(), loadout.clone());
+            let out = simulate_slayer_master_trial_with_config(
+                catalog,
+                &slayer_profile,
+                mid,
+                SlayerStopCondition::Tasks(1),
+                cache,
+                &cfg,
+                &mut rng,
+            );
+            if out.elapsed_hours <= 0.0
+                || out.total_kills == 0
+                || (out.deaths > 0 && out.total_kills == 0)
+            {
+                est.active_hours = 1e9;
+                est.net_gp = -1e12;
+                return (est, item_deps, curr_deps);
+            }
+            let produced = out.slayer_coins_net.max(0) as f64;
+            let expected_qty = if produced > 0.0 {
+                produced
+            } else if let Some(hint) = expected_per_action_hint.filter(|&h| h > 1e-9) {
+                (out.total_kills as f64) * hint
+            } else {
+                est.active_hours = 1e9;
+                est.net_gp = -1e12;
+                return (est, item_deps, curr_deps);
+            };
+            est.active_hours = out.elapsed_hours / expected_qty;
+            est.total_xp = out.xp_gained.values().sum::<f64>() / expected_qty;
+            if let Some(ts) = target_skill_id {
+                est.target_xp =
+                    target_skill_xp_from_map(catalog, &out.xp_gained, ts) / expected_qty;
+            }
+            for (iid, &q) in &out.items_looted {
+                est.net_gp += (q as f64 * item_sell_price_gp(catalog, iid)) / expected_qty;
+            }
+            for (cid, &q) in &out.currency_looted {
+                if is_gp_currency(cid) {
+                    est.net_gp += q as f64 / expected_qty;
+                }
+            }
+            if let Some(f) = &loadout.food {
+                est.net_gp -= (out.food_consumed as f64
+                    * item_opportunity_value_gp(catalog, &f.item_id))
+                    / expected_qty;
+            }
+            return (est, item_deps, curr_deps);
+        }
+
+        let probe_stop = match &combat_target {
+            CombatTarget::Dungeon(_) => CombatStopCondition::DungeonClears(1),
+            _ => CombatStopCondition::Kills(5),
+        };
         let out = simulate_combat_trial_with_config(
             catalog,
             profile,
             loadout,
             &combat_target,
-            CombatStopCondition::Kills(10),
+            probe_stop,
             cache,
             &cfg,
             &mut rng,
         );
-        let produced = out.items_looted.get(item_id).copied().unwrap_or(0) as f64;
-        let is_activity_root = !catalog.items.contains_key(item_id);
-        let expected_qty = if produced > 0.0 {
+        if out.elapsed_hours <= 0.0
+            || (out.kills == 0 && out.dungeon_clears == 0)
+            || (out.deaths > 0 && out.kills == 0)
+        {
+            est.active_hours = 1e9;
+            est.net_gp = -1e12;
+            return (est, item_deps, curr_deps);
+        }
+        let produced = if is_currency {
+            out.currency_looted.get(item_id).copied().unwrap_or(0) as f64
+        } else {
+            out.items_looted.get(item_id).copied().unwrap_or(0) as f64
+        };
+        let completions = if out.dungeon_clears > 0 {
+            out.dungeon_clears
+        } else {
+            out.kills
+        };
+        let expected_qty = if is_currency {
+            if produced > 0.0 {
+                produced
+            } else if let Some(hint) = expected_per_action_hint.filter(|&h| h > 1e-9) {
+                (completions.max(1) as f64) * hint
+            } else {
+                est.active_hours = 1e9;
+                est.net_gp = -1e12;
+                return (est, item_deps, curr_deps);
+            }
+        } else if produced > 0.0 {
             produced
         } else if is_activity_root {
-            out.kills.max(1) as f64
+            completions.max(1) as f64
         } else if let Some(hint) = expected_per_action_hint.filter(|&h| h > 1e-9) {
-            (out.kills.max(1) as f64) * hint
+            (completions.max(1) as f64) * hint
         } else {
-            est.active_hours = f64::INFINITY;
+            est.active_hours = 1e9;
+            est.net_gp = -1e12;
             return (est, item_deps, curr_deps);
         };
         est.active_hours = out.elapsed_hours / expected_qty.max(1e-6);
         est.total_xp = out.xp_gained.values().sum::<f64>() / expected_qty.max(1e-6);
         if let Some(ts) = target_skill_id {
-            est.target_xp = out.xp_gained.get(ts).copied().unwrap_or(0.0) / expected_qty.max(1e-6);
+            est.target_xp =
+                target_skill_xp_from_map(catalog, &out.xp_gained, ts) / expected_qty.max(1e-6);
         }
         for (iid, &q) in &out.items_looted {
             if iid != item_id {
@@ -1665,7 +2048,7 @@ fn estimate_source_unit_standalone(
             }
         }
         for (cid, &q) in &out.currency_looted {
-            if is_gp_currency(cid) {
+            if is_gp_currency(cid) && !is_gp_target {
                 est.net_gp += q as f64 / expected_qty.max(1e-6);
             }
         }
@@ -1680,6 +2063,44 @@ fn estimate_source_unit_standalone(
     (est, item_deps, curr_deps)
 }
 
+/// Memoized unconstrained optimal subtree summary for an item or currency.
+#[derive(Debug, Clone)]
+struct MemoUnitResult {
+    source_id: String,
+    estimate: UnitEstimate,
+    /// All items/currencies referenced in this optimal subtree (including the subtree root).
+    used_items: Vec<String>,
+    /// All source IDs referenced in this optimal subtree.
+    used_sources: Vec<String>,
+}
+
+fn push_unique_str(vec: &mut Vec<String>, val: &str) {
+    if !vec.iter().any(|s| s == val) {
+        vec.push(val.to_string());
+    }
+}
+
+fn extend_unique_strs(vec: &mut Vec<String>, other: &[String]) {
+    for s in other {
+        push_unique_str(vec, s);
+    }
+}
+
+fn memo_compatible(
+    entry: &MemoUnitResult,
+    proper_anc_items: &[String],
+    anc_sources: &[String],
+) -> bool {
+    !entry
+        .used_items
+        .iter()
+        .any(|u| proper_anc_items.iter().any(|a| a == u))
+        && !entry
+            .used_sources
+            .iter()
+            .any(|s| anc_sources.iter().any(|a| a == s))
+}
+
 /// Bottom-up memoized estimator for selecting the best unlocked non-cyclic source for `item_id`.
 struct DagOptimizer<'a> {
     catalog: &'a GameCatalog,
@@ -1687,20 +2108,44 @@ struct DagOptimizer<'a> {
     schedule: AfkSchedule,
     cache: Option<&'a MicroBracketCache>,
     target_skill_id: Option<String>,
-    /// Memoized optimal `(source_id, UnitEstimate)` keyed by `item_id` when unconstrained by cycles.
-    memo: HashMap<String, (String, UnitEstimate)>,
-    /// Standalone per-source probe cache keyed by `(item_id, source_id)` preserved across Dinkelbach iterations.
-    standalone_cache: HashMap<(String, String), StandaloneProbeResult>,
+    /// True if `req.node_overrides` contains any path-qualified (`a/b`) override key.
+    has_path_overrides: bool,
+    /// Memoized unconstrained optimal `(source_id, UnitEstimate, subtree footprint)` for items at ANY depth.
+    item_memo: HashMap<String, MemoUnitResult>,
+    /// Memoized unconstrained optimal `(source_id, UnitEstimate, subtree footprint)` for currencies at ANY depth.
+    curr_memo: HashMap<String, MemoUnitResult>,
+    /// Standalone per-source probe cache keyed by `(item_id, source_id, override_key)` preserved across Dinkelbach iterations.
+    standalone_cache: HashMap<(String, String, String), StandaloneProbeResult>,
     /// Reference marginal GP/hr from root context (for comparing 0-time shop vs positive-time gathering).
     ref_gp_per_hr: f64,
     ref_xp_per_hr: f64,
 }
 
 impl<'a> DagOptimizer<'a> {
+    fn clear_memo(&mut self) {
+        self.item_memo.clear();
+        self.curr_memo.clear();
+    }
+
     fn score_unit(&self, item_id: &str, u: &UnitEstimate, is_root: bool) -> f64 {
+        // Infeasible / dead / 0-slot / 0-output sources must NEVER beat any viable source
+        // (even a negative-margin 0-time Shop purchase where net_gp / 1e-6 = -5e6!).
+        if !u.active_hours.is_finite()
+            || !u.passive_hours.is_finite()
+            || !u.net_gp.is_finite()
+            || u.active_hours >= 1e8
+            || u.passive_hours >= 1e8
+            || u.net_gp <= -1e11
+        {
+            return -1e30;
+        }
         let t = denominator_hours(u.active_hours, u.passive_hours, self.req.denominator);
         if is_root {
-            let sell = item_sell_price_gp(self.catalog, item_id);
+            let sell = if is_gp_currency(item_id) {
+                1.0
+            } else {
+                item_sell_price_gp(self.catalog, item_id)
+            };
             let denom = t.max(1e-6);
             match self.req.objective {
                 ObjectiveMetric::TrueNetGpPerHr => (sell + u.net_gp) / denom,
@@ -1723,23 +2168,41 @@ impl<'a> DagOptimizer<'a> {
         }
     }
 
+    /// Evaluates one candidate source and its recursive dependencies.
+    /// Returns `(estimate, used_items, used_sources, hit_external_cycle)` where
+    /// `hit_external_cycle` is `true` if any cycle check pruned against an ancestor outside `item_id`.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate_unit(
         &mut self,
         item_id: &str,
         cand: &CandidateSource,
+        path_key: Option<&str>,
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
-    ) -> UnitEstimate {
-        let cache_key = (item_id.to_string(), cand.source_id.clone());
+        proper_anc_items_len: usize,
+    ) -> (UnitEstimate, Vec<String>, Vec<String>, bool) {
+        let lookup_path = path_key.unwrap_or(item_id);
+        let ov = find_override(self.req, lookup_path, item_id);
+        let cache_ov_key = if let Some(pk) = path_key
+            && self.req.node_overrides.contains_key(pk)
+        {
+            pk.to_string()
+        } else if self.req.node_overrides.contains_key(item_id) {
+            item_id.to_string()
+        } else {
+            String::new()
+        };
+        let cache_key = (item_id.to_string(), cand.source_id.clone(), cache_ov_key);
         let (mut est, item_deps, curr_deps) =
             if let Some(hit) = self.standalone_cache.get(&cache_key) {
                 hit.clone()
             } else {
                 let loadout = effective_loadout_for_source(
+                    self.catalog,
                     &self.req.profile,
                     &cand.kind,
                     cand.skill_id.as_deref(),
-                    None,
+                    ov,
                 );
                 let computed = estimate_source_unit_standalone(
                     self.catalog,
@@ -1751,17 +2214,43 @@ impl<'a> DagOptimizer<'a> {
                     self.target_skill_id.as_deref(),
                     &self.schedule,
                     self.cache,
+                    ov,
+                    self.req.effective_displace_global_buffs(),
                 );
                 self.standalone_cache.insert(cache_key, computed.clone());
                 computed
             };
 
+        let mut used_items = vec![item_id.to_string()];
+        let mut used_sources = vec![cand.source_id.clone()];
+        let mut hit_external_cycle = false;
+
         ancestor_sources.push(cand.source_id.clone());
         for (dep_id, qty) in item_deps {
-            if qty <= 0.0 || ancestor_items.iter().any(|a| a == &dep_id) {
+            if qty <= 0.0 {
                 continue;
             }
-            let dep_est = self.best_unit_for_item(&dep_id, ancestor_items, ancestor_sources);
+            if ancestor_items.iter().any(|a| a == &dep_id) {
+                if ancestor_items[..proper_anc_items_len]
+                    .iter()
+                    .any(|a| a == &dep_id)
+                {
+                    hit_external_cycle = true;
+                }
+                continue;
+            }
+            let child_path = path_key.map(|pk| format!("{pk}/{dep_id}"));
+            let (dep_est, dep_items, dep_sources, dep_hit_ext) = self.best_unit_for_item(
+                &dep_id,
+                child_path.as_deref(),
+                ancestor_items,
+                ancestor_sources,
+            );
+            if dep_hit_ext {
+                hit_external_cycle = true;
+            }
+            extend_unique_strs(&mut used_items, &dep_items);
+            extend_unique_strs(&mut used_sources, &dep_sources);
             est.active_hours += dep_est.active_hours * qty;
             est.passive_hours = est.passive_hours.max(dep_est.passive_hours * qty);
             est.net_gp += dep_est.net_gp * qty;
@@ -1769,10 +2258,30 @@ impl<'a> DagOptimizer<'a> {
             est.total_xp += dep_est.total_xp * qty;
         }
         for (cid, qty) in curr_deps {
-            if qty <= 0.0 || ancestor_items.iter().any(|a| a == &cid) {
+            if qty <= 0.0 {
                 continue;
             }
-            let dep_est = self.best_unit_for_currency(&cid, ancestor_items, ancestor_sources);
+            if ancestor_items.iter().any(|a| a == &cid) {
+                if ancestor_items[..proper_anc_items_len]
+                    .iter()
+                    .any(|a| a == &cid)
+                {
+                    hit_external_cycle = true;
+                }
+                continue;
+            }
+            let child_path = path_key.map(|pk| format!("{pk}/{cid}"));
+            let (dep_est, dep_items, dep_sources, dep_hit_ext) = self.best_unit_for_currency(
+                &cid,
+                child_path.as_deref(),
+                ancestor_items,
+                ancestor_sources,
+            );
+            if dep_hit_ext {
+                hit_external_cycle = true;
+            }
+            extend_unique_strs(&mut used_items, &dep_items);
+            extend_unique_strs(&mut used_sources, &dep_sources);
             est.active_hours += dep_est.active_hours * qty;
             est.passive_hours = est.passive_hours.max(dep_est.passive_hours * qty);
             est.net_gp += dep_est.net_gp * qty;
@@ -1780,18 +2289,26 @@ impl<'a> DagOptimizer<'a> {
             est.total_xp += dep_est.total_xp * qty;
         }
         ancestor_sources.pop();
-        est
+        (est, used_items, used_sources, hit_external_cycle)
     }
 
     fn best_unit_for_item(
         &mut self,
         item_id: &str,
+        path_key: Option<&str>,
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
-    ) -> UnitEstimate {
-        let can_use_memo = ancestor_items.len() <= 1;
-        if can_use_memo && let Some((_, cached)) = self.memo.get(item_id) {
-            return cached.clone();
+    ) -> (UnitEstimate, Vec<String>, Vec<String>, bool) {
+        if !self.has_path_overrides
+            && let Some(cached) = self.item_memo.get(item_id)
+            && memo_compatible(cached, ancestor_items, ancestor_sources)
+        {
+            return (
+                cached.estimate.clone(),
+                cached.used_items.clone(),
+                cached.used_sources.clone(),
+                false,
+            );
         }
         let candidates = self.catalog.acquisition_index.sources_for_item(
             item_id,
@@ -1799,102 +2316,368 @@ impl<'a> DagOptimizer<'a> {
             self.req.preview_locked,
         );
         ancestor_items.push(item_id.to_string());
-        let (chosen_id, est) = self.pick_best_candidate(
+        let (_, est, used_items, used_sources, hit_ext) = self.pick_best_candidate(
             item_id,
+            false,
             &candidates,
             false,
+            path_key,
             ancestor_items,
             ancestor_sources,
         );
         ancestor_items.pop();
-        if can_use_memo {
-            self.memo
-                .insert(item_id.to_string(), (chosen_id, est.clone()));
-        }
-        est
+        (est, used_items, used_sources, hit_ext)
     }
 
     fn best_unit_for_currency(
         &mut self,
         currency_id: &str,
+        path_key: Option<&str>,
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
-    ) -> UnitEstimate {
+    ) -> (UnitEstimate, Vec<String>, Vec<String>, bool) {
+        if !self.has_path_overrides
+            && let Some(cached) = self.curr_memo.get(currency_id)
+            && memo_compatible(cached, ancestor_items, ancestor_sources)
+        {
+            return (
+                cached.estimate.clone(),
+                cached.used_items.clone(),
+                cached.used_sources.clone(),
+                false,
+            );
+        }
         let candidates = self.catalog.acquisition_index.sources_for_currency(
             currency_id,
             &self.req.profile,
             self.req.preview_locked,
         );
         ancestor_items.push(currency_id.to_string());
-        let (_, est) = self.pick_best_candidate(
+        let (_, est, used_items, used_sources, hit_ext) = self.pick_best_candidate(
             currency_id,
+            true,
             &candidates,
             false,
+            path_key,
             ancestor_items,
             ancestor_sources,
         );
         ancestor_items.pop();
-        est
+        (est, used_items, used_sources, hit_ext)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_best_candidate(
         &mut self,
         item_id: &str,
+        is_currency: bool,
         candidates: &[CandidateSource],
         is_root: bool,
+        path_key: Option<&str>,
         ancestor_items: &mut Vec<String>,
         ancestor_sources: &mut Vec<String>,
-    ) -> (String, UnitEstimate) {
-        // Respect preferred_sources if non-cyclic
-        if let Some(pref_id) = self.req.profile.preferred_sources.get(item_id)
-            && let Some(cand) = candidates.iter().find(|c| &c.source_id == pref_id)
-            && !source_would_cycle(self.catalog, cand, ancestor_items, ancestor_sources)
-        {
-            let est = self.evaluate_candidate_unit(item_id, cand, ancestor_items, ancestor_sources);
-            return (cand.source_id.clone(), est);
+    ) -> (String, UnitEstimate, Vec<String>, Vec<String>, bool) {
+        let proper_anc_len = if ancestor_items.last().map(String::as_str) == Some(item_id) {
+            ancestor_items.len() - 1
+        } else {
+            ancestor_items.len()
+        };
+
+        // Fast-path O(1) lookup from unconstrained all-depth memo (including from expand_dag_node!)
+        if !is_root && !self.has_path_overrides {
+            let memo_map = if is_currency {
+                &self.curr_memo
+            } else {
+                &self.item_memo
+            };
+            if let Some(cached) = memo_map.get(item_id)
+                && memo_compatible(cached, &ancestor_items[..proper_anc_len], ancestor_sources)
+            {
+                return (
+                    cached.source_id.clone(),
+                    cached.estimate.clone(),
+                    cached.used_items.clone(),
+                    cached.used_sources.clone(),
+                    false,
+                );
+            }
         }
 
-        let repeatable: Vec<&CandidateSource> = candidates
-            .iter()
-            .filter(|c| {
-                is_repeatable_source(self.catalog, c)
-                    && !source_would_cycle(self.catalog, c, ancestor_items, ancestor_sources)
-            })
-            .collect();
+        let mut hit_external_cycle = false;
+
+        // Priority 1: Respect `req.node_overrides` source pin if non-cyclic
+        if let Some(ov_sid) = find_override(self.req, path_key.unwrap_or(item_id), item_id)
+            .and_then(|o| o.source_id.as_deref())
+            && let Some(cand) = candidates.iter().find(|c| c.source_id == ov_sid)
+        {
+            if !source_would_cycle(self.catalog, cand, ancestor_items, ancestor_sources) {
+                let (est, used_items, used_sources, sub_hit_ext) = self.evaluate_candidate_unit(
+                    item_id,
+                    cand,
+                    path_key,
+                    ancestor_items,
+                    ancestor_sources,
+                    proper_anc_len,
+                );
+                let any_ext = hit_external_cycle || sub_hit_ext;
+                if !is_root && !self.has_path_overrides && !any_ext {
+                    let entry = MemoUnitResult {
+                        source_id: cand.source_id.clone(),
+                        estimate: est.clone(),
+                        used_items: used_items.clone(),
+                        used_sources: used_sources.clone(),
+                    };
+                    if is_currency {
+                        self.curr_memo.insert(item_id.to_string(), entry);
+                    } else {
+                        self.item_memo.insert(item_id.to_string(), entry);
+                    }
+                }
+                return (
+                    cand.source_id.clone(),
+                    est,
+                    used_items,
+                    used_sources,
+                    any_ext,
+                );
+            } else if source_would_cycle(
+                self.catalog,
+                cand,
+                &ancestor_items[..proper_anc_len],
+                ancestor_sources,
+            ) {
+                hit_external_cycle = true;
+            }
+        }
+
+        // Priority 2: Respect preferred_sources if non-cyclic
+        if let Some(pref_id) = self.req.profile.preferred_sources.get(item_id)
+            && let Some(cand) = candidates.iter().find(|c| &c.source_id == pref_id)
+        {
+            if !source_would_cycle(self.catalog, cand, ancestor_items, ancestor_sources) {
+                let (est, used_items, used_sources, sub_hit_ext) = self.evaluate_candidate_unit(
+                    item_id,
+                    cand,
+                    path_key,
+                    ancestor_items,
+                    ancestor_sources,
+                    proper_anc_len,
+                );
+                let any_ext = hit_external_cycle || sub_hit_ext;
+                if !is_root && !self.has_path_overrides && !any_ext {
+                    let entry = MemoUnitResult {
+                        source_id: cand.source_id.clone(),
+                        estimate: est.clone(),
+                        used_items: used_items.clone(),
+                        used_sources: used_sources.clone(),
+                    };
+                    if is_currency {
+                        self.curr_memo.insert(item_id.to_string(), entry);
+                    } else {
+                        self.item_memo.insert(item_id.to_string(), entry);
+                    }
+                }
+                return (
+                    cand.source_id.clone(),
+                    est,
+                    used_items,
+                    used_sources,
+                    any_ext,
+                );
+            } else if source_would_cycle(
+                self.catalog,
+                cand,
+                &ancestor_items[..proper_anc_len],
+                ancestor_sources,
+            ) {
+                hit_external_cycle = true;
+            }
+        }
+
+        let mut repeatable: Vec<&CandidateSource> = Vec::new();
+        for c in candidates {
+            if !is_repeatable_source(self.catalog, c) {
+                continue;
+            }
+            if source_would_cycle(self.catalog, c, ancestor_items, ancestor_sources) {
+                if source_would_cycle(
+                    self.catalog,
+                    c,
+                    &ancestor_items[..proper_anc_len],
+                    ancestor_sources,
+                ) {
+                    hit_external_cycle = true;
+                }
+                continue;
+            }
+            repeatable.push(c);
+        }
 
         if repeatable.is_empty() {
+            let est = UnitEstimate {
+                net_gp: -item_opportunity_value_gp(self.catalog, item_id),
+                ..UnitEstimate::default()
+            };
+            let used_items = vec![item_id.to_string()];
+            let used_sources = vec!["bank_stock".to_string()];
+            if !is_root && !self.has_path_overrides && !hit_external_cycle {
+                let entry = MemoUnitResult {
+                    source_id: "bank_stock".to_string(),
+                    estimate: est.clone(),
+                    used_items: used_items.clone(),
+                    used_sources: used_sources.clone(),
+                };
+                if is_currency {
+                    self.curr_memo.insert(item_id.to_string(), entry);
+                } else {
+                    self.item_memo.insert(item_id.to_string(), entry);
+                }
+            }
             return (
                 "bank_stock".to_string(),
-                UnitEstimate {
-                    net_gp: -item_opportunity_value_gp(self.catalog, item_id),
-                    ..UnitEstimate::default()
-                },
+                est,
+                used_items,
+                used_sources,
+                hit_external_cycle,
             );
         }
 
-        let mut best: Option<(String, UnitEstimate, f64)> = None;
+        let mut best: Option<(MemoUnitResult, f64)> = None;
         for cand in repeatable {
-            let est = self.evaluate_candidate_unit(item_id, cand, ancestor_items, ancestor_sources);
+            let (est, used_items, used_sources, sub_hit_ext) = self.evaluate_candidate_unit(
+                item_id,
+                cand,
+                path_key,
+                ancestor_items,
+                ancestor_sources,
+                proper_anc_len,
+            );
+            if sub_hit_ext {
+                hit_external_cycle = true;
+            }
             if !est.active_hours.is_finite() || !est.passive_hours.is_finite() {
                 continue;
             }
             let score = self.score_unit(item_id, &est, is_root);
             let replace = match &best {
                 None => true,
-                Some((best_id, _, best_score)) => {
+                Some((best_entry, best_score)) => {
                     score > *best_score + 1e-9
-                        || ((score - *best_score).abs() <= 1e-9 && cand.source_id < *best_id)
+                        || ((score - *best_score).abs() <= 1e-9
+                            && cand.source_id < best_entry.source_id)
                 }
             };
             if replace {
-                best = Some((cand.source_id.clone(), est, score));
+                best = Some((
+                    MemoUnitResult {
+                        source_id: cand.source_id.clone(),
+                        estimate: est,
+                        used_items,
+                        used_sources,
+                    },
+                    score,
+                ));
             }
         }
 
-        match best {
-            Some((id, est, _)) => (id, est),
-            None => ("bank_stock".to_string(), UnitEstimate::default()),
+        let (chosen_id, est, used_items, used_sources) = match best {
+            Some((entry, _)) => (
+                entry.source_id,
+                entry.estimate,
+                entry.used_items,
+                entry.used_sources,
+            ),
+            None => (
+                "bank_stock".to_string(),
+                UnitEstimate::default(),
+                vec![item_id.to_string()],
+                vec!["bank_stock".to_string()],
+            ),
+        };
+        if !is_root && !self.has_path_overrides && !hit_external_cycle {
+            let entry = MemoUnitResult {
+                source_id: chosen_id.clone(),
+                estimate: est.clone(),
+                used_items: used_items.clone(),
+                used_sources: used_sources.clone(),
+            };
+            if is_currency {
+                self.curr_memo.insert(item_id.to_string(), entry);
+            } else {
+                self.item_memo.insert(item_id.to_string(), entry);
+            }
         }
+        (chosen_id, est, used_items, used_sources, hit_external_cycle)
+    }
+
+    /// Computes exact unit estimates over the finalized overridden DAG (`nodes`), honoring every
+    /// node's resolved `source_kind`, `loadout`, `override_cfg`, and child edges.
+    fn estimate_resolved_dag_unit(
+        &mut self,
+        nodes: &[ResolvedDagNode],
+        node_idx: usize,
+        visiting: &mut BTreeSet<usize>,
+    ) -> UnitEstimate {
+        if !visiting.insert(node_idx) {
+            return UnitEstimate::default();
+        }
+        let node = &nodes[node_idx];
+        let cache_ov_key = if self.req.node_overrides.contains_key(&node.node_path_key) {
+            node.node_path_key.clone()
+        } else if self.req.node_overrides.contains_key(&node.item_id) {
+            node.item_id.clone()
+        } else {
+            String::new()
+        };
+        let cache_key = (node.item_id.clone(), node.source_id.clone(), cache_ov_key);
+        let (mut est, item_deps, curr_deps) =
+            if let Some(hit) = self.standalone_cache.get(&cache_key) {
+                hit.clone()
+            } else {
+                let computed = estimate_source_unit_standalone(
+                    self.catalog,
+                    &self.req.profile,
+                    &node.loadout,
+                    &node.source_kind,
+                    &node.item_id,
+                    None,
+                    self.target_skill_id.as_deref(),
+                    &self.schedule,
+                    self.cache,
+                    node.override_cfg.as_ref(),
+                    self.req.effective_displace_global_buffs(),
+                );
+                self.standalone_cache.insert(cache_key, computed.clone());
+                computed
+            };
+        for (dep_id, qty) in item_deps {
+            if qty <= 0.0 {
+                continue;
+            }
+            if let Some(&child_idx) = node.child_for_item.get(&dep_id) {
+                let dep_est = self.estimate_resolved_dag_unit(nodes, child_idx, visiting);
+                est.active_hours += dep_est.active_hours * qty;
+                est.passive_hours = est.passive_hours.max(dep_est.passive_hours * qty);
+                est.net_gp += dep_est.net_gp * qty;
+                est.target_xp += dep_est.target_xp * qty;
+                est.total_xp += dep_est.total_xp * qty;
+            }
+        }
+        for (cid, qty) in curr_deps {
+            if qty <= 0.0 {
+                continue;
+            }
+            if let Some(&child_idx) = node.child_for_item.get(&cid) {
+                let dep_est = self.estimate_resolved_dag_unit(nodes, child_idx, visiting);
+                est.active_hours += dep_est.active_hours * qty;
+                est.passive_hours = est.passive_hours.max(dep_est.passive_hours * qty);
+                est.net_gp += dep_est.net_gp * qty;
+                est.target_xp += dep_est.target_xp * qty;
+                est.total_xp += dep_est.total_xp * qty;
+            }
+        }
+        visiting.remove(&node_idx);
+        est
     }
 }
 
@@ -1964,6 +2747,8 @@ fn infer_root_source_and_item(
                 catalog,
                 req,
                 item_id,
+                false,
+                Some(path_key.as_str()),
                 &candidates,
                 ov,
                 true,
@@ -1998,6 +2783,8 @@ fn infer_root_source_and_item(
                 catalog,
                 req,
                 currency_id,
+                true,
+                Some(currency_id.as_str()),
                 &candidates,
                 ov,
                 true,
@@ -2434,6 +3221,8 @@ fn select_source_for_node(
     catalog: &GameCatalog,
     req: &ChainRequest,
     item_id: &str,
+    is_currency: bool,
+    path_key: Option<&str>,
     candidates: &[CandidateSource],
     override_cfg: Option<&ChainNodeOverride>,
     is_root: bool,
@@ -2505,10 +3294,12 @@ fn select_source_for_node(
     }
 
     // Priority (c): Bottom-up memoized optimization over unlocked non-cyclic sources
-    let (best_sid, _) = optimizer.pick_best_candidate(
+    let (best_sid, _, _, _, _) = optimizer.pick_best_candidate(
         item_id,
+        is_currency,
         candidates,
         is_root,
+        path_key,
         ancestor_items,
         ancestor_sources,
     );
@@ -2557,20 +3348,27 @@ pub(crate) fn resolve_dag_plan(
     // `lambda = (output_gp + net_gp) / total_time` (and `target_xp / total_time`) iteratively
     // starting from `0.0` so overpriced shop options can never beat profitable farming, while
     // genuinely cheap time-saving shop options do win when they raise true net GP/hr.
+    let has_path_overrides = req.node_overrides.keys().any(|k| k.contains('/'));
     let mut optimizer = DagOptimizer {
         catalog,
         req,
         schedule: schedule.clone(),
         cache,
         target_skill_id: inferred_target_skill.clone(),
-        memo: HashMap::new(),
+        has_path_overrides,
+        item_memo: HashMap::new(),
+        curr_memo: HashMap::new(),
         standalone_cache: HashMap::new(),
         ref_gp_per_hr: 0.0,
         ref_xp_per_hr: 0.0,
     };
 
+    let mut memo_dirty = false;
     for _dinkelbach_iter in 0..3 {
-        optimizer.memo.clear();
+        if memo_dirty {
+            optimizer.clear_memo();
+            memo_dirty = false;
+        }
         let Ok((r_item, r_is_curr, r_cand, _, _, _)) =
             infer_root_source_and_item(catalog, req, &mut optimizer)
         else {
@@ -2578,7 +3376,14 @@ pub(crate) fn resolve_dag_plan(
         };
         let mut anc_i = vec![r_item.clone()];
         let mut anc_s = Vec::new();
-        let unit = optimizer.evaluate_candidate_unit(&r_item, &r_cand, &mut anc_i, &mut anc_s);
+        let (unit, _, _, _) = optimizer.evaluate_candidate_unit(
+            &r_item,
+            &r_cand,
+            Some(r_item.as_str()),
+            &mut anc_i,
+            &mut anc_s,
+            0,
+        );
         let t = denominator_hours(unit.active_hours, unit.passive_hours, req.denominator);
         if t <= 1e-6 {
             break;
@@ -2602,8 +3407,11 @@ pub(crate) fn resolve_dag_plan(
         }
         optimizer.ref_gp_per_hr = new_gp_rate;
         optimizer.ref_xp_per_hr = new_xp_rate;
+        memo_dirty = true;
     }
-    optimizer.memo.clear();
+    if memo_dirty {
+        optimizer.clear_memo();
+    }
 
     let (root_item_id, root_is_currency, root_cand, root_reason, root_cycle, root_cycle_note) =
         infer_root_source_and_item(catalog, req, &mut optimizer)?;
@@ -2613,7 +3421,11 @@ pub(crate) fn resolve_dag_plan(
         .clone()
         .or_else(|| root_cand.skill_id.clone())
         .or(inferred_target_skill);
-    optimizer.target_skill_id = target_skill_id.clone();
+    if optimizer.target_skill_id != target_skill_id {
+        optimizer.target_skill_id = target_skill_id.clone();
+        optimizer.clear_memo();
+        optimizer.standalone_cache.clear();
+    }
 
     let mut nodes: Vec<ResolvedDagNode> = Vec::new();
     let mut anc_items: Vec<String> = Vec::new();
@@ -2742,30 +3554,13 @@ pub(crate) fn resolve_dag_plan(
         }
     }
 
-    // Compute quick unit-time estimate for SteadyState sizing and TargetDuration seeding
+    // Compute exact unit-time estimate from the FINAL overridden DAG for SteadyState sizing and TargetDuration seeding
+    let mut visiting = BTreeSet::new();
+    let root_unit = optimizer.estimate_resolved_dag_unit(&nodes, root_idx, &mut visiting);
     let root_node = &nodes[root_idx];
-    let mut est_anc_items = vec![root_node.item_id.clone()];
-    let mut est_anc_sources = Vec::new();
-    let root_cand_stub = CandidateSource {
-        source_id: root_node.source_id.clone(),
-        kind: root_node.source_kind.clone(),
-        label: root_node.source_label.clone(),
-        skill_id: root_node.skill_id.clone(),
-        expected_quantity_per_action: None,
-        status: root_node.requirement_status.clone(),
-    };
-    let root_unit = optimizer.evaluate_candidate_unit(
-        &root_node.item_id,
-        &root_cand_stub,
-        &mut est_anc_items,
-        &mut est_anc_sources,
-    );
-    let steady_denom = if source_kind_to_passive_target(
-        &root_node.source_kind,
-        Some(&root_node.item_id),
-    )
-    .is_some()
-    {
+    let root_passive_target =
+        source_kind_to_passive_target(&root_node.source_kind, Some(&root_node.item_id));
+    let steady_denom = if root_passive_target.is_some() {
         RateDenominator::WallClockMax
     } else {
         req.denominator
@@ -2775,9 +3570,20 @@ pub(crate) fn resolve_dag_plan(
         root_unit.passive_hours,
         steady_denom,
     );
-    let steady_h = req.steady_state_hours.max(0.05);
-    let est_steady_root_qty = if est_unit_t > 1e-6 {
-        (steady_h / est_unit_t).round().clamp(1.0, 2_000.0) as u64
+    let lifecycle_h = root_passive_target
+        .as_ref()
+        .and_then(|pt| passive_lifecycle_probe_hours(catalog, pt));
+    let steady_h = req
+        .steady_state_hours
+        .max(0.05)
+        .max(lifecycle_h.unwrap_or(0.0));
+    let qty_cap = if lifecycle_h.is_some() {
+        20_000.0
+    } else {
+        2_000.0
+    };
+    let est_steady_root_qty = if est_unit_t > 1e-6 && est_unit_t < 1e8 {
+        (steady_h / est_unit_t).round().clamp(1.0, qty_cap) as u64
     } else {
         10
     };
@@ -2826,35 +3632,49 @@ fn expand_dag_node(
     let (cand, reason, cycle_detected, cycle_note) = if let Some(pre) = preselected {
         pre
     } else if ancestor_items.iter().any(|a| a == &item_id) {
-        // Ancestor cycle immediately broken (e.g. Herblore self-sustain potion crafting itself!)
-        let candidates = if is_currency {
-            catalog.acquisition_index.sources_for_currency(
-                &item_id,
-                &req.profile,
-                req.preview_locked,
+        // Ancestor cycle immediately broken (e.g. Herblore self-sustain potion crafting itself,
+        // or Combat enemy dropping its own SelfSustain food/consumable!)
+        if is_self_sustain_consumable {
+            (
+                bank_stock_fallback(),
+                SourceSelectionReason::CycleFallback,
+                true,
+                Some(format!(
+                    "Cycle detected on SelfSustain consumable `{item_id}`; broke cycle to bank stock"
+                )),
             )
         } else {
-            catalog
-                .acquisition_index
-                .sources_for_item(&item_id, &req.profile, req.preview_locked)
-        };
-        let non_cyclic = candidates
-            .iter()
-            .find(|c| {
-                is_repeatable_source(catalog, c)
-                    && !matches!(c.kind, SourceKind::Recipe { .. })
-                    && !source_would_cycle(catalog, c, ancestor_items, ancestor_sources)
-            })
-            .cloned()
-            .unwrap_or_else(bank_stock_fallback);
-        (
-            non_cyclic,
-            SourceSelectionReason::CycleFallback,
-            true,
-            Some(format!(
-                "Cycle detected: `{item_id}` already appears in active ancestor chain; broke cycle"
-            )),
-        )
+            let candidates = if is_currency {
+                catalog.acquisition_index.sources_for_currency(
+                    &item_id,
+                    &req.profile,
+                    req.preview_locked,
+                )
+            } else {
+                catalog.acquisition_index.sources_for_item(
+                    &item_id,
+                    &req.profile,
+                    req.preview_locked,
+                )
+            };
+            let non_cyclic = candidates
+                .iter()
+                .find(|c| {
+                    is_repeatable_source(catalog, c)
+                        && !matches!(c.kind, SourceKind::Recipe { .. })
+                        && !source_would_cycle(catalog, c, ancestor_items, ancestor_sources)
+                })
+                .cloned()
+                .unwrap_or_else(bank_stock_fallback);
+            (
+                non_cyclic,
+                SourceSelectionReason::CycleFallback,
+                true,
+                Some(format!(
+                    "Cycle detected: `{item_id}` already appears in active ancestor chain; broke cycle"
+                )),
+            )
+        }
     } else {
         let candidates = if is_currency {
             catalog.acquisition_index.sources_for_currency(
@@ -2872,6 +3692,8 @@ fn expand_dag_node(
             catalog,
             req,
             &item_id,
+            is_currency,
+            Some(path_key.as_str()),
             &candidates,
             ov.as_ref(),
             is_root,
@@ -2884,6 +3706,7 @@ fn expand_dag_node(
     };
 
     let loadout = effective_loadout_for_source(
+        catalog,
         &req.profile,
         &cand.kind,
         cand.skill_id.as_deref(),
@@ -2942,9 +3765,33 @@ fn expand_dag_node(
 
     // 1. Expand direct item & non-GP currency ingredients
     let costs = source_direct_costs(catalog, &cand.kind);
+    let blacklisted_ranch_treats: BTreeSet<&str> = match &cand.kind {
+        SourceKind::Passive {
+            skill_id,
+            recipe_id,
+        } if skill_id == "MelvorBase:Ranching" => catalog
+            .ranching_animals
+            .get(recipe_id)
+            .map(|a| {
+                a.treats
+                    .iter()
+                    .map(|t| t.item_id.as_str())
+                    .filter(|tid| {
+                        req.profile.ranching.blacklisted_treats.contains(*tid)
+                            && !a.eats.iter().any(|e| e.item_id == *tid)
+                            && !a.purchase_costs.items.iter().any(|p| p.item_id == *tid)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
     let mut seen_ing_items = BTreeSet::new();
     for ing in &costs.items {
-        if ing.quantity <= 0 || !seen_ing_items.insert(ing.item_id.clone()) {
+        if ing.quantity <= 0
+            || blacklisted_ranch_treats.contains(ing.item_id.as_str())
+            || !seen_ing_items.insert(ing.item_id.clone())
+        {
             continue;
         }
         let child_idx = expand_dag_node(
@@ -3190,7 +4037,9 @@ impl TrialStockLedger {
 }
 
 /// Converts a node's loadout so `SelfSustain` consumables behave as `Infinite` during the parent
-/// node's simulation (their replenishment time & cost come from their attached child DAG node).
+/// node's simulation (their replenishment time & cost come from their attached child DAG node),
+/// while honoring any explicit user `quantity_override` on `Deplete` slots (only defaulting from
+/// ledger `avail` when `quantity_override.is_none()`).
 fn prepare_sim_loadout(node: &ResolvedDagNode, ledger: &TrialStockLedger) -> SkillLoadout {
     let mut lo = node.loadout.clone();
     let patch = |slot: &mut Option<ConsumableSlotConfig>| {
@@ -3198,11 +4047,10 @@ fn prepare_sim_loadout(node: &ResolvedDagNode, ledger: &TrialStockLedger) -> Ski
             if cfg.depletion_mode == DepletionMode::SelfSustain {
                 cfg.depletion_mode = DepletionMode::Infinite;
                 cfg.quantity_override = None;
-            } else if cfg.depletion_mode == DepletionMode::Deplete {
-                let avail = ledger.available_item(&cfg.item_id);
-                if let Some(ov) = cfg.quantity_override {
-                    cfg.quantity_override = Some(ov.min(avail));
-                }
+            } else if cfg.depletion_mode == DepletionMode::Deplete
+                && cfg.quantity_override.is_none()
+            {
+                cfg.quantity_override = Some(ledger.available_item(&cfg.item_id));
             }
         }
     };
@@ -3215,11 +4063,8 @@ fn prepare_sim_loadout(node: &ResolvedDagNode, ledger: &TrialStockLedger) -> Ski
         if cfg.depletion_mode == DepletionMode::SelfSustain {
             cfg.depletion_mode = DepletionMode::Infinite;
             cfg.quantity_override = None;
-        } else if cfg.depletion_mode == DepletionMode::Deplete {
-            let avail = ledger.available_item(&cfg.item_id);
-            if let Some(ov) = cfg.quantity_override {
-                cfg.quantity_override = Some(ov.min(avail));
-            }
+        } else if cfg.depletion_mode == DepletionMode::Deplete && cfg.quantity_override.is_none() {
+            cfg.quantity_override = Some(ledger.available_item(&cfg.item_id));
         }
     }
     if lo.rune_depletion_mode == DepletionMode::SelfSustain {
@@ -3229,6 +4074,28 @@ fn prepare_sim_loadout(node: &ResolvedDagNode, ledger: &TrialStockLedger) -> Ski
         lo.prayer_depletion_mode = DepletionMode::Infinite;
     }
     lo
+}
+
+fn consumable_qty_override_for_item(loadout: &SkillLoadout, item_id: &str) -> Option<u64> {
+    for slot in [
+        &loadout.food,
+        &loadout.potion,
+        &loadout.bait,
+        &loadout.trap,
+        &loadout.ammo,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if slot.item_id == item_id && slot.quantity_override.is_some() {
+            return slot.quantity_override;
+        }
+    }
+    loadout
+        .extra_consumables
+        .values()
+        .find(|c| c.item_id == item_id && c.quantity_override.is_some())
+        .and_then(|c| c.quantity_override)
 }
 
 fn collect_subtree_items(plan: &ResolvedDagPlan, idx: usize, out: &mut BTreeSet<String>) {
@@ -3320,6 +4187,16 @@ fn roll_inclusive_range(min_q: i64, max_q: i64, rng: &mut Xoshiro256PlusPlus) ->
     lo + (rng.next_u64() % span)
 }
 
+fn supports_fixed_duration_leaf(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    node: &ResolvedDagNode,
+) -> bool {
+    source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id)).is_some()
+        || source_kind_to_passive_target(&node.source_kind, Some(&node.item_id)).is_some()
+        || source_kind_to_combat_target(catalog, profile, &node.source_kind).is_some()
+}
+
 /// Top-level trial dispatcher handling all 7 `CalcMode` variants cleanly.
 pub(crate) fn simulate_chain_trial(
     catalog: &GameCatalog,
@@ -3334,7 +4211,10 @@ pub(crate) fn simulate_chain_trial(
             let root = &plan.nodes[plan.root_idx];
             let is_passive_root =
                 source_kind_to_passive_target(&root.source_kind, Some(&root.item_id)).is_some();
-            if root.children.is_empty() && !is_passive_root {
+            if root.children.is_empty()
+                && !is_passive_root
+                && supports_fixed_duration_leaf(catalog, &plan.active_working_profile, root)
+            {
                 // Active leaf root: simulate directly for `steady_state_hours`!
                 run_fixed_duration_leaf_trial(
                     catalog,
@@ -3441,21 +4321,23 @@ fn run_fixed_duration_leaf_trial(
     let root = &plan.nodes[plan.root_idx];
     let prog = req.effective_progression_mode();
 
+    let mut passive_makespan = 0.0_f64;
     execute_leaf_duration_node(
         catalog,
         req,
         plan,
-        root,
+        root.idx,
         hours,
         prog,
         &mut ledger,
-        &mut samples[root.idx],
+        &mut samples,
+        &mut passive_makespan,
         cache,
         &mut rng,
         capture_stats,
     );
 
-    finalize_trial_sample(catalog, req, plan, samples, &ledger, 0.0)
+    finalize_trial_sample(catalog, req, plan, samples, &ledger, 0.0, passive_makespan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3463,15 +4345,17 @@ fn execute_leaf_duration_node(
     catalog: &GameCatalog,
     req: &ChainRequest,
     plan: &ResolvedDagPlan,
-    node: &ResolvedDagNode,
+    node_idx: usize,
     hours: f64,
     prog: ProgressionMode,
     ledger: &mut TrialStockLedger,
-    out_sample: &mut NodeTrialSample,
+    samples: &mut [NodeTrialSample],
+    passive_makespan: &mut f64,
     cache: Option<&MicroBracketCache>,
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
 ) {
+    let node = &plan.nodes[node_idx];
     let sim_loadout = prepare_sim_loadout(node, ledger);
     let trial_profile = ledger.apply_to_profile(&plan.active_working_profile);
 
@@ -3487,7 +4371,14 @@ fn execute_leaf_duration_node(
             ..SkillSimConfig::default()
         };
         let res = simulate_skill_trial(catalog, &trial_profile, &sim_loadout, &st, &cfg, rng);
-        record_skill_outcome(catalog, node, &res, ledger, out_sample, capture_stats);
+        record_skill_outcome(
+            catalog,
+            node,
+            &res,
+            ledger,
+            &mut samples[node_idx],
+            capture_stats,
+        );
     } else if let Some(pt) = source_kind_to_passive_target(&node.source_kind, Some(&node.item_id)) {
         let passive_profile = ledger.apply_to_profile(&req.profile);
         let mut demand = PassiveDemand {
@@ -3513,30 +4404,27 @@ fn execute_leaf_duration_node(
             req.effective_displace_global_buffs(),
         );
         let res = simulate_passive_trial(catalog, &passive_profile, &pplan, rng);
-        out_sample.passive_wall_hours = res.passive_wall_hours;
-        out_sample.active_hours = res.active_overhead_hours;
-        out_sample.passive_slots_allocated = pplan
+        *passive_makespan = passive_makespan.max(res.passive_wall_hours);
+        let slots_len = pplan
             .allocations
             .first()
             .map_or(0, |a| a.assigned_slots.len());
-        let prod = res.products.get(&node.item_id).copied().unwrap_or(0);
-        out_sample.qty_produced = prod as f64;
-        out_sample.qty_farmed = prod as f64;
-        out_sample.qty_demanded = prod as f64;
-        out_sample.actions_completed = res.harvests_completed.values().copied().sum::<u64>() as f64;
-        out_sample.direct_gp_cost = res.direct_gp_cost as f64;
-        for (sid, &xp) in &res.xp_by_skill {
-            *out_sample.xp_by_skill.entry(sid.clone()).or_insert(0.0) += xp;
-        }
-        for (bid, &q) in &res.byproducts {
-            if bid != &node.item_id {
-                ledger.deposit_byproduct(bid, q);
-                *out_sample
-                    .byproducts_produced
-                    .entry(bid.clone())
-                    .or_insert(0.0) += q as f64;
-            }
-        }
+        let alloc_infos = vec![(node_idx, 0u64, node.node_path_key.clone(), slots_len)];
+        apply_passive_batch_outcome(
+            catalog,
+            req,
+            plan,
+            &alloc_infos,
+            &res,
+            true,
+            prog,
+            ledger,
+            samples,
+            None,
+            cache,
+            rng,
+            capture_stats,
+        );
     } else if let Some(ct) =
         source_kind_to_combat_target(catalog, &trial_profile, &node.source_kind)
     {
@@ -3558,7 +4446,14 @@ fn execute_leaf_duration_node(
             &cfg,
             rng,
         );
-        record_combat_outcome(catalog, node, &res, ledger, out_sample, capture_stats);
+        record_combat_outcome(
+            catalog,
+            node,
+            &res,
+            ledger,
+            &mut samples[node_idx],
+            capture_stats,
+        );
     }
 }
 
@@ -3593,7 +4488,7 @@ fn run_target_qty_trial(
     );
 
     // Resolve all accumulated passive demands concurrently in ONE unified slot partition!
-    resolve_pending_passive_nodes(
+    let passive_makespan = resolve_pending_passive_nodes(
         catalog,
         req,
         plan,
@@ -3606,7 +4501,8 @@ fn run_target_qty_trial(
         capture_stats,
     );
 
-    // Estimate root direct input opportunity value (for step_only_gp_per_hr)
+    // Estimate root direct input opportunity value (for step_only_gp_per_hr), including both
+    // direct item ingredients AND root `SelfSustain` consumables.
     let root = &plan.nodes[plan.root_idx];
     let mut root_inputs_val = 0.0;
     for (item_id, &child_idx) in &root.child_for_item {
@@ -3615,8 +4511,26 @@ fn run_target_qty_trial(
             root_inputs_val += q * item_opportunity_value_gp(catalog, item_id);
         }
     }
+    for (cid, &child_idx) in &root.child_for_consumable {
+        if !plan.nodes[child_idx].is_currency {
+            let q = samples[plan.root_idx]
+                .consumables_consumed
+                .get(cid)
+                .copied()
+                .unwrap_or(samples[child_idx].qty_demanded);
+            root_inputs_val += q * item_opportunity_value_gp(catalog, cid);
+        }
+    }
 
-    finalize_trial_sample(catalog, req, plan, samples, &ledger, root_inputs_val)
+    finalize_trial_sample(
+        catalog,
+        req,
+        plan,
+        samples,
+        &ledger,
+        root_inputs_val,
+        passive_makespan,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3655,10 +4569,14 @@ fn execute_dag_node_demand(
         return;
     }
 
-    // 2. UseBankStock or Hybrid Bank-First draw SECOND
+    // 2. UseBankStock or Hybrid Bank-First draw SECOND (supports both items & non-GP currencies!)
     if matches!(node.source_kind, SourceKind::UseBankStock) {
         // Explicit UseBankStock: 0 farming time, full remaining qty deducted as banked opportunity cost
-        let _ = ledger.draw_item(&node.item_id, remaining);
+        if node.is_currency {
+            let _ = ledger.draw_currency(&node.item_id, remaining);
+        } else {
+            let _ = ledger.draw_item(&node.item_id, remaining);
+        }
         samples[node_idx].qty_from_bank += remaining as f64;
         samples[node_idx].qty_produced += remaining as f64;
         if !node.is_currency {
@@ -3668,14 +4586,23 @@ fn execute_dag_node_demand(
         return;
     }
 
-    if node.use_bank_first && !node.is_currency {
-        let drawn = ledger.draw_item(&node.item_id, remaining);
-        if drawn > 0 {
-            samples[node_idx].qty_from_bank += drawn as f64;
-            samples[node_idx].qty_produced += drawn as f64;
-            samples[node_idx].banked_gp_cost +=
-                drawn as f64 * item_opportunity_value_gp(catalog, &node.item_id);
-            remaining -= drawn;
+    if node.use_bank_first {
+        if node.is_currency && !is_gp_currency(&node.item_id) {
+            let drawn = ledger.draw_currency(&node.item_id, remaining);
+            if drawn > 0 {
+                samples[node_idx].qty_from_bank += drawn as f64;
+                samples[node_idx].qty_produced += drawn as f64;
+                remaining -= drawn;
+            }
+        } else if !node.is_currency {
+            let drawn = ledger.draw_item(&node.item_id, remaining);
+            if drawn > 0 {
+                samples[node_idx].qty_from_bank += drawn as f64;
+                samples[node_idx].qty_produced += drawn as f64;
+                samples[node_idx].banked_gp_cost +=
+                    drawn as f64 * item_opportunity_value_gp(catalog, &node.item_id);
+                remaining -= drawn;
+            }
         }
     }
     if remaining == 0 {
@@ -3699,7 +4626,7 @@ fn execute_dag_node_demand(
     let mut pre_executed_qty: BTreeMap<usize, u64> = BTreeMap::new();
     if node.shares_finite_stock_with_descendant && !node.children.is_empty() {
         let costs = source_direct_costs(catalog, &node.source_kind);
-        let (yield_per_action, preservation) = expected_yield_and_preservation(
+        let (yield_per_action, preservation, pct_ing_cost) = expected_yield_and_preservation(
             catalog,
             &plan.active_working_profile,
             &node.loadout,
@@ -3716,7 +4643,7 @@ fn execute_dag_node_demand(
             if child.is_self_sustain_consumable {
                 continue;
             }
-            let per_action = if child.is_currency {
+            let base_per_action = if child.is_currency {
                 costs
                     .currencies
                     .iter()
@@ -3731,8 +4658,11 @@ fn execute_dag_node_demand(
                     .map(|i| i.quantity.max(0) as u64)
                     .sum::<u64>()
             };
-            if per_action > 0 {
-                let est_child_qty = ((est_actions * per_action as f64) * net_ing_mult)
+            if base_per_action > 0 {
+                let mod_per_action = ((base_per_action as f64) * (1.0 + pct_ing_cost))
+                    .trunc()
+                    .max(1.0);
+                let est_child_qty = ((est_actions * mod_per_action) * net_ing_mult)
                     .ceil()
                     .max(1.0) as u64;
                 pre_executed_qty.insert(child_idx, est_child_qty);
@@ -3778,8 +4708,22 @@ fn execute_dag_node_demand(
                     .sum::<u64>()
                     .max(1);
                 let buys = remaining.div_ceil(per_buy);
+                let total_produced = buys.saturating_mul(per_buy);
                 samples[node_idx].actions_completed += buys as f64;
-                samples[node_idx].qty_produced += (buys * per_buy) as f64;
+                samples[node_idx].qty_produced += total_produced as f64;
+                if node.parent_idx.is_some() && !node.is_currency && total_produced > remaining {
+                    ledger.deposit_byproduct(&node.item_id, total_produced - remaining);
+                }
+                for sec in &sp.provides.items {
+                    if sec.item_id != node.item_id && sec.quantity > 0 {
+                        let sec_q = buys.saturating_mul(sec.quantity as u64);
+                        ledger.deposit_byproduct(&sec.item_id, sec_q);
+                        *samples[node_idx]
+                            .byproducts_produced
+                            .entry(sec.item_id.clone())
+                            .or_insert(0.0) += sec_q as f64;
+                    }
+                }
                 for c in &sp.costs.currencies {
                     let tot = buys.saturating_mul(c.quantity.max(0) as u64);
                     if is_gp_currency(&c.currency_id) {
@@ -3801,8 +4745,12 @@ fn execute_dag_node_demand(
             if let Some(up) = catalog.item_upgrades.get(recipe_id) {
                 let per = up.quantity_per_upgrade.max(1) as u64;
                 let ops = remaining.div_ceil(per);
+                let total_produced = ops.saturating_mul(per);
                 samples[node_idx].actions_completed += ops as f64;
-                samples[node_idx].qty_produced += (ops * per) as f64;
+                samples[node_idx].qty_produced += total_produced as f64;
+                if node.parent_idx.is_some() && !node.is_currency && total_produced > remaining {
+                    ledger.deposit_byproduct(&node.item_id, total_produced - remaining);
+                }
                 for c in &up.costs.currencies {
                     let tot = ops.saturating_mul(c.quantity.max(0) as u64);
                     if is_gp_currency(&c.currency_id) {
@@ -3875,65 +4823,143 @@ fn execute_dag_node_demand(
         _ => {
             let sim_loadout = prepare_sim_loadout(node, ledger);
             let trial_profile = ledger.apply_to_profile(&plan.active_working_profile);
+            let max_sim_duration_hours = match req.mode {
+                CalcMode::TargetQuantity(_)
+                | CalcMode::TargetLevel { .. }
+                | CalcMode::TargetXp { .. } => 10_000.0,
+                _ => 1_000.0,
+            };
 
             if let Some(st) =
                 source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id))
             {
-                let stop = if node.is_currency
-                    || matches!(
-                        st,
-                        SkillActionTarget::Agility { .. } | SkillActionTarget::Astrology { .. }
-                    ) {
-                    StopCondition::Actions(remaining)
+                let is_activity_root =
+                    !node.is_currency && !catalog.items.contains_key(&node.item_id);
+                let record_skill_batch =
+                    |res: &crate::skills::SkillTrialOutcome,
+                     batch_remaining: u64,
+                     cap_stats: bool,
+                     ledger: &mut TrialStockLedger,
+                     sample: &mut NodeTrialSample,
+                     item_child_demands: &mut BTreeMap<String, u64>,
+                     cons_child_demands: &mut BTreeMap<String, u64>| {
+                        record_skill_outcome(catalog, node, res, ledger, sample, cap_stats);
+                        let produced = res.total_produced(&node.item_id);
+                        if node.parent_idx.is_some()
+                            && !node.is_currency
+                            && produced > batch_remaining
+                        {
+                            ledger.deposit_byproduct(&node.item_id, produced - batch_remaining);
+                        }
+                        for (iid, &q) in &res.ingredients_consumed {
+                            *item_child_demands.entry(iid.clone()).or_insert(0) += q;
+                        }
+                        for (cid, &q) in &res.currency_spent {
+                            if !is_gp_currency(cid) {
+                                *item_child_demands.entry(cid.clone()).or_insert(0) += q;
+                            }
+                        }
+                        for (cid, &q) in &res.consumables_consumed {
+                            if node.self_sustain_items.contains(cid) {
+                                *cons_child_demands.entry(cid.clone()).or_insert(0) += q;
+                            }
+                        }
+                        if res.food_consumed > 0
+                            && let Some(f) = &node.loadout.food
+                            && node.self_sustain_items.contains(&f.item_id)
+                            && !res.consumables_consumed.contains_key(&f.item_id)
+                        {
+                            *cons_child_demands.entry(f.item_id.clone()).or_insert(0) +=
+                                res.food_consumed;
+                        }
+                    };
+
+                if node.is_currency {
+                    let mut gained_curr = 0u64;
+                    let mut est_per_act =
+                        expected_currency_per_action(catalog, &node.source_kind, &node.item_id)
+                            .max(1.0);
+                    let mut remaining_hours = max_sim_duration_hours;
+                    for iter in 0..24 {
+                        let need = remaining.saturating_sub(gained_curr);
+                        if need == 0 || remaining_hours <= 1e-6 {
+                            break;
+                        }
+                        let batch_actions = ((need as f64) / est_per_act).ceil().max(1.0) as u64;
+                        let batch_loadout = prepare_sim_loadout(node, ledger);
+                        let batch_profile = ledger.apply_to_profile(&plan.active_working_profile);
+                        let cfg = SkillSimConfig {
+                            stop_condition: StopCondition::Actions(batch_actions),
+                            progression_mode: prog,
+                            max_duration_hours: remaining_hours,
+                            enforce_ingredient_stock: false,
+                            stop_on_death: true,
+                            time_weather: req.time_weather.clone(),
+                            ignore_unlock_requirements: req.preview_locked,
+                            ..SkillSimConfig::default()
+                        };
+                        let res = simulate_skill_trial(
+                            catalog,
+                            &batch_profile,
+                            &batch_loadout,
+                            &st,
+                            &cfg,
+                            rng,
+                        );
+                        record_skill_batch(
+                            &res,
+                            need,
+                            capture_stats && iter == 0,
+                            ledger,
+                            &mut samples[node_idx],
+                            &mut item_child_demands,
+                            &mut cons_child_demands,
+                        );
+                        let batch_got =
+                            res.currency_gained.get(&node.item_id).copied().unwrap_or(0);
+                        gained_curr = gained_curr.saturating_add(batch_got);
+                        remaining_hours = (remaining_hours - res.elapsed_hours).max(0.0);
+                        if res.deaths > 0
+                            || res.actions_completed == 0
+                            || (batch_got == 0 && iter >= 2)
+                        {
+                            break;
+                        }
+                        if batch_got > 0 && res.actions_completed > 0 {
+                            est_per_act =
+                                (batch_got as f64 / res.actions_completed as f64).max(1e-6);
+                        }
+                    }
                 } else {
-                    StopCondition::TargetItemQty {
-                        item_id: node.item_id.clone(),
-                        quantity: remaining,
-                    }
-                };
-                let cfg = SkillSimConfig {
-                    stop_condition: stop,
-                    progression_mode: prog,
-                    max_duration_hours: 1_000.0,
-                    enforce_ingredient_stock: false,
-                    stop_on_death: true,
-                    time_weather: req.time_weather.clone(),
-                    ignore_unlock_requirements: req.preview_locked,
-                    ..SkillSimConfig::default()
-                };
-                let res =
-                    simulate_skill_trial(catalog, &trial_profile, &sim_loadout, &st, &cfg, rng);
-                record_skill_outcome(
-                    catalog,
-                    node,
-                    &res,
-                    ledger,
-                    &mut samples[node_idx],
-                    capture_stats,
-                );
-                let produced = res.total_produced(&node.item_id);
-                if node.parent_idx.is_some() && !node.is_currency && produced > remaining {
-                    ledger.deposit_byproduct(&node.item_id, produced - remaining);
-                }
-                for (iid, &q) in &res.ingredients_consumed {
-                    *item_child_demands.entry(iid.clone()).or_insert(0) += q;
-                }
-                for (cid, &q) in &res.currency_spent {
-                    if !is_gp_currency(cid) {
-                        *item_child_demands.entry(cid.clone()).or_insert(0) += q;
-                    }
-                }
-                for (cid, &q) in &res.consumables_consumed {
-                    if node.self_sustain_items.contains(cid) {
-                        *cons_child_demands.entry(cid.clone()).or_insert(0) += q;
-                    }
-                }
-                if res.food_consumed > 0
-                    && let Some(f) = &node.loadout.food
-                    && node.self_sustain_items.contains(&f.item_id)
-                    && !res.consumables_consumed.contains_key(&f.item_id)
-                {
-                    *cons_child_demands.entry(f.item_id.clone()).or_insert(0) += res.food_consumed;
+                    let stop = if is_activity_root {
+                        StopCondition::Actions(remaining)
+                    } else {
+                        StopCondition::TargetItemQty {
+                            item_id: node.item_id.clone(),
+                            quantity: remaining,
+                        }
+                    };
+                    let cfg = SkillSimConfig {
+                        stop_condition: stop,
+                        progression_mode: prog,
+                        max_duration_hours: max_sim_duration_hours,
+                        enforce_ingredient_stock: false,
+                        stop_on_death: true,
+                        time_weather: req.time_weather.clone(),
+                        ignore_unlock_requirements: req.preview_locked,
+                        ..SkillSimConfig::default()
+                    };
+                    let res =
+                        simulate_skill_trial(catalog, &trial_profile, &sim_loadout, &st, &cfg, rng);
+                    record_skill_batch(
+                        &res,
+                        remaining,
+                        capture_stats,
+                        ledger,
+                        &mut samples[node_idx],
+                        &mut item_child_demands,
+                        &mut cons_child_demands,
+                    );
                 }
             } else if let Some(ct) =
                 source_kind_to_combat_target(catalog, &trial_profile, &node.source_kind)
@@ -3941,13 +4967,14 @@ fn execute_dag_node_demand(
                 let cfg = CombatSimConfig {
                     progression_mode: prog,
                     stop_on_death: true,
-                    max_duration_hours: 1_000.0,
+                    max_duration_hours: max_sim_duration_hours,
                     time_weather: req.time_weather.clone(),
                     ignore_unlock_requirements: req.preview_locked,
                     ..CombatSimConfig::default()
                 };
                 if let CombatTarget::SlayerMaster(mid) = &ct
                     && node.is_currency
+                    && node.item_id == "MelvorBase:SlayerCoins"
                 {
                     let mut slayer_profile = trial_profile.clone();
                     slayer_profile
@@ -4058,78 +5085,148 @@ fn execute_dag_node_demand(
                         ));
                     }
                 } else {
-                    let stop = if node.is_currency
-                        || node.item_id
+                    let record_combat_batch =
+                        |res: &crate::combat::CombatTrialOutcome,
+                         batch_remaining: u64,
+                         cap_stats: bool,
+                         ledger: &mut TrialStockLedger,
+                         sample: &mut NodeTrialSample,
+                         cons_child_demands: &mut BTreeMap<String, u64>| {
+                            record_combat_outcome(catalog, node, res, ledger, sample, cap_stats);
+                            let looted = res.items_looted.get(&node.item_id).copied().unwrap_or(0);
+                            if node.parent_idx.is_some()
+                                && !node.is_currency
+                                && looted > batch_remaining
+                            {
+                                ledger.deposit_byproduct(&node.item_id, looted - batch_remaining);
+                            }
+                            if res.food_consumed > 0
+                                && let Some(f) = &node.loadout.food
+                                && node.self_sustain_items.contains(&f.item_id)
+                            {
+                                *cons_child_demands.entry(f.item_id.clone()).or_insert(0) +=
+                                    res.food_consumed;
+                            }
+                            if res.ammo_consumed > 0
+                                && let Some(a) = &node.loadout.ammo
+                                && node.self_sustain_items.contains(&a.item_id)
+                            {
+                                *cons_child_demands.entry(a.item_id.clone()).or_insert(0) +=
+                                    res.ammo_consumed;
+                            }
+                            for (rid, &q) in &res.runes_consumed {
+                                if node.self_sustain_items.contains(rid) {
+                                    *cons_child_demands.entry(rid.clone()).or_insert(0) += q;
+                                }
+                            }
+                            for (cid, &q) in &res.consumables_consumed {
+                                if node.self_sustain_items.contains(cid) {
+                                    *cons_child_demands.entry(cid.clone()).or_insert(0) += q;
+                                }
+                            }
+                            if res.prayer_points_consumed > 0
+                                && node.self_sustain_items.contains("MelvorBase:PrayerPoints")
+                            {
+                                *cons_child_demands
+                                    .entry("MelvorBase:PrayerPoints".to_string())
+                                    .or_insert(0) += res.prayer_points_consumed;
+                            }
+                        };
+
+                    if node.is_currency {
+                        let mut gained_curr = 0u64;
+                        let mut est_per_kill =
+                            expected_currency_per_action(catalog, &node.source_kind, &node.item_id)
+                                .max(1.0);
+                        let mut remaining_hours = cfg.max_duration_hours;
+                        for iter in 0..24 {
+                            let need = remaining.saturating_sub(gained_curr);
+                            if need == 0 || remaining_hours <= 1e-6 {
+                                break;
+                            }
+                            let batch_units = ((need as f64) / est_per_kill).ceil().max(1.0) as u64;
+                            let batch_stop = match &ct {
+                                CombatTarget::Dungeon(_) => {
+                                    CombatStopCondition::DungeonClears(batch_units)
+                                }
+                                _ => CombatStopCondition::Kills(batch_units),
+                            };
+                            let batch_loadout = prepare_sim_loadout(node, ledger);
+                            let batch_profile =
+                                ledger.apply_to_profile(&plan.active_working_profile);
+                            let mut batch_cfg = cfg.clone();
+                            batch_cfg.max_duration_hours = remaining_hours;
+                            let res = simulate_combat_trial_with_config(
+                                catalog,
+                                &batch_profile,
+                                &batch_loadout,
+                                &ct,
+                                batch_stop,
+                                cache,
+                                &batch_cfg,
+                                rng,
+                            );
+                            record_combat_batch(
+                                &res,
+                                need,
+                                capture_stats && iter == 0,
+                                ledger,
+                                &mut samples[node_idx],
+                                &mut cons_child_demands,
+                            );
+                            let batch_got =
+                                res.currency_looted.get(&node.item_id).copied().unwrap_or(0);
+                            gained_curr = gained_curr.saturating_add(batch_got);
+                            remaining_hours = (remaining_hours - res.elapsed_hours).max(0.0);
+                            let batch_done = match &ct {
+                                CombatTarget::Dungeon(_) => res.dungeon_clears,
+                                _ => res.kills,
+                            };
+                            if res.deaths > 0 || batch_done == 0 || (batch_got == 0 && iter >= 2) {
+                                break;
+                            }
+                            if batch_got > 0 && batch_done > 0 {
+                                est_per_kill = (batch_got as f64 / batch_done as f64).max(1e-6);
+                            }
+                        }
+                    } else {
+                        let stop = if node.item_id
                             == *match &ct {
                                 CombatTarget::Enemy(id)
                                 | CombatTarget::EnemyInArea { enemy_id: id, .. } => id,
                                 CombatTarget::Dungeon(id) => id,
                                 CombatTarget::SlayerMaster(id) => id,
                             } {
-                        match &ct {
-                            CombatTarget::Dungeon(_) => {
-                                CombatStopCondition::DungeonClears(remaining)
+                            match &ct {
+                                CombatTarget::Dungeon(_) => {
+                                    CombatStopCondition::DungeonClears(remaining)
+                                }
+                                _ => CombatStopCondition::Kills(remaining),
                             }
-                            _ => CombatStopCondition::Kills(remaining),
-                        }
-                    } else {
-                        CombatStopCondition::TargetItemQty {
-                            item_id: node.item_id.clone(),
-                            quantity: remaining,
-                        }
-                    };
-                    let res = simulate_combat_trial_with_config(
-                        catalog,
-                        &trial_profile,
-                        &sim_loadout,
-                        &ct,
-                        stop,
-                        cache,
-                        &cfg,
-                        rng,
-                    );
-                    record_combat_outcome(
-                        catalog,
-                        node,
-                        &res,
-                        ledger,
-                        &mut samples[node_idx],
-                        capture_stats,
-                    );
-                    let looted = res.items_looted.get(&node.item_id).copied().unwrap_or(0);
-                    if node.parent_idx.is_some() && !node.is_currency && looted > remaining {
-                        ledger.deposit_byproduct(&node.item_id, looted - remaining);
-                    }
-                    if res.food_consumed > 0
-                        && let Some(f) = &node.loadout.food
-                        && node.self_sustain_items.contains(&f.item_id)
-                    {
-                        *cons_child_demands.entry(f.item_id.clone()).or_insert(0) +=
-                            res.food_consumed;
-                    }
-                    if res.ammo_consumed > 0
-                        && let Some(a) = &node.loadout.ammo
-                        && node.self_sustain_items.contains(&a.item_id)
-                    {
-                        *cons_child_demands.entry(a.item_id.clone()).or_insert(0) +=
-                            res.ammo_consumed;
-                    }
-                    for (rid, &q) in &res.runes_consumed {
-                        if node.self_sustain_items.contains(rid) {
-                            *cons_child_demands.entry(rid.clone()).or_insert(0) += q;
-                        }
-                    }
-                    for (cid, &q) in &res.consumables_consumed {
-                        if node.self_sustain_items.contains(cid) {
-                            *cons_child_demands.entry(cid.clone()).or_insert(0) += q;
-                        }
-                    }
-                    if res.prayer_points_consumed > 0
-                        && node.self_sustain_items.contains("MelvorBase:PrayerPoints")
-                    {
-                        *cons_child_demands
-                            .entry("MelvorBase:PrayerPoints".to_string())
-                            .or_insert(0) += res.prayer_points_consumed;
+                        } else {
+                            CombatStopCondition::TargetItemQty {
+                                item_id: node.item_id.clone(),
+                                quantity: remaining,
+                            }
+                        };
+                        let res = simulate_combat_trial_with_config(
+                            catalog,
+                            &trial_profile,
+                            &sim_loadout,
+                            &ct,
+                            stop,
+                            cache,
+                            &cfg,
+                            rng,
+                        );
+                        record_combat_batch(
+                            &res,
+                            remaining,
+                            capture_stats,
+                            ledger,
+                            &mut samples[node_idx],
+                            &mut cons_child_demands,
+                        );
                     }
                 }
             }
@@ -4147,6 +5244,9 @@ fn execute_dag_node_demand(
             } else {
                 let actual = item_child_demands.get(&child.item_id).copied().unwrap_or(0);
                 let already = pre_executed_qty.get(&child_idx).copied().unwrap_or(0);
+                if already > actual && !child.is_currency {
+                    ledger.deposit_byproduct(&child.item_id, already - actual);
+                }
                 actual.saturating_sub(already)
             };
             if demand > 0 {
@@ -4169,70 +5269,204 @@ fn execute_dag_node_demand(
     }
 }
 
-/// Estimates `(expected_primary_output_per_action, preservation_chance)` for pre-executing
-/// upstream ingredients when a parent shares finite stock with a descendant.
+/// Estimates `(expected_primary_output_per_action, effective_preservation_chance, percent_ingredient_cost)`
+/// for pre-executing upstream ingredients when a parent shares finite stock with a descendant.
 fn expected_yield_and_preservation(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
     kind: &SourceKind,
     item_id: &str,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     match kind {
         SourceKind::Recipe {
             skill_id,
             recipe_id,
         } => {
-            let (base_qty, stats_type) = match skill_id.as_str() {
-                "MelvorBase:Cooking" => (
-                    catalog
-                        .cooking_recipes
-                        .get(recipe_id)
-                        .and_then(|r| r.products.iter().find(|p| p.item_id == item_id))
-                        .map_or(1.0, |p| (p.quantity.max(1) as f64) * p.chance.max(0.01)),
-                    "MelvorBase:CookingAction",
-                ),
-                "MelvorBase:Herblore" => (
-                    catalog
-                        .herblore_recipes
-                        .get(recipe_id)
-                        .and_then(|r| r.products.iter().find(|p| p.item_id == item_id))
-                        .map_or(1.0, |p| (p.quantity.max(1) as f64) * p.chance.max(0.01)),
-                    "MelvorBase:HerbloreAction",
-                ),
-                "MelvorBase:Firemaking" => (
-                    catalog
-                        .firemaking_recipes
-                        .get(recipe_id)
-                        .and_then(|r| r.products.iter().find(|p| p.item_id == item_id))
-                        .map_or(1.0, |p| (p.quantity.max(1) as f64) * p.chance.max(0.01)),
-                    "MelvorBase:FiremakingAction",
-                ),
-                "MelvorBase:ItemUpgrade" => {
-                    let q = catalog
-                        .item_upgrades
-                        .get(recipe_id)
-                        .map_or(1.0, |u| u.quantity_per_upgrade.max(1) as f64);
-                    return (q, 0.0);
+            if skill_id == "MelvorBase:ItemUpgrade" {
+                let q = catalog
+                    .item_upgrades
+                    .get(recipe_id)
+                    .map_or(1.0, |u| u.quantity_per_upgrade.max(1) as f64);
+                return (q, 0.0, 0.0);
+            }
+            let mut ctx = ModifierContext::for_skill(skill_id)
+                .with_recipe(recipe_id)
+                .with_time_weather(profile.time_weather.clone());
+            populate_profile_bonus_events(&mut ctx, profile, Some(skill_id));
+
+            match skill_id.as_str() {
+                "MelvorBase:Cooking" => {
+                    let Some(r) = catalog.cooking_recipes.get(recipe_id) else {
+                        return (1.0, 0.0, 0.0);
+                    };
+                    if let Some(cat) = &r.category {
+                        ctx = ctx.with_category(cat);
+                    }
+                    ctx.subcategory_id = r.subcategory.clone();
+                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let cooking_level = f64::from(profile.skill_level("MelvorBase:Cooking").max(1));
+                    let prof = (cooking_level
+                        + stats.component_value("MelvorBase:CookingAction", "FlatProficiency"))
+                    .max(0.0);
+                    let diff = (r.difficulty
+                        + stats.component_value("MelvorBase:CookingAction", "FlatDifficulty"))
+                    .max(0.0);
+                    let success = ((69.0 + prof) / (69.0 + diff)).clamp(0.01, 1.0);
+                    let item_ctx = ctx.clone().with_item(item_id);
+                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let base_prod =
+                        r.products
+                            .iter()
+                            .find(|p| p.item_id == item_id)
+                            .map_or((1.0, 1.0), |p| {
+                                let flat = item_stats.component_value(
+                                    "MelvorBase:CookingAction",
+                                    "FlatProductQuantity",
+                                );
+                                let pct = item_stats.component_value(
+                                    "MelvorBase:CookingAction",
+                                    "PercentProductQuantity",
+                                );
+                                let qty = combine_group_a(p.quantity as f64, flat, pct)
+                                    .max(1.0)
+                                    .trunc();
+                                (qty, p.chance.max(0.01))
+                            });
+                    let doubling = stats
+                        .component_value("MelvorBase:CookingAction", "DoublingChance")
+                        .clamp(0.0, 1.0);
+                    let pres = stats
+                        .component_value("MelvorBase:CookingAction", "PreservationChance")
+                        .clamp(0.0, 0.95);
+                    let pres_fail = stats
+                        .component_value("MelvorBase:CookingAction", "PreservationChanceOnFail")
+                        .clamp(0.0, 0.95);
+                    let eff_pres =
+                        (pres + (1.0 - pres) * (1.0 - success) * pres_fail).clamp(0.0, 0.95);
+                    let pct_cost =
+                        stats.component_value("MelvorBase:CookingAction", "PercentIngredientCost");
+                    (
+                        base_prod.0 * base_prod.1 * success * (1.0 + doubling),
+                        eff_pres,
+                        pct_cost,
+                    )
                 }
-                _ => (
-                    catalog
-                        .artisan_recipes
-                        .get(recipe_id)
-                        .and_then(|r| r.products.iter().find(|p| p.item_id == item_id))
-                        .map_or(1.0, |p| (p.quantity.max(1) as f64) * p.chance.max(0.01)),
-                    "MelvorBase:ArtisanAction",
-                ),
-            };
-            let ctx = ModifierContext::for_skill(skill_id).with_recipe(recipe_id);
-            let stats = aggregate_stats(catalog, profile, loadout, &ctx);
-            let doubling = stats
-                .component_value(stats_type, "DoublingChance")
-                .clamp(0.0, 1.0);
-            let pres = stats
-                .component_value(stats_type, "PreservationChance")
-                .clamp(0.0, 0.95);
-            (base_qty * (1.0 + doubling), pres)
+                "MelvorBase:Herblore" => {
+                    let Some(r) = catalog.herblore_recipes.get(recipe_id) else {
+                        return (1.0, 0.0, 0.0);
+                    };
+                    if let Some(cat) = &r.category {
+                        ctx = ctx.with_category(cat);
+                    }
+                    ctx.subcategory_id = r.subcategory.clone();
+                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let flat =
+                        stats.component_value("MelvorBase:HerbloreAction", "FlatProductQuantity");
+                    let pct = stats
+                        .component_value("MelvorBase:HerbloreAction", "PercentProductQuantity");
+                    let base_qty =
+                        r.products
+                            .iter()
+                            .find(|p| p.item_id == item_id)
+                            .map_or(1.0, |p| {
+                                combine_group_a(p.quantity as f64, flat, pct)
+                                    .max(1.0)
+                                    .trunc()
+                                    * p.chance.max(0.01)
+                            });
+                    let doubling = stats
+                        .component_value("MelvorBase:HerbloreAction", "DoublingChance")
+                        .clamp(0.0, 1.0);
+                    let pres = stats
+                        .component_value("MelvorBase:HerbloreAction", "PreservationChance")
+                        .clamp(0.0, 0.95);
+                    let pct_cost =
+                        stats.component_value("MelvorBase:HerbloreAction", "PercentIngredientCost");
+                    (base_qty * (1.0 + doubling), pres, pct_cost)
+                }
+                "MelvorBase:Firemaking" => {
+                    let Some(r) = catalog.firemaking_recipes.get(recipe_id) else {
+                        return (1.0, 0.0, 0.0);
+                    };
+                    if let Some(cat) = &r.category {
+                        ctx = ctx.with_category(cat);
+                    }
+                    ctx.subcategory_id = r.subcategory.clone();
+                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let item_ctx = ctx.clone().with_item(item_id);
+                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let base_qty =
+                        r.products
+                            .iter()
+                            .find(|p| p.item_id == item_id)
+                            .map_or(1.0, |p| {
+                                let flat_c = item_stats.component_value(
+                                    "MelvorBase:FiremakingAction",
+                                    "FlatProductChance",
+                                );
+                                let inc_c = item_stats.component_value(
+                                    "MelvorBase:FiremakingAction",
+                                    "IncreasedProductChance",
+                                );
+                                let flat_q = item_stats.component_value(
+                                    "MelvorBase:FiremakingAction",
+                                    "FlatProductQuantity",
+                                );
+                                let chance = combine_group_c(p.chance, flat_c, inc_c).max(0.01);
+                                let qty = (p.quantity as f64 + flat_q.trunc()).max(1.0);
+                                qty * chance
+                            });
+                    let doubling = stats
+                        .component_value("MelvorBase:FiremakingAction", "DoublingChance")
+                        .clamp(0.0, 1.0);
+                    let pres = stats
+                        .component_value("MelvorBase:FiremakingAction", "PreservationChance")
+                        .clamp(0.0, 0.95);
+                    let pct_cost = stats
+                        .component_value("MelvorBase:FiremakingAction", "PercentIngredientCost");
+                    (base_qty * (1.0 + doubling), pres, pct_cost)
+                }
+                _ => {
+                    let Some(r) = catalog.artisan_recipes.get(recipe_id) else {
+                        return (1.0, 0.0, 0.0);
+                    };
+                    if let Some(cat) = &r.category {
+                        ctx = ctx.with_category(cat);
+                    }
+                    ctx.subcategory_id = r.subcategory.clone();
+                    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+                    let item_ctx = ctx.clone().with_item(item_id);
+                    let item_stats = aggregate_stats(catalog, profile, loadout, &item_ctx);
+                    let base_qty =
+                        r.products
+                            .iter()
+                            .find(|p| p.item_id == item_id)
+                            .map_or(1.0, |p| {
+                                let flat = item_stats.component_value(
+                                    "MelvorBase:ArtisanAction",
+                                    "FlatProductQuantity",
+                                );
+                                let pct = item_stats.component_value(
+                                    "MelvorBase:ArtisanAction",
+                                    "PercentProductQuantity",
+                                );
+                                combine_group_a(p.quantity as f64, flat, pct)
+                                    .trunc()
+                                    .max(1.0)
+                                    * p.chance.max(0.01)
+                            });
+                    let doubling = stats
+                        .component_value("MelvorBase:ArtisanAction", "DoublingChance")
+                        .clamp(0.0, 1.0);
+                    let pres = stats
+                        .component_value("MelvorBase:ArtisanAction", "PreservationChance")
+                        .clamp(0.0, 0.95);
+                    let pct_cost =
+                        stats.component_value("MelvorBase:ArtisanAction", "PercentIngredientCost");
+                    (base_qty * (1.0 + doubling), pres, pct_cost)
+                }
+            }
         }
         SourceKind::ShopPurchase { purchase_id } => {
             let per = catalog.shop_purchases.get(purchase_id).map_or(1.0, |sp| {
@@ -4244,9 +5478,414 @@ fn expected_yield_and_preservation(
                     .sum::<f64>()
                     .max(1.0)
             });
-            (per, 0.0)
+            (per, 0.0, 0.0)
         }
-        _ => (1.0, 0.0),
+        _ => (1.0, 0.0, 0.0),
+    }
+}
+
+fn passive_slot_clock_key(slot: &PassiveSlotRef) -> String {
+    match slot {
+        PassiveSlotRef::FarmingPlot { plot_id, .. } => format!("farm_plot:{plot_id}"),
+        PassiveSlotRef::GrainMill { mill_id } => format!("grain_mill:{mill_id}"),
+        PassiveSlotRef::RanchingEnclosure { land_id, .. } => format!("ranch_land:{land_id}"),
+    }
+}
+
+/// Shared passive batch accounting helper used by BOTH `resolve_pending_passive_nodes` and
+/// `execute_leaf_duration_node` so products, byproducts, XP, direct GP, automation items, compost,
+/// toolbelt/potion consumables (including `SelfSustain` child dispatching & `Deplete` ledger draws),
+/// and unchilded ingredients (treats/enclosure repairs) are accounted identically.
+#[allow(clippy::too_many_arguments)]
+fn apply_passive_batch_outcome(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    plan: &ResolvedDagPlan,
+    alloc_infos: &[(usize, u64, String, usize)],
+    res: &PassiveTrialOutcome,
+    is_duration_leaf: bool,
+    prog: ProgressionMode,
+    ledger: &mut TrialStockLedger,
+    samples: &mut [NodeTrialSample],
+    mut pending_opt: Option<&mut Vec<(usize, u64)>>,
+    cache: Option<&MicroBracketCache>,
+    rng: &mut Xoshiro256PlusPlus,
+    capture_stats: bool,
+) {
+    if alloc_infos.is_empty() {
+        return;
+    }
+
+    let total_demands = alloc_infos.len() as f64;
+
+    // Pre-compute batch-level totals per item_id (products) and per skill_id (XP)
+    let mut total_demanded_by_item: BTreeMap<String, u64> = BTreeMap::new();
+    let mut has_non_root_for_item: BTreeMap<String, bool> = BTreeMap::new();
+    let mut skill_alloc_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut farming_alloc_indices: Vec<usize> = Vec::new();
+    let mut ranching_alloc_indices: Vec<usize> = Vec::new();
+
+    for &(nidx, demanded_qty, _, _) in alloc_infos {
+        let node = &plan.nodes[nidx];
+        *total_demanded_by_item
+            .entry(node.item_id.clone())
+            .or_insert(0) += demanded_qty;
+        if node.parent_idx.is_some() {
+            has_non_root_for_item.insert(node.item_id.clone(), true);
+        }
+        if let Some(sid) = &node.skill_id {
+            *skill_alloc_counts.entry(sid.clone()).or_insert(0) += 1;
+            if sid == "MelvorBase:Farming" {
+                farming_alloc_indices.push(nidx);
+            } else if sid == "MelvorBase:Ranching" {
+                ranching_alloc_indices.push(nidx);
+            }
+        }
+    }
+
+    // 1. Deposit batch-level `res.byproducts` ONCE per batch (never per-allocation!)
+    for (bid, &q) in &res.byproducts {
+        if q == 0 {
+            continue;
+        }
+        ledger.deposit_byproduct(bid, q);
+        let matching_nodes: Vec<usize> = alloc_infos
+            .iter()
+            .map(|&(nidx, _, _, _)| nidx)
+            .filter(|&nidx| plan.nodes[nidx].potential_byproducts.contains(bid))
+            .collect();
+        let recipients: Vec<usize> = if !matching_nodes.is_empty() {
+            matching_nodes
+        } else {
+            alloc_infos.iter().map(|&(nidx, _, _, _)| nidx).collect()
+        };
+        let share = q as f64 / recipients.len().max(1) as f64;
+        for nidx in recipients {
+            *samples[nidx]
+                .byproducts_produced
+                .entry(bid.clone())
+                .or_insert(0.0) += share;
+        }
+    }
+
+    // 2. Deposit net primary product surplus ONCE per unique item_id against TOTAL batch demand
+    //    (NEVER fabricate phantom products via `.unwrap_or(total_demanded)`!)
+    if !is_duration_leaf {
+        for (item_id, &total_demanded) in &total_demanded_by_item {
+            let batch_prod = res.products.get(item_id).copied().unwrap_or(0);
+            if batch_prod > total_demanded
+                && has_non_root_for_item.get(item_id).copied().unwrap_or(false)
+            {
+                ledger.deposit_byproduct(item_id, batch_prod - total_demanded);
+            }
+        }
+    }
+
+    // 3. Attribute per-allocation wall hours, slots, harvests, proportional products, skill-scoped XP, and direct GP
+    for &(nidx, demanded_qty, ref demand_id, slots_len) in alloc_infos {
+        let node = &plan.nodes[nidx];
+        let wall_h = res
+            .demand_wall_hours
+            .get(demand_id)
+            .copied()
+            .unwrap_or(res.passive_wall_hours);
+        samples[nidx].passive_wall_hours = samples[nidx].passive_wall_hours.max(wall_h);
+        samples[nidx].passive_slots_allocated = slots_len;
+        samples[nidx].active_hours += res.active_overhead_hours / total_demands;
+        samples[nidx].actions_completed +=
+            res.harvests_completed.get(demand_id).copied().unwrap_or(0) as f64;
+
+        if is_duration_leaf {
+            let prod = res.products.get(&node.item_id).copied().unwrap_or(0);
+            samples[nidx].qty_produced += prod as f64;
+            samples[nidx].qty_farmed += prod as f64;
+            samples[nidx].qty_demanded += prod as f64;
+        } else {
+            let total_item_dem = total_demanded_by_item
+                .get(&node.item_id)
+                .copied()
+                .unwrap_or(demanded_qty)
+                .max(1);
+            let batch_prod = res.products.get(&node.item_id).copied().unwrap_or(0);
+            let node_prod = (batch_prod as f64) * (demanded_qty as f64 / total_item_dem as f64);
+            samples[nidx].qty_farmed += demanded_qty as f64;
+            samples[nidx].qty_produced += node_prod;
+        }
+
+        samples[nidx].direct_gp_cost += res.direct_gp_cost as f64 / total_demands;
+
+        // Divide each skill's XP strictly by the count of allocations belonging to THAT skill!
+        for (sid, &xp) in &res.xp_by_skill {
+            let matching_cnt = skill_alloc_counts.get(sid).copied().unwrap_or(0);
+            if matching_cnt > 0 && node.skill_id.as_deref() == Some(sid.as_str()) {
+                *samples[nidx].xp_by_skill.entry(sid.clone()).or_insert(0.0) +=
+                    xp / matching_cnt as f64;
+            } else if matching_cnt == 0 {
+                *samples[nidx].xp_by_skill.entry(sid.clone()).or_insert(0.0) += xp / total_demands;
+            }
+        }
+    }
+
+    // Collect `SelfSustain` consumable child dispatches cleanly (exact integer conservation)
+    let mut consumable_child_orders: BTreeMap<usize, u64> = BTreeMap::new();
+
+    // 4. Charge Farming automation & compost items cleanly across Farming allocations
+    let farm_recipients: Vec<usize> = if !farming_alloc_indices.is_empty() {
+        farming_alloc_indices.clone()
+    } else {
+        alloc_infos.iter().map(|&(nidx, _, _, _)| nidx).collect()
+    };
+    let farm_cnt = farm_recipients.len().max(1);
+    for (aid, &total_q) in res
+        .automation_items_consumed
+        .iter()
+        .chain(res.compost_consumed.iter())
+    {
+        if total_q == 0 {
+            continue;
+        }
+        let share_f = total_q as f64 / farm_cnt as f64;
+        let mut dispatched = 0u64;
+        let mut deplete_nodes: Vec<usize> = Vec::new();
+        let mut total_deplete_q = 0u64;
+        for (pos, &nidx) in farm_recipients.iter().enumerate() {
+            let share_u = if pos + 1 == farm_cnt {
+                total_q.saturating_sub(dispatched)
+            } else {
+                total_q / farm_cnt as u64
+            };
+            dispatched = dispatched.saturating_add(share_u);
+            let node = &plan.nodes[nidx];
+            *samples[nidx]
+                .consumables_consumed
+                .entry(aid.clone())
+                .or_insert(0.0) += share_f;
+            if node.self_sustain_items.contains(aid) {
+                if let Some(&cidx) = node.child_for_consumable.get(aid)
+                    && share_u > 0
+                {
+                    *consumable_child_orders.entry(cidx).or_insert(0) += share_u;
+                }
+            } else {
+                if is_deplete_consumable_on_loadout(catalog, &node.loadout, aid) {
+                    deplete_nodes.push(nidx);
+                    total_deplete_q = total_deplete_q.saturating_add(share_u);
+                }
+                samples[nidx].non_self_farmed_consumable_gp_cost +=
+                    share_f * item_opportunity_value_gp(catalog, aid);
+            }
+        }
+        if total_deplete_q > 0 {
+            let before = ledger.available_item(aid);
+            ledger.draw_item(aid, total_deplete_q);
+            for nidx in deplete_nodes {
+                let effective_before =
+                    consumable_qty_override_for_item(&plan.nodes[nidx].loadout, aid)
+                        .unwrap_or(before);
+                if total_deplete_q >= effective_before && effective_before > 0 {
+                    samples[nidx].consumable_depleted.insert(aid.clone());
+                }
+            }
+        }
+    }
+
+    // 5. Attribute toolbelt/potion consumables (`res.consumables_consumed`), dispatching
+    //    `SelfSustain` items to `child_for_consumable` and drawing `Deplete` items from `ledger`!
+    for (cid, &total_q) in &res.consumables_consumed {
+        if total_q == 0 {
+            continue;
+        }
+        let item_is_ranching = catalog
+            .items
+            .get(cid)
+            .and_then(|it| it.capabilities.toolbelt.as_ref())
+            .is_some_and(|tb| tb.fits_in_slot.contains("Ranching"));
+        let recipients: Vec<usize> = if item_is_ranching && !ranching_alloc_indices.is_empty() {
+            ranching_alloc_indices.clone()
+        } else if !item_is_ranching && !farming_alloc_indices.is_empty() {
+            farming_alloc_indices.clone()
+        } else {
+            alloc_infos.iter().map(|&(nidx, _, _, _)| nidx).collect()
+        };
+        let rec_cnt = recipients.len().max(1);
+        let share_f = total_q as f64 / rec_cnt as f64;
+        let mut dispatched = 0u64;
+        let mut deplete_nodes: Vec<usize> = Vec::new();
+        let mut total_deplete_q = 0u64;
+        for (pos, &nidx) in recipients.iter().enumerate() {
+            let share_u = if pos + 1 == rec_cnt {
+                total_q.saturating_sub(dispatched)
+            } else {
+                total_q / rec_cnt as u64
+            };
+            dispatched = dispatched.saturating_add(share_u);
+            let node = &plan.nodes[nidx];
+            *samples[nidx]
+                .consumables_consumed
+                .entry(cid.clone())
+                .or_insert(0.0) += share_f;
+            if node.self_sustain_items.contains(cid) {
+                if let Some(&cidx) = node.child_for_consumable.get(cid)
+                    && share_u > 0
+                {
+                    *consumable_child_orders.entry(cidx).or_insert(0) += share_u;
+                }
+            } else {
+                if is_deplete_consumable_on_loadout(catalog, &node.loadout, cid) {
+                    deplete_nodes.push(nidx);
+                    total_deplete_q = total_deplete_q.saturating_add(share_u);
+                }
+                samples[nidx].non_self_farmed_consumable_gp_cost +=
+                    share_f * item_opportunity_value_gp(catalog, cid);
+            }
+        }
+        if total_deplete_q > 0 {
+            let before = ledger.available_item(cid);
+            ledger.draw_item(cid, total_deplete_q);
+            for nidx in deplete_nodes {
+                let effective_before =
+                    consumable_qty_override_for_item(&plan.nodes[nidx].loadout, cid)
+                        .unwrap_or(before);
+                if total_deplete_q >= effective_before && effective_before > 0 {
+                    samples[nidx].consumable_depleted.insert(cid.clone());
+                }
+            }
+        }
+    }
+
+    // 6. Apportion batch-level `res.ingredients_consumed` across matching child nodes WITHOUT
+    //    duplicate upstream orders, and bill any remaining unchilded ingredients (e.g., enclosure
+    //    repair items or duration-leaf inputs) accurately as opportunity GP cost!
+    for (ing_id, &total_q) in &res.ingredients_consumed {
+        if total_q == 0 {
+            continue;
+        }
+        let matching: Vec<(usize, u64)> = alloc_infos
+            .iter()
+            .filter_map(|&(nidx, demanded_qty, _, _)| {
+                let child_idx = *plan.nodes[nidx].child_for_item.get(ing_id)?;
+                Some((child_idx, demanded_qty.max(1)))
+            })
+            .collect();
+        if !matching.is_empty()
+            && let Some(pending) = pending_opt.as_deref_mut()
+        {
+            let weight_sum: u64 = matching.iter().map(|&(_, w)| w).sum::<u64>().max(1);
+            let mut dispatched = 0u64;
+            for (pos, &(child_idx, w)) in matching.iter().enumerate() {
+                let share = if pos + 1 == matching.len() {
+                    total_q.saturating_sub(dispatched)
+                } else {
+                    ((total_q as u128 * w as u128) / weight_sum as u128) as u64
+                };
+                dispatched = dispatched.saturating_add(share);
+                if share > 0 {
+                    execute_dag_node_demand(
+                        catalog,
+                        req,
+                        plan,
+                        child_idx,
+                        share,
+                        prog,
+                        ledger,
+                        samples,
+                        pending,
+                        cache,
+                        rng,
+                        capture_stats,
+                    );
+                }
+            }
+        } else {
+            // Unchilded ingredient (e.g. Ranching enclosure repair logs, blacklisted treats, or leaf inputs)
+            let recipients: Vec<usize> = if !ranching_alloc_indices.is_empty()
+                && (farming_alloc_indices.is_empty()
+                    || catalog
+                        .ranching_enclosures
+                        .values()
+                        .any(|enc| enc.costs.items.iter().any(|it| it.item_id == *ing_id)))
+            {
+                ranching_alloc_indices.clone()
+            } else {
+                alloc_infos.iter().map(|&(nidx, _, _, _)| nidx).collect()
+            };
+            let share = total_q as f64 / recipients.len().max(1) as f64;
+            let opp_val = item_opportunity_value_gp(catalog, ing_id);
+            for nidx in recipients {
+                *samples[nidx]
+                    .consumables_consumed
+                    .entry(ing_id.clone())
+                    .or_insert(0.0) += share;
+                samples[nidx].non_self_farmed_consumable_gp_cost += share * opp_val;
+            }
+        }
+    }
+
+    // 7. Dispatch any non-GP currency ingredients consumed in passive simulations
+    if let Some(pending) = pending_opt.as_deref_mut() {
+        for (curr_id, &total_q) in &res.currencies_consumed {
+            if total_q == 0 || is_gp_currency(curr_id) {
+                continue;
+            }
+            let matching: Vec<(usize, u64)> = alloc_infos
+                .iter()
+                .filter_map(|&(nidx, demanded_qty, _, _)| {
+                    let child_idx = *plan.nodes[nidx].child_for_item.get(curr_id)?;
+                    Some((child_idx, demanded_qty.max(1)))
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let weight_sum: u64 = matching.iter().map(|&(_, w)| w).sum::<u64>().max(1);
+            let mut dispatched = 0u64;
+            for (pos, &(child_idx, w)) in matching.iter().enumerate() {
+                let share = if pos + 1 == matching.len() {
+                    total_q.saturating_sub(dispatched)
+                } else {
+                    ((total_q as u128 * w as u128) / weight_sum as u128) as u64
+                };
+                dispatched = dispatched.saturating_add(share);
+                if share > 0 {
+                    execute_dag_node_demand(
+                        catalog,
+                        req,
+                        plan,
+                        child_idx,
+                        share,
+                        prog,
+                        ledger,
+                        samples,
+                        pending,
+                        cache,
+                        rng,
+                        capture_stats,
+                    );
+                }
+            }
+        }
+    }
+
+    // 8. Dispatch `SelfSustain` passive consumable children cleanly
+    if let Some(pending) = pending_opt {
+        for (child_idx, qty) in consumable_child_orders {
+            if qty > 0 {
+                execute_dag_node_demand(
+                    catalog,
+                    req,
+                    plan,
+                    child_idx,
+                    qty,
+                    prog,
+                    ledger,
+                    samples,
+                    pending,
+                    cache,
+                    rng,
+                    capture_stats,
+                );
+            }
+        }
     }
 }
 
@@ -4262,8 +5901,12 @@ fn resolve_pending_passive_nodes(
     cache: Option<&MicroBracketCache>,
     rng: &mut Xoshiro256PlusPlus,
     capture_stats: bool,
-) {
-    // Loop in case a passive node's ingredient itself resolves to another passive node (e.g. Grain Mill -> Farming)
+) -> f64 {
+    let mut max_batch_makespan = 0.0_f64;
+    let mut slot_finish_clocks: BTreeMap<String, f64> = BTreeMap::new();
+
+    // Loop in case a passive node's ingredient or SelfSustain consumable itself resolves to another
+    // passive node (e.g. Grain Mill -> Farming, or Herblore SelfSustain potion -> Farming Herb)
     for _round in 0..4 {
         if pending.is_empty() {
             break;
@@ -4315,6 +5958,10 @@ fn resolve_pending_passive_nodes(
         );
         let res = simulate_passive_trial(catalog, &passive_profile, &pplan, rng);
 
+        // Track true batch makespan across sequential waves & multi-round shared slots!
+        max_batch_makespan = max_batch_makespan.max(res.passive_wall_hours);
+        update_slot_makespan_clocks(&pplan, &res, &mut slot_finish_clocks);
+
         // Collect matched allocations `(nidx, demanded_qty, demand_id, assigned_slots_len)`
         let alloc_infos: Vec<(usize, u64, String, usize)> = pplan
             .allocations
@@ -4333,206 +5980,57 @@ fn resolve_pending_passive_nodes(
             break;
         }
 
-        let total_demands = alloc_infos.len() as f64;
+        apply_passive_batch_outcome(
+            catalog,
+            req,
+            plan,
+            &alloc_infos,
+            &res,
+            false,
+            prog,
+            ledger,
+            samples,
+            Some(pending),
+            cache,
+            rng,
+            capture_stats,
+        );
+    }
 
-        // Pre-compute batch-level totals per item_id (products) and per skill_id (XP)
-        let mut total_demanded_by_item: BTreeMap<String, u64> = BTreeMap::new();
-        let mut has_non_root_for_item: BTreeMap<String, bool> = BTreeMap::new();
-        let mut skill_alloc_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut farming_alloc_count = 0usize;
+    let clock_makespan = slot_finish_clocks.values().copied().fold(0.0_f64, f64::max);
+    max_batch_makespan.max(clock_makespan)
+}
 
-        for &(nidx, demanded_qty, _, _) in &alloc_infos {
-            let node = &plan.nodes[nidx];
-            *total_demanded_by_item
-                .entry(node.item_id.clone())
-                .or_insert(0) += demanded_qty;
-            if node.parent_idx.is_some() {
-                has_non_root_for_item.insert(node.item_id.clone(), true);
-            }
-            if let Some(sid) = &node.skill_id {
-                *skill_alloc_counts.entry(sid.clone()).or_insert(0) += 1;
-                if sid == "MelvorBase:Farming" {
-                    farming_alloc_count += 1;
-                }
-            }
+fn update_slot_makespan_clocks(
+    pplan: &SlotPartitionPlan,
+    res: &PassiveTrialOutcome,
+    slot_clocks: &mut BTreeMap<String, f64>,
+) {
+    let mut order: Vec<usize> = (0..pplan.allocations.len()).collect();
+    order.sort_by_key(|&i| (pplan.allocations[i].sequential_wave, i));
+    for idx in order {
+        let alloc = &pplan.allocations[idx];
+        if alloc.assigned_slots.is_empty() {
+            continue;
         }
-
-        // 1. Deposit batch-level `res.byproducts` ONCE per batch (never per-allocation!)
-        for (bid, &q) in &res.byproducts {
-            if q == 0 {
-                continue;
-            }
-            ledger.deposit_byproduct(bid, q);
-            let matching_nodes: Vec<usize> = alloc_infos
-                .iter()
-                .map(|&(nidx, _, _, _)| nidx)
-                .filter(|&nidx| plan.nodes[nidx].potential_byproducts.contains(bid))
-                .collect();
-            let recipients: Vec<usize> = if !matching_nodes.is_empty() {
-                matching_nodes
-            } else {
-                alloc_infos.iter().map(|&(nidx, _, _, _)| nidx).collect()
-            };
-            let share = q as f64 / recipients.len().max(1) as f64;
-            for nidx in recipients {
-                *samples[nidx]
-                    .byproducts_produced
-                    .entry(bid.clone())
-                    .or_insert(0.0) += share;
-            }
-        }
-
-        // 2. Deposit net primary product surplus ONCE per unique item_id against TOTAL batch demand
-        for (item_id, &total_demanded) in &total_demanded_by_item {
-            let batch_prod = res.products.get(item_id).copied().unwrap_or(total_demanded);
-            if batch_prod > total_demanded
-                && has_non_root_for_item.get(item_id).copied().unwrap_or(false)
-            {
-                ledger.deposit_byproduct(item_id, batch_prod - total_demanded);
-            }
-        }
-
-        // 3. Attribute per-allocation wall hours, slots, harvests, proportional products, skill-scoped XP, and costs
-        for &(nidx, demanded_qty, ref demand_id, slots_len) in &alloc_infos {
-            let node = &plan.nodes[nidx];
-            let wall_h = res
-                .demand_wall_hours
-                .get(demand_id)
-                .copied()
-                .unwrap_or(res.passive_wall_hours);
-            samples[nidx].passive_wall_hours = samples[nidx].passive_wall_hours.max(wall_h);
-            samples[nidx].passive_slots_allocated = slots_len;
-            samples[nidx].active_hours += res.active_overhead_hours / total_demands;
-            samples[nidx].actions_completed +=
-                res.harvests_completed.get(demand_id).copied().unwrap_or(0) as f64;
-
-            let total_item_dem = total_demanded_by_item
-                .get(&node.item_id)
-                .copied()
-                .unwrap_or(demanded_qty)
-                .max(1);
-            let batch_prod = res
-                .products
-                .get(&node.item_id)
-                .copied()
-                .unwrap_or(total_item_dem);
-            let node_prod = (batch_prod as f64) * (demanded_qty as f64 / total_item_dem as f64);
-            samples[nidx].qty_farmed += demanded_qty as f64;
-            samples[nidx].qty_produced += node_prod;
-
-            samples[nidx].direct_gp_cost += res.direct_gp_cost as f64 / total_demands;
-
-            // Divide each skill's XP strictly by the count of allocations belonging to THAT skill!
-            for (sid, &xp) in &res.xp_by_skill {
-                let matching_cnt = skill_alloc_counts.get(sid).copied().unwrap_or(0);
-                if matching_cnt > 0 && node.skill_id.as_deref() == Some(sid.as_str()) {
-                    *samples[nidx].xp_by_skill.entry(sid.clone()).or_insert(0.0) +=
-                        xp / matching_cnt as f64;
-                } else if matching_cnt == 0 {
-                    *samples[nidx].xp_by_skill.entry(sid.clone()).or_insert(0.0) +=
-                        xp / total_demands;
-                }
-            }
-
-            // Charge Farming automation & compost consumables cleanly across Farming allocations,
-            // and toolbelt/potion consumables (`res.consumables_consumed`) across matching skill allocations
-            let is_farming = node.skill_id.as_deref() == Some("MelvorBase:Farming");
-            let farm_div = if farming_alloc_count > 0 {
-                farming_alloc_count as f64
-            } else {
-                total_demands
-            };
-            if is_farming || farming_alloc_count == 0 {
-                for (aid, &q) in res
-                    .automation_items_consumed
-                    .iter()
-                    .chain(res.compost_consumed.iter())
-                {
-                    let share = q as f64 / farm_div;
-                    *samples[nidx]
-                        .consumables_consumed
-                        .entry(aid.clone())
-                        .or_insert(0.0) += share;
-                    if !node.self_sustain_items.contains(aid) {
-                        samples[nidx].non_self_farmed_consumable_gp_cost +=
-                            share * item_opportunity_value_gp(catalog, aid);
-                    }
-                }
-            }
-            for (cid, &q) in &res.consumables_consumed {
-                let item_is_ranching = catalog
-                    .items
-                    .get(cid)
-                    .and_then(|it| it.capabilities.toolbelt.as_ref())
-                    .is_some_and(|tb| tb.fits_in_slot.contains("Ranching"));
-                let target_skill = if item_is_ranching {
-                    "MelvorBase:Ranching"
-                } else {
-                    "MelvorBase:Farming"
-                };
-                let matching_cnt = skill_alloc_counts.get(target_skill).copied().unwrap_or(0);
-                let matches_node = node.skill_id.as_deref() == Some(target_skill);
-                if matches_node || matching_cnt == 0 {
-                    let denom = if matching_cnt > 0 {
-                        matching_cnt as f64
-                    } else {
-                        total_demands
-                    };
-                    let share = q as f64 / denom;
-                    *samples[nidx]
-                        .consumables_consumed
-                        .entry(cid.clone())
-                        .or_insert(0.0) += share;
-                    if !node.self_sustain_items.contains(cid) {
-                        samples[nidx].non_self_farmed_consumable_gp_cost +=
-                            share * item_opportunity_value_gp(catalog, cid);
-                    }
-                }
-            }
-        }
-
-        // 4. Apportion batch-level `res.ingredients_consumed` across matching allocations WITHOUT
-        //    duplicate upstream orders (integer exact conservation: sum(shares) == total_q)!
-        for (ing_id, &total_q) in &res.ingredients_consumed {
-            if total_q == 0 {
-                continue;
-            }
-            let matching: Vec<(usize, u64)> = alloc_infos
-                .iter()
-                .filter_map(|&(nidx, demanded_qty, _, _)| {
-                    let child_idx = *plan.nodes[nidx].child_for_item.get(ing_id)?;
-                    Some((child_idx, demanded_qty.max(1)))
-                })
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            let weight_sum: u64 = matching.iter().map(|&(_, w)| w).sum::<u64>().max(1);
-            let mut dispatched = 0u64;
-            for (pos, &(child_idx, w)) in matching.iter().enumerate() {
-                let share = if pos + 1 == matching.len() {
-                    total_q.saturating_sub(dispatched)
-                } else {
-                    ((total_q as u128 * w as u128) / weight_sum as u128) as u64
-                };
-                dispatched = dispatched.saturating_add(share);
-                if share > 0 {
-                    execute_dag_node_demand(
-                        catalog,
-                        req,
-                        plan,
-                        child_idx,
-                        share,
-                        prog,
-                        ledger,
-                        samples,
-                        pending,
-                        cache,
-                        rng,
-                        capture_stats,
-                    );
-                }
-            }
+        let elapsed = res
+            .demand_wall_hours
+            .get(&alloc.demand.demand_id)
+            .copied()
+            .unwrap_or(0.0);
+        let start = alloc
+            .assigned_slots
+            .iter()
+            .map(|s| {
+                slot_clocks
+                    .get(&passive_slot_clock_key(&s.slot))
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+            .fold(0.0_f64, f64::max);
+        let finish = start + elapsed;
+        for s in &alloc.assigned_slots {
+            slot_clocks.insert(passive_slot_clock_key(&s.slot), finish);
         }
     }
 }
@@ -4547,12 +6045,21 @@ fn record_skill_outcome(
 ) {
     out_sample.active_hours += res.elapsed_hours;
     out_sample.actions_completed += res.actions_completed as f64;
-    let produced = res.total_produced(&node.item_id);
-    out_sample.qty_produced += if produced > 0 {
-        produced as f64
+    let is_activity_root = !node.is_currency && !catalog.items.contains_key(&node.item_id);
+    if node.is_currency {
+        out_sample.qty_produced +=
+            res.currency_gained.get(&node.item_id).copied().unwrap_or(0) as f64;
+    } else if is_activity_root {
+        let produced = res.total_produced(&node.item_id);
+        out_sample.qty_produced += if produced > 0 {
+            produced as f64
+        } else {
+            res.actions_completed as f64
+        };
     } else {
-        res.actions_completed as f64
-    };
+        // Real item: ALWAYS record actual produced count (never fabricate drops from actions_completed!)
+        out_sample.qty_produced += res.total_produced(&node.item_id) as f64;
+    }
     out_sample.auto_eat_triggers += res.auto_eat_triggers as f64;
     out_sample.food_consumed += res.food_consumed as f64;
     if res.deaths > 0 {
@@ -4610,7 +6117,8 @@ fn record_skill_outcome(
         }
 
         if is_deplete_consumable_on_loadout(catalog, &node.loadout, &cid) {
-            let before = ledger.available_item(&cid);
+            let before = consumable_qty_override_for_item(&node.loadout, &cid)
+                .unwrap_or_else(|| ledger.available_item(&cid));
             ledger.draw_item(&cid, qty);
             if qty >= before && before > 0 {
                 out_sample.consumable_depleted.insert(cid.clone());
@@ -4639,14 +6147,20 @@ fn record_combat_outcome(
     } else {
         res.kills as f64
     };
-    let produced = res.items_looted.get(&node.item_id).copied().unwrap_or(0);
-    out_sample.qty_produced += if produced > 0 {
-        produced as f64
-    } else if res.dungeon_clears > 0 {
-        res.dungeon_clears as f64
+    let is_activity_root = !node.is_currency && !catalog.items.contains_key(&node.item_id);
+    if node.is_currency {
+        out_sample.qty_produced +=
+            res.currency_looted.get(&node.item_id).copied().unwrap_or(0) as f64;
+    } else if is_activity_root {
+        out_sample.qty_produced += if res.dungeon_clears > 0 {
+            res.dungeon_clears as f64
+        } else {
+            res.kills as f64
+        };
     } else {
-        res.kills as f64
-    };
+        // Real item: ALWAYS record actual looted count (never fabricate drops from kills!)
+        out_sample.qty_produced += res.items_looted.get(&node.item_id).copied().unwrap_or(0) as f64;
+    }
     out_sample.auto_eat_triggers += res.auto_eat_triggers as f64;
     out_sample.food_consumed += res.food_consumed as f64;
     if res.deaths > 0 {
@@ -4704,7 +6218,8 @@ fn record_combat_outcome(
             continue;
         }
         if is_deplete_consumable_on_loadout(catalog, &node.loadout, &cid) {
-            let before = ledger.available_item(&cid);
+            let before = consumable_qty_override_for_item(&node.loadout, &cid)
+                .unwrap_or_else(|| ledger.available_item(&cid));
             ledger.draw_item(&cid, qty);
             if qty >= before && before > 0 {
                 out_sample.consumable_depleted.insert(cid.clone());
@@ -4816,6 +6331,50 @@ fn subtree_costs(
     (direct, banked, cons)
 }
 
+/// Evaluates whether surplus byproduct `bid` should be kept (excluded from `byproduct_gp`),
+/// honoring `ChainNodeOverride.keep_byproduct` (`Some(true)` / `Some(false)`) before falling back
+/// to `req.keep_byproducts`.
+fn should_keep_byproduct(
+    req: &ChainRequest,
+    plan: &ResolvedDagPlan,
+    node_samples: Option<&[NodeTrialSample]>,
+    bid: &str,
+    explicit_node: Option<&ResolvedDagNode>,
+) -> bool {
+    if let Some(ov_keep) = req.node_overrides.get(bid).and_then(|o| o.keep_byproduct) {
+        return ov_keep;
+    }
+    if let Some(node) = explicit_node
+        && let Some(ov_keep) = node.override_cfg.as_ref().and_then(|o| o.keep_byproduct)
+    {
+        return ov_keep;
+    }
+    if let Some(samples) = node_samples {
+        let mut node_keep: Option<bool> = None;
+        for (idx, node) in plan.nodes.iter().enumerate() {
+            if let Some(ov_keep) = node.override_cfg.as_ref().and_then(|o| o.keep_byproduct) {
+                let produced_bid = samples[idx]
+                    .byproducts_produced
+                    .get(bid)
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.0
+                    || node.item_id == bid;
+                if produced_bid {
+                    node_keep = Some(ov_keep);
+                    if ov_keep {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(k) = node_keep {
+            return k;
+        }
+    }
+    req.keep_byproducts.contains(bid)
+}
+
 fn finalize_trial_sample(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -4823,13 +6382,14 @@ fn finalize_trial_sample(
     node_samples: Vec<NodeTrialSample>,
     ledger: &TrialStockLedger,
     root_direct_inputs_value_gp: f64,
+    passive_batch_makespan: f64,
 ) -> ChainTrialSample {
     let root_sample = &node_samples[plan.root_idx];
     let root_node = &plan.nodes[plan.root_idx];
     let output_quantity = root_sample.qty_produced;
 
     let mut active_hours = 0.0;
-    let mut passive_wall_hours = 0.0_f64;
+    let mut passive_wall_hours = passive_batch_makespan.max(0.0);
     let mut direct_gp = 0.0;
     let mut banked_gp = 0.0;
     let mut gp_non_self = 0.0;
@@ -4872,7 +6432,8 @@ fn finalize_trial_sample(
         }
     }
 
-    let output_gp = if root_node.is_currency && is_gp_currency(&root_node.item_id) {
+    let root_is_gp_currency = root_node.is_currency && is_gp_currency(&root_node.item_id);
+    let output_gp = if root_is_gp_currency {
         output_quantity
     } else if !root_node.is_currency {
         output_quantity * item_sell_price_gp(catalog, &root_node.item_id)
@@ -4881,13 +6442,18 @@ fn finalize_trial_sample(
     };
 
     let mut net_surplus_byproducts: BTreeMap<String, f64> = BTreeMap::new();
-    let mut byproduct_gp = direct_gp_gained;
+    // Exclude root GP gained when root IS GoldPieces so GP isn't double-counted in output_gp & byproduct_gp!
+    let mut byproduct_gp = if root_is_gp_currency {
+        (direct_gp_gained - node_samples[plan.root_idx].direct_gp_gained).max(0.0)
+    } else {
+        direct_gp_gained
+    };
     for (bid, &q) in &ledger.byproduct_pool {
         if q == 0 {
             continue;
         }
         net_surplus_byproducts.insert(bid.clone(), q as f64);
-        if !req.keep_byproducts.contains(bid) {
+        if !should_keep_byproduct(req, plan, Some(&node_samples), bid, None) {
             byproduct_gp += q as f64 * item_sell_price_gp(catalog, bid);
         }
     }
@@ -4946,15 +6512,19 @@ fn run_target_duration_trial(
     }
     let root = &plan.nodes[plan.root_idx];
     if root.children.is_empty() {
-        return run_fixed_duration_leaf_trial(
-            catalog,
-            req,
-            plan,
-            target_hours,
-            cache,
-            trial_seed,
-            capture_stats,
-        );
+        if supports_fixed_duration_leaf(catalog, &plan.active_working_profile, root) {
+            return run_fixed_duration_leaf_trial(
+                catalog,
+                req,
+                plan,
+                target_hours,
+                cache,
+                trial_seed,
+                capture_stats,
+            );
+        }
+        // Instant 0-time leaf root (e.g. GP-only `ShopPurchase` or `UseBankStock`): execute cleanly!
+        return run_target_qty_trial(catalog, req, plan, 1, cache, trial_seed, capture_stats);
     }
 
     let eval_at =
@@ -5188,14 +6758,46 @@ fn run_target_xp_trial(
     }
     let eval_at =
         |n: u64, cap: bool| run_target_qty_trial(catalog, req, plan, n, cache, trial_seed, cap);
-    let probe = eval_at(10, false);
-    let xp10 = target_skill_xp_from_map(catalog, &probe.xp_by_skill, skill_id);
-    if xp10 <= 1e-9 {
+
+    // Probe initial quantity, exponentially doubling past any bank/side-drop stock that yields 0 XP
+    // in `skill_id` before concluding the chain cannot generate XP in `skill_id`.
+    let mut probe_n = 10u64;
+    let mut prev_zero_n = 0u64;
+    let mut probe = eval_at(probe_n, false);
+    let mut probe_xp = target_skill_xp_from_map(catalog, &probe.xp_by_skill, skill_id);
+    if probe_xp <= 1e-9 {
+        let mut max_probe_cap = 10_000u64;
+        for _ in 0..20 {
+            let drew_bank_or_side = probe
+                .node_samples
+                .iter()
+                .any(|ns| ns.qty_from_bank > 0.0 || ns.qty_from_side_drops > 0.0);
+            if drew_bank_or_side {
+                max_probe_cap = 10_000_000;
+            }
+            if probe_n >= max_probe_cap {
+                break;
+            }
+            prev_zero_n = probe_n;
+            probe_n = probe_n.saturating_mul(2).min(max_probe_cap);
+            probe = eval_at(probe_n, false);
+            probe_xp = target_skill_xp_from_map(catalog, &probe.xp_by_skill, skill_id);
+            if probe_xp > 1e-9 {
+                break;
+            }
+        }
+    }
+    if probe_xp <= 1e-9 {
         return eval_at(1, capture_stats);
     }
-    let mut guess = ((xp_needed / (xp10 / 10.0)).ceil().max(1.0) as u64).min(10_000_000);
+
+    let marginal_span = probe_n.saturating_sub(prev_zero_n).max(1) as f64;
+    let marginal_xp_per_unit = probe_xp / marginal_span;
+    let mut guess = prev_zero_n
+        .saturating_add((xp_needed / marginal_xp_per_unit).ceil().max(1.0) as u64)
+        .min(10_000_000);
     let s = eval_at(guess, false);
-    let mut lo = 0u64;
+    let mut lo = prev_zero_n;
     let mut hi = guess;
     if target_skill_xp_from_map(catalog, &s.xp_by_skill, skill_id) < xp_needed {
         lo = guess;
@@ -5212,15 +6814,19 @@ fn run_target_xp_trial(
             }
         }
     } else {
-        guess = (guess / 2).max(1);
-        while guess > 0 {
+        guess = prev_zero_n + (guess.saturating_sub(prev_zero_n) / 2).max(1);
+        while guess > prev_zero_n {
             let sl = eval_at(guess, false);
             if target_skill_xp_from_map(catalog, &sl.xp_by_skill, skill_id) < xp_needed {
                 lo = guess;
                 break;
             }
             hi = guess;
-            guess /= 2;
+            let step = guess.saturating_sub(prev_zero_n);
+            if step <= 1 {
+                break;
+            }
+            guess = prev_zero_n + step / 2;
         }
     }
     for _ in 0..18 {
@@ -5239,8 +6845,8 @@ fn run_target_xp_trial(
 }
 
 /// Solves `CalcMode::MaxFromStock` using only current entered bank & consumable stocks,
-/// recursively converting banked raw materials through intermediate crafting nodes bottom-up
-/// (never farming or buying missing raw leaf items).
+/// recursively converting banked raw materials through intermediate crafting/opening/upgrading/
+/// burying/passive nodes bottom-up (never farming or buying missing raw leaf items).
 fn run_max_from_stock_trial(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -5252,7 +6858,32 @@ fn run_max_from_stock_trial(
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed);
     let mut ledger = TrialStockLedger::from_profile(&plan.active_working_profile);
     let mut samples = vec![NodeTrialSample::default(); plan.nodes.len()];
+    let mut passive_makespan = 0.0_f64;
     let prog = req.effective_progression_mode();
+
+    fn charge_banked_ingredient_cost(
+        catalog: &GameCatalog,
+        plan: &ResolvedDagPlan,
+        node_idx: usize,
+        iid: &str,
+        consumed: u64,
+        samples: &mut [NodeTrialSample],
+    ) {
+        if consumed == 0 {
+            return;
+        }
+        let child_produced = plan.nodes[node_idx]
+            .child_for_item
+            .get(iid)
+            .map_or(0u64, |&cidx| {
+                samples[cidx].qty_produced.round().max(0.0) as u64
+            });
+        let banked_used = consumed.saturating_sub(child_produced);
+        if banked_used > 0 {
+            samples[node_idx].banked_gp_cost +=
+                banked_used as f64 * item_opportunity_value_gp(catalog, iid);
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn execute_max_from_stock_node(
@@ -5263,6 +6894,7 @@ fn run_max_from_stock_trial(
         prog: ProgressionMode,
         ledger: &mut TrialStockLedger,
         samples: &mut [NodeTrialSample],
+        passive_makespan: &mut f64,
         cache: Option<&MicroBracketCache>,
         rng: &mut Xoshiro256PlusPlus,
         capture_stats: bool,
@@ -5281,24 +6913,177 @@ fn run_max_from_stock_trial(
                 prog,
                 ledger,
                 samples,
+                passive_makespan,
                 cache,
                 rng,
                 capture_stats,
             );
         }
 
-        // Non-root leaf gathering/passive/combat/shop/bank nodes do NOT farm new items in MaxFromStock!
+        // Non-root leaf gathering/combat/shop/bank nodes do NOT farm/buy new items in MaxFromStock!
+        // Passive nodes with finite item inputs (seeds, grain, feed/purchase items) DO convert banked inputs.
+        let passive_has_item_inputs = matches!(node.source_kind, SourceKind::Passive { .. })
+            && !source_direct_costs(catalog, &node.source_kind)
+                .items
+                .is_empty();
         if !is_root
             && !matches!(
                 node.source_kind,
-                SourceKind::Recipe { .. } | SourceKind::Openable { .. }
+                SourceKind::Recipe { .. }
+                    | SourceKind::Openable { .. }
+                    | SourceKind::BuryItem { .. }
             )
+            && !passive_has_item_inputs
         {
             return;
         }
 
         let sim_loadout = prepare_sim_loadout(node, ledger);
         let trial_profile = ledger.apply_to_profile(&plan.active_working_profile);
+
+        match &node.source_kind {
+            SourceKind::Openable { container_item_id } => {
+                let avail = ledger.available_item(container_item_id);
+                if avail > 0
+                    && let Some(it) = catalog.items.get(container_item_id)
+                    && let Some(op) = &it.capabilities.openable
+                {
+                    let drawn = ledger.draw_item(container_item_id, avail);
+                    let mut got = 0u64;
+                    for _ in 0..drawn {
+                        for a in &op.always_drops {
+                            let q = a.quantity.max(0) as u64;
+                            if a.item_id == node.item_id {
+                                got += q;
+                            } else if q > 0 {
+                                ledger.deposit_byproduct(&a.item_id, q);
+                                *samples[node_idx]
+                                    .byproducts_produced
+                                    .entry(a.item_id.clone())
+                                    .or_insert(0.0) += q as f64;
+                            }
+                        }
+                        if let Some(row) = roll_weighted_drop(&op.drop_table, rng) {
+                            let q = roll_inclusive_range(row.min_quantity, row.max_quantity, rng);
+                            if row.item_id == node.item_id {
+                                got += q;
+                            } else if q > 0 {
+                                ledger.deposit_byproduct(&row.item_id, q);
+                                *samples[node_idx]
+                                    .byproducts_produced
+                                    .entry(row.item_id.clone())
+                                    .or_insert(0.0) += q as f64;
+                            }
+                        }
+                    }
+                    samples[node_idx].actions_completed += drawn as f64;
+                    samples[node_idx].qty_produced += got as f64;
+                    samples[node_idx].qty_farmed += got as f64;
+                    samples[node_idx].qty_demanded += got as f64;
+                    charge_banked_ingredient_cost(
+                        catalog,
+                        plan,
+                        node_idx,
+                        container_item_id,
+                        drawn,
+                        samples,
+                    );
+                    if !is_root && got > 0 {
+                        *ledger.stocks.entry(node.item_id.clone()).or_insert(0) += got;
+                    }
+                }
+                return;
+            }
+            SourceKind::Recipe {
+                skill_id,
+                recipe_id,
+            } if skill_id == "MelvorBase:ItemUpgrade" => {
+                if let Some(up) = catalog.item_upgrades.get(recipe_id) {
+                    let mut max_ops = u64::MAX;
+                    let mut has_any_cost = false;
+                    for it in &up.costs.items {
+                        let q = it.quantity.max(0) as u64;
+                        if let Some(ops) = ledger.available_item(&it.item_id).checked_div(q) {
+                            has_any_cost = true;
+                            max_ops = max_ops.min(ops);
+                        }
+                    }
+                    for c in &up.costs.currencies {
+                        let q = c.quantity.max(0) as u64;
+                        if q > 0 && !is_gp_currency(&c.currency_id) {
+                            has_any_cost = true;
+                            max_ops = max_ops.min(ledger.available_currency(&c.currency_id) / q);
+                        }
+                    }
+                    if !has_any_cost {
+                        // GP-only upgrade: bound by owned GP balance
+                        for c in &up.costs.currencies {
+                            let q = c.quantity.max(0) as u64;
+                            if q > 0 && is_gp_currency(&c.currency_id) {
+                                has_any_cost = true;
+                                max_ops =
+                                    max_ops.min(ledger.available_currency(&c.currency_id) / q);
+                            }
+                        }
+                    }
+                    let ops = if has_any_cost && max_ops < u64::MAX {
+                        max_ops
+                    } else {
+                        0
+                    };
+                    if ops > 0 {
+                        for it in &up.costs.items {
+                            let tot = ops.saturating_mul(it.quantity.max(0) as u64);
+                            let drawn = ledger.draw_item(&it.item_id, tot);
+                            charge_banked_ingredient_cost(
+                                catalog,
+                                plan,
+                                node_idx,
+                                &it.item_id,
+                                drawn,
+                                samples,
+                            );
+                        }
+                        for c in &up.costs.currencies {
+                            let tot = ops.saturating_mul(c.quantity.max(0) as u64);
+                            if is_gp_currency(&c.currency_id) {
+                                samples[node_idx].direct_gp_cost += tot as f64;
+                            } else {
+                                ledger.draw_currency(&c.currency_id, tot);
+                            }
+                        }
+                        let produced = ops.saturating_mul(up.quantity_per_upgrade.max(1) as u64);
+                        samples[node_idx].actions_completed += ops as f64;
+                        samples[node_idx].qty_produced += produced as f64;
+                        samples[node_idx].qty_farmed += produced as f64;
+                        samples[node_idx].qty_demanded += produced as f64;
+                        if !is_root && produced > 0 {
+                            *ledger.stocks.entry(node.item_id.clone()).or_insert(0) += produced;
+                        }
+                    }
+                }
+                return;
+            }
+            SourceKind::BuryItem { item_id: bone_id } => {
+                let avail = ledger.available_item(bone_id);
+                if avail > 0 {
+                    let drawn = ledger.draw_item(bone_id, avail);
+                    let gain = bury_reward_per_item(catalog, &trial_profile, bone_id).max(1);
+                    let produced = drawn.saturating_mul(gain);
+                    samples[node_idx].actions_completed += drawn as f64;
+                    samples[node_idx].qty_produced += produced as f64;
+                    samples[node_idx].qty_farmed += produced as f64;
+                    samples[node_idx].qty_demanded += produced as f64;
+                    charge_banked_ingredient_cost(catalog, plan, node_idx, bone_id, drawn, samples);
+                    if !is_root && produced > 0 {
+                        *ledger.currencies.entry(node.item_id.clone()).or_insert(0) +=
+                            produced as i64;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
 
         if let Some(st) =
             source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id))
@@ -5324,17 +7109,11 @@ fn run_max_from_stock_trial(
             );
             for (iid, &q) in &res.ingredients_consumed {
                 let drawn = ledger.draw_item(iid, q);
-                // Only charge bank opportunity cost for raw items that came from initial bank stock
-                // (not already-accounted intermediates crafted by children)
-                let crafted_by_child = node.child_for_item.get(iid).is_some_and(|&cidx| {
-                    matches!(
-                        plan.nodes[cidx].source_kind,
-                        SourceKind::Recipe { .. } | SourceKind::Openable { .. }
-                    )
-                });
-                if !crafted_by_child {
-                    samples[node_idx].banked_gp_cost +=
-                        drawn as f64 * item_opportunity_value_gp(catalog, iid);
+                charge_banked_ingredient_cost(catalog, plan, node_idx, iid, drawn, samples);
+            }
+            for (cid, &q) in &res.currency_spent {
+                if !is_gp_currency(cid) {
+                    ledger.draw_currency(cid, q);
                 }
             }
             if !is_root {
@@ -5342,6 +7121,123 @@ fn run_max_from_stock_trial(
                 if produced > 0 {
                     *ledger.stocks.entry(node.item_id.clone()).or_insert(0) += produced;
                 }
+            }
+        } else if let Some(pt) =
+            source_kind_to_passive_target(&node.source_kind, Some(&node.item_id))
+        {
+            let passive_profile = ledger.apply_to_profile(&req.profile);
+            let has_item_costs = !source_direct_costs(catalog, &node.source_kind)
+                .items
+                .is_empty();
+            let (target_qty, dur_cap) = match &pt {
+                PassiveTarget::Ranching { .. } => (1_000_000_000u64, Some(168.0)),
+                PassiveTarget::Farming { .. } | PassiveTarget::GrainMill { .. } => {
+                    if has_item_costs {
+                        (1_000_000_000u64, None)
+                    } else {
+                        (0u64, Some(168.0))
+                    }
+                }
+            };
+            let mut demand = PassiveDemand {
+                demand_id: node.node_path_key.clone(),
+                target: pt,
+                target_quantity: target_qty,
+                duration_hours_cap: dur_cap,
+                assume_infinite_inputs: false,
+                ..PassiveDemand::farming("", target_qty)
+            };
+            if let Some(ov) = &node.override_cfg {
+                demand.slot_override = ov.passive_slots;
+                demand.compost_override = ov.compost_override.clone();
+                demand.water_override = ov.water_override;
+                demand.automated_override = ov.automated_override;
+            }
+            demand.loadout_override = Some(sim_loadout);
+            let schedule = req.effective_afk_schedule();
+            let pplan = partition_passive_slots(
+                catalog,
+                &passive_profile,
+                &[demand],
+                &schedule,
+                req.effective_displace_global_buffs(),
+            );
+            let res = simulate_passive_trial(catalog, &passive_profile, &pplan, rng);
+            *passive_makespan = passive_makespan.max(res.passive_wall_hours);
+            let slots_len = pplan
+                .allocations
+                .first()
+                .map_or(0, |a| a.assigned_slots.len());
+            let prod = res.products.get(&node.item_id).copied().unwrap_or(0);
+            samples[node_idx].passive_wall_hours = samples[node_idx]
+                .passive_wall_hours
+                .max(res.passive_wall_hours);
+            samples[node_idx].active_hours += res.active_overhead_hours;
+            samples[node_idx].passive_slots_allocated = slots_len;
+            samples[node_idx].qty_produced += prod as f64;
+            samples[node_idx].qty_farmed += prod as f64;
+            samples[node_idx].qty_demanded += prod as f64;
+            samples[node_idx].actions_completed +=
+                res.harvests_completed.values().copied().sum::<u64>() as f64;
+            samples[node_idx].direct_gp_cost += res.direct_gp_cost as f64;
+            for (sid, &xp) in &res.xp_by_skill {
+                *samples[node_idx]
+                    .xp_by_skill
+                    .entry(sid.clone())
+                    .or_insert(0.0) += xp;
+            }
+            for (bid, &q) in &res.byproducts {
+                if bid != &node.item_id && q > 0 {
+                    ledger.deposit_byproduct(bid, q);
+                    *samples[node_idx]
+                        .byproducts_produced
+                        .entry(bid.clone())
+                        .or_insert(0.0) += q as f64;
+                }
+            }
+            for (iid, &q) in &res.ingredients_consumed {
+                let drawn = ledger.draw_item(iid, q);
+                charge_banked_ingredient_cost(catalog, plan, node_idx, iid, drawn, samples);
+            }
+            for (aid, &q) in res
+                .automation_items_consumed
+                .iter()
+                .chain(res.compost_consumed.iter())
+            {
+                if q == 0 {
+                    continue;
+                }
+                let drawn = ledger.draw_item(aid, q);
+                *samples[node_idx]
+                    .consumables_consumed
+                    .entry(aid.clone())
+                    .or_insert(0.0) += drawn as f64;
+                samples[node_idx].non_self_farmed_consumable_gp_cost +=
+                    drawn as f64 * item_opportunity_value_gp(catalog, aid);
+            }
+            for (cid, &q) in &res.consumables_consumed {
+                if q == 0 {
+                    continue;
+                }
+                *samples[node_idx]
+                    .consumables_consumed
+                    .entry(cid.clone())
+                    .or_insert(0.0) += q as f64;
+                if is_deplete_consumable_on_loadout(catalog, &node.loadout, cid) {
+                    let before = consumable_qty_override_for_item(&node.loadout, cid)
+                        .unwrap_or_else(|| ledger.available_item(cid));
+                    ledger.draw_item(cid, q);
+                    if q >= before && before > 0 {
+                        samples[node_idx].consumable_depleted.insert(cid.clone());
+                    }
+                }
+                if !node.self_sustain_items.contains(cid) {
+                    samples[node_idx].non_self_farmed_consumable_gp_cost +=
+                        q as f64 * item_opportunity_value_gp(catalog, cid);
+                }
+            }
+            if !is_root && prod > 0 {
+                *ledger.stocks.entry(node.item_id.clone()).or_insert(0) += prod;
             }
         } else if is_root
             && let Some(ct) =
@@ -5384,12 +7280,13 @@ fn run_max_from_stock_trial(
         prog,
         &mut ledger,
         &mut samples,
+        &mut passive_makespan,
         cache,
         &mut rng,
         capture_stats,
     );
 
-    finalize_trial_sample(catalog, req, plan, samples, &ledger, 0.0)
+    finalize_trial_sample(catalog, req, plan, samples, &ledger, 0.0, passive_makespan)
 }
 
 // ==================== Multi-Trial Report Aggregator ====================
@@ -5445,8 +7342,22 @@ pub(crate) fn aggregate_chain_trials(
 
     let safe_div = |num: f64, den: f64| if den > 1e-12 { num / den } else { 0.0 };
 
+    // Resolve reporting target skill from `req.mode`'s explicit `skill_id` first, falling back to
+    // `plan.target_skill_id`.
+    let report_target_skill_id: Option<String> = match &req.mode {
+        CalcMode::TargetLevel {
+            skill_id: Some(sid),
+            ..
+        }
+        | CalcMode::TargetXp {
+            skill_id: Some(sid),
+            ..
+        } => Some(sid.clone()),
+        _ => plan.target_skill_id.clone(),
+    };
+
     let target_xp_for_map = |map: &BTreeMap<String, f64>| -> f64 {
-        match plan.target_skill_id.as_deref() {
+        match report_target_skill_id.as_deref() {
             Some("MelvorBase:Combat") => map
                 .iter()
                 .filter(|(k, _)| catalog.skills.get(*k).is_some_and(|s| s.is_combat))
@@ -5568,12 +7479,13 @@ pub(crate) fn aggregate_chain_trials(
         // Populate ConsumableUsageSummary entries
         for (cid, total_consumed) in cons_totals {
             let mode = consumable_mode_for_item(catalog, &node.loadout, &cid);
-            let start_stock =
-                if catalog.currencies.contains_key(&cid) || cid == "MelvorBase:PrayerPoints" {
-                    req.profile.owned_pool.currency(&cid).max(0) as u64
-                } else {
-                    req.profile.owned_pool.consumable_quantity(&cid)
-                };
+            let is_curr = catalog.currencies.contains_key(&cid);
+            let start_stock = if is_curr || cid == "MelvorBase:PrayerPoints" {
+                req.profile.owned_pool.currency(&cid).max(0) as u64
+            } else {
+                consumable_qty_override_for_item(&node.loadout, &cid)
+                    .unwrap_or_else(|| req.profile.owned_pool.consumable_quantity(&cid))
+            };
             let burn_rate = safe_div(total_consumed, node_h);
             let runtime = if mode == DepletionMode::Deplete && burn_rate > 1e-9 {
                 Some(start_stock as f64 / burn_rate)
@@ -5586,7 +7498,7 @@ pub(crate) fn aggregate_chain_trials(
                 total_consumed * item_opportunity_value_gp(catalog, &cid)
             };
             nr.consumables.push(ConsumableUsageSummary {
-                display_name: display_name_for_item_or_currency(catalog, &cid, false),
+                display_name: display_name_for_item_or_currency(catalog, &cid, is_curr),
                 item_id: cid.clone(),
                 depletion_mode: mode,
                 starting_stock: start_stock,
@@ -5616,6 +7528,7 @@ pub(crate) fn aggregate_chain_trials(
 
     // Step-only rates for root node
     let root_nr = &flat_reports[plan.root_idx];
+    let root_node = &plan.nodes[plan.root_idx];
     let root_step_h = denominator_hours(
         root_nr.active_hours,
         root_nr.passive_wall_hours,
@@ -5628,14 +7541,24 @@ pub(crate) fn aggregate_chain_trials(
         .map(|s| s.root_direct_inputs_value_gp)
         .sum::<f64>()
         / n;
+    let root_is_gp_currency = root_node.is_currency && is_gp_currency(&root_node.item_id);
+    let mean_root_direct_gp_gained = if root_is_gp_currency {
+        0.0
+    } else {
+        samples
+            .iter()
+            .map(|s| s.node_samples[plan.root_idx].direct_gp_gained)
+            .sum::<f64>()
+            / n
+    };
     let root_byproduct_gp: f64 = root_nr
         .byproducts_produced
         .iter()
-        .filter(|(k, _)| !req.keep_byproducts.contains(*k))
+        .filter(|(k, _)| !should_keep_byproduct(req, plan, None, k, Some(root_node)))
         .map(|(k, &q)| q * item_sell_price_gp(catalog, k))
         .sum();
     let step_only_gp_per_hr = safe_div(
-        mean_output_gp + root_byproduct_gp
+        mean_output_gp + root_byproduct_gp + mean_root_direct_gp_gained
             - root_nr.direct_gp_cost
             - mean_root_inputs_val
             - root_nr.non_self_farmed_consumable_gp_cost,
@@ -5661,7 +7584,7 @@ pub(crate) fn aggregate_chain_trials(
         mode: req.mode.clone(),
         denominator: req.denominator,
         objective: req.objective,
-        target_skill_id: plan.target_skill_id.clone(),
+        target_skill_id: report_target_skill_id,
         any_cycle_detected: plan.any_cycle_detected,
         output_quantity: mean_output_qty,
         active_hours: mean_active_h,

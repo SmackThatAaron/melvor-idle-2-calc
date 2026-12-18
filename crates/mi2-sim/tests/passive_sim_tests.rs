@@ -3089,3 +3089,1294 @@ fn test_live_catalog_passive_farming_grain_mill_and_ranching_smoke() {
         assert!(xp.is_finite() && xp >= 0.0, "invalid XP for {skill}: {xp}");
     }
 }
+
+// =========================================================================
+// Wave C1 Regression Tests (C1, H1, H2, H3, H5, M1-M5, Shard 7 H6, L1-L3)
+// =========================================================================
+
+fn make_passive_consumable_item(
+    id: &str,
+    name: &str,
+    fits_in_slot: &str,
+    mods: Vec<ComponentModifier>,
+    consumes_on: Vec<mi2_data::TypedData>,
+) -> Item {
+    let mut item = make_item(id, name, 25);
+    item.capabilities.toolbelt = Some(mi2_data::ToolbeltCapability {
+        fits_in_slot: fits_in_slot.to_string(),
+        requirements: Vec::new(),
+        bonuses: if mods.is_empty() {
+            None
+        } else {
+            Some(ModifierBundle {
+                component: mods,
+                ..ModifierBundle::default()
+            })
+        },
+        can_equip_quantity: true,
+        consumes_on,
+    });
+    item
+}
+
+#[test]
+fn test_wave_c1_ranching_gain_experience_and_action_gain_item_consumables() {
+    use mi2_data::TypedData;
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+
+    let mut catalog = base_ranching_catalog();
+    // Make Chicken deterministic: requires_pets = true, single StandardHen variant (no ChonkyHen variance),
+    // base_variant = StandardHen so tick 1 & tick 2 are identical baseline except for consumables!
+    {
+        let chicken = catalog
+            .ranching_animals
+            .get_mut("MelvorBase:Chicken")
+            .unwrap();
+        chicken.requires_pets = true;
+        chicken.base_variant = Some("MelvorBase:StandardHen".to_string());
+        chicken.variants = vec![RanchingVariantRef {
+            variant_id: "MelvorBase:StandardHen".to_string(),
+            weight: 1.0,
+        }];
+        chicken.base_variant_interval = 36_000_000.0;
+        chicken.lifespan_interval = 72_000_000.0;
+        chicken.pack_satisfaction_bonuses.clear();
+        chicken.treats.clear();
+    }
+    // Single-animal coop so counts are exact
+    catalog
+        .ranching_enclosures
+        .get_mut("MelvorBase:ChickenCoopSmall")
+        .unwrap()
+        .animal_limit = 1;
+
+    // 1. Ranching Potion consuming on GainExperience (+100% Ranching XP)
+    catalog.items.insert(
+        "MelvorBase:TestRanchingPotion".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:TestRanchingPotion",
+            "Test Ranching Potion",
+            "MelvorBase:RanchingPotion",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Experience".to_string(),
+                    name: "PercentXPGained".to_string(),
+                },
+                value: 1.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Experience" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:GainExperience".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Skill" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    // 2. Repair Kit consuming on ActionGainItem (+100% Ranching Product Quantity)
+    catalog.items.insert(
+        "MelvorBase:TestRepairKit".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:TestRepairKit",
+            "Test Repair Kit",
+            "MelvorBase:RanchingUtility",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:RanchingAction".to_string(),
+                    name: "PercentProductQuantity".to_string(),
+                },
+                value: 1.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:ActionGainItem".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    let make_profile =
+        |pot_mode: DepletionMode, pot_qty: u64, kit_mode: DepletionMode, kit_qty: u64| {
+            let mut p = PlayerProfile::default();
+            p.ranching
+                .unlocked_lands
+                .insert("MelvorBase:Land1".to_string());
+            p.ranching.enclosures.insert(
+                "MelvorBase:Land1".to_string(),
+                RanchingEnclosureAssignment {
+                    enclosure_id: "MelvorBase:ChickenCoopSmall".to_string(),
+                    active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                        .into_iter()
+                        .collect(),
+                    animals: Vec::new(),
+                    auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+                },
+            );
+            let mut lo = SkillLoadout {
+                potion: Some(ConsumableSlotConfig {
+                    item_id: "MelvorBase:TestRanchingPotion".to_string(),
+                    depletion_mode: pot_mode,
+                    quantity_override: Some(pot_qty),
+                    enabled: true,
+                }),
+                ..SkillLoadout::default()
+            };
+            lo.extra_consumables.insert(
+                "MelvorBase:RanchingUtility".to_string(),
+                ConsumableSlotConfig {
+                    item_id: "MelvorBase:TestRepairKit".to_string(),
+                    depletion_mode: kit_mode,
+                    quantity_override: Some(kit_qty),
+                    enabled: true,
+                },
+            );
+            p.skill_loadouts
+                .insert("MelvorBase:Ranching".to_string(), lo);
+            p
+        };
+
+    // 3 potion charges: (1) AddNewAnimal XP, (2) first Pet() +10 XP, (3) Product tick 1 GrantRewards() XP -> depletes!
+    // 2 repair kit charges: Product tick 1 adds Egg + Feathers (2 distinct items > 0) -> depletes!
+    let demand =
+        PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+            .with_duration_hours(2.5)
+            .with_demand_id("c1_ranch");
+
+    let dep_profile = make_profile(DepletionMode::Deplete, 3, DepletionMode::Deplete, 2);
+    let plan_dep = partition_passive_slots(
+        &catalog,
+        &dep_profile,
+        std::slice::from_ref(&demand),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_dep = Xoshiro256PlusPlus::seed_from_u64(42);
+    let out_dep = simulate_passive_trial(&catalog, &dep_profile, &plan_dep, &mut rng_dep);
+
+    let inf_profile = make_profile(DepletionMode::Infinite, 100, DepletionMode::Infinite, 100);
+    let plan_inf = partition_passive_slots(
+        &catalog,
+        &inf_profile,
+        std::slice::from_ref(&demand),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_inf = Xoshiro256PlusPlus::seed_from_u64(42);
+    let out_inf = simulate_passive_trial(&catalog, &inf_profile, &plan_inf, &mut rng_inf);
+
+    // Exact consumption counts:
+    assert_eq!(
+        out_dep
+            .consumables_consumed
+            .get("MelvorBase:TestRanchingPotion")
+            .copied()
+            .unwrap_or(0),
+        3,
+        "GainExperience must fire on AddNewAnimal, first Pet(), and tick 1 GrantRewards()"
+    );
+    assert_eq!(
+        out_dep
+            .consumables_consumed
+            .get("MelvorBase:TestRepairKit")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "ActionGainItem must fire once per distinct product item (Egg + Feathers = 2) on tick 1"
+    );
+    // Infinite baseline consumes 4 potion charges (spawn + pet + tick 1 + tick 2) and 4 repair kit charges (2 ticks * 2 items)
+    assert_eq!(
+        out_inf
+            .consumables_consumed
+            .get("MelvorBase:TestRanchingPotion")
+            .copied()
+            .unwrap_or(0),
+        4
+    );
+    assert_eq!(
+        out_inf
+            .consumables_consumed
+            .get("MelvorBase:TestRepairKit")
+            .copied()
+            .unwrap_or(0),
+        4
+    );
+
+    // Immediate rebuild after tick 1 depletion means tick 2 gets UNBUFFED XP and UNBUFFED Eggs/Feathers!
+    let dep_xp = out_dep
+        .xp_by_skill
+        .get("MelvorBase:Ranching")
+        .copied()
+        .unwrap_or(0.0);
+    let inf_xp = out_inf
+        .xp_by_skill
+        .get("MelvorBase:Ranching")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        dep_xp < inf_xp - 5.0,
+        "Depleted Ranching potion must immediately rebuild XP stats for tick 2 (dep={dep_xp}, inf={inf_xp})"
+    );
+    let dep_eggs = out_dep.products.get("MelvorBase:Egg").copied().unwrap_or(0);
+    let inf_eggs = out_inf.products.get("MelvorBase:Egg").copied().unwrap_or(0);
+    assert!(
+        dep_eggs < inf_eggs,
+        "Depleted ActionGainItem RepairKit must immediately rebuild product qty for tick 2 (dep={dep_eggs}, inf={inf_eggs})"
+    );
+}
+
+#[test]
+fn test_wave_c1_farming_initial_plant_and_batch_harvest_immediate_rebuild() {
+    use mi2_data::TypedData;
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+
+    let mut catalog = base_farming_catalog();
+
+    // H1 potion: consumes on FarmingRecipePlanted, grants +100% PercentProductQuantity
+    catalog.items.insert(
+        "MelvorBase:TestPlantPotion".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:TestPlantPotion",
+            "Test Plant Potion",
+            "MelvorBase:FarmingPotion",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:FarmingAction".to_string(),
+                    name: "PercentProductQuantity".to_string(),
+                },
+                value: 1.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:FarmingRecipePlanted".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    // H2 potion: consumes on FarmingRecipeGrown, grants +100% PercentProductQuantity AND +100% Farming XP
+    catalog.items.insert(
+        "MelvorBase:TestGrownPotion".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:TestGrownPotion",
+            "Test Grown Potion",
+            "MelvorBase:FarmingPotion",
+            vec![
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "PercentProductQuantity".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Experience".to_string(),
+                        name: "PercentXPGained".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Experience" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+            vec![TypedData {
+                kind: "MelvorBase:FarmingRecipeGrown".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    // --- H1: 1 plot, 1-charge RecipePlanted potion depletes on initial plant of plot 0 ---
+    let mut profile_h1 = PlayerProfile::default();
+    profile_h1
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    profile_h1.farming.default_water_plots = false;
+    let lo_h1 = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:TestPlantPotion".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(1),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    profile_h1
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), lo_h1);
+
+    let demand_h1 = PassiveDemand::farming("MelvorBase:Potato", 0)
+        .with_duration_hours(2.5)
+        .with_demand_id("h1_potato");
+    let plan_h1 = partition_passive_slots(
+        &catalog,
+        &profile_h1,
+        &[demand_h1],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_h1 = Xoshiro256PlusPlus::seed_from_u64(1);
+    let out_h1 = simulate_passive_trial(&catalog, &profile_h1, &plan_h1, &mut rng_h1);
+    assert_eq!(
+        out_h1
+            .consumables_consumed
+            .get("MelvorBase:TestPlantPotion")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    // Base Potato product = 50; because plot 0 depleted on initial planting, its own init_stats MUST rebuild to 50 (not stale 100)!
+    assert_eq!(
+        out_h1
+            .products
+            .get("MelvorBase:Potato")
+            .copied()
+            .unwrap_or(0),
+        50,
+        "H1: plot 0 must rebuild its own init_stats immediately when initial planting depletes a potion"
+    );
+
+    // --- H2: 2 plots maturing at identical t=2h with 1-charge RecipeGrown potion ---
+    let mut profile_h2 = PlayerProfile::default();
+    profile_h2
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    profile_h2
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment2".to_string());
+    profile_h2.farming.default_water_plots = false;
+    let lo_h2 = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:TestGrownPotion".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(1),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    profile_h2
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), lo_h2);
+
+    let demand_h2 = PassiveDemand::farming("MelvorBase:Potato", 0)
+        .with_duration_hours(2.5)
+        .with_demand_id("h2_potato");
+    let plan_h2 = partition_passive_slots(
+        &catalog,
+        &profile_h2,
+        &[demand_h2],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_h2 = Xoshiro256PlusPlus::seed_from_u64(2);
+    let out_h2 = simulate_passive_trial(&catalog, &profile_h2, &plan_h2, &mut rng_h2);
+    assert_eq!(
+        out_h2
+            .consumables_consumed
+            .get("MelvorBase:TestGrownPotion")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    // Plot 0 snapshotted 100 product in GrownState before RecipeGrown fired, then depleted ->
+    // Plot 0 harvest XP immediately rebuilt to unbuffed 40, and Plot 1 (same batch timestamp!)
+    // immediately rebuilt to unbuffed 50 product + 40 XP! Total: 150 Potato, 80 XP.
+    assert_eq!(
+        out_h2
+            .products
+            .get("MelvorBase:Potato")
+            .copied()
+            .unwrap_or(0),
+        150,
+        "H2: batch harvest depletion on plot 0 must immediately rebuild plot 1 in the same batch (100 + 50 = 150)"
+    );
+    let h2_xp = out_h2
+        .xp_by_skill
+        .get("MelvorBase:Farming")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (h2_xp - 80.0).abs() < 1e-6,
+        "H2: batch harvest depletion on RecipeGrown must immediately rebuild live harvest XP for both plots (expected 80, got {h2_xp})"
+    );
+}
+
+#[test]
+fn test_wave_c1_ranching_animal_fed_unconditional_grazing_and_starving() {
+    use mi2_data::TypedData;
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+
+    let mut catalog = base_ranching_catalog();
+    // Grazing Sheep with EMPTY eats!
+    catalog.ranching_animals.insert(
+        "MelvorBase:GrazingSheep".to_string(),
+        RanchingAnimal {
+            id: "MelvorBase:GrazingSheep".to_string(),
+            display_name: "Grazing Sheep".to_string(),
+            display_name_plural: Some("Grazing Sheep".to_string()),
+            icon: String::new(),
+            base_experience: 10.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 36_000_000.0,
+            lifespan_interval: 72_000_000.0,
+            product_interval: 3_600_000.0,
+            base_variant: Some("MelvorBase:StandardHen".to_string()),
+            variants: vec![RanchingVariantRef {
+                variant_id: "MelvorBase:StandardHen".to_string(),
+                weight: 1.0,
+            }],
+            products: vec![ItemQty {
+                item_id: "MelvorBase:Wool".to_string(),
+                quantity: 10,
+            }],
+            eats: Vec::new(),
+            treats: Vec::new(),
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            category: None,
+        },
+    );
+    catalog.ranching_enclosures.insert(
+        "MelvorBase:SheepPen1".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:SheepPen1".to_string(),
+            display_name: "Sheep Pen".to_string(),
+            icon: String::new(),
+            animals: vec![
+                "MelvorBase:GrazingSheep".to_string(),
+                "MelvorBase:Chicken".to_string(),
+            ],
+            animal_limit: 1,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            category: None,
+        },
+    );
+    // Deterministic Chicken
+    {
+        let ch = catalog
+            .ranching_animals
+            .get_mut("MelvorBase:Chicken")
+            .unwrap();
+        ch.base_variant = Some("MelvorBase:StandardHen".to_string());
+        ch.variants = vec![RanchingVariantRef {
+            variant_id: "MelvorBase:StandardHen".to_string(),
+            weight: 1.0,
+        }];
+        ch.lifespan_interval = 72_000_000.0;
+        ch.treats.clear();
+    }
+
+    // GiantHoneycomb: consumes on RanchingAnimalFed (+100% product quantity)
+    catalog.items.insert(
+        "MelvorBase:GiantHoneycomb".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:GiantHoneycomb",
+            "Giant Honeycomb",
+            "MelvorBase:RanchingUtility",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:RanchingAction".to_string(),
+                    name: "PercentProductQuantity".to_string(),
+                },
+                value: 1.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:RanchingAnimalFed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    let make_p = |qty: u64, mode: DepletionMode| {
+        let mut p = PlayerProfile::default();
+        p.ranching
+            .unlocked_lands
+            .insert("MelvorBase:Land1".to_string());
+        p.ranching.enclosures.insert(
+            "MelvorBase:Land1".to_string(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "MelvorBase:SheepPen1".to_string(),
+                active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                    .into_iter()
+                    .collect(),
+                animals: Vec::new(),
+                auto_buy_animals: [
+                    "MelvorBase:GrazingSheep".to_string(),
+                    "MelvorBase:Chicken".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        );
+        let mut lo = SkillLoadout::default();
+        lo.extra_consumables.insert(
+            "MelvorBase:RanchingUtility".to_string(),
+            ConsumableSlotConfig {
+                item_id: "MelvorBase:GiantHoneycomb".to_string(),
+                depletion_mode: mode,
+                quantity_override: Some(qty),
+                enabled: true,
+            },
+        );
+        p.skill_loadouts
+            .insert("MelvorBase:Ranching".to_string(), lo);
+        p
+    };
+
+    // Case 1: Grazing Sheep (empty eats) fires RanchingAnimalFed on tick 1, depletes 1 charge, and rebuilds stats!
+    let demand_sheep = PassiveDemand::ranching(
+        "MelvorBase:GrazingSheep",
+        Some("MelvorBase:Wool".to_string()),
+        0,
+    )
+    .with_duration_hours(3.5)
+    .with_demand_id("grazing");
+    let p_dep = make_p(1, DepletionMode::Deplete);
+    let plan_dep = partition_passive_slots(
+        &catalog,
+        &p_dep,
+        std::slice::from_ref(&demand_sheep),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng1 = Xoshiro256PlusPlus::seed_from_u64(11);
+    let out_dep = simulate_passive_trial(&catalog, &p_dep, &plan_dep, &mut rng1);
+    assert_eq!(
+        out_dep
+            .consumables_consumed
+            .get("MelvorBase:GiantHoneycomb")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "H3: RanchingAnimalFed must fire unconditionally for grazing animals with empty eats"
+    );
+
+    let p_inf = make_p(100, DepletionMode::Infinite);
+    let plan_inf = partition_passive_slots(
+        &catalog,
+        &p_inf,
+        std::slice::from_ref(&demand_sheep),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng2 = Xoshiro256PlusPlus::seed_from_u64(11);
+    let out_inf = simulate_passive_trial(&catalog, &p_inf, &plan_inf, &mut rng2);
+    assert!(
+        out_dep
+            .products
+            .get("MelvorBase:Wool")
+            .copied()
+            .unwrap_or(0)
+            < out_inf
+                .products
+                .get("MelvorBase:Wool")
+                .copied()
+                .unwrap_or(0),
+        "H3: depleting GiantHoneycomb on grazing food tick must immediately rebuild Ranching stats"
+    );
+
+    // Case 2: Starving Chicken with finite stock = 0 Grain still fires RanchingAnimalFed!
+    let mut demand_starve =
+        PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+            .with_duration_hours(2.5)
+            .with_demand_id("starving");
+    demand_starve.assume_infinite_inputs = false;
+    let p_starve = make_p(2, DepletionMode::Deplete);
+    let plan_starve = partition_passive_slots(
+        &catalog,
+        &p_starve,
+        &[demand_starve],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng3 = Xoshiro256PlusPlus::seed_from_u64(12);
+    let out_starve = simulate_passive_trial(&catalog, &p_starve, &plan_starve, &mut rng3);
+    assert_eq!(
+        out_starve
+            .consumables_consumed
+            .get("MelvorBase:GiantHoneycomb")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "H3: RanchingAnimalFed must still fire when finite feed consumption fails"
+    );
+    assert_eq!(
+        out_starve
+            .ingredients_consumed
+            .get("MelvorBase:Grain")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+}
+
+#[test]
+fn test_wave_c1_shared_bank_and_consumable_stocks_across_allocations() {
+    use mi2_data::TypedData;
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+
+    let mut catalog = base_farming_catalog();
+    catalog.items.insert(
+        "MelvorBase:SharedHarvestPotion".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:SharedHarvestPotion",
+            "Shared Harvest Potion",
+            "MelvorBase:FarmingPotion",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:FarmingAction".to_string(),
+                    name: "PercentProductQuantity".to_string(),
+                },
+                value: 0.5,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:FarmingRecipeHarvested".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .shop_purchases
+        .insert("MelvorBase:GrainMill".to_string(), 1);
+    profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment2".to_string());
+    profile.farming.default_compost_item = Some("MelvorBase:ProtectiveCompost".to_string());
+    profile.farming.default_water_plots = false;
+    // Strict finite shared stocks:
+    // - Only 2 ProtectiveCompost across BOTH Potato & Onion allocations
+    // - Only 2 SharedHarvestPotion charges across BOTH Potato & Onion allocations
+    // - Only 30 Wheat across BOTH Grain Mill allocations (enough for 3 ticks = 150 Flour total, NOT 300!)
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:PotatoSeed".to_string(), 30);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:OnionSeed".to_string(), 30);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:ProtectiveCompost".to_string(), 2);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:SharedHarvestPotion".to_string(), 2);
+    profile
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:Wheat".to_string(), 30);
+
+    let lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:SharedHarvestPotion".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), lo);
+
+    let mut d_potato = PassiveDemand::farming("MelvorBase:Potato", 200).with_demand_id("p1");
+    d_potato.assume_infinite_inputs = false;
+    let mut d_onion = PassiveDemand::farming("MelvorBase:Onion", 200).with_demand_id("p2");
+    d_onion.assume_infinite_inputs = false;
+    let mut d_mill1 = PassiveDemand::grain_mill("MelvorBase:Flour", 200).with_demand_id("m1");
+    d_mill1.assume_infinite_inputs = false;
+    let mut d_mill2 = PassiveDemand::grain_mill("MelvorBase:Flour", 200).with_demand_id("m2");
+    d_mill2.assume_infinite_inputs = false;
+
+    let plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        &[d_potato, d_onion, d_mill1, d_mill2],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(55);
+    let out = simulate_passive_trial(&catalog, &profile, &plan, &mut rng);
+
+    assert!(
+        out.compost_consumed
+            .get("MelvorBase:ProtectiveCompost")
+            .copied()
+            .unwrap_or(0)
+            <= 2,
+        "H5: finite compost must never be double-spent across sibling Farming allocations (consumed={:?})",
+        out.compost_consumed
+    );
+    assert!(
+        out.consumables_consumed
+            .get("MelvorBase:SharedHarvestPotion")
+            .copied()
+            .unwrap_or(0)
+            <= 2,
+        "H5: finite potion must never be double-spent across sibling Farming allocations (consumed={:?})",
+        out.consumables_consumed
+    );
+    assert!(
+        out.ingredients_consumed
+            .get("MelvorBase:Wheat")
+            .copied()
+            .unwrap_or(0)
+            <= 30,
+        "H5: finite grain must never be double-spent across sequential Grain Mill allocations (consumed={:?})",
+        out.ingredients_consumed
+    );
+    assert!(
+        out.products.get("MelvorBase:Flour").copied().unwrap_or(0) <= 150,
+        "H5: 30 Wheat can produce at most 150 Flour across both Grain Mill demands (got {:?})",
+        out.products.get("MelvorBase:Flour")
+    );
+}
+
+#[test]
+fn test_wave_c1_grain_mill_checkin_topup_no_doubling_preservation_and_ranching_tiebreak() {
+    let mut catalog = base_farming_catalog();
+    // M1: 5 min/craft (12 crafts/hr), 10 Wheat/craft -> 50 Flour/craft.
+    // Give +1490 max_stack (default 10? Wait: default hopper stack is 100 in passive.rs? Let's boost via FlatMaxItemStack!)
+    // Actually check base max_stack = 100, add +1400 -> 1500 Wheat = 150 crafts = 12.5h hopper!
+    catalog.items.insert(
+        "MelvorBase:MillBooster".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:MillBooster",
+            "Mill Booster",
+            "MelvorBase:FarmingTool",
+            vec![
+                // L1 check: +100% DoublingChance & +100% PreservationChance MUST be ignored by Grain Mill!
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "DoublingChance".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "PreservationChance".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingGrainMill".to_string(),
+                        name: "FlatMaxItemStack".to_string(),
+                    },
+                    value: 1400.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "GrainMill" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+            Vec::new(),
+        ),
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .shop_purchases
+        .insert("MelvorBase:GrainMill".to_string(), 1);
+    let mut lo = SkillLoadout::default();
+    lo.toolbelt.insert(
+        "MelvorBase:FarmingTool".to_string(),
+        "MelvorBase:MillBooster".to_string(),
+    );
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), lo);
+
+    // 162 crafts = 8,100 Flour = 13.5h total; hopper holds 1,500 Wheat = 12.5h.
+    // Under SingleWindow { hours: 12.0 }, scheduled check-in at t=12h MUST top up the hopper
+    // so total wall time is 13.5h (NOT 24h + 1h = 25h!).
+    let demand_m1 = PassiveDemand::grain_mill("MelvorBase:Flour", 8_100).with_demand_id("m1_mill");
+    let sched = AfkSchedule::SingleWindow {
+        hours: 12.0,
+        offline_cap_hours: None,
+    };
+    let plan = partition_passive_slots(&catalog, &profile, &[demand_m1], &sched, false);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(77);
+    let out = simulate_passive_trial(&catalog, &profile, &plan, &mut rng);
+
+    assert!(
+        (out.passive_wall_hours - 13.5).abs() < 0.05,
+        "M1: Grain Mill must top up hopper on scheduled check-in at t=12h and finish at 13.5h (got {})",
+        out.passive_wall_hours
+    );
+    // L1: Deterministic 162 crafts * 50 Flour = 8,100 (NO doubling) and 162 * 10 Wheat = 1,620 (NO preservation)!
+    assert_eq!(
+        out.products.get("MelvorBase:Flour").copied().unwrap_or(0),
+        8_100,
+        "L1: Grain Mill must NOT apply DoublingChance"
+    );
+    assert_eq!(
+        out.ingredients_consumed
+            .get("MelvorBase:Wheat")
+            .copied()
+            .unwrap_or(0),
+        1_620,
+        "L1: Grain Mill must NOT apply PreservationChance"
+    );
+
+    // --- M2: Ranching Step B tie-breaker (4 identical lands, 2 equal fixed-duration demands -> 2/2 split) ---
+    let rcat = base_ranching_catalog();
+    let mut rprof = PlayerProfile::default();
+    for i in 1..=4 {
+        let lid = format!("MelvorBase:Land{i}");
+        rprof.ranching.unlocked_lands.insert(lid.clone());
+        rprof.ranching.enclosures.insert(
+            lid,
+            RanchingEnclosureAssignment {
+                enclosure_id: "MelvorBase:ChickenCoopLarge".to_string(),
+                active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                    .into_iter()
+                    .collect(),
+                animals: Vec::new(),
+                auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+            },
+        );
+    }
+    let rd1 = PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+        .with_duration_hours(24.0)
+        .with_demand_id("r1");
+    let rd2 = PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+        .with_duration_hours(24.0)
+        .with_demand_id("r2");
+    let rplan =
+        partition_passive_slots(&rcat, &rprof, &[rd1, rd2], &AfkSchedule::Continuous, false);
+    assert_eq!(
+        rplan.allocation_for("r1").unwrap().assigned_slots.len(),
+        2,
+        "M2: Ranching Step B must tie-break equal est_h by fewest assigned enclosures (2/2 split)"
+    );
+    assert_eq!(
+        rplan.allocation_for("r2").unwrap().assigned_slots.len(),
+        2,
+        "M2: Ranching Step B must tie-break equal est_h by fewest assigned enclosures (2/2 split)"
+    );
+}
+
+#[test]
+fn test_wave_c1_flower_replant_finite_wine_locked_potion_serde_and_regrow_rebuild() {
+    use mi2_data::profile::{ConsumableSlotConfig, DepletionMode};
+    use mi2_data::{ToolbeltSlot, TypedData};
+
+    let mut catalog = base_farming_catalog();
+
+    // Add Marigold flower (BonusesWhenGrown, product.quantity = 0, 1h grow, 1h grown)
+    catalog.farming_recipes.insert(
+        "MelvorBase:Marigold".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:Marigold".to_string(),
+            display_name: "Marigold".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 10.0,
+            base_interval: 3_600_000.0, // 1h grow
+            product: ItemQty {
+                item_id: "MelvorBase:Potato".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:MarigoldSeed".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            disease_value_adjuster: -3.0,
+            pest_value_adjuster: -3.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: vec![shop_req("MelvorBase:FarmhandI")],
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 3_600_000.0, // 1h grown
+            bonuses_when_grown: Some(ModifierBundle::default()),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
+        },
+    );
+
+    // Locked Farming potion slot (M5)
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:FarmingPotionSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:FarmingPotionSlot".to_string(),
+            display_name: "Farming Potion Slot".to_string(),
+            skill_id: Some("MelvorBase:Farming".to_string()),
+            fits_type: "MelvorBase:FarmingPotion".to_string(),
+            unlock_requirements: vec![shop_req("MelvorBase:UnlockFarmingPotionSlot")],
+        },
+    );
+
+    // Plant potion granting +2 FlatRegrows (tests M3, M5, L3!)
+    catalog.items.insert(
+        "MelvorBase:RegrowPlantPotion".to_string(),
+        make_passive_consumable_item(
+            "MelvorBase:RegrowPlantPotion",
+            "Regrow Plant Potion",
+            "MelvorBase:FarmingPotion",
+            vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:FarmingAction".to_string(),
+                    name: "FlatRegrows".to_string(),
+                },
+                value: 2.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            vec![TypedData {
+                kind: "MelvorBase:FarmingRecipePlanted".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                    "Chance": 1.0
+                }),
+            }],
+        ),
+    );
+
+    // --- Shard 7 H6: PassiveDemand.compost_override double_option serde ---
+    let d_omitted: PassiveDemand = serde_json::from_value(json!({
+        "demand_id": "d1",
+        "target": { "Farming": { "recipe_id": "MelvorBase:Potato" } },
+        "target_quantity": 50
+    }))
+    .expect("deserialize omitted compost_override");
+    assert_eq!(d_omitted.compost_override, None);
+
+    let d_null: PassiveDemand = serde_json::from_value(json!({
+        "demand_id": "d2",
+        "target": { "Farming": { "recipe_id": "MelvorBase:Potato" } },
+        "target_quantity": 50,
+        "compost_override": null
+    }))
+    .expect("deserialize explicit null compost_override");
+    assert_eq!(d_null.compost_override, Some(None));
+
+    let d_some: PassiveDemand = serde_json::from_value(json!({
+        "demand_id": "d3",
+        "target": { "Farming": { "recipe_id": "MelvorBase:Potato" } },
+        "target_quantity": 50,
+        "compost_override": "MelvorBase:ProtectiveCompost"
+    }))
+    .expect("deserialize explicit Some compost_override");
+    assert_eq!(
+        d_some.compost_override,
+        Some(Some("MelvorBase:ProtectiveCompost".to_string()))
+    );
+
+    // --- M5: Locked potion slot does NOT consume potion charges ---
+    let mut prof_locked = PlayerProfile::default();
+    prof_locked
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    prof_locked.farming.default_water_plots = false;
+    let lo_pot = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:RegrowPlantPotion".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(5),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    prof_locked
+        .skill_loadouts
+        .insert("MelvorBase:Farming".to_string(), lo_pot.clone());
+    let d_pot_1 = PassiveDemand::farming("MelvorBase:Potato", 50).with_demand_id("locked_pot");
+    let plan_locked = partition_passive_slots(
+        &catalog,
+        &prof_locked,
+        std::slice::from_ref(&d_pot_1),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_l = Xoshiro256PlusPlus::seed_from_u64(1);
+    let out_locked = simulate_passive_trial(&catalog, &prof_locked, &plan_locked, &mut rng_l);
+    assert_eq!(
+        out_locked
+            .consumables_consumed
+            .get("MelvorBase:RegrowPlantPotion")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "M5: locked potion toolbelt slot must NOT consume potion charges"
+    );
+
+    // Unlock the potion slot -> now consumes!
+    let mut prof_unlocked = prof_locked.clone();
+    prof_unlocked
+        .shop_purchases
+        .insert("MelvorBase:UnlockFarmingPotionSlot".to_string(), 1);
+    let plan_unlocked = partition_passive_slots(
+        &catalog,
+        &prof_unlocked,
+        &[d_pot_1],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng_u = Xoshiro256PlusPlus::seed_from_u64(1);
+    let out_unlocked = simulate_passive_trial(&catalog, &prof_unlocked, &plan_unlocked, &mut rng_u);
+    assert_eq!(
+        out_unlocked
+            .consumables_consumed
+            .get("MelvorBase:RegrowPlantPotion")
+            .copied()
+            .unwrap_or(0),
+        1,
+        "M5: unlocked potion toolbelt slot must consume potion charges"
+    );
+
+    // --- M3 & L2: Flower replant fires FarmingRecipePlanted & records manual overhead; uncapped target_quantity > 0 doesn't steal slack ---
+    let mut prof_flower = prof_unlocked.clone();
+    prof_flower
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment2".to_string());
+    prof_flower
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment3".to_string());
+    // L2: Potato (needs 100) vs uncapped Marigold (target_quantity = 50 -> Infinity -> shouldn't steal slack plots!)
+    let plan_l2 = partition_passive_slots(
+        &catalog,
+        &prof_flower,
+        &[
+            PassiveDemand::farming("MelvorBase:Potato", 200).with_demand_id("pot"),
+            PassiveDemand::farming("MelvorBase:Marigold", 50).with_demand_id("mar"),
+        ],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    assert_eq!(
+        plan_l2.allocation_for("pot").unwrap().assigned_slots.len(),
+        2,
+        "L2: uncapped BonusesWhenGrown demand must return INFINITY and not steal slack plots from real crop"
+    );
+
+    // M3: Single-plot Marigold over 3.5h (1h grow + 1h grown -> replant at t=2h) fires RecipePlanted twice & records manual overhead
+    let mut prof_m3 = prof_unlocked.clone();
+    prof_m3.farming.unlocked_plots.clear();
+    prof_m3
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    let d_m3 = PassiveDemand::farming("MelvorBase:Marigold", 0)
+        .with_duration_hours(3.5)
+        .with_automated(false)
+        .with_demand_id("m3_flower");
+    let plan_m3 =
+        partition_passive_slots(&catalog, &prof_m3, &[d_m3], &AfkSchedule::Continuous, false);
+    let mut rng_m3 = Xoshiro256PlusPlus::seed_from_u64(3);
+    let out_m3 = simulate_passive_trial(&catalog, &prof_m3, &plan_m3, &mut rng_m3);
+    assert_eq!(
+        out_m3
+            .consumables_consumed
+            .get("MelvorBase:RegrowPlantPotion")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "M3: Flower initial plant + replant must fire FarmingRecipePlanted both times"
+    );
+    assert!(
+        out_m3.active_overhead_hours > 0.0,
+        "M3: Manual Flower replant must record manual check-in active overhead"
+    );
+
+    // --- M4: Finite Wine automation stock check ---
+    let mut prof_m4 = PlayerProfile::default();
+    prof_m4
+        .shop_purchases
+        .insert("MelvorBase:FarmhandI".to_string(), 1);
+    prof_m4
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    prof_m4.farming.plot_assignments.insert(
+        "MelvorBase:Allotment1".to_string(),
+        FarmingPlotAssignment {
+            auto_harvest: true,
+            auto_plant: true,
+            auto_water: true,
+            ..FarmingPlotAssignment::default()
+        },
+    );
+    prof_m4
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:PotatoSeed".to_string(), 100);
+    prof_m4
+        .owned_pool
+        .bank_quantities
+        .insert("MelvorBase:Wine".to_string(), 2); // Only enough for ONE automation payment (cost=2 Wine)
+    let mut d_m4 = PassiveDemand::farming("MelvorBase:Potato", 150).with_demand_id("m4_wine");
+    d_m4.assume_infinite_inputs = false;
+    let plan_m4 = partition_passive_slots(
+        &catalog,
+        &prof_m4,
+        &[d_m4],
+        &AfkSchedule::SingleWindow {
+            hours: 12.0,
+            offline_cap_hours: None,
+        },
+        false,
+    );
+    let mut rng_m4 = Xoshiro256PlusPlus::seed_from_u64(4);
+    let out_m4 = simulate_passive_trial(&catalog, &prof_m4, &plan_m4, &mut rng_m4);
+    assert!(
+        out_m4
+            .automation_items_consumed
+            .get("MelvorBase:Wine")
+            .copied()
+            .unwrap_or(0)
+            <= 2,
+        "M4: finite Wine automation stock must never be over-spent (consumed={:?})",
+        out_m4.automation_items_consumed
+    );
+    assert!(
+        out_m4.passive_wall_hours >= 12.0,
+        "M4: after Wine runs out, subsequent harvests must fall back to manual 12h check-in (wall={})",
+        out_m4.passive_wall_hours
+    );
+
+    // --- L3: Regrowing OrangeTree regrows_left cleanly rebuilt after initial plant depletes +2 FlatRegrows potion ---
+    let mut prof_l3 = prof_unlocked.clone();
+    prof_l3.farming.unlocked_plots.clear();
+    prof_l3
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Orchard1".to_string());
+    if let Some(pot) = prof_l3
+        .skill_loadouts
+        .get_mut("MelvorBase:Farming")
+        .and_then(|l| l.potion.as_mut())
+    {
+        pot.quantity_override = Some(1);
+    }
+    // 10h initial + 2*2h regrows = 14h -> 3 harvests = 300 Orange using 1 seed (base regrows=2).
+    // If stale regrows=4 persisted after initial plant depleted the 1-charge potion, 4 harvests (400 Orange)
+    // would occur by t=16.5h using only 1 seed! With L3 fix, plot must replant after 3 harvests (consuming 2 seeds by t=16.5h or yielding 300 by t=17h)!
+    let d_l3 = PassiveDemand::farming("MelvorBase:OrangeTree", 0)
+        .with_duration_hours(17.0)
+        .with_demand_id("l3_orange");
+    let plan_l3 =
+        partition_passive_slots(&catalog, &prof_l3, &[d_l3], &AfkSchedule::Continuous, false);
+    let mut rng_l3 = Xoshiro256PlusPlus::seed_from_u64(5);
+    let out_l3 = simulate_passive_trial(&catalog, &prof_l3, &plan_l3, &mut rng_l3);
+    // 3 harvests at t=10h, 12h, 14h -> replants at t=14h (takes 10h -> t=24h > 17h), so EXACTLY 300 Orange & 2 seeds!
+    assert_eq!(
+        out_l3
+            .products
+            .get("MelvorBase:Orange")
+            .copied()
+            .unwrap_or(0),
+        300,
+        "L3: post-depletion regrows_left must reflect rebuilt base regrows=2 (3 harvests = 300, not 4+ harvests)"
+    );
+    assert_eq!(
+        out_l3
+            .ingredients_consumed
+            .get("MelvorBase:OrangeTreeSeed")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "L3: OrangeTree must replant after 2 regrows (2 seeds planted: t=0 and t=14h)"
+    );
+}

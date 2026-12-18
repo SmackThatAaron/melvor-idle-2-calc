@@ -19,7 +19,7 @@ use mi2_sim::chain::{ChainRequest, ChainSimulationReport};
 use mi2_sim::combat::MicroBracketCache;
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
 use mi2_sim::runner::{
-    AlternativePreview, CombatLabReport, CombatLabRequest, SimRunner, SkillRankingRow,
+    AlternativePreview, CombatLabReport, CombatLabRequest, SimJobToken, SimRunner, SkillRankingRow,
 };
 use mi2_sim::schedule::AfkScheduleReport;
 use serde::{Deserialize, Serialize};
@@ -131,11 +131,13 @@ impl AppPaths {
     }
 }
 
+type CatalogSnapshot = (Arc<GameCatalog>, Arc<MicroBracketCache>);
+
 pub struct AppState {
     paths: AppPaths,
     sync_mutex: Mutex<()>,
-    catalog: RwLock<Option<Arc<GameCatalog>>>,
-    cache: RwLock<Arc<MicroBracketCache>>,
+    profile_mutex: Mutex<()>,
+    catalog_state: RwLock<Option<CatalogSnapshot>>,
     sync_status: RwLock<SyncStatusDto>,
     settings: RwLock<AppSettings>,
     jobs: Arc<JobCoordinator>,
@@ -155,8 +157,8 @@ impl AppState {
         Self {
             paths,
             sync_mutex: Mutex::new(()),
-            catalog: RwLock::new(None),
-            cache: RwLock::new(Arc::new(MicroBracketCache::new())),
+            profile_mutex: Mutex::new(()),
+            catalog_state: RwLock::new(None),
             sync_status: RwLock::new(initial_status),
             settings: RwLock::new(settings),
             jobs: Arc::new(JobCoordinator::new()),
@@ -181,7 +183,11 @@ impl AppState {
             synced_at_epoch_ms: Some(now_epoch_ms()),
             message: "Loaded in-memory catalog".to_string(),
         };
-        *state.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(catalog);
+        *state
+            .catalog_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((catalog, Arc::new(MicroBracketCache::new())));
         *state.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status;
         state
     }
@@ -194,18 +200,14 @@ impl AppState {
         &self.jobs
     }
 
-    pub fn catalog_snapshot(&self) -> Option<(Arc<GameCatalog>, Arc<MicroBracketCache>)> {
-        let cat = self
-            .catalog
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    pub fn catalog_snapshot(&self) -> Option<CatalogSnapshot> {
+        let guard = self.catalog_state.read().unwrap_or_else(|e| e.into_inner());
+        guard
             .as_ref()
-            .cloned()?;
-        let cache = Arc::clone(&self.cache.read().unwrap_or_else(|e| e.into_inner()));
-        Some((cat, cache))
+            .map(|(cat, cache)| (Arc::clone(cat), Arc::clone(cache)))
     }
 
-    fn require_catalog(&self) -> Result<(Arc<GameCatalog>, Arc<MicroBracketCache>), String> {
+    fn require_catalog(&self) -> Result<CatalogSnapshot, String> {
         self.catalog_snapshot().ok_or_else(|| {
             "Melvor Idle 2 game catalog is not loaded yet; run sync_steam_data first".to_string()
         })
@@ -343,10 +345,18 @@ impl AppState {
         // Cancel any in-flight simulations against the old catalog before swapping to the new patch.
         let _ = self.jobs.cancel(SimChannel::All);
 
-        // Swap catalog and reset combat micro-bracket cache so stale patch data is never reused.
-        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
-        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(MicroBracketCache::new());
+        // Atomically swap (catalog, fresh micro-bracket cache) under one lock so readers never see
+        // a mismatched catalog/cache pair.
+        *self
+            .catalog_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::new(catalog), Arc::new(MicroBracketCache::new())));
         *self.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status.clone();
+
+        // Cancel again after swap to invalidate any request that grabbed the previous snapshot
+        // between the first cancel and the write lock acquisition.
+        let _ = self.jobs.cancel(SimChannel::All);
 
         {
             let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
@@ -374,7 +384,7 @@ impl AppState {
         let _sync_guard = self.sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if custom_path.is_none()
             && self
-                .catalog
+                .catalog_state
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some()
@@ -390,7 +400,7 @@ impl AppState {
             Ok(status) => status,
             Err(err) => {
                 if self
-                    .catalog
+                    .catalog_state
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some()
@@ -430,6 +440,7 @@ impl AppState {
     }
 
     pub fn save_profile_core(&self, mut profile: PlayerProfile) -> Result<ProfileSummary, String> {
+        let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
         profile.sync_unlock_mirrors();
         profile.updated_at_epoch_ms = now_epoch_ms();
         save_profile_atomic(&self.paths.profiles_dir, &profile).map_err(|e| e.to_string())?;
@@ -442,11 +453,13 @@ impl AppState {
         new_id: &str,
         new_name: &str,
     ) -> Result<PlayerProfile, String> {
+        let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
         store_clone_profile(&self.paths.profiles_dir, source_id, new_id, new_name)
             .map_err(|e| e.to_string())
     }
 
     pub fn delete_profile_core(&self, profile_id: &str) -> Result<(), String> {
+        let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
         store_delete_profile(&self.paths.profiles_dir, profile_id).map_err(|e| e.to_string())
     }
 
@@ -464,6 +477,7 @@ impl AppState {
             import_save_file(Path::new(path), &catalog).map_err(|e| e.to_string())?;
         imported.profile.sync_unlock_mirrors();
         if save_to_profiles {
+            let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
             save_profile_atomic(&self.paths.profiles_dir, &imported.profile)
                 .map_err(|e| e.to_string())?;
         }
@@ -482,13 +496,33 @@ impl AppState {
         self.jobs.start_chain_job(catalog, cache, req, sink)
     }
 
+    pub fn start_chain_sim_with_token(
+        &self,
+        req: ChainRequest,
+        sink: Arc<dyn SimEventSink>,
+        token: SimJobToken,
+    ) -> Result<StartedJob<ChainSimulationReport>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        self.jobs
+            .start_chain_job_with_token(catalog, cache, req, sink, token)
+    }
+
     pub fn preview_alternatives_core(
         &self,
         req: ChainRequest,
         node_path: Vec<String>,
     ) -> Result<Vec<AlternativePreview>, String> {
-        let (catalog, cache) = self.require_catalog()?;
         let token = self.jobs.next_token(SimChannel::Alternatives);
+        self.preview_alternatives_with_token(req, node_path, token)
+    }
+
+    pub fn preview_alternatives_with_token(
+        &self,
+        req: ChainRequest,
+        node_path: Vec<String>,
+        token: SimJobToken,
+    ) -> Result<Vec<AlternativePreview>, String> {
+        let (catalog, cache) = self.require_catalog()?;
         let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
         runner
             .preview_node_alternatives(&req, &node_path, &token)
@@ -504,20 +538,51 @@ impl AppState {
         self.jobs.start_rankings_job(catalog, cache, req, sink)
     }
 
+    pub fn start_skill_rankings_with_token(
+        &self,
+        req: RankingRequest,
+        sink: Arc<dyn SimEventSink>,
+        token: SimJobToken,
+    ) -> Result<StartedJob<Vec<SkillRankingRow>>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        self.jobs
+            .start_rankings_job_with_token(catalog, cache, req, sink, token)
+    }
+
     pub fn run_auto_equip_core(&self, req: AutoEquipRequest) -> Result<AutoEquipResult, String> {
+        let token = self.jobs.next_token(SimChannel::AutoEquip);
+        self.run_auto_equip_with_token(req, token)
+    }
+
+    pub fn run_auto_equip_with_token(
+        &self,
+        req: AutoEquipRequest,
+        token: SimJobToken,
+    ) -> Result<AutoEquipResult, String> {
         let (catalog, cache) = self.require_catalog()?;
         let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
-        Ok(runner.auto_equip_best_owned(
-            &req.profile,
-            &req.target,
-            req.goal,
-            req.include_consumables,
-        ))
+        runner
+            .auto_equip_best_owned_with_token(
+                &req.profile,
+                &req.target,
+                req.goal,
+                req.include_consumables,
+                &token,
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn run_combat_lab_core(&self, req: CombatLabRequest) -> Result<CombatLabReport, String> {
-        let (catalog, cache) = self.require_catalog()?;
         let token = self.jobs.next_token(SimChannel::CombatLab);
+        self.run_combat_lab_with_token(req, token)
+    }
+
+    pub fn run_combat_lab_with_token(
+        &self,
+        req: CombatLabRequest,
+        token: SimJobToken,
+    ) -> Result<CombatLabReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
         let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
         runner
             .run_combat_lab(&req, &token)
@@ -528,8 +593,16 @@ impl AppState {
         &self,
         req: AfkScheduleOptimizeRequest,
     ) -> Result<AfkScheduleReport, String> {
-        let (catalog, cache) = self.require_catalog()?;
         let token = self.jobs.next_token(SimChannel::AfkSchedule);
+        self.optimize_afk_schedule_with_token(req, token)
+    }
+
+    pub fn optimize_afk_schedule_with_token(
+        &self,
+        req: AfkScheduleOptimizeRequest,
+        token: SimJobToken,
+    ) -> Result<AfkScheduleReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
         let schedule = req
             .schedule
             .unwrap_or_else(|| req.chain_request.effective_afk_schedule());
@@ -692,8 +765,10 @@ pub async fn start_chain_sim(
     state: tauri::State<'_, Arc<AppState>>,
     req: ChainRequest,
 ) -> Result<JobStartedDto, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Chain);
+    let st = Arc::clone(state.inner());
     let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
-    let started = state.start_chain_sim_core(req, sink)?;
+    let started = run_blocking(move || st.start_chain_sim_with_token(req, sink, token)).await?;
     Ok(JobStartedDto {
         job_id: started.job_id,
     })
@@ -705,8 +780,9 @@ pub async fn preview_alternatives(
     req: ChainRequest,
     node_path: Vec<String>,
 ) -> Result<Vec<AlternativePreview>, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Alternatives);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.preview_alternatives_core(req, node_path)).await
+    run_blocking(move || st.preview_alternatives_with_token(req, node_path, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -715,8 +791,11 @@ pub async fn start_skill_rankings(
     state: tauri::State<'_, Arc<AppState>>,
     req: RankingRequest,
 ) -> Result<JobStartedDto, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let st = Arc::clone(state.inner());
     let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
-    let started = state.start_skill_rankings_core(req, sink)?;
+    let started =
+        run_blocking(move || st.start_skill_rankings_with_token(req, sink, token)).await?;
     Ok(JobStartedDto {
         job_id: started.job_id,
     })
@@ -727,8 +806,9 @@ pub async fn run_auto_equip(
     state: tauri::State<'_, Arc<AppState>>,
     req: AutoEquipRequest,
 ) -> Result<AutoEquipResult, String> {
+    let token = state.jobs().bump_next_token(SimChannel::AutoEquip);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.run_auto_equip_core(req)).await
+    run_blocking(move || st.run_auto_equip_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -736,8 +816,9 @@ pub async fn run_combat_lab(
     state: tauri::State<'_, Arc<AppState>>,
     req: CombatLabRequest,
 ) -> Result<CombatLabReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::CombatLab);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.run_combat_lab_core(req)).await
+    run_blocking(move || st.run_combat_lab_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -745,8 +826,9 @@ pub async fn optimize_afk_schedule(
     state: tauri::State<'_, Arc<AppState>>,
     req: AfkScheduleOptimizeRequest,
 ) -> Result<AfkScheduleReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::AfkSchedule);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.optimize_afk_schedule_core(req)).await
+    run_blocking(move || st.optimize_afk_schedule_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -754,5 +836,11 @@ pub async fn cancel_sim(
     state: tauri::State<'_, Arc<AppState>>,
     channel: SimChannel,
 ) -> Result<CancelSimDto, String> {
-    Ok(state.cancel_sim_core(channel))
+    let dto = state.jobs().bump_cancel(channel);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || {
+        st.jobs().wait_emit_barrier(channel);
+        Ok(dto)
+    })
+    .await
 }

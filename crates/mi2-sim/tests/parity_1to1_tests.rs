@@ -2070,8 +2070,10 @@ fn test_wave_b_character_has_ward_checks_base_max_ward_after_ward_breaks() {
         DepletionMode::Infinite,
     ));
 
-    let mut cfg = CombatSimConfig::default();
-    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let cfg = CombatSimConfig {
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..CombatSimConfig::default()
+    };
     let mut rng_w = Xoshiro256PlusPlus::seed_from_u64(9101);
     let out_ward = simulate_combat_trial_with_config(
         &catalog,
@@ -2371,56 +2373,56 @@ fn test_wave_b_strength_rank4_player_style_modifies_enemy_armour() {
     }
 
     // (b) Live Steam PCK verification of real MelvorBase:StrengthRank4 if installed
-    if let Some(catalog) = real_catalog() {
-        if let Some(sr4_id) = catalog
+    if let Some(catalog) = real_catalog()
+        && let Some(sr4_id) = catalog
             .mastery_guild_bonuses
             .keys()
             .find(|id| id.ends_with("StrengthRank4"))
-        {
-            if let Some(armored_enemy) = catalog.enemies.values().find(|e| {
-                e.stats
-                    .stats
-                    .get("MelvorBase:Armour")
-                    .copied()
-                    .unwrap_or(0.0)
-                    >= 20.0
-            }) {
-                let mut base_prof = PlayerProfile::default();
-                base_prof.set_skill_level("MelvorBase:Attack", 50);
-                base_prof.set_skill_level("MelvorBase:Strength", 50);
-                base_prof.set_skill_level("MelvorBase:Magic", 50);
-                let mut sr4_prof = base_prof.clone();
-                sr4_prof.mastery_guild_bonuses.insert(sr4_id.clone());
+        && let Some(armored_enemy) = catalog.enemies.values().find(|e| {
+            e.stats
+                .stats
+                .get("MelvorBase:Armour")
+                .copied()
+                .unwrap_or(0.0)
+                >= 20.0
+        })
+    {
+        let mut base_prof = PlayerProfile::default();
+        base_prof.set_skill_level("MelvorBase:Attack", 50);
+        base_prof.set_skill_level("MelvorBase:Strength", 50);
+        base_prof.set_skill_level("MelvorBase:Magic", 50);
+        let mut sr4_prof = base_prof.clone();
+        sr4_prof.mastery_guild_bonuses.insert(sr4_id.clone());
 
-                let mut melee_ld = SkillLoadout::default();
-                melee_ld.attack_stance = Some("MelvorBase:Stab".to_string());
-                let base_sum = build_encounter_summary(
-                    catalog,
-                    &base_prof,
-                    &melee_ld,
-                    &armored_enemy.id,
-                    None,
-                    false,
-                )
-                .expect("base live summary");
-                let sr4_sum = build_encounter_summary(
-                    catalog,
-                    &sr4_prof,
-                    &melee_ld,
-                    &armored_enemy.id,
-                    None,
-                    false,
-                )
-                .expect("sr4 live summary");
-                assert!(
-                    sr4_sum.enemy_snapshot.armour < base_sum.enemy_snapshot.armour,
-                    "real {} must reduce {} Armour when Player uses Melee ({} vs {})",
-                    sr4_id,
-                    armored_enemy.id,
-                    sr4_sum.enemy_snapshot.armour,
-                    base_sum.enemy_snapshot.armour
-                );
-            }
-        }
+        let melee_ld = SkillLoadout {
+            attack_stance: Some("MelvorBase:Stab".to_string()),
+            ..SkillLoadout::default()
+        };
+        let base_sum = build_encounter_summary(
+            catalog,
+            &base_prof,
+            &melee_ld,
+            &armored_enemy.id,
+            None,
+            false,
+        )
+        .expect("base live summary");
+        let sr4_sum = build_encounter_summary(
+            catalog,
+            &sr4_prof,
+            &melee_ld,
+            &armored_enemy.id,
+            None,
+            false,
+        )
+        .expect("sr4 live summary");
+        assert!(
+            sr4_sum.enemy_snapshot.armour < base_sum.enemy_snapshot.armour,
+            "real {} must reduce {} Armour when Player uses Melee ({} vs {})",
+            sr4_id,
+            armored_enemy.id,
+            sr4_sum.enemy_snapshot.armour,
+            base_sum.enemy_snapshot.armour
+        );
     }
 }

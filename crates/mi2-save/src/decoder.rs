@@ -1619,14 +1619,12 @@ fn decode_statistics(
                 )?;
             }
         }
-        "MelvorBase:Ranching" => {
-            if cursor.version >= save_version::ALPHA_0_7_0 {
-                read_dictionary_stat_list(
-                    cursor,
-                    Some(&mut out.ranching_animal_statistics),
-                    "RanchingStats.Animal",
-                )?;
-            }
+        "MelvorBase:Ranching" if cursor.version >= save_version::ALPHA_0_7_0 => {
+            read_dictionary_stat_list(
+                cursor,
+                Some(&mut out.ranching_animal_statistics),
+                "RanchingStats.Animal",
+            )?;
         }
         _ => {}
     }

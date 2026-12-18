@@ -8,7 +8,7 @@ use mi2_data::requirements::Requirement;
 use mi2_data::{CostBundle, CurrencyQty, GameCatalog, Item, ItemQty, SchemaWarning};
 use mi2_pck::pck::GameFingerprint;
 use mi2_sim::chain::ChainTarget;
-use mi2_sim::passive::PassiveTarget;
+use mi2_sim::passive::{BASE_GRAIN_MILL_INTERVAL_MS, PassiveTarget};
 use mi2_sim::skills::SkillActionTarget;
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,10 @@ pub struct ItemSummaryDto {
     pub is_food: bool,
     pub is_compost: bool,
     pub is_openable: bool,
+    #[serde(default)]
+    pub is_hunting_trap: bool,
+    #[serde(default)]
+    pub is_fishing_bait: bool,
     pub equipment_slot_type: Option<String>,
     pub occupies_slots: Vec<String>,
     pub toolbelt_slot: Option<String>,
@@ -55,6 +59,8 @@ pub struct ItemSummaryDto {
     pub damage_type: Option<String>,
     pub elements: Vec<String>,
     pub ammo_type: Option<String>,
+    #[serde(default)]
+    pub required_ammo_type: Option<String>,
     pub base_healing: Option<i64>,
     pub can_equip_quantity: bool,
     pub equipment_requirements: Vec<Requirement>,
@@ -151,6 +157,8 @@ pub struct SlayerMasterSummaryDto {
     pub base_task_length: u32,
     pub reroll_cost: CurrencyQty,
     pub block_slot_count: usize,
+    #[serde(default)]
+    pub block_slot_requirements: Vec<Vec<Requirement>>,
     pub block_cost: CurrencyQty,
     pub reward_currency: String,
     pub unlock_requirements: Vec<Requirement>,
@@ -623,6 +631,8 @@ pub fn build_catalog_index(
                 is_food: fd.is_some(),
                 is_compost: it.capabilities.compost.is_some(),
                 is_openable: it.capabilities.openable.is_some(),
+                is_hunting_trap: it.capabilities.hunting_trap.is_some(),
+                is_fishing_bait: it.capabilities.fishing_bait.is_some(),
                 equipment_slot_type: eq.map(|e| e.equipment_type.clone()),
                 occupies_slots: eq
                     .map(|e| {
@@ -637,9 +647,8 @@ pub fn build_catalog_index(
                 weapon_type: wp.map(|w| w.weapon_type.clone()),
                 damage_type: wp.map(|w| w.damage_type.clone()),
                 elements: wp.map(|w| w.elements.clone()).unwrap_or_default(),
-                ammo_type: eq
-                    .and_then(|e| e.ammo_type.clone())
-                    .or_else(|| wp.and_then(|w| w.required_ammo_type.clone())),
+                ammo_type: eq.and_then(|e| e.ammo_type.clone()),
+                required_ammo_type: wp.and_then(|w| w.required_ammo_type.clone()),
                 base_healing: fd.map(|f| f.base_healing),
                 can_equip_quantity: eq.is_some_and(|e| e.can_equip_quantity)
                     || tb.is_some_and(|t| t.can_equip_quantity),
@@ -704,13 +713,16 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_woodcutting_recipe_requirements(r),
         });
     }
 
     for r in catalog.mining_recipes.values() {
         let mut products = vec![r.product.item_id.clone()];
         products.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        if let Some(b) = &r.bar_item {
+            products.push(b.clone());
+        }
         if let Some(s) = &r.stone_item {
             products.push(s.clone());
         }
@@ -731,7 +743,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_mining_recipe_requirements(r),
         });
     }
 
@@ -760,7 +772,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: r.base_experience,
             base_interval: (r.base_min_interval + r.base_max_interval) * 0.5,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_fishing_recipe_requirements(r),
         });
     }
 
@@ -783,7 +795,7 @@ pub fn build_catalog_index(
             ),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.steps.max(1) as f64,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_artisan_recipe_requirements(r),
         });
     }
 
@@ -804,7 +816,7 @@ pub fn build_catalog_index(
             ),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_cooking_recipe_requirements(r),
         });
     }
 
@@ -828,7 +840,7 @@ pub fn build_catalog_index(
                 + r.base_heating_interval
                 + r.base_stirring_interval
                 + r.base_bottling_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_herblore_recipe_requirements(r),
         });
     }
 
@@ -850,7 +862,7 @@ pub fn build_catalog_index(
             ),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_firemaking_recipe_requirements(r),
         });
     }
 
@@ -877,52 +889,67 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: a.base_experience,
             base_interval: avg_steps * avg_track + avg_trap,
-            requirements: a.requirements.clone(),
+            requirements: catalog.effective_hunting_animal_requirements(a),
         });
     }
 
     for c in catalog.agility_courses.values() {
-        let Some(first_path_id) = c.paths.first() else {
-            continue;
-        };
-        let path_obj = catalog.agility_course_paths.get(first_path_id);
-        let base_experience = path_obj.map_or(0.0, |p| p.base_experience);
-        let base_interval: f64 = path_obj.map_or(0.0, |p| {
-            p.obstacles
+        let multi_path = c.paths.len() > 1;
+        let eff_reqs = catalog.effective_agility_course_requirements(c);
+        let ingredients = dedup_sorted(
+            c.entry_cost
                 .iter()
-                .filter_map(|oid| catalog.agility_obstacles.get(oid))
-                .map(|o| o.base_interval)
-                .sum()
-        });
-        let mut products: Vec<String> = c
-            .completion_rewards
-            .iter()
-            .flat_map(|cr| cr.items.iter().map(|i| i.item_id.clone()))
-            .collect();
-        if let Some(p) = path_obj {
-            products.extend(p.random_obstacle_products.iter().map(|i| i.item_id.clone()));
+                .flat_map(|ec| ec.items.iter().map(|i| i.item_id.clone())),
+        );
+        for path_id in &c.paths {
+            let path_obj = catalog.agility_course_paths.get(path_id);
+            let path_name = path_obj
+                .map(|p| p.display_name.as_str())
+                .unwrap_or(path_id.as_str());
+            let base_experience = path_obj.map_or(0.0, |p| p.base_experience);
+            let base_interval: f64 = path_obj.map_or(0.0, |p| {
+                p.obstacles
+                    .iter()
+                    .filter_map(|oid| catalog.agility_obstacles.get(oid))
+                    .map(|o| o.base_interval)
+                    .sum()
+            });
+            let mut products: Vec<String> = c
+                .completion_rewards
+                .iter()
+                .flat_map(|cr| cr.items.iter().map(|i| i.item_id.clone()))
+                .collect();
+            if let Some(p) = path_obj {
+                products.extend(p.random_obstacle_products.iter().map(|i| i.item_id.clone()));
+            }
+            let id = if multi_path {
+                format!("{}::{}", c.id, path_id)
+            } else {
+                c.id.clone()
+            };
+            let display_name = if multi_path {
+                format!("{} ({})", c.display_name, path_name)
+            } else {
+                c.display_name.clone()
+            };
+            recipes.push(RecipeSummaryDto {
+                id,
+                skill_id: "MelvorBase:Agility".to_string(),
+                kind: "agility".to_string(),
+                display_name,
+                icon_url: icon(&c.icon),
+                category: Some(c.location.clone()),
+                target: ChainTarget::SkillAction(SkillActionTarget::Agility {
+                    course_id: c.id.clone(),
+                    path_id: path_id.clone(),
+                }),
+                product_item_ids: dedup_sorted(products),
+                ingredient_item_ids: ingredients.clone(),
+                base_experience,
+                base_interval,
+                requirements: eff_reqs.clone(),
+            });
         }
-        let ingredients = c
-            .entry_cost
-            .iter()
-            .flat_map(|ec| ec.items.iter().map(|i| i.item_id.clone()));
-        recipes.push(RecipeSummaryDto {
-            id: c.id.clone(),
-            skill_id: "MelvorBase:Agility".to_string(),
-            kind: "agility".to_string(),
-            display_name: c.display_name.clone(),
-            icon_url: icon(&c.icon),
-            category: Some(c.location.clone()),
-            target: ChainTarget::SkillAction(SkillActionTarget::Agility {
-                course_id: c.id.clone(),
-                path_id: first_path_id.clone(),
-            }),
-            product_item_ids: dedup_sorted(products),
-            ingredient_item_ids: dedup_sorted(ingredients),
-            base_experience,
-            base_interval,
-            requirements: c.requirements.clone(),
-        });
     }
 
     for r in catalog.thieving_recipes.values() {
@@ -946,7 +973,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.stages.max(1) as f64,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_thieving_recipe_requirements(r),
         });
     }
 
@@ -965,7 +992,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: Vec::new(),
             base_experience: c.base_experience,
             base_interval: c.base_interval,
-            requirements: c.requirements.clone(),
+            requirements: catalog.effective_astrology_constellation_requirements(c),
         });
     }
 
@@ -989,7 +1016,7 @@ pub fn build_catalog_index(
             ),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
-            requirements: r.requirements.clone(),
+            requirements: catalog.effective_farming_recipe_requirements(r),
         });
     }
 
@@ -1009,8 +1036,8 @@ pub fn build_catalog_index(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
             base_experience: r.base_experience,
-            base_interval: 0.0,
-            requirements: r.requirements.clone(),
+            base_interval: BASE_GRAIN_MILL_INTERVAL_MS,
+            requirements: catalog.effective_grain_mill_recipe_requirements(r),
         });
     }
 
@@ -1030,7 +1057,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(a.eats.iter().map(|e| e.item_id.clone())),
             base_experience: a.base_experience,
             base_interval: a.product_interval,
-            requirements: a.requirements.clone(),
+            requirements: catalog.effective_ranching_animal_requirements(a),
         });
     }
 
@@ -1060,7 +1087,7 @@ pub fn build_catalog_index(
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default(),
             drop_item_ids: dedup_sorted(e.drops.all_item_ids()),
-            requirements: e.requirements.clone(),
+            requirements: catalog.effective_enemy_requirements(e),
         })
         .collect();
 
@@ -1075,7 +1102,7 @@ pub fn build_catalog_index(
             difficulty: a.difficulty.clone(),
             darkness: a.darkness,
             enemies: a.enemies.clone(),
-            unlock_requirements: a.unlock_requirements.clone(),
+            unlock_requirements: catalog.effective_combat_area_requirements(a),
         })
         .collect();
 
@@ -1098,7 +1125,7 @@ pub fn build_catalog_index(
                 wave_count: d.waves.len(),
                 enemy_ids,
                 reward_item_ids: dedup_sorted(d.rewards.all_item_ids()),
-                unlock_requirements: d.unlock_requirements.clone(),
+                unlock_requirements: catalog.effective_dungeon_requirements(d),
             }
         })
         .collect();
@@ -1122,6 +1149,11 @@ pub fn build_catalog_index(
                 base_task_length: m.base_task_length,
                 reroll_cost: m.reroll_cost.clone(),
                 block_slot_count: m.block_slots.len(),
+                block_slot_requirements: m
+                    .block_slots
+                    .iter()
+                    .map(|s| s.unlock_requirements.clone())
+                    .collect(),
                 block_cost: m.block_cost.clone(),
                 reward_currency: m.reward_currency.clone(),
                 unlock_requirements: m.unlock_requirements.clone(),
@@ -1158,7 +1190,7 @@ pub fn build_catalog_index(
                 subcategory_id: sp.subcategory.clone(),
                 costs: sp.costs.clone(),
                 default_buy_limit: sp.default_buy_limit,
-                requirements: sp.requirements.clone(),
+                requirements: catalog.effective_shop_purchase_requirements(sp),
             }
         })
         .collect();
@@ -1222,7 +1254,7 @@ pub fn build_catalog_index(
             preferred_bait: a.preferred_bait.clone(),
             trap_type: a.trap_type.clone(),
             enable_trapless: a.enable_trapless,
-            requirements: a.requirements.clone(),
+            requirements: catalog.effective_hunting_animal_requirements(a),
         })
         .collect();
 
@@ -1260,7 +1292,7 @@ pub fn build_catalog_index(
                 icon_url: icon(&c.icon),
                 location: c.location.clone(),
                 paths,
-                requirements: c.requirements.clone(),
+                requirements: catalog.effective_agility_course_requirements(c),
             }
         })
         .collect();
@@ -1290,7 +1322,7 @@ pub fn build_catalog_index(
             minor_nodes: c.minor_nodes.clone(),
             major_nodes: c.major_nodes.clone(),
             minor_node_unlock_knowledge: c.minor_node_unlock_knowledge.clone(),
-            requirements: c.requirements.clone(),
+            requirements: catalog.effective_astrology_constellation_requirements(c),
         })
         .collect();
 
@@ -1428,7 +1460,7 @@ pub fn build_catalog_index(
             base_variant: a.base_variant.clone(),
             variants: a.variants.iter().map(|v| v.variant_id.clone()).collect(),
             products: a.products.clone(),
-            requirements: a.requirements.clone(),
+            requirements: catalog.effective_ranching_animal_requirements(a),
         })
         .collect();
 

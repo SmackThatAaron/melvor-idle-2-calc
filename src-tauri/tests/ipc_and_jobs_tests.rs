@@ -1634,3 +1634,359 @@ fn test_live_steam_end_to_end_ipc_and_dto_export() {
             .expect("must write live DTO export JSON");
     }
 }
+
+#[test]
+fn test_wave_d_atomic_catalog_channels_dto_requirements_multipath_and_items() {
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use mi2_data::{
+        AgilityCourse, AgilityCoursePath, AgilityObstacle, FishingBaitCapability, GrainMillRecipe,
+        HuntingTrapCapability, RecipeCategory, SlayerBlockSlot, SlayerMaster,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let mut catalog = make_synthetic_catalog(Some(&paths.icons_dir()));
+
+    // 1. M7 & Shard 8 C3: Distinct `ammo_type` vs `required_ammo_type`, `is_hunting_trap`, `is_fishing_bait`
+    let mut bow = make_item("MelvorBase:TestBow", "Test Bow", "", 100);
+    bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".to_string(),
+        damage_type: "MelvorBase:Physical".to_string(),
+        elements: Vec::new(),
+        required_ammo_type: Some("MelvorBase:Arrows".to_string()),
+    });
+    catalog.items.insert(bow.id.clone(), bow);
+
+    let mut arrow = make_item("MelvorBase:TestArrow", "Test Arrow", "", 5);
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".to_string(),
+        occupies_slots: vec!["MelvorBase:Ammo".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: Some("MelvorBase:Arrows".to_string()),
+        consumes_on: Vec::new(),
+    });
+    catalog.items.insert(arrow.id.clone(), arrow);
+
+    let mut trap = make_item("MelvorBase:SnareTrap", "Snare Trap", "", 15);
+    trap.capabilities.hunting_trap = Some(HuntingTrapCapability {
+        trap_type: "MelvorBase:Snare".to_string(),
+        trap_bonuses: Vec::new(),
+        fail_bonuses: Vec::new(),
+    });
+    catalog.items.insert(trap.id.clone(), trap);
+
+    let mut bait = make_item("MelvorBase:WormBait", "Worm Bait", "", 2);
+    bait.capabilities.fishing_bait = Some(FishingBaitCapability { bonuses: None });
+    catalog.items.insert(bait.id.clone(), bait);
+
+    // 2. L3: Mining bar_item included in product_item_ids; L2: Grain Mill base_interval = 300_000.0
+    catalog
+        .mining_recipes
+        .get_mut("MelvorBase:CopperVein")
+        .unwrap()
+        .bar_item = Some("MelvorBase:CopperBar".to_string());
+    catalog.grain_mill_recipes.insert(
+        "MelvorBase:TestFlour".to_string(),
+        GrainMillRecipe {
+            id: "MelvorBase:TestFlour".to_string(),
+            display_name: "Test Flour".to_string(),
+            icon: String::new(),
+            category: None,
+            base_experience: 12.0,
+            product: ItemQty {
+                item_id: "MelvorBase:CopperOre".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // 3. H8: Parent category & display_requirements merged into RecipeSummaryDto.requirements
+    let cat_req = Requirement {
+        kind: RequirementKind::Level {
+            skill_id: "MelvorBase:Smithing".to_string(),
+            level: 75,
+        },
+        is_or: false,
+    };
+    catalog.recipe_categories.insert(
+        "MelvorBase:EliteBars".to_string(),
+        RecipeCategory {
+            id: "MelvorBase:EliteBars".to_string(),
+            display_name: "Elite Bars".to_string(),
+            icon: String::new(),
+            requirements: vec![cat_req.clone()],
+            display_requirements: Vec::new(),
+        },
+    );
+    let copper_bar_rec = catalog
+        .artisan_recipes
+        .get_mut("MelvorBase:SmeltCopperBar")
+        .unwrap();
+    copper_bar_rec.category = Some("MelvorBase:EliteBars".to_string());
+
+    // 4. H9: Multi-path Agility course enumerates all paths in RecipeSummaryDto
+    catalog.agility_obstacles.insert(
+        "MelvorBase:Obs1".to_string(),
+        AgilityObstacle {
+            id: "MelvorBase:Obs1".to_string(),
+            display_name: "Obs 1".to_string(),
+            icon: String::new(),
+            base_interval: 2_500.0,
+            technique: None,
+            difficulty: 1.0,
+            damage: 0.0,
+            is_trap: false,
+            shortcut_costs: None,
+            shortcut_requirements: Vec::new(),
+        },
+    );
+    catalog.agility_course_paths.insert(
+        "MelvorBase:NorthPath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:NorthPath".to_string(),
+            display_name: "North".to_string(),
+            obstacles: vec!["MelvorBase:Obs1".to_string()],
+            base_experience: 20.0,
+            base_technique_experience: 5.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_course_paths.insert(
+        "MelvorBase:SouthPath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:SouthPath".to_string(),
+            display_name: "South".to_string(),
+            obstacles: vec!["MelvorBase:Obs1".to_string()],
+            base_experience: 30.0,
+            base_technique_experience: 5.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_courses.insert(
+        "MelvorBase:SplitCourse".to_string(),
+        AgilityCourse {
+            id: "MelvorBase:SplitCourse".to_string(),
+            display_name: "Split Course".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:SplitLoc".to_string(),
+            paths: vec![
+                "MelvorBase:NorthPath".to_string(),
+                "MelvorBase:SouthPath".to_string(),
+            ],
+            entry_cost: None,
+            completion_rewards: None,
+            timed_completion_rewards: Vec::new(),
+            gives_technique_xp: false,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // 5. M7: SlayerMasterSummaryDto.block_slot_requirements
+    let slot_req = Requirement {
+        kind: RequirementKind::Level {
+            skill_id: "MelvorBase:Combat".to_string(),
+            level: 40,
+        },
+        is_or: false,
+    };
+    catalog.slayer_masters.insert(
+        "MelvorBase:MasterOne".to_string(),
+        SlayerMaster {
+            id: "MelvorBase:MasterOne".to_string(),
+            display_name: "Master One".to_string(),
+            icon: String::new(),
+            areas: vec!["MelvorBase:GoblinCamp".to_string()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 10,
+            reroll_cost: gp(50),
+            block_slots: vec![
+                SlayerBlockSlot {
+                    id: "MelvorBase:Slot1".to_string(),
+                    unlock_requirements: Vec::new(),
+                },
+                SlayerBlockSlot {
+                    id: "MelvorBase:Slot2".to_string(),
+                    unlock_requirements: vec![slot_req.clone()],
+                },
+            ],
+            block_cost: gp(100),
+            reward_currency: "MelvorBase:GP".to_string(),
+        },
+    );
+
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    let dto = build_catalog_index(&catalog, None);
+
+    // Verify ItemSummaryDto fields
+    let bow_dto = dto
+        .items
+        .iter()
+        .find(|i| i.id == "MelvorBase:TestBow")
+        .expect("TestBow in DTO");
+    assert_eq!(bow_dto.ammo_type, None, "bow must NOT populate ammo_type");
+    assert_eq!(
+        bow_dto.required_ammo_type.as_deref(),
+        Some("MelvorBase:Arrows"),
+        "bow must populate required_ammo_type"
+    );
+    let arrow_dto = dto
+        .items
+        .iter()
+        .find(|i| i.id == "MelvorBase:TestArrow")
+        .expect("TestArrow in DTO");
+    assert_eq!(
+        arrow_dto.ammo_type.as_deref(),
+        Some("MelvorBase:Arrows"),
+        "arrow must populate ammo_type"
+    );
+    assert_eq!(arrow_dto.required_ammo_type, None);
+
+    let trap_dto = dto
+        .items
+        .iter()
+        .find(|i| i.id == "MelvorBase:SnareTrap")
+        .expect("SnareTrap in DTO");
+    assert!(trap_dto.is_hunting_trap && !trap_dto.is_fishing_bait);
+    let bait_dto = dto
+        .items
+        .iter()
+        .find(|i| i.id == "MelvorBase:WormBait")
+        .expect("WormBait in DTO");
+    assert!(bait_dto.is_fishing_bait && !bait_dto.is_hunting_trap);
+
+    // Verify Mining bar_item, Grain Mill interval, merged category requirements, multi-path Agility
+    let mining_dto = dto
+        .recipes
+        .iter()
+        .find(|r| r.id == "MelvorBase:CopperVein")
+        .expect("CopperVein recipe in DTO");
+    assert!(
+        mining_dto
+            .product_item_ids
+            .contains(&"MelvorBase:CopperBar".to_string()),
+        "L3: Mining product_item_ids must include bar_item"
+    );
+    let mill_dto = dto
+        .recipes
+        .iter()
+        .find(|r| r.id == "MelvorBase:TestFlour")
+        .expect("GrainMill recipe in DTO");
+    assert!(
+        (mill_dto.base_interval - mi2_sim::passive::BASE_GRAIN_MILL_INTERVAL_MS).abs() < 1e-6,
+        "L2: GrainMill base_interval must equal BASE_GRAIN_MILL_INTERVAL_MS (300_000.0)"
+    );
+    let smelt_dto = dto
+        .recipes
+        .iter()
+        .find(|r| r.id == "MelvorBase:SmeltCopperBar")
+        .expect("SmeltCopperBar recipe in DTO");
+    assert!(
+        smelt_dto.requirements.contains(&cat_req),
+        "H8: RecipeSummaryDto.requirements must include merged parent category requirements"
+    );
+    assert!(dto.recipes.iter().any(|r| {
+        r.id == "MelvorBase:SplitCourse::MelvorBase:NorthPath"
+            && r.display_name == "Split Course (North)"
+    }));
+    assert!(dto.recipes.iter().any(|r| {
+        r.id == "MelvorBase:SplitCourse::MelvorBase:SouthPath"
+            && r.display_name == "Split Course (South)"
+    }));
+
+    // Verify SlayerMasterSummaryDto.block_slot_requirements
+    let sm_dto = dto
+        .slayer_masters
+        .iter()
+        .find(|m| m.id == "MelvorBase:MasterOne")
+        .expect("MasterOne in DTO");
+    assert_eq!(sm_dto.block_slot_count, 2);
+    assert_eq!(sm_dto.block_slot_requirements.len(), 2);
+    assert!(sm_dto.block_slot_requirements[0].is_empty());
+    assert_eq!(sm_dto.block_slot_requirements[1], vec![slot_req]);
+
+    // 6. H11, H12 & M6: Atomic (catalog, cache) snapshot, SimChannel::All covers all 6 channels,
+    //    and pre-linearized cancelled tokens cancel AutoEquip & CombatLab immediately!
+    let state = AppState::with_catalog(paths, Arc::new(catalog));
+    let snap1 = state.catalog_snapshot().expect("snapshot present");
+    let snap2 = state.catalog_snapshot().expect("snapshot present");
+    assert!(Arc::ptr_eq(&snap1.0, &snap2.0));
+    assert!(Arc::ptr_eq(&snap1.1, &snap2.1));
+
+    let channels = [
+        SimChannel::Chain,
+        SimChannel::Rankings,
+        SimChannel::Alternatives,
+        SimChannel::CombatLab,
+        SimChannel::AfkSchedule,
+        SimChannel::AutoEquip,
+    ];
+    let gens_before: Vec<u64> = channels
+        .iter()
+        .map(|&ch| state.jobs().current_generation(ch))
+        .collect();
+    let cancel_all = state.cancel_sim_core(SimChannel::All);
+    for (ch, before) in channels.iter().zip(gens_before.iter()) {
+        let after = state.jobs().current_generation(*ch);
+        assert!(
+            after > *before,
+            "SimChannel::All must bump channel {ch:?} (before={before}, after={after})"
+        );
+        assert!(cancel_all.new_generation >= after);
+    }
+
+    // Pre-cancelled AutoEquip & CombatLab tokens fail immediately with cancellation error
+    let profile = make_test_profile();
+    let stale_ae_token = state.jobs().bump_next_token(SimChannel::AutoEquip);
+    let _newer_ae_token = state.jobs().bump_next_token(SimChannel::AutoEquip);
+    let ae_err = state.run_auto_equip_with_token(
+        AutoEquipRequest {
+            profile: profile.clone(),
+            target: AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: "MelvorBase:NormalTree".to_string(),
+            }),
+            goal: AutoEquipGoal::MaxXpPerHr,
+            include_consumables: false,
+        },
+        stale_ae_token,
+    );
+    assert!(
+        ae_err.is_err() && ae_err.unwrap_err().contains("cancelled"),
+        "Superseded AutoEquip token must fail immediately with cancellation"
+    );
+
+    let stale_cl_token = state.jobs().bump_next_token(SimChannel::CombatLab);
+    let _newer_cl_token = state.jobs().bump_next_token(SimChannel::CombatLab);
+    let cl_err = state.run_combat_lab_with_token(
+        CombatLabRequest {
+            profile,
+            target: CombatTarget::Enemy("MelvorBase:Goblin".to_string()),
+            duration_hours: 0.25,
+            trials: 8,
+            ..CombatLabRequest::default()
+        },
+        stale_cl_token,
+    );
+    assert!(
+        cl_err.is_err() && cl_err.unwrap_err().contains("cancelled"),
+        "Superseded CombatLab token must fail immediately with cancellation"
+    );
+}

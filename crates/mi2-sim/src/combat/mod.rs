@@ -128,6 +128,10 @@ pub struct CombatSimConfig {
     pub skill_level_cap: u32,
     #[serde(default)]
     pub ignore_unlock_requirements: bool,
+    /// When `false`, [`MicroBracketCache`] still serves existing hits in O(1) but skips running a
+    /// full 64-encounter `populate_bracket` warmup on a miss (ideal for short DAG candidate probes).
+    #[serde(default = "default_true")]
+    pub populate_bracket_cache: bool,
 }
 
 impl Default for CombatSimConfig {
@@ -141,6 +145,7 @@ impl Default for CombatSimConfig {
             time_weather: None,
             skill_level_cap: DEFAULT_SKILL_LEVEL_CAP,
             ignore_unlock_requirements: false,
+            populate_bracket_cache: true,
         }
     }
 }

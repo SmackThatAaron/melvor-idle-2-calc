@@ -92,10 +92,10 @@ pub fn extract_game_bundle(
     fs::create_dir_all(&icons_dir)?;
 
     let melvor_base_bytes = archive.read_entry(MELVOR_BASE_ENTRY_PATH)?;
-    write_atomic(&melvor_base_path, &melvor_base_bytes)?;
+    write_atomic(&melvor_base_path, &melvor_base_bytes, true)?;
 
     let en_gb_po_bytes = archive.read_entry(EN_GB_PO_ENTRY_PATH)?;
-    write_atomic(&en_gb_po_path, &en_gb_po_bytes)?;
+    write_atomic(&en_gb_po_path, &en_gb_po_bytes, true)?;
 
     // Gather all icon `res://` paths referenced in MelvorBase.json + C#-referenced `Assets/Icons/`.
     let melvor_base_text = std::str::from_utf8(&melvor_base_bytes).map_err(|e| {
@@ -146,7 +146,9 @@ pub fn extract_game_bundle(
         let digest = Md5::digest(res_path.as_bytes());
         let filename = format!("{}.{}", bytes_to_lower_hex(&digest), decoded.ext);
         let disk_path = icons_dir.join(&filename);
-        write_atomic(&disk_path, &decoded.bytes)?;
+        // Atomic temp-file + rename prevents torn reads and cross-thread collisions without issuing
+        // thousands of per-icon fsync() flushes; durability is fenced by `bundle_manifest.json`.
+        write_atomic(&disk_path, &decoded.bytes, false)?;
 
         cached_icons.insert(res_path.clone(), filename);
         icon_manifest.insert(res_path, disk_path);
@@ -157,7 +159,7 @@ pub fn extract_game_bundle(
         icons: cached_icons,
     };
     let manifest_bytes = serde_json::to_vec(&cached_manifest)?;
-    write_atomic(&manifest_path, &manifest_bytes)?;
+    write_atomic(&manifest_path, &manifest_bytes, true)?;
 
     Ok(ExtractedBundle {
         fingerprint,
@@ -269,7 +271,7 @@ fn parse_godot_import_ctex_path(import_text: &str) -> Option<String> {
     None
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PckError> {
+fn write_atomic(target: &Path, bytes: &[u8], durable: bool) -> Result<(), PckError> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -283,7 +285,9 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PckError> {
         .suffix(".tmp")
         .tempfile_in(parent)?;
     tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
+    if durable {
+        tmp.as_file().sync_all()?;
+    }
     tmp.persist(target).map_err(|err| PckError::Io(err.error))?;
     Ok(())
 }

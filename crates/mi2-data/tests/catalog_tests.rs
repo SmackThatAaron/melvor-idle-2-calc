@@ -2378,8 +2378,10 @@ fn test_wave_a_synthetic_or_impossible_level_astro_table_heists_and_9_condition_
     assert!(shard_unlocked);
 
     // DemoLocked in DisplayRequirements gates selectable_shop_purchases / combat_areas / dungeons.
-    let mut demo = PlayerProfile::default();
-    demo.is_demo = true;
+    let demo = PlayerProfile {
+        is_demo: true,
+        ..PlayerProfile::default()
+    };
     assert!(catalog.selectable_shop_purchases(&demo, false).is_empty());
     assert!(catalog.selectable_combat_areas(&demo, false).is_empty());
     assert!(catalog.selectable_dungeons(&demo, false).is_empty());

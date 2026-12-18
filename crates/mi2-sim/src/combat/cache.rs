@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use mi2_data::GameCatalog;
 use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig};
@@ -134,16 +134,21 @@ impl MicroBracketEntry {
     }
 }
 
+type InFlightSlot = Arc<Mutex<Option<Option<Arc<MicroBracketEntry>>>>>;
+
 /// Thread-safe (`RwLock`-backed) cache of literal tick-simulated combat encounter samples keyed
 /// by `(target_id, loadout_hash, level_bracket, env_hash)`.
 ///
 /// Designed for safe sharing (`&MicroBracketCache` / `Arc<MicroBracketCache>`) across Rayon
 /// Monte Carlo threads in Stage-1 previews and Stage-2 full simulations while preserving
 /// exact boundary drops to literal tick simulation on dynamic level-ups and finite depletion.
+/// Per-key single-flight deduplication ensures concurrent threads missing on the same key
+/// populate the bracket only once instead of duplicating 64-encounter warmups.
 #[derive(Debug)]
 pub struct MicroBracketCache {
     sample_count: usize,
     entries: RwLock<HashMap<MicroBracketKey, Arc<MicroBracketEntry>>>,
+    in_flight: Mutex<HashMap<MicroBracketKey, InFlightSlot>>,
 }
 
 impl Default for MicroBracketCache {
@@ -161,6 +166,7 @@ impl MicroBracketCache {
         Self {
             sample_count: sample_count.max(8),
             entries: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -203,7 +209,17 @@ impl MicroBracketCache {
             return None;
         }
 
-        let key = build_bracket_key(
+        let cfg_key = hash_cfg_env(cfg);
+        let env_hash = match session.cached_env_hash.get() {
+            Some((cached_cfg, cached_env)) if cached_cfg == cfg_key => cached_env,
+            _ => {
+                let computed = hash_env(&session.profile, cfg);
+                session.cached_env_hash.set(Some((cfg_key, computed)));
+                computed
+            }
+        };
+
+        let key = build_bracket_key_with_env_hash(
             &session.profile,
             &session.base_loadout,
             &session.mask,
@@ -211,6 +227,7 @@ impl MicroBracketCache {
             area_id,
             is_dungeon,
             cfg,
+            env_hash,
         );
 
         if let Ok(guard) = self.entries.read()
@@ -219,8 +236,58 @@ impl MicroBracketCache {
             return Some(Arc::clone(existing));
         }
 
-        // Populate outside write lock so parallel threads don't block readers
-        let entry = Arc::new(populate_bracket(
+        if !cfg.populate_bracket_cache {
+            return None;
+        }
+
+        // Single-flight deduplication: if another Rayon thread is already populating this exact
+        // bracket key, wait on its per-key slot rather than running 64 duplicate fights.
+        let slot = {
+            let mut map = self.in_flight.lock().ok()?;
+            // Re-check populated cache under lock in case the prior leader just finished
+            if let Ok(guard) = self.entries.read()
+                && let Some(existing) = guard.get(&key)
+            {
+                return Some(Arc::clone(existing));
+            }
+            Arc::clone(
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+
+        let mut slot_guard = slot.lock().ok()?;
+        if let Some(done) = slot_guard.as_ref() {
+            return done.clone();
+        }
+
+        // Re-check entries after acquiring slot lock (leader may have already inserted)
+        if let Ok(guard) = self.entries.read()
+            && let Some(existing) = guard.get(&key)
+        {
+            let res = Some(Arc::clone(existing));
+            *slot_guard = Some(res.clone());
+            return res;
+        }
+
+        // Drop guard guarantees in_flight cleanup even if populate_bracket unwinds
+        struct InFlightCleanup<'a> {
+            in_flight: &'a Mutex<HashMap<MicroBracketKey, InFlightSlot>>,
+            key: MicroBracketKey,
+        }
+        impl Drop for InFlightCleanup<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.in_flight.lock() {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _cleanup = InFlightCleanup {
+            in_flight: &self.in_flight,
+            key: key.clone(),
+        };
+
+        let entry = populate_bracket(
             catalog,
             &session.profile,
             &session.base_loadout,
@@ -231,13 +298,22 @@ impl MicroBracketCache {
             cfg,
             self.sample_count,
             key_seed(&key),
-        )?);
+        )
+        .map(Arc::new);
 
-        if let Ok(mut guard) = self.entries.write() {
-            let stored = guard.entry(key).or_insert_with(|| Arc::clone(&entry));
-            return Some(Arc::clone(stored));
-        }
-        Some(entry)
+        let result = if let Some(entry_arc) = entry {
+            if let Ok(mut guard) = self.entries.write() {
+                let stored = guard.entry(key).or_insert_with(|| Arc::clone(&entry_arc));
+                Some(Arc::clone(stored))
+            } else {
+                Some(entry_arc)
+            }
+        } else {
+            None
+        };
+
+        *slot_guard = Some(result.clone());
+        result
     }
 }
 
@@ -667,9 +743,32 @@ pub fn build_bracket_key(
     is_dungeon: bool,
     cfg: &CombatSimConfig,
 ) -> MicroBracketKey {
+    let env_hash = hash_env(profile, cfg);
+    build_bracket_key_with_env_hash(
+        profile,
+        base_loadout,
+        mask,
+        target_id,
+        area_id,
+        is_dungeon,
+        cfg,
+        env_hash,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bracket_key_with_env_hash(
+    profile: &PlayerProfile,
+    base_loadout: &SkillLoadout,
+    mask: &ActiveConsumableMask,
+    target_id: &str,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    cfg: &CombatSimConfig,
+    env_hash: u64,
+) -> MicroBracketKey {
     let eff = mask.effective_loadout(base_loadout);
     let loadout_hash = hash_loadout(&eff, mask);
-    let env_hash = hash_env(profile, cfg);
     MicroBracketKey {
         target_id: target_id.to_string(),
         area_id: area_id.map(String::from),
@@ -727,29 +826,82 @@ fn hash_loadout(loadout: &SkillLoadout, mask: &ActiveConsumableMask) -> u64 {
     h.finish()
 }
 
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Zero-allocation, order-independent commutative hash of any unordered entry iterator.
+#[inline]
+fn hash_unordered<I, F>(iter: I, mut hash_item: F, h: &mut FnvHasher)
+where
+    I: IntoIterator,
+    F: FnMut(I::Item, &mut FnvHasher),
+{
+    let mut count = 0usize;
+    let mut sum = 0u64;
+    let mut xor = 0u64;
+    for item in iter {
+        let mut eh = FnvHasher::new();
+        hash_item(item, &mut eh);
+        let v = eh.finish();
+        sum = sum.wrapping_add(mix64(v));
+        xor ^= mix64(v.rotate_left(17));
+        count += 1;
+    }
+    count.hash(h);
+    sum.hash(h);
+    xor.hash(h);
+}
+
+#[inline]
 fn hash_f64_bits(v: f64, h: &mut FnvHasher) {
     let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
     bits.hash(h);
 }
 
 fn hash_f64_map(map: &HashMap<String, f64>, h: &mut FnvHasher) {
-    let mut entries: Vec<(&String, f64)> = map.iter().map(|(k, &v)| (k, v)).collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    entries.len().hash(h);
-    for (k, v) in entries {
-        k.hash(h);
-        hash_f64_bits(v, h);
-    }
+    hash_unordered(
+        map.iter(),
+        |(k, &v), eh| {
+            k.hash(eh);
+            hash_f64_bits(v, eh);
+        },
+        h,
+    );
 }
 
 fn hash_nested_f64_map(map: &HashMap<String, HashMap<String, f64>>, h: &mut FnvHasher) {
-    let mut outer: Vec<(&String, &HashMap<String, f64>)> = map.iter().collect();
-    outer.sort_by(|a, b| a.0.cmp(b.0));
-    outer.len().hash(h);
-    for (k, inner) in outer {
-        k.hash(h);
-        hash_f64_map(inner, h);
+    hash_unordered(
+        map.iter(),
+        |(k, inner), eh| {
+            k.hash(eh);
+            hash_f64_map(inner, eh);
+        },
+        h,
+    );
+}
+
+fn hash_cfg_env(cfg: &CombatSimConfig) -> u64 {
+    let mut h = FnvHasher::new();
+    cfg.ignore_unlock_requirements.hash(&mut h);
+    match &cfg.time_weather {
+        None => 0u8.hash(&mut h),
+        Some(TimeWeatherConfig::AverageFullCycle) => 1u8.hash(&mut h),
+        Some(TimeWeatherConfig::Pinned {
+            day_segment,
+            weather_type,
+        }) => {
+            2u8.hash(&mut h);
+            day_segment.hash(&mut h);
+            weather_type.hash(&mut h);
+        }
     }
+    h.finish()
 }
 
 fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
@@ -758,55 +910,64 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
     cfg.ignore_unlock_requirements.hash(&mut h);
 
     // Hash ALL skill levels (non-combat levels can unlock equipment/prayers/toolbelt/conditions!)
-    let mut skills: Vec<(&String, u32)> =
-        profile.skills.iter().map(|(k, v)| (k, v.level)).collect();
-    skills.sort_by(|a, b| a.0.cmp(b.0));
-    for (sid, lvl) in skills {
-        sid.hash(&mut h);
-        lvl.hash(&mut h);
-    }
+    hash_unordered(
+        profile.skills.iter(),
+        |(sid, prog), eh| {
+            sid.hash(eh);
+            prog.level.hash(eh);
+        },
+        &mut h,
+    );
 
-    // Deterministic sorted order for HashMap fields on PlayerProfile
-    let mut shops: Vec<(&String, &u32)> = profile.shop_purchases.iter().collect();
-    shops.sort_by(|a, b| a.0.cmp(b.0));
-    for (k, v) in shops {
-        k.hash(&mut h);
-        v.hash(&mut h);
-    }
+    // Zero-allocation order-independent hashing for HashMap fields on PlayerProfile
+    hash_unordered(
+        profile.shop_purchases.iter(),
+        |(k, v), eh| {
+            k.hash(eh);
+            v.hash(eh);
+        },
+        &mut h,
+    );
     for q in &profile.completed_quests {
         q.hash(&mut h);
     }
-    let mut q_steps: Vec<(&String, &u32)> = profile.active_quest_steps.iter().collect();
-    q_steps.sort_by(|a, b| a.0.cmp(b.0));
-    for (k, v) in q_steps {
-        k.hash(&mut h);
-        v.hash(&mut h);
-    }
+    hash_unordered(
+        profile.active_quest_steps.iter(),
+        |(k, v), eh| {
+            k.hash(eh);
+            v.hash(eh);
+        },
+        &mut h,
+    );
     for p in &profile.owned_pets {
         p.hash(&mut h);
     }
     for b in &profile.mastery_guild_bonuses {
         b.hash(&mut h);
     }
-    let mut mg_ranks: Vec<(&String, _)> = profile.mastery_guild_ranks.iter().collect();
-    mg_ranks.sort_by(|a, b| a.0.cmp(b.0));
-    for (sk, ranks) in mg_ranks {
-        sk.hash(&mut h);
-        for r in ranks {
-            r.hash(&mut h);
-        }
-    }
-    let mut astro: Vec<(&String, _)> = profile.astrology_constellations.iter().collect();
-    astro.sort_by(|a, b| a.0.cmp(b.0));
-    for (cid, st) in astro {
-        cid.hash(&mut h);
-        for mn in &st.unlocked_minor_nodes {
-            mn.hash(&mut h);
-        }
-        for mj in &st.unlocked_major_nodes {
-            mj.hash(&mut h);
-        }
-    }
+    hash_unordered(
+        profile.mastery_guild_ranks.iter(),
+        |(sk, ranks), eh| {
+            sk.hash(eh);
+            for r in ranks {
+                r.hash(eh);
+            }
+        },
+        &mut h,
+    );
+    hash_unordered(
+        profile.astrology_constellations.iter(),
+        |(cid, st), eh| {
+            cid.hash(eh);
+            for mn in &st.unlocked_minor_nodes {
+                mn.hash(eh);
+            }
+            for mj in &st.unlocked_major_nodes {
+                mj.hash(eh);
+            }
+        },
+        &mut h,
+    );
 
     // Active Astrology & Rare bonus events on profile
     if let Some(ev) = &profile.active_astrology_bonus_event {
@@ -826,16 +987,14 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
     }
 
     // Agility, Thieving, Hunting, Discovered items, Ranching enclosures, and ALL statistic maps
-    let mut agi_techs: Vec<(&String, u32)> = profile
-        .agility_techniques
-        .iter()
-        .map(|(k, v)| (k, v.level))
-        .collect();
-    agi_techs.sort_by(|a, b| a.0.cmp(b.0));
-    for (tid, lvl) in agi_techs {
-        tid.hash(&mut h);
-        lvl.hash(&mut h);
-    }
+    hash_unordered(
+        profile.agility_techniques.iter(),
+        |(tid, tech), eh| {
+            tid.hash(eh);
+            tech.level.hash(eh);
+        },
+        &mut h,
+    );
     for s in &profile.agility_shortcuts {
         s.hash(&mut h);
     }
@@ -845,26 +1004,26 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
     for hb in &profile.thieving_heist_bonuses {
         hb.hash(&mut h);
     }
-    let mut encs: Vec<(&String, &String)> = profile.unlocked_ranching_enclosures.iter().collect();
-    encs.sort_by(|a, b| a.0.cmp(b.0));
-    for (land, enc) in encs {
-        land.hash(&mut h);
-        enc.hash(&mut h);
-    }
+    hash_unordered(
+        profile.unlocked_ranching_enclosures.iter(),
+        |(land, enc), eh| {
+            land.hash(eh);
+            enc.hash(eh);
+        },
+        &mut h,
+    );
     for item_id in &profile.discovered_items {
         item_id.hash(&mut h);
     }
-    let mut hj: Vec<(&String, bool, u32)> = profile
-        .hunting_journal
-        .iter()
-        .map(|(k, v)| (k, v.discovered, v.journal_level))
-        .collect();
-    hj.sort_by(|a, b| a.0.cmp(b.0));
-    for (aid, disc, lvl) in hj {
-        aid.hash(&mut h);
-        disc.hash(&mut h);
-        lvl.hash(&mut h);
-    }
+    hash_unordered(
+        profile.hunting_journal.iter(),
+        |(aid, entry), eh| {
+            aid.hash(eh);
+            entry.discovered.hash(eh);
+            entry.journal_level.hash(eh);
+        },
+        &mut h,
+    );
     profile.hunting_unique_rare_species_found.hash(&mut h);
     profile.hunting_unique_collectables_found.hash(&mut h);
 

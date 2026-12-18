@@ -2882,6 +2882,9 @@ pub struct CombatSessionState {
     pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     pub rare_event_timer_ticks: u64,
     pub snapshot_cache: BTreeMap<(String, String), FightStaticSnapshot>,
+    /// Cached `(cfg_env_hash, profile_env_hash)` for O(1) `MicroBracketCache` key construction
+    /// across encounters; invalidated whenever `invalidate_snapshots()` runs.
+    pub cached_env_hash: std::cell::Cell<Option<(u64, u64)>>,
 }
 
 impl CombatSessionState {
@@ -2996,6 +2999,7 @@ impl CombatSessionState {
             active_rare_bonus_event,
             rare_event_timer_ticks: 0,
             snapshot_cache: BTreeMap::new(),
+            cached_env_hash: std::cell::Cell::new(None),
         }
     }
 
@@ -3037,6 +3041,7 @@ impl CombatSessionState {
 
     pub fn invalidate_snapshots(&mut self) {
         self.snapshot_cache.clear();
+        self.cached_env_hash.set(None);
     }
 
     pub fn stock_of(&self, item_id: &str) -> u64 {
