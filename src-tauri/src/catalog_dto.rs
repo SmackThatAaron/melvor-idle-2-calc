@@ -1,0 +1,1542 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use mi2_data::availability::{
+    DISABLED_EQUIPMENT_SLOTS, DISABLED_FARMING_CATEGORIES, DISABLED_PRAYER_SLOTS,
+    DISABLED_SHOP_PURCHASES, Tier1FilterStats,
+};
+use mi2_data::requirements::Requirement;
+use mi2_data::{CostBundle, CurrencyQty, GameCatalog, Item, ItemQty, SchemaWarning};
+use mi2_pck::pck::GameFingerprint;
+use mi2_sim::chain::ChainTarget;
+use mi2_sim::passive::PassiveTarget;
+use mi2_sim::skills::SkillActionTarget;
+use serde::{Deserialize, Serialize};
+
+use crate::icon_protocol::resolve_icon_url;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkillSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub category: Option<String>,
+    pub is_combat: bool,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrencySummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub display_name_short: String,
+    pub icon_url: Option<String>,
+    pub display_priority: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub description: Option<String>,
+    pub icon_url: Option<String>,
+    pub sells_for: CurrencyQty,
+    pub bank_tags: Vec<String>,
+    pub is_consumable: bool,
+    pub is_equipment: bool,
+    pub is_toolbelt: bool,
+    pub is_weapon: bool,
+    pub is_food: bool,
+    pub is_openable: bool,
+    pub equipment_slot_type: Option<String>,
+    pub occupies_slots: Vec<String>,
+    pub toolbelt_slot: Option<String>,
+    pub weapon_type: Option<String>,
+    pub damage_type: Option<String>,
+    pub elements: Vec<String>,
+    pub ammo_type: Option<String>,
+    pub base_healing: Option<i64>,
+    pub can_equip_quantity: bool,
+    pub equipment_requirements: Vec<Requirement>,
+    pub toolbelt_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EquipmentSlotSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub fits_type: String,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EquipmentSetBonusSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub items: Vec<String>,
+    pub tier_counts: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolbeltSlotSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub skill_id: Option<String>,
+    pub fits_type: String,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeSummaryDto {
+    pub id: String,
+    pub skill_id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub category: Option<String>,
+    pub target: ChainTarget,
+    pub product_item_ids: Vec<String>,
+    pub ingredient_item_ids: Vec<String>,
+    pub base_experience: f64,
+    pub base_interval: f64,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnemySummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub levels: BTreeMap<String, u32>,
+    pub damage_type: Option<String>,
+    pub element: Option<String>,
+    pub area_ids: Vec<String>,
+    pub drop_item_ids: Vec<String>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CombatAreaSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub category: String,
+    pub difficulty: Option<String>,
+    pub darkness: i64,
+    pub enemies: Vec<String>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DungeonSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub category: String,
+    pub difficulty: Option<String>,
+    pub darkness: i64,
+    pub wave_count: usize,
+    pub enemy_ids: Vec<String>,
+    pub reward_item_ids: Vec<String>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlayerMasterSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub areas: Vec<String>,
+    pub enemy_ids: Vec<String>,
+    pub base_task_length: u32,
+    pub reroll_cost: CurrencyQty,
+    pub block_slot_count: usize,
+    pub block_cost: CurrencyQty,
+    pub reward_currency: String,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShopCategorySummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub skill_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShopPurchaseSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub description: Option<String>,
+    pub category_id: Option<String>,
+    pub subcategory_id: String,
+    pub costs: CostBundle,
+    pub default_buy_limit: i64,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuestSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub category: Option<String>,
+    pub step_count: usize,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PetSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub skill_id: Option<String>,
+    pub icon_url: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasteryGuildRankSummaryDto {
+    pub id: String,
+    pub skill_id: Option<String>,
+    pub display_name: String,
+    pub point_percent_required: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasteryGuildBonusSummaryDto {
+    pub id: String,
+    pub skill_id: Option<String>,
+    pub display_name: String,
+    pub custom_description: Option<String>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HuntingAnimalSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub location: String,
+    pub log_to_journal: bool,
+    pub preferred_bait: Option<String>,
+    pub trap_type: Option<String>,
+    pub enable_trapless: bool,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgilityTechniqueSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub level_cap: u32,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgilityCoursePathSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub obstacles: Vec<String>,
+    pub base_experience: f64,
+    pub base_technique_experience: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgilityCourseSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub location: String,
+    pub paths: Vec<AgilityCoursePathSummaryDto>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgilityObstacleSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub technique: Option<String>,
+    pub difficulty: f64,
+    pub damage: f64,
+    pub is_trap: bool,
+    pub has_shortcut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstrologyConstellationSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub minor_nodes: Vec<String>,
+    pub major_nodes: Vec<String>,
+    pub minor_node_unlock_knowledge: Vec<i64>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstrologyNodeSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub node_type: String,
+    pub description: Option<String>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThievingUnlockSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub linked_shop_purchase: Option<String>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarmingCategorySummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub can_water: bool,
+    pub can_compost: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FarmingPlotSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub category: String,
+    pub costs: CostBundle,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanchingLandSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub costs: CostBundle,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanchingEnclosureSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub animals: Vec<String>,
+    pub animal_limit: u32,
+    pub costs: CostBundle,
+    pub upgrades_to: Option<String>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanchingUpgradeSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub costs: CostBundle,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanchingAnimalSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub base_variant: Option<String>,
+    pub variants: Vec<String>,
+    pub products: Vec<ItemQty>,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RanchingVariantSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub has_global_bonuses: bool,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaySegmentSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub start_time: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherTypeSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrayerSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub fits_in_slot: String,
+    pub cost: CurrencyQty,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrayerSlotSummaryDto {
+    pub id: String,
+    pub fits_type: String,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MagicSpellSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub book: String,
+    pub element: String,
+    pub rune_costs: Vec<ItemQty>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImbuementSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub element: String,
+    pub rune_costs: Vec<ItemQty>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackStanceSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub combat_style: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponTypeSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub stances: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CatalogIndexDto {
+    pub namespace: String,
+    pub fingerprint: Option<GameFingerprint>,
+    pub skills: Vec<SkillSummaryDto>,
+    pub currencies: Vec<CurrencySummaryDto>,
+    pub items: Vec<ItemSummaryDto>,
+    pub equipment_slots: Vec<EquipmentSlotSummaryDto>,
+    pub equipment_set_bonuses: Vec<EquipmentSetBonusSummaryDto>,
+    pub toolbelt_slots: Vec<ToolbeltSlotSummaryDto>,
+    pub recipes: Vec<RecipeSummaryDto>,
+    pub enemies: Vec<EnemySummaryDto>,
+    pub combat_areas: Vec<CombatAreaSummaryDto>,
+    pub dungeons: Vec<DungeonSummaryDto>,
+    pub slayer_masters: Vec<SlayerMasterSummaryDto>,
+    pub shop_categories: Vec<ShopCategorySummaryDto>,
+    pub shop_purchases: Vec<ShopPurchaseSummaryDto>,
+    pub quests: Vec<QuestSummaryDto>,
+    pub pets: Vec<PetSummaryDto>,
+    pub mastery_guild_ranks: Vec<MasteryGuildRankSummaryDto>,
+    pub mastery_guild_bonuses: Vec<MasteryGuildBonusSummaryDto>,
+    pub hunting_animals: Vec<HuntingAnimalSummaryDto>,
+    pub agility_techniques: Vec<AgilityTechniqueSummaryDto>,
+    pub agility_courses: Vec<AgilityCourseSummaryDto>,
+    pub agility_obstacles: Vec<AgilityObstacleSummaryDto>,
+    pub astrology_constellations: Vec<AstrologyConstellationSummaryDto>,
+    pub astrology_nodes: Vec<AstrologyNodeSummaryDto>,
+    pub thieving_distractions: Vec<ThievingUnlockSummaryDto>,
+    pub thieving_heist_bonuses: Vec<ThievingUnlockSummaryDto>,
+    pub farming_categories: Vec<FarmingCategorySummaryDto>,
+    pub farming_plots: Vec<FarmingPlotSummaryDto>,
+    pub ranching_lands: Vec<RanchingLandSummaryDto>,
+    pub ranching_enclosures: Vec<RanchingEnclosureSummaryDto>,
+    pub ranching_enclosure_upgrades: Vec<RanchingUpgradeSummaryDto>,
+    pub ranching_animals: Vec<RanchingAnimalSummaryDto>,
+    pub ranching_animal_variants: Vec<RanchingVariantSummaryDto>,
+    pub day_segments: Vec<DaySegmentSummaryDto>,
+    pub weather_types: Vec<WeatherTypeSummaryDto>,
+    pub prayers: Vec<PrayerSummaryDto>,
+    pub prayer_slots: Vec<PrayerSlotSummaryDto>,
+    pub magic_spells: Vec<MagicSpellSummaryDto>,
+    pub imbuements: Vec<ImbuementSummaryDto>,
+    pub attack_stances: Vec<AttackStanceSummaryDto>,
+    pub weapon_types: Vec<WeaponTypeSummaryDto>,
+    pub icon_urls: BTreeMap<String, String>,
+    pub unmodeled_schema_warnings: Vec<SchemaWarning>,
+    pub tier1_stats: Tier1FilterStats,
+}
+
+fn is_disabled_equipment_slot(slot_id: &str) -> bool {
+    DISABLED_EQUIPMENT_SLOTS.contains(&slot_id) || DISABLED_PRAYER_SLOTS.contains(&slot_id)
+}
+
+fn is_disabled_prayer_slot(slot_id: &str) -> bool {
+    DISABLED_PRAYER_SLOTS.contains(&slot_id)
+}
+
+fn is_disabled_farming_category(cat_id: &str) -> bool {
+    DISABLED_FARMING_CATEGORIES.contains(&cat_id)
+}
+
+fn is_disabled_shop_purchase(purchase_id: &str) -> bool {
+    DISABLED_SHOP_PURCHASES.contains(&purchase_id)
+}
+
+fn is_consumable_item(item: &Item) -> bool {
+    if item.capabilities.food.is_some()
+        || item.capabilities.fishing_bait.is_some()
+        || item.capabilities.hunting_trap.is_some()
+        || item.capabilities.compost.is_some()
+        || item.capabilities.bury.is_some()
+    {
+        return true;
+    }
+    if let Some(eq) = &item.capabilities.equipment
+        && (eq.can_equip_quantity || eq.ammo_type.is_some() || !eq.consumes_on.is_empty())
+    {
+        return true;
+    }
+    if let Some(tb) = &item.capabilities.toolbelt
+        && (tb.can_equip_quantity || !tb.consumes_on.is_empty())
+    {
+        return true;
+    }
+    item.bank_tags.iter().any(|t| {
+        t.bank_tag.contains("Potion")
+            || t.bank_tag.contains("Rune")
+            || t.bank_tag.contains("Food")
+            || t.bank_tag.contains("Consumable")
+    })
+}
+
+fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    items
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Builds a lightweight, UI-ready, strictly Tier-1-clean [`CatalogIndexDto`] from `catalog`.
+///
+/// Guarantees zero Tier-1 stripped entries (`FiremakingBonfire`, `ShopPurchase:UnlockBonfire`,
+/// `MelvorBase:Distillery`, `MelvorBase:RingSlot2`, `MelvorBase:UniqueCombatSlot`) and zero
+/// `missing_artwork.png` icon URLs are emitted, while preserving live Early Access entries
+/// (such as `AutoEat2` / `AutoEat3`) with `icon_url: None` when their icon uses placeholder art.
+pub fn build_catalog_index(
+    catalog: &GameCatalog,
+    fingerprint: Option<GameFingerprint>,
+) -> CatalogIndexDto {
+    let icon = |res_path: &str| resolve_icon_url(&catalog.icon_manifest, res_path);
+
+    let mut icon_urls = BTreeMap::new();
+    for res_path in catalog.icon_manifest.keys() {
+        if let Some(url) = resolve_icon_url(&catalog.icon_manifest, res_path) {
+            icon_urls.insert(res_path.clone(), url);
+        }
+    }
+
+    let skills = catalog
+        .skills
+        .values()
+        .map(|s| SkillSummaryDto {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            icon_url: icon(&s.icon),
+            category: s.category.clone(),
+            is_combat: s.is_combat,
+            requirements: s.requirements.clone(),
+        })
+        .collect();
+
+    let mut currencies: Vec<CurrencySummaryDto> = catalog
+        .currencies
+        .values()
+        .map(|c| CurrencySummaryDto {
+            id: c.id.clone(),
+            display_name: c.display_name.clone(),
+            display_name_short: c.display_name_short.clone(),
+            icon_url: icon(&c.icon),
+            display_priority: c.display_priority,
+        })
+        .collect();
+    currencies.sort_by(|a, b| {
+        a.display_priority
+            .cmp(&b.display_priority)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let items = catalog
+        .items
+        .values()
+        .map(|it| {
+            let eq = it.capabilities.equipment.as_ref();
+            let tb = it.capabilities.toolbelt.as_ref();
+            let wp = it.capabilities.weapon.as_ref();
+            let fd = it.capabilities.food.as_ref();
+            ItemSummaryDto {
+                id: it.id.clone(),
+                display_name: it.display_name.clone(),
+                description: it.description.clone(),
+                icon_url: icon(&it.icon),
+                sells_for: it.sells_for.clone(),
+                bank_tags: it.bank_tags.iter().map(|t| t.bank_tag.clone()).collect(),
+                is_consumable: is_consumable_item(it),
+                is_equipment: eq.is_some(),
+                is_toolbelt: tb.is_some(),
+                is_weapon: wp.is_some(),
+                is_food: fd.is_some(),
+                is_openable: it.capabilities.openable.is_some(),
+                equipment_slot_type: eq.map(|e| e.equipment_type.clone()),
+                occupies_slots: eq
+                    .map(|e| {
+                        e.occupies_slots
+                            .iter()
+                            .filter(|s| !is_disabled_equipment_slot(s))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                toolbelt_slot: tb.map(|t| t.fits_in_slot.clone()),
+                weapon_type: wp.map(|w| w.weapon_type.clone()),
+                damage_type: wp.map(|w| w.damage_type.clone()),
+                elements: wp.map(|w| w.elements.clone()).unwrap_or_default(),
+                ammo_type: eq
+                    .and_then(|e| e.ammo_type.clone())
+                    .or_else(|| wp.and_then(|w| w.required_ammo_type.clone())),
+                base_healing: fd.map(|f| f.base_healing),
+                can_equip_quantity: eq.is_some_and(|e| e.can_equip_quantity)
+                    || tb.is_some_and(|t| t.can_equip_quantity),
+                equipment_requirements: eq.map(|e| e.requirements.clone()).unwrap_or_default(),
+                toolbelt_requirements: tb.map(|t| t.requirements.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let equipment_slots = catalog
+        .equipment_slots
+        .values()
+        .filter(|s| !is_disabled_equipment_slot(&s.id))
+        .map(|s| EquipmentSlotSummaryDto {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            fits_type: s.fits_type.clone(),
+            unlock_requirements: s.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let equipment_set_bonuses = catalog
+        .equipment_set_bonuses
+        .values()
+        .map(|sb| EquipmentSetBonusSummaryDto {
+            id: sb.id.clone(),
+            display_name: sb.display_name.clone(),
+            items: sb.items.clone(),
+            tier_counts: sb.bonuses.iter().map(|t| t.item_count).collect(),
+        })
+        .collect();
+
+    let toolbelt_slots = catalog
+        .toolbelt_slots
+        .values()
+        .map(|s| ToolbeltSlotSummaryDto {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            skill_id: s.skill_id.clone(),
+            fits_type: s.fits_type.clone(),
+            unlock_requirements: s.unlock_requirements.clone(),
+        })
+        .collect();
+
+    // Unified searchable recipe index across all live skills (never FiremakingBonfire or Distillery!)
+    let mut recipes = Vec::new();
+    for r in catalog.woodcutting_recipes.values() {
+        let mut products = vec![r.product.item_id.clone()];
+        products.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        products.extend(r.random_products_per_cut.iter().map(|p| p.item_id.clone()));
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Woodcutting".to_string(),
+            kind: "woodcutting".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: Vec::new(),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.mining_recipes.values() {
+        let mut products = vec![r.product.item_id.clone()];
+        products.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        if let Some(s) = &r.stone_item {
+            products.push(s.clone());
+        }
+        if let Some(e) = &r.essence_item {
+            products.push(e.clone());
+        }
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Mining".to_string(),
+            kind: "mining".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Mining {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: Vec::new(),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.fishing_recipes.values() {
+        let mut products: Vec<String> = r
+            .random_products
+            .iter()
+            .map(|p| p.item_id.clone())
+            .chain(r.special_products.iter().map(|p| p.item_id.clone()))
+            .collect();
+        if let Some(j) = &r.junk_item {
+            products.push(j.clone());
+        }
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Fishing".to_string(),
+            kind: "fishing".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: Some(r.location.clone()),
+            target: ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                recipe_id: r.id.clone(),
+                priority_product_id: None,
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: Vec::new(),
+            base_experience: r.base_experience,
+            base_interval: (r.base_min_interval + r.base_max_interval) * 0.5,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.artisan_recipes.values() {
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: r.skill_id.clone(),
+            kind: "artisan".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                skill_id: r.skill_id.clone(),
+                recipe_id: r.id.clone(),
+                alternative_reward_mode_id: None,
+            }),
+            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval * r.steps.max(1) as f64,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.cooking_recipes.values() {
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Cooking".to_string(),
+            kind: "cooking".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Cooking {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.herblore_recipes.values() {
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Herblore".to_string(),
+            kind: "herblore".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: r.base_preparing_interval
+                + r.base_heating_interval
+                + r.base_stirring_interval
+                + r.base_bottling_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    // Strictly live firemaking recipes only (never firemaking_bonfires).
+    for r in catalog.firemaking_recipes.values() {
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Firemaking".to_string(),
+            kind: "firemaking".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::SkillAction(SkillActionTarget::Firemaking {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for a in catalog.hunting_animals.values() {
+        let products = a
+            .products
+            .iter()
+            .chain(a.surveying_products.iter())
+            .map(|p| p.item_id.clone());
+        let avg_steps = (a.base_min_tracking_steps + a.base_max_tracking_steps) as f64 * 0.5;
+        let avg_track = (a.base_min_track_interval + a.base_max_track_interval) * 0.5;
+        let avg_trap = (a.base_min_trap_interval + a.base_max_trap_interval) * 0.5;
+        recipes.push(RecipeSummaryDto {
+            id: a.id.clone(),
+            skill_id: "MelvorBase:Hunting".to_string(),
+            kind: "hunting".to_string(),
+            display_name: a.display_name.clone(),
+            icon_url: icon(&a.icon),
+            category: Some(a.location.clone()),
+            target: ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: a.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: Vec::new(),
+            base_experience: a.base_experience,
+            base_interval: avg_steps * avg_track + avg_trap,
+            requirements: a.requirements.clone(),
+        });
+    }
+
+    for c in catalog.agility_courses.values() {
+        let Some(first_path_id) = c.paths.first() else {
+            continue;
+        };
+        let path_obj = catalog.agility_course_paths.get(first_path_id);
+        let base_experience = path_obj.map_or(0.0, |p| p.base_experience);
+        let base_interval: f64 = path_obj.map_or(0.0, |p| {
+            p.obstacles
+                .iter()
+                .filter_map(|oid| catalog.agility_obstacles.get(oid))
+                .map(|o| o.base_interval)
+                .sum()
+        });
+        let mut products: Vec<String> = c
+            .completion_rewards
+            .iter()
+            .flat_map(|cr| cr.items.iter().map(|i| i.item_id.clone()))
+            .collect();
+        if let Some(p) = path_obj {
+            products.extend(p.random_obstacle_products.iter().map(|i| i.item_id.clone()));
+        }
+        let ingredients = c
+            .entry_cost
+            .iter()
+            .flat_map(|ec| ec.items.iter().map(|i| i.item_id.clone()));
+        recipes.push(RecipeSummaryDto {
+            id: c.id.clone(),
+            skill_id: "MelvorBase:Agility".to_string(),
+            kind: "agility".to_string(),
+            display_name: c.display_name.clone(),
+            icon_url: icon(&c.icon),
+            category: Some(c.location.clone()),
+            target: ChainTarget::SkillAction(SkillActionTarget::Agility {
+                course_id: c.id.clone(),
+                path_id: first_path_id.clone(),
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: dedup_sorted(ingredients),
+            base_experience,
+            base_interval,
+            requirements: c.requirements.clone(),
+        });
+    }
+
+    for r in catalog.thieving_recipes.values() {
+        let products = r
+            .common_drop_table
+            .iter()
+            .chain(r.rare_drop_table.iter())
+            .chain(r.completion_drop_table.iter())
+            .map(|d| d.item_id.clone());
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Thieving".to_string(),
+            kind: "thieving".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: Some(r.category.clone()),
+            target: ChainTarget::SkillAction(SkillActionTarget::Thieving {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: dedup_sorted(products),
+            ingredient_item_ids: Vec::new(),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval * r.stages.max(1) as f64,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for c in catalog.astrology_constellations.values() {
+        recipes.push(RecipeSummaryDto {
+            id: c.id.clone(),
+            skill_id: "MelvorBase:Astrology".to_string(),
+            kind: "astrology".to_string(),
+            display_name: c.display_name.clone(),
+            icon_url: icon(&c.icon),
+            category: None,
+            target: ChainTarget::SkillAction(SkillActionTarget::Astrology {
+                constellation_id: c.id.clone(),
+            }),
+            product_item_ids: Vec::new(),
+            ingredient_item_ids: Vec::new(),
+            base_experience: c.base_experience,
+            base_interval: c.base_interval,
+            requirements: c.requirements.clone(),
+        });
+    }
+
+    for r in catalog.farming_recipes.values() {
+        if is_disabled_farming_category(&r.category) {
+            continue;
+        }
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Farming".to_string(),
+            kind: "farming".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: Some(r.category.clone()),
+            target: ChainTarget::Passive(PassiveTarget::Farming {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: vec![r.product.item_id.clone()],
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: r.base_interval,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for r in catalog.grain_mill_recipes.values() {
+        recipes.push(RecipeSummaryDto {
+            id: r.id.clone(),
+            skill_id: "MelvorBase:Farming".to_string(),
+            kind: "grain_mill".to_string(),
+            display_name: r.display_name.clone(),
+            icon_url: icon(&r.icon),
+            category: r.category.clone(),
+            target: ChainTarget::Passive(PassiveTarget::GrainMill {
+                recipe_id: r.id.clone(),
+            }),
+            product_item_ids: vec![r.product.item_id.clone()],
+            ingredient_item_ids: dedup_sorted(
+                r.ingredients.items.iter().map(|i| i.item_id.clone()),
+            ),
+            base_experience: r.base_experience,
+            base_interval: 0.0,
+            requirements: r.requirements.clone(),
+        });
+    }
+
+    for a in catalog.ranching_animals.values() {
+        recipes.push(RecipeSummaryDto {
+            id: a.id.clone(),
+            skill_id: "MelvorBase:Ranching".to_string(),
+            kind: "ranching".to_string(),
+            display_name: a.display_name.clone(),
+            icon_url: icon(&a.icon),
+            category: None,
+            target: ChainTarget::Passive(PassiveTarget::Ranching {
+                animal_id: a.id.clone(),
+                target_item_id: None,
+            }),
+            product_item_ids: dedup_sorted(a.products.iter().map(|p| p.item_id.clone())),
+            ingredient_item_ids: dedup_sorted(a.eats.iter().map(|e| e.item_id.clone())),
+            base_experience: a.base_experience,
+            base_interval: a.product_interval,
+            requirements: a.requirements.clone(),
+        });
+    }
+
+    // Combat areas -> Enemy reverse map
+    let mut enemy_to_areas: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for area in catalog.combat_areas.values() {
+        for eid in &area.enemies {
+            enemy_to_areas
+                .entry(eid.clone())
+                .or_default()
+                .insert(area.id.clone());
+        }
+    }
+
+    let enemies = catalog
+        .enemies
+        .values()
+        .map(|e| EnemySummaryDto {
+            id: e.id.clone(),
+            display_name: e.display_name.clone(),
+            icon_url: icon(&e.icon),
+            levels: e.levels.clone(),
+            damage_type: e.damage_type.clone(),
+            element: e.element.clone(),
+            area_ids: enemy_to_areas
+                .get(&e.id)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default(),
+            drop_item_ids: dedup_sorted(e.drops.all_item_ids()),
+            requirements: e.requirements.clone(),
+        })
+        .collect();
+
+    let combat_areas = catalog
+        .combat_areas
+        .values()
+        .map(|a| CombatAreaSummaryDto {
+            id: a.id.clone(),
+            display_name: a.display_name.clone(),
+            icon_url: icon(&a.icon),
+            category: a.category.clone(),
+            difficulty: a.difficulty.clone(),
+            darkness: a.darkness,
+            enemies: a.enemies.clone(),
+            unlock_requirements: a.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let dungeons = catalog
+        .dungeons
+        .values()
+        .map(|d| {
+            let enemy_ids = dedup_sorted(
+                d.waves
+                    .iter()
+                    .flat_map(|w| w.enemies.iter().map(|we| we.enemy_id.clone())),
+            );
+            DungeonSummaryDto {
+                id: d.id.clone(),
+                display_name: d.display_name.clone(),
+                icon_url: icon(&d.icon),
+                category: d.category.clone(),
+                difficulty: d.difficulty.clone(),
+                darkness: d.darkness,
+                wave_count: d.waves.len(),
+                enemy_ids,
+                reward_item_ids: dedup_sorted(d.rewards.all_item_ids()),
+                unlock_requirements: d.unlock_requirements.clone(),
+            }
+        })
+        .collect();
+
+    let slayer_masters = catalog
+        .slayer_masters
+        .values()
+        .map(|m| {
+            let enemy_ids = dedup_sorted(
+                m.areas
+                    .iter()
+                    .filter_map(|aid| catalog.combat_areas.get(aid))
+                    .flat_map(|a| a.enemies.iter().cloned()),
+            );
+            SlayerMasterSummaryDto {
+                id: m.id.clone(),
+                display_name: m.display_name.clone(),
+                icon_url: icon(&m.icon),
+                areas: m.areas.clone(),
+                enemy_ids,
+                base_task_length: m.base_task_length,
+                reroll_cost: m.reroll_cost.clone(),
+                block_slot_count: m.block_slots.len(),
+                block_cost: m.block_cost.clone(),
+                reward_currency: m.reward_currency.clone(),
+                unlock_requirements: m.unlock_requirements.clone(),
+            }
+        })
+        .collect();
+
+    let shop_categories = catalog
+        .shop_categories
+        .values()
+        .map(|c| ShopCategorySummaryDto {
+            id: c.id.clone(),
+            display_name: c.display_name.clone(),
+            icon_url: icon(&c.icon),
+            skill_id: c.skill_id.clone(),
+        })
+        .collect();
+
+    let shop_purchases = catalog
+        .shop_purchases
+        .values()
+        .filter(|sp| !is_disabled_shop_purchase(&sp.id))
+        .map(|sp| {
+            let category_id = catalog
+                .shop_subcategories
+                .get(&sp.subcategory)
+                .map(|sub| sub.category.clone());
+            ShopPurchaseSummaryDto {
+                id: sp.id.clone(),
+                display_name: sp.display_name.clone(),
+                icon_url: icon(&sp.icon),
+                description: sp.description.clone(),
+                category_id,
+                subcategory_id: sp.subcategory.clone(),
+                costs: sp.costs.clone(),
+                default_buy_limit: sp.default_buy_limit,
+                requirements: sp.requirements.clone(),
+            }
+        })
+        .collect();
+
+    let quests = catalog
+        .quests
+        .values()
+        .map(|q| QuestSummaryDto {
+            id: q.id.clone(),
+            display_name: q.display_name.clone(),
+            category: q.category.clone(),
+            step_count: q.step_count,
+            requirements: q.requirements.clone(),
+        })
+        .collect();
+
+    let pets = catalog
+        .pets
+        .values()
+        .map(|p| PetSummaryDto {
+            id: p.id.clone(),
+            display_name: p.display_name.clone(),
+            skill_id: p.skill_id.clone(),
+            icon_url: icon(&p.icon),
+            description: p.description.clone(),
+        })
+        .collect();
+
+    let mastery_guild_ranks = catalog
+        .mastery_guild_ranks
+        .values()
+        .map(|r| MasteryGuildRankSummaryDto {
+            id: r.id.clone(),
+            skill_id: r.skill_id.clone(),
+            display_name: r.display_name.clone(),
+            point_percent_required: r.point_percent_required,
+        })
+        .collect();
+
+    let mastery_guild_bonuses = catalog
+        .mastery_guild_bonuses
+        .values()
+        .map(|b| MasteryGuildBonusSummaryDto {
+            id: b.id.clone(),
+            skill_id: b.skill_id.clone(),
+            display_name: b.display_name.clone(),
+            custom_description: b.custom_description.clone(),
+            requirements: b.requirements.clone(),
+        })
+        .collect();
+
+    let hunting_animals = catalog
+        .hunting_animals
+        .values()
+        .map(|a| HuntingAnimalSummaryDto {
+            id: a.id.clone(),
+            display_name: a.display_name.clone(),
+            icon_url: icon(&a.icon),
+            location: a.location.clone(),
+            log_to_journal: a.log_to_journal,
+            preferred_bait: a.preferred_bait.clone(),
+            trap_type: a.trap_type.clone(),
+            enable_trapless: a.enable_trapless,
+            requirements: a.requirements.clone(),
+        })
+        .collect();
+
+    let agility_techniques = catalog
+        .agility_techniques
+        .values()
+        .map(|t| AgilityTechniqueSummaryDto {
+            id: t.id.clone(),
+            display_name: t.display_name.clone(),
+            icon_url: icon(&t.icon),
+            level_cap: t.level_cap,
+            unlock_requirements: t.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let agility_courses = catalog
+        .agility_courses
+        .values()
+        .map(|c| {
+            let paths = c
+                .paths
+                .iter()
+                .filter_map(|pid| catalog.agility_course_paths.get(pid))
+                .map(|p| AgilityCoursePathSummaryDto {
+                    id: p.id.clone(),
+                    display_name: p.display_name.clone(),
+                    obstacles: p.obstacles.clone(),
+                    base_experience: p.base_experience,
+                    base_technique_experience: p.base_technique_experience,
+                })
+                .collect();
+            AgilityCourseSummaryDto {
+                id: c.id.clone(),
+                display_name: c.display_name.clone(),
+                icon_url: icon(&c.icon),
+                location: c.location.clone(),
+                paths,
+                requirements: c.requirements.clone(),
+            }
+        })
+        .collect();
+
+    let agility_obstacles = catalog
+        .agility_obstacles
+        .values()
+        .map(|o| AgilityObstacleSummaryDto {
+            id: o.id.clone(),
+            display_name: o.display_name.clone(),
+            icon_url: icon(&o.icon),
+            technique: o.technique.clone(),
+            difficulty: o.difficulty,
+            damage: o.damage,
+            is_trap: o.is_trap,
+            has_shortcut: o.shortcut_costs.is_some() || !o.shortcut_requirements.is_empty(),
+        })
+        .collect();
+
+    let astrology_constellations = catalog
+        .astrology_constellations
+        .values()
+        .map(|c| AstrologyConstellationSummaryDto {
+            id: c.id.clone(),
+            display_name: c.display_name.clone(),
+            icon_url: icon(&c.icon),
+            minor_nodes: c.minor_nodes.clone(),
+            major_nodes: c.major_nodes.clone(),
+            minor_node_unlock_knowledge: c.minor_node_unlock_knowledge.clone(),
+            requirements: c.requirements.clone(),
+        })
+        .collect();
+
+    let astrology_nodes = catalog
+        .astrology_nodes
+        .values()
+        .map(|n| AstrologyNodeSummaryDto {
+            id: n.id.clone(),
+            display_name: n.display_name.clone(),
+            node_type: n.node_type.clone(),
+            description: n.description.clone(),
+            unlock_requirements: n.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let thieving_distractions = catalog
+        .thieving_distractions
+        .values()
+        .map(|d| ThievingUnlockSummaryDto {
+            id: d.id.clone(),
+            display_name: d.display_name.clone(),
+            linked_shop_purchase: d.linked_shop_purchase.clone(),
+            requirements: d.requirements.clone(),
+        })
+        .collect();
+
+    let thieving_heist_bonuses = catalog
+        .thieving_heist_bonuses
+        .values()
+        .map(|h| ThievingUnlockSummaryDto {
+            id: h.id.clone(),
+            display_name: h.display_name.clone(),
+            linked_shop_purchase: None,
+            requirements: h.requirements.clone(),
+        })
+        .collect();
+
+    let farming_categories = catalog
+        .farming_categories
+        .values()
+        .filter(|c| !is_disabled_farming_category(&c.id))
+        .map(|c| FarmingCategorySummaryDto {
+            id: c.id.clone(),
+            display_name: c.display_name.clone(),
+            icon_url: icon(&c.icon),
+            can_water: c.can_water,
+            can_compost: c.can_compost,
+        })
+        .collect();
+
+    let farming_plots = catalog
+        .farming_plots
+        .values()
+        .filter(|p| !is_disabled_farming_category(&p.category))
+        .map(|p| FarmingPlotSummaryDto {
+            id: p.id.clone(),
+            display_name: p.display_name.clone(),
+            category: p.category.clone(),
+            costs: p.costs.clone(),
+            requirements: p.requirements.clone(),
+        })
+        .collect();
+
+    let ranching_lands = catalog
+        .ranching_lands
+        .values()
+        .map(|l| RanchingLandSummaryDto {
+            id: l.id.clone(),
+            display_name: l.display_name.clone(),
+            icon_url: icon(&l.icon),
+            costs: l.costs.clone(),
+            requirements: l.requirements.clone(),
+        })
+        .collect();
+
+    let ranching_enclosures = catalog
+        .ranching_enclosures
+        .values()
+        .map(|e| RanchingEnclosureSummaryDto {
+            id: e.id.clone(),
+            display_name: e.display_name.clone(),
+            icon_url: icon(&e.icon),
+            animals: e.animals.clone(),
+            animal_limit: e.animal_limit,
+            costs: e.costs.clone(),
+            upgrades_to: e.upgrades_to.clone(),
+            requirements: e.requirements.clone(),
+        })
+        .collect();
+
+    let ranching_enclosure_upgrades = catalog
+        .ranching_enclosure_upgrades
+        .values()
+        .map(|u| RanchingUpgradeSummaryDto {
+            id: u.id.clone(),
+            display_name: u.display_name.clone(),
+            icon_url: icon(&u.icon),
+            costs: u.costs.clone(),
+            requirements: u.requirements.clone(),
+        })
+        .collect();
+
+    let ranching_animals = catalog
+        .ranching_animals
+        .values()
+        .map(|a| RanchingAnimalSummaryDto {
+            id: a.id.clone(),
+            display_name: a.display_name.clone(),
+            icon_url: icon(&a.icon),
+            base_variant: a.base_variant.clone(),
+            variants: a.variants.iter().map(|v| v.variant_id.clone()).collect(),
+            products: a.products.clone(),
+            requirements: a.requirements.clone(),
+        })
+        .collect();
+
+    let ranching_animal_variants = catalog
+        .ranching_animal_variants
+        .values()
+        .map(|v| RanchingVariantSummaryDto {
+            id: v.id.clone(),
+            display_name: v.display_name.clone(),
+            icon_url: icon(&v.icon),
+            has_global_bonuses: v.global_bonuses.is_some(),
+            requirements: v.requirements.clone(),
+        })
+        .collect();
+
+    let mut day_segments: Vec<DaySegmentSummaryDto> = catalog
+        .day_segments
+        .values()
+        .map(|d| DaySegmentSummaryDto {
+            id: d.id.clone(),
+            display_name: d.display_name.clone(),
+            icon_url: icon(&d.icon),
+            start_time: d.start_time,
+        })
+        .collect();
+    day_segments.sort_by(|a, b| {
+        a.start_time
+            .cmp(&b.start_time)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let weather_types = catalog
+        .weather_types
+        .values()
+        .map(|w| WeatherTypeSummaryDto {
+            id: w.id.clone(),
+            display_name: w.display_name.clone(),
+            weight: w.weight,
+        })
+        .collect();
+
+    let prayers = catalog
+        .prayers
+        .values()
+        .map(|p| PrayerSummaryDto {
+            id: p.id.clone(),
+            display_name: p.display_name.clone(),
+            icon_url: icon(&p.icon),
+            fits_in_slot: p.fits_in_slot.clone(),
+            cost: p.cost.clone(),
+            unlock_requirements: p.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let prayer_slots = catalog
+        .prayer_slots
+        .values()
+        .filter(|s| !is_disabled_prayer_slot(&s.id))
+        .map(|s| PrayerSlotSummaryDto {
+            id: s.id.clone(),
+            fits_type: s.fits_type.clone(),
+            unlock_requirements: s.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let magic_spells = catalog
+        .magic_spells
+        .values()
+        .map(|s| MagicSpellSummaryDto {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            icon_url: icon(&s.icon),
+            book: s.book.clone(),
+            element: s.element.clone(),
+            rune_costs: s.rune_costs.clone(),
+            unlock_requirements: s.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let imbuements = catalog
+        .imbuements
+        .values()
+        .map(|i| ImbuementSummaryDto {
+            id: i.id.clone(),
+            display_name: i.display_name.clone(),
+            icon_url: icon(&i.icon),
+            element: i.element.clone(),
+            rune_costs: i.rune_costs.clone(),
+            unlock_requirements: i.unlock_requirements.clone(),
+        })
+        .collect();
+
+    let attack_stances = catalog
+        .attack_stances
+        .values()
+        .map(|s| AttackStanceSummaryDto {
+            id: s.id.clone(),
+            display_name: s.display_name.clone(),
+            icon_url: icon(&s.icon),
+            combat_style: s.combat_style.clone(),
+        })
+        .collect();
+
+    let weapon_types = catalog
+        .weapon_types
+        .values()
+        .map(|w| WeaponTypeSummaryDto {
+            id: w.id.clone(),
+            display_name: w.display_name.clone(),
+            stances: w.stances.clone(),
+        })
+        .collect();
+
+    CatalogIndexDto {
+        namespace: catalog.namespace.clone(),
+        fingerprint,
+        skills,
+        currencies,
+        items,
+        equipment_slots,
+        equipment_set_bonuses,
+        toolbelt_slots,
+        recipes,
+        enemies,
+        combat_areas,
+        dungeons,
+        slayer_masters,
+        shop_categories,
+        shop_purchases,
+        quests,
+        pets,
+        mastery_guild_ranks,
+        mastery_guild_bonuses,
+        hunting_animals,
+        agility_techniques,
+        agility_courses,
+        agility_obstacles,
+        astrology_constellations,
+        astrology_nodes,
+        thieving_distractions,
+        thieving_heist_bonuses,
+        farming_categories,
+        farming_plots,
+        ranching_lands,
+        ranching_enclosures,
+        ranching_enclosure_upgrades,
+        ranching_animals,
+        ranching_animal_variants,
+        day_segments,
+        weather_types,
+        prayers,
+        prayer_slots,
+        magic_spells,
+        imbuements,
+        attack_stances,
+        weapon_types,
+        icon_urls,
+        unmodeled_schema_warnings: catalog.unmodeled_schema_warnings.clone(),
+        tier1_stats: catalog.tier1_stats.clone(),
+    }
+}

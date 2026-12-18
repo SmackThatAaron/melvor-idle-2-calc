@@ -1,0 +1,524 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use mi2_data::GameCatalog;
+use mi2_data::profile::PlayerProfile;
+use mi2_sim::chain::{ChainRequest, ChainSimulationReport, ObjectiveMetric};
+use mi2_sim::combat::MicroBracketCache;
+use mi2_sim::runner::{SimError, SimJobToken, SimProgressEvent, SimRunner, SkillRankingRow};
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+
+use crate::icon_protocol::resolve_icon_url;
+
+pub const EVENT_SIM_STAGE1: &str = "sim:stage1";
+pub const EVENT_SIM_PROGRESS: &str = "sim:progress";
+pub const EVENT_SIM_COMPLETE: &str = "sim:complete";
+pub const EVENT_SIM_ERROR: &str = "sim:error";
+pub const EVENT_RANKINGS_BATCH: &str = "rankings:batch";
+pub const EVENT_RANKINGS_COMPLETE: &str = "rankings:complete";
+pub const EVENT_RANKINGS_ERROR: &str = "rankings:error";
+pub const EVENT_SYNC_STATUS: &str = "sync:status";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimChannel {
+    Chain,
+    Rankings,
+    Alternatives,
+    CombatLab,
+    AfkSchedule,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStartedDto {
+    pub job_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelSimDto {
+    pub channel: SimChannel,
+    pub new_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankingRequest {
+    pub profile: PlayerProfile,
+    #[serde(default)]
+    pub skill_id: Option<String>,
+    #[serde(default)]
+    pub objective: ObjectiveMetric,
+    #[serde(default)]
+    pub schedule_aware: bool,
+    #[serde(default)]
+    pub preview_locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimStage1Payload {
+    pub job_id: u64,
+    pub trials_completed: usize,
+    pub report: Box<ChainSimulationReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimProgressPayload {
+    pub job_id: u64,
+    pub trials_completed: usize,
+    pub trials_total: usize,
+    pub fraction: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimCompletePayload {
+    pub job_id: u64,
+    pub trials_completed: usize,
+    pub report: Box<ChainSimulationReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimErrorPayload {
+    pub job_id: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankingsBatchPayload {
+    pub job_id: u64,
+    pub batch_index: usize,
+    pub rows: Vec<SkillRankingRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankingsCompletePayload {
+    pub job_id: u64,
+    pub total_rows: usize,
+    pub rows: Vec<SkillRankingRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimIpcEvent {
+    SimStage1(SimStage1Payload),
+    SimProgress(SimProgressPayload),
+    SimComplete(SimCompletePayload),
+    SimError(SimErrorPayload),
+    RankingsBatch(RankingsBatchPayload),
+    RankingsComplete(RankingsCompletePayload),
+    RankingsError(SimErrorPayload),
+}
+
+impl SimIpcEvent {
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::SimStage1(_) => EVENT_SIM_STAGE1,
+            Self::SimProgress(_) => EVENT_SIM_PROGRESS,
+            Self::SimComplete(_) => EVENT_SIM_COMPLETE,
+            Self::SimError(_) => EVENT_SIM_ERROR,
+            Self::RankingsBatch(_) => EVENT_RANKINGS_BATCH,
+            Self::RankingsComplete(_) => EVENT_RANKINGS_COMPLETE,
+            Self::RankingsError(_) => EVENT_RANKINGS_ERROR,
+        }
+    }
+
+    pub fn job_id(&self) -> u64 {
+        match self {
+            Self::SimStage1(p) => p.job_id,
+            Self::SimProgress(p) => p.job_id,
+            Self::SimComplete(p) => p.job_id,
+            Self::SimError(p) | Self::RankingsError(p) => p.job_id,
+            Self::RankingsBatch(p) => p.job_id,
+            Self::RankingsComplete(p) => p.job_id,
+        }
+    }
+}
+
+pub trait SimEventSink: Send + Sync + 'static {
+    fn emit(&self, event: SimIpcEvent);
+}
+
+/// Production Tauri v2 event sink forwarding streaming simulation payloads to the WebView.
+pub struct TauriEventSink {
+    app: tauri::AppHandle,
+}
+
+impl TauriEventSink {
+    pub fn new(app: tauri::AppHandle) -> Self {
+        Self { app }
+    }
+}
+
+impl SimEventSink for TauriEventSink {
+    fn emit(&self, event: SimIpcEvent) {
+        let _ = match event {
+            SimIpcEvent::SimStage1(p) => self.app.emit(EVENT_SIM_STAGE1, p),
+            SimIpcEvent::SimProgress(p) => self.app.emit(EVENT_SIM_PROGRESS, p),
+            SimIpcEvent::SimComplete(p) => self.app.emit(EVENT_SIM_COMPLETE, p),
+            SimIpcEvent::SimError(p) => self.app.emit(EVENT_SIM_ERROR, p),
+            SimIpcEvent::RankingsBatch(p) => self.app.emit(EVENT_RANKINGS_BATCH, p),
+            SimIpcEvent::RankingsComplete(p) => self.app.emit(EVENT_RANKINGS_COMPLETE, p),
+            SimIpcEvent::RankingsError(p) => self.app.emit(EVENT_RANKINGS_ERROR, p),
+        };
+    }
+}
+
+#[derive(Debug)]
+pub enum JobOutcome<T> {
+    Completed(T),
+    Cancelled,
+    Failed(String),
+}
+
+pub struct StartedJob<T> {
+    pub job_id: u64,
+    pub handle: JoinHandle<JobOutcome<T>>,
+}
+
+/// Per-channel atomic generation counter paired with an emit barrier mutex.
+///
+/// Checking `token.is_cancelled()` inside Rayon workers is completely lock-free, while acquiring
+/// `emit_lock` around generation bumps and IPC event emissions guarantees causal linearization:
+/// once a newer job starts or `cancel()` returns, no superseded job can ever emit `sim:complete`
+/// or any other stale event.
+#[derive(Debug)]
+struct ChannelControl {
+    root_token: SimJobToken,
+    emit_lock: Mutex<()>,
+}
+
+impl ChannelControl {
+    fn new() -> Self {
+        Self {
+            root_token: SimJobToken::new(),
+            emit_lock: Mutex::new(()),
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.root_token.current_generation()
+    }
+
+    fn begin_next_token(&self) -> SimJobToken {
+        // Bump generation first so Rayon loops observe cancellation immediately.
+        let token = self.root_token.next_generation();
+        // Barrier: wait for any in-flight emit from an earlier generation to finish so once
+        // this returns, no stale generation can emit afterwards.
+        let _barrier = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        token
+    }
+
+    fn cancel(&self) -> u64 {
+        let new_gen = self.root_token.bump();
+        let _barrier = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        new_gen
+    }
+
+    fn emit_if_current(
+        &self,
+        token: &SimJobToken,
+        sink: &dyn SimEventSink,
+        event: SimIpcEvent,
+    ) -> bool {
+        if token.is_cancelled() {
+            return false;
+        }
+        let _guard = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if token.is_cancelled() {
+            return false;
+        }
+        sink.emit(event);
+        true
+    }
+}
+
+/// Manages cancelable background simulation channels using atomic [`SimJobToken`] generations.
+#[derive(Debug)]
+pub struct JobCoordinator {
+    chain: Arc<ChannelControl>,
+    rankings: Arc<ChannelControl>,
+    alternatives: Arc<ChannelControl>,
+    combat_lab: Arc<ChannelControl>,
+    afk_schedule: Arc<ChannelControl>,
+}
+
+impl Default for JobCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobCoordinator {
+    pub fn new() -> Self {
+        Self {
+            chain: Arc::new(ChannelControl::new()),
+            rankings: Arc::new(ChannelControl::new()),
+            alternatives: Arc::new(ChannelControl::new()),
+            combat_lab: Arc::new(ChannelControl::new()),
+            afk_schedule: Arc::new(ChannelControl::new()),
+        }
+    }
+
+    fn channel_ctrl(&self, channel: SimChannel) -> &Arc<ChannelControl> {
+        match channel {
+            SimChannel::Chain | SimChannel::All => &self.chain,
+            SimChannel::Rankings => &self.rankings,
+            SimChannel::Alternatives => &self.alternatives,
+            SimChannel::CombatLab => &self.combat_lab,
+            SimChannel::AfkSchedule => &self.afk_schedule,
+        }
+    }
+
+    pub fn current_generation(&self, channel: SimChannel) -> u64 {
+        match channel {
+            SimChannel::All => self
+                .chain
+                .current_generation()
+                .max(self.rankings.current_generation()),
+            other => self.channel_ctrl(other).current_generation(),
+        }
+    }
+
+    pub fn next_token(&self, channel: SimChannel) -> SimJobToken {
+        self.channel_ctrl(channel).begin_next_token()
+    }
+
+    pub fn cancel(&self, channel: SimChannel) -> CancelSimDto {
+        let new_generation = match channel {
+            SimChannel::All => {
+                let g1 = self.chain.cancel();
+                let g2 = self.rankings.cancel();
+                let _ = self.alternatives.cancel();
+                let _ = self.combat_lab.cancel();
+                let _ = self.afk_schedule.cancel();
+                g1.max(g2)
+            }
+            other => self.channel_ctrl(other).cancel(),
+        };
+        CancelSimDto {
+            channel,
+            new_generation,
+        }
+    }
+
+    /// Launches a two-stage streaming supply-chain simulation on channel `"chain"`, immediately
+    /// cancelling any older in-flight chain job and dropping stale completion events.
+    pub fn start_chain_job(
+        &self,
+        catalog: Arc<GameCatalog>,
+        cache: Arc<MicroBracketCache>,
+        req: ChainRequest,
+        sink: Arc<dyn SimEventSink>,
+    ) -> Result<StartedJob<ChainSimulationReport>, String> {
+        let ctrl = Arc::clone(&self.chain);
+        let token = ctrl.begin_next_token();
+        let job_id = token.generation();
+
+        let builder = thread::Builder::new().name(format!("mi2-sim-chain-{job_id}"));
+        let worker = move || {
+            if token.is_cancelled() {
+                return JobOutcome::Cancelled;
+            }
+
+            let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
+            let complete_emitted = Arc::new(AtomicBool::new(false));
+            let complete_flag = Arc::clone(&complete_emitted);
+            let cb_ctrl = Arc::clone(&ctrl);
+            let cb_token = token.clone();
+            let cb_sink = Arc::clone(&sink);
+
+            let result = runner.run_chain_two_stage(&req, &token, move |ev| {
+                if cb_token.is_cancelled() {
+                    return;
+                }
+                match ev {
+                    SimProgressEvent::Stage1Complete {
+                        job_id,
+                        trials_completed,
+                        report,
+                    } => {
+                        cb_ctrl.emit_if_current(
+                            &cb_token,
+                            cb_sink.as_ref(),
+                            SimIpcEvent::SimStage1(SimStage1Payload {
+                                job_id,
+                                trials_completed,
+                                report,
+                            }),
+                        );
+                    }
+                    SimProgressEvent::Stage2Progress {
+                        job_id,
+                        trials_completed,
+                        trials_total,
+                        fraction,
+                    } => {
+                        cb_ctrl.emit_if_current(
+                            &cb_token,
+                            cb_sink.as_ref(),
+                            SimIpcEvent::SimProgress(SimProgressPayload {
+                                job_id,
+                                trials_completed,
+                                trials_total,
+                                fraction,
+                            }),
+                        );
+                    }
+                    SimProgressEvent::Stage2Complete {
+                        job_id,
+                        trials_completed,
+                        report,
+                    } => {
+                        let emitted = cb_ctrl.emit_if_current(
+                            &cb_token,
+                            cb_sink.as_ref(),
+                            SimIpcEvent::SimComplete(SimCompletePayload {
+                                job_id,
+                                trials_completed,
+                                report,
+                            }),
+                        );
+                        if emitted {
+                            complete_flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            });
+
+            match result {
+                Ok(report) => {
+                    if complete_emitted.load(Ordering::Acquire) {
+                        JobOutcome::Completed(report)
+                    } else {
+                        // Cancellation arrived right as Stage2Complete tried to emit; drop cleanly.
+                        JobOutcome::Cancelled
+                    }
+                }
+                Err(SimError::Cancelled) => JobOutcome::Cancelled,
+                Err(err) => {
+                    let msg = err.to_string();
+                    ctrl.emit_if_current(
+                        &token,
+                        sink.as_ref(),
+                        SimIpcEvent::SimError(SimErrorPayload {
+                            job_id,
+                            message: msg.clone(),
+                        }),
+                    );
+                    JobOutcome::Failed(msg)
+                }
+            }
+        };
+
+        let handle = builder
+            .spawn(worker)
+            .map_err(|e| format!("failed to spawn chain simulation worker thread: {e}"))?;
+
+        Ok(StartedJob { job_id, handle })
+    }
+
+    /// Launches a streaming Skill Ranking Browser job on channel `"rankings"`, immediately
+    /// cancelling any older in-flight ranking scan and dropping stale batch/complete events.
+    pub fn start_rankings_job(
+        &self,
+        catalog: Arc<GameCatalog>,
+        cache: Arc<MicroBracketCache>,
+        req: RankingRequest,
+        sink: Arc<dyn SimEventSink>,
+    ) -> Result<StartedJob<Vec<SkillRankingRow>>, String> {
+        let ctrl = Arc::clone(&self.rankings);
+        let token = ctrl.begin_next_token();
+        let job_id = token.generation();
+
+        let builder = thread::Builder::new().name(format!("mi2-sim-rankings-{job_id}"));
+        let worker = move || {
+            if token.is_cancelled() {
+                return JobOutcome::Cancelled;
+            }
+
+            let runner =
+                SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
+            let batch_counter = Arc::new(AtomicUsize::new(0));
+            let cb_batch_counter = Arc::clone(&batch_counter);
+            let cb_catalog = Arc::clone(&catalog);
+            let cb_ctrl = Arc::clone(&ctrl);
+            let cb_token = token.clone();
+            let cb_sink = Arc::clone(&sink);
+
+            let result = runner.rank_skill_methods_for_profile(
+                &req.profile,
+                req.skill_id.as_deref(),
+                req.objective,
+                req.schedule_aware,
+                req.preview_locked,
+                &token,
+                move |mut batch| {
+                    if cb_token.is_cancelled() {
+                        return;
+                    }
+                    rewrite_ranking_icons(&cb_catalog, &mut batch);
+                    let batch_index = cb_batch_counter.fetch_add(1, Ordering::AcqRel);
+                    cb_ctrl.emit_if_current(
+                        &cb_token,
+                        cb_sink.as_ref(),
+                        SimIpcEvent::RankingsBatch(RankingsBatchPayload {
+                            job_id,
+                            batch_index,
+                            rows: batch,
+                        }),
+                    );
+                },
+            );
+
+            match result {
+                Ok(mut rows) => {
+                    rewrite_ranking_icons(&catalog, &mut rows);
+                    let total_rows = rows.len();
+                    let emitted = ctrl.emit_if_current(
+                        &token,
+                        sink.as_ref(),
+                        SimIpcEvent::RankingsComplete(RankingsCompletePayload {
+                            job_id,
+                            total_rows,
+                            rows: rows.clone(),
+                        }),
+                    );
+                    if emitted {
+                        JobOutcome::Completed(rows)
+                    } else {
+                        JobOutcome::Cancelled
+                    }
+                }
+                Err(SimError::Cancelled) => JobOutcome::Cancelled,
+                Err(err) => {
+                    let msg = err.to_string();
+                    ctrl.emit_if_current(
+                        &token,
+                        sink.as_ref(),
+                        SimIpcEvent::RankingsError(SimErrorPayload {
+                            job_id,
+                            message: msg.clone(),
+                        }),
+                    );
+                    JobOutcome::Failed(msg)
+                }
+            }
+        };
+
+        let handle = builder
+            .spawn(worker)
+            .map_err(|e| format!("failed to spawn rankings worker thread: {e}"))?;
+
+        Ok(StartedJob { job_id, handle })
+    }
+}
+
+fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRankingRow]) {
+    for row in rows {
+        if let Some(url) = resolve_icon_url(&catalog.icon_manifest, &row.icon) {
+            row.icon = url;
+        } else if row.icon.to_ascii_lowercase().contains("missing_artwork") {
+            row.icon.clear();
+        }
+    }
+}

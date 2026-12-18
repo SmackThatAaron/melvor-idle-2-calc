@@ -1,0 +1,721 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mi2_data::availability::Tier1FilterStats;
+use mi2_data::profile::{
+    AfkSchedule, PlayerProfile, ProfileSummary, clone_profile as store_clone_profile,
+    delete_profile as store_delete_profile, list_profiles as store_list_profiles,
+    load_profile as store_load_profile, save_profile_atomic,
+};
+use mi2_data::{GameCatalog, SchemaWarning, load_catalog};
+use mi2_pck::pck::{GameFingerprint, PckArchive};
+use mi2_pck::steam::{MelvorInstall, SteamPlatform, detect_melvor_install};
+use mi2_pck::{PckError, extract_game_bundle};
+use mi2_save::{DiscoveredSave, discover_local_saves as scan_local_saves, import_save_file};
+use mi2_sim::chain::{ChainRequest, ChainSimulationReport};
+use mi2_sim::combat::MicroBracketCache;
+use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
+use mi2_sim::runner::{
+    AlternativePreview, CombatLabReport, CombatLabRequest, SimRunner, SkillRankingRow,
+};
+use mi2_sim::schedule::AfkScheduleReport;
+use serde::{Deserialize, Serialize};
+use tempfile::Builder as TempFileBuilder;
+
+use crate::catalog_dto::{CatalogIndexDto, build_catalog_index};
+use crate::jobs::{
+    CancelSimDto, JobCoordinator, JobStartedDto, RankingRequest, SimChannel, SimEventSink,
+    StartedJob, TauriEventSink,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamInstallDto {
+    pub root_dir: String,
+    pub binary_path: String,
+    pub platform: SteamPlatform,
+    pub fingerprint: Option<GameFingerprint>,
+}
+
+impl SteamInstallDto {
+    fn from_install(install: &MelvorInstall, fingerprint: Option<GameFingerprint>) -> Self {
+        Self {
+            root_dir: install.root_dir.to_string_lossy().into_owned(),
+            binary_path: install.binary_path.to_string_lossy().into_owned(),
+            platform: install.platform,
+            fingerprint,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusDto {
+    pub synced: bool,
+    pub patch_updated: bool,
+    pub install: Option<SteamInstallDto>,
+    pub fingerprint: Option<GameFingerprint>,
+    pub cache_dir: String,
+    pub icons_cached: usize,
+    pub item_count: usize,
+    pub skill_count: usize,
+    pub enemy_count: usize,
+    pub dungeon_count: usize,
+    pub unmodeled_schema_warnings: Vec<SchemaWarning>,
+    pub tier1_stats: Option<Tier1FilterStats>,
+    pub synced_at_epoch_ms: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveImportDto {
+    pub profile: PlayerProfile,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoEquipRequest {
+    pub profile: PlayerProfile,
+    pub target: AutoEquipTarget,
+    #[serde(default)]
+    pub goal: AutoEquipGoal,
+    #[serde(default)]
+    pub include_consumables: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AfkScheduleOptimizeRequest {
+    pub chain_request: ChainRequest,
+    #[serde(default)]
+    pub schedule: Option<AfkSchedule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AppSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_steam_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_fingerprint: Option<GameFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_synced_at_epoch_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub cache_dir: PathBuf,
+    pub profiles_dir: PathBuf,
+    pub settings_path: PathBuf,
+}
+
+impl AppPaths {
+    pub fn icons_dir(&self) -> PathBuf {
+        self.cache_dir.join("icons")
+    }
+
+    pub fn platform_default() -> Result<Self, String> {
+        let cache_dir = dirs::cache_dir()
+            .ok_or_else(|| "could not resolve platform cache directory".to_string())?
+            .join("melvor-idle-2-calc");
+        let profiles_dir = mi2_data::profile::default_profiles_dir().map_err(|e| e.to_string())?;
+        let settings_path = dirs::config_dir()
+            .or_else(dirs::data_dir)
+            .ok_or_else(|| "could not resolve platform config directory".to_string())?
+            .join("melvor-idle-2-calc")
+            .join("settings.json");
+        Ok(Self {
+            cache_dir,
+            profiles_dir,
+            settings_path,
+        })
+    }
+}
+
+pub struct AppState {
+    paths: AppPaths,
+    sync_mutex: Mutex<()>,
+    catalog: RwLock<Option<Arc<GameCatalog>>>,
+    cache: RwLock<Arc<MicroBracketCache>>,
+    sync_status: RwLock<SyncStatusDto>,
+    settings: RwLock<AppSettings>,
+    jobs: Arc<JobCoordinator>,
+}
+
+impl AppState {
+    pub fn new(paths: AppPaths) -> Self {
+        let settings = load_settings(&paths.settings_path);
+        let initial_status = SyncStatusDto {
+            cache_dir: paths.cache_dir.to_string_lossy().into_owned(),
+            fingerprint: settings.last_fingerprint.clone(),
+            synced_at_epoch_ms: settings.last_synced_at_epoch_ms,
+            message: "Not synced yet".to_string(),
+            ..SyncStatusDto::default()
+        };
+
+        Self {
+            paths,
+            sync_mutex: Mutex::new(()),
+            catalog: RwLock::new(None),
+            cache: RwLock::new(Arc::new(MicroBracketCache::new())),
+            sync_status: RwLock::new(initial_status),
+            settings: RwLock::new(settings),
+            jobs: Arc::new(JobCoordinator::new()),
+        }
+    }
+
+    pub fn with_catalog(paths: AppPaths, catalog: Arc<GameCatalog>) -> Self {
+        let state = Self::new(paths);
+        let status = SyncStatusDto {
+            synced: true,
+            patch_updated: false,
+            install: None,
+            fingerprint: None,
+            cache_dir: state.paths.cache_dir.to_string_lossy().into_owned(),
+            icons_cached: catalog.icon_manifest.len(),
+            item_count: catalog.items.len(),
+            skill_count: catalog.skills.len(),
+            enemy_count: catalog.enemies.len(),
+            dungeon_count: catalog.dungeons.len(),
+            unmodeled_schema_warnings: catalog.unmodeled_schema_warnings.clone(),
+            tier1_stats: Some(catalog.tier1_stats.clone()),
+            synced_at_epoch_ms: Some(now_epoch_ms()),
+            message: "Loaded in-memory catalog".to_string(),
+        };
+        *state.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(catalog);
+        *state.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status;
+        state
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn jobs(&self) -> &Arc<JobCoordinator> {
+        &self.jobs
+    }
+
+    pub fn catalog_snapshot(&self) -> Option<(Arc<GameCatalog>, Arc<MicroBracketCache>)> {
+        let cat = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()?;
+        let cache = Arc::clone(&self.cache.read().unwrap_or_else(|e| e.into_inner()));
+        Some((cat, cache))
+    }
+
+    fn require_catalog(&self) -> Result<(Arc<GameCatalog>, Arc<MicroBracketCache>), String> {
+        self.catalog_snapshot().ok_or_else(|| {
+            "Melvor Idle 2 game catalog is not loaded yet; run sync_steam_data first".to_string()
+        })
+    }
+
+    pub fn detect_steam_install_core(
+        &self,
+        custom_path: Option<&str>,
+    ) -> Result<Option<SteamInstallDto>, String> {
+        let explicit = custom_path.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(dir) = explicit {
+            let install = detect_melvor_install(Some(Path::new(dir))).map_err(|e| e.to_string())?;
+            let fp = PckArchive::open(&install.binary_path)
+                .and_then(|a| a.fingerprint())
+                .ok();
+            return Ok(Some(SteamInstallDto::from_install(&install, fp)));
+        }
+
+        // Check persisted custom Steam path first if valid.
+        let saved_custom = self
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .custom_steam_path
+            .clone();
+        if let Some(ref dir) = saved_custom
+            && let Ok(install) = detect_melvor_install(Some(dir.as_path()))
+        {
+            let fp = PckArchive::open(&install.binary_path)
+                .and_then(|a| a.fingerprint())
+                .ok();
+            return Ok(Some(SteamInstallDto::from_install(&install, fp)));
+        }
+
+        match detect_melvor_install(None) {
+            Ok(install) => {
+                let fp = PckArchive::open(&install.binary_path)
+                    .and_then(|a| a.fingerprint())
+                    .ok();
+                Ok(Some(SteamInstallDto::from_install(&install, fp)))
+            }
+            Err(PckError::InstallNotFound(_)) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    pub fn get_sync_status_core(&self) -> SyncStatusDto {
+        self.sync_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn sync_steam_data_core(&self, custom_path: Option<&str>) -> Result<SyncStatusDto, String> {
+        let _sync_guard = self.sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (install, updated_custom_path) = match custom_path {
+            Some(raw) if raw.trim().is_empty() => {
+                // Explicit empty string clears persisted custom override and falls back to auto-detect.
+                let install = detect_melvor_install(None).map_err(|e| e.to_string())?;
+                (install, Some(None))
+            }
+            Some(raw) => {
+                let trimmed = PathBuf::from(raw.trim());
+                let install =
+                    detect_melvor_install(Some(trimmed.as_path())).map_err(|e| e.to_string())?;
+                (install, Some(Some(trimmed)))
+            }
+            None => {
+                let saved_custom = self
+                    .settings
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .custom_steam_path
+                    .clone();
+                let install = saved_custom
+                    .as_deref()
+                    .and_then(|p| detect_melvor_install(Some(p)).ok())
+                    .map_or_else(|| detect_melvor_install(None), Ok)
+                    .map_err(|e| e.to_string())?;
+                (install, None)
+            }
+        };
+
+        let bundle =
+            extract_game_bundle(&install, &self.paths.cache_dir).map_err(|e| e.to_string())?;
+        let prev_fp = self
+            .settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_fingerprint
+            .clone();
+        let patch_updated = prev_fp.as_ref().is_some_and(|fp| fp != &bundle.fingerprint);
+
+        let catalog = load_catalog(&bundle).map_err(|e| e.to_string())?;
+        let now_ms = now_epoch_ms();
+        let warning_count = catalog.unmodeled_schema_warnings.len();
+        let message = if patch_updated {
+            if warning_count > 0 {
+                format!(
+                    "Detected Melvor Idle 2 patch update and re-synced ({warning_count} unmodeled schema warning(s))"
+                )
+            } else {
+                "Detected Melvor Idle 2 patch update and re-synced cleanly".to_string()
+            }
+        } else if warning_count > 0 {
+            format!("Synced Melvor Idle 2 data ({warning_count} unmodeled schema warning(s))")
+        } else {
+            "Synced Melvor Idle 2 data cleanly".to_string()
+        };
+
+        let status = SyncStatusDto {
+            synced: true,
+            patch_updated,
+            install: Some(SteamInstallDto::from_install(
+                &install,
+                Some(bundle.fingerprint.clone()),
+            )),
+            fingerprint: Some(bundle.fingerprint.clone()),
+            cache_dir: self.paths.cache_dir.to_string_lossy().into_owned(),
+            icons_cached: bundle.icon_manifest.len(),
+            item_count: catalog.items.len(),
+            skill_count: catalog.skills.len(),
+            enemy_count: catalog.enemies.len(),
+            dungeon_count: catalog.dungeons.len(),
+            unmodeled_schema_warnings: catalog.unmodeled_schema_warnings.clone(),
+            tier1_stats: Some(catalog.tier1_stats.clone()),
+            synced_at_epoch_ms: Some(now_ms),
+            message,
+        };
+
+        // Cancel any in-flight simulations against the old catalog before swapping to the new patch.
+        let _ = self.jobs.cancel(SimChannel::All);
+
+        // Swap catalog and reset combat micro-bracket cache so stale patch data is never reused.
+        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(MicroBracketCache::new());
+        *self.sync_status.write().unwrap_or_else(|e| e.into_inner()) = status.clone();
+
+        {
+            let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_custom) = updated_custom_path {
+                settings.custom_steam_path = new_custom;
+            }
+            settings.last_fingerprint = Some(bundle.fingerprint);
+            settings.last_synced_at_epoch_ms = Some(now_ms);
+            let _ = save_settings_atomic(&self.paths.settings_path, &settings);
+        }
+
+        Ok(status)
+    }
+
+    /// Runs automatic Steam detection + patch freshness check on application startup without
+    /// failing hard if Melvor Idle 2 is not installed in a default Steam location.
+    pub fn initialize_on_startup(&self) -> SyncStatusDto {
+        match self.sync_steam_data_core(None) {
+            Ok(status) => status,
+            Err(err) => {
+                let mut status = self.sync_status.write().unwrap_or_else(|e| e.into_inner());
+                status.synced = false;
+                status.patch_updated = false;
+                status.message = err;
+                status.clone()
+            }
+        }
+    }
+
+    pub fn get_catalog_index_core(&self) -> Result<CatalogIndexDto, String> {
+        let (catalog, _) = self.require_catalog()?;
+        let fingerprint = self
+            .sync_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .fingerprint
+            .clone();
+        Ok(build_catalog_index(&catalog, fingerprint))
+    }
+
+    pub fn list_profiles_core(&self) -> Result<Vec<ProfileSummary>, String> {
+        store_list_profiles(&self.paths.profiles_dir).map_err(|e| e.to_string())
+    }
+
+    pub fn load_profile_core(&self, profile_id: &str) -> Result<PlayerProfile, String> {
+        store_load_profile(&self.paths.profiles_dir, profile_id).map_err(|e| e.to_string())
+    }
+
+    pub fn save_profile_core(&self, mut profile: PlayerProfile) -> Result<ProfileSummary, String> {
+        profile.sync_unlock_mirrors();
+        profile.updated_at_epoch_ms = now_epoch_ms();
+        save_profile_atomic(&self.paths.profiles_dir, &profile).map_err(|e| e.to_string())?;
+        Ok(profile.summary())
+    }
+
+    pub fn clone_profile_core(
+        &self,
+        source_id: &str,
+        new_id: &str,
+        new_name: &str,
+    ) -> Result<PlayerProfile, String> {
+        store_clone_profile(&self.paths.profiles_dir, source_id, new_id, new_name)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_profile_core(&self, profile_id: &str) -> Result<(), String> {
+        store_delete_profile(&self.paths.profiles_dir, profile_id).map_err(|e| e.to_string())
+    }
+
+    pub fn discover_local_saves_core(&self) -> Vec<DiscoveredSave> {
+        scan_local_saves()
+    }
+
+    pub fn import_local_save_core(
+        &self,
+        path: &str,
+        save_to_profiles: bool,
+    ) -> Result<SaveImportDto, String> {
+        let (catalog, _) = self.require_catalog()?;
+        let mut imported =
+            import_save_file(Path::new(path), &catalog).map_err(|e| e.to_string())?;
+        imported.profile.sync_unlock_mirrors();
+        if save_to_profiles {
+            save_profile_atomic(&self.paths.profiles_dir, &imported.profile)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(SaveImportDto {
+            profile: imported.profile,
+            warnings: imported.warnings,
+        })
+    }
+
+    pub fn start_chain_sim_core(
+        &self,
+        req: ChainRequest,
+        sink: Arc<dyn SimEventSink>,
+    ) -> Result<StartedJob<ChainSimulationReport>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        self.jobs.start_chain_job(catalog, cache, req, sink)
+    }
+
+    pub fn preview_alternatives_core(
+        &self,
+        req: ChainRequest,
+        node_path: Vec<String>,
+    ) -> Result<Vec<AlternativePreview>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let token = self.jobs.next_token(SimChannel::Alternatives);
+        let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
+        runner
+            .preview_node_alternatives(&req, &node_path, &token)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn start_skill_rankings_core(
+        &self,
+        req: RankingRequest,
+        sink: Arc<dyn SimEventSink>,
+    ) -> Result<StartedJob<Vec<SkillRankingRow>>, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        self.jobs.start_rankings_job(catalog, cache, req, sink)
+    }
+
+    pub fn run_auto_equip_core(&self, req: AutoEquipRequest) -> Result<AutoEquipResult, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
+        Ok(runner.auto_equip_best_owned(
+            &req.profile,
+            &req.target,
+            req.goal,
+            req.include_consumables,
+        ))
+    }
+
+    pub fn run_combat_lab_core(&self, req: CombatLabRequest) -> Result<CombatLabReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let token = self.jobs.next_token(SimChannel::CombatLab);
+        let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
+        runner
+            .run_combat_lab(&req, &token)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn optimize_afk_schedule_core(
+        &self,
+        req: AfkScheduleOptimizeRequest,
+    ) -> Result<AfkScheduleReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let token = self.jobs.next_token(SimChannel::AfkSchedule);
+        let schedule = req
+            .schedule
+            .unwrap_or_else(|| req.chain_request.effective_afk_schedule());
+        let runner =
+            SimRunner::with_shared_cache(catalog, cache, req.chain_request.profile.clone());
+        runner
+            .optimize_afk_schedule(&req.chain_request, &schedule, &token)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn cancel_sim_core(&self, channel: SimChannel) -> CancelSimDto {
+        self.jobs.cancel(channel)
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn load_settings(path: &Path) -> AppSettings {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings_atomic(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let payload = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+        let mut tmp = TempFileBuilder::new()
+            .prefix(".mi2-settings-")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?;
+        tmp.write_all(&payload).map_err(|e| e.to_string())?;
+        tmp.flush().map_err(|e| e.to_string())?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(path).map_err(|e| e.error.to_string())?;
+    }
+    Ok(())
+}
+
+// ==================== Tauri v2 IPC Command Wrappers ====================
+
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn detect_steam_install(
+    state: tauri::State<'_, Arc<AppState>>,
+    custom_path: Option<String>,
+) -> Result<Option<SteamInstallDto>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.detect_steam_install_core(custom_path.as_deref())).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_sync_status(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SyncStatusDto, String> {
+    Ok(state.get_sync_status_core())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sync_steam_data(
+    state: tauri::State<'_, Arc<AppState>>,
+    custom_path: Option<String>,
+) -> Result<SyncStatusDto, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.sync_steam_data_core(custom_path.as_deref())).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_catalog_index(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<CatalogIndexDto, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.get_catalog_index_core()).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_profiles(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<ProfileSummary>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.list_profiles_core()).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn load_profile(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<PlayerProfile, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.load_profile_core(&profile_id)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_profile(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile: PlayerProfile,
+) -> Result<ProfileSummary, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.save_profile_core(profile)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn clone_profile(
+    state: tauri::State<'_, Arc<AppState>>,
+    source_id: String,
+    new_id: String,
+    new_name: String,
+) -> Result<PlayerProfile, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.clone_profile_core(&source_id, &new_id, &new_name)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_profile(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.delete_profile_core(&profile_id)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn discover_local_saves(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<DiscoveredSave>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || Ok(st.discover_local_saves_core())).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn import_local_save(
+    state: tauri::State<'_, Arc<AppState>>,
+    path: String,
+    save_to_profiles: Option<bool>,
+) -> Result<SaveImportDto, String> {
+    let st = Arc::clone(state.inner());
+    let persist = save_to_profiles.unwrap_or(false);
+    run_blocking(move || st.import_local_save_core(&path, persist)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn start_chain_sim(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    req: ChainRequest,
+) -> Result<JobStartedDto, String> {
+    let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
+    let started = state.start_chain_sim_core(req, sink)?;
+    Ok(JobStartedDto {
+        job_id: started.job_id,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn preview_alternatives(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: ChainRequest,
+    node_path: Vec<String>,
+) -> Result<Vec<AlternativePreview>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.preview_alternatives_core(req, node_path)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn start_skill_rankings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    req: RankingRequest,
+) -> Result<JobStartedDto, String> {
+    let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
+    let started = state.start_skill_rankings_core(req, sink)?;
+    Ok(JobStartedDto {
+        job_id: started.job_id,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn run_auto_equip(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: AutoEquipRequest,
+) -> Result<AutoEquipResult, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.run_auto_equip_core(req)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn run_combat_lab(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: CombatLabRequest,
+) -> Result<CombatLabReport, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.run_combat_lab_core(req)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn optimize_afk_schedule(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: AfkScheduleOptimizeRequest,
+) -> Result<AfkScheduleReport, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.optimize_afk_schedule_core(req)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn cancel_sim(
+    state: tauri::State<'_, Arc<AppState>>,
+    channel: SimChannel,
+) -> Result<CancelSimDto, String> {
+    Ok(state.cancel_sim_core(channel))
+}

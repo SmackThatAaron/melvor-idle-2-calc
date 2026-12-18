@@ -1,0 +1,1202 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use mi2_data::acquisition::AcquisitionIndex;
+use mi2_data::profile::{AfkSchedule, PlayerProfile, SkillLoadout};
+use mi2_data::{
+    ArtisanRecipe, Attack, AttackChance, AttackStance, ChanceItemQty, CombatArea, CombatLevelDef,
+    CombatStatDef, CombatStatsBlock, CombatStyle, ComponentModifier, CostBundle, Currency,
+    CurrencyQty, DamageExperienceGain, DropPool, Enemy, EnemyStanceWeight, EquipmentCapability,
+    EquipmentSlot, FarmingCategory, FarmingRecipe, FiremakingBonfire, FiremakingRecipe,
+    GameCatalog, Item, ItemCapabilities, ItemQty, LevelRatio, MiningRecipe, ModifierBundle, Skill,
+    StatKey, ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType,
+    WeightedItemDrop, WoodcuttingRecipe,
+};
+use mi2_pck::steam::detect_melvor_install;
+use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric};
+use mi2_sim::combat::CombatTarget;
+use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipTarget};
+use mi2_sim::runner::CombatLabRequest;
+use mi2_sim::skills::SkillActionTarget;
+use mi2_tauri::catalog_dto::build_catalog_index;
+use mi2_tauri::commands::{AfkScheduleOptimizeRequest, AppPaths, AppState, AutoEquipRequest};
+use mi2_tauri::icon_protocol::{format_icon_url, handle_tauri_icon_request, resolve_icon_response};
+use mi2_tauri::jobs::{JobOutcome, RankingRequest, SimChannel, SimEventSink, SimIpcEvent};
+use serde_json::json;
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct RecordingSink {
+    events: Mutex<Vec<SimIpcEvent>>,
+}
+
+impl RecordingSink {
+    fn snapshot(&self) -> Vec<SimIpcEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl SimEventSink for RecordingSink {
+    fn emit(&self, event: SimIpcEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn temp_app_paths(dir: &TempDir) -> AppPaths {
+    AppPaths {
+        cache_dir: dir.path().join("cache"),
+        profiles_dir: dir.path().join("profiles"),
+        settings_path: dir.path().join("config").join("settings.json"),
+    }
+}
+
+fn gp(qty: i64) -> CurrencyQty {
+    CurrencyQty {
+        currency_id: "MelvorBase:GP".to_string(),
+        quantity: qty,
+    }
+}
+
+fn make_item(id: &str, name: &str, icon: &str, sell_gp: i64) -> Item {
+    Item {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        display_name_plural: None,
+        description: None,
+        icon: icon.to_string(),
+        sells_for: gp(sell_gp),
+        capabilities: ItemCapabilities::default(),
+        bank_tags: Vec::new(),
+        ignore_completion: false,
+    }
+}
+
+/// Builds a compact, realistic synthetic catalog with Gathering, Artisan, Combat, and intentionally
+/// injected Tier-1 forbidden entries (Bonfire, Distillery, RingSlot2, UniqueCombatSlot) to verify
+/// defensive filtering as well as fast/slow MC simulations.
+fn make_synthetic_catalog(icons_dir: Option<&std::path::Path>) -> GameCatalog {
+    let mut catalog = GameCatalog {
+        namespace: "MelvorBase".to_string(),
+        ..GameCatalog::default()
+    };
+
+    catalog.currencies.insert(
+        "MelvorBase:GP".to_string(),
+        Currency {
+            id: "MelvorBase:GP".to_string(),
+            display_name: "GP".to_string(),
+            display_name_short: "GP".to_string(),
+            icon: "res://Assets/Icons/gp.png".to_string(),
+            display_priority: 0,
+        },
+    );
+
+    for (sid, name, is_combat) in [
+        ("MelvorBase:Woodcutting", "Woodcutting", false),
+        ("MelvorBase:Mining", "Mining", false),
+        ("MelvorBase:Smithing", "Smithing", false),
+        ("MelvorBase:Firemaking", "Firemaking", false),
+        ("MelvorBase:Farming", "Farming", false),
+        ("MelvorBase:Combat", "Combat", true),
+        ("MelvorBase:Attack", "Attack", true),
+        ("MelvorBase:Strength", "Strength", true),
+        ("MelvorBase:Defence", "Defence", true),
+        ("MelvorBase:Hitpoints", "Hitpoints", true),
+    ] {
+        catalog.skills.insert(
+            sid.to_string(),
+            Skill {
+                id: sid.to_string(),
+                display_name: name.to_string(),
+                icon: format!("res://Assets/Icons/{name}.png"),
+                category: None,
+                is_combat,
+                requirements: Vec::new(),
+            },
+        );
+    }
+
+    // Equipment slots (including disabled RingSlot2 & UniqueCombatSlot to verify DTO strips them)
+    catalog.equipment_slots.insert(
+        "MelvorBase:Weapon".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:Weapon".to_string(),
+            display_name: "Weapon".to_string(),
+            fits_type: "MelvorBase:Weapon".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.equipment_slots.insert(
+        "MelvorBase:RingSlot2".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:RingSlot2".to_string(),
+            display_name: "Ring 2 (Disabled)".to_string(),
+            fits_type: "MelvorBase:Ring".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.equipment_slots.insert(
+        "MelvorBase:UniqueCombatSlot".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:UniqueCombatSlot".to_string(),
+            display_name: "Unique Combat Slot (Disabled)".to_string(),
+            fits_type: "MelvorBase:Unique".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:AxeSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:AxeSlot".to_string(),
+            display_name: "Axe".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            fits_type: "MelvorBase:Axe".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    // Items
+    let mut axe = make_item(
+        "MelvorBase:IronAxe",
+        "Iron Axe",
+        "res://Assets/Icons/iron_axe.png",
+        50,
+    );
+    axe.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:AxeSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Experience".to_string(),
+                    name: "PercentXPGained".to_string(),
+                },
+                value: 0.25,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: false,
+        consumes_on: Vec::new(),
+    });
+    catalog.items.insert(axe.id.clone(), axe);
+
+    let mut sword = make_item(
+        "MelvorBase:BronzeSword",
+        "Bronze Sword",
+        "res://Assets/Icons/bronze_sword.png",
+        100,
+    );
+    let mut sword_stats = CombatStatsBlock::default();
+    sword_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 2_400.0);
+    sword_stats
+        .stats
+        .insert("MelvorBase:MeleeStrengthBonus".to_string(), 12.0);
+    sword_stats
+        .stats
+        .insert("MelvorBase:StabAccuracyBonus".to_string(), 10.0);
+    sword.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+        requirements: Vec::new(),
+        stats: sword_stats,
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: vec![AttackChance {
+            attack_id: "MelvorBase:BasicSlash".to_string(),
+            chance: 1.0,
+        }],
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    sword.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Sword".to_string(),
+        damage_type: "MelvorBase:Physical".to_string(),
+        elements: Vec::new(),
+        required_ammo_type: None,
+    });
+    catalog.items.insert(sword.id.clone(), sword);
+
+    for (id, name, icon, price) in [
+        (
+            "MelvorBase:NormalLog",
+            "Normal Logs",
+            "res://Assets/Icons/normal_log.png",
+            5,
+        ),
+        (
+            "MelvorBase:CopperOre",
+            "Copper Ore",
+            "res://Assets/Icons/copper_ore.png",
+            8,
+        ),
+        (
+            "MelvorBase:CopperBar",
+            "Copper Bar",
+            "res://Assets/Icons/copper_bar.png",
+            25,
+        ),
+    ] {
+        catalog
+            .items
+            .insert(id.to_string(), make_item(id, name, icon, price));
+    }
+
+    // Recipes
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:NormalTree".to_string(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:NormalTree".to_string(),
+            display_name: "Normal Tree".to_string(),
+            icon: "res://Assets/Icons/normal_log.png".to_string(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 3_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 1,
+            },
+            base_max_health: 1,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.mining_recipes.insert(
+        "MelvorBase:CopperVein".to_string(),
+        MiningRecipe {
+            id: "MelvorBase:CopperVein".to_string(),
+            display_name: "Copper Vein".to_string(),
+            icon: "res://Assets/Icons/copper_ore.png".to_string(),
+            category: None,
+            subcategory: None,
+            base_experience: 12.0,
+            base_interval: 3_000.0,
+            base_product_chance: 1.0,
+            product: ItemQty {
+                item_id: "MelvorBase:CopperOre".to_string(),
+                quantity: 1,
+            },
+            random_products_per_hit: Vec::new(),
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.artisan_recipes.insert(
+        "MelvorBase:SmeltCopperBar".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:SmeltCopperBar".to_string(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: "Copper Bar".to_string(),
+            icon: "res://Assets/Icons/copper_bar.png".to_string(),
+            category: None,
+            subcategory: None,
+            base_experience: 20.0,
+            base_interval: 2_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:CopperOre".to_string(),
+                    quantity: 2,
+                }],
+                currencies: Vec::new(),
+            },
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:CopperBar".to_string(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.firemaking_recipes.insert(
+        "MelvorBase:BurnNormalLog".to_string(),
+        FiremakingRecipe {
+            id: "MelvorBase:BurnNormalLog".to_string(),
+            display_name: "Normal Logs".to_string(),
+            icon: "res://Assets/Icons/normal_log.png".to_string(),
+            category: None,
+            subcategory: None,
+            base_experience: 15.0,
+            base_interval: 2_500.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:NormalLog".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            products: Vec::new(),
+            currency_reward: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Intentionally inject forbidden Tier-1 objects to verify CatalogIndexDto defense-in-depth
+    catalog.firemaking_bonfires.insert(
+        "MelvorBase:NormalBonfire".to_string(),
+        FiremakingBonfire {
+            id: "MelvorBase:NormalBonfire".to_string(),
+            display_name: "Normal Bonfire".to_string(),
+            icon: "res://Assets/Icons/missing_artwork.png".to_string(),
+            max_duration: 60.0,
+            bonuses: None,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.farming_categories.insert(
+        "MelvorBase:Distillery".to_string(),
+        FarmingCategory {
+            id: "MelvorBase:Distillery".to_string(),
+            display_name: "Distillery".to_string(),
+            icon: "res://Assets/Icons/missing_artwork.png".to_string(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_recipes.insert(
+        "MelvorBase:DistilleryDummy".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:DistilleryDummy".to_string(),
+            display_name: "Distillery Dummy".to_string(),
+            icon: "res://Assets/Icons/missing_artwork.png".to_string(),
+            category: "MelvorBase:Distillery".to_string(),
+            base_experience: 10.0,
+            base_interval: 60.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Minimal Combat definitions so Combat Lab + Combat Chain + Enemy drops work cleanly
+    for (id, skill_id, prio) in [
+        ("MelvorBase:Attack", "MelvorBase:Attack", 0),
+        ("MelvorBase:Strength", "MelvorBase:Strength", 1),
+        ("MelvorBase:Defence", "MelvorBase:Defence", 2),
+        ("MelvorBase:Hitpoints", "MelvorBase:Hitpoints", 3),
+    ] {
+        catalog.combat_levels.insert(
+            id.to_string(),
+            CombatLevelDef {
+                id: id.to_string(),
+                skill_id: skill_id.to_string(),
+                display_priority: prio,
+            },
+        );
+    }
+
+    catalog.combat_styles.insert(
+        "MelvorBase:Melee".to_string(),
+        CombatStyle {
+            id: "MelvorBase:Melee".to_string(),
+            display_name: "Melee".to_string(),
+            icon: "res://Assets/Icons/Combat.png".to_string(),
+            max_hitpoints_level: "MelvorBase:Hitpoints".to_string(),
+            max_ward_stat: "MelvorBase:MaximumWard".to_string(),
+            armour_stat: "MelvorBase:Armour".to_string(),
+            lifesteal_stat: "MelvorBase:Lifesteal".to_string(),
+            attack_interval_stat: "MelvorBase:AttackInterval".to_string(),
+            accuracy_rating_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Attack".to_string(),
+                ratio: 1.0,
+            }],
+            evasion_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Defence".to_string(),
+                ratio: 1.0,
+            }],
+            max_hit_formula: Some(TypedData {
+                kind: "MelvorBase:StrengthBonus".to_string(),
+                data: json!({
+                    "StrengthBonusStat": "MelvorBase:MeleeStrengthBonus",
+                    "Levels": [{ "Level": "MelvorBase:Strength", "Ratio": 1.0 }]
+                }),
+            }),
+            combat_level_ratios: vec![LevelRatio {
+                level_id: "MelvorBase:Attack".to_string(),
+                ratio: 0.25,
+            }],
+            uses_spells: false,
+        },
+    );
+
+    catalog.attack_stances.insert(
+        "MelvorBase:Slash".to_string(),
+        AttackStance {
+            id: "MelvorBase:Slash".to_string(),
+            display_name: "Slash".to_string(),
+            icon: "res://Assets/Icons/Combat.png".to_string(),
+            combat_style: "MelvorBase:Melee".to_string(),
+            evasion_stat: "MelvorBase:MeleeEvasion".to_string(),
+            accuracy_stat: "MelvorBase:StabAccuracyBonus".to_string(),
+            experience_gain: vec![DamageExperienceGain {
+                skill_id: "MelvorBase:Strength".to_string(),
+                experience_per_damage: 0.4,
+            }],
+            bonuses: None,
+        },
+    );
+
+    catalog.weapon_types.insert(
+        "MelvorBase:Sword".to_string(),
+        WeaponType {
+            id: "MelvorBase:Sword".to_string(),
+            display_name: "Sword".to_string(),
+            stances: vec!["MelvorBase:Slash".to_string()],
+        },
+    );
+
+    catalog.combat_stats.insert(
+        "MelvorBase:AttackInterval".to_string(),
+        CombatStatDef {
+            id: "MelvorBase:AttackInterval".to_string(),
+            display_name: "Attack Interval".to_string(),
+            display_name_short: Some("Atk Spd".to_string()),
+            icon: "res://Assets/Icons/Combat.png".to_string(),
+            is_percent: false,
+            allow_negative: false,
+            display_priority: 0,
+            category: None,
+        },
+    );
+
+    catalog.attacks.insert(
+        "MelvorBase:BasicSlash".to_string(),
+        Attack {
+            id: "MelvorBase:BasicSlash".to_string(),
+            display_name: "Basic Slash".to_string(),
+            damage_type: Some("MelvorBase:Physical".to_string()),
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:NormalDamage", "Data": { "Percent": 1.0 } }
+                }]
+            })],
+            is_avoidable: true,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+
+    let mut goblin_levels = BTreeMap::new();
+    goblin_levels.insert("MelvorBase:Attack".to_string(), 3);
+    goblin_levels.insert("MelvorBase:Strength".to_string(), 3);
+    goblin_levels.insert("MelvorBase:Defence".to_string(), 3);
+    goblin_levels.insert("MelvorBase:Hitpoints".to_string(), 8);
+
+    let mut goblin_stats = CombatStatsBlock::default();
+    goblin_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 3_000.0);
+
+    catalog.enemies.insert(
+        "MelvorBase:Goblin".to_string(),
+        Enemy {
+            id: "MelvorBase:Goblin".to_string(),
+            display_name: "Goblin".to_string(),
+            icon: "res://Assets/Icons/goblin.png".to_string(),
+            levels: goblin_levels,
+            stats: goblin_stats,
+            damage_type: Some("MelvorBase:Physical".to_string()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Slash".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool {
+                fixed_items: Vec::new(),
+                item_tables: vec![mi2_data::DropTable {
+                    chance: 1.0,
+                    table: vec![WeightedItemDrop {
+                        item_id: "MelvorBase:CopperOre".to_string(),
+                        min_quantity: 1,
+                        max_quantity: 2,
+                        weight: 1.0,
+                    }],
+                }],
+                fixed_currencies: Vec::new(),
+            },
+            attacks: vec![AttackChance {
+                attack_id: "MelvorBase:BasicSlash".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    catalog.combat_areas.insert(
+        "MelvorBase:GoblinCamp".to_string(),
+        CombatArea {
+            id: "MelvorBase:GoblinCamp".to_string(),
+            display_name: "Goblin Camp".to_string(),
+            icon: "res://Assets/Icons/goblin.png".to_string(),
+            category: "MelvorBase:NormalAreas".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["MelvorBase:Goblin".to_string()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    if let Some(dir) = icons_dir {
+        fs::create_dir_all(dir).unwrap();
+        let copper_icon = dir.join("11111111111111111111111111111111.webp");
+        fs::write(&copper_icon, b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        catalog
+            .icon_manifest
+            .insert("res://Assets/Icons/copper_bar.png".to_string(), copper_icon);
+    }
+
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    catalog
+}
+
+fn make_test_profile() -> PlayerProfile {
+    let mut profile = PlayerProfile {
+        id: "hero_main".to_string(),
+        name: "Hero Main".to_string(),
+        ..PlayerProfile::default()
+    };
+    for sid in [
+        "MelvorBase:Woodcutting",
+        "MelvorBase:Mining",
+        "MelvorBase:Smithing",
+        "MelvorBase:Firemaking",
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+    ] {
+        profile.set_skill_level(sid, 20);
+    }
+    profile.owned_pool.mark_owned("MelvorBase:IronAxe");
+    profile.owned_pool.mark_owned("MelvorBase:BronzeSword");
+    let mut combat_loadout = SkillLoadout::default();
+    combat_loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:BronzeSword".to_string(),
+    );
+    combat_loadout.attack_stance = Some("MelvorBase:Slash".to_string());
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), combat_loadout);
+    profile
+}
+
+/// Review Focus #5: launches a slow 10,000-trial job on channel "chain", immediately launches a
+/// second job 5ms later, asserts Job 1 returns cancelled without emitting `sim:complete` and Job 2
+/// completes cleanly with matching `job_id`.
+#[test]
+fn test_atomic_sim_cancellation_drops_stale_job() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let catalog = Arc::new(make_synthetic_catalog(Some(&paths.icons_dir())));
+    let state = AppState::with_catalog(paths, catalog);
+    let sink = Arc::new(RecordingSink::default());
+
+    let profile = make_test_profile();
+
+    // Job 1: heavy 10,000-trial multi-hour TargetDuration supply chain (Mining -> Smithing) so it
+    // stays active well past the 5ms supersession window.
+    let mut slow_req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Item {
+            item_id: "MelvorBase:CopperBar".to_string(),
+        },
+    );
+    slow_req.mode = CalcMode::TargetDuration(24.0);
+    slow_req.stage1_trials = 250;
+    slow_req.stage2_trials = 10_000;
+
+    // Job 2: fast 64-trial steady-state simulation on the same "chain" channel.
+    let mut fast_req = ChainRequest::new(
+        profile,
+        ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "MelvorBase:NormalTree".to_string(),
+        }),
+    );
+    fast_req.mode = CalcMode::SteadyState;
+    fast_req.stage1_trials = 32;
+    fast_req.stage2_trials = 64;
+
+    let job1 = state
+        .start_chain_sim_core(slow_req, Arc::clone(&sink) as Arc<dyn SimEventSink>)
+        .expect("Job 1 should start");
+    let job1_id = job1.job_id;
+
+    thread::sleep(Duration::from_millis(5));
+
+    let job2 = state
+        .start_chain_sim_core(fast_req, Arc::clone(&sink) as Arc<dyn SimEventSink>)
+        .expect("Job 2 should start");
+    let job2_id = job2.job_id;
+
+    assert!(
+        job2_id > job1_id,
+        "Job 2 generation ({job2_id}) must be strictly greater than Job 1 ({job1_id})"
+    );
+
+    let outcome1 = job1.handle.join().expect("Job 1 thread must not panic");
+    let outcome2 = job2.handle.join().expect("Job 2 thread must not panic");
+
+    assert!(
+        matches!(outcome1, JobOutcome::Cancelled),
+        "Job 1 must be cancelled when superseded by Job 2, got: {outcome1:?}"
+    );
+    assert!(
+        matches!(outcome2, JobOutcome::Completed(_)),
+        "Job 2 must complete cleanly, got: {outcome2:?}"
+    );
+
+    let events = sink.snapshot();
+    let job1_completes = events
+        .iter()
+        .filter(|e| matches!(e, SimIpcEvent::SimComplete(p) if p.job_id == job1_id))
+        .count();
+    assert_eq!(
+        job1_completes, 0,
+        "Stale Job 1 must NEVER emit sim:complete after being cancelled"
+    );
+
+    let job2_completes: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            SimIpcEvent::SimComplete(p) if p.job_id == job2_id => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        job2_completes.len(),
+        1,
+        "Job 2 must emit exactly one sim:complete with matching job_id={job2_id}"
+    );
+    assert_eq!(job2_completes[0].trials_completed, 64);
+
+    // Ensure no Job 1 event was emitted after any Job 2 event started.
+    if let Some(first_job2_pos) = events.iter().position(|e| e.job_id() == job2_id) {
+        let stale_after_job2 = events[first_job2_pos..]
+            .iter()
+            .any(|e| e.job_id() == job1_id);
+        assert!(
+            !stale_after_job2,
+            "No stale event from Job 1 may appear after Job 2 events begin"
+        );
+    }
+}
+
+/// Asserts `../etc/passwd` (plus encoded, backslash, and symlink traversal variants) returns
+/// 403/404 while a valid cached icon hash serves `image/webp` / `image/png`.
+#[test]
+fn test_icon_protocol_rejects_path_traversal() {
+    let tmp = TempDir::new().unwrap();
+    let icons_dir = tmp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+
+    // Outside file that MUST NOT be readable via traversal or symlinks
+    let outside_secret = tmp.path().join("secret.webp");
+    fs::write(&outside_secret, b"SECRET_OUTSIDE_DATA").unwrap();
+
+    let webp_name = "a1b2c3d4e5f60123456789abcdef0123.webp";
+    let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00testwebpdata".to_vec();
+    fs::write(icons_dir.join(webp_name), &webp_bytes).unwrap();
+
+    let png_name = "fedcba9876543210fedcba9876543210.png";
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake_png_payload".to_vec();
+    fs::write(icons_dir.join(png_name), &png_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        let symlink_path = icons_dir.join("escape_link.webp");
+        std::os::unix::fs::symlink(&outside_secret, &symlink_path).unwrap();
+        let resp = resolve_icon_response(&icons_dir, "mi2icon://localhost/escape_link.webp");
+        assert!(
+            resp.status == 403 || resp.status == 404,
+            "Symlink escaping icon cache must be rejected with 403/404, got {}",
+            resp.status
+        );
+        assert_ne!(resp.body, b"SECRET_OUTSIDE_DATA");
+    }
+
+    // All traversal & injection payloads must return 403 or 404
+    for bad_uri in [
+        "../etc/passwd",
+        "mi2icon://localhost/../etc/passwd",
+        "mi2icon://localhost/../../etc/passwd",
+        "mi2icon://localhost/../secret.webp",
+        "mi2icon://localhost/%2e%2e/etc/passwd",
+        "mi2icon://localhost/%2e%2e%2fsecret.webp",
+        "mi2icon://localhost/..%5csecret.webp",
+        "http://mi2icon.localhost/../etc/passwd",
+        "mi2icon://localhost/nested/dir/icon.webp",
+        "mi2icon://localhost/.hidden.webp",
+        "mi2icon://localhost/not_an_image.txt",
+        "mi2icon://localhost/",
+    ] {
+        let resp = resolve_icon_response(&icons_dir, bad_uri);
+        assert!(
+            resp.status == 403 || resp.status == 404,
+            "Traversal/invalid URI `{bad_uri}` must return 403/404, got {}",
+            resp.status
+        );
+    }
+
+    // Missing valid-format icon must return 404
+    let missing = resolve_icon_response(
+        &icons_dir,
+        "mi2icon://localhost/00000000000000000000000000000000.webp",
+    );
+    assert_eq!(missing.status, 404);
+
+    // Valid cached WebP icon via Linux/macOS scheme URL
+    let ok_webp = resolve_icon_response(&icons_dir, &format_icon_url(webp_name));
+    assert_eq!(ok_webp.status, 200);
+    assert_eq!(ok_webp.content_type, "image/webp");
+    assert!(ok_webp.cache_control.is_some());
+    assert_eq!(ok_webp.body, webp_bytes);
+
+    // Valid cached WebP icon via Windows WebView2 normalized URL
+    let ok_win_webp =
+        resolve_icon_response(&icons_dir, &format!("http://mi2icon.localhost/{webp_name}"));
+    assert_eq!(ok_win_webp.status, 200);
+    assert_eq!(ok_win_webp.content_type, "image/webp");
+    assert_eq!(ok_win_webp.body, webp_bytes);
+
+    // Valid cached PNG icon
+    let ok_png = resolve_icon_response(&icons_dir, &format_icon_url(png_name));
+    assert_eq!(ok_png.status, 200);
+    assert_eq!(ok_png.content_type, "image/png");
+    assert_eq!(ok_png.body, png_bytes);
+}
+
+/// Runs `sync_steam_data` + `get_catalog_index` against local Steam install (when present),
+/// verifying icon URLs resolve and zero Bonfires / disabled content exist in the serialized DTO.
+#[test]
+fn test_sync_and_catalog_command_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+
+    // Always verify defensive Tier-1 stripping on synthetic catalog DTO first
+    {
+        let syn_catalog = make_synthetic_catalog(Some(&paths.icons_dir()));
+        let syn_dto = build_catalog_index(&syn_catalog, None);
+        let syn_json = serde_json::to_string(&syn_dto).unwrap();
+        assert!(!syn_json.contains("FiremakingBonfire"));
+        assert!(!syn_json.contains("NormalBonfire"));
+        assert!(!syn_json.contains("Distillery"));
+        assert!(!syn_json.contains("RingSlot2"));
+        assert!(!syn_json.contains("UniqueCombatSlot"));
+        assert!(!syn_json.contains("missing_artwork.png"));
+    }
+
+    // When local Melvor Idle 2 Steam install is present, run full real sync + catalog roundtrip
+    if detect_melvor_install(None).is_err() {
+        return;
+    }
+
+    let state = AppState::new(paths.clone());
+
+    let detected = state
+        .detect_steam_install_core(None)
+        .expect("detect_steam_install should not fail");
+    assert!(detected.is_some(), "Local Steam install should be detected");
+
+    let first_sync = state
+        .sync_steam_data_core(None)
+        .expect("sync_steam_data should succeed against local Steam install");
+    assert!(first_sync.synced);
+    assert!(
+        !first_sync.patch_updated,
+        "First sync has no prior fingerprint"
+    );
+    assert!(first_sync.icons_cached > 100);
+    assert!(first_sync.item_count > 500);
+    assert!(first_sync.skill_count >= 15);
+    assert!(first_sync.fingerprint.is_some());
+
+    // Re-sync against identical binary should reuse cache and report patch_updated = false
+    let second_sync = state
+        .sync_steam_data_core(None)
+        .expect("second sync_steam_data should succeed cleanly");
+    assert!(second_sync.synced);
+    assert!(!second_sync.patch_updated);
+    assert_eq!(second_sync.fingerprint, first_sync.fingerprint);
+
+    let dto = state
+        .get_catalog_index_core()
+        .expect("get_catalog_index should succeed after sync");
+    assert!(!dto.items.is_empty());
+    assert!(!dto.skills.is_empty());
+    assert!(!dto.recipes.is_empty());
+    assert!(!dto.enemies.is_empty());
+    assert!(!dto.dungeons.is_empty());
+    assert!(!dto.slayer_masters.is_empty());
+    assert!(!dto.icon_urls.is_empty());
+
+    // Verify serialized DTO contains zero Tier-1 stripped features or placeholder artwork.
+    // Note: `MelvorBase:QuestBoarishBonfire` is a live quest combat area, NOT a FiremakingBonfire.
+    let serialized = serde_json::to_string(&dto).expect("CatalogIndexDto must serialize cleanly");
+    assert_eq!(
+        dto.tier1_stats.live_bonfires, 0,
+        "Tier-1 must strip all FiremakingBonfire entries"
+    );
+    assert!(
+        !serialized.contains("FiremakingBonfire"),
+        "CatalogIndexDto must never contain FiremakingBonfire"
+    );
+    assert!(
+        !serialized.contains("MelvorBase:UnlockBonfire"),
+        "CatalogIndexDto must never contain disabled ShopPurchase:UnlockBonfire"
+    );
+    assert!(
+        dto.recipes
+            .iter()
+            .all(|r| !r.kind.contains("bonfire") && !r.id.contains("Bonfire")),
+        "CatalogIndexDto.recipes must never contain any Bonfire entries"
+    );
+    assert!(
+        dto.shop_purchases
+            .iter()
+            .any(|s| s.id == "MelvorBase:AutoEat2"),
+        "Live Early Access shop purchases (e.g. AutoEat2) must be preserved even with placeholder art"
+    );
+    assert!(
+        !serialized.contains("MelvorBase:Distillery"),
+        "CatalogIndexDto must never contain Distillery"
+    );
+    assert!(
+        !serialized.contains("MelvorBase:RingSlot2"),
+        "CatalogIndexDto must never contain disabled RingSlot2"
+    );
+    assert!(
+        !serialized.contains("MelvorBase:UniqueCombatSlot"),
+        "CatalogIndexDto must never contain disabled UniqueCombatSlot"
+    );
+    assert!(
+        !serialized.contains("missing_artwork.png"),
+        "CatalogIndexDto must never contain missing_artwork.png"
+    );
+
+    // Verify resolved mi2icon:// URLs serve real WebP/PNG bytes from the extracted icon cache
+    let sample_urls: Vec<&str> = dto
+        .items
+        .iter()
+        .filter_map(|it| it.icon_url.as_deref())
+        .take(10)
+        .collect();
+    assert!(
+        !sample_urls.is_empty(),
+        "Items must carry resolved mi2icon://localhost/... URLs"
+    );
+    for url in sample_urls {
+        assert!(
+            url.starts_with("mi2icon://localhost/"),
+            "Expected mi2icon://localhost/ URL, got {url}"
+        );
+        let resp = resolve_icon_response(&paths.icons_dir(), url);
+        assert_eq!(resp.status, 200, "Icon URL `{url}` must resolve cleanly");
+        assert!(
+            resp.content_type == "image/webp" || resp.content_type == "image/png",
+            "Expected image/webp or image/png for `{url}`, got {}",
+            resp.content_type
+        );
+        assert!(
+            !resp.body.is_empty(),
+            "Icon body for `{url}` must be non-empty"
+        );
+    }
+}
+
+/// Verifies profile CRUD, alternative previews, streaming skill rankings, Auto-Equip, Combat Lab,
+/// AFK schedule optimization, and explicit `cancel_sim`.
+#[test]
+fn test_profiles_and_all_sim_commands_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let catalog = Arc::new(make_synthetic_catalog(Some(&paths.icons_dir())));
+    let state = AppState::with_catalog(paths, catalog);
+
+    // 1. Profile CRUD
+    assert!(state.list_profiles_core().unwrap().is_empty());
+
+    let profile = make_test_profile();
+    let saved_summary = state.save_profile_core(profile.clone()).unwrap();
+    assert_eq!(saved_summary.id, "hero_main");
+    assert_eq!(state.list_profiles_core().unwrap().len(), 1);
+
+    let loaded = state.load_profile_core("hero_main").unwrap();
+    assert_eq!(loaded.name, "Hero Main");
+
+    let cloned = state
+        .clone_profile_core("hero_main", "hero_alt", "Hero Alt")
+        .unwrap();
+    assert_eq!(cloned.id, "hero_alt");
+    assert_eq!(cloned.name, "Hero Alt");
+    assert_eq!(state.list_profiles_core().unwrap().len(), 2);
+
+    state.delete_profile_core("hero_alt").unwrap();
+    assert_eq!(state.list_profiles_core().unwrap().len(), 1);
+
+    // 2. Preview Alternatives
+    let mut chain_req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Item {
+            item_id: "MelvorBase:CopperBar".to_string(),
+        },
+    );
+    chain_req.stage1_trials = 24;
+    chain_req.stage2_trials = 48;
+
+    let previews = state
+        .preview_alternatives_core(
+            chain_req.clone(),
+            vec![
+                "MelvorBase:CopperBar".to_string(),
+                "MelvorBase:CopperOre".to_string(),
+            ],
+        )
+        .expect("preview_alternatives should succeed");
+    assert!(
+        previews.len() >= 2,
+        "CopperOre should have at least Mining and Goblin combat drop alternatives"
+    );
+
+    // 3. Streaming Skill Rankings
+    let sink = Arc::new(RecordingSink::default());
+    let rank_job = state
+        .start_skill_rankings_core(
+            RankingRequest {
+                profile: profile.clone(),
+                skill_id: None,
+                objective: ObjectiveMetric::TrueNetGpPerHr,
+                schedule_aware: false,
+                preview_locked: false,
+            },
+            Arc::clone(&sink) as Arc<dyn SimEventSink>,
+        )
+        .expect("start_skill_rankings should start");
+    let rank_outcome = rank_job.handle.join().unwrap();
+    match rank_outcome {
+        JobOutcome::Completed(rows) => {
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter().all(
+                    |r| !r.target_id.contains("Bonfire") && !r.target_id.contains("Distillery")
+                ),
+                "Rankings must never include Tier-1 stripped entries"
+            );
+        }
+        other => panic!("Expected completed rankings, got {other:?}"),
+    }
+    let rank_events = sink.snapshot();
+    assert!(
+        rank_events
+            .iter()
+            .any(|e| matches!(e, SimIpcEvent::RankingsComplete(p) if p.job_id == rank_job.job_id))
+    );
+
+    // 4. Auto-Equip Best Owned
+    let auto_eq = state
+        .run_auto_equip_core(AutoEquipRequest {
+            profile: profile.clone(),
+            target: AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: "MelvorBase:NormalTree".to_string(),
+            }),
+            goal: AutoEquipGoal::MaxXpPerHr,
+            include_consumables: false,
+        })
+        .expect("run_auto_equip should succeed");
+    assert_eq!(
+        auto_eq
+            .recommended_loadout
+            .toolbelt
+            .get("MelvorBase:AxeSlot")
+            .map(String::as_str),
+        Some("MelvorBase:IronAxe")
+    );
+
+    // 5. Combat Lab
+    let combat_report = state
+        .run_combat_lab_core(CombatLabRequest {
+            profile: profile.clone(),
+            target: CombatTarget::Enemy("MelvorBase:Goblin".to_string()),
+            duration_hours: 0.25,
+            trials: 16,
+            ..CombatLabRequest::default()
+        })
+        .expect("run_combat_lab should succeed");
+    assert_eq!(combat_report.trials_completed, 16);
+    assert!(combat_report.kills_per_hr > 0.0);
+
+    // 6. AFK Schedule Optimizer
+    let afk_report = state
+        .optimize_afk_schedule_core(AfkScheduleOptimizeRequest {
+            chain_request: chain_req,
+            schedule: Some(AfkSchedule::Repeating(vec![6.0, 6.0, 12.0])),
+        })
+        .expect("optimize_afk_schedule should succeed");
+    assert_eq!(afk_report.blocks.len(), 3);
+    assert!((afk_report.cycle_hours - 24.0).abs() < 1e-6);
+
+    // 7. Explicit cancel_sim generation bump
+    let gen_before = state.jobs().current_generation(SimChannel::Chain);
+    let cancel_dto = state.cancel_sim_core(SimChannel::Chain);
+    assert_eq!(cancel_dto.channel, SimChannel::Chain);
+    assert!(cancel_dto.new_generation > gen_before);
+    let _unused: PathBuf = tmp.path().to_path_buf();
+}
+
+#[test]
+fn test_tauri_icon_http_handler_methods_and_headers() {
+    let tmp = TempDir::new().unwrap();
+    let icons_dir = tmp.path().join("icons");
+    fs::create_dir_all(&icons_dir).unwrap();
+
+    let webp_name = "0123456789abcdef0123456789abcdef.webp";
+    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 ".to_vec();
+    fs::write(icons_dir.join(webp_name), &webp_bytes).unwrap();
+
+    // GET valid icon -> 200 + image/webp + Cache-Control + nosniff + CORS
+    let req_get = tauri::http::Request::builder()
+        .method("GET")
+        .uri(format_icon_url(webp_name))
+        .body(Vec::new())
+        .unwrap();
+    let resp_get = handle_tauri_icon_request(&icons_dir, req_get);
+    assert_eq!(resp_get.status(), 200);
+    assert_eq!(
+        resp_get.headers().get("content-type").unwrap(),
+        "image/webp"
+    );
+    assert!(resp_get.headers().get("cache-control").is_some());
+    assert_eq!(
+        resp_get.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp_get.body(), &webp_bytes);
+
+    // HEAD valid icon -> 200 + empty body + Content-Length preserved
+    let req_head = tauri::http::Request::builder()
+        .method("HEAD")
+        .uri(format_icon_url(webp_name))
+        .body(Vec::new())
+        .unwrap();
+    let resp_head = handle_tauri_icon_request(&icons_dir, req_head);
+    assert_eq!(resp_head.status(), 200);
+    assert!(resp_head.body().is_empty());
+    assert_eq!(
+        resp_head.headers().get("content-length").unwrap(),
+        &webp_bytes.len().to_string()
+    );
+
+    // POST -> 405 Method Not Allowed
+    let req_post = tauri::http::Request::builder()
+        .method("POST")
+        .uri(format_icon_url(webp_name))
+        .body(Vec::new())
+        .unwrap();
+    let resp_post = handle_tauri_icon_request(&icons_dir, req_post);
+    assert_eq!(resp_post.status(), 405);
+
+    // Traversal -> 403 Forbidden
+    let req_bad = tauri::http::Request::builder()
+        .method("GET")
+        .uri("mi2icon://localhost/../etc/passwd")
+        .body(Vec::new())
+        .unwrap();
+    let resp_bad = handle_tauri_icon_request(&icons_dir, req_bad);
+    assert_eq!(resp_bad.status(), 403);
+}
+
+#[test]
+fn test_startup_patch_update_detection_and_cancel_all() {
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+
+    // Seed an outdated fingerprint in settings.json to verify startup patch-update detection.
+    fs::create_dir_all(paths.settings_path.parent().unwrap()).unwrap();
+    fs::write(
+        &paths.settings_path,
+        serde_json::to_vec_pretty(&json!({
+            "last_fingerprint": {
+                "binary_size": 1,
+                "binary_mtime_secs": 1,
+                "melvor_base_md5": "00000000000000000000000000000000",
+                "pck_entry_count": 1
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let state = AppState::new(paths);
+
+    // Verify CancelAll bumps both Chain & Rankings generations atomically.
+    let c_before = state.jobs().current_generation(SimChannel::Chain);
+    let r_before = state.jobs().current_generation(SimChannel::Rankings);
+    let _ = state.cancel_sim_core(SimChannel::All);
+    assert!(state.jobs().current_generation(SimChannel::Chain) > c_before);
+    assert!(state.jobs().current_generation(SimChannel::Rankings) > r_before);
+
+    if detect_melvor_install(None).is_ok() {
+        let status = state.initialize_on_startup();
+        assert!(
+            status.synced,
+            "Startup sync should succeed with local Steam install"
+        );
+        assert!(
+            status.patch_updated,
+            "Changed fingerprint on startup must flag patch_updated = true"
+        );
+    }
+}

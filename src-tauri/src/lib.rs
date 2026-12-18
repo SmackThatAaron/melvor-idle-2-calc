@@ -1,0 +1,57 @@
+pub mod catalog_dto;
+pub mod commands;
+pub mod icon_protocol;
+pub mod jobs;
+
+use std::sync::Arc;
+
+use tauri::Emitter;
+
+use crate::commands::{AppPaths, AppState};
+
+pub fn run() {
+    let paths = AppPaths::platform_default().expect("failed to resolve platform app directories");
+    let icons_dir = paths.icons_dir();
+    let app_state = Arc::new(AppState::new(paths));
+    let startup_state = Arc::clone(&app_state);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(app_state)
+        .register_uri_scheme_protocol(icon_protocol::ICON_SCHEME, move |_ctx, request| {
+            icon_protocol::handle_tauri_icon_request(&icons_dir, request)
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let state = Arc::clone(&startup_state);
+            let _ = std::thread::Builder::new()
+                .name("mi2-startup-sync".to_string())
+                .spawn(move || {
+                    let status = state.initialize_on_startup();
+                    let _ = handle.emit(jobs::EVENT_SYNC_STATUS, &status);
+                });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::detect_steam_install,
+            commands::get_sync_status,
+            commands::sync_steam_data,
+            commands::get_catalog_index,
+            commands::list_profiles,
+            commands::load_profile,
+            commands::save_profile,
+            commands::clone_profile,
+            commands::delete_profile,
+            commands::discover_local_saves,
+            commands::import_local_save,
+            commands::start_chain_sim,
+            commands::preview_alternatives,
+            commands::start_skill_rankings,
+            commands::run_auto_equip,
+            commands::run_combat_lab,
+            commands::optimize_afk_schedule,
+            commands::cancel_sim,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Melvor Idle 2 Calculator");
+}
