@@ -261,7 +261,9 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
     if (typeof window !== "undefined" && typeof window.localStorage?.removeItem === "function") {
       window.localStorage.removeItem("mi2.calc.widgetLayout.v1");
+      window.localStorage.removeItem("mi2.ui.displayPrefs.v1");
     }
+    document.documentElement.style.removeProperty("zoom");
   });
 
   it("navigates via the collapsible Skill Directory rail, updates Settings popover overrides, and customizes Calculator widgets", async () => {
@@ -650,5 +652,82 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(screen.getByText(/Lv 66/i)).toBeInTheDocument();
     expect(screen.getByText("Red Slime")).toBeInTheDocument();
     expect(screen.getByText(/1 unlocked/i)).toBeInTheDocument();
+  });
+
+  it("supports global UI zoom controls, resizable sidebar, and resizable widget width/height with persistence", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("hero", "Eclipse", catalog);
+    profile.skills["MelvorBase:Smithing"] = { level: 35, xp: 22406 };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: profile.id,
+            name: profile.name,
+            schema_version: 1,
+            total_level: 100,
+            is_demo: false,
+            updated_at_epoch_ms: Date.now(),
+          },
+        ];
+      }
+      if (cmd === "load_profile") return profile;
+      if (cmd === "start_chain_sim") return { job_id: 1 };
+      if (cmd === "cancel_sim") return { channel: "all", new_generation: 1 };
+      return null;
+    });
+
+    render(<App />);
+    const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
+    await user.click(smithingRailBtn);
+
+    // 1. Zoom in via header stepper -> persists & updates indicator
+    const zoomInBtn = screen.getByRole("button", { name: /^Zoom in$/i });
+    await user.click(zoomInBtn);
+    await user.click(zoomInBtn);
+    expect(screen.getByRole("button", { name: /Reset zoom from 120% to 100%/i })).toBeInTheDocument();
+    expect(document.documentElement.dataset.uiZoom).toBe("120");
+
+    // 2. Resize sidebar via keyboard on vertical separator
+    const sidebarResizer = screen.getByRole("separator", { name: /Resize sidebar width/i });
+    sidebarResizer.focus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    expect(sidebarResizer).toHaveAttribute("aria-valuenow", "268");
+
+    // 3. Resize Calculator widget width (3..12 cols) and height via separators
+    const methodsWidthSep = screen.getByRole("separator", {
+      name: /Resize Skill Methods Table width/i,
+    });
+    methodsWidthSep.focus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    expect(methodsWidthSep).toHaveAttribute("aria-valuenow", "9");
+    expect(screen.getByTestId("calc-widget-methods")).toHaveClass("xl:col-span-9");
+
+    const methodsHeightSep = screen.getByRole("separator", {
+      name: /Resize Skill Methods Table height/i,
+    });
+    methodsHeightSep.focus();
+    await user.keyboard("{ArrowDown}");
+    expect(methodsHeightSep).toHaveAttribute("aria-valuenow", "520");
+
+    // 4. Reset Zoom, Sidebar & Widget Sizes from Settings popover
+    await user.click(screen.getByRole("button", { name: /Simulation Settings/i }));
+    await user.click(screen.getByRole("button", { name: /Reset Zoom, Sidebar & Widget Sizes/i }));
+    expect(screen.getByRole("button", { name: /Reset zoom from 100% to 100%/i })).toBeInTheDocument();
+    expect(sidebarResizer).toHaveAttribute("aria-valuenow", "236");
+    expect(methodsWidthSep).toHaveAttribute("aria-valuenow", "7");
+
+    // 5. Typing a multi-digit goal target level (e.g. 75) works cleanly without jumping to 120
+    const goalLevelInput = screen.getByLabelText(/Goal target level/i);
+    await user.click(goalLevelInput);
+    await user.clear(goalLevelInput);
+    await user.type(goalLevelInput, "75");
+    expect(goalLevelInput).toHaveValue("75");
+    await user.keyboard("{Enter}");
+    expect(goalLevelInput).toHaveValue("75");
   });
 });

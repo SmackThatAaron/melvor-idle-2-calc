@@ -7,8 +7,12 @@ import {
   FileUp,
   FolderSearch,
   LayoutGrid,
+  Maximize2,
+  Minus,
   PanelLeftOpen,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Settings,
   Sparkles,
@@ -34,6 +38,13 @@ import type {
   WorkspaceTab,
 } from "../lib/types";
 import type { WidgetPresetId } from "../lib/widgetLayout";
+import {
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_PRESETS,
+  UI_ZOOM_STEP,
+  clampUiZoom,
+} from "../lib/uiLayout";
 import { GameIcon } from "./GameIcon";
 
 export interface GlobalHeaderProps {
@@ -78,6 +89,11 @@ export interface GlobalHeaderProps {
   onSteamModalOpenChange?: (open: boolean) => void;
   deleteDialogOpen?: boolean;
   onDeleteDialogOpenChange?: (open: boolean) => void;
+  uiZoom?: number;
+  onChangeUiZoom?: (zoom: number) => void;
+  fullWidthLayout?: boolean;
+  onToggleFullWidthLayout?: () => void;
+  onResetLayoutAndZoom?: () => void;
 }
 
 const STANDALONE_TABS: Array<{
@@ -145,6 +161,11 @@ export function GlobalHeader({
   onSteamModalOpenChange,
   deleteDialogOpen: controlledDeleteOpen,
   onDeleteDialogOpenChange,
+  uiZoom = 1.0,
+  onChangeUiZoom,
+  fullWidthLayout = true,
+  onToggleFullWidthLayout,
+  onResetLayoutAndZoom,
 }: GlobalHeaderProps) {
   const [internalSteamOpen, setInternalSteamOpen] = useState(false);
   const [steamPathInput, setSteamPathInput] = useState("");
@@ -591,6 +612,84 @@ export function GlobalHeader({
             />
           </div>
 
+          {/* Display Scale & Resizing */}
+          {onChangeUiZoom && (
+            <div className="space-y-2 border-t border-[var(--mi2-border)] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--mi2-text-muted)]">UI Zoom</span>
+                <span className="mi2-mono text-[11px] font-semibold text-[var(--mi2-gold)]">
+                  {Math.round(uiZoom * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                aria-label="UI zoom percentage"
+                min={Math.round(UI_ZOOM_MIN * 100)}
+                max={Math.round(UI_ZOOM_MAX * 100)}
+                step={5}
+                value={Math.round(uiZoom * 100)}
+                onChange={(e) => onChangeUiZoom(clampUiZoom(Number(e.target.value) / 100))}
+                className="w-full cursor-pointer accent-[var(--mi2-gold)]"
+              />
+              <div className="grid grid-cols-6 gap-1">
+                {UI_ZOOM_PRESETS.map((preset) => {
+                  const active = Math.abs(uiZoom - preset) < 0.015;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onChangeUiZoom(preset)}
+                      className={`mi2-mono rounded-md border py-1 text-[10px] font-semibold transition ${
+                        active
+                          ? "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                          : "border-[var(--mi2-border)] bg-[var(--mi2-bg)] text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                      }`}
+                    >
+                      {Math.round(preset * 100)}%
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="text-[10px] text-[var(--mi2-text-dim)]">
+                Tip: use <span className="mi2-mono">Ctrl + / - / 0</span> or{" "}
+                <span className="mi2-mono">Ctrl + Scroll</span> anytime, and drag widget/sidebar
+                edges to resize.
+              </div>
+              {onToggleFullWidthLayout && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 px-3 py-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 font-medium text-[var(--mi2-text)]">
+                      <Maximize2 className="h-3 w-3 text-[var(--mi2-gold)]" aria-hidden="true" />
+                      <span>Full-Width Canvas</span>
+                    </div>
+                    <div className="text-[10.5px] text-[var(--mi2-text-dim)]">
+                      Expand tables &amp; widgets across wide monitors
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={fullWidthLayout}
+                    aria-label="Full-Width Canvas"
+                    onClick={onToggleFullWidthLayout}
+                    className="mi2-switch"
+                  />
+                </div>
+              )}
+              {onResetLayoutAndZoom && (
+                <button
+                  type="button"
+                  onClick={onResetLayoutAndZoom}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--mi2-text-muted)] hover:border-[var(--mi2-gold-border)] hover:text-[var(--mi2-text)]"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <span>Reset Zoom, Sidebar &amp; Widget Sizes</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* AFK Schedule quick link */}
           <div className="flex items-center justify-between border-t border-[var(--mi2-border)] pt-2.5">
             <span className="text-[11px] text-[var(--mi2-text-muted)]">
@@ -806,6 +905,49 @@ export function GlobalHeader({
               <span className="hidden rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mi2-text-muted)] lg:inline-flex">
                 2k Fast
               </span>
+            )}
+
+            {/* Quick UI Zoom Stepper (- 100% +) */}
+            {onChangeUiZoom && (
+              <div
+                role="group"
+                aria-label="UI zoom controls"
+                className="inline-flex items-center rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  disabled={uiZoom <= UI_ZOOM_MIN + 0.001}
+                  onClick={() => onChangeUiZoom(clampUiZoom(uiZoom - UI_ZOOM_STEP))}
+                  aria-label="Zoom out"
+                  title="Zoom out (Ctrl -)"
+                  className="rounded-md p-1 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)] disabled:opacity-35"
+                >
+                  <Minus className="h-3 w-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeUiZoom(1.0)}
+                  aria-label={`Reset zoom from ${Math.round(uiZoom * 100)}% to 100%`}
+                  title="Click to reset zoom to 100% (Ctrl 0)"
+                  className={`mi2-mono min-w-[42px] rounded-md px-1.5 py-0.5 text-center text-[11px] font-semibold transition hover:bg-[var(--mi2-surface-hover)] ${
+                    Math.abs(uiZoom - 1.0) > 0.01
+                      ? "text-[var(--mi2-gold)]"
+                      : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                  }`}
+                >
+                  {Math.round(uiZoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  disabled={uiZoom >= UI_ZOOM_MAX - 0.001}
+                  onClick={() => onChangeUiZoom(clampUiZoom(uiZoom + UI_ZOOM_STEP))}
+                  aria-label="Zoom in"
+                  title="Zoom in (Ctrl +)"
+                  className="rounded-md p-1 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)] disabled:opacity-35"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
             )}
 
             {/* Calculator Widget Presets & Customize toggle */}

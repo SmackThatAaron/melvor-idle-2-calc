@@ -8,11 +8,18 @@ export type CalcWidgetId =
   | "histogram"
   | "baseline";
 
-export type WidgetSpan = 5 | 6 | 7 | 12;
+export type WidgetSpan = 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
+
+export const WIDGET_SPAN_MIN: WidgetSpan = 3;
+export const WIDGET_SPAN_MAX: WidgetSpan = 12;
+export const WIDGET_HEIGHT_MIN = 220;
+export const WIDGET_HEIGHT_MAX = 1600;
 
 export interface WidgetSlotConfig {
   id: CalcWidgetId;
   span: WidgetSpan;
+  /** Optional custom height in CSS pixels; omitted means auto height. */
+  heightPx?: number;
 }
 
 export type WidgetPresetId = "osrsSplit" | "tableOnly" | "afkFocus" | "studio" | "custom";
@@ -102,7 +109,17 @@ export interface PersistedWidgetLayout {
 const STORAGE_KEY = "mi2.calc.widgetLayout.v1";
 
 const VALID_IDS = new Set<CalcWidgetId>(ALL_CALC_WIDGETS.map((w) => w.id));
-const VALID_SPANS = new Set<WidgetSpan>([5, 6, 7, 12]);
+const VALID_SPANS = new Set<WidgetSpan>([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+export function clampWidgetSpan(value: number): WidgetSpan {
+  const rounded = Math.round(Number.isFinite(value) ? value : 6);
+  return Math.min(WIDGET_SPAN_MAX, Math.max(WIDGET_SPAN_MIN, rounded)) as WidgetSpan;
+}
+
+export function clampWidgetHeight(value: number): number {
+  const rounded = Math.round(Number.isFinite(value) ? value : 420);
+  return Math.min(WIDGET_HEIGHT_MAX, Math.max(WIDGET_HEIGHT_MIN, rounded));
+}
 
 export function loadWidgetLayout(): PersistedWidgetLayout {
   const fallback: PersistedWidgetLayout = {
@@ -126,7 +143,15 @@ export function loadWidgetLayout(): PersistedWidgetLayout {
         !seen.has(entry.id as CalcWidgetId)
       ) {
         seen.add(entry.id as CalcWidgetId);
-        clean.push({ id: entry.id as CalcWidgetId, span: entry.span as WidgetSpan });
+        const heightPx =
+          typeof entry.heightPx === "number" && Number.isFinite(entry.heightPx)
+            ? clampWidgetHeight(entry.heightPx)
+            : undefined;
+        clean.push({
+          id: entry.id as CalcWidgetId,
+          span: entry.span as WidgetSpan,
+          ...(heightPx !== undefined ? { heightPx } : {}),
+        });
       }
     }
     if (clean.length === 0) return fallback;
@@ -154,11 +179,23 @@ export function colSpanClass(span: WidgetSpan): string {
   switch (span) {
     case 12:
       return "col-span-12";
+    case 11:
+      return "col-span-12 xl:col-span-11";
+    case 10:
+      return "col-span-12 xl:col-span-10";
+    case 9:
+      return "col-span-12 xl:col-span-9";
+    case 8:
+      return "col-span-12 xl:col-span-8";
     case 7:
       return "col-span-12 xl:col-span-7";
     case 6:
       return "col-span-12 xl:col-span-6";
     case 5:
       return "col-span-12 xl:col-span-5";
+    case 4:
+      return "col-span-12 xl:col-span-4";
+    case 3:
+      return "col-span-12 xl:col-span-3";
   }
 }

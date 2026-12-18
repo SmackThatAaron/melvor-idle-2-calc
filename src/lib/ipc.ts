@@ -271,3 +271,7 @@ export function onPrewarmProgress(
 ): Promise<UnlistenFn> {
   return safeListen<PrewarmProgressPayload>("prewarm:progress", handler);
 }
+
+export function setWebviewZoom(scale: number): Promise<number> {
+  return invoke<number>("set_webview_zoom", { scale });
+}

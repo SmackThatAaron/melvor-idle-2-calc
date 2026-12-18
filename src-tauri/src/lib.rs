@@ -55,6 +55,7 @@ pub fn run() {
             commands::run_combat_lab,
             commands::optimize_afk_schedule,
             commands::cancel_sim,
+            commands::set_webview_zoom,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Melvor Idle 2 Calculator");

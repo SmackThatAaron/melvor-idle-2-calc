@@ -1,5 +1,5 @@
 import { ArrowRight, Lock, Search, Sparkles, Trophy } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatGp, formatHours, formatNumber } from "../../lib/format";
@@ -103,6 +103,7 @@ export function SkillMethodsWidget({
   const [searchQuery, setSearchQuery] = useState("");
   const [showLockedInTable, setShowLockedInTable] = useState(false);
   const [customTargetLevel, setCustomTargetLevel] = useState<number | null>(null);
+  const [levelDraft, setLevelDraft] = useState<string | null>(null);
   const includeLockedRows = previewLocked && showLockedInTable;
 
   const effectiveSkillId = useMemo(() => {
@@ -138,11 +139,18 @@ export function SkillMethodsWidget({
       ? mode.TargetLevel.target_level
       : null;
 
-  const defaultTargetLevel = Math.min(120, Math.max(currentLevel + 1, currentLevel < 60 ? 60 : currentLevel < 99 ? 99 : 120));
+  const minTargetLevel = Math.min(120, currentLevel + 1);
+  const defaultTargetLevel = Math.min(120, Math.max(minTargetLevel, currentLevel < 60 ? 60 : currentLevel < 99 ? 99 : 120));
   const targetLevel = Math.max(
-    currentLevel + 1,
+    minTargetLevel,
     Math.min(120, modeTargetLevel ?? customTargetLevel ?? defaultTargetLevel),
   );
+
+  // Clear local draft & custom target whenever the user switches to a different skill
+  useEffect(() => {
+    setLevelDraft(null);
+    setCustomTargetLevel(null);
+  }, [effectiveSkillId]);
 
   const targetXp = standardXpForLevel(targetLevel);
   const currentLevelStartXp = standardXpForLevel(currentLevel);
@@ -303,11 +311,27 @@ export function SkillMethodsWidget({
   const gpIconUrl = getGameUiIcon(catalog, "gp");
 
   const applyTargetLevel = (nextLvl: number) => {
-    const clamped = Math.max(currentLevel + 1, Math.min(120, Math.floor(nextLvl)));
+    const clamped = Math.max(minTargetLevel, Math.min(120, Math.floor(nextLvl)));
     setCustomTargetLevel(clamped);
+    setLevelDraft(null);
     if (effectiveSkillId) {
       onChangeMode({ TargetLevel: { skill_id: effectiveSkillId, target_level: clamped } });
     }
+  };
+
+  const commitLevelDraft = () => {
+    if (levelDraft === null) return;
+    const trimmed = levelDraft.trim();
+    if (trimmed === "") {
+      setLevelDraft(null);
+      return;
+    }
+    const parsed = Math.floor(Number(trimmed));
+    if (!Number.isFinite(parsed)) {
+      setLevelDraft(null);
+      return;
+    }
+    applyTargetLevel(parsed);
   };
 
   if (!catalog || !effectiveSkillId) {
@@ -462,13 +486,46 @@ export function SkillMethodsWidget({
                 <label className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2 py-0.5">
                   <span className="text-[10.5px] text-[#f5d388]">Target Lv</span>
                   <input
-                    type="number"
-                    min={Math.min(120, currentLevel + 1)}
-                    max={120}
-                    value={targetLevel}
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={levelDraft ?? String(targetLevel)}
+                    onFocus={(e) => {
+                      setLevelDraft(String(targetLevel));
+                      e.currentTarget.select();
+                    }}
                     onChange={(e) => {
-                      const v = Number(e.target.value);
-                      if (Number.isFinite(v) && v >= 2) applyTargetLevel(v);
+                      const raw = e.target.value.replace(/[^0-9]/g, "");
+                      setLevelDraft(raw);
+                      if (raw !== "") {
+                        const v = Math.floor(Number(raw));
+                        if (Number.isFinite(v) && v >= minTargetLevel && v <= 120) {
+                          setCustomTargetLevel(v);
+                          if (effectiveSkillId) {
+                            onChangeMode({
+                              TargetLevel: { skill_id: effectiveSkillId, target_level: v },
+                            });
+                          }
+                        }
+                      }
+                    }}
+                    onBlur={commitLevelDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitLevelDraft();
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setLevelDraft(null);
+                        e.currentTarget.blur();
+                      } else if (e.key === "ArrowUp") {
+                        e.preventDefault();
+                        applyTargetLevel(targetLevel + 1);
+                      } else if (e.key === "ArrowDown") {
+                        e.preventDefault();
+                        applyTargetLevel(targetLevel - 1);
+                      }
                     }}
                     aria-label="Goal target level"
                     className="mi2-mono w-12 bg-transparent text-right text-xs font-semibold text-[var(--mi2-text)] focus:outline-none"

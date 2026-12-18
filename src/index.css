@@ -203,14 +203,20 @@
     transform: translateX(15px);
   }
 
-  /* Widget Edit Mode */
+  /* Size-aware widget container (Modern Web Guidance) */
+  .mi2-widget-container {
+    container-type: inline-size;
+  }
+
+  /* Widget Edit & Resize Mode */
   .mi2-widget-editing {
     cursor: grab;
   }
-  .mi2-widget-editing > .mi2-widget-frame {
-    border-color: rgb(224 173 72 / 0.45);
+  .mi2-widget-editing > .mi2-widget-frame,
+  .mi2-widget-resizing > .mi2-widget-frame {
+    border-color: rgb(224 173 72 / 0.55);
     box-shadow:
-      0 0 0 1px rgb(224 173 72 / 0.2),
+      0 0 0 1px rgb(224 173 72 / 0.25),
       0 10px 28px rgb(0 0 0 / 0.35);
   }
   .mi2-widget-drop-target > .mi2-widget-frame {

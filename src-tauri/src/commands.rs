@@ -945,3 +945,14 @@ pub async fn cancel_sim(
     })
     .await
 }
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64, String> {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.75, 2.0)
+    } else {
+        1.0
+    };
+    window.set_zoom(clamped).map_err(|e| e.to_string())?;
+    Ok(clamped)
+}

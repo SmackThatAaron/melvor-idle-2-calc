@@ -9,10 +9,16 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { formatAfkScheduleSummary, formatNumber } from "../lib/format";
 import { getGameUiIcon, type GameUiIconKey } from "../lib/gameIcons";
+import {
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
+  clampSidebarWidth,
+} from "../lib/uiLayout";
 import type {
   CatalogIndexDto,
   PlayerProfile,
@@ -25,6 +31,8 @@ import { GameIcon } from "./GameIcon";
 export interface AppSidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
+  sidebarWidth?: number;
+  onChangeSidebarWidth?: (width: number) => void;
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
   activeSkillId: string | null;
@@ -81,6 +89,8 @@ const WORKSPACE_NAV: Array<{
 export function AppSidebar({
   collapsed,
   onToggleCollapse,
+  sidebarWidth = SIDEBAR_WIDTH_DEFAULT,
+  onChangeSidebarWidth,
   activeTab,
   onSelectTab,
   activeSkillId,
@@ -102,6 +112,32 @@ export function AppSidebar({
   onOpenSteamFolder,
 }: AppSidebarProps) {
   const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!onChangeSidebarWidth || e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = sidebarWidth;
+    setResizingSidebar(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: PointerEvent) => {
+      onChangeSidebarWidth(clampSidebarWidth(startWidth + (ev.clientX - startX)));
+    };
+    const onUp = () => {
+      setResizingSidebar(false);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
 
   const { nonCombatSkills, combatSkills } = useMemo(() => {
     const all = catalog?.skills ?? [];
@@ -142,7 +178,8 @@ export function AppSidebar({
   return (
     <aside
       aria-label="Skill directory and character sidebar"
-      className="flex h-screen w-[236px] shrink-0 flex-col border-r border-[var(--mi2-border)] bg-[var(--mi2-rail)] sticky top-0"
+      style={{ width: `${clampSidebarWidth(sidebarWidth)}px` }}
+      className="relative sticky top-0 flex h-screen shrink-0 flex-col border-r border-[var(--mi2-border)] bg-[var(--mi2-rail)]"
     >
       {/* Brand Crest */}
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--mi2-border)] px-3.5">
@@ -468,6 +505,50 @@ export function AppSidebar({
           </div>
         </div>
       </div>
+      {onChangeSidebarWidth && (
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize sidebar width"
+          aria-valuemin={SIDEBAR_WIDTH_MIN}
+          aria-valuemax={SIDEBAR_WIDTH_MAX}
+          aria-valuenow={clampSidebarWidth(sidebarWidth)}
+          title="Drag to resize sidebar (double-click to reset)"
+          onPointerDown={handleResizePointerDown}
+          onDoubleClick={() => onChangeSidebarWidth(SIDEBAR_WIDTH_DEFAULT)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              onChangeSidebarWidth(clampSidebarWidth(sidebarWidth - 16));
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              onChangeSidebarWidth(clampSidebarWidth(sidebarWidth + 16));
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              onChangeSidebarWidth(SIDEBAR_WIDTH_MIN);
+            } else if (e.key === "End") {
+              e.preventDefault();
+              onChangeSidebarWidth(SIDEBAR_WIDTH_MAX);
+            } else if (e.key === "0") {
+              e.preventDefault();
+              onChangeSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
+            }
+          }}
+          className={`group absolute inset-y-0 -right-1.5 z-40 w-3 cursor-col-resize select-none focus-visible:outline-none ${
+            resizingSidebar ? "bg-[var(--mi2-gold)]/20" : ""
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`absolute inset-y-0 left-1/2 w-[2px] -translate-x-1/2 transition-colors ${
+              resizingSidebar
+                ? "bg-[var(--mi2-gold)]"
+                : "bg-transparent group-hover:bg-[var(--mi2-gold)]/65 group-focus-visible:bg-[var(--mi2-gold)]"
+            }`}
+          />
+        </div>
+      )}
     </aside>
   );
 }

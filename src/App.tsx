@@ -14,6 +14,16 @@ import {
   validateProfileIdClient,
 } from "./lib/format";
 import {
+  DEFAULT_UI_DISPLAY_PREFS,
+  UI_ZOOM_STEP,
+  applyUiZoom,
+  clampSidebarWidth,
+  clampUiZoom,
+  loadUiDisplayPreferences,
+  saveUiDisplayPreferences,
+  type UiDisplayPreferences,
+} from "./lib/uiLayout";
+import {
   WIDGET_PRESETS,
   loadWidgetLayout,
   saveWidgetLayout,
@@ -116,6 +126,9 @@ export function App() {
   } | null>(null);
   const [selectedCombatTarget, setSelectedCombatTarget] = useState<CombatTarget | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [uiDisplayPrefs, setUiDisplayPrefs] = useState<UiDisplayPreferences>(() =>
+    loadUiDisplayPreferences(),
+  );
   const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
   const [widgetLayout, setWidgetLayout] = useState<PersistedWidgetLayout>(() =>
     loadWidgetLayout(),
@@ -807,6 +820,95 @@ export function App() {
     }
   }, []);
 
+  const updateUiDisplayPrefs = useCallback(
+    (updater: (prev: UiDisplayPreferences) => UiDisplayPreferences) => {
+      setUiDisplayPrefs((prev) => {
+        const next = updater(prev);
+        saveUiDisplayPreferences(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleChangeUiZoom = useCallback(
+    (zoom: number) => {
+      const clamped = clampUiZoom(zoom);
+      updateUiDisplayPrefs((prev) => ({ ...prev, zoom: clamped }));
+    },
+    [updateUiDisplayPrefs],
+  );
+
+  const handleChangeSidebarWidth = useCallback(
+    (sidebarWidth: number) => {
+      const clamped = clampSidebarWidth(sidebarWidth);
+      updateUiDisplayPrefs((prev) => ({ ...prev, sidebarWidth: clamped }));
+    },
+    [updateUiDisplayPrefs],
+  );
+
+  const handleToggleFullWidth = useCallback(() => {
+    updateUiDisplayPrefs((prev) => ({ ...prev, fullWidth: !prev.fullWidth }));
+  }, [updateUiDisplayPrefs]);
+
+  const handleResetLayoutAndZoom = useCallback(() => {
+    const resetPrefs: UiDisplayPreferences = { ...DEFAULT_UI_DISPLAY_PREFS };
+    setUiDisplayPrefs(resetPrefs);
+    saveUiDisplayPreferences(resetPrefs);
+    const resetWidgets: PersistedWidgetLayout = {
+      preset: "osrsSplit",
+      widgets: WIDGET_PRESETS.osrsSplit.map((w) => ({ ...w })),
+    };
+    setWidgetLayout(resetWidgets);
+    saveWidgetLayout(resetWidgets);
+  }, []);
+
+  // Apply persisted UI zoom to Tauri WebView (or CSS zoom fallback) on load & change
+  useEffect(() => {
+    void applyUiZoom(uiDisplayPrefs.zoom);
+  }, [uiDisplayPrefs.zoom]);
+
+  // Global Ctrl/Cmd + / - / 0 and Ctrl + Mouse Wheel zoom shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        updateUiDisplayPrefs((prev) => ({
+          ...prev,
+          zoom: clampUiZoom(prev.zoom + UI_ZOOM_STEP),
+        }));
+      } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        updateUiDisplayPrefs((prev) => ({
+          ...prev,
+          zoom: clampUiZoom(prev.zoom - UI_ZOOM_STEP),
+        }));
+      } else if (e.key === "0" || e.code === "Numpad0") {
+        e.preventDefault();
+        updateUiDisplayPrefs((prev) => ({ ...prev, zoom: 1.0 }));
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      // Don't hijack React Flow DAG canvas Ctrl+wheel zoom
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".react-flow")) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.05 : -0.05;
+      updateUiDisplayPrefs((prev) => ({
+        ...prev,
+        zoom: clampUiZoom(prev.zoom + delta),
+      }));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [updateUiDisplayPrefs]);
+
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
   return (
@@ -818,6 +920,8 @@ export function App() {
       <AppSidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        sidebarWidth={uiDisplayPrefs.sidebarWidth}
+        onChangeSidebarWidth={handleChangeSidebarWidth}
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
         activeSkillId={activeSkillId}
@@ -856,6 +960,11 @@ export function App() {
           onSteamModalOpenChange={setSteamModalOpen}
           deleteDialogOpen={deleteDialogOpen}
           onDeleteDialogOpenChange={setDeleteDialogOpen}
+          uiZoom={uiDisplayPrefs.zoom}
+          onChangeUiZoom={handleChangeUiZoom}
+          fullWidthLayout={uiDisplayPrefs.fullWidth}
+          onToggleFullWidthLayout={handleToggleFullWidth}
+          onResetLayoutAndZoom={handleResetLayoutAndZoom}
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
           profiles={profiles}
@@ -910,7 +1019,11 @@ export function App() {
           </div>
         )}
 
-        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-[1640px] flex-1 p-4">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className={`w-full flex-1 p-4 ${uiDisplayPrefs.fullWidth ? "" : "mx-auto max-w-[1640px]"}`}
+        >
         {activeTab === "profile" && (
           <div role="tabpanel" id="workspace-panel-profile" aria-labelledby="workspace-tab-profile">
             <ProfileView

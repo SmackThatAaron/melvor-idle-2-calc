@@ -7,15 +7,22 @@ import {
   Plus,
   RotateCcw,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import {
   ALL_CALC_WIDGETS,
+  WIDGET_HEIGHT_MAX,
+  WIDGET_HEIGHT_MIN,
   WIDGET_PRESETS,
+  WIDGET_SPAN_MAX,
+  WIDGET_SPAN_MIN,
+  clampWidgetHeight,
+  clampWidgetSpan,
   colSpanClass,
   type CalcWidgetId,
   type PersistedWidgetLayout,
   type WidgetPresetId,
+  type WidgetSlotConfig,
   type WidgetSpan,
 } from "../lib/widgetLayout";
 
@@ -50,6 +57,15 @@ export function WidgetGrid({
 }: WidgetGridProps) {
   const [draggingId, setDraggingId] = useState<CalcWidgetId | null>(null);
   const [dropTargetId, setDropTargetId] = useState<CalcWidgetId | null>(null);
+  const [resizingState, setResizingState] = useState<{
+    id: CalcWidgetId;
+    mode: "width" | "height" | "both";
+    span: WidgetSpan;
+    heightPx?: number;
+  } | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
 
   const activeIds = new Set(layout.widgets.map((w) => w.id));
 
@@ -77,8 +93,86 @@ export function WidgetGrid({
   const setWidgetSpan = (id: CalcWidgetId, span: WidgetSpan) => {
     onChangeLayout({
       preset: "custom",
-      widgets: layout.widgets.map((w) => (w.id === id ? { ...w, span } : w)),
+      widgets: layoutRef.current.widgets.map((w) => (w.id === id ? { ...w, span } : w)),
     });
+  };
+
+  const updateWidgetSize = (
+    id: CalcWidgetId,
+    patch: Partial<Pick<WidgetSlotConfig, "span" | "heightPx">>,
+  ) => {
+    onChangeLayout({
+      preset: "custom",
+      widgets: layoutRef.current.widgets.map((w) => {
+        if (w.id !== id) return w;
+        const next: WidgetSlotConfig = { ...w, ...patch };
+        if (next.heightPx === undefined) {
+          delete next.heightPx;
+        }
+        return next;
+      }),
+    });
+  };
+
+  const startWidgetResize = (
+    e: React.PointerEvent<HTMLElement>,
+    slot: WidgetSlotConfig,
+    mode: "width" | "height" | "both",
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const sectionEl = e.currentTarget.closest("section");
+    const gridWidth = gridRef.current?.getBoundingClientRect().width || 1200;
+    const colWidth = Math.max(gridWidth / 12, 40);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startSpan = slot.span;
+    const startHeight =
+      slot.heightPx ?? Math.round(sectionEl?.getBoundingClientRect().height || 420);
+
+    let lastSpan: WidgetSpan = startSpan;
+    let lastHeight: number | undefined = slot.heightPx;
+
+    setResizingState({ id: slot.id, mode, span: startSpan, heightPx: lastHeight });
+    document.body.style.cursor =
+      mode === "width" ? "ew-resize" : mode === "height" ? "ns-resize" : "nwse-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: PointerEvent) => {
+      let nextSpan = lastSpan;
+      let nextHeight = lastHeight;
+      if (mode === "width" || mode === "both") {
+        const deltaCols = Math.round((ev.clientX - startX) / colWidth);
+        nextSpan = clampWidgetSpan(startSpan + deltaCols);
+      }
+      if (mode === "height" || mode === "both") {
+        nextHeight = clampWidgetHeight(startHeight + (ev.clientY - startY));
+      }
+      if (nextSpan !== lastSpan || nextHeight !== lastHeight) {
+        lastSpan = nextSpan;
+        lastHeight = nextHeight;
+        setResizingState({ id: slot.id, mode, span: nextSpan, heightPx: nextHeight });
+        updateWidgetSize(slot.id, {
+          ...(mode === "width" || mode === "both" ? { span: nextSpan } : {}),
+          ...(mode === "height" || mode === "both" ? { heightPx: nextHeight } : {}),
+        });
+      }
+    };
+
+    const onUp = () => {
+      setResizingState(null);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   };
 
   const hideWidget = (id: CalcWidgetId) => {
@@ -116,9 +210,9 @@ export function WidgetGrid({
           className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-3.5 py-2 text-xs text-[#f5d388]"
         >
           <span>
-            <strong>Customize Widgets:</strong> drag cards to reorder, pick{" "}
-            <span className="mi2-mono">S / M / L / Full</span> width, or toggle widgets from the
-            dock below. Your layout saves automatically.
+            <strong>Customize Widgets:</strong> drag cards to reorder, drag any card&apos;s right,
+            bottom, or corner edge to resize (<span className="mi2-mono">3–12 cols</span> &amp;
+            custom height; double-click edge to reset), or toggle widgets from the dock below.
           </span>
           <button
             type="button"
@@ -131,18 +225,22 @@ export function WidgetGrid({
         </div>
       )}
 
-      <div className="grid grid-cols-12 items-start gap-4">
+      <div ref={gridRef} className="grid grid-cols-12 items-start gap-4">
         {layout.widgets.map((slot, index) => {
           const meta = ALL_CALC_WIDGETS.find((w) => w.id === slot.id);
           const isDropTarget = editMode && dropTargetId === slot.id && draggingId !== slot.id;
+          const isResizing = resizingState?.id === slot.id;
           return (
             <section
               key={slot.id}
               data-testid={`calc-widget-${slot.id}`}
               aria-label={meta?.label ?? slot.id}
-              draggable={editMode}
+              draggable={editMode && !resizingState}
               onDragStart={(e) => {
-                if (!editMode) return;
+                if (!editMode || resizingState) {
+                  e.preventDefault();
+                  return;
+                }
                 setDraggingId(slot.id);
                 e.dataTransfer.effectAllowed = "move";
                 e.dataTransfer.setData("text/plain", slot.id);
@@ -170,13 +268,16 @@ export function WidgetGrid({
                 setDraggingId(null);
                 setDropTargetId(null);
               }}
-              className={`${colSpanClass(slot.span)} relative ${
+              className={`${colSpanClass(slot.span)} group/widget relative ${
                 editMode ? "mi2-widget-editing" : ""
               } ${isDropTarget ? "mi2-widget-drop-target" : ""} ${
-                draggingId === slot.id ? "opacity-60" : ""
-              }`}
+                isResizing ? "mi2-widget-resizing" : ""
+              } ${draggingId === slot.id ? "opacity-60" : ""}`}
             >
-              <div className="mi2-widget-frame mi2-card overflow-hidden">
+              <div
+                className="mi2-widget-frame mi2-widget-container mi2-card flex flex-col overflow-hidden"
+                style={slot.heightPx ? { height: `${slot.heightPx}px` } : undefined}
+              >
                 {editMode && (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-gold-border)]/45 bg-[var(--mi2-bg)]/85 px-3 py-1.5 text-[11px]">
                     <div className="flex items-center gap-1.5 font-semibold text-[#f5d388]">
@@ -228,6 +329,17 @@ export function WidgetGrid({
                         ))}
                       </div>
 
+                      {slot.heightPx !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => updateWidgetSize(slot.id, { heightPx: undefined })}
+                          title="Reset widget height to automatic"
+                          className="mi2-mono rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-1.5 py-0.5 text-[10px] text-[var(--mi2-text-muted)] hover:border-[var(--mi2-gold-border)] hover:text-[var(--mi2-text)]"
+                        >
+                          {slot.heightPx}px ×
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         disabled={layout.widgets.length <= 1}
@@ -246,8 +358,137 @@ export function WidgetGrid({
                   </div>
                 )}
 
-                {renderWidget(slot.id)}
+                <div className={slot.heightPx ? "min-h-0 flex-1 overflow-auto" : ""}>
+                  {renderWidget(slot.id)}
+                </div>
               </div>
+
+              {/* Right-edge horizontal drag handle (3..12 grid columns) */}
+              <div
+                role="separator"
+                tabIndex={0}
+                aria-orientation="vertical"
+                aria-label={`Resize ${meta?.label ?? slot.id} width`}
+                aria-valuemin={WIDGET_SPAN_MIN}
+                aria-valuemax={WIDGET_SPAN_MAX}
+                aria-valuenow={slot.span}
+                title="Drag to resize width (double-click to reset)"
+                onPointerDown={(e) => startWidgetResize(e, slot, "width")}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  updateWidgetSize(slot.id, { span: meta?.defaultSpan ?? 6 });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    setWidgetSpan(slot.id, clampWidgetSpan(slot.span - 1));
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    setWidgetSpan(slot.id, clampWidgetSpan(slot.span + 1));
+                  } else if (e.key === "0") {
+                    e.preventDefault();
+                    setWidgetSpan(slot.id, meta?.defaultSpan ?? 6);
+                  }
+                }}
+                className={`absolute inset-y-3 -right-1.5 z-20 hidden w-3 cursor-ew-resize items-center justify-center select-none focus-visible:outline-none xl:flex`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-10 w-1 rounded-full transition-all ${
+                    isResizing
+                      ? "h-16 bg-[var(--mi2-gold)] opacity-100"
+                      : editMode
+                        ? "bg-[var(--mi2-gold)]/55 opacity-90 hover:bg-[var(--mi2-gold)]"
+                        : "bg-[var(--mi2-gold)]/55 opacity-0 group-hover/widget:opacity-75 hover:!opacity-100"
+                  }`}
+                />
+              </div>
+
+              {/* Bottom-edge vertical drag handle (custom card height) */}
+              <div
+                role="separator"
+                tabIndex={0}
+                aria-orientation="horizontal"
+                aria-label={`Resize ${meta?.label ?? slot.id} height`}
+                aria-valuemin={WIDGET_HEIGHT_MIN}
+                aria-valuemax={WIDGET_HEIGHT_MAX}
+                aria-valuenow={slot.heightPx ?? 0}
+                title="Drag to resize height (double-click to reset to auto)"
+                onPointerDown={(e) => startWidgetResize(e, slot, "height")}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  updateWidgetSize(slot.id, { heightPx: undefined });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    updateWidgetSize(slot.id, {
+                      heightPx: clampWidgetHeight((slot.heightPx ?? 480) - 40),
+                    });
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    updateWidgetSize(slot.id, {
+                      heightPx: clampWidgetHeight((slot.heightPx ?? 480) + 40),
+                    });
+                  } else if (e.key === "0") {
+                    e.preventDefault();
+                    updateWidgetSize(slot.id, { heightPx: undefined });
+                  }
+                }}
+                className="absolute inset-x-4 -bottom-1.5 z-20 flex h-3 cursor-ns-resize items-center justify-center select-none focus-visible:outline-none"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`h-1 w-10 rounded-full transition-all ${
+                    isResizing
+                      ? "w-16 bg-[var(--mi2-gold)] opacity-100"
+                      : editMode
+                        ? "bg-[var(--mi2-gold)]/55 opacity-90 hover:bg-[var(--mi2-gold)]"
+                        : "bg-[var(--mi2-gold)]/55 opacity-0 group-hover/widget:opacity-75 hover:!opacity-100"
+                  }`}
+                />
+              </div>
+
+              {/* Bottom-right corner grip (diagonal width + height resize) */}
+              <div
+                aria-hidden="true"
+                title="Drag corner to resize width & height (double-click to reset)"
+                onPointerDown={(e) => startWidgetResize(e, slot, "both")}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  updateWidgetSize(slot.id, {
+                    span: meta?.defaultSpan ?? 6,
+                    heightPx: undefined,
+                  });
+                }}
+                className={`absolute -right-1 -bottom-1 z-30 h-4 w-4 cursor-nwse-resize rounded-br-[14px] transition-opacity select-none ${
+                  isResizing || editMode
+                    ? "opacity-100"
+                    : "opacity-0 group-hover/widget:opacity-85 hover:!opacity-100"
+                }`}
+              >
+                <svg
+                  viewBox="0 0 12 12"
+                  className="h-3.5 w-3.5 text-[var(--mi2-gold)]"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                >
+                  <path d="M9.5 3.5L3.5 9.5M9.5 7L7 9.5" />
+                </svg>
+              </div>
+
+              {/* Live resize dimension pill */}
+              {isResizing && resizingState && (
+                <div
+                  role="status"
+                  className="mi2-mono pointer-events-none absolute right-2.5 bottom-2.5 z-30 rounded-md border border-[var(--mi2-gold-border)] bg-[#14171f]/95 px-2 py-0.5 text-[10.5px] font-semibold text-[#f5d388] shadow-lg"
+                >
+                  {resizingState.span}/12 cols
+                  {resizingState.heightPx ? ` · ${resizingState.heightPx}px` : ""}
+                </div>
+              )}
             </section>
           );
         })}
