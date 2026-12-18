@@ -20,6 +20,7 @@ use mi2_sim::combat::MicroBracketCache;
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
 use mi2_sim::runner::{
     AlternativePreview, CombatLabReport, CombatLabRequest, SimJobToken, SimRunner, SkillRankingRow,
+    UpgradeRoiReport, UpgradeRoiRequest,
 };
 use mi2_sim::schedule::AfkScheduleReport;
 use serde::{Deserialize, Serialize};
@@ -549,6 +550,26 @@ impl AppState {
             .start_rankings_job_with_token(catalog, cache, req, sink, token)
     }
 
+    pub fn evaluate_upgrade_roi_with_token(
+        &self,
+        req: UpgradeRoiRequest,
+        token: SimJobToken,
+    ) -> Result<UpgradeRoiReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let runner = SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
+        let mut rep = runner
+            .evaluate_upgrade_roi(&req, &token)
+            .map_err(|e| e.to_string())?;
+        for entry in &mut rep.entries {
+            if let Some(url) =
+                crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &entry.icon)
+            {
+                entry.icon = url;
+            }
+        }
+        Ok(rep)
+    }
+
     pub fn run_auto_equip_core(&self, req: AutoEquipRequest) -> Result<AutoEquipResult, String> {
         let token = self.jobs.next_token(SimChannel::AutoEquip);
         self.run_auto_equip_with_token(req, token)
@@ -799,6 +820,16 @@ pub async fn start_skill_rankings(
     Ok(JobStartedDto {
         job_id: started.job_id,
     })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn evaluate_upgrade_roi(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: UpgradeRoiRequest,
+) -> Result<UpgradeRoiReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Alternatives);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -78,6 +78,7 @@ import {
   describeChainTarget,
   isTier1DisabledEntity,
 } from "./TargetPicker";
+import { UpgradeRoiWidget } from "./UpgradeRoiWidget";
 
 export interface CalculatorViewProps {
   catalog: CatalogIndexDto | null;
@@ -109,7 +110,7 @@ export interface CalculatorViewProps {
   onSimCancelled?: () => void;
 }
 
-type CalculatorSubTab = "tree" | "dag" | "afk";
+type CalculatorSubTab = "tree" | "dag" | "afk" | "roi";
 
 type BufferedSimEvent =
   | { kind: "stage1"; payload: SimStage1Payload }
@@ -121,6 +122,7 @@ const SUB_TABS: Array<{ id: CalculatorSubTab; label: string; icon: typeof ListTr
   { id: "tree", label: "Supply Tree", icon: ListTree },
   { id: "dag", label: "DAG Graph", icon: GitFork },
   { id: "afk", label: "AFK Timeline", icon: CalendarClock },
+  { id: "roi", label: "Upgrades ROI", icon: Sparkles },
 ];
 
 export function CalculatorView({
@@ -955,6 +957,43 @@ export function CalculatorView({
     [profile, onChangeProfile],
   );
 
+  const artisanRewardModeControls = useMemo(() => {
+    if (
+      !catalog ||
+      !selectedTarget ||
+      !("SkillAction" in selectedTarget) ||
+      !("Artisan" in selectedTarget.SkillAction)
+    ) {
+      return null;
+    }
+    const { skill_id, recipe_id, alternative_reward_mode_id } =
+      selectedTarget.SkillAction.Artisan;
+    const recipe = catalog.recipes.find((r) => r.kind === "artisan" && r.id === recipe_id);
+    const matchingModes = (catalog.artisan_reward_modes ?? []).filter((m) => {
+      if (m.skill_id !== skill_id) return false;
+      const cat = recipe?.category ?? null;
+      if (cat && m.disallowed_categories.includes(cat)) return false;
+      return (
+        m.allowed_categories.length === 0 || (cat != null && m.allowed_categories.includes(cat))
+      );
+    });
+    if (matchingModes.length === 0) return null;
+    return {
+      skillId: skill_id,
+      recipeId: recipe_id,
+      activeModeId: alternative_reward_mode_id ?? "",
+      modes: matchingModes.map((m) => {
+        const evalReq = evaluateRequirementsLocal(m.unlock_requirements, profile, catalog);
+        return {
+          id: m.id,
+          displayName: m.display_name,
+          unlocked: evalReq.unlocked,
+          lockReason: evalReq.reasons.join(" · "),
+        };
+      }),
+    };
+  }, [catalog, selectedTarget, profile]);
+
   const handleAutoEquipNode = useCallback(
     async (node: NodeReport) => {
       if (!chainRequest) return;
@@ -1428,6 +1467,82 @@ export function CalculatorView({
         </div>
       )}
 
+      {artisanRewardModeControls && (
+        <div
+          data-testid="artisan-reward-mode-bar"
+          className="mi2-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">Artisan Reward Mode:</span>
+            <button
+              type="button"
+              aria-pressed={artisanRewardModeControls.activeModeId === ""}
+              onClick={() =>
+                onSelectTarget({
+                  SkillAction: {
+                    Artisan: {
+                      skill_id: artisanRewardModeControls.skillId,
+                      recipe_id: artisanRewardModeControls.recipeId,
+                      alternative_reward_mode_id: null,
+                    },
+                  },
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                artisanRewardModeControls.activeModeId === ""
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500"
+              }`}
+            >
+              Normal Craft
+            </button>
+            {artisanRewardModeControls.modes.map((m) => {
+              const active = artisanRewardModeControls.activeModeId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={!m.unlocked}
+                  aria-pressed={active}
+                  title={
+                    m.unlocked
+                      ? `${m.displayName} (unlocked)`
+                      : m.lockReason || "Locked reward mode"
+                  }
+                  onClick={() =>
+                    onSelectTarget({
+                      SkillAction: {
+                        Artisan: {
+                          skill_id: artisanRewardModeControls.skillId,
+                          recipe_id: artisanRewardModeControls.recipeId,
+                          alternative_reward_mode_id: m.id,
+                        },
+                      },
+                    })
+                  }
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    active
+                      ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                      : "border-slate-700 bg-slate-950 text-slate-300 hover:border-amber-500/40"
+                  }`}
+                >
+                  {m.displayName}
+                  {!m.unlocked && " (Locked)"}
+                </button>
+              );
+            })}
+          </div>
+          {artisanRewardModeControls.modes.some((m) => !m.unlocked && m.lockReason) && (
+            <span className="text-[10px] text-amber-300/90">
+              {artisanRewardModeControls.modes
+                .filter((m) => !m.unlocked && m.lockReason)
+                .map((m) => `${m.displayName}: ${m.lockReason}`)
+                .join(" · ")}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Running Progress Banner */}
       {isRunning && (
         <div
@@ -1782,8 +1897,30 @@ export function CalculatorView({
                       />
                     </div>
                   )}
+
+                  {subTab === "roi" && (
+                    <div role="tabpanel" aria-labelledby="calc-subtab-roi">
+                      <UpgradeRoiWidget
+                        catalog={catalog}
+                        profile={profile}
+                        target={selectedTarget}
+                        objective={objective}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
+            );
+          }
+
+          if (widgetId === "roi") {
+            return (
+              <UpgradeRoiWidget
+                catalog={catalog}
+                profile={profile}
+                target={selectedTarget}
+                objective={objective}
+              />
             );
           }
 

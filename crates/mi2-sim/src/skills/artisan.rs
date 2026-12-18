@@ -224,7 +224,10 @@ pub(crate) fn simulate_artisan(
                 recipe.category.as_deref(),
                 &m.allowed_categories,
                 &m.disallowed_categories,
-            )
+            ) && (cfg.ignore_unlock_requirements
+                || m.unlock_requirements.is_empty()
+                || evaluate_requirements(&m.unlock_requirements, &rt.working_profile, catalog)
+                    .is_unlocked())
         });
     let astral_mode = alternative_reward_mode_id
         .and_then(|id| catalog.astral_offerings_reward_modes.get(id))
@@ -233,7 +236,10 @@ pub(crate) fn simulate_artisan(
                 recipe.category.as_deref(),
                 &m.allowed_categories,
                 &m.disallowed_categories,
-            )
+            ) && (cfg.ignore_unlock_requirements
+                || m.unlock_requirements.is_empty()
+                || evaluate_requirements(&m.unlock_requirements, &rt.working_profile, catalog)
+                    .is_unlocked())
         });
 
     let mut cache = build_artisan_cache(&rt, recipe);

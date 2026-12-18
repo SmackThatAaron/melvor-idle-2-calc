@@ -1296,4 +1296,76 @@ describe("RankingsView", () => {
     await user.click(sellButtons[0]);
     expect(onToggleGlobalKeepItem).toHaveBeenCalledWith("MelvorBase:CopperOre");
   });
+
+  it("defaults to Best Owned gear, toggles Equipped Only, and opens the Upgrades ROI drawer", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const seenRankReqs: RankingRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_skill_rankings") {
+        seenRankReqs.push(args.req as RankingRequest);
+        emitTauriEvent("rankings:complete", {
+          job_id: 300 + seenRankReqs.length,
+          total_rows: 1,
+          rows: [buildSampleRankingRows()[0]],
+        } satisfies RankingsCompletePayload);
+        return { job_id: 300 + seenRankReqs.length };
+      }
+      if (cmd === "evaluate_upgrade_roi") {
+        return {
+          target_label: "Mine Copper Ore",
+          baseline_gp_per_hr: 50000,
+          baseline_xp_per_hr: 20000,
+          candidates_evaluated: 5,
+          entries: [
+            {
+              upgrade_id: "MelvorBase:PickaxeUpgrade",
+              display_name: "Pickaxe Upgrade III",
+              icon: "",
+              kind: "ShopPurchase",
+              cost_label: "120.0K GP",
+              cost_gp: 120000,
+              affordable_now: true,
+              baseline_gp_per_hr: 50000,
+              upgraded_gp_per_hr: 62000,
+              delta_gp_per_hr: 12000,
+              baseline_xp_per_hr: 20000,
+              upgraded_xp_per_hr: 24500,
+              delta_xp_per_hr: 4500,
+              payback_hours: 10.0,
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={vi.fn()}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(seenRankReqs.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(seenRankReqs[0].optimize_owned_gear).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: /^Equipped Only$/i }));
+    await waitFor(() => {
+      expect(seenRankReqs.some((r) => r.optimize_owned_gear === false)).toBe(true);
+    });
+
+    await user.click(screen.getByRole("button", { name: /Upgrades ROI/i }));
+    const roiDrawer = await screen.findByTestId("rankings-roi-drawer");
+    expect(await within(roiDrawer).findByText("Pickaxe Upgrade III")).toBeInTheDocument();
+    expect(within(roiDrawer).getByText(/\+12\.0K GP\/hr/i)).toBeInTheDocument();
+    expect(within(roiDrawer).getByText(/10h payback/i)).toBeInTheDocument();
+  });
 });

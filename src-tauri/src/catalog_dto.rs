@@ -230,6 +230,16 @@ pub struct FishingLocationSummaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtisanRewardModeSummaryDto {
+    pub id: String,
+    pub skill_id: String,
+    pub display_name: String,
+    pub allowed_categories: Vec<String>,
+    pub disallowed_categories: Vec<String>,
+    pub unlock_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HuntingAnimalSummaryDto {
     pub id: String,
     pub display_name: String,
@@ -492,6 +502,8 @@ pub struct CatalogIndexDto {
     pub fishing_locations: Vec<FishingLocationSummaryDto>,
     #[serde(default)]
     pub fishing_priority_items: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub artisan_reward_modes: Vec<ArtisanRewardModeSummaryDto>,
     pub hunting_animals: Vec<HuntingAnimalSummaryDto>,
     pub agility_techniques: Vec<AgilityTechniqueSummaryDto>,
     pub agility_courses: Vec<AgilityCourseSummaryDto>,
@@ -1286,6 +1298,28 @@ pub fn build_catalog_index(
         })
         .collect();
 
+    let mut artisan_reward_modes: Vec<ArtisanRewardModeSummaryDto> = Vec::new();
+    for m in catalog.sacrificial_anvil_reward_modes.values() {
+        artisan_reward_modes.push(ArtisanRewardModeSummaryDto {
+            id: m.id.clone(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: m.display_name.clone(),
+            allowed_categories: m.allowed_categories.clone(),
+            disallowed_categories: m.disallowed_categories.clone(),
+            unlock_requirements: m.unlock_requirements.clone(),
+        });
+    }
+    for m in catalog.astral_offerings_reward_modes.values() {
+        artisan_reward_modes.push(ArtisanRewardModeSummaryDto {
+            id: m.id.clone(),
+            skill_id: "MelvorBase:Beastcrafting".to_string(),
+            display_name: m.display_name.clone(),
+            allowed_categories: m.allowed_categories.clone(),
+            disallowed_categories: m.disallowed_categories.clone(),
+            unlock_requirements: m.unlock_requirements.clone(),
+        });
+    }
+
     let hunting_animals = catalog
         .hunting_animals
         .values()
@@ -1641,6 +1675,7 @@ pub fn build_catalog_index(
         mastery_guild_bonuses,
         fishing_locations,
         fishing_priority_items,
+        artisan_reward_modes,
         hunting_animals,
         agility_techniques,
         agility_courses,

@@ -1046,6 +1046,45 @@ export interface RankingRequest {
   schedule_aware?: boolean;
   preview_locked?: boolean;
   use_bank_stock?: boolean;
+  optimize_owned_gear?: boolean;
+}
+
+export type UpgradeKind = "ShopPurchase" | "AstrologyNode";
+
+export interface UpgradeRoiRequest {
+  profile: PlayerProfile;
+  target: ChainTarget;
+  objective?: ObjectiveMetric;
+  use_bank_stock?: boolean;
+  include_unaffordable?: boolean;
+  max_results?: number;
+  seed?: number;
+}
+
+export interface UpgradeRoiEntry {
+  upgrade_id: string;
+  display_name: string;
+  icon: string;
+  kind: UpgradeKind;
+  constellation_name?: string | null;
+  cost_label: string;
+  cost_gp: number;
+  affordable_now: boolean;
+  baseline_gp_per_hr: number;
+  upgraded_gp_per_hr: number;
+  delta_gp_per_hr: number;
+  baseline_xp_per_hr: number;
+  upgraded_xp_per_hr: number;
+  delta_xp_per_hr: number;
+  payback_hours?: number | null;
+}
+
+export interface UpgradeRoiReport {
+  target_label: string;
+  baseline_gp_per_hr: number;
+  baseline_xp_per_hr: number;
+  candidates_evaluated: number;
+  entries: UpgradeRoiEntry[];
 }
 
 export interface AfkScheduleOptimizeRequest {
@@ -1303,6 +1342,15 @@ export interface FishingLocationSummaryDto {
   priority_requirements: Requirement[];
 }
 
+export interface ArtisanRewardModeSummaryDto {
+  id: string;
+  skill_id: string;
+  display_name: string;
+  allowed_categories: string[];
+  disallowed_categories: string[];
+  unlock_requirements: Requirement[];
+}
+
 export interface HuntingAnimalSummaryDto {
   id: string;
   display_name: string;
@@ -1537,6 +1585,7 @@ export interface CatalogIndexDto {
   mastery_guild_bonuses: MasteryGuildBonusSummaryDto[];
   fishing_locations?: FishingLocationSummaryDto[];
   fishing_priority_items?: Record<string, string[]>;
+  artisan_reward_modes?: ArtisanRewardModeSummaryDto[];
   hunting_animals: HuntingAnimalSummaryDto[];
   agility_techniques: AgilityTechniqueSummaryDto[];
   agility_courses: AgilityCourseSummaryDto[];

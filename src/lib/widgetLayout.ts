@@ -1,6 +1,7 @@
 export type CalcWidgetId =
   | "methods"
   | "chain"
+  | "roi"
   | "afk"
   | "gear"
   | "dag"
@@ -35,6 +36,12 @@ export const ALL_CALC_WIDGETS: WidgetMeta[] = [
     label: "Supply Chain",
     defaultSpan: 5,
     description: "Recursive sub-component breakdown with inline alternative-source deltas & Bank stock",
+  },
+  {
+    id: "roi",
+    label: "Next Upgrades (ROI)",
+    defaultSpan: 6,
+    description: "Unlockable Shop Upgrades & Astrology Nodes ranked by +GP/hr, +XP/hr & payback hours",
   },
   {
     id: "afk",
@@ -82,7 +89,7 @@ export const WIDGET_PRESETS: Record<Exclude<WidgetPresetId, "custom">, WidgetSlo
   studio: [
     { id: "methods", span: 7 },
     { id: "chain", span: 5 },
-    { id: "afk", span: 6 },
+    { id: "roi", span: 6 },
     { id: "gear", span: 6 },
   ],
 };

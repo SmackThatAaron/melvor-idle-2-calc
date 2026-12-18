@@ -55,6 +55,7 @@ import {
   isTier1DisabledEntity,
   resolveIconForEntity,
 } from "../calculator/TargetPicker";
+import { UpgradeRoiWidget } from "../calculator/UpgradeRoiWidget";
 
 export interface RankingsViewProps {
   catalog: CatalogIndexDto | null;
@@ -348,6 +349,8 @@ export function RankingsView({
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
   const [useBankStock, setUseBankStock] = useState<boolean>(true);
+  const [optimizeOwnedGear, setOptimizeOwnedGear] = useState<boolean>(true);
+  const [showRoiDrawer, setShowRoiDrawer] = useState<boolean>(false);
   const [sustainabilityFilter, setSustainabilityFilter] = useState<SustainabilityFilter>("All");
   const [scheduleAware, setScheduleAware] = useState<boolean>(
     initialObjective === "BestAfkSchedule",
@@ -549,8 +552,17 @@ export function RankingsView({
       schedule_aware: effectiveScheduleAware,
       preview_locked: previewLocked,
       use_bank_stock: useBankStock,
+      optimize_owned_gear: optimizeOwnedGear,
     }),
-    [profile, normalizedSkillId, backendObjective, effectiveScheduleAware, previewLocked, useBankStock],
+    [
+      profile,
+      normalizedSkillId,
+      backendObjective,
+      effectiveScheduleAware,
+      previewLocked,
+      useBankStock,
+      optimizeOwnedGear,
+    ],
   );
 
   const launchRankings = useCallback(
@@ -930,6 +942,38 @@ export function RankingsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Best Owned (Default) vs Equipped Only */}
+            <div
+              role="group"
+              aria-label="Gear optimization mode"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={optimizeOwnedGear}
+                onClick={() => setOptimizeOwnedGear(true)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  optimizeOwnedGear
+                    ? "bg-sky-500/20 text-sky-200"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Best Owned
+              </button>
+              <button
+                type="button"
+                aria-pressed={!optimizeOwnedGear}
+                onClick={() => setOptimizeOwnedGear(false)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  !optimizeOwnedGear
+                    ? "bg-[var(--mi2-surface-hover)] text-[var(--mi2-text)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Equipped Only
+              </button>
+            </div>
+
             {/* Use Bank (Default) vs No Bank (Farm All) */}
             <div
               role="group"
@@ -991,8 +1035,38 @@ export function RankingsView({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              aria-expanded={showRoiDrawer}
+              onClick={() => setShowRoiDrawer((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                showRoiDrawer
+                  ? "border-amber-500/50 bg-amber-500/20 text-amber-200"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/15"
+              }`}
+            >
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              {showRoiDrawer ? "Hide Upgrades ROI" : "Upgrades ROI"}
+            </button>
           </div>
         </div>
+
+        {showRoiDrawer && (
+          <div
+            data-testid="rankings-roi-drawer"
+            className="rounded-xl border border-amber-500/30 bg-slate-950/75"
+          >
+            <UpgradeRoiWidget
+              catalog={catalog}
+              profile={profile}
+              target={topGpRow?.target ?? visibleRows[0]?.target ?? null}
+              objective={backendObjective}
+              useBankStock={useBankStock}
+              compact
+            />
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Skill Filter */}

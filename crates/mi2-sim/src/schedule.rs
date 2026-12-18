@@ -1388,9 +1388,12 @@ pub(crate) fn extract_schedule_candidates(
 
     for idx in post_order {
         let node = &plan.nodes[idx];
-        let target = if let Some(st) =
-            source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id))
-        {
+        let target = if let Some(st) = source_kind_to_skill_target(
+            catalog,
+            &node.source_kind,
+            node.fishing_priority_product_id.as_deref(),
+            node.artisan_reward_mode_id.as_deref(),
+        ) {
             ChainTarget::SkillAction(st)
         } else if let Some(ct) =
             source_kind_to_combat_target(catalog, &plan.active_working_profile, &node.source_kind)

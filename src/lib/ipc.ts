@@ -28,6 +28,8 @@ import type {
   SimStage1Payload,
   SteamInstallDto,
   SyncStatusDto,
+  UpgradeRoiReport,
+  UpgradeRoiRequest,
 } from "./types";
 
 export const IPC_EVENTS = {
@@ -134,6 +136,10 @@ export function previewAlternatives(
 
 export function startSkillRankings(req: RankingRequest): Promise<JobStartedDto> {
   return invoke<JobStartedDto>("start_skill_rankings", { req });
+}
+
+export function evaluateUpgradeRoi(req: UpgradeRoiRequest): Promise<UpgradeRoiReport> {
+  return invoke<UpgradeRoiReport>("evaluate_upgrade_roi", { req });
 }
 
 export function runAutoEquip(req: AutoEquipRequest): Promise<AutoEquipResult> {

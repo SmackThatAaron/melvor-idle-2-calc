@@ -247,6 +247,91 @@ fn default_true() -> bool {
     true
 }
 
+/// Options controlling [`SimRunner::rank_skill_methods_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankingSimOptions {
+    pub schedule_aware: bool,
+    pub preview_locked: bool,
+    pub use_bank_stock: bool,
+    pub optimize_owned_gear: bool,
+    pub dynamic_leveling: bool,
+    pub steady_state_hours: f64,
+    pub trials: usize,
+}
+
+impl Default for RankingSimOptions {
+    fn default() -> Self {
+        Self {
+            schedule_aware: false,
+            preview_locked: false,
+            use_bank_stock: true,
+            optimize_owned_gear: true,
+            dynamic_leveling: true,
+            steady_state_hours: 24.0,
+            trials: 48,
+        }
+    }
+}
+
+/// Kind of unlockable upgrade evaluated by [`SimRunner::evaluate_upgrade_roi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpgradeKind {
+    ShopPurchase,
+    AstrologyNode,
+}
+
+/// Request for [`SimRunner::evaluate_upgrade_roi`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeRoiRequest {
+    pub profile: PlayerProfile,
+    pub target: ChainTarget,
+    #[serde(default)]
+    pub objective: ObjectiveMetric,
+    #[serde(default = "default_true")]
+    pub use_bank_stock: bool,
+    #[serde(default = "default_true")]
+    pub include_unaffordable: bool,
+    #[serde(default = "default_roi_max_results")]
+    pub max_results: usize,
+    #[serde(default = "default_combat_lab_seed")]
+    pub seed: u64,
+}
+
+fn default_roi_max_results() -> usize {
+    12
+}
+
+/// Single unlockable upgrade ROI row comparing current profile vs owning that upgrade.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeRoiEntry {
+    pub upgrade_id: String,
+    pub display_name: String,
+    pub icon: String,
+    pub kind: UpgradeKind,
+    pub constellation_name: Option<String>,
+    pub cost_label: String,
+    pub cost_gp: f64,
+    pub affordable_now: bool,
+    pub baseline_gp_per_hr: f64,
+    pub upgraded_gp_per_hr: f64,
+    pub delta_gp_per_hr: f64,
+    pub baseline_xp_per_hr: f64,
+    pub upgraded_xp_per_hr: f64,
+    pub delta_xp_per_hr: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payback_hours: Option<f64>,
+}
+
+/// Full Next-Upgrade ROI Advisor report for a target activity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeRoiReport {
+    pub target_label: String,
+    pub baseline_gp_per_hr: f64,
+    pub baseline_xp_per_hr: f64,
+    pub candidates_evaluated: usize,
+    pub entries: Vec<UpgradeRoiEntry>,
+}
+
 /// Request for [`SimRunner::run_combat_lab`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombatLabRequest {
@@ -870,13 +955,43 @@ impl SimRunner {
         token: &SimJobToken,
         on_batch: impl Fn(Vec<SkillRankingRow>),
     ) -> Result<Vec<SkillRankingRow>, SimError> {
+        self.rank_skill_methods_with_config(
+            profile,
+            skill_id,
+            objective,
+            RankingSimOptions {
+                schedule_aware,
+                preview_locked,
+                use_bank_stock,
+                optimize_owned_gear: false,
+                dynamic_leveling: true,
+                steady_state_hours: 24.0,
+                trials: 12,
+            },
+            token,
+            on_batch,
+        )
+    }
+
+    /// Full-control ranking engine supporting 1,152h (`48 × 24h`) Dynamic pure Monte Carlo,
+    /// `Best Owned` gear/consumables/combat-style auto-optimization, and `Use Bank` / `No Bank`.
+    pub fn rank_skill_methods_with_config(
+        &self,
+        profile: &PlayerProfile,
+        skill_id: Option<&str>,
+        objective: ObjectiveMetric,
+        options: RankingSimOptions,
+        token: &SimJobToken,
+        on_batch: impl Fn(Vec<SkillRankingRow>),
+    ) -> Result<Vec<SkillRankingRow>, SimError> {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
 
-        let candidates = self.enumerate_ranking_candidates(profile, skill_id, preview_locked);
+        let candidates =
+            self.enumerate_ranking_candidates(profile, skill_id, options.preview_locked);
         let mut all_rows: Vec<SkillRankingRow> = Vec::with_capacity(candidates.len());
-        let use_schedule = schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
+        let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
         let eval_schedule = if profile.afk_schedule.is_continuous() {
             AfkSchedule::SingleWindow {
                 hours: 24.0,
@@ -885,6 +1000,15 @@ impl SimRunner {
         } else {
             profile.afk_schedule.clone()
         };
+
+        // Precompute Best Owned gear/consumables per skill ONCE per scan when `optimize_owned_gear`
+        // is active, strictly drawing from equipment/toolbelt/potions/bait the player actually owns!
+        let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> =
+            if options.optimize_owned_gear {
+                self.precompute_owned_skill_loadouts(profile, &candidates, objective, token)?
+            } else {
+                BTreeMap::new()
+            };
 
         for chunk in candidates.chunks(RANKING_BATCH_SIZE) {
             if token.is_cancelled() {
@@ -902,8 +1026,8 @@ impl SimRunner {
                         objective,
                         use_schedule,
                         &eval_schedule,
-                        preview_locked,
-                        use_bank_stock,
+                        options,
+                        &owned_skill_loadouts,
                         token,
                     )
                 })
@@ -929,6 +1053,466 @@ impl SimRunner {
         });
 
         Ok(all_rows)
+    }
+
+    fn precompute_owned_skill_loadouts(
+        &self,
+        profile: &PlayerProfile,
+        candidates: &[RankingCandidate],
+        objective: ObjectiveMetric,
+        token: &SimJobToken,
+    ) -> Result<BTreeMap<String, (SkillLoadout, usize)>, SimError> {
+        let mut reps_by_skill: BTreeMap<String, &RankingCandidate> = BTreeMap::new();
+        for cand in candidates {
+            if cand.skill_id == "MelvorBase:Combat" || cand.skill_id == "MelvorBase:Slayer" {
+                continue;
+            }
+            reps_by_skill.entry(cand.skill_id.clone()).or_insert(cand);
+        }
+        let goal = match objective {
+            ObjectiveMetric::TrueNetGpPerHr => AutoEquipGoal::MaxNetGpPerHr,
+            ObjectiveMetric::FastestTime => AutoEquipGoal::FastestActionSpeed,
+            _ => AutoEquipGoal::MaxXpPerHr,
+        };
+        type OwnedSkillLoadoutEntry = (String, Option<(SkillLoadout, usize)>);
+        let pairs: Vec<(String, &RankingCandidate)> = reps_by_skill.into_iter().collect();
+        let results: Result<Vec<OwnedSkillLoadoutEntry>, SimError> = pairs
+            .par_iter()
+            .map(|(sid, cand)| {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                let ae_target = match &cand.target {
+                    ChainTarget::SkillAction(st) => AutoEquipTarget::SkillAction(st.clone()),
+                    ChainTarget::Passive(pt) => AutoEquipTarget::Passive(pt.clone()),
+                    _ => return Ok((sid.clone(), None)),
+                };
+                match crate::optimizer::auto_equip_best_owned_with_token(
+                    &self.catalog,
+                    profile,
+                    &ae_target,
+                    goal,
+                    true,
+                    Some(&self.cache),
+                    Some(token),
+                ) {
+                    Ok(res) if !res.slot_diffs.is_empty() => {
+                        let improved = match goal {
+                            AutoEquipGoal::MaxNetGpPerHr => res.delta_net_gp_per_hr > 1.0,
+                            AutoEquipGoal::FastestActionSpeed => res.delta_actions_per_hr > 0.01,
+                            _ => res.delta_xp_per_hr > 1.0 || res.delta_net_gp_per_hr > 1.0,
+                        };
+                        if improved {
+                            Ok((
+                                sid.clone(),
+                                Some((res.recommended_loadout, res.slot_diffs.len())),
+                            ))
+                        } else {
+                            Ok((sid.clone(), None))
+                        }
+                    }
+                    Ok(_) => Ok((sid.clone(), None)),
+                    Err(SimError::Cancelled) => Err(SimError::Cancelled),
+                    Err(_) => Ok((sid.clone(), None)),
+                }
+            })
+            .collect();
+
+        let mut out = BTreeMap::new();
+        for (sid, opt) in results? {
+            if let Some(v) = opt {
+                out.insert(sid, v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluates every currently unlockable Shop Upgrade & Astrology Node that the player does
+    /// not yet own against `req.target` using Common Random Numbers differential simulation,
+    /// returning exact `+GP/hr`, `+XP/hr`, cost, affordability, and payback hours.
+    pub fn evaluate_upgrade_roi(
+        &self,
+        req: &UpgradeRoiRequest,
+        token: &SimJobToken,
+    ) -> Result<UpgradeRoiReport, SimError> {
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+
+        let make_chain_req = |prof: PlayerProfile| {
+            let mut creq = ChainRequest::new(prof, req.target.clone());
+            creq.mode = CalcMode::SteadyState;
+            creq.objective = req.objective;
+            creq.denominator = RateDenominator::WallClockMax;
+            creq.progression_mode = Some(ProgressionMode::Dynamic);
+            creq.steady_state_hours = 8.0;
+            creq.stage1_trials = 16;
+            creq.stage2_trials = 16;
+            creq.seed = req.seed;
+            creq.use_bank_for_submaterials = req.use_bank_stock;
+            creq
+        };
+
+        let eval_chain =
+            |prof: &PlayerProfile, capture: bool| -> Result<ChainSimulationReport, SimError> {
+                let creq = make_chain_req(prof.clone());
+                let plan = resolve_dag_plan(&self.catalog, &creq, Some(&self.cache))
+                    .map_err(SimError::InvalidTarget)?;
+                let mut samples = Vec::with_capacity(creq.stage1_trials);
+                for t in 0..creq.stage1_trials {
+                    if token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
+                    samples.push(simulate_chain_trial(
+                        &self.catalog,
+                        &creq,
+                        &plan,
+                        Some(&self.cache),
+                        creq.seed
+                            .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                        capture && t == 0,
+                    ));
+                }
+                Ok(aggregate_chain_trials(
+                    &self.catalog,
+                    &creq,
+                    &plan,
+                    &samples,
+                    1,
+                ))
+            };
+
+        let baseline = eval_chain(&req.profile, true)?;
+        let target_label = baseline.root.display_name.clone();
+        let root_skill = baseline.root.skill_id.clone();
+        let root_loadout = baseline.root.loadout_used.clone().unwrap_or_else(|| {
+            root_skill
+                .as_deref()
+                .map(|s| req.profile.loadout_for_skill(s))
+                .unwrap_or_default()
+        });
+
+        // Build a fast stat-probe ModifierContext matching the root activity so we can eliminate
+        // unrelated upgrades in microseconds before running full Monte Carlo.
+        let mut probe_ctx = match &req.target {
+            ChainTarget::Combat(_) => ModifierContext::for_combat(),
+            _ => root_skill
+                .as_deref()
+                .map(ModifierContext::for_skill)
+                .unwrap_or_default(),
+        };
+        if let ChainTarget::SkillAction(st) = &req.target {
+            match st {
+                SkillActionTarget::Woodcutting { recipe_id }
+                | SkillActionTarget::Mining { recipe_id }
+                | SkillActionTarget::Fishing { recipe_id, .. }
+                | SkillActionTarget::Artisan { recipe_id, .. }
+                | SkillActionTarget::Cooking { recipe_id }
+                | SkillActionTarget::Herblore { recipe_id }
+                | SkillActionTarget::Firemaking { recipe_id }
+                | SkillActionTarget::Thieving { recipe_id } => {
+                    probe_ctx = probe_ctx.with_recipe(recipe_id);
+                }
+                SkillActionTarget::Hunting { animal_id } => {
+                    probe_ctx = probe_ctx.with_hunting_animal(animal_id);
+                }
+                SkillActionTarget::Astrology { constellation_id } => {
+                    probe_ctx = probe_ctx.with_recipe(constellation_id);
+                }
+                SkillActionTarget::Agility { .. } => {}
+            }
+        }
+        let base_stats = aggregate_stats(&self.catalog, &req.profile, &root_loadout, &probe_ctx);
+
+        let stats_differ = |a: &AggregatedStats, b: &AggregatedStats| -> bool {
+            if a.global_stats.len() != b.global_stats.len()
+                || a.component_stats.len() != b.component_stats.len()
+            {
+                return true;
+            }
+            for (k, av) in &a.global_stats {
+                if b.global_stats
+                    .get(k)
+                    .is_none_or(|bv| (av.final_value - bv.final_value).abs() > 1e-9)
+                {
+                    return true;
+                }
+            }
+            for (k, av) in &a.component_stats {
+                if b.component_stats
+                    .get(k)
+                    .is_none_or(|bv| (av.final_value - bv.final_value).abs() > 1e-9)
+                {
+                    return true;
+                }
+            }
+            (a.auto_eat_threshold.final_value - b.auto_eat_threshold.final_value).abs() > 1e-9
+                || (a.auto_eat_limit.final_value - b.auto_eat_limit.final_value).abs() > 1e-9
+                || (a.auto_eat_efficiency.final_value - b.auto_eat_efficiency.final_value).abs()
+                    > 1e-9
+        };
+
+        struct RoiCandidate {
+            upgrade_id: String,
+            display_name: String,
+            icon: String,
+            kind: UpgradeKind,
+            constellation_name: Option<String>,
+            cost_label: String,
+            cost_gp: f64,
+            affordable_now: bool,
+            upgraded_profile: PlayerProfile,
+        }
+
+        let mut candidates: Vec<RoiCandidate> = Vec::new();
+        let lookup = RequirementLookup::from_catalog(&self.catalog);
+
+        // 1. Unlockable Shop Purchases with stat bonuses not yet maxed
+        for sp in self.catalog.shop_purchases.values() {
+            if mi2_data::availability::DISABLED_SHOP_PURCHASES.contains(&sp.id.as_str()) {
+                continue;
+            }
+            if sp.provides.bonuses.is_none() {
+                continue;
+            }
+            let owned = req.profile.shop_purchase_count(&sp.id);
+            let max_limit = if sp.default_buy_limit > 0 {
+                sp.default_buy_limit as u32
+            } else {
+                1
+            };
+            if owned >= max_limit {
+                continue;
+            }
+            let reqs = self.catalog.effective_shop_purchase_requirements(sp);
+            if !evaluate_requirements_with_lookup(&reqs, &req.profile, &lookup).is_unlocked() {
+                continue;
+            }
+
+            let mut cost_gp = 0.0;
+            let mut cost_parts: Vec<String> = Vec::new();
+            let mut affordable = true;
+            for c in &sp.costs.currencies {
+                if c.quantity <= 0 {
+                    continue;
+                }
+                let have = req.profile.owned_pool.currency(&c.currency_id);
+                if have < c.quantity {
+                    affordable = false;
+                }
+                if is_gp_currency(&c.currency_id) {
+                    cost_gp += c.quantity as f64;
+                    cost_parts.push(format!("{} GP", format_compact_int(c.quantity)));
+                } else {
+                    let cname = self
+                        .catalog
+                        .currencies
+                        .get(&c.currency_id)
+                        .map(|cc| cc.display_name_short.as_str())
+                        .unwrap_or(&c.currency_id);
+                    cost_parts.push(format!("{} {cname}", format_compact_int(c.quantity)));
+                }
+            }
+            for it in &sp.costs.items {
+                if it.quantity <= 0 {
+                    continue;
+                }
+                let have = req.profile.owned_pool.bank_quantity(&it.item_id) as i64;
+                if have < it.quantity {
+                    affordable = false;
+                }
+                cost_gp +=
+                    it.quantity as f64 * item_opportunity_value_gp(&self.catalog, &it.item_id);
+                let iname = self
+                    .catalog
+                    .items
+                    .get(&it.item_id)
+                    .map(|i| i.display_name.as_str())
+                    .unwrap_or(&it.item_id);
+                cost_parts.push(format!("{} {iname}", format_compact_int(it.quantity)));
+            }
+            if !req.include_unaffordable && !affordable {
+                continue;
+            }
+
+            let mut up = req.profile.clone();
+            *up.shop_purchases.entry(sp.id.clone()).or_insert(0) += 1;
+            let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+            if !stats_differ(&base_stats, &up_stats) {
+                continue;
+            }
+
+            candidates.push(RoiCandidate {
+                upgrade_id: sp.id.clone(),
+                display_name: sp.display_name.clone(),
+                icon: sp.icon.clone(),
+                kind: UpgradeKind::ShopPurchase,
+                constellation_name: None,
+                cost_label: if cost_parts.is_empty() {
+                    "Free".to_string()
+                } else {
+                    cost_parts.join(" + ")
+                },
+                cost_gp,
+                affordable_now: affordable,
+                upgraded_profile: up,
+            });
+        }
+
+        // 2. Unlockable Astrology Minor & Major Nodes not yet unlocked
+        for c in self.catalog.astrology_constellations.values() {
+            let creqs = self
+                .catalog
+                .effective_astrology_constellation_requirements(c);
+            if !evaluate_requirements_with_lookup(&creqs, &req.profile, &lookup).is_unlocked() {
+                continue;
+            }
+            let cstate = req
+                .profile
+                .astrology_constellations
+                .get(&c.id)
+                .cloned()
+                .unwrap_or_default();
+            let unlocked_minors = cstate.unlocked_minor_nodes.len();
+            let next_minor_knowledge = c
+                .minor_node_unlock_knowledge
+                .get(unlocked_minors)
+                .copied()
+                .unwrap_or(0);
+
+            for (is_major, node_ids) in [(false, &c.minor_nodes), (true, &c.major_nodes)] {
+                for nid in node_ids {
+                    let already = if is_major {
+                        cstate.unlocked_major_nodes.contains(nid)
+                    } else {
+                        cstate.unlocked_minor_nodes.contains(nid)
+                    };
+                    if already {
+                        continue;
+                    }
+                    let Some(node) = self.catalog.astrology_nodes.get(nid) else {
+                        continue;
+                    };
+                    if !evaluate_requirements_with_lookup(
+                        &node.unlock_requirements,
+                        &req.profile,
+                        &lookup,
+                    )
+                    .is_unlocked()
+                    {
+                        continue;
+                    }
+                    let affordable = if is_major {
+                        true
+                    } else {
+                        cstate.knowledge + 1e-6 >= next_minor_knowledge as f64
+                    };
+                    if !req.include_unaffordable && !affordable {
+                        continue;
+                    }
+
+                    let mut up = req.profile.clone();
+                    let entry = up.astrology_constellations.entry(c.id.clone()).or_default();
+                    if is_major {
+                        entry.unlocked_major_nodes.insert(nid.clone());
+                    } else {
+                        entry.unlocked_minor_nodes.insert(nid.clone());
+                    }
+                    let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+                    if !stats_differ(&base_stats, &up_stats) {
+                        continue;
+                    }
+
+                    let cost_label = if is_major {
+                        format!("{} Major Unlock", c.display_name)
+                    } else if next_minor_knowledge > 0 {
+                        format!(
+                            "{} {} Knowledge",
+                            format_compact_int(next_minor_knowledge),
+                            c.display_name
+                        )
+                    } else {
+                        format!("{} Minor Node", c.display_name)
+                    };
+                    candidates.push(RoiCandidate {
+                        upgrade_id: nid.clone(),
+                        display_name: format!("{} ({})", node.display_name, c.display_name),
+                        icon: c.icon.clone(),
+                        kind: UpgradeKind::AstrologyNode,
+                        constellation_name: Some(c.display_name.clone()),
+                        cost_label,
+                        cost_gp: 0.0,
+                        affordable_now: affordable,
+                        upgraded_profile: up,
+                    });
+                }
+            }
+        }
+
+        let candidates_evaluated = candidates.len();
+        let evaluated: Result<Vec<Option<UpgradeRoiEntry>>, SimError> = candidates
+            .par_iter()
+            .map(|cand| {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                let up_rep = eval_chain(&cand.upgraded_profile, false)?;
+                let delta_gp = up_rep.true_net_gp_per_hr - baseline.true_net_gp_per_hr;
+                let delta_xp =
+                    up_rep.effective_target_xp_per_hr - baseline.effective_target_xp_per_hr;
+                if delta_gp <= 0.5 && delta_xp <= 0.5 {
+                    return Ok(None);
+                }
+                let payback_hours = if delta_gp > 1e-6 && cand.cost_gp > 0.0 {
+                    Some(cand.cost_gp / delta_gp)
+                } else {
+                    None
+                };
+                Ok(Some(UpgradeRoiEntry {
+                    upgrade_id: cand.upgrade_id.clone(),
+                    display_name: cand.display_name.clone(),
+                    icon: cand.icon.clone(),
+                    kind: cand.kind,
+                    constellation_name: cand.constellation_name.clone(),
+                    cost_label: cand.cost_label.clone(),
+                    cost_gp: cand.cost_gp,
+                    affordable_now: cand.affordable_now,
+                    baseline_gp_per_hr: baseline.true_net_gp_per_hr,
+                    upgraded_gp_per_hr: up_rep.true_net_gp_per_hr,
+                    delta_gp_per_hr: delta_gp,
+                    baseline_xp_per_hr: baseline.effective_target_xp_per_hr,
+                    upgraded_xp_per_hr: up_rep.effective_target_xp_per_hr,
+                    delta_xp_per_hr: delta_xp,
+                    payback_hours,
+                }))
+            })
+            .collect();
+
+        let mut entries: Vec<UpgradeRoiEntry> = evaluated?.into_iter().flatten().collect();
+        entries.sort_by(|a, b| match req.objective {
+            ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr => b
+                .delta_xp_per_hr
+                .total_cmp(&a.delta_xp_per_hr)
+                .then_with(|| b.delta_gp_per_hr.total_cmp(&a.delta_gp_per_hr)),
+            _ => b
+                .delta_gp_per_hr
+                .total_cmp(&a.delta_gp_per_hr)
+                .then_with(|| {
+                    a.payback_hours
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&b.payback_hours.unwrap_or(f64::INFINITY))
+                })
+                .then_with(|| b.delta_xp_per_hr.total_cmp(&a.delta_xp_per_hr)),
+        });
+        entries.truncate(req.max_results.clamp(1, 50));
+
+        Ok(UpgradeRoiReport {
+            target_label,
+            baseline_gp_per_hr: baseline.true_net_gp_per_hr,
+            baseline_xp_per_hr: baseline.effective_target_xp_per_hr,
+            candidates_evaluated,
+            entries,
+        })
     }
 
     /// Target-contextual 1-click "Auto-Equip Best Owned" optimizer evaluating owned Equipment +
@@ -1843,10 +2427,62 @@ impl SimRunner {
         objective: ObjectiveMetric,
         use_schedule: bool,
         eval_schedule: &AfkSchedule,
-        preview_locked: bool,
-        use_bank_stock: bool,
+        options: RankingSimOptions,
+        owned_skill_loadouts: &BTreeMap<String, (SkillLoadout, usize)>,
         token: &SimJobToken,
     ) -> Result<SkillRankingRow, SimError> {
+        let preview_locked = options.preview_locked;
+        let use_bank_stock = options.use_bank_stock;
+
+        // Resolve optional Best Owned loadout & badge for this candidate strictly from what the
+        // player actually owns in their bank/loadouts.
+        let mut owned_loadout_override: Option<SkillLoadout> = None;
+        let mut owned_badge_prefix: Option<String> = None;
+        if options.optimize_owned_gear {
+            if let ChainTarget::Combat(ct) = &cand.target {
+                let goal = match objective {
+                    ObjectiveMetric::TrueNetGpPerHr => AutoEquipGoal::MaxNetGpPerHr,
+                    _ => AutoEquipGoal::BestCombatSafeAutoEat,
+                };
+                if let Ok(res) = crate::optimizer::auto_equip_best_owned_with_token(
+                    &self.catalog,
+                    profile,
+                    &AutoEquipTarget::Combat(ct.clone()),
+                    goal,
+                    true,
+                    Some(&self.cache),
+                    Some(token),
+                ) && !res.slot_diffs.is_empty()
+                    && (res.delta_net_gp_per_hr > 1.0
+                        || res.delta_xp_per_hr > 1.0
+                        || res.delta_death_probability < -0.001)
+                {
+                    let style = detect_combat_style_label(&self.catalog, &res.recommended_loadout);
+                    let swaps = res.slot_diffs.len();
+                    owned_badge_prefix = Some(format!(
+                        "{style} · Best Owned ({swaps} swap{})",
+                        if swaps == 1 { "" } else { "s" }
+                    ));
+                    owned_loadout_override = Some(res.recommended_loadout);
+                }
+            } else if let Some((lo, swaps)) = owned_skill_loadouts.get(&cand.skill_id) {
+                owned_loadout_override = Some(lo.clone());
+                owned_badge_prefix = Some(format!(
+                    "Best Owned · +{swaps} swap{}",
+                    if *swaps == 1 { "" } else { "s" }
+                ));
+            }
+        }
+
+        let merge_badge = |extra: Option<String>| -> Option<String> {
+            match (&owned_badge_prefix, extra) {
+                (Some(a), Some(b)) => Some(format!("{b} · {a}")),
+                (None, Some(b)) => Some(b),
+                (Some(a), None) => Some(a.clone()),
+                (None, None) => None,
+            }
+        };
+
         // 1. Fishing: strictly check whether the player has unlocked Priority Fishing for this
         // location (`FishingLocation.priority_requirements`). If unlocked, evaluate None + each
         // fish in `random_products` and keep the single highest-scoring option for this spot.
@@ -1870,13 +2506,12 @@ impl SimRunner {
                     profile,
                     cand,
                     cand.target.clone(),
-                    None,
-                    None,
+                    owned_loadout_override.clone(),
+                    merge_badge(None),
                     objective,
                     use_schedule,
                     eval_schedule,
-                    preview_locked,
-                    use_bank_stock,
+                    options,
                     token,
                 )?;
                 let mut seen_fish: BTreeSet<&str> = BTreeSet::new();
@@ -1898,13 +2533,12 @@ impl SimRunner {
                         profile,
                         cand,
                         target_variant,
-                        None,
-                        Some(format!("Priority: {fish_name}")),
+                        owned_loadout_override.clone(),
+                        merge_badge(Some(format!("Priority: {fish_name}"))),
                         objective,
                         use_schedule,
                         eval_schedule,
-                        preview_locked,
-                        use_bank_stock,
+                        options,
                         token,
                     )?;
                     if row.rank_score > best.rank_score {
@@ -1915,13 +2549,104 @@ impl SimRunner {
             }
         }
 
-        // 2. Hunting: strictly resolve valid player-owned traps & unlocked Trapless mode per animal
+        // 2. Artisan alternative reward modes (Sacrificial Anvil for Smithing, Astral Offerings for
+        // Beastcrafting): strictly gated on unlock_requirements (e.g. IridanMajor1).
+        if let ChainTarget::SkillAction(SkillActionTarget::Artisan {
+            skill_id,
+            recipe_id,
+            alternative_reward_mode_id: None,
+        }) = &cand.target
+            && let Some(recipe) = self.catalog.artisan_recipes.get(recipe_id)
+        {
+            let cat_allowed = |allowed: &[String], disallowed: &[String]| -> bool {
+                let Some(cat) = recipe.category.as_deref() else {
+                    return allowed.is_empty();
+                };
+                if disallowed.iter().any(|d| d == cat) {
+                    return false;
+                }
+                allowed.is_empty() || allowed.iter().any(|a| a == cat)
+            };
+
+            let mut alt_modes: Vec<(String, String)> = Vec::new();
+            if skill_id == "MelvorBase:Smithing" {
+                for m in self.catalog.sacrificial_anvil_reward_modes.values() {
+                    if cat_allowed(&m.allowed_categories, &m.disallowed_categories)
+                        && (m.unlock_requirements.is_empty()
+                            || evaluate_requirements(
+                                &m.unlock_requirements,
+                                profile,
+                                &self.catalog,
+                            )
+                            .is_unlocked())
+                    {
+                        alt_modes.push((m.id.clone(), m.display_name.clone()));
+                    }
+                }
+            } else if skill_id == "MelvorBase:Beastcrafting" {
+                for m in self.catalog.astral_offerings_reward_modes.values() {
+                    if cat_allowed(&m.allowed_categories, &m.disallowed_categories)
+                        && (m.unlock_requirements.is_empty()
+                            || evaluate_requirements(
+                                &m.unlock_requirements,
+                                profile,
+                                &self.catalog,
+                            )
+                            .is_unlocked())
+                    {
+                        alt_modes.push((m.id.clone(), m.display_name.clone()));
+                    }
+                }
+            }
+
+            if !alt_modes.is_empty() {
+                let mut best = self.evaluate_ranking_variant(
+                    profile,
+                    cand,
+                    cand.target.clone(),
+                    owned_loadout_override.clone(),
+                    merge_badge(None),
+                    objective,
+                    use_schedule,
+                    eval_schedule,
+                    options,
+                    token,
+                )?;
+                for (mode_id, mode_name) in alt_modes {
+                    let alt_target = ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                        skill_id: skill_id.clone(),
+                        recipe_id: recipe_id.clone(),
+                        alternative_reward_mode_id: Some(mode_id),
+                    });
+                    let row = self.evaluate_ranking_variant(
+                        profile,
+                        cand,
+                        alt_target,
+                        owned_loadout_override.clone(),
+                        merge_badge(Some(mode_name)),
+                        objective,
+                        use_schedule,
+                        eval_schedule,
+                        options,
+                        token,
+                    )?;
+                    if row.rank_score > best.rank_score {
+                        best = row;
+                    }
+                }
+                return Ok(best);
+            }
+        }
+
+        // 3. Hunting: strictly resolve valid player-owned traps & unlocked Trapless mode per animal
         // so animals aren't falsely stuck at 0 GP/hr when the player owns compatible traps in bank
         // or has unlocked Trapless (and NEVER assume traps the player doesn't own or locked Trapless!).
         if let ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id }) = &cand.target
             && let Some(animal) = self.catalog.hunting_animals.get(animal_id)
         {
-            let base_loadout = profile.loadout_for_skill("MelvorBase:Hunting");
+            let base_loadout = owned_loadout_override
+                .clone()
+                .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Hunting"));
             let trapless_unlocked = animal.enable_trapless
                 && (animal.trapless_requirements.is_empty()
                     || evaluate_requirements(
@@ -1938,7 +2663,7 @@ impl SimRunner {
                 let mut tl = base_loadout.clone();
                 tl.trapless_enabled = true;
                 tl.trap = None;
-                variants.push((Some(tl), Some("Trapless".to_string())));
+                variants.push((Some(tl), merge_badge(Some("Trapless".to_string()))));
             }
 
             if let Some(req_trap_type) = animal.trap_type.as_deref() {
@@ -1960,7 +2685,7 @@ impl SimRunner {
                         seen_traps.insert(cur_trap.item_id.clone());
                         let mut tl = base_loadout.clone();
                         tl.trapless_enabled = false;
-                        variants.push((Some(tl), Some(it.display_name.clone())));
+                        variants.push((Some(tl), merge_badge(Some(it.display_name.clone()))));
                     }
                 }
 
@@ -1996,7 +2721,7 @@ impl SimRunner {
                             it.id.clone(),
                             DepletionMode::Deplete,
                         ));
-                        variants.push((Some(tl), Some(it.display_name.clone())));
+                        variants.push((Some(tl), merge_badge(Some(it.display_name.clone()))));
                     } else if !use_bank_stock {
                         let has_endless_src = self
                             .catalog
@@ -2015,12 +2740,15 @@ impl SimRunner {
                                 it.id.clone(),
                                 DepletionMode::SelfSustain,
                             ));
-                            variants.push((Some(tl), Some(format!("{} (Craft)", it.display_name))));
+                            variants.push((
+                                Some(tl),
+                                merge_badge(Some(format!("{} (Craft)", it.display_name))),
+                            ));
                         }
                     }
                 }
             } else {
-                variants.push((None, None));
+                variants.push((owned_loadout_override.clone(), merge_badge(None)));
             }
 
             if !variants.is_empty() {
@@ -2035,8 +2763,7 @@ impl SimRunner {
                         objective,
                         use_schedule,
                         eval_schedule,
-                        preview_locked,
-                        use_bank_stock,
+                        options,
                         token,
                     )?;
                     if best.as_ref().is_none_or(|b| row.rank_score > b.rank_score) {
@@ -2053,13 +2780,12 @@ impl SimRunner {
             profile,
             cand,
             cand.target.clone(),
-            None,
-            None,
+            owned_loadout_override,
+            merge_badge(None),
             objective,
             use_schedule,
             eval_schedule,
-            preview_locked,
-            use_bank_stock,
+            options,
             token,
         )
     }
@@ -2075,15 +2801,19 @@ impl SimRunner {
         objective: ObjectiveMetric,
         use_schedule: bool,
         eval_schedule: &AfkSchedule,
-        preview_locked: bool,
-        use_bank_stock: bool,
+        options: RankingSimOptions,
         token: &SimJobToken,
     ) -> Result<SkillRankingRow, SimError> {
+        let preview_locked = options.preview_locked;
+        let use_bank_stock = options.use_bank_stock;
         let mut eval_profile = profile.clone();
         if let Some(ref lo) = loadout_override {
-            eval_profile
-                .skill_loadouts
-                .insert(cand.skill_id.clone(), lo.clone());
+            let slot_key = if matches!(target, ChainTarget::Combat(_)) {
+                "MelvorBase:Combat".to_string()
+            } else {
+                cand.skill_id.clone()
+            };
+            eval_profile.skill_loadouts.insert(slot_key, lo.clone());
         }
         let mut req = ChainRequest::new(eval_profile.clone(), target.clone());
         req.mode = CalcMode::SteadyState;
@@ -2094,14 +2824,20 @@ impl SimRunner {
         // denominators so harvest-to-craft chains (e.g. Farming/Ranching -> Herblore/Cooking)
         // never overstate GP/hr or XP/hr by ignoring grow/ranch times.
         req.denominator = RateDenominator::WallClockMax;
-        req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+        req.progression_mode = Some(if options.dynamic_leveling {
+            ProgressionMode::Dynamic
+        } else {
+            ProgressionMode::FrozenSnapshot
+        });
+        req.steady_state_hours = options.steady_state_hours.max(1.0);
         if use_schedule {
             req.afk_schedule = Some(eval_schedule.clone());
         } else {
             req.afk_schedule = Some(AfkSchedule::Continuous);
         }
-        req.stage1_trials = 12;
-        req.stage2_trials = 12;
+        let n_trials = options.trials.max(4);
+        req.stage1_trials = n_trials;
+        req.stage2_trials = n_trials;
 
         let mut plan = resolve_dag_plan(&self.catalog, &req, Some(&self.cache))
             .map_err(SimError::InvalidTarget)?;
@@ -2595,4 +3331,49 @@ fn preview_sort_score(p: &AlternativePreview, objective: ObjectiveMetric) -> f64
             p.true_net_gp_per_hr + p.effective_target_xp_per_hr - p.death_probability * 1e9
         }
     }
+}
+
+fn format_compact_int(v: i64) -> String {
+    let a = v.abs();
+    let sign = if v < 0 { "-" } else { "" };
+    if a >= 1_000_000 {
+        format!("{sign}{:.2}M", a as f64 / 1_000_000.0)
+    } else if a >= 1_000 {
+        format!("{sign}{:.1}K", a as f64 / 1_000.0)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &'static str {
+    if let Some(stance_id) = loadout.attack_stance.as_deref()
+        && let Some(stance) = catalog.attack_stances.get(stance_id)
+    {
+        if stance.combat_style == "MelvorBase:Magic" {
+            return "Magic";
+        }
+        if stance.combat_style == "MelvorBase:Ranged" {
+            return "Ranged";
+        }
+        if stance.combat_style == "MelvorBase:Melee" {
+            return "Melee";
+        }
+    }
+    if let Some(wid) = loadout.equipment.get("MelvorBase:Weapon")
+        && let Some(it) = catalog.items.get(wid)
+        && let Some(wp) = &it.capabilities.weapon
+    {
+        let wt = wp.weapon_type.to_ascii_lowercase();
+        if wt.contains("staff")
+            || wt.contains("wand")
+            || wt.contains("magic")
+            || wt.contains("tome")
+        {
+            return "Magic";
+        }
+        if wt.contains("bow") || wt.contains("ranged") || wt.contains("throw") {
+            return "Ranged";
+        }
+    }
+    "Melee"
 }

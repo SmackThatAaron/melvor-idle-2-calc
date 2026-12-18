@@ -9707,3 +9707,124 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
         combat_rep.activity_drops.len()
     );
 }
+
+#[test]
+fn test_wave2_deep_mc_best_owned_sacrificial_anvil_and_upgrade_roi() {
+    let cache_path =
+        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
+    let save_path = std::path::PathBuf::from(
+        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
+    );
+    if !cache_path.exists() || !save_path.exists() {
+        eprintln!("Skipping live-save Wave 2 test (cache or profile not present)");
+        return;
+    }
+
+    let raw_json = std::fs::read_to_string(&cache_path).expect("read cached MelvorBase.json");
+    let catalog = Arc::new(
+        mi2_data::load_catalog_from_str(&raw_json, "MelvorBase", std::collections::HashMap::new())
+            .expect("load live catalog"),
+    );
+    let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
+    let profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // 1. 1,152h (48 x 24h) Dynamic Pure MC + Best Owned on Fishing
+    let t0 = std::time::Instant::now();
+    let fish_rows = runner
+        .rank_skill_methods_with_config(
+            &profile,
+            Some("MelvorBase:Fishing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            mi2_sim::runner::RankingSimOptions::default(),
+            &token,
+            |_| {},
+        )
+        .expect("deep 1,152h Fishing rankings succeed");
+    let fish_elapsed = t0.elapsed();
+    assert!(!fish_rows.is_empty());
+    println!(
+        "\n=== WAVE 2 LIVE AUDIT (1,152h Dynamic Pure MC + Best Owned) ===\nFishing ({} spots) in {:.2}s -> Top: {} [{:?}] {:.0} GP/hr",
+        fish_rows.len(),
+        fish_elapsed.as_secs_f64(),
+        fish_rows[0].display_name,
+        fish_rows[0].auto_selected_badge,
+        fish_rows[0].true_net_gp_per_hr
+    );
+
+    // 2. Sacrificial Anvil auto-evaluated on Smithing (Eclipse unlocked IridanMajor1!)
+    let smith_rows = runner
+        .rank_skill_methods_with_config(
+            &profile,
+            Some("MelvorBase:Smithing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                trials: 8,
+                steady_state_hours: 4.0,
+                ..mi2_sim::runner::RankingSimOptions::default()
+            },
+            &token,
+            |_| {},
+        )
+        .expect("Smithing rankings succeed");
+    assert!(!smith_rows.is_empty());
+    let anvil_count = smith_rows
+        .iter()
+        .filter(|r| {
+            r.auto_selected_badge
+                .as_deref()
+                .is_some_and(|b| b.contains("Sacrificial Anvil"))
+        })
+        .count();
+    println!(
+        "Smithing ({} recipes): {} won with Sacrificial Anvil | Top: {} [{:?}] {:.0} GP/hr",
+        smith_rows.len(),
+        anvil_count,
+        smith_rows[0].display_name,
+        smith_rows[0].auto_selected_badge,
+        smith_rows[0].true_net_gp_per_hr
+    );
+
+    // 3. Next-Upgrade ROI Advisor on Gusty Cliffside
+    let roi_t0 = std::time::Instant::now();
+    let roi = runner
+        .evaluate_upgrade_roi(
+            &mi2_sim::runner::UpgradeRoiRequest {
+                profile: profile.clone(),
+                target: fish_rows[0].target.clone(),
+                objective: ObjectiveMetric::TrueNetGpPerHr,
+                use_bank_stock: true,
+                include_unaffordable: true,
+                max_results: 8,
+                seed: 0x51A7_E571,
+            },
+            &token,
+        )
+        .expect("Upgrade ROI succeeds");
+    println!(
+        "Upgrade ROI on {} ({} candidates evaluated in {:.2}s): {} positive upgrades",
+        roi.target_label,
+        roi.candidates_evaluated,
+        roi_t0.elapsed().as_secs_f64(),
+        roi.entries.len()
+    );
+    for e in roi.entries.iter().take(4) {
+        assert!(
+            profile.shop_purchase_count(&e.upgrade_id) == 0
+                || e.kind == mi2_sim::runner::UpgradeKind::ShopPurchase,
+            "ROI entry must not suggest already-maxed upgrades"
+        );
+        println!(
+            "  - {} [{:?}] cost={} | +{:.0} GP/hr | +{:.0} XP/hr | payback={:?}h | affordable={}",
+            e.display_name,
+            e.kind,
+            e.cost_label,
+            e.delta_gp_per_hr,
+            e.delta_xp_per_hr,
+            e.payback_hours,
+            e.affordable_now
+        );
+    }
+}

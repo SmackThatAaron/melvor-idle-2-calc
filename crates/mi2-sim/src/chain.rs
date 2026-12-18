@@ -905,6 +905,9 @@ pub(crate) struct ResolvedDagNode {
     /// Explicit Fishing priority product ID (always `None` for whole-activity Fishing spots unless
     /// a priority fish was explicitly selected).
     pub fishing_priority_product_id: Option<String>,
+    /// Explicit Artisan alternative reward mode ID (e.g. `MelvorBase:SacrificialAnvil` or
+    /// `MelvorBase:AstralOfferings`), strictly applied when selected on an Artisan target.
+    pub artisan_reward_mode_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1647,6 +1650,7 @@ pub(crate) fn source_kind_to_skill_target(
     catalog: &GameCatalog,
     kind: &SourceKind,
     primary_item_id: Option<&str>,
+    artisan_reward_mode_id: Option<&str>,
 ) -> Option<SkillActionTarget> {
     match kind {
         SourceKind::Gathering {
@@ -1704,7 +1708,7 @@ pub(crate) fn source_kind_to_skill_target(
             _ => Some(SkillActionTarget::Artisan {
                 skill_id: skill_id.clone(),
                 recipe_id: recipe_id.clone(),
-                alternative_reward_mode_id: None,
+                alternative_reward_mode_id: artisan_reward_mode_id.map(String::from),
             }),
         },
         SourceKind::AgilityReward { course_id, path_id } => {
@@ -1868,6 +1872,7 @@ fn estimate_source_unit_standalone(
     displace_global_buffs: bool,
     preview_locked: bool,
     fishing_priority: Option<&str>,
+    artisan_reward_mode_id: Option<&str>,
 ) -> StandaloneProbeResult {
     let mut est = UnitEstimate::default();
     let mut item_deps: Vec<(String, f64)> = Vec::new();
@@ -1879,7 +1884,8 @@ fn estimate_source_unit_standalone(
     }
 
     let is_currency = catalog.currencies.contains_key(item_id);
-    let is_activity_root = !is_currency && !catalog.items.contains_key(item_id);
+    let is_activity_root =
+        (!is_currency && !catalog.items.contains_key(item_id)) || artisan_reward_mode_id.is_some();
     let is_gp_target = is_currency && is_gp_currency(item_id);
 
     match kind {
@@ -1979,7 +1985,9 @@ fn estimate_source_unit_standalone(
     }
 
     // Active skill quick deterministic probe
-    if let Some(skill_target) = source_kind_to_skill_target(catalog, kind, fishing_priority) {
+    if let Some(skill_target) =
+        source_kind_to_skill_target(catalog, kind, fishing_priority, artisan_reward_mode_id)
+    {
         let cfg = SkillSimConfig {
             stop_condition: StopCondition::Actions(25),
             progression_mode: ProgressionMode::FrozenSnapshot,
@@ -2436,6 +2444,20 @@ impl<'a> DagOptimizer<'a> {
                     }
                     _ => Some(item_id),
                 };
+                let artisan_mode = match &self.req.target {
+                    ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                        recipe_id,
+                        alternative_reward_mode_id,
+                        ..
+                    }) if matches!(
+                        &cand.kind,
+                        SourceKind::Recipe { recipe_id: rid, .. } if rid == recipe_id
+                    ) =>
+                    {
+                        alternative_reward_mode_id.as_deref()
+                    }
+                    _ => None,
+                };
                 let computed = estimate_source_unit_standalone(
                     self.catalog,
                     &self.req.profile,
@@ -2450,6 +2472,7 @@ impl<'a> DagOptimizer<'a> {
                     self.req.effective_displace_global_buffs(),
                     self.req.preview_locked,
                     fishing_prio,
+                    artisan_mode,
                 );
                 self.standalone_cache.insert(cache_key, computed.clone());
                 computed
@@ -2899,6 +2922,7 @@ impl<'a> DagOptimizer<'a> {
                     self.req.effective_displace_global_buffs(),
                     self.req.preview_locked,
                     node.fishing_priority_product_id.as_deref(),
+                    node.artisan_reward_mode_id.as_deref(),
                 );
                 self.standalone_cache.insert(cache_key, computed.clone());
                 computed
@@ -4088,6 +4112,17 @@ fn expand_dag_node(
     } else {
         None
     };
+    let artisan_reward_mode_id = if is_root {
+        match &req.target {
+            ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                alternative_reward_mode_id,
+                ..
+            }) => alternative_reward_mode_id.clone(),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let display_name = if is_root {
         activity_display_name_for_target(catalog, &req.target)
             .unwrap_or_else(|| display_name_for_item_or_currency(catalog, &item_id, is_currency))
@@ -4126,6 +4161,7 @@ fn expand_dag_node(
         shares_finite_stock_with_descendant: false,
         can_produce_target,
         fishing_priority_product_id,
+        artisan_reward_mode_id,
     });
 
     if matches!(cand.kind, SourceKind::UseBankStock) {
@@ -4569,6 +4605,7 @@ fn supports_fixed_duration_leaf(
         catalog,
         &node.source_kind,
         node.fishing_priority_product_id.as_deref(),
+        node.artisan_reward_mode_id.as_deref(),
     )
     .is_some()
         || source_kind_to_passive_target(&node.source_kind, Some(&node.item_id)).is_some()
@@ -4741,6 +4778,7 @@ fn execute_leaf_duration_node(
         catalog,
         &node.source_kind,
         node.fishing_priority_product_id.as_deref(),
+        node.artisan_reward_mode_id.as_deref(),
     ) {
         let cfg = SkillSimConfig {
             stop_condition: StopCondition::DurationHours(hours),
@@ -5216,9 +5254,11 @@ fn execute_dag_node_demand(
                 catalog,
                 &node.source_kind,
                 node.fishing_priority_product_id.as_deref(),
+                node.artisan_reward_mode_id.as_deref(),
             ) {
-                let is_activity_root =
-                    !node.is_currency && !catalog.items.contains_key(&node.item_id);
+                let is_activity_root = (!node.is_currency
+                    && !catalog.items.contains_key(&node.item_id))
+                    || node.artisan_reward_mode_id.is_some();
                 let record_skill_batch =
                     |res: &crate::skills::SkillTrialOutcome,
                      batch_remaining: u64,
@@ -6514,7 +6554,8 @@ fn record_skill_outcome(
 ) {
     out_sample.active_hours += res.elapsed_hours;
     out_sample.actions_completed += res.actions_completed as f64;
-    let is_activity_root = !node.is_currency && !catalog.items.contains_key(&node.item_id);
+    let is_activity_root = (!node.is_currency && !catalog.items.contains_key(&node.item_id))
+        || node.artisan_reward_mode_id.is_some();
     if node.is_currency {
         out_sample.qty_produced +=
             res.currency_gained.get(&node.item_id).copied().unwrap_or(0) as f64;
@@ -6616,7 +6657,8 @@ fn record_combat_outcome(
     } else {
         res.kills as f64
     };
-    let is_activity_root = !node.is_currency && !catalog.items.contains_key(&node.item_id);
+    let is_activity_root = (!node.is_currency && !catalog.items.contains_key(&node.item_id))
+        || node.artisan_reward_mode_id.is_some();
     if node.is_currency {
         out_sample.qty_produced +=
             res.currency_looted.get(&node.item_id).copied().unwrap_or(0) as f64;
@@ -6925,6 +6967,10 @@ fn finalize_trial_sample(
     let root_is_gp_currency = root_node.is_currency && is_gp_currency(&root_node.item_id);
     let output_gp = if root_is_gp_currency {
         output_quantity
+    } else if root_node.artisan_reward_mode_id.is_some() {
+        // Alternative reward modes (Sacrificial Anvil, Astral Offerings) sacrifice the crafted
+        // product; all GP/items awarded are already in `direct_gp_gained` and `byproducts_produced`.
+        0.0
     } else if !root_node.is_currency && !should_keep_root_item(req, &root_node.item_id) {
         let (unit_gp, _) = item_drop_value_gp(catalog, &root_node.item_id);
         output_quantity * unit_gp
@@ -7581,6 +7627,7 @@ fn run_max_from_stock_trial(
             catalog,
             &node.source_kind,
             node.fishing_priority_product_id.as_deref(),
+            node.artisan_reward_mode_id.as_deref(),
         ) {
             let cfg = SkillSimConfig {
                 stop_condition: StopCondition::UntilRequiredDepleted,
@@ -8028,7 +8075,10 @@ pub(crate) fn aggregate_chain_trials(
         let mut drops: Vec<ActivityDropSummary> = Vec::new();
         let mut seen_drop_ids: BTreeSet<String> = BTreeSet::new();
 
-        if !node.is_currency && catalog.items.contains_key(&node.item_id) && nr.qty_produced > 1e-9
+        if !node.is_currency
+            && node.artisan_reward_mode_id.is_none()
+            && catalog.items.contains_key(&node.item_id)
+            && nr.qty_produced > 1e-9
         {
             let (unit_gp, is_openable_ev) = item_drop_value_gp(catalog, &node.item_id);
             let kept = if is_root_node {

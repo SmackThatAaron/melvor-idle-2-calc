@@ -8,7 +8,9 @@ use mi2_data::GameCatalog;
 use mi2_data::profile::PlayerProfile;
 use mi2_sim::chain::{ChainRequest, ChainSimulationReport, ObjectiveMetric};
 use mi2_sim::combat::MicroBracketCache;
-use mi2_sim::runner::{SimError, SimJobToken, SimProgressEvent, SimRunner, SkillRankingRow};
+use mi2_sim::runner::{
+    RankingSimOptions, SimError, SimJobToken, SimProgressEvent, SimRunner, SkillRankingRow,
+};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
@@ -59,6 +61,12 @@ pub struct RankingRequest {
     pub preview_locked: bool,
     #[serde(default)]
     pub use_bank_stock: bool,
+    #[serde(default = "default_true_opt")]
+    pub optimize_owned_gear: bool,
+}
+
+fn default_true_opt() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -550,13 +558,19 @@ impl JobCoordinator {
                 let cb_token = token.clone();
                 let cb_sink = Arc::clone(&sink);
 
-                let result = runner.rank_skill_methods_for_profile_with_options(
+                let result = runner.rank_skill_methods_with_config(
                     &req.profile,
                     req.skill_id.as_deref(),
                     req.objective,
-                    req.schedule_aware,
-                    req.preview_locked,
-                    req.use_bank_stock,
+                    RankingSimOptions {
+                        schedule_aware: req.schedule_aware,
+                        preview_locked: req.preview_locked,
+                        use_bank_stock: req.use_bank_stock,
+                        optimize_owned_gear: req.optimize_owned_gear,
+                        dynamic_leveling: true,
+                        steady_state_hours: 24.0,
+                        trials: 48,
+                    },
                     &token,
                     move |mut batch| {
                         if cb_token.is_cancelled() {
