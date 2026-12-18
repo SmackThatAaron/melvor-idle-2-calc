@@ -7,6 +7,8 @@ description = "Melvor Idle 2 simulation engine: stat/modifier aggregator with pr
 
 [dependencies]
 mi2-data = { path = "../mi2-data" }
+rand_core.workspace = true
+rand_xoshiro.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

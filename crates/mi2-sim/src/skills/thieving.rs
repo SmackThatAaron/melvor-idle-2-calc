@@ -1,0 +1,342 @@
+use mi2_data::GameCatalog;
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::requirements::evaluate_requirements;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+use crate::skills::{
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason,
+    next_inclusive_i64, roll_chance, roll_weighted,
+};
+use crate::stats::{AggregatedStats, TICK_INTERVAL_MS, combine_group_a, ms_to_ticks};
+
+const BASE_STUN_INTERVAL_MS: f64 = 2000.0;
+
+struct ThievingTargetCache {
+    stats: AggregatedStats,
+    interval_ticks: u64,
+    stun_interval_ticks: u64,
+    success_chance: f64,
+    max_stages: i64,
+    common_loot_chance: f64,
+    rare_loot_chance: f64,
+    currency_loot_chance: f64,
+    currency_range: Option<(String, i64, i64)>,
+    fortune: f64,
+    doubling_chance: f64,
+    skip_stage_chance: f64,
+    stun_avoidance_chance: f64,
+    damage_avoidance_chance: f64,
+    same_area_pickpocket_chance: f64,
+    xp_per_completion: f64,
+}
+
+struct SameAreaTargetCache {
+    recipe_id: String,
+    cache: ThievingTargetCache,
+}
+
+fn build_same_area_caches(
+    rt: &SimRuntime<'_>,
+    primary: &mi2_data::ThievingRecipe,
+    same_area_chance: f64,
+) -> Vec<SameAreaTargetCache> {
+    if same_area_chance <= 0.0 {
+        return Vec::new();
+    }
+    rt.catalog
+        .thieving_recipes
+        .values()
+        .filter(|other| {
+            other.id != primary.id
+                && other.category == primary.category
+                && other.recipe_type == primary.recipe_type
+                && (rt.cfg.ignore_unlock_requirements
+                    || (evaluate_requirements(
+                        &other.requirements,
+                        &rt.working_profile,
+                        rt.catalog,
+                    )
+                    .is_unlocked()
+                        && evaluate_requirements(
+                            &other.display_requirements,
+                            &rt.working_profile,
+                            rt.catalog,
+                        )
+                        .is_unlocked()))
+        })
+        .map(|other| SameAreaTargetCache {
+            recipe_id: other.id.clone(),
+            cache: build_thieving_cache(rt, other),
+        })
+        .collect()
+}
+
+fn build_thieving_cache(
+    rt: &SimRuntime<'_>,
+    recipe: &mi2_data::ThievingRecipe,
+) -> ThievingTargetCache {
+    let mut ctx = rt
+        .base_modifier_context()
+        .with_recipe(&recipe.id)
+        .with_category(&recipe.category)
+        .with_location(&recipe.category);
+    ctx.recipe_type = recipe.recipe_type.clone();
+
+    let stats = rt.aggregate(&ctx);
+
+    let flat_int = stats.component_value("MelvorBase:ThievingAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:ThievingAction", "PercentInterval");
+    let interval_ms = combine_group_a(recipe.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+
+    let flat_stun = stats.component_value("MelvorBase:ThievingAction", "FlatStunInterval");
+    let pct_stun = stats.component_value("MelvorBase:ThievingAction", "PercentStunInterval");
+    let stun_ms = combine_group_a(BASE_STUN_INTERVAL_MS, flat_stun, pct_stun)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+
+    let thieving_lvl = f64::from(rt.working_profile.skill_level("MelvorBase:Thieving").max(1));
+    let flat_stealth = stats.component_value("MelvorBase:ThievingAction", "FlatStealth");
+    let pct_stealth = stats.component_value("MelvorBase:ThievingAction", "PercentStealth");
+    let stealth = combine_group_a(thieving_lvl, flat_stealth, pct_stealth)
+        .floor()
+        .max(0.0);
+
+    let flat_perc = stats.component_value("MelvorBase:ThievingAction", "FlatPerception");
+    let pct_perc = stats.component_value("MelvorBase:ThievingAction", "PercentPerception");
+    let perception = combine_group_a(recipe.perception, flat_perc, pct_perc)
+        .floor()
+        .max(0.0);
+
+    let success_chance = ((100.0 + stealth) / (100.0 + perception)).clamp(0.0, 1.0);
+
+    let flat_stages = stats.component_value("MelvorBase:ThievingAction", "FlatStages");
+    let max_stages = (recipe.stages + flat_stages.trunc() as i64).max(1);
+
+    let common_loot_chance = (recipe.base_common_loot_chance
+        * (1.0 + stats.component_value("MelvorBase:ThievingAction", "PercentCommonLootChance")))
+    .clamp(0.0, 1.0);
+    let rare_loot_chance = (recipe.base_rare_loot_chance
+        * (1.0 + stats.component_value("MelvorBase:ThievingAction", "PercentRareLootChance")))
+    .clamp(0.0, 1.0);
+    let currency_loot_chance = (recipe.base_currency_loot_chance
+        * (1.0 + stats.component_value("MelvorBase:ThievingAction", "PercentCurrencyLootChance")))
+    .clamp(0.0, 1.0);
+
+    let flat_curr = stats.component_value("MelvorBase:ThievingAction", "FlatCurrencyReward");
+    let pct_curr = stats.component_value("MelvorBase:ThievingAction", "PercentCurrencyReward");
+    let currency_range = recipe.currency_reward.as_ref().map(|cr| {
+        let min_q = combine_group_a(cr.min_quantity as f64, flat_curr, pct_curr)
+            .floor()
+            .max(0.0) as i64;
+        let max_q = combine_group_a(cr.max_quantity as f64, flat_curr, pct_curr)
+            .floor()
+            .max(min_q as f64) as i64;
+        (cr.currency_id.clone(), min_q, max_q)
+    });
+
+    let flat_fortune = stats.component_value("MelvorBase:ThievingAction", "FlatFortune");
+    let flat_fortune_under =
+        stats.component_value("MelvorBase:ThievingAction", "FlatFortuneUnderSuccess");
+    let fortune = flat_fortune
+        + if success_chance < 1.0 {
+            flat_fortune_under
+        } else {
+            0.0
+        };
+
+    let doubling_chance = stats.component_value("MelvorBase:ThievingAction", "DoublingChance");
+    let skip_stage_chance = stats.component_value("MelvorBase:ThievingAction", "SkipStageChance");
+    let stun_avoidance_chance =
+        stats.component_value("MelvorBase:ThievingAction", "StunAvoidanceChance");
+    let damage_avoidance_chance =
+        stats.component_value("MelvorBase:ThievingAction", "DamageAvoidanceChance");
+    let same_area_pickpocket_chance =
+        stats.component_value("MelvorBase:ThievingAction", "SameAreaPickpocketChance");
+    let xp_per_completion = stats.compute_xp_to_add(recipe.base_experience).final_value;
+
+    ThievingTargetCache {
+        stats,
+        interval_ticks: ms_to_ticks(interval_ms),
+        stun_interval_ticks: ms_to_ticks(stun_ms),
+        success_chance,
+        max_stages,
+        common_loot_chance,
+        rare_loot_chance,
+        currency_loot_chance,
+        currency_range,
+        fortune,
+        doubling_chance,
+        skip_stage_chance,
+        stun_avoidance_chance,
+        damage_avoidance_chance,
+        same_area_pickpocket_chance,
+        xp_per_completion,
+    }
+}
+
+fn roll_thieving_table(
+    table: &[mi2_data::WeightedItemDrop],
+    fortune: f64,
+    doubling_chance: f64,
+    as_byproduct: bool,
+    rt: &mut SimRuntime<'_>,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let Some(drop) = roll_weighted(rng, table, |d| d.weight) else {
+        return;
+    };
+    let raw_qty = next_inclusive_i64(rng, drop.min_quantity, drop.max_quantity).max(1);
+    let mut qty = ((raw_qty as f64) * (1.0 + fortune / 100.0))
+        .floor()
+        .max(0.0) as u64;
+    if roll_chance(rng, doubling_chance) {
+        qty *= 2;
+        rt.doubling_procs += 1;
+    }
+    if as_byproduct {
+        rt.record_byproduct(&drop.item_id, qty);
+    } else {
+        rt.record_primary_item(&drop.item_id, qty);
+    }
+}
+
+fn grant_pickpocket_rewards(
+    recipe: &mi2_data::ThievingRecipe,
+    cache: &ThievingTargetCache,
+    as_extra_area: bool,
+    rt: &mut SimRuntime<'_>,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    if let Some((curr_id, min_q, max_q)) = &cache.currency_range
+        && roll_chance(rng, cache.currency_loot_chance)
+    {
+        let amt = next_inclusive_i64(rng, *min_q, *max_q).max(0) as u64;
+        rt.record_currency_gained(curr_id, amt);
+    }
+    if !recipe.common_drop_table.is_empty() && roll_chance(rng, cache.common_loot_chance) {
+        roll_thieving_table(
+            &recipe.common_drop_table,
+            cache.fortune,
+            cache.doubling_chance,
+            as_extra_area,
+            rt,
+            rng,
+        );
+    }
+    if !recipe.rare_drop_table.is_empty() && roll_chance(rng, cache.rare_loot_chance) {
+        roll_thieving_table(
+            &recipe.rare_drop_table,
+            cache.fortune,
+            cache.doubling_chance,
+            true,
+            rt,
+            rng,
+        );
+    }
+}
+
+pub(crate) fn simulate_thieving(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    recipe_id: &str,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(recipe) = catalog.thieving_recipes.get(recipe_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+
+    rt.init_auto_eat();
+    let mut cache = build_thieving_cache(&rt, recipe);
+    let mut same_area_caches =
+        build_same_area_caches(&rt, recipe, cache.same_area_pickpocket_chance);
+    rt.stats_dirty = false;
+
+    let mut current_stage: i64 = 1;
+    let mut stunned = false;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            cache = build_thieving_cache(&rt, recipe);
+            same_area_caches =
+                build_same_area_caches(&rt, recipe, cache.same_area_pickpocket_chance);
+            rt.stats_dirty = false;
+        }
+
+        if stunned {
+            if !rt.advance_ticks(cache.stun_interval_ticks) {
+                break;
+            }
+            stunned = false;
+            continue;
+        }
+
+        if !rt.advance_ticks(cache.interval_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+
+        if roll_chance(rng, cache.success_chance) {
+            grant_pickpocket_rewards(recipe, &cache, false, &mut rt, rng);
+
+            if !same_area_caches.is_empty() && roll_chance(rng, cache.same_area_pickpocket_chance) {
+                for entry in &same_area_caches {
+                    if let Some(other) = catalog.thieving_recipes.get(&entry.recipe_id)
+                        && roll_chance(rng, entry.cache.success_chance)
+                    {
+                        grant_pickpocket_rewards(other, &entry.cache, true, &mut rt, rng);
+                    }
+                }
+            }
+
+            if roll_chance(rng, cache.skip_stage_chance) {
+                current_stage += 2;
+            } else {
+                current_stage += 1;
+            }
+
+            if current_stage > cache.max_stages {
+                rt.actions_completed += 1;
+                if !recipe.completion_drop_table.is_empty() {
+                    roll_thieving_table(
+                        &recipe.completion_drop_table,
+                        cache.fortune,
+                        cache.doubling_chance,
+                        false,
+                        &mut rt,
+                        rng,
+                    );
+                }
+                rt.add_skill_xp("MelvorBase:Thieving", cache.xp_per_completion);
+                current_stage = 1;
+            }
+        } else {
+            rt.failures += 1;
+            if recipe.damage > 0 && !roll_chance(rng, cache.damage_avoidance_chance) {
+                let dmg = next_inclusive_i64(rng, 1, recipe.damage) as f64;
+                let died = rt.apply_player_damage(dmg, &cache.stats, rng);
+                if died && cfg.stop_on_death {
+                    rt.stop_reason = Some(StopReason::PlayerDied);
+                    break;
+                }
+            }
+            if !roll_chance(rng, cache.stun_avoidance_chance) {
+                stunned = true;
+            }
+        }
+
+        rt.consume_toolbelt_triggers(&["ThievingActionPerformed"], false, rng);
+    }
+
+    if rt.stats_dirty {
+        cache = build_thieving_cache(&rt, recipe);
+    }
+    rt.finish(cache.stats)
+}

@@ -1,0 +1,859 @@
+use mi2_data::GameCatalog;
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::requirements::{RequirementKind, evaluate_requirements};
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+use crate::skills::{
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, next_double,
+    next_inclusive_i64, roll_chance, roll_weighted,
+};
+use crate::stats::{
+    AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_b, combine_group_c,
+    ms_to_ticks, ticks_to_ms,
+};
+
+// ==================== Multi-Step Artisan Skills (docs/formula-spec.md §5.1) ====================
+
+struct ArtisanProductSpec {
+    item_id: String,
+    chance: f64,
+    quantity: u64,
+}
+
+struct ArtisanCache {
+    stats: AggregatedStats,
+    interval_ticks: u64,
+    steps: i64,
+    item_costs: Vec<(String, u64)>,
+    currency_costs: Vec<(String, u64)>,
+    products: Vec<ArtisanProductSpec>,
+    skip_step_chance: f64,
+    preservation_chance: f64,
+    doubling_chance: f64,
+    xp_per_craft: f64,
+}
+
+fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) -> ArtisanCache {
+    let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
+    if let Some(cat) = &recipe.category {
+        ctx = ctx.with_category(cat);
+    }
+    ctx.subcategory_id = recipe.subcategory.clone();
+
+    let stats = rt.aggregate(&ctx);
+    // Group B: Percent BEFORE Flat (`ArtisanActionStats.Interval`)
+    let flat_int = stats.component_value("MelvorBase:ArtisanAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:ArtisanAction", "PercentInterval");
+    let interval_ms = combine_group_b(recipe.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+
+    let flat_steps = stats.component_value("MelvorBase:ArtisanAction", "FlatSteps");
+    let steps = ((recipe.steps as f64) + flat_steps).max(1.0).trunc() as i64;
+
+    let pct_cost = stats.component_value("MelvorBase:ArtisanAction", "PercentIngredientCost");
+    let (item_costs, currency_costs) =
+        SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
+
+    // Group A: Flat BEFORE Percent (`ArtisanActionStats.Products`)
+    let flat_prod = stats.component_value("MelvorBase:ArtisanAction", "FlatProductQuantity");
+    let pct_prod = stats.component_value("MelvorBase:ArtisanAction", "PercentProductQuantity");
+    let mut products: Vec<ArtisanProductSpec> = recipe
+        .products
+        .iter()
+        .map(|p| {
+            let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
+                .trunc()
+                .max(1.0) as u64;
+            ArtisanProductSpec {
+                item_id: p.item_id.clone(),
+                chance: p.chance,
+                quantity: qty,
+            }
+        })
+        .collect();
+    products.sort_by(|a, b| a.chance.total_cmp(&b.chance));
+
+    let skip_step_chance = stats.component_value("MelvorBase:ArtisanAction", "SkipStepChance");
+    let preservation_chance =
+        stats.component_value("MelvorBase:ArtisanAction", "PreservationChance");
+    let doubling_chance = stats.component_value("MelvorBase:ArtisanAction", "DoublingChance");
+    let xp_per_craft = stats.compute_xp_to_add(recipe.base_experience).final_value;
+
+    ArtisanCache {
+        stats,
+        interval_ticks: ms_to_ticks(interval_ms),
+        steps,
+        item_costs,
+        currency_costs,
+        products,
+        skip_step_chance,
+        preservation_chance,
+        doubling_chance,
+        xp_per_craft,
+    }
+}
+
+fn category_allowed(category: Option<&str>, allowed: &[String], disallowed: &[String]) -> bool {
+    if !allowed.is_empty() {
+        let Some(cat) = category else {
+            return false;
+        };
+        if !allowed.iter().any(|a| a == cat) {
+            return false;
+        }
+    }
+    if let Some(cat) = category
+        && disallowed.iter().any(|d| d == cat)
+    {
+        return false;
+    }
+    true
+}
+
+fn apply_sacrificial_anvil_rewards(
+    mode: &mi2_data::SacrificialAnvilRewardMode,
+    recipe: &mi2_data::ArtisanRecipe,
+    cache: &ArtisanCache,
+    rt: &mut SimRuntime<'_>,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let mut xp_mult = 1.0;
+    let mut sale_mult = 1.0;
+    let total_w =
+        (mode.bonus_xp_weight + mode.bonus_sale_value_weight + mode.collectable_weight).max(0.0);
+
+    for i in 0..recipe.steps.max(1) {
+        if total_w <= 0.0 {
+            break;
+        }
+        let r = next_double(rng) * total_w;
+        if r < mode.bonus_xp_weight {
+            if i <= 0 {
+                xp_mult = mode.bonus_xp_multiplier;
+            }
+        } else if r < mode.bonus_xp_weight + mode.bonus_sale_value_weight {
+            if i <= 0 {
+                sale_mult = mode.bonus_sale_value_multiplier;
+            }
+        } else if let Some(drop) = roll_weighted(rng, &mode.collectables, |c| c.weight) {
+            let qty = next_inclusive_i64(rng, drop.min_quantity, drop.max_quantity).max(1) as u64;
+            rt.record_byproduct(&drop.item_id, qty);
+        }
+    }
+
+    for prod in &cache.products {
+        if roll_chance(rng, prod.chance) {
+            let mut qty = prod.quantity;
+            if roll_chance(rng, cache.doubling_chance) {
+                qty *= 2;
+                rt.doubling_procs += 1;
+            }
+            if let Some(item) = rt.catalog.items.get(&prod.item_id) {
+                let gain = ((qty as f64) * (item.sells_for.quantity.max(0) as f64) * sale_mult)
+                    .trunc()
+                    .max(0.0) as u64;
+                rt.record_currency_gained(&item.sells_for.currency_id, gain);
+            }
+        }
+    }
+
+    let skill_id = rt.skill_id.clone();
+    rt.add_skill_xp(&skill_id, cache.xp_per_craft * xp_mult);
+}
+
+fn apply_astral_offerings_rewards(
+    mode: &mi2_data::AstralOfferingsRewardMode,
+    recipe: &mi2_data::ArtisanRecipe,
+    cache: &ArtisanCache,
+    rt: &mut SimRuntime<'_>,
+) {
+    let req_level = recipe
+        .requirements
+        .iter()
+        .find_map(|r| match &r.kind {
+            RequirementKind::Level { skill_id, level } if skill_id == &recipe.skill_id => {
+                Some(*level)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    for reward in &mode.rewards {
+        if req_level >= reward.min_level && req_level <= reward.max_level {
+            rt.record_byproduct(&reward.item_id, reward.quantity.max(1) as u64);
+        }
+    }
+    let skill_id = rt.skill_id.clone();
+    rt.add_skill_xp(&skill_id, cache.xp_per_craft);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simulate_artisan(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    skill_id: &str,
+    recipe_id: &str,
+    alternative_reward_mode_id: Option<&str>,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(recipe) = catalog.artisan_recipes.get(recipe_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+    if !recipe.skill_id.is_empty() && recipe.skill_id != skill_id {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+
+    let sacrificial_mode = alternative_reward_mode_id
+        .and_then(|id| catalog.sacrificial_anvil_reward_modes.get(id))
+        .filter(|m| {
+            category_allowed(
+                recipe.category.as_deref(),
+                &m.allowed_categories,
+                &m.disallowed_categories,
+            )
+        });
+    let astral_mode = alternative_reward_mode_id
+        .and_then(|id| catalog.astral_offerings_reward_modes.get(id))
+        .filter(|m| {
+            category_allowed(
+                recipe.category.as_deref(),
+                &m.allowed_categories,
+                &m.disallowed_categories,
+            )
+        });
+
+    let mut cache = build_artisan_cache(&rt, recipe);
+    rt.stats_dirty = false;
+    let mut health = cache.steps;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            let old_steps = cache.steps;
+            cache = build_artisan_cache(&rt, recipe);
+            rt.stats_dirty = false;
+            if cache.steps != old_steps {
+                health = health.min(cache.steps).max(1);
+            }
+        }
+
+        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+            rt.stop_reason = Some(StopReason::IngredientsDepleted);
+            break;
+        }
+
+        if !rt.advance_ticks(cache.interval_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+
+        let dmg = if health > 1 && roll_chance(rng, cache.skip_step_chance) {
+            2
+        } else {
+            1
+        };
+        health = (health - dmg).max(0);
+
+        if health == 0 {
+            health = cache.steps;
+            rt.actions_completed += 1;
+
+            if roll_chance(rng, cache.preservation_chance) {
+                rt.preservation_procs += 1;
+            } else {
+                rt.pay_costs(&cache.item_costs, &cache.currency_costs);
+            }
+
+            if let Some(mode) = sacrificial_mode {
+                apply_sacrificial_anvil_rewards(mode, recipe, &cache, &mut rt, rng);
+            } else if let Some(mode) = astral_mode
+                && roll_chance(rng, 1.0 - 0.99_f64.powi(recipe.steps.max(1) as i32))
+            {
+                apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt);
+            } else {
+                for prod in &cache.products {
+                    if next_double(rng) <= prod.chance {
+                        let mut qty = prod.quantity;
+                        if roll_chance(rng, cache.doubling_chance) {
+                            qty *= 2;
+                            rt.doubling_procs += 1;
+                        }
+                        rt.record_primary_item(&prod.item_id, qty);
+                    }
+                }
+                rt.add_skill_xp(skill_id, cache.xp_per_craft);
+            }
+
+            rt.consume_toolbelt_triggers(&["CreateRecipe", "PerformStep"], false, rng);
+        } else {
+            rt.consume_toolbelt_triggers(&["PerformStep"], true, rng);
+        }
+    }
+
+    if rt.stats_dirty {
+        cache = build_artisan_cache(&rt, recipe);
+    }
+    rt.finish(cache.stats)
+}
+
+// ==================== Cooking (docs/formula-spec.md §5.5) ====================
+
+struct CookingCache {
+    stats: AggregatedStats,
+    interval_ticks: u64,
+    success_chance: f64,
+    item_costs: Vec<(String, u64)>,
+    currency_costs: Vec<(String, u64)>,
+    products: Vec<ArtisanProductSpec>,
+    preservation_chance: f64,
+    preservation_on_fail_chance: f64,
+    doubling_chance: f64,
+    xp_per_success: f64,
+}
+
+fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) -> CookingCache {
+    let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
+    if let Some(cat) = &recipe.category {
+        ctx = ctx.with_category(cat);
+    }
+    ctx.subcategory_id = recipe.subcategory.clone();
+
+    let stats = rt.aggregate(&ctx);
+    // Group B: Percent BEFORE Flat (`CookingActionStats.Interval`)
+    let flat_int = stats.component_value("MelvorBase:CookingAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:CookingAction", "PercentInterval");
+    let interval_ms = combine_group_b(recipe.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+
+    let cooking_level = f64::from(rt.working_profile.skill_level("MelvorBase:Cooking").max(1));
+    let flat_prof = stats.component_value("MelvorBase:CookingAction", "FlatProficiency");
+    let flat_diff = stats.component_value("MelvorBase:CookingAction", "FlatDifficulty");
+    let proficiency = (cooking_level + flat_prof).max(0.0);
+    let difficulty = (recipe.difficulty + flat_diff).max(0.0);
+    let success_chance = ((69.0 + proficiency) / (69.0 + difficulty)).clamp(0.0, 1.0);
+
+    let pct_cost = stats.component_value("MelvorBase:CookingAction", "PercentIngredientCost");
+    let (item_costs, currency_costs) =
+        SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
+
+    let flat_prod = stats.component_value("MelvorBase:CookingAction", "FlatProductQuantity");
+    let pct_prod = stats.component_value("MelvorBase:CookingAction", "PercentProductQuantity");
+    let mut products: Vec<ArtisanProductSpec> = recipe
+        .products
+        .iter()
+        .map(|p| {
+            let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
+                .max(1.0)
+                .trunc() as u64;
+            ArtisanProductSpec {
+                item_id: p.item_id.clone(),
+                chance: p.chance,
+                quantity: qty,
+            }
+        })
+        .collect();
+    products.sort_by(|a, b| a.chance.total_cmp(&b.chance));
+
+    let preservation_chance =
+        stats.component_value("MelvorBase:CookingAction", "PreservationChance");
+    let preservation_on_fail_chance =
+        stats.component_value("MelvorBase:CookingAction", "PreservationChanceOnFail");
+    let doubling_chance = stats.component_value("MelvorBase:CookingAction", "DoublingChance");
+    let xp_per_success = stats.compute_xp_to_add(recipe.base_experience).final_value;
+
+    CookingCache {
+        stats,
+        interval_ticks: ms_to_ticks(interval_ms),
+        success_chance,
+        item_costs,
+        currency_costs,
+        products,
+        preservation_chance,
+        preservation_on_fail_chance,
+        doubling_chance,
+        xp_per_success,
+    }
+}
+
+pub(crate) fn simulate_cooking(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    recipe_id: &str,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(recipe) = catalog.cooking_recipes.get(recipe_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+
+    let mut cache = build_cooking_cache(&rt, recipe);
+    rt.stats_dirty = false;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            cache = build_cooking_cache(&rt, recipe);
+            rt.stats_dirty = false;
+        }
+
+        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+            rt.stop_reason = Some(StopReason::IngredientsDepleted);
+            break;
+        }
+
+        if !rt.advance_ticks(cache.interval_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+        rt.actions_completed += 1;
+
+        let success = roll_chance(rng, cache.success_chance);
+        let preserved = roll_chance(rng, cache.preservation_chance)
+            || (!success && roll_chance(rng, cache.preservation_on_fail_chance));
+        if preserved {
+            rt.preservation_procs += 1;
+        } else {
+            rt.pay_costs(&cache.item_costs, &cache.currency_costs);
+        }
+
+        if success {
+            // Cumulative roll breaking on first match (`CookingActionComponent.AddPrimaryProductReward`)
+            let r = next_double(rng);
+            let mut acc = 0.0;
+            for prod in &cache.products {
+                acc += prod.chance;
+                if r <= acc {
+                    let mut qty = prod.quantity;
+                    if roll_chance(rng, cache.doubling_chance) {
+                        qty *= 2;
+                        rt.doubling_procs += 1;
+                    }
+                    rt.record_primary_item(&prod.item_id, qty);
+                    break;
+                }
+            }
+            rt.add_skill_xp("MelvorBase:Cooking", cache.xp_per_success);
+        } else {
+            rt.failures += 1;
+        }
+
+        rt.consume_toolbelt_triggers(&["CreateRecipe", "CookRecipe"], false, rng);
+    }
+
+    if rt.stats_dirty {
+        cache = build_cooking_cache(&rt, recipe);
+    }
+    rt.finish(cache.stats)
+}
+
+// ==================== Herblore (docs/formula-spec.md §5.6) ====================
+
+const HERBLORE_MAX_BOTTLED_COUNT: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HerblorePhase {
+    Preparing,
+    Heating,
+    Stirring,
+    Bottling,
+}
+
+struct HerbloreCache {
+    stats: AggregatedStats,
+    preparing_ticks: u64,
+    heating_ticks: u64,
+    stirring_ticks: u64,
+    bottling_ticks: u64,
+    item_costs: Vec<(String, u64)>,
+    currency_costs: Vec<(String, u64)>,
+    products: Vec<ArtisanProductSpec>,
+    preservation_chance: f64,
+    doubling_chance: f64,
+    xp_per_bottle: f64,
+}
+
+fn build_herblore_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::HerbloreRecipe) -> HerbloreCache {
+    let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
+    if let Some(cat) = &recipe.category {
+        ctx = ctx.with_category(cat);
+    }
+    ctx.subcategory_id = recipe.subcategory.clone();
+
+    let stats = rt.aggregate(&ctx);
+
+    // Group B: Percent BEFORE Flat for all 4 Herblore stages (`HerbloreActionStats`)
+    let prep_ms = combine_group_b(
+        recipe.base_preparing_interval,
+        stats.component_value("MelvorBase:HerbloreAction", "FlatPreparingInterval"),
+        stats.component_value("MelvorBase:HerbloreAction", "PercentPreparingInterval"),
+    )
+    .floor()
+    .max(TICK_INTERVAL_MS);
+    let heat_ms = combine_group_b(
+        recipe.base_heating_interval,
+        stats.component_value("MelvorBase:HerbloreAction", "FlatHeatingInterval"),
+        stats.component_value("MelvorBase:HerbloreAction", "PercentHeatingInterval"),
+    )
+    .floor()
+    .max(TICK_INTERVAL_MS);
+    let stir_ms = combine_group_b(
+        recipe.base_stirring_interval,
+        stats.component_value("MelvorBase:HerbloreAction", "FlatStirringInterval"),
+        stats.component_value("MelvorBase:HerbloreAction", "PercentStirringInterval"),
+    )
+    .floor()
+    .max(TICK_INTERVAL_MS);
+    let bottle_ms = combine_group_b(
+        recipe.base_bottling_interval,
+        stats.component_value("MelvorBase:HerbloreAction", "FlatBottlingInterval"),
+        stats.component_value("MelvorBase:HerbloreAction", "PercentBottlingInterval"),
+    )
+    .floor()
+    .max(TICK_INTERVAL_MS);
+
+    let pct_cost = stats.component_value("MelvorBase:HerbloreAction", "PercentIngredientCost");
+    let (item_costs, currency_costs) =
+        SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
+
+    let flat_prod = stats.component_value("MelvorBase:HerbloreAction", "FlatProductQuantity");
+    let pct_prod = stats.component_value("MelvorBase:HerbloreAction", "PercentProductQuantity");
+    let mut products: Vec<ArtisanProductSpec> = recipe
+        .products
+        .iter()
+        .map(|p| {
+            let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
+                .max(1.0)
+                .trunc() as u64;
+            ArtisanProductSpec {
+                item_id: p.item_id.clone(),
+                chance: p.chance,
+                quantity: qty,
+            }
+        })
+        .collect();
+    products.sort_by(|a, b| a.chance.total_cmp(&b.chance));
+
+    let preservation_chance =
+        stats.component_value("MelvorBase:HerbloreAction", "PreservationChance");
+    let doubling_chance = stats.component_value("MelvorBase:HerbloreAction", "DoublingChance");
+    let xp_per_bottle = stats.compute_xp_to_add(recipe.base_experience).final_value;
+
+    HerbloreCache {
+        stats,
+        preparing_ticks: ms_to_ticks(prep_ms),
+        heating_ticks: ms_to_ticks(heat_ms),
+        stirring_ticks: ms_to_ticks(stir_ms),
+        bottling_ticks: ms_to_ticks(bottle_ms),
+        item_costs,
+        currency_costs,
+        products,
+        preservation_chance,
+        doubling_chance,
+        xp_per_bottle,
+    }
+}
+
+pub(crate) fn simulate_herblore(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    recipe_id: &str,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(recipe) = catalog.herblore_recipes.get(recipe_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+
+    let mut cache = build_herblore_cache(&rt, recipe);
+    rt.stats_dirty = false;
+
+    let mut phase = HerblorePhase::Preparing;
+    let mut bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            cache = build_herblore_cache(&rt, recipe);
+            rt.stats_dirty = false;
+        }
+
+        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+            rt.stop_reason = Some(StopReason::IngredientsDepleted);
+            break;
+        }
+
+        let step_ticks = match phase {
+            HerblorePhase::Preparing => cache.preparing_ticks,
+            HerblorePhase::Heating => cache.heating_ticks,
+            HerblorePhase::Stirring => cache.stirring_ticks,
+            HerblorePhase::Bottling => cache.bottling_ticks,
+        };
+
+        if !rt.advance_ticks(step_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+
+        match phase {
+            HerblorePhase::Preparing => {
+                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                phase = HerblorePhase::Heating;
+            }
+            HerblorePhase::Heating => {
+                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                phase = HerblorePhase::Stirring;
+            }
+            HerblorePhase::Stirring => {
+                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                phase = HerblorePhase::Bottling;
+                bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
+            }
+            HerblorePhase::Bottling => {
+                rt.actions_completed += 1;
+                if roll_chance(rng, cache.preservation_chance) {
+                    rt.preservation_procs += 1;
+                } else {
+                    rt.pay_costs(&cache.item_costs, &cache.currency_costs);
+                }
+
+                // Cumulative roll breaking on first match (`HerbloreActionComponent.AddPrimaryProductReward`)
+                let r = next_double(rng);
+                let mut acc = 0.0;
+                for prod in &cache.products {
+                    acc += prod.chance;
+                    if r <= acc {
+                        let mut qty = prod.quantity;
+                        if roll_chance(rng, cache.doubling_chance) {
+                            qty *= 2;
+                            rt.doubling_procs += 1;
+                        }
+                        rt.record_primary_item(&prod.item_id, qty);
+                        break;
+                    }
+                }
+                rt.add_skill_xp("MelvorBase:Herblore", cache.xp_per_bottle);
+                rt.consume_toolbelt_triggers(&["BrewPotion", "CreateRecipe"], false, rng);
+
+                bottles_remaining = bottles_remaining.saturating_sub(1);
+                if bottles_remaining == 0 {
+                    bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
+                    phase = HerblorePhase::Preparing;
+                }
+            }
+        }
+    }
+
+    if rt.stats_dirty {
+        cache = build_herblore_cache(&rt, recipe);
+    }
+    rt.finish(cache.stats)
+}
+
+// ==================== Firemaking (docs/formula-spec.md §5.7, ZERO Bonfires) ====================
+
+struct FiremakingCache {
+    stats: AggregatedStats,
+    interval_ticks: u64,
+    wait_time_ms: f64,
+    item_costs: Vec<(String, u64)>,
+    currency_costs: Vec<(String, u64)>,
+    product_chances: Vec<ArtisanProductSpec>,
+    currency_reward: Option<(String, u64)>,
+    preservation_chance: f64,
+    doubling_chance: f64,
+    xp_per_burn: f64,
+}
+
+fn build_firemaking_cache(
+    rt: &SimRuntime<'_>,
+    recipe: &mi2_data::FiremakingRecipe,
+) -> FiremakingCache {
+    // Note: Firemaking Bonfires are permanently disabled in Tier-1 (`docs/formula-spec.md` §8)
+    // and are never queried or applied here or in `aggregate_stats`.
+    let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
+    if let Some(cat) = &recipe.category {
+        ctx = ctx.with_category(cat);
+    }
+    ctx.subcategory_id = recipe.subcategory.clone();
+
+    let stats = rt.aggregate(&ctx);
+
+    // Group A: Flat BEFORE Percent (`FiremakingActionStats.Interval`)
+    let flat_int = stats.component_value("MelvorBase:FiremakingAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:FiremakingAction", "PercentInterval");
+    let interval_ms = combine_group_a(recipe.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+    let interval_ticks = ms_to_ticks(interval_ms);
+
+    let pct_cost = stats.component_value("MelvorBase:FiremakingAction", "PercentIngredientCost");
+    let (item_costs, currency_costs) =
+        SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
+
+    // Group C per-item product chances (`Ash`, `Charcoal`, etc.)
+    let mut product_chances = Vec::with_capacity(recipe.products.len());
+    for prod in &recipe.products {
+        let item_ctx = ctx.clone().with_item(&prod.item_id);
+        let item_stats = rt.aggregate(&item_ctx);
+        let flat_c = item_stats.component_value("MelvorBase:FiremakingAction", "FlatProductChance");
+        let inc_c =
+            item_stats.component_value("MelvorBase:FiremakingAction", "IncreasedProductChance");
+        let flat_q =
+            item_stats.component_value("MelvorBase:FiremakingAction", "FlatProductQuantity");
+        let chance = combine_group_c(prod.chance, flat_c, inc_c);
+        let qty = (prod.quantity + flat_q.trunc() as i64).max(1) as u64;
+        product_chances.push(ArtisanProductSpec {
+            item_id: prod.item_id.clone(),
+            chance,
+            quantity: qty,
+        });
+    }
+
+    // Group B currency reward (`base * (1 + pct) + flat`)
+    let currency_reward = recipe.currency_reward.as_ref().map(|cr| {
+        let mut curr_ctx = ctx.clone();
+        curr_ctx.currency_id = Some(cr.currency_id.clone());
+        let curr_stats = rt.aggregate(&curr_ctx);
+        let flat_c =
+            curr_stats.component_value("MelvorBase:FiremakingAction", "FlatCurrencyReward");
+        let pct_c =
+            curr_stats.component_value("MelvorBase:FiremakingAction", "PercentCurrencyReward");
+        let amt = combine_group_b(cr.quantity as f64, flat_c, pct_c)
+            .trunc()
+            .max(1.0) as u64;
+        (cr.currency_id.clone(), amt)
+    });
+
+    let preservation_chance =
+        stats.component_value("MelvorBase:FiremakingAction", "PreservationChance");
+    let doubling_chance = stats.component_value("MelvorBase:FiremakingAction", "DoublingChance");
+    let xp_per_burn = stats.compute_xp_to_add(recipe.base_experience).final_value;
+
+    FiremakingCache {
+        stats,
+        interval_ticks,
+        wait_time_ms: ticks_to_ms(interval_ticks),
+        item_costs,
+        currency_costs,
+        product_chances,
+        currency_reward,
+        preservation_chance,
+        doubling_chance,
+        xp_per_burn,
+    }
+}
+
+pub(crate) fn simulate_firemaking(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    recipe_id: &str,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(recipe) = catalog.firemaking_recipes.get(recipe_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+
+    let mut cache = build_firemaking_cache(&rt, recipe);
+    rt.stats_dirty = false;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            cache = build_firemaking_cache(&rt, recipe);
+            rt.stats_dirty = false;
+        }
+
+        if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
+            rt.stop_reason = Some(StopReason::IngredientsDepleted);
+            break;
+        }
+
+        if !rt.advance_ticks(cache.interval_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+        rt.actions_completed += 1;
+
+        if roll_chance(rng, cache.preservation_chance) {
+            rt.preservation_procs += 1;
+        } else {
+            rt.pay_costs(&cache.item_costs, &cache.currency_costs);
+        }
+
+        // Ash / Charcoal byproducts
+        for prod in &cache.product_chances {
+            if roll_chance(rng, prod.chance) {
+                let mut qty = prod.quantity;
+                if roll_chance(rng, cache.doubling_chance) {
+                    qty *= 2;
+                    rt.doubling_procs += 1;
+                }
+                rt.record_byproduct(&prod.item_id, qty);
+            }
+        }
+
+        // Direct currency reward (also doubled on DoublingChance per `FiremakingActionComponent`)
+        if let Some((curr_id, base_amt)) = &cache.currency_reward {
+            let mut amt = *base_amt;
+            if roll_chance(rng, cache.doubling_chance) {
+                amt *= 2;
+                rt.doubling_procs += 1;
+            }
+            rt.record_currency_gained(curr_id, amt);
+        }
+
+        rt.add_skill_xp("MelvorBase:Firemaking", cache.xp_per_burn);
+
+        // Firemaking events (`docs/formula-spec.md` §5.7)
+        for ev in catalog.firemaking_events.values() {
+            let cat_ok = ev.category.is_none() || ev.category == recipe.category;
+            if !cat_ok {
+                continue;
+            }
+            let req_ok = cfg.ignore_unlock_requirements
+                || ev.requirements.is_empty()
+                || evaluate_requirements(&ev.requirements, &rt.working_profile, catalog)
+                    .is_unlocked();
+            if !req_ok {
+                continue;
+            }
+            if let Some(reward) = &ev.reward
+                && roll_chance(rng, ev.chance)
+            {
+                let qty = ((reward.quantity as f64) * (cache.wait_time_ms / 1000.0))
+                    .trunc()
+                    .max(1.0) as u64;
+                rt.record_byproduct(&reward.item_id, qty);
+            }
+        }
+
+        rt.consume_toolbelt_triggers(&["BurnLog", "CreateRecipe"], false, rng);
+    }
+
+    if rt.stats_dirty {
+        cache = build_firemaking_cache(&rt, recipe);
+    }
+    rt.finish(cache.stats)
+}

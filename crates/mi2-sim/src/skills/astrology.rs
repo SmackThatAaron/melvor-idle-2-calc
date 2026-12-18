@@ -1,0 +1,340 @@
+use mi2_data::GameCatalog;
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::requirements::evaluate_requirements;
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+use crate::skills::{
+    LevelMilestone, MilestoneKind, ProgressionMode, SimRuntime, SkillActionTarget, SkillSimConfig,
+    SkillTrialOutcome, StopReason, available_minor_nodes, next_inclusive_i64, roll_chance,
+    roll_weighted,
+};
+use crate::stats::{
+    AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_b, ms_to_ticks,
+};
+
+struct AstrologyEventRollSpec {
+    event_id: String,
+    chance: f64,
+    item_doubling_chance: f64,
+}
+
+struct AstrologyCache {
+    stats: AggregatedStats,
+    interval_ticks: u64,
+    knowledge_per_study: f64,
+    xp_per_study: f64,
+    events: Vec<AstrologyEventRollSpec>,
+}
+
+fn event_base_chance(catalog: &GameCatalog, event_id: &str) -> Option<f64> {
+    if let Some(e) = catalog.astrology_observation_events.get(event_id) {
+        Some(e.chance)
+    } else if let Some(e) = catalog.astrology_table_events.get(event_id) {
+        Some(e.chance)
+    } else if let Some(e) = catalog.astrology_item_events.get(event_id) {
+        Some(e.chance)
+    } else {
+        catalog
+            .astrology_bonuses_events
+            .get(event_id)
+            .map(|e| e.chance)
+    }
+}
+
+fn build_astrology_cache(
+    rt: &SimRuntime<'_>,
+    constellation: &mi2_data::AstrologyConstellation,
+    all_event_ids: &[String],
+    active_bonus_event_id: Option<&str>,
+) -> AstrologyCache {
+    let mut ctx = rt.base_modifier_context().with_recipe(&constellation.id);
+    ctx.astrology_constellation_id = Some(constellation.id.clone());
+    if let Some(ev_id) = active_bonus_event_id {
+        ctx.active_astrology_bonus_events = vec![ev_id.to_string()];
+    }
+
+    let stats = rt.aggregate(&ctx);
+
+    let flat_int = stats.component_value("MelvorBase:AstrologyAction", "FlatInterval");
+    let pct_int = stats.component_value("MelvorBase:AstrologyAction", "PercentInterval");
+    let interval_ms = combine_group_a(constellation.base_interval, flat_int, pct_int)
+        .floor()
+        .max(TICK_INTERVAL_MS);
+
+    let flat_k = stats.component_value("MelvorBase:AstrologyAction", "FlatKnowledge");
+    let pct_k = stats.component_value("MelvorBase:AstrologyAction", "PercentKnowledge");
+    let knowledge_per_study = combine_group_a(constellation.base_knowledge, flat_k, pct_k).max(0.0);
+
+    let xp_per_study = stats
+        .compute_xp_to_add(constellation.base_experience)
+        .final_value;
+
+    let mut events = Vec::with_capacity(all_event_ids.len());
+    for ev_id in all_event_ids {
+        let Some(base_chance) = event_base_chance(rt.catalog, ev_id) else {
+            continue;
+        };
+        let mut ev_ctx = ctx.clone();
+        ev_ctx.astrology_event_id = Some(ev_id.clone());
+        let ev_stats = rt.aggregate(&ev_ctx);
+        let flat_c = ev_stats.component_value("MelvorBase:AstrologyAction", "FlatEventChance");
+        let pct_c = ev_stats.component_value("MelvorBase:AstrologyAction", "PercentEventChance");
+        // Group B: Percent BEFORE Flat (`AstrologyActionStats.AstrologyEventStats.Chance`)
+        let chance = combine_group_b(base_chance, flat_c, pct_c).clamp(0.0, 1.0);
+        let item_doubling_chance =
+            ev_stats.component_value("MelvorBase:AstrologyAction", "ItemDoublingChance");
+        events.push(AstrologyEventRollSpec {
+            event_id: ev_id.clone(),
+            chance,
+            item_doubling_chance,
+        });
+    }
+
+    AstrologyCache {
+        stats,
+        interval_ticks: ms_to_ticks(interval_ms),
+        knowledge_per_study,
+        xp_per_study,
+        events,
+    }
+}
+
+fn execute_astrology_event(
+    rt: &mut SimRuntime<'_>,
+    event_id: &str,
+    item_doubling_chance: f64,
+    active_bonus_event: &mut Option<(String, i64)>,
+    rng: &mut Xoshiro256PlusPlus,
+    depth: u8,
+) {
+    if depth >= 8 {
+        return;
+    }
+
+    if let Some(ev) = rt.catalog.astrology_observation_events.get(event_id) {
+        if !rt.cfg.ignore_unlock_requirements
+            && !ev.requirements.is_empty()
+            && !evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                .is_unlocked()
+        {
+            return;
+        }
+        *rt.astrology_events_triggered
+            .entry(ev.id.clone())
+            .or_default() += 1;
+        return;
+    }
+
+    if let Some(ev) = rt.catalog.astrology_item_events.get(event_id) {
+        if !rt.cfg.ignore_unlock_requirements
+            && !ev.requirements.is_empty()
+            && !evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                .is_unlocked()
+        {
+            return;
+        }
+        *rt.astrology_events_triggered
+            .entry(ev.id.clone())
+            .or_default() += 1;
+
+        let astro_lvl = f64::from(
+            rt.working_profile
+                .skill_level("MelvorBase:Astrology")
+                .max(1),
+        );
+        let max_bonus = (astro_lvl * ev.level_scaling_quantity).trunc().max(0.0) as i64;
+        let bonus = next_inclusive_i64(rng, 0, max_bonus);
+        let mut qty = (ev.base_quantity + bonus).max(1) as u64;
+        if roll_chance(rng, item_doubling_chance) {
+            qty *= 2;
+            rt.doubling_procs += 1;
+        }
+        rt.record_byproduct(&ev.item_id, qty);
+        return;
+    }
+
+    if let Some(ev) = rt.catalog.astrology_bonuses_events.get(event_id) {
+        if !rt.cfg.ignore_unlock_requirements
+            && !ev.requirements.is_empty()
+            && !evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                .is_unlocked()
+        {
+            return;
+        }
+        *rt.astrology_events_triggered
+            .entry(ev.id.clone())
+            .or_default() += 1;
+        *active_bonus_event = Some((ev.id.clone(), ev.charges.max(1)));
+        rt.stats_dirty = true;
+        return;
+    }
+
+    if let Some(ev) = rt.catalog.astrology_table_events.get(event_id) {
+        if !rt.cfg.ignore_unlock_requirements
+            && !ev.requirements.is_empty()
+            && !evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                .is_unlocked()
+        {
+            return;
+        }
+        *rt.astrology_events_triggered
+            .entry(ev.id.clone())
+            .or_default() += 1;
+        let child_id = roll_weighted(rng, &ev.events, |e| e.weight).map(|e| e.event_id.clone());
+        if let Some(cid) = child_id {
+            execute_astrology_event(
+                rt,
+                &cid,
+                item_doubling_chance,
+                active_bonus_event,
+                rng,
+                depth + 1,
+            );
+        }
+    }
+}
+
+pub(crate) fn simulate_astrology(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &SkillActionTarget,
+    constellation_id: &str,
+    cfg: &SkillSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> SkillTrialOutcome {
+    let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
+    let Some(constellation) = catalog.astrology_constellations.get(constellation_id) else {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    };
+
+    let state_entry = rt
+        .working_profile
+        .astrology_constellations
+        .entry(constellation.id.clone())
+        .or_default();
+    let mut current_knowledge = state_entry.knowledge.max(0.0);
+    let mut prev_avail_minor = available_minor_nodes(constellation, current_knowledge);
+
+    // Combine GlobalEvents ∪ constellation.Events without duplicates
+    let mut all_event_ids: Vec<String> = Vec::new();
+    for ev_id in catalog
+        .astrology_global_events
+        .iter()
+        .chain(constellation.events.iter())
+    {
+        if !all_event_ids.contains(ev_id) {
+            all_event_ids.push(ev_id.clone());
+        }
+    }
+
+    let mut active_bonus_event: Option<(String, i64)> = None;
+    let mut cache = build_astrology_cache(&rt, constellation, &all_event_ids, None);
+    rt.stats_dirty = false;
+
+    while !rt.should_stop_now() {
+        if rt.stats_dirty {
+            let active_id = active_bonus_event.as_ref().map(|(id, _)| id.as_str());
+            cache = build_astrology_cache(&rt, constellation, &all_event_ids, active_id);
+            rt.stats_dirty = false;
+        }
+
+        if !rt.advance_ticks(cache.interval_ticks) {
+            break;
+        }
+        rt.sub_actions_performed += 1;
+        rt.actions_completed += 1;
+
+        // 1. Accrue Knowledge & check MinorNodeUnlockKnowledge thresholds
+        let k_gain = cache.knowledge_per_study;
+        *rt.astrology_knowledge_gained
+            .entry(constellation.id.clone())
+            .or_default() += k_gain;
+        current_knowledge += k_gain;
+
+        if cfg.progression_mode == ProgressionMode::Dynamic {
+            if let Some(st) = rt
+                .working_profile
+                .astrology_constellations
+                .get_mut(&constellation.id)
+            {
+                st.knowledge = current_knowledge;
+            }
+            let new_avail_minor = available_minor_nodes(constellation, current_knowledge);
+            if new_avail_minor > prev_avail_minor {
+                let elapsed_hours = rt.elapsed_hours();
+                let at_action = rt.actions_completed;
+                for m in (prev_avail_minor + 1)..=new_avail_minor {
+                    rt.milestones.push(LevelMilestone {
+                        kind: MilestoneKind::AstrologyMinorNodeThreshold,
+                        target_id: constellation.id.clone(),
+                        label: format!(
+                            "{} Minor Node Slot #{m} Available",
+                            constellation.display_name
+                        ),
+                        old_value: m - 1,
+                        new_value: m,
+                        elapsed_hours,
+                        at_action,
+                    });
+                }
+                if let (Some(old_maj), Some(new_maj)) = (
+                    prev_avail_minor.checked_div(constellation.minor_nodes_per_major_node),
+                    new_avail_minor.checked_div(constellation.minor_nodes_per_major_node),
+                ) {
+                    for mj in (old_maj + 1)..=new_maj {
+                        rt.milestones.push(LevelMilestone {
+                            kind: MilestoneKind::AstrologyMajorNodeThreshold,
+                            target_id: constellation.id.clone(),
+                            label: format!(
+                                "{} Major Node Slot #{mj} Available",
+                                constellation.display_name
+                            ),
+                            old_value: mj - 1,
+                            new_value: mj,
+                            elapsed_hours,
+                            at_action,
+                        });
+                    }
+                }
+                prev_avail_minor = new_avail_minor;
+            }
+        }
+
+        // 2. Award Astrology XP
+        rt.add_skill_xp("MelvorBase:Astrology", cache.xp_per_study);
+
+        // 3. Consume active bonus event charge from this study action
+        if let Some((_, charges)) = active_bonus_event.as_mut() {
+            *charges -= 1;
+            if *charges <= 0 {
+                active_bonus_event = None;
+                rt.stats_dirty = true;
+            }
+        }
+
+        // 4. Independently roll all GlobalEvents ∪ constellation.Events
+        for ev in &cache.events {
+            if roll_chance(rng, ev.chance) {
+                execute_astrology_event(
+                    &mut rt,
+                    &ev.event_id,
+                    ev.item_doubling_chance,
+                    &mut active_bonus_event,
+                    rng,
+                    0,
+                );
+            }
+        }
+
+        rt.consume_toolbelt_triggers(&["StudyConstellation"], false, rng);
+    }
+
+    if rt.stats_dirty {
+        let active_id = active_bonus_event.as_ref().map(|(id, _)| id.as_str());
+        cache = build_astrology_cache(&rt, constellation, &all_event_ids, active_id);
+    }
+    rt.finish(cache.stats)
+}
