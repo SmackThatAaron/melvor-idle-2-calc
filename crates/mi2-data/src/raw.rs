@@ -183,6 +183,14 @@ pub const KNOWN_COMPONENT_STATS: &[(&str, &str)] = &[
     ("MelvorBase:AstrologyAction", "PercentEventChance"),
     ("MelvorBase:AstrologyAction", "PercentInterval"),
     ("MelvorBase:AstrologyAction", "PercentKnowledge"),
+    (
+        "MelvorBase:AstrologyBonusesEvent",
+        "FlatBonusesEventCharges",
+    ),
+    (
+        "MelvorBase:AstrologyBonusesEvent",
+        "PercentBonusesEventCharges",
+    ),
     ("MelvorBase:BankInventory", "FlatMaxStacks"),
     ("MelvorBase:Character", "AttackDamageNegationChance"),
     ("MelvorBase:Character", "DisableLifesteal"),
@@ -1982,8 +1990,8 @@ pub struct RawAstrologyBonusesEvent {
     pub bonuses: Option<RawModifierBundle>,
     #[serde(default)]
     pub charges: i64,
-    #[serde(default)]
-    pub consumes_on: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub consumes_on: Vec<RawTypedData>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -3074,8 +3082,8 @@ pub struct RawRareBonusesEvent {
     pub bonuses: Option<RawModifierBundle>,
     #[serde(default)]
     pub charges: i64,
-    #[serde(default)]
-    pub consumes_on: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub consumes_on: Vec<RawTypedData>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }

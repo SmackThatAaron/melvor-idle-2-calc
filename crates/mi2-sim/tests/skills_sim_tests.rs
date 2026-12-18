@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use mi2_data::profile::{
-    AgilityTechniqueProgress, AstrologyConstellationState, ConsumableSlotConfig, DepletionMode,
-    HuntingAnimalProgress, PlayerProfile, SkillLoadout,
+    ActiveAstrologyBonusEvent, AgilityTechniqueProgress, AstrologyConstellationState,
+    ConsumableSlotConfig, DepletionMode, HuntingAnimalProgress, PlayerProfile, SkillLoadout,
 };
 use mi2_data::{
     AgilityCourse, AgilityCoursePath, AgilityObstacle, AgilityTechnique, ArtisanRecipe,
@@ -1965,6 +1965,10 @@ fn test_astrology_knowledge_and_events() {
                 combat_effect: Vec::new(),
             }),
             charges: 5,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({ "IsSubAction": false }),
+            }],
             requirements: Vec::new(),
         },
     );
@@ -2033,12 +2037,24 @@ fn test_astrology_knowledge_and_events() {
     );
 
     assert_eq!(out.actions_completed, 100);
-    // Base knowledge = 100 * 15 = 1500; StarAlignment (+50% knowledge for 5 charges) must push strictly > 1500!
+    // Rolled StarAlignment starts inactive (`IsActivated = false`, manual activation per DLL) ->
+    // never silently auto-activates mid-run, so base knowledge = exact 100 * 15 = 1500.0,
+    // while rolled events are recorded in `astrology_bonus_events_rolled`.
     assert!(
-        out.astrology_knowledge_gained["MelvorBase:Terra"] > 1500.0,
-        "Expected StarAlignment bonus event to boost knowledge above 1500, got {}",
+        (out.astrology_knowledge_gained["MelvorBase:Terra"] - 1500.0).abs() < 1e-6,
+        "Expected unactivated rolled bonus events not to auto-activate (exact 1500.0), got {}",
         out.astrology_knowledge_gained["MelvorBase:Terra"]
     );
+    assert!(
+        !out.astrology_bonus_events_rolled.is_empty(),
+        "Expected rolled StarAlignment bonus events to be recorded as outputs"
+    );
+    assert!(
+        out.astrology_bonus_events_rolled
+            .iter()
+            .all(|e| e.event_id == "MelvorBase:StarAlignment" && e.charges == 5)
+    );
+    assert!(out.final_active_astrology_bonus_event.is_none());
     assert_eq!(
         out.final_astrology_available_minor_nodes["MelvorBase:Terra"],
         4
@@ -2123,7 +2139,7 @@ fn test_stop_conditions_potion_depletion_and_mastery_guild_hints() {
         )],
         true,
         vec![TypedData {
-            kind: "MelvorBase:CutTree".to_string(),
+            kind: "MelvorBase:WoodcuttingCutTree".to_string(),
             data: json!({}),
         }],
     );
@@ -2157,8 +2173,8 @@ fn test_stop_conditions_potion_depletion_and_mastery_guild_hints() {
             category: "MelvorBase:Easy".to_string(),
             custom_description: Some("Obtain 50 Oak Logs".to_string()),
             goal: Some(json!({
-                "Type": "MelvorBase:GainItem",
-                "Data": { "Item": "MelvorBase:OakLog", "Quantity": 50 }
+                "Type": "MelvorBase:ActionGainItem",
+                "Data": { "Item": "MelvorBase:OakLog", "MaxProgress": 50 }
             })),
             condition_goal: None,
             has_trigger_goal: false,
@@ -2829,4 +2845,1243 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             course.id
         );
     }
+}
+
+#[test]
+fn test_astrology_bonus_event_activation_charges_and_child_doubling() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "MelvorBase:GoldenStardust".to_string(),
+        make_item("MelvorBase:GoldenStardust", "Golden Stardust", 25),
+    );
+    catalog.astrology_item_events.insert(
+        "MelvorBase:ChildDust".to_string(),
+        AstrologyItemEvent {
+            id: "MelvorBase:ChildDust".to_string(),
+            display_name: "Child Dust".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Item".to_string(),
+            chance: 1.0,
+            item_id: "MelvorBase:GoldenStardust".to_string(),
+            base_quantity: 2,
+            level_scaling_quantity: 0.0,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.astrology_table_events.insert(
+        "MelvorBase:ParentTable".to_string(),
+        AstrologyTableEvent {
+            id: "MelvorBase:ParentTable".to_string(),
+            display_name: "Parent Table".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Table".to_string(),
+            chance: 1.0,
+            requirements: Vec::new(),
+            events: vec![WeightedEventRef {
+                event_id: "MelvorBase:ChildDust".to_string(),
+                weight: 1.0,
+            }],
+        },
+    );
+    catalog.astrology_bonuses_events.insert(
+        "MelvorBase:AuroraLike".to_string(),
+        AstrologyBonusesEvent {
+            id: "MelvorBase:AuroraLike".to_string(),
+            display_name: "Aurora Like".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Bonus".to_string(),
+            chance: 1.0,
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:AstrologyAction",
+                    "PercentKnowledge",
+                    0.50,
+                    "MelvorBase:Astrology",
+                    "Action",
+                )],
+                combat_effect: Vec::new(),
+            }),
+            charges: 5,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": false
+                }),
+            }],
+            requirements: Vec::new(),
+        },
+    );
+    catalog.astrology_bonuses_events.insert(
+        "MelvorBase:BlueMoonLike".to_string(),
+        AstrologyBonusesEvent {
+            id: "MelvorBase:BlueMoonLike".to_string(),
+            display_name: "Blue Moon Like".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Bonus".to_string(),
+            chance: 0.0,
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:AstrologyAction",
+                    "PercentKnowledge",
+                    1.0,
+                    "MelvorBase:Astrology",
+                    "Action",
+                )],
+                combat_effect: Vec::new(),
+            }),
+            charges: 10,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:CharacterAttacked".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                }),
+            }],
+            requirements: Vec::new(),
+        },
+    );
+    // Shop boosts BonusesEventStats.Charges (+100% + 3 => 5 * 2 + 3 = 13) and puts
+    // +100% ItemDoublingChance ONLY on `ParentTable` (NOT on `ChildDust`).
+    let mut table_only_double = comp_mod(
+        "MelvorBase:AstrologyAction",
+        "ItemDoublingChance",
+        1.0,
+        "MelvorBase:Astrology",
+        "Action",
+    );
+    table_only_double.local_context = Some(json!({
+        "Component": { "Entity": "MelvorBase:Astrology", "Component": "Action" },
+        "Event": "MelvorBase:ParentTable"
+    }));
+    catalog.shop_purchases.insert(
+        "MelvorBase:AstroChargeUpgrade".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:AstroChargeUpgrade".to_string(),
+            display_name: "Astro Charge Upgrade".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            provides: ShopProvides {
+                bonuses: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![
+                        comp_mod(
+                            "MelvorBase:AstrologyBonusesEvent",
+                            "PercentBonusesEventCharges",
+                            1.0,
+                            "MelvorBase:Astrology",
+                            "Action",
+                        ),
+                        comp_mod(
+                            "MelvorBase:AstrologyBonusesEvent",
+                            "FlatBonusesEventCharges",
+                            3.0,
+                            "MelvorBase:Astrology",
+                            "Action",
+                        ),
+                        table_only_double,
+                    ],
+                    combat_effect: Vec::new(),
+                }),
+                items: Vec::new(),
+                currencies: Vec::new(),
+            },
+        },
+    );
+    catalog.astrology_constellations.insert(
+        "MelvorBase:Lyra".to_string(),
+        AstrologyConstellation {
+            id: "MelvorBase:Lyra".to_string(),
+            display_name: "Lyra".to_string(),
+            icon: String::new(),
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 20.0,
+            minor_node_unlock_knowledge: vec![1000],
+            minor_nodes: Vec::new(),
+            minor_nodes_per_major_node: 2,
+            major_nodes: Vec::new(),
+            star_nodes: Vec::new(),
+            // ParentTable is in constellation.events; ChildDust is ONLY reachable via ParentTable.
+            events: vec![
+                "MelvorBase:ParentTable".to_string(),
+                "MelvorBase:AuroraLike".to_string(),
+            ],
+            entities: Vec::new(),
+            per_minor_node_bonuses: None,
+            requirements: Vec::new(),
+            secondary_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let target = SkillActionTarget::Astrology {
+        constellation_id: "MelvorBase:Lyra".to_string(),
+    };
+
+    // Case 1: No pre-activated bonus event -> rolled AuroraLike has computed charges = 13,
+    // does NOT auto-activate (knowledge = exact 10 * 20 = 200), and ChildDust is NEVER doubled
+    // by ParentTable's ItemDoublingChance (10 * 2 = 20 GoldenStardust, 0 doubling_procs).
+    let mut profile = PlayerProfile::default();
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AstroChargeUpgrade".to_string(), 1);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(3001);
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(out.actions_completed, 10);
+    assert!((out.astrology_knowledge_gained["MelvorBase:Lyra"] - 200.0).abs() < 1e-6);
+    assert_eq!(out.astrology_bonus_events_rolled.len(), 10);
+    assert!(
+        out.astrology_bonus_events_rolled
+            .iter()
+            .all(|e| e.event_id == "MelvorBase:AuroraLike" && e.charges == 13),
+        "BonusesEventStats.Charges must be max(trunc(5 * (1+1.0) + 3), 1) = 13"
+    );
+    assert!(out.final_active_astrology_bonus_event.is_none());
+    assert_eq!(out.byproducts_produced["MelvorBase:GoldenStardust"], 20);
+    assert_eq!(
+        out.doubling_procs, 0,
+        "Child AstrologyItemEvent must look up its own ItemDoublingChance (0.0), not parent TableEvent's"
+    );
+
+    // Case 2: Pre-activated combat-only BlueMoonLike (CharacterAttacked) is NOT drained by
+    // Astrology studies and is NOT overwritten by rolled AuroraLike events!
+    let mut combat_ev_profile = profile.clone();
+    combat_ev_profile.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+        event_id: "MelvorBase:BlueMoonLike".to_string(),
+        charges_left: 5,
+        is_activated: true,
+    });
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(3002);
+    let combat_out = simulate_skill_trial(
+        &catalog,
+        &combat_ev_profile,
+        &SkillLoadout::default(),
+        &target,
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(
+        combat_out
+            .final_active_astrology_bonus_event
+            .as_ref()
+            .map(|e| (e.event_id.as_str(), e.charges_left)),
+        Some(("MelvorBase:BlueMoonLike", 5)),
+        "Combat-only CharacterAttacked event must NOT lose charges during Astrology studies"
+    );
+
+    // Case 3: Pre-activated AuroraLike (GlobalActionPerformed { IsSubAction: false }) with 4
+    // charges grants +50% knowledge for exactly 4 studies (4 * 30 = 120) then drops off for the
+    // remaining 6 studies (6 * 20 = 120) -> total 240.0 knowledge!
+    let mut aurora_profile = profile.clone();
+    aurora_profile.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+        event_id: "MelvorBase:AuroraLike".to_string(),
+        charges_left: 4,
+        is_activated: true,
+    });
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(3003);
+    let aurora_out = simulate_skill_trial(
+        &catalog,
+        &aurora_profile,
+        &SkillLoadout::default(),
+        &target,
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert!(
+        (aurora_out.astrology_knowledge_gained["MelvorBase:Lyra"] - 240.0).abs() < 1e-6,
+        "Expected 4 buffed studies (120) + 6 unbuffed studies (120) = 240.0, got {}",
+        aurora_out.astrology_knowledge_gained["MelvorBase:Lyra"]
+    );
+    assert!(aurora_out.final_active_astrology_bonus_event.is_none());
+}
+
+#[test]
+fn test_agility_primary_technique_tie_breaking_and_final_obstacle_trigger() {
+    let mut catalog = GameCatalog::default();
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:AgilityPotion".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:AgilityPotion".to_string(),
+            display_name: "Agility Potion".to_string(),
+            skill_id: Some("MelvorBase:Agility".to_string()),
+            fits_type: "MelvorBase:Potion".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let agi_pot = toolbelt_item(
+        "MelvorBase:TestAgiPot",
+        "Test Agility Potion",
+        "MelvorBase:AgilityPotion",
+        Vec::new(),
+        true,
+        vec![TypedData {
+            kind: "MelvorBase:AgilityObstacleAttempted".to_string(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Agility", "Component": "Action" },
+                "MustBeSuccessful": false
+            }),
+        }],
+    );
+    let agi_pot_success_only = toolbelt_item(
+        "MelvorBase:TestAgiPotSuccessOnly",
+        "Success Only Agi Potion",
+        "MelvorBase:AgilityPotion",
+        Vec::new(),
+        true,
+        vec![TypedData {
+            kind: "MelvorBase:AgilityObstacleAttempted".to_string(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Agility", "Component": "Action" },
+                "MustBeSuccessful": true
+            }),
+        }],
+    );
+    catalog.items.insert(agi_pot.id.clone(), agi_pot);
+    catalog
+        .items
+        .insert(agi_pot_success_only.id.clone(), agi_pot_success_only);
+
+    for tid in ["MelvorBase:TechA", "MelvorBase:TechB"] {
+        catalog.agility_techniques.insert(
+            tid.to_string(),
+            AgilityTechnique {
+                id: tid.to_string(),
+                display_name: tid.to_string(),
+                icon: String::new(),
+                level_cap: 50,
+                unlock_requirements: Vec::new(),
+                difficulty_met_bonuses: Vec::new(),
+                training_location: None,
+            },
+        );
+    }
+
+    let make_obs = |id: &str, tech: Option<&str>, diff: f64| AgilityObstacle {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        base_interval: 1000.0,
+        technique: tech.map(ToString::to_string),
+        difficulty: diff,
+        damage: 1.0,
+        is_trap: false,
+        shortcut_costs: None,
+        shortcut_requirements: Vec::new(),
+    };
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsA1".to_string(),
+        make_obs("MelvorBase:ObsA1", Some("MelvorBase:TechA"), 1.0),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsA2".to_string(),
+        make_obs("MelvorBase:ObsA2", Some("MelvorBase:TechA"), 1.0),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsB1".to_string(),
+        make_obs("MelvorBase:ObsB1", Some("MelvorBase:TechB"), 1.0),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsB2".to_string(),
+        make_obs("MelvorBase:ObsB2", Some("MelvorBase:TechB"), 1.0),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsNone1".to_string(),
+        make_obs("MelvorBase:ObsNone1", None, 1.0),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:ObsNone2".to_string(),
+        make_obs("MelvorBase:ObsNone2", None, 1.0),
+    );
+
+    // Path 1: 4 obstacles [ObsA1, ObsB1, ObsA2, ObsB2] -> 2-to-2 tie, TechA encountered FIRST!
+    catalog.agility_course_paths.insert(
+        "MelvorBase:TiePath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:TiePath".to_string(),
+            display_name: "Tie Path".to_string(),
+            obstacles: vec![
+                "MelvorBase:ObsA1".to_string(),
+                "MelvorBase:ObsB1".to_string(),
+                "MelvorBase:ObsA2".to_string(),
+                "MelvorBase:ObsB2".to_string(),
+            ],
+            base_experience: 40.0,
+            base_technique_experience: 100.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    // Path 2: [ObsNone1, ObsA1] -> 1-to-1 tie with None; TechA must NOT be demoted by None!
+    catalog.agility_course_paths.insert(
+        "MelvorBase:NoneTiePath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:NoneTiePath".to_string(),
+            display_name: "None Tie Path".to_string(),
+            obstacles: vec![
+                "MelvorBase:ObsNone1".to_string(),
+                "MelvorBase:ObsA1".to_string(),
+            ],
+            base_experience: 20.0,
+            base_technique_experience: 100.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    // Path 3: [ObsNone1, ObsNone2, ObsA1] -> None strictly wins (2 > 1); TechA gets 25%!
+    catalog.agility_course_paths.insert(
+        "MelvorBase:NoneWinsPath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:NoneWinsPath".to_string(),
+            display_name: "None Wins Path".to_string(),
+            obstacles: vec![
+                "MelvorBase:ObsNone1".to_string(),
+                "MelvorBase:ObsNone2".to_string(),
+                "MelvorBase:ObsA1".to_string(),
+            ],
+            base_experience: 20.0,
+            base_technique_experience: 100.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_courses.insert(
+        "MelvorBase:ParityCourse".to_string(),
+        AgilityCourse {
+            id: "MelvorBase:ParityCourse".to_string(),
+            display_name: "Parity Course".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:Arena".to_string(),
+            paths: vec![
+                "MelvorBase:TiePath".to_string(),
+                "MelvorBase:NoneTiePath".to_string(),
+                "MelvorBase:NoneWinsPath".to_string(),
+            ],
+            entry_cost: None,
+            completion_rewards: None,
+            timed_completion_rewards: Vec::new(),
+            gives_technique_xp: true,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 99);
+    profile.set_agility_technique_level("MelvorBase:TechA", 10);
+    profile.set_agility_technique_level("MelvorBase:TechB", 10);
+
+    // 1. TiePath: 10 clean laps of 4 obstacles -> TechA = 1000 XP (100%), TechB = 250 XP (25%),
+    //    AND AgilityObstacleAttempted fires ONLY (4 - 1) * 10 = 30 times (NOT 40!).
+    let loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new(
+            "MelvorBase:TestAgiPot",
+            DepletionMode::Infinite,
+        )),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4001);
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:ParityCourse".to_string(),
+            path_id: "MelvorBase:TiePath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(out.actions_completed, 10);
+    assert_eq!(out.sub_actions_performed, 40);
+    assert!((out.agility_technique_xp_gained["MelvorBase:TechA"] - 1000.0).abs() < 1e-6);
+    assert!((out.agility_technique_xp_gained["MelvorBase:TechB"] - 250.0).abs() < 1e-6);
+    assert_eq!(
+        out.consumables_consumed["MelvorBase:TestAgiPot"], 30,
+        "Final obstacle calls OnPathCompletion instead of AgilityObstacleAttempted -> 3 attempts/lap * 10 = 30"
+    );
+
+    // 2. NoneTiePath: shortcut ObsNone1 so 100% pass; TechA must receive full 100% (100 XP/lap).
+    let mut sc_profile = profile.clone();
+    sc_profile
+        .agility_shortcuts
+        .insert("MelvorBase:ObsNone1".to_string());
+    sc_profile
+        .agility_shortcuts
+        .insert("MelvorBase:ObsNone2".to_string());
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4002);
+    let none_tie = simulate_skill_trial(
+        &catalog,
+        &sc_profile,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:ParityCourse".to_string(),
+            path_id: "MelvorBase:NoneTiePath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    assert!(
+        (none_tie.agility_technique_xp_gained["MelvorBase:TechA"] - 500.0).abs() < 1e-6,
+        "Untyped None obstacle on tie must NOT demote TechA from primary technique"
+    );
+
+    // 3. NoneWinsPath: 2 untyped > 1 TechA -> None strictly wins, so TechA gets 25% (25 XP/lap).
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(4003);
+    let none_wins = simulate_skill_trial(
+        &catalog,
+        &sc_profile,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:ParityCourse".to_string(),
+            path_id: "MelvorBase:NoneWinsPath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    assert!(
+        (none_wins.agility_technique_xp_gained["MelvorBase:TechA"] - 125.0).abs() < 1e-6,
+        "When None strictly outnumbers every technique, PrimaryTechnique is None so TechA gets 25%"
+    );
+
+    // 4. MustBeSuccessful filter on failed obstacle (ObsNone1 has 60% success without shortcut):
+    //    `TestAgiPotSuccessOnly` must consume strictly fewer charges than `TestAgiPot` on failures.
+    let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(4004);
+    let fail_all = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:ParityCourse".to_string(),
+            path_id: "MelvorBase:NoneTiePath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(20)),
+        &mut rng_a,
+    );
+    let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(4004);
+    let fail_succ_only = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout {
+            potion: Some(ConsumableSlotConfig::new(
+                "MelvorBase:TestAgiPotSuccessOnly",
+                DepletionMode::Infinite,
+            )),
+            ..SkillLoadout::default()
+        },
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:ParityCourse".to_string(),
+            path_id: "MelvorBase:NoneTiePath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(20)),
+        &mut rng_b,
+    );
+    assert!(fail_all.failures > 0);
+    assert_eq!(
+        fail_all.consumables_consumed["MelvorBase:TestAgiPot"],
+        20 + fail_all.failures
+    );
+    assert_eq!(
+        fail_succ_only.consumables_consumed["MelvorBase:TestAgiPotSuccessOnly"],
+        20
+    );
+}
+
+#[test]
+fn test_hunting_incompatible_trap_type_returns_missing_required_input() {
+    let mut catalog = GameCatalog::default();
+    let mut box_trap = make_item("MelvorBase:BoxTrap", "Box Trap", 5);
+    box_trap.capabilities.hunting_trap = Some(HuntingTrapCapability {
+        trap_type: "MelvorBase:Box".to_string(),
+        trap_bonuses: Vec::new(),
+        fail_bonuses: Vec::new(),
+    });
+    catalog.items.insert(box_trap.id.clone(), box_trap);
+    catalog.hunting_locations.insert(
+        "MelvorBase:Woods".to_string(),
+        HuntingLocation {
+            id: "MelvorBase:Woods".to_string(),
+            display_name: "Woods".to_string(),
+            icon: String::new(),
+            base_survey_interval: 1000.0,
+            base_surveying_experience: 0.0,
+            base_insights_chance: 0.0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:Rabbit".to_string(),
+        HuntingAnimal {
+            id: "MelvorBase:Rabbit".to_string(),
+            display_name: "Rabbit".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:Woods".to_string(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: Some("MelvorBase:Snare".to_string()),
+            base_experience: 20.0,
+            log_to_journal: true,
+            base_journal_tracking_experience: 5.0,
+            base_journal_trapping_experience: 10.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: Vec::new(),
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let loadout = SkillLoadout {
+        trap: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:BoxTrap".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(10),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(5001);
+    let out = simulate_skill_trial(
+        &catalog,
+        &PlayerProfile::default(),
+        &loadout,
+        &SkillActionTarget::Hunting {
+            animal_id: "MelvorBase:Rabbit".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    assert_eq!(out.stop_reason, StopReason::MissingRequiredInput);
+    assert_eq!(out.actions_completed, 0);
+    assert_eq!(out.sub_actions_performed, 0);
+    assert!(out.consumables_consumed.is_empty());
+}
+
+#[test]
+fn test_direct_toolbelt_zero_stock_disabled_at_startup_and_hunting_fail_no_xp_trigger() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "MelvorBase:OakLog".to_string(),
+        make_item("MelvorBase:OakLog", "Oak Log", 5),
+    );
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:WoodcuttingUtility".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:WoodcuttingUtility".to_string(),
+            display_name: "Woodcutting Utility".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            fits_type: "MelvorBase:Utility".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let stake = toolbelt_item(
+        "MelvorBase:TestStake",
+        "Test Stake",
+        "MelvorBase:WoodcuttingUtility",
+        vec![comp_mod(
+            "MelvorBase:WoodcuttingAction",
+            "PercentInterval",
+            -0.50,
+            "MelvorBase:Woodcutting",
+            "Action",
+        )],
+        true,
+        vec![TypedData {
+            kind: "MelvorBase:WoodcuttingDamageTree".to_string(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Woodcutting", "Component": "Action" }
+            }),
+        }],
+    );
+    catalog.items.insert(stake.id.clone(), stake);
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:OakTree".to_string(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:OakTree".to_string(),
+            display_name: "Oak Tree".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 20.0,
+            base_interval: 2000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:OakLog".to_string(),
+                quantity: 1,
+            },
+            base_max_health: 2,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let mut loadout = SkillLoadout::default();
+    loadout.toolbelt.insert(
+        "MelvorBase:WoodcuttingUtility".to_string(),
+        "MelvorBase:TestStake".to_string(),
+    );
+    let target = SkillActionTarget::Woodcutting {
+        recipe_id: "MelvorBase:OakTree".to_string(),
+    };
+
+    // 1. Direct toolbelt item with 0 stock + enforce_ingredient_stock -> disabled at startup:
+    //    0 phantom buffed hits (5 trees * 2 hits * 2000ms = 20s) and 0 consumption!
+    let zero_profile = PlayerProfile::default();
+    let mut cfg = default_cfg(StopCondition::Actions(5));
+    cfg.enforce_ingredient_stock = true;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(6001);
+    let out_zero = simulate_skill_trial(&catalog, &zero_profile, &loadout, &target, &cfg, &mut rng);
+    assert_eq!(out_zero.actions_completed, 5);
+    assert!(
+        out_zero.consumables_consumed.is_empty(),
+        "Zero-stock consuming direct toolbelt item must NOT record consumption"
+    );
+    assert!(
+        (out_zero.elapsed_hours - (20.0 / 3600.0)).abs() < 1e-5,
+        "Zero-stock consuming direct toolbelt item must NOT grant 1 phantom buffed hit (got {}s)",
+        out_zero.elapsed_hours * 3600.0
+    );
+
+    // 2. Also honors StopCondition::UntilRequiredDepleted (even when enforce_ingredient_stock is false)
+    let mut cfg_dep = default_cfg(StopCondition::UntilRequiredDepleted);
+    cfg_dep.max_duration_hours = 20.0 / 3600.0;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(6002);
+    let out_dep = simulate_skill_trial(
+        &catalog,
+        &zero_profile,
+        &loadout,
+        &target,
+        &cfg_dep,
+        &mut rng,
+    );
+    assert!(out_dep.consumables_consumed.is_empty());
+    assert_eq!(out_dep.sub_actions_performed, 10);
+
+    // 3. With 3 stock: first 3 hits at 1000ms (3s) + remaining 7 hits at 2000ms (14s) = 17s!
+    let mut stock_profile = PlayerProfile::default();
+    stock_profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:TestStake", 3);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(6003);
+    let out_3 = simulate_skill_trial(&catalog, &stock_profile, &loadout, &target, &cfg, &mut rng);
+    assert_eq!(out_3.consumables_consumed["MelvorBase:TestStake"], 3);
+    assert!(
+        (out_3.elapsed_hours - (17.0 / 3600.0)).abs() < 1e-5,
+        "Expected 3 buffed hits (3s) + 7 unbuffed hits (14s) = 17s, got {}s",
+        out_3.elapsed_hours * 3600.0
+    );
+
+    // 4. Hunting trap failure must NOT fire GainExperience (potion must NOT deplete on failures!)
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:HuntingPotion".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:HuntingPotion".to_string(),
+            display_name: "Hunting Potion".to_string(),
+            skill_id: Some("MelvorBase:Hunting".to_string()),
+            fits_type: "MelvorBase:Potion".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let hunt_pot = toolbelt_item(
+        "MelvorBase:TestHuntPot",
+        "Test Hunt Potion",
+        "MelvorBase:HuntingPotion",
+        Vec::new(),
+        true,
+        vec![TypedData {
+            kind: "MelvorBase:GainExperience".to_string(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Hunting", "Component": "Experience" }
+            }),
+        }],
+    );
+    catalog.items.insert(hunt_pot.id.clone(), hunt_pot);
+    catalog.hunting_locations.insert(
+        "MelvorBase:Woods".to_string(),
+        HuntingLocation {
+            id: "MelvorBase:Woods".to_string(),
+            display_name: "Woods".to_string(),
+            icon: String::new(),
+            base_survey_interval: 1000.0,
+            base_surveying_experience: 0.0,
+            base_insights_chance: 0.0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:Elusive".to_string(),
+        HuntingAnimal {
+            id: "MelvorBase:Elusive".to_string(),
+            display_name: "Elusive".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:Woods".to_string(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: None,
+            base_experience: 50.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 0.0,
+            products: Vec::new(),
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: true,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let hunt_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:TestHuntPot".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(5),
+            enabled: true,
+        }),
+        trapless_enabled: true,
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(6004);
+    let fail_hunt = simulate_skill_trial(
+        &catalog,
+        &PlayerProfile::default(),
+        &hunt_loadout,
+        &SkillActionTarget::Hunting {
+            animal_id: "MelvorBase:Elusive".to_string(),
+        },
+        &default_cfg(StopCondition::DurationHours(0.05)),
+        &mut rng,
+    );
+    assert!(fail_hunt.failures > 0);
+    assert_eq!(fail_hunt.actions_completed, 0);
+    assert!(
+        fail_hunt.consumables_consumed.is_empty(),
+        "Hunting trap failures must NOT fire GainExperience or deplete Hunting potions"
+    );
+}
+
+#[test]
+fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
+    let Some(catalog) = real_catalog() else {
+        return;
+    };
+
+    let mut profile = PlayerProfile::default();
+    for skill_id in catalog.skills.keys() {
+        profile.set_skill_level(skill_id, 50);
+    }
+
+    // 1. Live Herblore potion (`GainExperience`) + catalyst (`SpikemossLeaf` `ActionGainItem { Chance: 0.1 }`)
+    let herb_recipe_id = catalog
+        .herblore_recipes
+        .keys()
+        .next()
+        .expect("Herblore recipe in MelvorBase")
+        .clone();
+    let herb_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:HerblorePotionP1A".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(5),
+            enabled: true,
+        }),
+        extra_consumables: [(
+            "MelvorBase:HerbloreCatalyst".to_string(),
+            ConsumableSlotConfig {
+                item_id: "MelvorBase:SpikemossLeaf".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(100),
+                enabled: true,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7001);
+    let herb_out = simulate_skill_trial(
+        catalog,
+        &profile,
+        &herb_loadout,
+        &SkillActionTarget::Herblore {
+            recipe_id: herb_recipe_id,
+        },
+        &default_cfg(StopCondition::Actions(100)),
+        &mut rng,
+    );
+    assert_eq!(herb_out.actions_completed, 100);
+    assert_eq!(
+        herb_out
+            .consumables_consumed
+            .get("MelvorBase:HerblorePotionP1A")
+            .copied()
+            .unwrap_or(0),
+        5,
+        "Live HerblorePotionP1A (GainExperience) must deplete mid-run"
+    );
+    let catalyst_used = herb_out
+        .consumables_consumed
+        .get("MelvorBase:SpikemossLeaf")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        (1..50).contains(&catalyst_used),
+        "Live SpikemossLeaf (ActionGainItem Chance: 0.1) over 100 bottles expected ~10 consumed, got {catalyst_used}"
+    );
+
+    // 2. Live Hunting potion (`GainExperience` — fires on successful traps only)
+    let hunt_animal = catalog
+        .hunting_animals
+        .values()
+        .find(|a| a.base_experience > 0.0)
+        .expect("Hunting animal in MelvorBase");
+    let mut hunt_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:HuntingPotionP1A".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(4),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    if let Some(trap_type) = &hunt_animal.trap_type
+        && let Some(trap_item) = catalog.items.values().find(|i| {
+            i.capabilities
+                .hunting_trap
+                .as_ref()
+                .is_some_and(|t| &t.trap_type == trap_type)
+        })
+    {
+        hunt_loadout.trap = Some(ConsumableSlotConfig::new(
+            &trap_item.id,
+            DepletionMode::Infinite,
+        ));
+    } else {
+        hunt_loadout.trapless_enabled = true;
+    }
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7002);
+    let hunt_out = simulate_skill_trial(
+        catalog,
+        &profile,
+        &hunt_loadout,
+        &SkillActionTarget::Hunting {
+            animal_id: hunt_animal.id.clone(),
+        },
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(hunt_out.actions_completed, 10);
+    assert_eq!(
+        hunt_out
+            .consumables_consumed
+            .get("MelvorBase:HuntingPotionP1A")
+            .copied()
+            .unwrap_or(0),
+        4,
+        "Live HuntingPotionP1A (GainExperience) must deplete mid-run"
+    );
+
+    // 3. Live Firemaking potion (`FiremakingBurnRecipe`)
+    let fm_recipe_id = catalog
+        .firemaking_recipes
+        .keys()
+        .next()
+        .expect("Firemaking recipe in MelvorBase")
+        .clone();
+    let fm_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:FiremakingPotionP1A".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(6),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7003);
+    let fm_out = simulate_skill_trial(
+        catalog,
+        &profile,
+        &fm_loadout,
+        &SkillActionTarget::Firemaking {
+            recipe_id: fm_recipe_id,
+        },
+        &default_cfg(StopCondition::Actions(15)),
+        &mut rng,
+    );
+    assert_eq!(fm_out.actions_completed, 15);
+    assert_eq!(
+        fm_out
+            .consumables_consumed
+            .get("MelvorBase:FiremakingPotionP1A")
+            .copied()
+            .unwrap_or(0),
+        6,
+        "Live FiremakingPotionP1A (FiremakingBurnRecipe) must deplete mid-run"
+    );
+
+    // 4. Live Astrology potion (`AstrologyConstellationStudied`)
+    let const_id = catalog
+        .astrology_constellations
+        .keys()
+        .next()
+        .expect("Astrology constellation in MelvorBase")
+        .clone();
+    let astro_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:AstrologyPotionP1A".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(7),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7004);
+    let astro_out = simulate_skill_trial(
+        catalog,
+        &profile,
+        &astro_loadout,
+        &SkillActionTarget::Astrology {
+            constellation_id: const_id,
+        },
+        &default_cfg(StopCondition::Actions(20)),
+        &mut rng,
+    );
+    assert_eq!(astro_out.actions_completed, 20);
+    assert_eq!(
+        astro_out
+            .consumables_consumed
+            .get("MelvorBase:AstrologyPotionP1A")
+            .copied()
+            .unwrap_or(0),
+        7,
+        "Live AstrologyPotionP1A (AstrologyConstellationStudied) must deplete mid-run"
+    );
+
+    // 5. Live SmithingPotionP1A `MinRecipeSteps: 2` filter
+    let one_step_smith = catalog
+        .artisan_recipes
+        .values()
+        .find(|r| r.skill_id == "MelvorBase:Smithing" && r.steps == 1);
+    let multi_step_smith = catalog
+        .artisan_recipes
+        .values()
+        .find(|r| r.skill_id == "MelvorBase:Smithing" && r.steps >= 2);
+    let smith_pot_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:SmithingPotionP1A".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(5),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    if let Some(r1) = one_step_smith {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(7006);
+        let s1 = simulate_skill_trial(
+            catalog,
+            &profile,
+            &smith_pot_loadout,
+            &SkillActionTarget::Artisan {
+                skill_id: "MelvorBase:Smithing".to_string(),
+                recipe_id: r1.id.clone(),
+                alternative_reward_mode_id: None,
+            },
+            &default_cfg(StopCondition::Actions(10)),
+            &mut rng,
+        );
+        assert_eq!(
+            s1.consumables_consumed
+                .get("MelvorBase:SmithingPotionP1A")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "SmithingPotionP1A (MinRecipeSteps: 2) must NOT deplete on 1-step recipe {}",
+            r1.id
+        );
+    }
+    if let Some(r2) = multi_step_smith {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(7007);
+        let s2 = simulate_skill_trial(
+            catalog,
+            &profile,
+            &smith_pot_loadout,
+            &SkillActionTarget::Artisan {
+                skill_id: "MelvorBase:Smithing".to_string(),
+                recipe_id: r2.id.clone(),
+                alternative_reward_mode_id: None,
+            },
+            &default_cfg(StopCondition::Actions(10)),
+            &mut rng,
+        );
+        assert_eq!(
+            s2.consumables_consumed
+                .get("MelvorBase:SmithingPotionP1A")
+                .copied()
+                .unwrap_or(0),
+            5,
+            "SmithingPotionP1A (MinRecipeSteps: 2) must deplete on multi-step recipe {}",
+            r2.id
+        );
+    }
+
+    // 6. Live Mastery Guild Hints on `MelvorBase:NormalTree` (verifies MaxProgress Goal + ConditionGoal)
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7008);
+    let wc_hints_out = simulate_skill_trial(
+        catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Woodcutting {
+            recipe_id: "MelvorBase:NormalTree".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(250)),
+        &mut rng,
+    );
+    assert_eq!(wc_hints_out.actions_completed, 250);
+    assert!(
+        !wc_hints_out.mastery_guild_hints.is_empty(),
+        "Expected non-empty mastery_guild_hints on live MelvorBase catalog after 250 NormalTree cuts"
+    );
+    assert!(
+        wc_hints_out
+            .mastery_guild_hints
+            .iter()
+            .any(|h| h.task_id == "MelvorBase:WoodcuttingTask1" && h.target_amount == 200),
+        "Expected live WoodcuttingTask1 (WoodcuttingCutTree MaxProgress=200) in hints: {:?}",
+        wc_hints_out
+            .mastery_guild_hints
+            .iter()
+            .map(|h| &h.task_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        wc_hints_out.mastery_guild_hints.iter().any(|h| {
+            catalog
+                .mastery_guild_tasks
+                .get(&h.task_id)
+                .is_some_and(|t| t.condition_goal.is_some())
+        }),
+        "Expected at least one live ConditionGoal (ItemStatistic WoodcuttingItemGained) hint in: {:?}",
+        wc_hints_out
+            .mastery_guild_hints
+            .iter()
+            .map(|h| &h.task_id)
+            .collect::<Vec<_>>()
+    );
+
+    // 7. Live Herblore `GlobalActionPerformed` IsSubAction: false vs true distinction:
+    //    over 10 bottles (1 Preparing + 1 Heating + 1 Stirring + 10 Bottling = 13 sub-actions),
+    //    `IsSubAction: false` fires 10 times (Bottling only) while `IsSubAction: true` fires 3 times!
+    let mut herb_sub_cat = catalog.clone();
+    herb_sub_cat.items.insert(
+        "MelvorBase:SubOnlyToken".to_string(),
+        toolbelt_item(
+            "MelvorBase:SubOnlyToken",
+            "Sub Only Token",
+            "MelvorBase:HerbloreCatalyst",
+            Vec::new(),
+            true,
+            vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": true
+                }),
+            }],
+        ),
+    );
+    herb_sub_cat.items.insert(
+        "MelvorBase:NonSubOnlyToken".to_string(),
+        toolbelt_item(
+            "MelvorBase:NonSubOnlyToken",
+            "Non-Sub Only Token",
+            "MelvorBase:HerblorePotion",
+            Vec::new(),
+            true,
+            vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": false
+                }),
+            }],
+        ),
+    );
+    let herb_sub_recipe = catalog
+        .herblore_recipes
+        .keys()
+        .next()
+        .expect("Herblore recipe")
+        .clone();
+    let herb_sub_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new(
+            "MelvorBase:NonSubOnlyToken",
+            DepletionMode::Infinite,
+        )),
+        extra_consumables: [(
+            "MelvorBase:HerbloreCatalyst".to_string(),
+            ConsumableSlotConfig::new("MelvorBase:SubOnlyToken", DepletionMode::Infinite),
+        )]
+        .into_iter()
+        .collect(),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7009);
+    let herb_sub_out = simulate_skill_trial(
+        &herb_sub_cat,
+        &profile,
+        &herb_sub_loadout,
+        &SkillActionTarget::Herblore {
+            recipe_id: herb_sub_recipe,
+        },
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(herb_sub_out.actions_completed, 10);
+    assert_eq!(herb_sub_out.sub_actions_performed, 13);
+    assert_eq!(
+        herb_sub_out.consumables_consumed["MelvorBase:SubOnlyToken"], 3,
+        "IsSubAction: true must fire only on Preparing/Heating/Stirring (3 times)"
+    );
+    assert_eq!(
+        herb_sub_out.consumables_consumed["MelvorBase:NonSubOnlyToken"], 10,
+        "IsSubAction: false must fire only on Bottling (10 times)"
+    );
 }

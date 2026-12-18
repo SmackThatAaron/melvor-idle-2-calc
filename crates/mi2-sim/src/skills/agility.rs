@@ -6,7 +6,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
     LevelMilestone, MilestoneKind, ProgressionMode, SimRuntime, SkillActionTarget, SkillSimConfig,
-    SkillTrialOutcome, StopReason, agility_technique_level_from_xp, next_double,
+    SkillTrialOutcome, StopReason, TriggerEvent, agility_technique_level_from_xp, next_double,
     next_inclusive_i64, next_index, roll_chance,
 };
 use crate::stats::{AggregatedStats, TICK_INTERVAL_MS, combine_group_a, ms_to_ticks, ticks_to_ms};
@@ -46,20 +46,40 @@ struct AgilityCache {
     obstacles: Vec<ObstacleCache>,
 }
 
+/// Matches DLL `ActiveAgilityCoursePath.OnDataLoaded()`:
+/// `(from o in Path.Obstacles group o by o.Technique into g orderby g.Count() descending select g).FirstOrDefault()?.Key`
+/// On a count tie, picks the FIRST encountered technique group; untyped (`None`) obstacles do not
+/// demote real techniques unless `None` strictly exceeds every technique group's count.
 fn compute_primary_technique(obstacles: &[&mi2_data::AgilityObstacle]) -> Option<String> {
-    let mut counts: Vec<(Option<&str>, usize)> = Vec::new();
+    let mut tech_counts: Vec<(&str, usize)> = Vec::new();
+    let mut none_count: usize = 0;
     for obs in obstacles {
-        let key = obs.technique.as_deref();
-        if let Some((_, c)) = counts.iter_mut().find(|(k, _)| *k == key) {
-            *c += 1;
-        } else {
-            counts.push((key, 1));
+        match obs.technique.as_deref() {
+            Some(tid) => {
+                if let Some((_, c)) = tech_counts.iter_mut().find(|(k, _)| *k == tid) {
+                    *c += 1;
+                } else {
+                    tech_counts.push((tid, 1));
+                }
+            }
+            None => {
+                none_count += 1;
+            }
         }
     }
-    counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1))
-        .and_then(|(k, _)| k.map(ToString::to_string))
+    let mut best_tech: Option<&str> = None;
+    let mut best_count: usize = 0;
+    for (tid, count) in tech_counts {
+        if count > best_count {
+            best_count = count;
+            best_tech = Some(tid);
+        }
+    }
+    if none_count > best_count {
+        None
+    } else {
+        best_tech.map(ToString::to_string)
+    }
 }
 
 fn build_agility_cache(
@@ -311,8 +331,31 @@ fn add_agility_technique_xp(
                 });
             }
         }
-        rt.stats_dirty = true;
+        rt.mark_stats_dirty();
     }
+}
+
+fn emit_agility_obstacle_attempted(
+    rt: &mut SimRuntime<'_>,
+    course: &mi2_data::AgilityCourse,
+    path: &mi2_data::AgilityCoursePath,
+    obstacle_id: &str,
+    was_successful: bool,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    rt.emit_trigger(
+        &TriggerEvent {
+            kind: "MelvorBase:AgilityObstacleAttempted",
+            global_action_sub: Some(false),
+            course_id: Some(&course.id),
+            path_id: Some(&path.id),
+            obstacle_id: Some(obstacle_id),
+            location_id: Some(&course.location),
+            was_successful: Some(was_successful),
+            ..Default::default()
+        },
+        rng,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,7 +433,7 @@ pub(crate) fn simulate_agility(
 
     rt.init_auto_eat();
     let mut cache = build_agility_cache(&rt, course, path, &obstacles);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     let mut current_obstacle_reward: Option<(usize, String, u64)> = None;
     let mut obs_idx: usize = 0;
@@ -419,9 +462,9 @@ pub(crate) fn simulate_agility(
     };
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_agility_cache(&rt, course, path, &obstacles);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         if need_start_course {
@@ -432,6 +475,7 @@ pub(crate) fn simulate_agility(
                 }
                 if roll_chance(rng, cache.entry_cost_preservation_chance) {
                     rt.preservation_procs += 1;
+                    rt.record_preserved_items(&entry_item_costs);
                 } else {
                     rt.pay_costs(&entry_item_costs, &entry_currency_costs);
                 }
@@ -441,7 +485,7 @@ pub(crate) fn simulate_agility(
             need_start_course = false;
         }
 
-        // Bypass shortcutted obstacles immediately (`StartNextObstacle` in DLL)
+        // Bypass shortcutted obstacles immediately (`StartNextObstacle` -> `OnObstacleCompleted` in DLL)
         let mut completed_via_shortcut = false;
         while obs_idx < cache.obstacles.len() && cache.obstacles[obs_idx].shortcut_created {
             if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
@@ -452,11 +496,14 @@ pub(crate) fn simulate_agility(
                     final_qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(item_id, final_qty);
+                rt.record_byproduct(item_id, final_qty, rng);
                 current_obstacle_reward = None;
             }
-            obs_idx += 1;
-            if obs_idx >= cache.obstacles.len() {
+            if obs_idx + 1 < cache.obstacles.len() {
+                let oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
+                obs_idx += 1;
+            } else {
                 completed_via_shortcut = true;
                 break;
             }
@@ -472,6 +519,8 @@ pub(crate) fn simulate_agility(
             }
             complete_agility_path(
                 &mut rt,
+                course,
+                path,
                 &cache,
                 &timed_rewards,
                 &tech_xp_map,
@@ -493,7 +542,9 @@ pub(crate) fn simulate_agility(
 
         let success_chance = obstacle_success_chance(&rt, &cache.obstacles[obs_idx]);
         if roll_chance(rng, success_chance) {
-            // Collect obstacle reward if placed on this obstacle
+            // Match `ActiveAgilityCoursePath.OnObstacleCompleted(skipped: false)`:
+            // Collect obstacle reward; fire `AgilityObstacleAttempted` ONLY when
+            // `obs_idx < obstacles.len() - 1` (final obstacle calls `OnPathCompletion` instead).
             if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
                 && r_idx == obs_idx
             {
@@ -502,18 +553,17 @@ pub(crate) fn simulate_agility(
                     final_qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(item_id, final_qty);
+                rt.record_byproduct(item_id, final_qty, rng);
                 current_obstacle_reward = None;
             }
 
-            rt.consume_toolbelt_triggers(&["ObstacleAttempted"], false, rng);
-
-            // Advance obstacle (+ optional SkipObstacleChance)
             if obs_idx + 1 < cache.obstacles.len() {
+                let oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
                 obs_idx += 1;
                 let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
                 if roll_chance(rng, skip_chance) {
-                    // Collect reward on skipped obstacle
+                    // Recursive `OnObstacleCompleted(skipped: true)`
                     if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
                         && r_idx == obs_idx
                     {
@@ -522,18 +572,28 @@ pub(crate) fn simulate_agility(
                             final_qty *= 2;
                             rt.doubling_procs += 1;
                         }
-                        rt.record_byproduct(item_id, final_qty);
+                        rt.record_byproduct(item_id, final_qty, rng);
                         current_obstacle_reward = None;
                     }
-                    obs_idx += 1;
+                    if obs_idx + 1 < cache.obstacles.len() {
+                        let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                        emit_agility_obstacle_attempted(
+                            &mut rt, course, path, &skip_oid, true, rng,
+                        );
+                        obs_idx += 1;
+                    } else {
+                        obs_idx = cache.obstacles.len();
+                    }
                 }
             } else {
-                obs_idx += 1;
+                obs_idx = cache.obstacles.len();
             }
 
             if obs_idx >= cache.obstacles.len() {
                 complete_agility_path(
                     &mut rt,
+                    course,
+                    path,
                     &cache,
                     &timed_rewards,
                     &tech_xp_map,
@@ -559,7 +619,8 @@ pub(crate) fn simulate_agility(
                 }
             }
             let repeat_failed = roll_chance(rng, obs_c.repeat_failed_chance);
-            rt.consume_toolbelt_triggers(&["ObstacleAttempted"], true, rng);
+            let fail_oid = obs_c.obstacle_id.clone();
+            emit_agility_obstacle_attempted(&mut rt, course, path, &fail_oid, false, rng);
 
             if !repeat_failed {
                 need_start_course = true;
@@ -567,7 +628,7 @@ pub(crate) fn simulate_agility(
         }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_agility_cache(&rt, course, path, &obstacles);
     }
     let final_stats = cache
@@ -578,8 +639,11 @@ pub(crate) fn simulate_agility(
     rt.finish(final_stats)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_agility_path(
     rt: &mut SimRuntime<'_>,
+    course: &mi2_data::AgilityCourse,
+    path: &mi2_data::AgilityCoursePath,
     cache: &AgilityCache,
     timed_rewards: &[mi2_data::TimedCompletionReward],
     tech_xp_map: &BTreeMap<String, f64>,
@@ -588,14 +652,15 @@ fn complete_agility_path(
     rng: &mut Xoshiro256PlusPlus,
 ) {
     rt.actions_completed += 1;
+    rt.successful_actions += 1;
 
     *current_obstacle_reward = roll_new_obstacle_reward(cache, rng);
 
     for (item_id, qty) in &cache.item_rewards {
-        rt.record_primary_item(item_id, *qty);
+        rt.record_primary_item(item_id, *qty, rng);
     }
     for (curr_id, qty) in &cache.currency_rewards {
-        rt.record_currency_gained(curr_id, *qty);
+        rt.record_currency_gained(curr_id, *qty, rng);
     }
 
     // Fastest qualifying timed completion reward bracket (`docs/formula-spec.md` §6.2)
@@ -606,14 +671,24 @@ fn complete_agility_path(
         }
         if roll_chance(rng, tier.chance) {
             for item in &tier.items {
-                rt.record_byproduct(&item.item_id, item.quantity.max(1) as u64);
+                rt.record_byproduct(&item.item_id, item.quantity.max(1) as u64, rng);
             }
         }
         break;
     }
 
-    rt.add_skill_xp("MelvorBase:Agility", cache.xp_per_course);
+    rt.add_skill_xp("MelvorBase:Agility", cache.xp_per_course, rng);
     for (tid, &xp) in tech_xp_map {
         add_agility_technique_xp(rt, tid, xp, cache);
     }
+    rt.emit_trigger(
+        &TriggerEvent {
+            kind: "MelvorBase:AgilityCourseCompleted",
+            course_id: Some(&course.id),
+            path_id: Some(&path.id),
+            location_id: Some(&course.location),
+            ..Default::default()
+        },
+        rng,
+    );
 }

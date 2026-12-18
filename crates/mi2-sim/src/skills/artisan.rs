@@ -4,8 +4,8 @@ use mi2_data::requirements::{RequirementKind, evaluate_requirements};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, next_double,
-    next_inclusive_i64, roll_chance, roll_weighted,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
+    next_double, next_inclusive_i64, roll_chance, roll_weighted,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_b, combine_group_c,
@@ -138,7 +138,7 @@ fn apply_sacrificial_anvil_rewards(
             }
         } else if let Some(drop) = roll_weighted(rng, &mode.collectables, |c| c.weight) {
             let qty = next_inclusive_i64(rng, drop.min_quantity, drop.max_quantity).max(1) as u64;
-            rt.record_byproduct(&drop.item_id, qty);
+            rt.record_byproduct(&drop.item_id, qty, rng);
         }
     }
 
@@ -153,13 +153,13 @@ fn apply_sacrificial_anvil_rewards(
                 let gain = ((qty as f64) * (item.sells_for.quantity.max(0) as f64) * sale_mult)
                     .trunc()
                     .max(0.0) as u64;
-                rt.record_currency_gained(&item.sells_for.currency_id, gain);
+                rt.record_currency_gained(&item.sells_for.currency_id, gain, rng);
             }
         }
     }
 
     let skill_id = rt.skill_id.clone();
-    rt.add_skill_xp(&skill_id, cache.xp_per_craft * xp_mult);
+    rt.add_skill_xp(&skill_id, cache.xp_per_craft * xp_mult, rng);
 }
 
 fn apply_astral_offerings_rewards(
@@ -167,6 +167,7 @@ fn apply_astral_offerings_rewards(
     recipe: &mi2_data::ArtisanRecipe,
     cache: &ArtisanCache,
     rt: &mut SimRuntime<'_>,
+    rng: &mut Xoshiro256PlusPlus,
 ) {
     let req_level = recipe
         .requirements
@@ -181,11 +182,11 @@ fn apply_astral_offerings_rewards(
 
     for reward in &mode.rewards {
         if req_level >= reward.min_level && req_level <= reward.max_level {
-            rt.record_byproduct(&reward.item_id, reward.quantity.max(1) as u64);
+            rt.record_byproduct(&reward.item_id, reward.quantity.max(1) as u64, rng);
         }
     }
     let skill_id = rt.skill_id.clone();
-    rt.add_skill_xp(&skill_id, cache.xp_per_craft);
+    rt.add_skill_xp(&skill_id, cache.xp_per_craft, rng);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,14 +233,14 @@ pub(crate) fn simulate_artisan(
         });
 
     let mut cache = build_artisan_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
     let mut health = cache.steps;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             let old_steps = cache.steps;
             cache = build_artisan_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
             if cache.steps != old_steps {
                 health = health.min(cache.steps).max(1);
             }
@@ -255,19 +256,50 @@ pub(crate) fn simulate_artisan(
         }
         rt.sub_actions_performed += 1;
 
-        let dmg = if health > 1 && roll_chance(rng, cache.skip_step_chance) {
+        let skipped_step = health > 1 && roll_chance(rng, cache.skip_step_chance);
+        let dmg = if skipped_step {
+            rt.artisan_steps_skipped += 1;
             2
         } else {
             1
         };
         health = (health - dmg).max(0);
 
+        // `ArtisanPerformStep` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every step
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:ArtisanPerformStep",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: recipe.category.as_deref(),
+                subcategory_id: recipe.subcategory.as_deref(),
+                recipe_steps: Some(cache.steps),
+                ..Default::default()
+            },
+            rng,
+        );
+        if skipped_step {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ArtisanSkipStep",
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    recipe_steps: Some(cache.steps),
+                    ..Default::default()
+                },
+                rng,
+            );
+        }
+
         if health == 0 {
             health = cache.steps;
             rt.actions_completed += 1;
+            rt.successful_actions += 1;
 
             if roll_chance(rng, cache.preservation_chance) {
                 rt.preservation_procs += 1;
+                rt.record_preserved_items(&cache.item_costs);
             } else {
                 rt.pay_costs(&cache.item_costs, &cache.currency_costs);
             }
@@ -277,7 +309,7 @@ pub(crate) fn simulate_artisan(
             } else if let Some(mode) = astral_mode
                 && roll_chance(rng, 1.0 - 0.99_f64.powi(recipe.steps.max(1) as i32))
             {
-                apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt);
+                apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt, rng);
             } else {
                 for prod in &cache.products {
                     if next_double(rng) <= prod.chance {
@@ -286,19 +318,27 @@ pub(crate) fn simulate_artisan(
                             qty *= 2;
                             rt.doubling_procs += 1;
                         }
-                        rt.record_primary_item(&prod.item_id, qty);
+                        rt.record_primary_item(&prod.item_id, qty, rng);
                     }
                 }
-                rt.add_skill_xp(skill_id, cache.xp_per_craft);
+                rt.add_skill_xp(skill_id, cache.xp_per_craft, rng);
             }
 
-            rt.consume_toolbelt_triggers(&["CreateRecipe", "PerformStep"], false, rng);
-        } else {
-            rt.consume_toolbelt_triggers(&["PerformStep"], true, rng);
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ArtisanCreateRecipe",
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    was_successful: Some(true),
+                    ..Default::default()
+                },
+                rng,
+            );
         }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_artisan_cache(&rt, recipe);
     }
     rt.finish(cache.stats)
@@ -401,12 +441,12 @@ pub(crate) fn simulate_cooking(
     };
 
     let mut cache = build_cooking_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_cooking_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -425,11 +465,13 @@ pub(crate) fn simulate_cooking(
             || (!success && roll_chance(rng, cache.preservation_on_fail_chance));
         if preserved {
             rt.preservation_procs += 1;
+            rt.record_preserved_items(&cache.item_costs);
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }
 
         if success {
+            rt.successful_actions += 1;
             // Cumulative roll breaking on first match (`CookingActionComponent.AddPrimaryProductReward`)
             let r = next_double(rng);
             let mut acc = 0.0;
@@ -441,19 +483,30 @@ pub(crate) fn simulate_cooking(
                         qty *= 2;
                         rt.doubling_procs += 1;
                     }
-                    rt.record_primary_item(&prod.item_id, qty);
+                    rt.record_primary_item(&prod.item_id, qty, rng);
                     break;
                 }
             }
-            rt.add_skill_xp("MelvorBase:Cooking", cache.xp_per_success);
+            rt.add_skill_xp("MelvorBase:Cooking", cache.xp_per_success, rng);
         } else {
             rt.failures += 1;
         }
 
-        rt.consume_toolbelt_triggers(&["CreateRecipe", "CookRecipe"], false, rng);
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:CookRecipe",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: recipe.category.as_deref(),
+                subcategory_id: recipe.subcategory.as_deref(),
+                was_successful: Some(success),
+                ..Default::default()
+            },
+            rng,
+        );
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_cooking_cache(&rt, recipe);
     }
     rt.finish(cache.stats)
@@ -583,15 +636,15 @@ pub(crate) fn simulate_herblore(
     };
 
     let mut cache = build_herblore_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     let mut phase = HerblorePhase::Preparing;
     let mut bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_herblore_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -613,22 +666,54 @@ pub(crate) fn simulate_herblore(
 
         match phase {
             HerblorePhase::Preparing => {
-                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(true),
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        ..Default::default()
+                    },
+                    rng,
+                );
                 phase = HerblorePhase::Heating;
             }
             HerblorePhase::Heating => {
-                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(true),
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        ..Default::default()
+                    },
+                    rng,
+                );
                 phase = HerblorePhase::Stirring;
             }
             HerblorePhase::Stirring => {
-                rt.consume_toolbelt_triggers(&["BrewPotion"], true, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(true),
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        ..Default::default()
+                    },
+                    rng,
+                );
                 phase = HerblorePhase::Bottling;
                 bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
             }
             HerblorePhase::Bottling => {
                 rt.actions_completed += 1;
+                rt.successful_actions += 1;
                 if roll_chance(rng, cache.preservation_chance) {
                     rt.preservation_procs += 1;
+                    rt.record_preserved_items(&cache.item_costs);
                 } else {
                     rt.pay_costs(&cache.item_costs, &cache.currency_costs);
                 }
@@ -644,12 +729,22 @@ pub(crate) fn simulate_herblore(
                             qty *= 2;
                             rt.doubling_procs += 1;
                         }
-                        rt.record_primary_item(&prod.item_id, qty);
+                        rt.record_primary_item(&prod.item_id, qty, rng);
                         break;
                     }
                 }
-                rt.add_skill_xp("MelvorBase:Herblore", cache.xp_per_bottle);
-                rt.consume_toolbelt_triggers(&["BrewPotion", "CreateRecipe"], false, rng);
+                rt.add_skill_xp("MelvorBase:Herblore", cache.xp_per_bottle, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(false),
+                        recipe_id: Some(&recipe.id),
+                        category_id: recipe.category.as_deref(),
+                        subcategory_id: recipe.subcategory.as_deref(),
+                        ..Default::default()
+                    },
+                    rng,
+                );
 
                 bottles_remaining = bottles_remaining.saturating_sub(1);
                 if bottles_remaining == 0 {
@@ -660,7 +755,7 @@ pub(crate) fn simulate_herblore(
         }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_herblore_cache(&rt, recipe);
     }
     rt.finish(cache.stats)
@@ -777,12 +872,12 @@ pub(crate) fn simulate_firemaking(
     };
 
     let mut cache = build_firemaking_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_firemaking_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -795,9 +890,11 @@ pub(crate) fn simulate_firemaking(
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
+        rt.successful_actions += 1;
 
         if roll_chance(rng, cache.preservation_chance) {
             rt.preservation_procs += 1;
+            rt.record_preserved_items(&cache.item_costs);
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }
@@ -810,7 +907,7 @@ pub(crate) fn simulate_firemaking(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(&prod.item_id, qty);
+                rt.record_byproduct(&prod.item_id, qty, rng);
             }
         }
 
@@ -821,10 +918,10 @@ pub(crate) fn simulate_firemaking(
                 amt *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_currency_gained(curr_id, amt);
+            rt.record_currency_gained(curr_id, amt, rng);
         }
 
-        rt.add_skill_xp("MelvorBase:Firemaking", cache.xp_per_burn);
+        rt.add_skill_xp("MelvorBase:Firemaking", cache.xp_per_burn, rng);
 
         // Firemaking events (`docs/formula-spec.md` §5.7)
         for ev in catalog.firemaking_events.values() {
@@ -845,14 +942,25 @@ pub(crate) fn simulate_firemaking(
                 let qty = ((reward.quantity as f64) * (cache.wait_time_ms / 1000.0))
                     .trunc()
                     .max(1.0) as u64;
-                rt.record_byproduct(&reward.item_id, qty);
+                rt.record_byproduct(&reward.item_id, qty, rng);
             }
         }
 
-        rt.consume_toolbelt_triggers(&["BurnLog", "CreateRecipe"], false, rng);
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:FiremakingBurnRecipe",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: recipe.category.as_deref(),
+                subcategory_id: recipe.subcategory.as_deref(),
+                was_successful: Some(true),
+                ..Default::default()
+            },
+            rng,
+        );
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_firemaking_cache(&rt, recipe);
     }
     rt.finish(cache.stats)

@@ -5,8 +5,8 @@ use mi2_data::profile::{PlayerProfile, SkillLoadout};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, next_double,
-    next_double_range, next_inclusive_i64, roll_chance, roll_weighted,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
+    next_double, next_double_range, next_inclusive_i64, roll_chance, roll_weighted,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
@@ -164,15 +164,15 @@ pub(crate) fn simulate_woodcutting(
 
     let mut active_overgrowth: BTreeMap<String, u32> = BTreeMap::new();
     let mut cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     let mut tree_hp = cache.max_health;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             let old_max = cache.max_health;
             cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
             if cache.max_health != old_max {
                 tree_hp = tree_hp.min(cache.max_health).max(1);
             }
@@ -191,21 +191,26 @@ pub(crate) fn simulate_woodcutting(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(&drop.item_id, qty);
+                rt.record_byproduct(&drop.item_id, qty, rng);
             }
         }
 
         // Damage to tree health (`docs/formula-spec.md` §5.2)
         let mut dmg = 1_i64;
+        let mut is_instant = false;
+        let mut is_double_damage = false;
         if tree_hp > 1 {
             if roll_chance(rng, cache.instant_cut_chance) {
                 dmg = tree_hp;
+                is_instant = true;
             } else {
                 if roll_chance(rng, cache.weak_spot_chance) {
                     dmg = 3 + ((0.1 * (cache.max_health as f64)).trunc() as i64);
                 }
                 if roll_chance(rng, cache.double_damage_chance) {
                     dmg *= 2;
+                    is_double_damage = true;
+                    rt.woodcutting_double_damage_procs += 1;
                 }
             }
         }
@@ -216,15 +221,34 @@ pub(crate) fn simulate_woodcutting(
             if roll_chance(rng, *app_chance) {
                 let entry = active_overgrowth.entry(eff_id.clone()).or_insert(0);
                 if *entry == 0 {
-                    rt.stats_dirty = true;
+                    rt.mark_stats_dirty();
                 }
                 *entry += 1;
             }
         }
 
+        // `TreeDamaged` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every hit
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:WoodcuttingDamageTree",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: recipe.category.as_deref(),
+                subcategory_id: recipe.subcategory.as_deref(),
+                damage: Some(dmg),
+                double_damage: Some(is_double_damage),
+                ..Default::default()
+            },
+            rng,
+        );
+
         let cut = tree_hp == 0;
         if cut {
             rt.actions_completed += 1;
+            rt.successful_actions += 1;
+            if is_instant {
+                rt.woodcutting_instant_cuts += 1;
+            }
 
             for drop in &cache.on_cut_items {
                 if drop.quantity > 0 && roll_chance(rng, drop.chance) {
@@ -233,7 +257,7 @@ pub(crate) fn simulate_woodcutting(
                         qty *= 2;
                         rt.doubling_procs += 1;
                     }
-                    rt.record_byproduct(&drop.item_id, qty);
+                    rt.record_byproduct(&drop.item_id, qty, rng);
                 }
             }
 
@@ -242,8 +266,8 @@ pub(crate) fn simulate_woodcutting(
                 qty *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_primary_item(&recipe.product.item_id, qty);
-            rt.add_skill_xp("MelvorBase:Woodcutting", cache.xp_per_cut);
+            rt.record_primary_item(&recipe.product.item_id, qty, rng);
+            rt.add_skill_xp("MelvorBase:Woodcutting", cache.xp_per_cut, rng);
 
             // Decrement overgrowth stacks on cut (`WoodcuttingTree.OnCut`)
             let mut expired = Vec::new();
@@ -257,23 +281,33 @@ pub(crate) fn simulate_woodcutting(
                 for id in expired {
                     active_overgrowth.remove(&id);
                 }
-                rt.stats_dirty = true;
+                rt.mark_stats_dirty();
             }
 
-            // Refresh stats if overgrowth expired or level changed before resetting tree HP
-            if rt.stats_dirty {
+            rt.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:WoodcuttingCutTree",
+                    recipe_id: Some(&recipe.id),
+                    category_id: recipe.category.as_deref(),
+                    subcategory_id: recipe.subcategory.as_deref(),
+                    damage: Some(dmg),
+                    double_damage: Some(is_double_damage),
+                    instant: Some(is_instant),
+                    ..Default::default()
+                },
+                rng,
+            );
+
+            // Refresh stats if overgrowth expired, potion depleted, or level changed before resetting tree HP
+            if rt.is_stats_dirty() {
                 cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
-                rt.stats_dirty = false;
+                rt.clear_stats_dirty();
             }
             tree_hp = cache.max_health;
-
-            rt.consume_toolbelt_triggers(&["CutTree", "DamageTree"], false, rng);
-        } else {
-            rt.consume_toolbelt_triggers(&["DamageTree"], true, rng);
         }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
     }
     rt.finish(cache.stats)
@@ -401,13 +435,13 @@ pub(crate) fn simulate_mining(
     };
 
     let mut cache = build_mining_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
     let mut progress = cache.min_prospecting;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_mining_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
             if progress < cache.min_prospecting {
                 progress = cache.min_prospecting;
             }
@@ -426,7 +460,7 @@ pub(crate) fn simulate_mining(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(&drop.item_id, qty);
+                rt.record_byproduct(&drop.item_id, qty, rng);
             }
         }
         for stone in &cache.stone_items {
@@ -437,7 +471,7 @@ pub(crate) fn simulate_mining(
                 } else {
                     1
                 };
-                rt.record_byproduct(stone, qty);
+                rt.record_byproduct(stone, qty, rng);
             }
         }
         for essence in &cache.essence_items {
@@ -448,27 +482,31 @@ pub(crate) fn simulate_mining(
                 } else {
                     1
                 };
-                rt.record_byproduct(essence, qty);
+                rt.record_byproduct(essence, qty, rng);
             }
         }
 
         // 2. Rock break check with prospecting pity-progress (`docs/formula-spec.md` §5.3)
-        let broke = if roll_chance(rng, cache.rock_break_chance) {
+        let (broke, was_early) = if roll_chance(rng, cache.rock_break_chance) {
             progress = cache.min_prospecting;
-            true
+            (true, true)
         } else {
             progress += cache.rock_break_chance;
             if progress >= 0.9999 {
                 progress = cache.min_prospecting;
-                true
+                (true, false)
             } else {
-                false
+                (false, false)
             }
         };
 
         // 3. On rock break
         if broke {
             rt.actions_completed += 1;
+            rt.successful_actions += 1;
+            if was_early {
+                rt.mining_early_breaks += 1;
+            }
             let mut qty = cache.product_qty;
             if roll_chance(rng, cache.additional_qty_chance) {
                 qty += 1;
@@ -482,8 +520,8 @@ pub(crate) fn simulate_mining(
                 qty *= 3;
                 xp_mult = 2.0;
             }
-            rt.record_primary_item(&recipe.product.item_id, qty);
-            rt.add_skill_xp("MelvorBase:Mining", cache.xp_per_break * xp_mult);
+            rt.record_primary_item(&recipe.product.item_id, qty, rng);
+            rt.add_skill_xp("MelvorBase:Mining", cache.xp_per_break * xp_mult, rng);
 
             if let Some(bar_id) = &recipe.bar_item
                 && roll_chance(rng, cache.bar_chance)
@@ -494,15 +532,26 @@ pub(crate) fn simulate_mining(
                 } else {
                     1
                 };
-                rt.record_byproduct(bar_id, bar_qty);
+                rt.record_byproduct(bar_id, bar_qty, rng);
             }
-            rt.consume_toolbelt_triggers(&["MineRock"], false, rng);
-        } else {
-            rt.consume_toolbelt_triggers(&["MineRock"], true, rng);
         }
+
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:MiningMineRock",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: recipe.category.as_deref(),
+                subcategory_id: recipe.subcategory.as_deref(),
+                was_broken: Some(broke),
+                was_early: Some(was_early),
+                ..Default::default()
+            },
+            rng,
+        );
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_mining_cache(&rt, recipe);
     }
     rt.finish(cache.stats)
@@ -621,7 +670,7 @@ fn roll_special_item_pass(
                 qty *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_byproduct(&sp.item_id, qty);
+            rt.record_byproduct(&sp.item_id, qty, rng);
             return true;
         }
     }
@@ -647,12 +696,12 @@ pub(crate) fn simulate_fishing(
     };
 
     let mut cache = build_fishing_cache(&rt, recipe);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_fishing_cache(&rt, recipe);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         let interval_ms = next_double_range(rng, cache.min_interval_ms, cache.max_interval_ms);
@@ -661,6 +710,10 @@ pub(crate) fn simulate_fishing(
         }
         rt.sub_actions_performed += 1;
         rt.actions_completed += 1;
+        rt.successful_actions += 1;
+
+        let mut obtained_item_id: Option<String> = None;
+        let mut caught_junk = false;
 
         // 1. Optional priority product roll
         let mut caught_priority = false;
@@ -675,7 +728,8 @@ pub(crate) fn simulate_fishing(
                 qty *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_primary_item(&prod.item_id, qty);
+            rt.record_primary_item(&prod.item_id, qty, rng);
+            obtained_item_id = Some(prod.item_id.clone());
             caught_priority = true;
         }
 
@@ -684,7 +738,9 @@ pub(crate) fn simulate_fishing(
             let is_junk =
                 !roll_chance(rng, cache.fish_chance) && !roll_chance(rng, cache.junk_reroll_chance);
             if is_junk {
+                caught_junk = true;
                 if let Some(junk_id) = &recipe.junk_item {
+                    obtained_item_id = Some(junk_id.clone());
                     let qty = 1_u64
                         + if roll_chance(rng, cache.doubling_chance) {
                             rt.doubling_procs += 1;
@@ -700,9 +756,9 @@ pub(crate) fn simulate_fishing(
                             * cache.junk_to_gp)
                             .trunc()
                             .max(0.0) as u64;
-                        rt.record_currency_gained(&item.sells_for.currency_id, gain);
+                        rt.record_currency_gained(&item.sells_for.currency_id, gain, rng);
                     } else {
-                        rt.record_byproduct(junk_id, qty);
+                        rt.record_byproduct(junk_id, qty, rng);
                     }
                 }
             } else if let Some(prod) = roll_weighted(rng, &recipe.random_products, |p| p.weight) {
@@ -712,7 +768,8 @@ pub(crate) fn simulate_fishing(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_primary_item(&prod.item_id, qty);
+                rt.record_primary_item(&prod.item_id, qty, rng);
+                obtained_item_id = Some(prod.item_id.clone());
             }
         }
 
@@ -724,7 +781,7 @@ pub(crate) fn simulate_fishing(
         }
 
         // 4. XP always awarded per catch (even on junk)
-        rt.add_skill_xp("MelvorBase:Fishing", cache.xp_per_catch);
+        rt.add_skill_xp("MelvorBase:Fishing", cache.xp_per_catch, rng);
 
         // 5. FishingBait consumption (`FishingBaitComponent`): optional buff, drops off cleanly on 0 stock
         let active_bait_id = rt
@@ -745,16 +802,28 @@ pub(crate) fn simulate_fishing(
                             b.enabled = false;
                             b.quantity_override = Some(0);
                         }
-                        rt.stats_dirty = true;
+                        rt.mark_stats_dirty();
                     }
                 }
             }
         }
 
-        rt.consume_toolbelt_triggers(&["FishRecipe"], false, rng);
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:FishingFishRecipe",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                location_id: Some(&recipe.location),
+                subcategory_id: recipe.subcategory.as_deref(),
+                product_id: obtained_item_id.as_deref(),
+                is_junk: Some(caught_junk),
+                ..Default::default()
+            },
+            rng,
+        );
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_fishing_cache(&rt, recipe);
     }
     rt.finish(cache.stats)

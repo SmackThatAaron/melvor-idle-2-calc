@@ -114,6 +114,15 @@ pub struct AstrologyConstellationState {
     pub unlocked_major_nodes: BTreeSet<String>,
 }
 
+/// Optional pre-activated (or pending) Astrology bonus event stored on the profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAstrologyBonusEvent {
+    pub event_id: String,
+    pub charges_left: i64,
+    #[serde(default)]
+    pub is_activated: bool,
+}
+
 /// Player's owned equipment/toolbelt pool, bank & consumable quantities, and currency balances.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedPool {
@@ -584,6 +593,9 @@ pub struct PlayerProfile {
     /// Per-constellation Astrology state.
     #[serde(default)]
     pub astrology_constellations: HashMap<String, AstrologyConstellationState>,
+    /// Optional active/pending Astrology bonus event (`ActiveBonusesEvent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
     /// Unlocked Farming plot IDs (mirrored with `farming.unlocked_plots`).
     #[serde(default)]
     pub unlocked_farming_plots: BTreeSet<String>,
@@ -669,6 +681,7 @@ impl Default for PlayerProfile {
             active_agility_course: None,
             active_agility_path: None,
             astrology_constellations: HashMap::new(),
+            active_astrology_bonus_event: None,
             unlocked_farming_plots: BTreeSet::new(),
             unlocked_ranching_lands: BTreeSet::new(),
             unlocked_ranching_enclosures: HashMap::new(),

@@ -7,7 +7,9 @@ pub mod thieving;
 
 use std::collections::BTreeMap;
 
-use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig};
+use mi2_data::profile::{
+    ActiveAstrologyBonusEvent, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+};
 use mi2_data::{CostBundle, GameCatalog, TypedData};
 use rand_core::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -222,6 +224,18 @@ pub struct LevelMilestone {
     pub at_action: u64,
 }
 
+/// Recorded `AstrologyBonusesEvent` rolled during Astrology study.
+/// Per DLL (`ActiveBonusesEvent`), rolled bonus events start inactive (`IsActivated = false`)
+/// and are never silently auto-activated mid-run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolledAstrologyBonusEvent {
+    pub event_id: String,
+    /// Modified charge count computed via `BonusesEventStats.Charges`.
+    pub charges: i64,
+    pub elapsed_hours: f64,
+    pub at_action: u64,
+}
+
 /// Informational hint emitted when simulated output/action counts cross a Mastery Guild task target.
 /// Never auto-claims tasks or mutates active modifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +310,12 @@ pub struct SkillTrialOutcome {
     pub final_astrology_available_minor_nodes: BTreeMap<String, u32>,
     /// Astrology event trigger counts by event ID.
     pub astrology_events_triggered: BTreeMap<String, u64>,
+    /// `AstrologyBonusesEvent`s rolled during study with computed `BonusesEventStats.Charges`
+    /// (recorded as inactive outputs; never auto-activated mid-run).
+    pub astrology_bonus_events_rolled: Vec<RolledAstrologyBonusEvent>,
+    /// Remaining state of a pre-activated `ActiveAstrologyBonusEvent` at trial end (if still active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
     /// Progression milestones crossed during `ProgressionMode::Dynamic`.
     pub milestones: Vec<LevelMilestone>,
     /// Informational Mastery Guild task hints crossed during the trial.
@@ -509,6 +529,41 @@ pub(crate) fn roll_weighted<'a, T>(
     last_positive
 }
 
+// ==================== Trigger Events (DLL Parity) ====================
+
+/// Structured runtime trigger event mirroring Melvor Idle 2's `EventTrigger<TEventArgs>` payloads.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TriggerEvent<'a> {
+    /// Exact DLL trigger `TypeId` (e.g., `"MelvorBase:GainExperience"`, `"MelvorBase:FiremakingBurnRecipe"`).
+    pub kind: &'a str,
+    /// Optional component entity override (defaults to `rt.skill_id`).
+    pub entity: Option<&'a str>,
+    /// If `Some(is_sub)`, also dispatches `MelvorBase:GlobalActionPerformed` with `e.IsSubAction = is_sub`.
+    pub global_action_sub: Option<bool>,
+    pub recipe_id: Option<&'a str>,
+    pub category_id: Option<&'a str>,
+    pub subcategory_id: Option<&'a str>,
+    pub location_id: Option<&'a str>,
+    pub recipe_type: Option<&'a str>,
+    pub item_id: Option<&'a str>,
+    pub product_id: Option<&'a str>,
+    pub currency_id: Option<&'a str>,
+    pub quantity: Option<i64>,
+    pub course_id: Option<&'a str>,
+    pub path_id: Option<&'a str>,
+    pub obstacle_id: Option<&'a str>,
+    pub constellation_id: Option<&'a str>,
+    pub was_successful: Option<bool>,
+    pub was_broken: Option<bool>,
+    pub was_early: Option<bool>,
+    pub recipe_steps: Option<i64>,
+    pub damage: Option<i64>,
+    pub double_damage: Option<bool>,
+    pub instant: Option<bool>,
+    pub is_junk: Option<bool>,
+    pub xp_amount: Option<f64>,
+}
+
 // ==================== Shared Simulation Runtime ====================
 
 pub(crate) type CostList = Vec<(String, u64)>;
@@ -526,12 +581,14 @@ pub(crate) struct SimRuntime<'a> {
     pub duration_limit_ticks: Option<u64>,
     pub elapsed_ticks: u64,
     pub actions_completed: u64,
+    pub successful_actions: u64,
     pub sub_actions_performed: u64,
 
     pub items_produced: BTreeMap<String, u64>,
     pub byproducts_produced: BTreeMap<String, u64>,
     pub ingredients_consumed: BTreeMap<String, u64>,
     pub consumables_consumed: BTreeMap<String, u64>,
+    pub preserved_items: BTreeMap<String, u64>,
     pub currency_spent: BTreeMap<String, u64>,
     pub currency_gained: BTreeMap<String, u64>,
     pub xp_gained: BTreeMap<String, f64>,
@@ -539,7 +596,18 @@ pub(crate) struct SimRuntime<'a> {
     pub agility_technique_xp_gained: BTreeMap<String, f64>,
     pub astrology_knowledge_gained: BTreeMap<String, f64>,
     pub astrology_events_triggered: BTreeMap<String, u64>,
+    pub astrology_bonus_events_rolled: Vec<RolledAstrologyBonusEvent>,
+    pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
     pub milestones: Vec<LevelMilestone>,
+
+    // Fine-grained counters for Mastery Guild goal hint matching
+    pub woodcutting_double_damage_procs: u64,
+    pub woodcutting_instant_cuts: u64,
+    pub mining_early_breaks: u64,
+    pub artisan_steps_skipped: u64,
+    pub hunting_traps_without_fail: u64,
+    pub hunting_traps_with_bait: u64,
+    pub hunting_traps_by_species: BTreeMap<String, u64>,
 
     pub failures: u64,
     pub preservation_procs: u64,
@@ -557,9 +625,9 @@ pub(crate) struct SimRuntime<'a> {
     pub toolbelt_consumable_stocks: BTreeMap<String, Option<u64>>,
 
     pub auto_eat_state: Option<AutoEatState>,
-    pub cached_max_hp: Option<f64>,
-    pub toolbelt_pres_cache: BTreeMap<String, f64>,
-    pub stats_dirty: bool,
+    cached_max_hp: Option<f64>,
+    toolbelt_pres_cache: BTreeMap<String, f64>,
+    stats_dirty: bool,
     pub stop_reason: Option<StopReason>,
 }
 
@@ -653,6 +721,9 @@ impl<'a> SimRuntime<'a> {
             }
         }
 
+        let enforce_ingredients = cfg.enforce_ingredient_stock
+            || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted);
+
         let mut working_loadout = loadout.clone();
         let potion_stock = working_loadout
             .potion
@@ -697,9 +768,12 @@ impl<'a> SimRuntime<'a> {
             extra_consumable_stocks.insert(slot_id.clone(), stock);
         }
 
-        // Track stackable/consuming items placed directly in `loadout.toolbelt` that aren't
-        // already governed by `potion` or `extra_consumables`.
+        // Track stackable/consuming items placed directly in `loadout.toolbelt` not already
+        // governed by `potion` or `extra_consumables`. When `enforce_ingredients` is active,
+        // disable zero-stock consuming direct toolbelt items immediately at startup so they never
+        // grant a phantom buffed action or record consumption at 0 stock.
         let mut toolbelt_consumable_stocks = BTreeMap::new();
+        let mut zero_stock_toolbelt_slots = Vec::new();
         let potion_id_opt = working_loadout.potion.as_ref().map(|p| p.item_id.clone());
         for (slot_id, item_id) in &working_loadout.toolbelt {
             if potion_id_opt.as_deref() == Some(item_id.as_str()) {
@@ -717,24 +791,32 @@ impl<'a> SimRuntime<'a> {
                 && let Some(tb) = &item.capabilities.toolbelt
                 && !tb.consumes_on.is_empty()
             {
-                // Toolbelt items without an explicit ConsumableSlotConfig are treated as infinite
-                // unless bank/consumable stock was explicitly provided and `enforce_ingredient_stock`.
-                let stock = if cfg.enforce_ingredient_stock {
-                    Some(working_profile.owned_pool.consumable_quantity(item_id))
+                if enforce_ingredients {
+                    let stock = working_profile.owned_pool.consumable_quantity(item_id);
+                    if stock == 0 {
+                        zero_stock_toolbelt_slots.push(slot_id.clone());
+                    } else {
+                        toolbelt_consumable_stocks.insert(slot_id.clone(), Some(stock));
+                    }
                 } else {
-                    None
-                };
-                toolbelt_consumable_stocks.insert(slot_id.clone(), stock);
+                    toolbelt_consumable_stocks.insert(slot_id.clone(), None);
+                }
             }
         }
+        for slot_id in zero_stock_toolbelt_slots {
+            working_loadout.toolbelt.remove(&slot_id);
+        }
+
+        let active_astrology_bonus_event = working_profile
+            .active_astrology_bonus_event
+            .clone()
+            .filter(|e| e.is_activated && e.charges_left > 0);
 
         let max_ticks = hours_to_ticks(cfg.max_duration_hours.max(1.0 / 3600.0));
         let duration_limit_ticks = match cfg.stop_condition {
             StopCondition::DurationHours(h) => Some(hours_to_ticks(h)),
             _ => None,
         };
-        let enforce_ingredients = cfg.enforce_ingredient_stock
-            || matches!(cfg.stop_condition, StopCondition::UntilRequiredDepleted);
 
         let bank_stock = working_profile.owned_pool.bank_quantities.clone();
         let currency_stock = working_profile.owned_pool.currencies.clone();
@@ -751,11 +833,13 @@ impl<'a> SimRuntime<'a> {
             duration_limit_ticks,
             elapsed_ticks: 0,
             actions_completed: 0,
+            successful_actions: 0,
             sub_actions_performed: 0,
             items_produced: BTreeMap::new(),
             byproducts_produced: BTreeMap::new(),
             ingredients_consumed: BTreeMap::new(),
             consumables_consumed: BTreeMap::new(),
+            preserved_items: BTreeMap::new(),
             currency_spent: BTreeMap::new(),
             currency_gained: BTreeMap::new(),
             xp_gained: BTreeMap::new(),
@@ -763,7 +847,16 @@ impl<'a> SimRuntime<'a> {
             agility_technique_xp_gained: BTreeMap::new(),
             astrology_knowledge_gained: BTreeMap::new(),
             astrology_events_triggered: BTreeMap::new(),
+            astrology_bonus_events_rolled: Vec::new(),
+            active_astrology_bonus_event,
             milestones: Vec::new(),
+            woodcutting_double_damage_procs: 0,
+            woodcutting_instant_cuts: 0,
+            mining_early_breaks: 0,
+            artisan_steps_skipped: 0,
+            hunting_traps_without_fail: 0,
+            hunting_traps_with_bait: 0,
+            hunting_traps_by_species: BTreeMap::new(),
             failures: 0,
             preservation_procs: 0,
             doubling_procs: 0,
@@ -784,6 +877,20 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
+    pub fn mark_stats_dirty(&mut self) {
+        self.stats_dirty = true;
+        self.cached_max_hp = None;
+        self.toolbelt_pres_cache.clear();
+    }
+
+    pub fn is_stats_dirty(&self) -> bool {
+        self.stats_dirty
+    }
+
+    pub fn clear_stats_dirty(&mut self) {
+        self.stats_dirty = false;
+    }
+
     pub fn elapsed_hours(&self) -> f64 {
         ticks_to_ms(self.elapsed_ticks) / 3_600_000.0
     }
@@ -793,18 +900,36 @@ impl<'a> SimRuntime<'a> {
             + self.byproducts_produced.get(item_id).copied().unwrap_or(0)
     }
 
-    pub fn record_primary_item(&mut self, item_id: &str, qty: u64) {
+    pub fn record_primary_item(&mut self, item_id: &str, qty: u64, rng: &mut Xoshiro256PlusPlus) {
         if qty > 0 {
             *self.items_produced.entry(item_id.to_string()).or_default() += qty;
+            self.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ActionGainItem",
+                    item_id: Some(item_id),
+                    quantity: Some(qty as i64),
+                    ..Default::default()
+                },
+                rng,
+            );
         }
     }
 
-    pub fn record_byproduct(&mut self, item_id: &str, qty: u64) {
+    pub fn record_byproduct(&mut self, item_id: &str, qty: u64, rng: &mut Xoshiro256PlusPlus) {
         if qty > 0 {
             *self
                 .byproducts_produced
                 .entry(item_id.to_string())
                 .or_default() += qty;
+            self.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ActionGainItem",
+                    item_id: Some(item_id),
+                    quantity: Some(qty as i64),
+                    ..Default::default()
+                },
+                rng,
+            );
         }
     }
 
@@ -814,6 +939,14 @@ impl<'a> SimRuntime<'a> {
                 .ingredients_consumed
                 .entry(item_id.to_string())
                 .or_default() += qty;
+        }
+    }
+
+    pub fn record_preserved_items(&mut self, item_costs: &[(String, u64)]) {
+        for (item_id, qty) in item_costs {
+            if *qty > 0 {
+                *self.preserved_items.entry(item_id.clone()).or_default() += *qty;
+            }
         }
     }
 
@@ -835,22 +968,43 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
-    pub fn record_currency_gained(&mut self, currency_id: &str, qty: u64) {
+    pub fn record_currency_gained(
+        &mut self,
+        currency_id: &str,
+        qty: u64,
+        rng: &mut Xoshiro256PlusPlus,
+    ) {
         if qty > 0 {
             *self
                 .currency_gained
                 .entry(currency_id.to_string())
                 .or_default() += qty;
+            self.emit_trigger(
+                &TriggerEvent {
+                    kind: "MelvorBase:ActionGainCurrency",
+                    currency_id: Some(currency_id),
+                    quantity: Some(qty as i64),
+                    ..Default::default()
+                },
+                rng,
+            );
         }
     }
 
     /// Builds a base [`ModifierContext`] populated with trial settings (`time_weather`,
-    /// `ignore_unlock_requirements`, `require_consumable_stock: true`).
+    /// `ignore_unlock_requirements`, `require_consumable_stock: true`, and any pre-activated
+    /// `ActiveAstrologyBonusEvent`).
     pub fn base_modifier_context(&self) -> ModifierContext {
         let mut ctx = ModifierContext::for_skill(&self.skill_id);
         ctx.time_weather = self.cfg.time_weather.clone();
         ctx.ignore_unlock_requirements = self.cfg.ignore_unlock_requirements;
         ctx.require_consumable_stock = true;
+        if let Some(active) = &self.active_astrology_bonus_event
+            && active.is_activated
+            && active.charges_left > 0
+        {
+            ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
+        }
         ctx
     }
 
@@ -962,8 +1116,9 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
-    /// Awards skill XP and, in [`ProgressionMode::Dynamic`], advances skill level & marks stats dirty.
-    pub fn add_skill_xp(&mut self, skill_id: &str, amount: f64) {
+    /// Awards skill XP, fires `MelvorBase:GainExperience` when positive, and in
+    /// [`ProgressionMode::Dynamic`] advances skill level & marks stats dirty.
+    pub fn add_skill_xp(&mut self, skill_id: &str, amount: f64, rng: &mut Xoshiro256PlusPlus) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
@@ -999,6 +1154,15 @@ impl<'a> SimRuntime<'a> {
                 self.mark_stats_dirty();
             }
         }
+        self.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:GainExperience",
+                entity: Some(skill_id),
+                xp_amount: Some(amount),
+                ..Default::default()
+            },
+            rng,
+        );
     }
 
     /// Validates whether `item_costs` and `currency_costs` can be paid when `enforce_ingredients` is enabled.
@@ -1069,144 +1233,184 @@ impl<'a> SimRuntime<'a> {
         (items, currencies)
     }
 
-    /// Processes active potion, `extra_consumables`, and consuming `toolbelt` slot triggers.
-    /// Depleted optional buffs drop off cleanly (`stats_dirty = true`) and the trial continues unbuffed.
-    pub fn consume_toolbelt_triggers(
-        &mut self,
-        trigger_kinds: &[&str],
-        is_sub_action: bool,
-        rng: &mut Xoshiro256PlusPlus,
-    ) {
-        // 1. Active Potion (`loadout.potion`)
-        let potion_check = self.working_loadout.potion.as_ref().and_then(|p| {
-            if !p.enabled {
-                return None;
-            }
-            let item = self.catalog.items.get(&p.item_id);
-            let consumes_on = item
-                .and_then(|i| i.capabilities.toolbelt.as_ref())
-                .map(|tb| tb.consumes_on.as_slice())
-                .unwrap_or(&[]);
-            let triggered = if consumes_on.is_empty() {
-                !is_sub_action
-            } else {
-                consumes_on
-                    .iter()
-                    .any(|td| trigger_matches(td, &self.skill_id, trigger_kinds, is_sub_action))
-            };
-            if triggered {
-                Some(p.item_id.clone())
-            } else {
-                None
-            }
-        });
+    /// Dispatches a runtime [`TriggerEvent`] to active potions, `extra_consumables`, consuming
+    /// direct `toolbelt` slots, and any pre-activated `ActiveAstrologyBonusEvent`.
+    /// Depleted optional buffs drop off cleanly (`mark_stats_dirty()`) and the trial continues unbuffed.
+    pub fn emit_trigger(&mut self, ev: &TriggerEvent<'_>, rng: &mut Xoshiro256PlusPlus) {
+        let event_entity = ev.entity.unwrap_or(&self.skill_id).to_string();
 
-        if let Some(potion_id) = potion_check {
-            let pres_chance = self.toolbelt_preservation_chance(&potion_id);
-            if roll_chance(rng, pres_chance) {
-                self.preservation_procs += 1;
-            } else {
-                self.record_consumable(&potion_id, 1);
-                if let Some(rem) = self.potion_stock.as_mut() {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 {
-                        if let Some(p) = self.working_loadout.potion.as_mut() {
-                            p.enabled = false;
-                            p.quantity_override = Some(0);
+        // 1. Active Potion (`loadout.potion`)
+        let potion_id_opt = self
+            .working_loadout
+            .potion
+            .as_ref()
+            .filter(|p| p.enabled)
+            .map(|p| p.item_id.clone());
+        if let Some(potion_id) = potion_id_opt {
+            let triggers_count =
+                self.count_matching_item_triggers(&potion_id, ev, &event_entity, true, rng);
+            for _ in 0..triggers_count {
+                let still_enabled = self
+                    .working_loadout
+                    .potion
+                    .as_ref()
+                    .is_some_and(|p| p.enabled);
+                if !still_enabled {
+                    break;
+                }
+                let pres_chance = self.toolbelt_preservation_chance(&potion_id);
+                if roll_chance(rng, pres_chance) {
+                    self.preservation_procs += 1;
+                } else {
+                    self.record_consumable(&potion_id, 1);
+                    if let Some(rem) = self.potion_stock.as_mut() {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            if let Some(p) = self.working_loadout.potion.as_mut() {
+                                p.enabled = false;
+                                p.quantity_override = Some(0);
+                            }
+                            self.mark_stats_dirty();
                         }
-                        self.mark_stats_dirty();
                     }
                 }
             }
         }
 
         // 2. Extra consumables (`loadout.extra_consumables`)
-        let triggered_extras: Vec<(String, String)> = self
+        let active_extras: Vec<(String, String)> = self
             .working_loadout
             .extra_consumables
             .iter()
-            .filter_map(|(slot_id, cfg)| {
-                if !cfg.enabled {
-                    return None;
-                }
-                let consumes_on = self
-                    .catalog
-                    .items
-                    .get(&cfg.item_id)
-                    .and_then(|i| i.capabilities.toolbelt.as_ref())
-                    .map(|tb| tb.consumes_on.as_slice())
-                    .unwrap_or(&[]);
-                let triggered = if consumes_on.is_empty() {
-                    !is_sub_action
-                } else {
-                    consumes_on
-                        .iter()
-                        .any(|td| trigger_matches(td, &self.skill_id, trigger_kinds, is_sub_action))
-                };
-                triggered.then(|| (slot_id.clone(), cfg.item_id.clone()))
-            })
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(slot_id, cfg)| (slot_id.clone(), cfg.item_id.clone()))
             .collect();
-
-        for (slot_id, item_id) in triggered_extras {
-            let pres_chance = self.toolbelt_preservation_chance(&item_id);
-            if roll_chance(rng, pres_chance) {
-                self.preservation_procs += 1;
-            } else {
-                self.record_consumable(&item_id, 1);
-                if let Some(Some(rem)) = self.extra_consumable_stocks.get_mut(&slot_id) {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 {
-                        if let Some(c) = self.working_loadout.extra_consumables.get_mut(&slot_id) {
-                            c.enabled = false;
-                            c.quantity_override = Some(0);
+        for (slot_id, item_id) in active_extras {
+            let triggers_count =
+                self.count_matching_item_triggers(&item_id, ev, &event_entity, true, rng);
+            for _ in 0..triggers_count {
+                let still_enabled = self
+                    .working_loadout
+                    .extra_consumables
+                    .get(&slot_id)
+                    .is_some_and(|c| c.enabled);
+                if !still_enabled {
+                    break;
+                }
+                let pres_chance = self.toolbelt_preservation_chance(&item_id);
+                if roll_chance(rng, pres_chance) {
+                    self.preservation_procs += 1;
+                } else {
+                    self.record_consumable(&item_id, 1);
+                    if let Some(Some(rem)) = self.extra_consumable_stocks.get_mut(&slot_id) {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            if let Some(c) =
+                                self.working_loadout.extra_consumables.get_mut(&slot_id)
+                            {
+                                c.enabled = false;
+                                c.quantity_override = Some(0);
+                            }
+                            self.mark_stats_dirty();
                         }
-                        self.mark_stats_dirty();
                     }
                 }
             }
         }
 
         // 3. Stackable consuming toolbelt items not covered by potion/extra_consumables
-        let triggered_tb: Vec<(String, String)> = self
+        let active_tb: Vec<(String, String)> = self
             .toolbelt_consumable_stocks
             .keys()
             .filter_map(|slot_id| {
-                let item_id = self.working_loadout.toolbelt.get(slot_id)?;
-                let consumes_on = self
-                    .catalog
-                    .items
-                    .get(item_id)
-                    .and_then(|i| i.capabilities.toolbelt.as_ref())
-                    .map(|tb| tb.consumes_on.as_slice())
-                    .unwrap_or(&[]);
-                let triggered = consumes_on
-                    .iter()
-                    .any(|td| trigger_matches(td, &self.skill_id, trigger_kinds, is_sub_action));
-                triggered.then(|| (slot_id.clone(), item_id.clone()))
+                self.working_loadout
+                    .toolbelt
+                    .get(slot_id)
+                    .map(|item_id| (slot_id.clone(), item_id.clone()))
             })
             .collect();
-
-        for (slot_id, item_id) in triggered_tb {
-            let pres_chance = self.toolbelt_preservation_chance(&item_id);
-            if roll_chance(rng, pres_chance) {
-                self.preservation_procs += 1;
-            } else {
-                self.record_consumable(&item_id, 1);
-                if let Some(Some(rem)) = self.toolbelt_consumable_stocks.get_mut(&slot_id) {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 {
-                        self.working_loadout.toolbelt.remove(&slot_id);
-                        self.mark_stats_dirty();
+        for (slot_id, item_id) in active_tb {
+            let triggers_count =
+                self.count_matching_item_triggers(&item_id, ev, &event_entity, false, rng);
+            for _ in 0..triggers_count {
+                if !self.working_loadout.toolbelt.contains_key(&slot_id) {
+                    break;
+                }
+                let pres_chance = self.toolbelt_preservation_chance(&item_id);
+                if roll_chance(rng, pres_chance) {
+                    self.preservation_procs += 1;
+                } else {
+                    self.record_consumable(&item_id, 1);
+                    if let Some(Some(rem)) = self.toolbelt_consumable_stocks.get_mut(&slot_id) {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            self.working_loadout.toolbelt.remove(&slot_id);
+                            self.mark_stats_dirty();
+                        }
                     }
+                }
+            }
+        }
+
+        // 4. Pre-activated `ActiveAstrologyBonusEvent` (`ActiveBonusesEvent.EventConsumesOnActivatedHandler`)
+        let active_bonus_id = self
+            .active_astrology_bonus_event
+            .as_ref()
+            .filter(|a| a.is_activated && a.charges_left > 0)
+            .map(|a| a.event_id.clone());
+        if let Some(bonus_ev_id) = active_bonus_id
+            && let Some(ev_def) = self.catalog.astrology_bonuses_events.get(&bonus_ev_id)
+        {
+            let mut hits = 0_i64;
+            for td in &ev_def.consumes_on {
+                if trigger_matches(td, ev, &event_entity, rng) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                let mut depleted = false;
+                if let Some(active) = self.active_astrology_bonus_event.as_mut() {
+                    active.charges_left = (active.charges_left - hits).max(0);
+                    if active.charges_left == 0 {
+                        depleted = true;
+                    }
+                }
+                if depleted {
+                    self.active_astrology_bonus_event = None;
+                    self.mark_stats_dirty();
                 }
             }
         }
     }
 
-    pub fn mark_stats_dirty(&mut self) {
-        self.stats_dirty = true;
-        self.cached_max_hp = None;
-        self.toolbelt_pres_cache.clear();
+    fn count_matching_item_triggers(
+        &self,
+        item_id: &str,
+        ev: &TriggerEvent<'_>,
+        event_entity: &str,
+        allow_empty_fallback: bool,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> usize {
+        let consumes_on = self
+            .catalog
+            .items
+            .get(item_id)
+            .and_then(|i| i.capabilities.toolbelt.as_ref())
+            .map(|tb| tb.consumes_on.as_slice())
+            .unwrap_or(&[]);
+        if consumes_on.is_empty() {
+            if allow_empty_fallback && ev.global_action_sub == Some(false) {
+                return 1;
+            }
+            return 0;
+        }
+        let mut count = 0usize;
+        for td in consumes_on {
+            if trigger_matches(td, ev, event_entity, rng) {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn toolbelt_preservation_chance(&mut self, item_id: &str) -> f64 {
@@ -1235,6 +1439,12 @@ impl<'a> SimRuntime<'a> {
         ctx.time_weather = self.cfg.time_weather.clone();
         ctx.ignore_unlock_requirements = self.cfg.ignore_unlock_requirements;
         ctx.require_consumable_stock = true;
+        if let Some(active) = &self.active_astrology_bonus_event
+            && active.is_activated
+            && active.charges_left > 0
+        {
+            ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
+        }
         let combat_stats = aggregate_stats(
             self.catalog,
             &self.working_profile,
@@ -1396,6 +1606,8 @@ impl<'a> SimRuntime<'a> {
             final_astrology_knowledge,
             final_astrology_available_minor_nodes,
             astrology_events_triggered: self.astrology_events_triggered,
+            astrology_bonus_events_rolled: self.astrology_bonus_events_rolled,
+            final_active_astrology_bonus_event: self.active_astrology_bonus_event,
             milestones: self.milestones,
             mastery_guild_hints,
             auto_eat_triggers,
@@ -1410,9 +1622,85 @@ impl<'a> SimRuntime<'a> {
         }
     }
 
-    /// Emits informational hints for Mastery Guild tasks whose target threshold was crossed
-    /// during this trial (never modifies active modifiers or auto-claims tasks).
+    /// Resolves current target's category, subcategory, location, recipe_type, potion_group, potency.
+    fn target_metadata(&self) -> TargetMeta {
+        let mut meta = TargetMeta::default();
+        match self.skill_id.as_str() {
+            "MelvorBase:Woodcutting" => {
+                if let Some(r) = self.catalog.woodcutting_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Mining" => {
+                if let Some(r) = self.catalog.mining_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Fishing" => {
+                if let Some(r) = self.catalog.fishing_recipes.get(&self.target_id) {
+                    meta.location = Some(r.location.clone());
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Smithing"
+            | "MelvorBase:Fletching"
+            | "MelvorBase:Crafting"
+            | "MelvorBase:Runecrafting"
+            | "MelvorBase:Beastcrafting" => {
+                if let Some(r) = self.catalog.artisan_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Cooking" => {
+                if let Some(r) = self.catalog.cooking_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Herblore" => {
+                if let Some(r) = self.catalog.herblore_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                    meta.potion_group = r.potion_group.clone();
+                    meta.potency = r.potency.clone();
+                }
+            }
+            "MelvorBase:Firemaking" => {
+                if let Some(r) = self.catalog.firemaking_recipes.get(&self.target_id) {
+                    meta.category = r.category.clone();
+                    meta.subcategory = r.subcategory.clone();
+                }
+            }
+            "MelvorBase:Hunting" => {
+                if let Some(a) = self.catalog.hunting_animals.get(&self.target_id) {
+                    meta.location = Some(a.location.clone());
+                }
+            }
+            "MelvorBase:Agility" => {
+                if let Some(c) = self.catalog.agility_courses.get(&self.target_id) {
+                    meta.location = Some(c.location.clone());
+                }
+            }
+            "MelvorBase:Thieving" => {
+                if let Some(r) = self.catalog.thieving_recipes.get(&self.target_id) {
+                    meta.category = Some(r.category.clone());
+                    meta.location = Some(r.category.clone());
+                    meta.recipe_type = r.recipe_type.clone();
+                }
+            }
+            _ => {}
+        }
+        meta
+    }
+
+    /// Emits informational hints for Mastery Guild tasks whose `Goal` (`MaxProgress`) or
+    /// `ConditionGoal` (`Value`) threshold was crossed during this trial (never modifies active
+    /// modifiers or auto-claims tasks).
     fn evaluate_mastery_guild_hints(&self) -> Vec<MasteryGuildTaskHint> {
+        let meta = self.target_metadata();
         let mut hints = Vec::new();
         for task in self.catalog.mastery_guild_tasks.values() {
             if let Some(tsid) = &task.skill_id
@@ -1420,116 +1708,548 @@ impl<'a> SimRuntime<'a> {
             {
                 continue;
             }
-            let Some(goal) = task.goal.as_ref().and_then(serde_json::Value::as_object) else {
-                continue;
-            };
-            let kind = goal
-                .get("Type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let data = goal
-                .get("Data")
-                .and_then(serde_json::Value::as_object)
-                .unwrap_or(goal);
-            let target_amount = extract_goal_amount(data);
-            if target_amount == 0 {
-                continue;
+
+            // 1. Progress-based `Goal` (`MaxProgress`)
+            if let Some(goal) = task.goal.as_ref().and_then(serde_json::Value::as_object) {
+                let kind = goal
+                    .get("Type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let data = goal
+                    .get("Data")
+                    .and_then(serde_json::Value::as_object)
+                    .unwrap_or(goal);
+                if let Some(comp_entity) = data
+                    .get("Component")
+                    .and_then(|c| c.get("Entity"))
+                    .and_then(serde_json::Value::as_str)
+                    && comp_entity != self.skill_id
+                    && comp_entity != "MelvorBase:Bank"
+                {
+                    continue;
+                }
+                let target_amount = extract_goal_amount(data);
+                if target_amount > 0 {
+                    let achieved = self.goal_achieved_amount(kind, data, &meta);
+                    if achieved >= target_amount {
+                        let desc = task
+                            .custom_description
+                            .clone()
+                            .unwrap_or_else(|| format!("{} ({target_amount})", task.id));
+                        hints.push(MasteryGuildTaskHint {
+                            task_id: task.id.clone(),
+                            skill_id: task
+                                .skill_id
+                                .clone()
+                                .unwrap_or_else(|| self.skill_id.clone()),
+                            description: desc,
+                            target_amount,
+                            achieved_amount: achieved,
+                        });
+                        continue;
+                    }
+                }
             }
 
-            let achieved = self.goal_achieved_amount(kind, data);
-            if achieved >= target_amount {
-                let desc = task
-                    .custom_description
-                    .clone()
-                    .unwrap_or_else(|| format!("{} ({target_amount})", task.id));
-                hints.push(MasteryGuildTaskHint {
-                    task_id: task.id.clone(),
-                    skill_id: task
-                        .skill_id
+            // 2. Condition-based `ConditionGoal` (`Value` / `Level`)
+            if let Some(cgoal) = task
+                .condition_goal
+                .as_ref()
+                .and_then(serde_json::Value::as_object)
+            {
+                let kind = cgoal
+                    .get("Type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let data = cgoal
+                    .get("Data")
+                    .and_then(serde_json::Value::as_object)
+                    .unwrap_or(cgoal);
+                if let Some((target_amount, achieved)) = self.condition_goal_crossed(kind, data) {
+                    let desc = task
+                        .custom_description
                         .clone()
-                        .unwrap_or_else(|| self.skill_id.clone()),
-                    description: desc,
-                    target_amount,
-                    achieved_amount: achieved,
-                });
+                        .unwrap_or_else(|| format!("{} ({target_amount})", task.id));
+                    hints.push(MasteryGuildTaskHint {
+                        task_id: task.id.clone(),
+                        skill_id: task
+                            .skill_id
+                            .clone()
+                            .unwrap_or_else(|| self.skill_id.clone()),
+                        description: desc,
+                        target_amount,
+                        achieved_amount: achieved,
+                    });
+                }
             }
         }
         hints
+    }
+
+    fn total_primary_output_qty(&self) -> u64 {
+        self.items_produced.values().copied().sum()
     }
 
     fn goal_achieved_amount(
         &self,
         kind: &str,
         data: &serde_json::Map<String, serde_json::Value>,
+        meta: &TargetMeta,
     ) -> u64 {
         let short = kind.rsplit(':').next().unwrap_or(kind);
+        let opt_str = |k: &str| data.get(k).and_then(serde_json::Value::as_str);
+
+        let recipe_ok = |key: &str| opt_str(key).is_none_or(|t| t == self.target_id);
+        let cat_ok = || opt_str("Category").is_none_or(|c| meta.category.as_deref() == Some(c));
+        let sub_ok =
+            || opt_str("Subcategory").is_none_or(|s| meta.subcategory.as_deref() == Some(s));
+        let loc_ok = || opt_str("Location").is_none_or(|l| meta.location.as_deref() == Some(l));
+        let potency_ok = || opt_str("Potency").is_none_or(|p| meta.potency.as_deref() == Some(p));
+
         match short {
-            "GainItem" | "GainItemGoal" => data
-                .get("Item")
-                .and_then(serde_json::Value::as_str)
-                .map_or(0, |item_id| self.total_produced(item_id)),
-            "SpendItem" | "SpendItemGoal" => data
-                .get("Item")
-                .and_then(serde_json::Value::as_str)
-                .map_or(0, |item_id| {
+            "ActionGainItem" | "GainItem" | "GainItemGoal" => {
+                opt_str("Item").map_or(0, |item_id| self.total_produced(item_id))
+            }
+            "ActionSpendItem" | "SpendItem" | "SpendItemGoal" => {
+                opt_str("Item").map_or(0, |item_id| {
                     self.ingredients_consumed.get(item_id).copied().unwrap_or(0)
                         + self.consumables_consumed.get(item_id).copied().unwrap_or(0)
-                }),
-            "GainCurrency" | "GainCurrencyGoal" => data
-                .get("Currency")
-                .and_then(serde_json::Value::as_str)
+                })
+            }
+            "ActionGainCurrency" | "GainCurrency" | "GainCurrencyGoal" => opt_str("Currency")
                 .map_or(0, |cid| self.currency_gained.get(cid).copied().unwrap_or(0)),
-            "SpendCurrency" | "SpendCurrencyGoal" => data
-                .get("Currency")
-                .and_then(serde_json::Value::as_str)
+            "ActionSpendCurrency" | "SpendCurrency" | "SpendCurrencyGoal" => opt_str("Currency")
                 .map_or(0, |cid| self.currency_spent.get(cid).copied().unwrap_or(0)),
-            "CutTree"
-            | "CutTreeGoal"
-            | "MineRock"
-            | "MineRockGoal"
-            | "FishRecipe"
-            | "FishRecipeGoal"
-            | "CreateRecipe"
-            | "CreateRecipeGoal"
-            | "BrewPotionTimes"
-            | "BrewPotionTimesGoal"
-            | "TrapAnimal"
-            | "TrapAnimalGoal"
-            | "PickpocketTarget"
-            | "PickpocketTargetGoal"
-            | "CompleteCourse"
-            | "CompleteCourseGoal"
-            | "StudyConstellation"
-            | "StudyConstellationGoal" => {
-                let target_opt = data
-                    .get("Recipe")
-                    .or_else(|| data.get("Tree"))
-                    .or_else(|| data.get("Rock"))
-                    .or_else(|| data.get("Animal"))
-                    .or_else(|| data.get("Course"))
-                    .or_else(|| data.get("Constellation"))
-                    .and_then(serde_json::Value::as_str);
-                if target_opt.is_none_or(|t| t == self.target_id) {
+            "ActionGainItemValue" => {
+                let req_curr = opt_str("Currency");
+                let req_item = opt_str("Item");
+                let mut total_val: u64 = 0;
+                for (item_id, &qty) in self
+                    .items_produced
+                    .iter()
+                    .chain(self.byproducts_produced.iter())
+                {
+                    if let Some(ri) = req_item
+                        && ri != item_id
+                    {
+                        continue;
+                    }
+                    if let Some(item) = self.catalog.items.get(item_id)
+                        && req_curr.is_none_or(|c| c == item.sells_for.currency_id)
+                    {
+                        total_val = total_val.saturating_add(
+                            qty.saturating_mul(item.sells_for.quantity.max(0) as u64),
+                        );
+                    }
+                }
+                total_val
+            }
+            "WoodcuttingCutTree" | "CutTree" | "CutTreeGoal" => {
+                if self.skill_id == "MelvorBase:Woodcutting"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Tree")
+                {
                     self.actions_completed
                 } else {
                     0
                 }
             }
-            "DamageTree" | "DamageTreeGoal" | "CompleteStep" | "CompleteStepGoal" => {
-                let target_opt = data
-                    .get("Recipe")
-                    .or_else(|| data.get("Tree"))
-                    .and_then(serde_json::Value::as_str);
-                if target_opt.is_none_or(|t| t == self.target_id) {
+            "WoodcuttingDamageTree" | "DamageTree" | "DamageTreeGoal" => {
+                if self.skill_id == "MelvorBase:Woodcutting"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Tree")
+                {
                     self.sub_actions_performed
                 } else {
                     0
                 }
             }
-            "PreserveItem" | "PreserveItemGoal" | "PreserveHerbloreItem" => self.preservation_procs,
+            "WoodcuttingDealDoubleDamage" => {
+                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
+                    self.woodcutting_double_damage_procs
+                } else {
+                    0
+                }
+            }
+            "WoodcuttingInstantCut" => {
+                if self.skill_id == "MelvorBase:Woodcutting" && recipe_ok("Recipe") {
+                    self.woodcutting_instant_cuts
+                } else {
+                    0
+                }
+            }
+            "MiningMineRock" | "MineRock" | "MineRockGoal" => {
+                if self.skill_id == "MelvorBase:Mining"
+                    && recipe_ok("Recipe")
+                    && recipe_ok("Rock")
+                    && cat_ok()
+                {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "MiningEarlyBreak" => {
+                if self.skill_id == "MelvorBase:Mining" && recipe_ok("Recipe") && cat_ok() {
+                    self.mining_early_breaks
+                } else {
+                    0
+                }
+            }
+            "FishingFishRecipe" | "FishRecipe" | "FishRecipeGoal" => {
+                if self.skill_id == "MelvorBase:Fishing" && recipe_ok("Recipe") {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "ArtisanCreateRecipe" | "CreateRecipe" | "CreateRecipeGoal" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    let use_qty = data
+                        .get("UseOutputQuantity")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if use_qty {
+                        self.total_primary_output_qty()
+                    } else {
+                        self.actions_completed
+                    }
+                } else {
+                    0
+                }
+            }
+            "ArtisanCompleteStep" | "CompleteStep" | "CompleteStepGoal" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    self.sub_actions_performed
+                } else {
+                    0
+                }
+            }
+            "ArtisanSkipStep" => {
+                if recipe_ok("Recipe") && cat_ok() && sub_ok() {
+                    self.artisan_steps_skipped
+                } else {
+                    0
+                }
+            }
+            "ArtisanPreserveItem"
+            | "PreserveCookingItem"
+            | "PreserveHerbloreItem"
+            | "PreserveFiremakingItem"
+            | "PreserveItem"
+            | "PreserveItemGoal" => {
+                if let Some(item_id) = opt_str("Item") {
+                    self.preserved_items.get(item_id).copied().unwrap_or(0)
+                } else if !self.preserved_items.is_empty() {
+                    self.preserved_items.values().copied().sum()
+                } else {
+                    self.preservation_procs
+                }
+            }
+            "CookRecipe" => {
+                if self.skill_id == "MelvorBase:Cooking"
+                    && recipe_ok("Recipe")
+                    && cat_ok()
+                    && sub_ok()
+                {
+                    let use_qty = data
+                        .get("UseOutputQuantity")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if use_qty {
+                        self.total_primary_output_qty()
+                    } else {
+                        self.successful_actions
+                    }
+                } else {
+                    0
+                }
+            }
+            "FiremakingBurnRecipe" => {
+                if self.skill_id == "MelvorBase:Firemaking" && recipe_ok("Recipe") {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "HerbloreBrewPotionTimes" | "BrewPotionTimes" | "BrewPotionTimesGoal" => {
+                if self.skill_id == "MelvorBase:Herblore" && recipe_ok("Recipe") {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "HerbloreBrewPotionCategory" => {
+                if self.skill_id == "MelvorBase:Herblore" && cat_ok() && potency_ok() {
+                    self.total_primary_output_qty()
+                } else {
+                    0
+                }
+            }
+            "HerbloreBrewPotionGroup" => {
+                let group_ok =
+                    opt_str("PotionGroup").is_none_or(|g| meta.potion_group.as_deref() == Some(g));
+                if self.skill_id == "MelvorBase:Herblore" && group_ok && potency_ok() {
+                    self.total_primary_output_qty()
+                } else {
+                    0
+                }
+            }
+            "HuntingTrapAnimal" | "TrapAnimal" | "TrapAnimalGoal" => {
+                if self.skill_id != "MelvorBase:Hunting" || !recipe_ok("Animal") {
+                    return 0;
+                }
+                if let Some(sp) = opt_str("Species") {
+                    return self.hunting_traps_by_species.get(sp).copied().unwrap_or(0);
+                }
+                let without_fail = data
+                    .get("WithoutFail")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let using_bait = data
+                    .get("UsingBait")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if without_fail {
+                    self.hunting_traps_without_fail
+                } else if using_bait {
+                    self.hunting_traps_with_bait
+                } else {
+                    self.actions_completed
+                }
+            }
+            "HuntingTrapAnimalLocation" => {
+                if self.skill_id == "MelvorBase:Hunting" && loc_ok() {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "ThievingPickpocketTarget" | "PickpocketTarget" | "PickpocketTargetGoal" => {
+                if self.skill_id == "MelvorBase:Thieving"
+                    && recipe_ok("Target")
+                    && recipe_ok("Recipe")
+                {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "ThievingPickpocketTargetType" => {
+                let type_ok =
+                    opt_str("TargetType").is_none_or(|t| meta.recipe_type.as_deref() == Some(t));
+                if self.skill_id == "MelvorBase:Thieving" && type_ok && loc_ok() {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "AgilityCompleteCourse" | "CompleteCourse" | "CompleteCourseGoal" => {
+                if self.skill_id == "MelvorBase:Agility" && recipe_ok("Course") {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "AstrologyStudyConstellation" | "StudyConstellation" | "StudyConstellationGoal" => {
+                if self.skill_id == "MelvorBase:Astrology" && recipe_ok("Constellation") {
+                    self.actions_completed
+                } else {
+                    0
+                }
+            }
+            "AstrologyObserveEvent" => {
+                if self.skill_id != "MelvorBase:Astrology" {
+                    return 0;
+                }
+                if let Some(ev_id) = opt_str("Event") {
+                    self.astrology_events_triggered
+                        .get(ev_id)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    self.astrology_events_triggered.values().copied().sum()
+                }
+            }
+            "ExperienceGoal" => self
+                .xp_gained
+                .get(&self.skill_id)
+                .copied()
+                .unwrap_or(0.0)
+                .floor()
+                .max(0.0) as u64,
             _ => 0,
         }
     }
+
+    fn condition_goal_crossed(
+        &self,
+        kind: &str,
+        data: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<(u64, u64)> {
+        let short = kind.rsplit(':').next().unwrap_or(kind);
+        let opt_str = |k: &str| data.get(k).and_then(serde_json::Value::as_str);
+
+        match short {
+            "ItemStatistic" => {
+                let target_val = extract_condition_value(data)?;
+                let item_id = opt_str("Item")?;
+                let stat_id = opt_str("Statistic").unwrap_or_default();
+                let run_delta = self.total_produced(item_id);
+                if run_delta == 0 {
+                    return None;
+                }
+                let start = self
+                    .starting_profile
+                    .item_statistics
+                    .get(stat_id)
+                    .and_then(|m| m.get(item_id))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .floor()
+                    .max(0.0) as u64;
+                let achieved = start.saturating_add(run_delta);
+                if achieved >= target_val {
+                    Some((target_val, achieved))
+                } else {
+                    None
+                }
+            }
+            "AgilityCourseStatistic" => {
+                let target_val = extract_condition_value(data)?;
+                let course_id = opt_str("Course")?;
+                if self.skill_id != "MelvorBase:Agility"
+                    || course_id != self.target_id
+                    || self.actions_completed == 0
+                {
+                    return None;
+                }
+                let stat_id = opt_str("Statistic").unwrap_or_default();
+                let start = self
+                    .starting_profile
+                    .agility_course_statistics
+                    .get(stat_id)
+                    .and_then(|m| m.get(course_id))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .floor()
+                    .max(0.0) as u64;
+                let achieved = start.saturating_add(self.actions_completed);
+                (achieved >= target_val).then_some((target_val, achieved))
+            }
+            "HuntingAnimalStatistic" => {
+                let target_val = extract_condition_value(data)?;
+                let animal_id = opt_str("Animal")?;
+                if self.skill_id != "MelvorBase:Hunting"
+                    || animal_id != self.target_id
+                    || self.actions_completed == 0
+                {
+                    return None;
+                }
+                let stat_id = opt_str("Statistic").unwrap_or_default();
+                let start = self
+                    .starting_profile
+                    .hunting_animal_statistics
+                    .get(stat_id)
+                    .and_then(|m| m.get(animal_id))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .floor()
+                    .max(0.0) as u64;
+                let achieved = start.saturating_add(self.actions_completed);
+                (achieved >= target_val).then_some((target_val, achieved))
+            }
+            "AstrologyEventStatistic" => {
+                let target_val = extract_condition_value(data)?;
+                let ev_id = opt_str("Event")?;
+                let run_delta = self
+                    .astrology_events_triggered
+                    .get(ev_id)
+                    .copied()
+                    .unwrap_or(0);
+                if run_delta == 0 {
+                    return None;
+                }
+                let stat_id = opt_str("Statistic").unwrap_or_default();
+                let start = self
+                    .starting_profile
+                    .astrology_event_statistics
+                    .get(stat_id)
+                    .and_then(|m| m.get(ev_id))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .floor()
+                    .max(0.0) as u64;
+                let achieved = start.saturating_add(run_delta);
+                (achieved >= target_val).then_some((target_val, achieved))
+            }
+            "Level" => {
+                let skill_id = data
+                    .get("Component")
+                    .and_then(|c| c.get("Entity"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        data.get("Experience")
+                            .and_then(|e| e.get("Entity"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| opt_str("Skill"))?;
+                if skill_id != self.skill_id {
+                    return None;
+                }
+                let req_lvl = data.get("Level").and_then(serde_json::Value::as_u64)?;
+                let start_lvl = u64::from(self.starting_profile.skill_level(skill_id));
+                let final_lvl = u64::from(self.working_profile.skill_level(skill_id));
+                if final_lvl > start_lvl && final_lvl >= req_lvl {
+                    Some((req_lvl, final_lvl))
+                } else {
+                    None
+                }
+            }
+            "AgilityTechniqueLevel" => {
+                if self.skill_id != "MelvorBase:Agility" {
+                    return None;
+                }
+                let tech_id = opt_str("Technique")?;
+                let req_lvl = data.get("Level").and_then(serde_json::Value::as_u64)?;
+                let start_lvl = u64::from(self.starting_profile.agility_technique_level(tech_id));
+                let final_lvl = u64::from(self.working_profile.agility_technique_level(tech_id));
+                if final_lvl > start_lvl && final_lvl >= req_lvl {
+                    Some((req_lvl, final_lvl))
+                } else {
+                    None
+                }
+            }
+            "HuntingAnimalSpecies" => {
+                if self.skill_id != "MelvorBase:Hunting" {
+                    return None;
+                }
+                let target_val = extract_condition_value(data)?;
+                let species_id = opt_str("Species")?;
+                let run_delta = self
+                    .hunting_traps_by_species
+                    .get(species_id)
+                    .copied()
+                    .unwrap_or(0);
+                if run_delta >= target_val {
+                    Some((target_val, run_delta))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TargetMeta {
+    category: Option<String>,
+    subcategory: Option<String>,
+    location: Option<String>,
+    recipe_type: Option<String>,
+    potion_group: Option<String>,
+    potency: Option<String>,
 }
 
 pub(crate) fn available_minor_nodes(
@@ -1545,7 +2265,14 @@ pub(crate) fn available_minor_nodes(
 }
 
 fn extract_goal_amount(data: &serde_json::Map<String, serde_json::Value>) -> u64 {
-    for key in ["Quantity", "Amount", "Count", "Target", "Goal"] {
+    for key in [
+        "MaxProgress",
+        "Quantity",
+        "Amount",
+        "Count",
+        "Target",
+        "Goal",
+    ] {
         if let Some(v) = data.get(key) {
             if let Some(u) = v.as_u64() {
                 return u;
@@ -1560,33 +2287,241 @@ fn extract_goal_amount(data: &serde_json::Map<String, serde_json::Value>) -> u64
     0
 }
 
+fn extract_condition_value(data: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    let v = data.get("Value")?;
+    let val = if let Some(u) = v.as_u64() {
+        u
+    } else if let Some(f) = v.as_f64()
+        && f > 0.0
+    {
+        f.trunc() as u64
+    } else {
+        0
+    };
+    (val > 0).then_some(val)
+}
+
 fn trigger_matches(
     td: &TypedData,
-    skill_id: &str,
-    trigger_kinds: &[&str],
-    is_sub_action: bool,
+    ev: &TriggerEvent<'_>,
+    event_entity: &str,
+    rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
-    let short = td.kind.rsplit(':').next().unwrap_or(&td.kind);
-    if let Some(comp_entity) = td
-        .data
-        .get("Component")
-        .and_then(|c| c.get("Entity"))
-        .and_then(serde_json::Value::as_str)
-        && comp_entity != skill_id
+    let td_short = td.kind.rsplit(':').next().unwrap_or(&td.kind);
+    let ev_short = ev.kind.rsplit(':').next().unwrap_or(ev.kind);
+
+    let data = td.data.as_object();
+    let opt_str = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(serde_json::Value::as_str)
+    };
+    let opt_bool = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(serde_json::Value::as_bool)
+    };
+    let opt_i64 = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(serde_json::Value::as_i64)
+    };
+    let opt_f64 = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(serde_json::Value::as_f64)
+    };
+
+    // 1. Check TypeId match (`GlobalActionPerformed`, `ChancePerExperience`, or exact DLL trigger TypeId)
+    let is_global_action =
+        td_short == "GlobalActionPerformed" || td_short == "GlobalActionPerformedTrigger";
+    let is_chance_per_xp = td_short == "ChancePerExperience";
+
+    if is_global_action {
+        let Some(is_sub) = ev.global_action_sub else {
+            return false;
+        };
+        if let Some(req_sub) = opt_bool("IsSubAction")
+            && is_sub != req_sub
+        {
+            return false;
+        }
+    } else if is_chance_per_xp {
+        if ev_short != "GainExperience" {
+            return false;
+        }
+        let Some(xp) = ev.xp_amount.filter(|&x| x > 0.0) else {
+            return false;
+        };
+        if let Some(comp_entity) = data
+            .and_then(|d| d.get("Component"))
+            .and_then(|c| c.get("Entity"))
+            .and_then(serde_json::Value::as_str)
+            && comp_entity != event_entity
+        {
+            return false;
+        }
+        let scale = opt_f64("ScaleFactor").unwrap_or(1.0);
+        if scale <= 0.0 || !roll_chance(rng, xp / scale) {
+            return false;
+        }
+        if let Some(chance) = opt_f64("Chance")
+            && !roll_chance(rng, chance)
+        {
+            return false;
+        }
+        return true;
+    } else {
+        if td.kind != ev.kind && td_short != ev_short {
+            return false;
+        }
+        // Component.Entity matching (ignore EventBus; allow Bank for Inventory/Wallet triggers)
+        if let Some(comp_entity) = data
+            .and_then(|d| d.get("Component"))
+            .and_then(|c| c.get("Entity"))
+            .and_then(serde_json::Value::as_str)
+            && comp_entity != "MelvorBase:EventBus"
+            && !(comp_entity == "MelvorBase:Bank"
+                && matches!(
+                    td_short,
+                    "ActionGainItem"
+                        | "ActionGainCurrency"
+                        | "InventoryItemsGained"
+                        | "WalletCurrencyGained"
+                ))
+            && comp_entity != event_entity
+        {
+            return false;
+        }
+    }
+
+    // 2. Evaluate all typed DLL trigger `Data` filters
+    if let Some(req) = opt_str("Recipe")
+        && ev.recipe_id != Some(req)
     {
         return false;
     }
-    if short == "GlobalActionPerformed" || short == "GlobalActionPerformedTrigger" {
-        let ignore_sub = td
-            .data
-            .get("IgnoreSubActions")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        return !(is_sub_action && ignore_sub);
+    if let Some(req) = opt_str("Category")
+        && ev.category_id != Some(req)
+    {
+        return false;
     }
-    trigger_kinds
-        .iter()
-        .any(|k| td.kind == *k || short == *k || td.kind.ends_with(k))
+    if let Some(req) = opt_str("Subcategory")
+        && ev.subcategory_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Location")
+        && ev.location_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("RecipeType")
+        && ev.recipe_type != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Item")
+        && ev.item_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Product")
+        && ev.product_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Currency")
+        && ev.currency_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Course")
+        && ev.course_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Path")
+        && ev.path_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Obstacle")
+        && ev.obstacle_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(req) = opt_str("Constellation")
+        && ev.constellation_id != Some(req)
+    {
+        return false;
+    }
+    if let Some(min_q_f) = opt_f64("MinQuantity") {
+        let actual = ev.xp_amount.or_else(|| ev.quantity.map(|q| q as f64));
+        if actual.is_none_or(|v| v < min_q_f) {
+            return false;
+        }
+    }
+    if let Some(max_q_f) = opt_f64("MaxQuantity") {
+        let actual = ev.xp_amount.or_else(|| ev.quantity.map(|q| q as f64));
+        if actual.is_none_or(|v| v > max_q_f) {
+            return false;
+        }
+    }
+    if let Some(min_steps) = opt_i64("MinRecipeSteps")
+        && ev.recipe_steps.is_none_or(|s| s < min_steps)
+    {
+        return false;
+    }
+    if let Some(req_junk) = opt_bool("IsJunk")
+        && ev.is_junk != Some(req_junk)
+    {
+        return false;
+    }
+    if let Some(req_broken) = opt_bool("WasBroken")
+        && ev.was_broken != Some(req_broken)
+    {
+        return false;
+    }
+    if let Some(req_early) = opt_bool("WasEarly")
+        && ev.was_early != Some(req_early)
+    {
+        return false;
+    }
+    if opt_bool("MustBeSuccessful") == Some(true) && ev.was_successful != Some(true) {
+        return false;
+    }
+    if opt_bool("SuccessfulActionOnly") == Some(true) && ev.was_successful != Some(true) {
+        return false;
+    }
+    if opt_bool("FailedActionOnly") == Some(true) && ev.was_successful != Some(false) {
+        return false;
+    }
+    if let Some(req_inst) = opt_bool("Instant")
+        && ev.instant != Some(req_inst)
+    {
+        return false;
+    }
+    if let Some(req_dd) = opt_bool("DoubleDamage")
+        && ev.double_damage != Some(req_dd)
+    {
+        return false;
+    }
+    if let Some(min_dmg) = opt_i64("MinDamage")
+        && ev.damage.is_none_or(|d| d < min_dmg)
+    {
+        return false;
+    }
+    if let Some(max_dmg) = opt_i64("MaxDamage")
+        && ev.damage.is_none_or(|d| d > max_dmg)
+    {
+        return false;
+    }
+
+    // 3. Base `EventTrigger.Chance` roll (e.g., `SpikemossLeaf` `Chance: 0.1`)
+    if let Some(chance) = opt_f64("Chance")
+        && !roll_chance(rng, chance)
+    {
+        return false;
+    }
+
+    true
 }
 
 // ==================== Top-Level Dispatcher ====================

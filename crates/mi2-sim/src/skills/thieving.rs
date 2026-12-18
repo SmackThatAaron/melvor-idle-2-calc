@@ -4,7 +4,7 @@ use mi2_data::requirements::evaluate_requirements;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
     next_inclusive_i64, roll_chance, roll_weighted,
 };
 use crate::stats::{AggregatedStats, TICK_INTERVAL_MS, combine_group_a, ms_to_ticks};
@@ -196,9 +196,9 @@ fn roll_thieving_table(
         rt.doubling_procs += 1;
     }
     if as_byproduct {
-        rt.record_byproduct(&drop.item_id, qty);
+        rt.record_byproduct(&drop.item_id, qty, rng);
     } else {
-        rt.record_primary_item(&drop.item_id, qty);
+        rt.record_primary_item(&drop.item_id, qty, rng);
     }
 }
 
@@ -213,7 +213,7 @@ fn grant_pickpocket_rewards(
         && roll_chance(rng, cache.currency_loot_chance)
     {
         let amt = next_inclusive_i64(rng, *min_q, *max_q).max(0) as u64;
-        rt.record_currency_gained(curr_id, amt);
+        rt.record_currency_gained(curr_id, amt, rng);
     }
     if !recipe.common_drop_table.is_empty() && roll_chance(rng, cache.common_loot_chance) {
         roll_thieving_table(
@@ -257,17 +257,17 @@ pub(crate) fn simulate_thieving(
     let mut cache = build_thieving_cache(&rt, recipe);
     let mut same_area_caches =
         build_same_area_caches(&rt, recipe, cache.same_area_pickpocket_chance);
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     let mut current_stage: i64 = 1;
     let mut stunned = false;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_thieving_cache(&rt, recipe);
             same_area_caches =
                 build_same_area_caches(&rt, recipe, cache.same_area_pickpocket_chance);
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         if stunned {
@@ -283,7 +283,9 @@ pub(crate) fn simulate_thieving(
         }
         rt.sub_actions_performed += 1;
 
-        if roll_chance(rng, cache.success_chance) {
+        let success = roll_chance(rng, cache.success_chance);
+        let mut died_and_stop = false;
+        if success {
             grant_pickpocket_rewards(recipe, &cache, false, &mut rt, rng);
 
             if !same_area_caches.is_empty() && roll_chance(rng, cache.same_area_pickpocket_chance) {
@@ -304,6 +306,7 @@ pub(crate) fn simulate_thieving(
 
             if current_stage > cache.max_stages {
                 rt.actions_completed += 1;
+                rt.successful_actions += 1;
                 if !recipe.completion_drop_table.is_empty() {
                     roll_thieving_table(
                         &recipe.completion_drop_table,
@@ -314,7 +317,7 @@ pub(crate) fn simulate_thieving(
                         rng,
                     );
                 }
-                rt.add_skill_xp("MelvorBase:Thieving", cache.xp_per_completion);
+                rt.add_skill_xp("MelvorBase:Thieving", cache.xp_per_completion, rng);
                 current_stage = 1;
             }
         } else {
@@ -324,18 +327,34 @@ pub(crate) fn simulate_thieving(
                 let died = rt.apply_player_damage(dmg, &cache.stats, rng);
                 if died && cfg.stop_on_death {
                     rt.stop_reason = Some(StopReason::PlayerDied);
-                    break;
+                    died_and_stop = true;
                 }
             }
-            if !roll_chance(rng, cache.stun_avoidance_chance) {
+            if !died_and_stop && !roll_chance(rng, cache.stun_avoidance_chance) {
                 stunned = true;
             }
         }
 
-        rt.consume_toolbelt_triggers(&["ThievingActionPerformed"], false, rng);
+        rt.emit_trigger(
+            &TriggerEvent {
+                kind: "MelvorBase:ThievingActionPerformed",
+                global_action_sub: Some(false),
+                recipe_id: Some(&recipe.id),
+                category_id: Some(&recipe.category),
+                location_id: Some(&recipe.category),
+                recipe_type: recipe.recipe_type.as_deref(),
+                was_successful: Some(success),
+                ..Default::default()
+            },
+            rng,
+        );
+
+        if died_and_stop {
+            break;
+        }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_thieving_cache(&rt, recipe);
     }
     rt.finish(cache.stats)

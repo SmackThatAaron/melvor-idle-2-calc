@@ -5,7 +5,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
     HUNTING_JOURNAL_LEVEL_CAP, LevelMilestone, MilestoneKind, ProgressionMode, SimRuntime,
-    SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason,
+    SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
     hunting_journal_level_from_xp, next_double_range, next_inclusive_i64, roll_chance,
     roll_weighted,
 };
@@ -267,7 +267,7 @@ fn add_hunting_journal_xp(rt: &mut SimRuntime<'_>, animal: &mi2_data::HuntingAni
                 at_action,
             });
         }
-        rt.stats_dirty = true;
+        rt.mark_stats_dirty();
     }
 }
 
@@ -320,7 +320,9 @@ pub(crate) fn simulate_hunting(
                 .is_unlocked());
 
     let requires_trap = !trapless_active && animal.trap_type.is_some();
-    if requires_trap {
+    if let Some(req_trap_type) = animal.trap_type.as_deref()
+        && requires_trap
+    {
         match rt.working_loadout.trap.as_ref() {
             None => {
                 rt.stop_reason = Some(StopReason::MissingRequiredInput);
@@ -333,18 +335,38 @@ pub(crate) fn simulate_hunting(
                 );
                 return rt.finish(cache.stats);
             }
-            Some(t) if !t.enabled || rt.trap_stock == Some(0) => {
-                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
-                let cache = build_hunting_cache(
-                    &rt,
-                    animal,
-                    location_base_survey_interval,
-                    0,
-                    preferred_bait_is_active(&rt, animal),
-                );
-                return rt.finish(cache.stats);
+            Some(t) => {
+                // Match `ActiveHuntingAnimal.SelectTrap`: trap item must carry a `HuntingTrap`
+                // capability whose `trap_type` matches `animal.trap_type`.
+                let trap_compatible = catalog
+                    .items
+                    .get(&t.item_id)
+                    .and_then(|item| item.capabilities.hunting_trap.as_ref())
+                    .is_some_and(|ht| ht.trap_type == req_trap_type);
+                if !trap_compatible {
+                    rt.working_loadout.trap = None;
+                    rt.stop_reason = Some(StopReason::MissingRequiredInput);
+                    let cache = build_hunting_cache(
+                        &rt,
+                        animal,
+                        location_base_survey_interval,
+                        0,
+                        preferred_bait_is_active(&rt, animal),
+                    );
+                    return rt.finish(cache.stats);
+                }
+                if !t.enabled || rt.trap_stock == Some(0) {
+                    rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                    let cache = build_hunting_cache(
+                        &rt,
+                        animal,
+                        location_base_survey_interval,
+                        0,
+                        preferred_bait_is_active(&rt, animal),
+                    );
+                    return rt.finish(cache.stats);
+                }
             }
-            _ => {}
         }
     }
 
@@ -356,7 +378,7 @@ pub(crate) fn simulate_hunting(
         trap_fail_count,
         preferred_bait_is_active(&rt, animal),
     );
-    rt.stats_dirty = false;
+    rt.clear_stats_dirty();
 
     let mut state = HuntState::Surveying;
     let mut survey_fails: u32 = 0;
@@ -376,7 +398,7 @@ pub(crate) fn simulate_hunting(
     let mut current_species: Option<String> = None;
 
     while !rt.should_stop_now() {
-        if rt.stats_dirty {
+        if rt.is_stats_dirty() {
             cache = build_hunting_cache(
                 &rt,
                 animal,
@@ -384,7 +406,7 @@ pub(crate) fn simulate_hunting(
                 trap_fail_count,
                 preferred_bait_is_active(&rt, animal),
             );
-            rt.stats_dirty = false;
+            rt.clear_stats_dirty();
         }
 
         match state {
@@ -410,7 +432,7 @@ pub(crate) fn simulate_hunting(
                                 qty *= 2;
                                 rt.doubling_procs += 1;
                             }
-                            rt.record_byproduct(&sp.item_id, qty);
+                            rt.record_byproduct(&sp.item_id, qty, rng);
                             dropped_any = true;
                         }
                     }
@@ -419,7 +441,16 @@ pub(crate) fn simulate_hunting(
                     }
                 }
 
-                rt.consume_toolbelt_triggers(&["HuntingSurvey"], true, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(true),
+                        recipe_id: Some(&animal.id),
+                        location_id: Some(&animal.location),
+                        ..Default::default()
+                    },
+                    rng,
+                );
             }
 
             HuntState::Tracking => {
@@ -445,7 +476,16 @@ pub(crate) fn simulate_hunting(
                     current_step += 1;
                 }
 
-                rt.consume_toolbelt_triggers(&["HuntingTrack"], true, rng);
+                rt.emit_trigger(
+                    &TriggerEvent {
+                        kind: "MelvorBase:GlobalActionPerformed",
+                        global_action_sub: Some(true),
+                        recipe_id: Some(&animal.id),
+                        location_id: Some(&animal.location),
+                        ..Default::default()
+                    },
+                    rng,
+                );
 
                 if current_step >= required_steps {
                     state = HuntState::Trapping;
@@ -510,15 +550,18 @@ pub(crate) fn simulate_hunting(
                                     t.quantity_override = Some(0);
                                 }
                                 trap_depleted = true;
+                                rt.mark_stats_dirty();
                             }
                         }
                     }
                 }
 
                 // 2. Consume PreferredBait if active (no preservation roll per DLL `ConsumeBait`)
+                let mut used_bait_on_trap = false;
                 if preferred_bait_is_active(&rt, animal)
                     && let Some(bait_id) = animal.preferred_bait.as_deref()
                 {
+                    used_bait_on_trap = true;
                     rt.record_consumable(bait_id, 1);
                     if let Some(rem) = rt.bait_stock.as_mut() {
                         *rem = rem.saturating_sub(1);
@@ -527,7 +570,7 @@ pub(crate) fn simulate_hunting(
                                 b.enabled = false;
                                 b.quantity_override = Some(0);
                             }
-                            rt.stats_dirty = true;
+                            rt.mark_stats_dirty();
                         }
                     }
                 }
@@ -535,6 +578,18 @@ pub(crate) fn simulate_hunting(
                 // 3. Roll trapping success
                 if roll_chance(rng, cache.trapping_success_chance) {
                     rt.actions_completed += 1;
+                    rt.successful_actions += 1;
+                    if trap_fail_count == 0 {
+                        rt.hunting_traps_without_fail += 1;
+                    }
+                    if used_bait_on_trap {
+                        rt.hunting_traps_with_bait += 1;
+                    }
+                    if let Some(sp_id) = &current_species {
+                        *rt.hunting_traps_by_species
+                            .entry(sp_id.clone())
+                            .or_default() += 1;
+                    }
                     if !is_discovered && cfg.progression_mode == ProgressionMode::Dynamic {
                         is_discovered = true;
                         if let Some(j) = rt.working_profile.hunting_journal.get_mut(&animal.id) {
@@ -569,7 +624,7 @@ pub(crate) fn simulate_hunting(
                             if current_species.is_some() {
                                 qty *= 2.0;
                             }
-                            rt.record_primary_item(&prod.item_id, (qty.floor() as u64).max(1));
+                            rt.record_primary_item(&prod.item_id, (qty.floor() as u64).max(1), rng);
                         }
                     }
 
@@ -583,19 +638,34 @@ pub(crate) fn simulate_hunting(
                                     qty *= 2.0;
                                     rt.doubling_procs += 1;
                                 }
-                                rt.record_byproduct(&extra.item_id, (qty.floor() as u64).max(1));
+                                rt.record_byproduct(
+                                    &extra.item_id,
+                                    (qty.floor() as u64).max(1),
+                                    rng,
+                                );
                             }
                         }
                     }
 
-                    rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_trap * stat_pct);
-                    rt.consume_toolbelt_triggers(&["TrapAnimal"], false, rng);
+                    // Positive XP fires `MelvorBase:GainExperience` ONLY on successful trap
+                    rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_trap * stat_pct, rng);
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(false),
+                            recipe_id: Some(&animal.id),
+                            location_id: Some(&animal.location),
+                            was_successful: Some(true),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
 
                     if trap_fail_count > 0 {
                         trap_fail_count = 0;
-                        rt.stats_dirty = true;
+                        rt.mark_stats_dirty();
                     }
-                    if rt.stats_dirty {
+                    if rt.is_stats_dirty() {
                         cache = build_hunting_cache(
                             &rt,
                             animal,
@@ -603,7 +673,7 @@ pub(crate) fn simulate_hunting(
                             trap_fail_count,
                             preferred_bait_is_active(&rt, animal),
                         );
-                        rt.stats_dirty = false;
+                        rt.clear_stats_dirty();
                     }
 
                     survey_fails = 0;
@@ -625,8 +695,19 @@ pub(crate) fn simulate_hunting(
                 } else {
                     rt.failures += 1;
                     trap_fail_count += 1;
-                    rt.stats_dirty = true;
-                    rt.consume_toolbelt_triggers(&["TrapAnimal"], false, rng);
+                    rt.mark_stats_dirty();
+                    // Note: NO XP awarded on trap failure -> `GainExperience` does NOT fire.
+                    rt.emit_trigger(
+                        &TriggerEvent {
+                            kind: "MelvorBase:GlobalActionPerformed",
+                            global_action_sub: Some(false),
+                            recipe_id: Some(&animal.id),
+                            location_id: Some(&animal.location),
+                            was_successful: Some(false),
+                            ..Default::default()
+                        },
+                        rng,
+                    );
 
                     if requires_trap && trap_depleted {
                         rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
@@ -642,7 +723,7 @@ pub(crate) fn simulate_hunting(
         }
     }
 
-    if rt.stats_dirty {
+    if rt.is_stats_dirty() {
         cache = build_hunting_cache(
             &rt,
             animal,

@@ -901,6 +901,8 @@ pub struct AstrologyBonusesEvent {
     pub chance: f64,
     pub bonuses: Option<ModifierBundle>,
     pub charges: i64,
+    #[serde(default)]
+    pub consumes_on: Vec<TypedData>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -3694,6 +3696,7 @@ pub fn load_catalog_from_str(
                     .as_ref()
                     .map(|b| normalize_modifier_bundle(b, &format!("{p}.Bonuses"), &mut warnings)),
                 charges: e.charges,
+                consumes_on: e.consumes_on.iter().map(normalize_typed_data).collect(),
                 requirements: parse_requirements(
                     &e.requirements,
                     &format!("{p}.Requirements"),
