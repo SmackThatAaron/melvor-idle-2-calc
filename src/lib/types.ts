@@ -1189,6 +1189,12 @@ export interface RankingsCompletePayload {
   rows: SkillRankingRow[];
 }
 
+export interface PrewarmProgressPayload {
+  done: number;
+  total: number;
+  current_name: string;
+}
+
 // ==================== Catalog Index DTOs ====================
 
 export interface SkillSummaryDto {

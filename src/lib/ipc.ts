@@ -16,6 +16,7 @@ import type {
   DiscoveredSave,
   JobStartedDto,
   PlayerProfile,
+  PrewarmProgressPayload,
   ProfileSummary,
   RankingRequest,
   RankingsBatchPayload,
@@ -263,4 +264,10 @@ export function onRankingsError(
   handler: (payload: SimErrorPayload) => void,
 ): Promise<UnlistenFn> {
   return safeListen<SimErrorPayload>(IPC_EVENTS.RANKINGS_ERROR, handler);
+}
+
+export function onPrewarmProgress(
+  handler: (payload: PrewarmProgressPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<PrewarmProgressPayload>("prewarm:progress", handler);
 }

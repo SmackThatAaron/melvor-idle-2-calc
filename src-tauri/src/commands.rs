@@ -638,11 +638,12 @@ impl AppState {
         &self,
         req: RankingRequest,
         token: SimJobToken,
+        on_progress: impl Fn(usize, usize, &str) + Sync,
     ) -> Result<Vec<SkillRankingRow>, String> {
         let (catalog, cache) = self.require_catalog()?;
         let runner = SimRunner::with_shared_cache(Arc::clone(&catalog), cache, req.profile.clone());
         let mut rows = runner
-            .rank_skill_methods_with_config(
+            .rank_skill_methods_with_progress(
                 &req.profile,
                 req.skill_id.as_deref(),
                 req.objective,
@@ -656,8 +657,10 @@ impl AppState {
                     steady_state_hours: 24.0,
                     trials: 48,
                 },
+                false,
                 &token,
                 |_| {},
+                on_progress,
             )
             .map_err(|e| e.to_string())?;
         crate::jobs::rewrite_ranking_icons(&catalog, &mut rows);
@@ -894,12 +897,29 @@ pub async fn optimize_afk_schedule(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn prewarm_skill_rankings(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     req: RankingRequest,
 ) -> Result<Vec<SkillRankingRow>, String> {
+    use tauri::Emitter;
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.prewarm_skill_rankings_with_token(req, token)).await
+    let emit_token = token.clone();
+    run_blocking(move || {
+        st.prewarm_skill_rankings_with_token(req, token, move |done, total, name| {
+            if !emit_token.is_cancelled() {
+                let _ = app.emit(
+                    crate::jobs::EVENT_PREWARM_PROGRESS,
+                    crate::jobs::PrewarmProgressPayload {
+                        done,
+                        total,
+                        current_name: name.to_string(),
+                    },
+                );
+            }
+        })
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -44,10 +44,22 @@ use crate::stats::{
     AggregatedStats, ModifierContext, aggregate_stats, populate_profile_bonus_events,
 };
 
-const STAGE1_CHUNK_SIZE: usize = 32;
-const STAGE2_CHUNK_SIZE: usize = 64;
-const RANKING_BATCH_SIZE: usize = 16;
 const MAX_SIM_TRIALS: usize = 100_000;
+
+#[inline]
+fn stage1_chunk_size() -> usize {
+    (rayon::current_num_threads() * 2).max(64)
+}
+
+#[inline]
+fn stage2_chunk_size() -> usize {
+    (rayon::current_num_threads() * 8).max(256)
+}
+
+#[inline]
+fn ranking_stream_batch_size() -> usize {
+    (rayon::current_num_threads() * 2).max(32)
+}
 const MIN_COMBAT_LAB_DURATION_HOURS: f64 = 0.05;
 const MAX_COMBAT_LAB_DURATION_HOURS: f64 = 720.0;
 const DISABLED_DISTILLERY_CATEGORY: &str = "MelvorBase:Distillery";
@@ -592,7 +604,7 @@ impl SimRunner {
             req,
             &plan,
             0..stage1_target,
-            STAGE1_CHUNK_SIZE,
+            stage1_chunk_size(),
             token,
             &mut all_samples,
             None::<&dyn Fn(usize)>,
@@ -650,7 +662,7 @@ impl SimRunner {
             req,
             &plan,
             stage1_target..stage2_target,
-            STAGE2_CHUNK_SIZE,
+            stage2_chunk_size(),
             token,
             &mut all_samples,
             Some(&progress_cb),
@@ -776,7 +788,7 @@ impl SimRunner {
             &base_req,
             &baseline_plan,
             0..preview_trials,
-            STAGE1_CHUNK_SIZE,
+            stage1_chunk_size(),
             token,
             &mut base_samples,
             None,
@@ -1049,6 +1061,34 @@ impl SimRunner {
         token: &SimJobToken,
         on_batch: impl Fn(Vec<SkillRankingRow>),
     ) -> Result<Vec<SkillRankingRow>, SimError> {
+        self.rank_skill_methods_with_progress(
+            profile,
+            skill_id,
+            objective,
+            options,
+            true,
+            token,
+            on_batch,
+            |_, _, _| {},
+        )
+    }
+
+    /// Variant of [`Self::rank_skill_methods_with_config`] that also reports per-candidate
+    /// completion progress `(done, total, display_name)` from parallel Rayon workers.
+    /// When `stream_batches` is `false` (e.g. background cache prewarming), all candidates run in
+    /// one barrier-free `par_iter()` across every CPU core for maximum multi-core saturation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rank_skill_methods_with_progress(
+        &self,
+        profile: &PlayerProfile,
+        skill_id: Option<&str>,
+        objective: ObjectiveMetric,
+        options: RankingSimOptions,
+        stream_batches: bool,
+        token: &SimJobToken,
+        on_batch: impl Fn(Vec<SkillRankingRow>),
+        on_progress: impl Fn(usize, usize, &str) + Sync,
+    ) -> Result<Vec<SkillRankingRow>, SimError> {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
@@ -1059,7 +1099,9 @@ impl SimRunner {
             options.preview_locked,
             options.include_craft_ups,
         );
-        let mut all_rows: Vec<SkillRankingRow> = Vec::with_capacity(candidates.len());
+        let total = candidates.len();
+        on_progress(0, total, "Optimizing gear…");
+        let mut all_rows: Vec<SkillRankingRow> = Vec::with_capacity(total);
         let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
         let eval_schedule = if profile.afk_schedule.is_continuous() {
             AfkSchedule::SingleWindow {
@@ -1079,7 +1121,14 @@ impl SimRunner {
                 BTreeMap::new()
             };
 
-        for chunk in candidates.chunks(RANKING_BATCH_SIZE) {
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let chunk_size = if stream_batches {
+            ranking_stream_batch_size()
+        } else {
+            total.max(1)
+        };
+
+        for chunk in candidates.chunks(chunk_size) {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
@@ -1089,7 +1138,7 @@ impl SimRunner {
                     if token.is_cancelled() {
                         return Err(SimError::Cancelled);
                     }
-                    self.evaluate_ranking_candidate(
+                    let row = self.evaluate_ranking_candidate(
                         profile,
                         cand,
                         objective,
@@ -1098,7 +1147,10 @@ impl SimRunner {
                         options,
                         &owned_skill_loadouts,
                         token,
-                    )
+                    )?;
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    on_progress(done, total, &row.display_name);
+                    Ok(row)
                 })
                 .collect();
 
@@ -1106,12 +1158,14 @@ impl SimRunner {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            batch.sort_by(|a, b| {
-                b.rank_score
-                    .total_cmp(&a.rank_score)
-                    .then_with(|| a.target_id.cmp(&b.target_id))
-            });
-            on_batch(batch.clone());
+            if stream_batches {
+                batch.sort_by(|a, b| {
+                    b.rank_score
+                        .total_cmp(&a.rank_score)
+                        .then_with(|| a.target_id.cmp(&b.target_id))
+                });
+                on_batch(batch.clone());
+            }
             all_rows.extend(batch);
         }
 
@@ -1229,21 +1283,23 @@ impl SimRunner {
                 let creq = make_chain_req(prof.clone());
                 let plan = resolve_dag_plan(&self.catalog, &creq, Some(&self.cache))
                     .map_err(SimError::InvalidTarget)?;
-                let mut samples = Vec::with_capacity(creq.stage1_trials);
-                for t in 0..creq.stage1_trials {
-                    if token.is_cancelled() {
-                        return Err(SimError::Cancelled);
-                    }
-                    samples.push(simulate_chain_trial(
-                        &self.catalog,
-                        &creq,
-                        &plan,
-                        Some(&self.cache),
-                        creq.seed
-                            .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                        capture && t == 0,
-                    ));
-                }
+                let samples: Vec<ChainTrialSample> = (0..creq.stage1_trials)
+                    .into_par_iter()
+                    .map(|t| {
+                        if token.is_cancelled() {
+                            return Err(SimError::Cancelled);
+                        }
+                        Ok(simulate_chain_trial(
+                            &self.catalog,
+                            &creq,
+                            &plan,
+                            Some(&self.cache),
+                            creq.seed
+                                .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                            capture && t == 0,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, SimError>>()?;
                 Ok(aggregate_chain_trials(
                     &self.catalog,
                     &creq,
@@ -2424,7 +2480,7 @@ impl SimRunner {
                 if token.is_cancelled() {
                     return Err(SimError::Cancelled);
                 }
-                let end = (cursor + STAGE1_CHUNK_SIZE).min(trials);
+                let end = (cursor + stage1_chunk_size()).min(trials);
                 let chunk = (cursor..end)
                     .into_par_iter()
                     .map(|idx| {
@@ -2575,7 +2631,7 @@ impl SimRunner {
                 if token.is_cancelled() {
                     return Err(SimError::Cancelled);
                 }
-                let end = (cursor + STAGE1_CHUNK_SIZE).min(trials);
+                let end = (cursor + stage1_chunk_size()).min(trials);
                 let chunk = (cursor..end)
                     .into_par_iter()
                     .map(|idx| {
@@ -3767,21 +3823,23 @@ impl SimRunner {
                 .map_err(SimError::InvalidTarget)?;
         }
 
-        let mut samples = Vec::with_capacity(req.stage1_trials);
-        for t in 0..req.stage1_trials {
-            if token.is_cancelled() {
-                return Err(SimError::Cancelled);
-            }
-            samples.push(simulate_chain_trial(
-                &self.catalog,
-                &req,
-                &plan,
-                Some(&self.cache),
-                req.seed
-                    .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                t == 0,
-            ));
-        }
+        let samples: Vec<ChainTrialSample> = (0..req.stage1_trials)
+            .into_par_iter()
+            .map(|t| {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                Ok(simulate_chain_trial(
+                    &self.catalog,
+                    &req,
+                    &plan,
+                    Some(&self.cache),
+                    req.seed
+                        .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    t == 0,
+                ))
+            })
+            .collect::<Result<Vec<_>, SimError>>()?;
         let rep = aggregate_chain_trials(&self.catalog, &req, &plan, &samples, 1);
 
         let mut sustain = analyze_chain_sustainability(

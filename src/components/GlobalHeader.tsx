@@ -709,24 +709,68 @@ export function GlobalHeader({
               </div>
             )}
 
-            {/* Active Background Prewarm Status Pill / Refresh All Sims button */}
+            {/* Active Background Prewarm Live Progress Meter / Refresh All Sims button */}
             {prewarmStatus?.running ? (
               <div
                 role="status"
                 data-testid="prewarm-status-pill"
-                className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-200 tabular-nums"
+                className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/55 px-2.5 py-1 text-[11px] font-medium text-emerald-100 tabular-nums"
               >
-                <RefreshCw className="h-3 w-3 animate-spin text-emerald-300" aria-hidden="true" />
-                <span>
-                  Prewarming {Math.min(prewarmStatus.completedSteps + 1, prewarmStatus.totalSteps)}/
-                  {prewarmStatus.totalSteps} · {prewarmStatus.currentLabel}
-                </span>
+                <RefreshCw
+                  className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-300"
+                  aria-hidden="true"
+                />
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5 leading-none">
+                    <span className="mi2-mono font-bold text-emerald-300">
+                      {prewarmStatus.overallPercent}%
+                    </span>
+                    <span className="text-emerald-100/95">
+                      {Math.min(prewarmStatus.completedSteps + 1, prewarmStatus.totalSteps)}/
+                      {prewarmStatus.totalSteps} · {prewarmStatus.currentLabel}
+                    </span>
+                    {prewarmStatus.stepTotal > 0 && (
+                      <span className="mi2-mono text-[10px] text-emerald-300/85">
+                        ({prewarmStatus.stepDone}/{prewarmStatus.stepTotal})
+                      </span>
+                    )}
+                    {prewarmStatus.etaSeconds != null && (
+                      <span className="mi2-mono text-[10px] text-amber-300/90">
+                        ~
+                        {prewarmStatus.etaSeconds >= 60
+                          ? `${Math.floor(prewarmStatus.etaSeconds / 60)}m ${prewarmStatus.etaSeconds % 60}s`
+                          : `${prewarmStatus.etaSeconds}s`}{" "}
+                        left
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div
+                      role="progressbar"
+                      aria-label="Simulation cache prewarm progress"
+                      aria-valuenow={prewarmStatus.overallPercent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-1.5 w-36 overflow-hidden rounded-full bg-slate-900/90"
+                    >
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-amber-300 transition-[width] duration-150"
+                        style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
+                      />
+                    </div>
+                    {prewarmStatus.currentItemName && (
+                      <span className="max-w-[130px] truncate text-[10px] text-slate-400">
+                        {prewarmStatus.currentItemName}
+                      </span>
+                    )}
+                  </div>
+                </div>
                 {onCancelPrewarm && (
                   <button
                     type="button"
                     onClick={onCancelPrewarm}
                     aria-label="Cancel background prewarm"
-                    className="text-emerald-300 hover:text-[var(--mi2-crimson)]"
+                    className="ml-0.5 text-emerald-300 hover:text-[var(--mi2-crimson)]"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -1029,6 +1073,16 @@ export function GlobalHeader({
 
             {renderSettingsPopover()}
           </div>
+        </div>
+      )}
+
+      {/* Full-width slim live progress bar along bottom edge of topbar while prewarming */}
+      {prewarmStatus?.running && (
+        <div className="h-[2.5px] w-full overflow-hidden bg-slate-900/80">
+          <div
+            className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-amber-300 transition-[width] duration-150"
+            style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
+          />
         </div>
       )}
 

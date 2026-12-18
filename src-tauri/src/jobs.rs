@@ -23,6 +23,7 @@ pub const EVENT_SIM_ERROR: &str = "sim:error";
 pub const EVENT_RANKINGS_BATCH: &str = "rankings:batch";
 pub const EVENT_RANKINGS_COMPLETE: &str = "rankings:complete";
 pub const EVENT_RANKINGS_ERROR: &str = "rankings:error";
+pub const EVENT_PREWARM_PROGRESS: &str = "prewarm:progress";
 pub const EVENT_SYNC_STATUS: &str = "sync:status";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,6 +99,13 @@ pub struct SimCompletePayload {
 pub struct SimErrorPayload {
     pub job_id: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrewarmProgressPayload {
+    pub done: usize,
+    pub total: usize,
+    pub current_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
