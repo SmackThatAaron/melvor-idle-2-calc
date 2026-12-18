@@ -1,0 +1,10 @@
+/target/
+**/target/
+/node_modules/
+/dist/
+/.superpowers/
+/.worktrees/
+tools/inspect-dll/bin/
+tools/inspect-dll/obj/
+*.log
+.DS_Store
