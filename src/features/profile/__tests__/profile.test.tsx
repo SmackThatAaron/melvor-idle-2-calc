@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { App } from "../../../App";
 import { AfkScheduleModal } from "../../../components/AfkScheduleModal";
 import { GameIcon } from "../../../components/GameIcon";
 import { GlobalHeader } from "../../../components/GlobalHeader";
@@ -18,6 +19,7 @@ import type {
 } from "../../../lib/types";
 import { createDefaultProfile } from "../../../lib/types";
 import { LoadoutBuilder } from "../LoadoutBuilder";
+import { OwnedItemsPanel } from "../OwnedItemsPanel";
 import { ProfileView } from "../ProfileView";
 import { SaveImportModal } from "../SaveImportModal";
 
@@ -37,6 +39,15 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: (...args: unknown[]) => mockDialogOpen(...args),
 }));
 
+/**
+ * Realistic live-like Melvor Idle 2 catalog:
+ * - 8 individual combat skills (`is_combat: true`) and NO synthetic `"MelvorBase:Combat"` in `skills`
+ * - Currency `"MelvorBase:GP"` (not `"MelvorBase:GoldPieces"`)
+ * - Realistic `PrayerSlot` (`CombatSlot1`/`CombatSlot2` with `fits_type: "MelvorBase:CombatPrayer"`)
+ *   paired with `Prayer` (`fits_in_slot: "MelvorBase:CombatPrayer"`)
+ * - Realistic 2H weapon (`equipment_slot_type: "MelvorBase:Weapon"`, `occupies_slots: ["MelvorBase:Offhand"]`)
+ * - Realistic Combat toolbelt slot (`skill_id: "MelvorBase:Combat"`)
+ */
 function buildMockCatalog(): CatalogIndexDto {
   return {
     namespace: "MelvorBase",
@@ -47,6 +58,70 @@ function buildMockCatalog(): CatalogIndexDto {
       pck_entry_count: 1842,
     },
     skills: [
+      {
+        id: "MelvorBase:Attack",
+        display_name: "Attack",
+        icon_url: "mi2icon://localhost/attack.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Strength",
+        display_name: "Strength",
+        icon_url: "mi2icon://localhost/strength.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Defence",
+        display_name: "Defence",
+        icon_url: "mi2icon://localhost/defence.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Hitpoints",
+        display_name: "Hitpoints",
+        icon_url: "mi2icon://localhost/hitpoints.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Ranged",
+        display_name: "Ranged",
+        icon_url: "mi2icon://localhost/ranged.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Magic",
+        display_name: "Magic",
+        icon_url: "mi2icon://localhost/magic.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Prayer",
+        display_name: "Prayer",
+        icon_url: "mi2icon://localhost/prayer.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Slayer",
+        display_name: "Slayer",
+        icon_url: "mi2icon://localhost/slayer.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
       {
         id: "MelvorBase:Woodcutting",
         display_name: "Woodcutting",
@@ -79,18 +154,10 @@ function buildMockCatalog(): CatalogIndexDto {
         is_combat: false,
         requirements: [],
       },
-      {
-        id: "MelvorBase:Combat",
-        display_name: "Combat",
-        icon_url: "mi2icon://localhost/combat.webp",
-        category: "Combat",
-        is_combat: true,
-        requirements: [],
-      },
     ],
     currencies: [
       {
-        id: "MelvorBase:GoldPieces",
+        id: "MelvorBase:GP",
         display_name: "Gold Pieces",
         display_name_short: "GP",
         icon_url: "mi2icon://localhost/gp.webp",
@@ -110,7 +177,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Bronze Axe",
         description: "Basic woodcutting axe",
         icon_url: "mi2icon://localhost/bronze_axe.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 25 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 25 },
         bank_tags: ["MelvorBase:Toolbelt"],
         is_consumable: false,
         is_equipment: false,
@@ -137,7 +204,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Dragon Axe",
         description: "High-tier woodcutting axe",
         icon_url: "mi2icon://localhost/dragon_axe.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 5000 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 5000 },
         bank_tags: ["MelvorBase:Toolbelt"],
         is_consumable: false,
         is_equipment: false,
@@ -164,7 +231,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Iron Helmet",
         description: "Sturdy iron helm",
         icon_url: "mi2icon://localhost/iron_helm.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 120 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 120 },
         bank_tags: ["MelvorBase:Equipment"],
         is_consumable: false,
         is_equipment: true,
@@ -173,7 +240,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_food: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Helmet",
-        occupies_slots: ["MelvorBase:Helmet"],
+        occupies_slots: [],
         toolbelt_slot: null,
         weapon_type: null,
         damage_type: null,
@@ -182,7 +249,7 @@ function buildMockCatalog(): CatalogIndexDto {
         base_healing: null,
         can_equip_quantity: false,
         equipment_requirements: [
-          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Combat", level: 1 } } },
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Defence", level: 1 } } },
         ],
         toolbelt_requirements: [],
       },
@@ -191,7 +258,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Dragon Helmet",
         description: "Endgame dragon helm",
         icon_url: "mi2icon://localhost/dragon_helm.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 8000 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 8000 },
         bank_tags: ["MelvorBase:Equipment"],
         is_consumable: false,
         is_equipment: true,
@@ -200,7 +267,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_food: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Helmet",
-        occupies_slots: ["MelvorBase:Helmet"],
+        occupies_slots: [],
         toolbelt_slot: null,
         weapon_type: null,
         damage_type: null,
@@ -209,8 +276,87 @@ function buildMockCatalog(): CatalogIndexDto {
         base_healing: null,
         can_equip_quantity: false,
         equipment_requirements: [
-          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Combat", level: 70 } } },
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Defence", level: 70 } } },
         ],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:Bronze2HSword",
+        display_name: "Bronze 2H Sword",
+        description: "Two-handed bronze greatsword",
+        icon_url: "mi2icon://localhost/bronze_2h.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 180 },
+        bank_tags: ["MelvorBase:Equipment"],
+        is_consumable: false,
+        is_equipment: true,
+        is_toolbelt: false,
+        is_weapon: true,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: "MelvorBase:Weapon",
+        occupies_slots: ["MelvorBase:Offhand"],
+        toolbelt_slot: null,
+        weapon_type: "MelvorBase:TwoHandedSword",
+        damage_type: "MelvorBase:Melee",
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Attack", level: 1 } } },
+        ],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:IronShield",
+        display_name: "Iron Shield",
+        description: "Solid offhand shield",
+        icon_url: "mi2icon://localhost/iron_shield.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 150 },
+        bank_tags: ["MelvorBase:Equipment"],
+        is_consumable: false,
+        is_equipment: true,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: "MelvorBase:Offhand",
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Defence", level: 1 } } },
+        ],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:CombatPotionI",
+        display_name: "Combat Potion I",
+        description: "+5% melee accuracy",
+        icon_url: "mi2icon://localhost/combat_pot_1.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 35 },
+        bank_tags: ["MelvorBase:Potion"],
+        is_consumable: true,
+        is_equipment: false,
+        is_toolbelt: true,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: "MelvorBase:CombatPotion",
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: true,
+        equipment_requirements: [],
         toolbelt_requirements: [],
       },
       {
@@ -218,7 +364,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Woodcutting Potion II",
         description: "Faster tree chopping",
         icon_url: "mi2icon://localhost/wc_pot_2.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 40 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 40 },
         bank_tags: ["MelvorBase:Potion"],
         is_consumable: true,
         is_equipment: false,
@@ -243,7 +389,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Cooked Shrimp",
         description: "Heals 30 HP",
         icon_url: null,
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 10 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 10 },
         bank_tags: ["MelvorBase:Food"],
         is_consumable: true,
         is_equipment: false,
@@ -268,7 +414,7 @@ function buildMockCatalog(): CatalogIndexDto {
         display_name: "Oak Logs",
         description: "Sturdy logs",
         icon_url: "mi2icon://localhost/oak_logs.webp",
-        sells_for: { currency_id: "MelvorBase:GoldPieces", quantity: 15 },
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 15 },
         bank_tags: ["MelvorBase:Woodcutting"],
         is_consumable: false,
         is_equipment: false,
@@ -302,6 +448,12 @@ function buildMockCatalog(): CatalogIndexDto {
         fits_type: "MelvorBase:Weapon",
         unlock_requirements: [],
       },
+      {
+        id: "MelvorBase:Offhand",
+        display_name: "Offhand",
+        fits_type: "MelvorBase:Offhand",
+        unlock_requirements: [],
+      },
     ],
     equipment_set_bonuses: [
       {
@@ -312,6 +464,13 @@ function buildMockCatalog(): CatalogIndexDto {
       },
     ],
     toolbelt_slots: [
+      {
+        id: "MelvorBase:CombatPotion",
+        display_name: "Combat Potion",
+        skill_id: "MelvorBase:Combat",
+        fits_type: "MelvorBase:CombatPotion",
+        unlock_requirements: [],
+      },
       {
         id: "MelvorBase:WoodcuttingAxe",
         display_name: "Woodcutting Axe",
@@ -366,11 +525,22 @@ function buildMockCatalog(): CatalogIndexDto {
         id: "MelvorBase:Goblin",
         display_name: "Goblin",
         icon_url: "mi2icon://localhost/goblin.webp",
-        levels: { "MelvorBase:Combat": 5 },
+        levels: { "MelvorBase:Attack": 5, "MelvorBase:Defence": 5 },
         damage_type: "Melee",
         element: "Normal",
         area_ids: ["MelvorBase:GoblinVillage"],
         drop_item_ids: ["MelvorBase:BronzeAxe"],
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Cow",
+        display_name: "Cow",
+        icon_url: "mi2icon://localhost/cow.webp",
+        levels: { "MelvorBase:Attack": 2, "MelvorBase:Defence": 2 },
+        damage_type: "Melee",
+        element: "Normal",
+        area_ids: ["MelvorBase:GoblinVillage"],
+        drop_item_ids: [],
         requirements: [],
       },
     ],
@@ -382,7 +552,7 @@ function buildMockCatalog(): CatalogIndexDto {
         category: "Standard",
         difficulty: "Easy",
         darkness: 0,
-        enemies: ["MelvorBase:Goblin"],
+        enemies: ["MelvorBase:Goblin", "MelvorBase:Cow"],
         unlock_requirements: [],
       },
     ],
@@ -418,7 +588,7 @@ function buildMockCatalog(): CatalogIndexDto {
         description: "Improves Auto-Eat threshold",
         category_id: "MelvorBase:General",
         subcategory_id: "MelvorBase:GeneralSub",
-        costs: { items: [], currencies: [{ currency_id: "MelvorBase:GoldPieces", quantity: 100000 }] },
+        costs: { items: [], currencies: [{ currency_id: "MelvorBase:GP", quantity: 100000 }] },
         default_buy_limit: 1,
         requirements: [],
       },
@@ -599,12 +769,63 @@ function buildMockCatalog(): CatalogIndexDto {
       { id: "MelvorBase:Clear", display_name: "Clear", weight: 0.7 },
       { id: "MelvorBase:Rain", display_name: "Rain", weight: 0.3 },
     ],
-    prayers: [],
-    prayer_slots: [],
+    prayers: [
+      {
+        id: "MelvorBase:ThickSkin",
+        display_name: "Thick Skin",
+        icon_url: "mi2icon://localhost/thick_skin.webp",
+        fits_in_slot: "MelvorBase:CombatPrayer",
+        cost: { currency_id: "MelvorBase:PrayerPoints", quantity: 1 },
+        unlock_requirements: [
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Prayer", level: 1 } } },
+        ],
+      },
+      {
+        id: "MelvorBase:Piety",
+        display_name: "Piety",
+        icon_url: "mi2icon://localhost/piety.webp",
+        fits_in_slot: "MelvorBase:CombatPrayer",
+        cost: { currency_id: "MelvorBase:PrayerPoints", quantity: 4 },
+        unlock_requirements: [
+          { is_or: false, kind: { Level: { skill_id: "MelvorBase:Prayer", level: 70 } } },
+        ],
+      },
+    ],
+    prayer_slots: [
+      {
+        id: "MelvorBase:CombatSlot1",
+        fits_type: "MelvorBase:CombatPrayer",
+        unlock_requirements: [],
+      },
+      {
+        id: "MelvorBase:CombatSlot2",
+        fits_type: "MelvorBase:CombatPrayer",
+        unlock_requirements: [],
+      },
+    ],
     magic_spells: [],
     imbuements: [],
-    attack_stances: [],
-    weapon_types: [],
+    attack_stances: [
+      {
+        id: "MelvorBase:Slash",
+        display_name: "Slash",
+        icon_url: null,
+        combat_style: "Melee",
+      },
+      {
+        id: "MelvorBase:Stab",
+        display_name: "Stab",
+        icon_url: null,
+        combat_style: "Melee",
+      },
+    ],
+    weapon_types: [
+      {
+        id: "MelvorBase:TwoHandedSword",
+        display_name: "Two-Handed Sword",
+        stances: ["MelvorBase:Slash"],
+      },
+    ],
     icon_urls: {},
     unmodeled_schema_warnings: [],
     tier1_stats: {
@@ -643,16 +864,49 @@ function buildMockCatalog(): CatalogIndexDto {
 function buildTestProfile(catalog: CatalogIndexDto): PlayerProfile {
   const profile = createDefaultProfile("main", "Hero", catalog);
   profile.skills["MelvorBase:Woodcutting"] = { level: 35, xp: 22406 };
-  profile.skills["MelvorBase:Combat"] = { level: 25, xp: 7842 };
-  profile.owned_pool.owned_items = ["MelvorBase:BronzeAxe", "MelvorBase:IronHelmet", "MelvorBase:DragonHelmet"];
+  profile.skills["MelvorBase:Attack"] = { level: 25, xp: 7842 };
+  profile.skills["MelvorBase:Defence"] = { level: 25, xp: 7842 };
+  profile.skills["MelvorBase:Prayer"] = { level: 10, xp: 1154 };
+  profile.owned_pool.owned_items = [
+    "MelvorBase:BronzeAxe",
+    "MelvorBase:IronHelmet",
+    "MelvorBase:DragonHelmet",
+    "MelvorBase:Bronze2HSword",
+    "MelvorBase:IronShield",
+    "MelvorBase:CombatPotionI",
+  ];
   profile.owned_pool.consumable_quantities = {
     "MelvorBase:WoodcuttingPotionII": 50,
-    "MelvorBase:CookedShrimp": 200,
+    "MelvorBase:CookedShrimp": 50,
   };
   profile.owned_pool.bank_quantities = {
     "MelvorBase:OakLogs": 120,
+    "MelvorBase:CookedShrimp": 200,
+  };
+  profile.owned_pool.currencies = {
+    "MelvorBase:GP": 125000,
+    "MelvorBase:SlayerCoins": 4500,
   };
   return profile;
+}
+
+function buildSyncStatus(catalog: CatalogIndexDto): SyncStatusDto {
+  return {
+    synced: true,
+    patch_updated: false,
+    install: null,
+    fingerprint: catalog.fingerprint,
+    cache_dir: "/tmp/cache",
+    icons_cached: 500,
+    item_count: catalog.items.length,
+    skill_count: catalog.skills.length,
+    enemy_count: catalog.enemies.length,
+    dungeon_count: catalog.dungeons.length,
+    unmodeled_schema_warnings: [],
+    tier1_stats: catalog.tier1_stats,
+    synced_at_epoch_ms: Date.now(),
+    message: "Synced Melvor Idle 2 data cleanly",
+  };
 }
 
 describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", () => {
@@ -660,9 +914,10 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     mockInvoke.mockReset();
     mockListen.mockReset();
     mockDialogOpen.mockReset();
+    mockListen.mockResolvedValue(() => {});
   });
 
-  it("renders skill levels, Hunting Journal & Agility Technique inputs, Owned-Item checkboxes + consumable quantities, and persists via save_profile IPC", async () => {
+  it("renders skill levels, MelvorBase:GP header currency, Hunting Journal & Agility Technique inputs, Owned-Item checkboxes + consumable quantities, and persists via save_profile IPC", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
     const initialProfile = buildTestProfile(catalog);
@@ -693,22 +948,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
             isDirty={dirty}
             saving={false}
             previewLocked={false}
-            syncStatus={{
-              synced: true,
-              patch_updated: false,
-              install: null,
-              fingerprint: catalog.fingerprint,
-              cache_dir: "/tmp/cache",
-              icons_cached: 500,
-              item_count: catalog.items.length,
-              skill_count: catalog.skills.length,
-              enemy_count: catalog.enemies.length,
-              dungeon_count: catalog.dungeons.length,
-              unmodeled_schema_warnings: [],
-              tier1_stats: catalog.tier1_stats,
-              synced_at_epoch_ms: Date.now(),
-              message: "Synced",
-            }}
+            syncStatus={buildSyncStatus(catalog)}
             onChangeProfile={(next) => {
               setProfile(next);
               setDirty(true);
@@ -725,6 +965,9 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     }
 
     render(<Harness />);
+
+    // Finding #4: Header displays real "MelvorBase:GP" balance (125.0K), not 0!
+    expect(screen.getByText("125.0K")).toBeInTheDocument();
 
     // 1. Edit Woodcutting skill level
     const wcLevelInput = screen.getByLabelText(/Woodcutting level/i);
@@ -783,6 +1026,45 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
         }),
       );
     });
+  });
+
+  it("Finding #5: clearing Consumable Qty to 0 keeps explicit 0 instead of snapping back to Bank Stock Qty", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const initialProfile = buildTestProfile(catalog);
+    let latestProfile = initialProfile;
+
+    function OwnedHarness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      return (
+        <StrictMode>
+          <OwnedItemsPanel
+            catalog={catalog}
+            profile={profile}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<OwnedHarness />);
+
+    const shrimpConsumable = screen.getByLabelText(/Cooked Shrimp consumable quantity/i);
+    const shrimpBank = screen.getByLabelText(/Cooked Shrimp bank quantity/i);
+    expect(shrimpConsumable).toHaveValue(50);
+    expect(shrimpBank).toHaveValue(200);
+
+    await user.clear(shrimpConsumable);
+    await user.type(shrimpConsumable, "0");
+    await user.tab();
+
+    expect(shrimpConsumable).toHaveValue(0);
+    expect(shrimpBank).toHaveValue(200);
+    expect(latestProfile.owned_pool.consumable_quantities["MelvorBase:CookedShrimp"]).toBe(0);
+    expect(latestProfile.owned_pool.bank_quantities["MelvorBase:CookedShrimp"]).toBe(200);
   });
 
   it("AfkScheduleModal validates single (24h) and multi-block ([6h, 6h, 12h]) patterns and resets submitting/busy state cleanly when closed", async () => {
@@ -865,12 +1147,162 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     expect(appliedCalls[1].schedule).toEqual({ Repeating: [6, 6, 12] });
   });
 
-  it("LoadoutBuilder calls run_auto_equip with target context and optional consumable checkbox, and respects Preview Locked (What-If) filtering", async () => {
+  it("Findings #1, #2, #3: LoadoutBuilder normalizes Combat key on live catalog, populates realistic CombatPrayer slots, keeps 2H weapons out of Offhand, and scans equippedWeapon", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    // Pre-populate realistic .sav-imported Combat loadout under canonical "MelvorBase:Combat"
+    const initialProfile = buildTestProfile(catalog);
+    initialProfile.skill_loadouts["MelvorBase:Combat"] = {
+      equipment: {
+        "MelvorBase:Helmet": "MelvorBase:IronHelmet",
+        "MelvorBase:Offhand": "MelvorBase:IronShield",
+      },
+      toolbelt: { "MelvorBase:CombatPotion": "MelvorBase:CombatPotionI" },
+      food: null,
+      potion: null,
+      bait: null,
+      trap: null,
+      ammo: null,
+      extra_consumables: {},
+      attack_stance: null,
+      magic_spell: null,
+      magic_imbuement: null,
+      prayers: { "MelvorBase:CombatSlot2": "MelvorBase:Piety" },
+      rune_depletion_mode: "Deplete",
+      prayer_depletion_mode: "Deplete",
+      trapless_enabled: false,
+    };
+
+    const combatAutoEquipResult: AutoEquipResult = {
+      goal: "BestCombatSafeAutoEat",
+      skill_id: "MelvorBase:Combat",
+      recommended_loadout: {
+        ...initialProfile.skill_loadouts["MelvorBase:Combat"],
+        equipment: {
+          "MelvorBase:Helmet": "MelvorBase:IronHelmet",
+          "MelvorBase:Weapon": "MelvorBase:Bronze2HSword",
+        },
+      },
+      active_set_bonuses: ["MelvorBase:IronSet"],
+      slot_diffs: [
+        {
+          category: "Equipment",
+          slot_id: "MelvorBase:Weapon",
+          previous_item_id: null,
+          recommended_item_id: "MelvorBase:Bronze2HSword",
+        },
+      ],
+      baseline_xp_per_hr: 500,
+      baseline_net_gp_per_hr: 100,
+      baseline_actions_per_hr: 60,
+      baseline_death_probability: 0.05,
+      baseline_lethal_oneshot_warning: false,
+      recommended_xp_per_hr: 900,
+      recommended_net_gp_per_hr: 200,
+      recommended_actions_per_hr: 90,
+      recommended_death_probability: 0,
+      recommended_lethal_oneshot_warning: false,
+      delta_xp_per_hr: 400,
+      delta_net_gp_per_hr: 100,
+      delta_actions_per_hr: 30,
+      delta_death_probability: -0.05,
+      consumables_modified: false,
+      candidates_evaluated: 4,
+      warnings: [],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "run_auto_equip") return combatAutoEquipResult;
+      throw new Error(`Unexpected IPC call: ${cmd}`);
+    });
+
+    let latestProfile = initialProfile;
+    function CombatLoadoutHarness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      return (
+        <StrictMode>
+          <LoadoutBuilder
+            catalog={catalog}
+            profile={profile}
+            previewLocked={false}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<CombatLoadoutHarness />);
+
+    // Finding #1: Single canonical "Combat" option replaces 8 individual combat skills
+    const skillSelect = screen.getByLabelText(/Loadout skill/i);
+    expect(skillSelect).toHaveValue("MelvorBase:Combat");
+    expect(within(skillSelect).getByRole("option", { name: "Combat" })).toBeInTheDocument();
+    expect(within(skillSelect).queryByRole("option", { name: "Attack" })).not.toBeInTheDocument();
+    expect(within(skillSelect).queryByRole("option", { name: "Slayer" })).not.toBeInTheDocument();
+
+    // Displays .sav-imported Combat loadout & Combat toolbelt slot
+    expect(screen.getByLabelText(/Helmet slot/i)).toHaveValue("MelvorBase:IronHelmet");
+    expect(screen.getByLabelText(/Combat Potion toolbelt slot/i)).toHaveValue(
+      "MelvorBase:CombatPotionI",
+    );
+
+    // Finding #2: CombatSlot1 lists unlocked Thick Skin (and NOT locked Piety),
+    // while CombatSlot2 retains already-equipped Piety even with previewLocked = false
+    const prayerSlot1 = screen.getByLabelText(/Combat Slot1/i);
+    expect(within(prayerSlot1).getByRole("option", { name: "Thick Skin" })).toBeInTheDocument();
+    expect(within(prayerSlot1).queryByRole("option", { name: "Piety" })).not.toBeInTheDocument();
+    await user.selectOptions(prayerSlot1, "MelvorBase:ThickSkin");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.prayers["MelvorBase:CombatSlot1"]).toBe(
+      "MelvorBase:ThickSkin",
+    );
+
+    const prayerSlot2 = screen.getByLabelText(/Combat Slot2/i);
+    expect(prayerSlot2).toHaveValue("MelvorBase:Piety");
+    expect(within(prayerSlot2).getByRole("option", { name: "Piety" })).toBeInTheDocument();
+
+    // Finding #3: 2H weapon appears in Weapon slot and NEVER in Offhand slot
+    const weaponSlot = screen.getByLabelText(/Weapon slot/i);
+    const offhandSlot = screen.getByLabelText(/Offhand slot/i);
+    expect(within(weaponSlot).getByRole("option", { name: /Bronze 2H Sword/i })).toBeInTheDocument();
+    expect(
+      within(offhandSlot).queryByRole("option", { name: /Bronze 2H Sword/i }),
+    ).not.toBeInTheDocument();
+    expect(within(offhandSlot).getByRole("option", { name: /Iron Shield/i })).toBeInTheDocument();
+
+    // Equipping 2H Sword clears Offhand Shield and filters Attack Stances to Slash only
+    await user.selectOptions(weaponSlot, "MelvorBase:Bronze2HSword");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.equipment["MelvorBase:Offhand"]).toBeUndefined();
+    const stanceSelect = screen.getByLabelText(/Attack Stance/i);
+    expect(within(stanceSelect).getByRole("option", { name: /Slash/i })).toBeInTheDocument();
+    expect(within(stanceSelect).queryByRole("option", { name: /Stab/i })).not.toBeInTheDocument();
+
+    // Auto-Equip writes back to canonical "MelvorBase:Combat" (never "MelvorBase:Attack")
+    await user.click(screen.getByRole("button", { name: /Auto-Equip Best Owned/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "run_auto_equip",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+          }),
+        }),
+      );
+    });
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.equipment["MelvorBase:Weapon"]).toBe(
+      "MelvorBase:Bronze2HSword",
+    );
+    expect(latestProfile.skill_loadouts["MelvorBase:Attack"]).toBeUndefined();
+  });
+
+  it("LoadoutBuilder calls run_auto_equip with target context and optional consumable checkbox, respects Preview Locked (What-If) filtering, and ignores stale in-flight Auto-Equip on skill/enemy switch (Finding #8)", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
     const initialProfile = buildTestProfile(catalog);
 
-    const mockResult: AutoEquipResult = {
+    const wcResult: AutoEquipResult = {
       goal: "MaxXpPerHr",
       skill_id: "MelvorBase:Woodcutting",
       recommended_loadout: {
@@ -923,13 +1355,22 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       warnings: [],
     };
 
+    const pendingAutoEquip: { resolve: ((val: AutoEquipResult) => void) | null } = { resolve: null };
+    let deferNextCall = false;
+
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "run_auto_equip") {
-        return mockResult;
+        if (deferNextCall) {
+          return new Promise<AutoEquipResult>((resolve) => {
+            pendingAutoEquip.resolve = resolve;
+          });
+        }
+        return wcResult;
       }
       throw new Error(`Unexpected IPC call: ${cmd}`);
     });
 
+    let latestProfile = initialProfile;
     function LoadoutHarness({ previewLocked }: { previewLocked: boolean }) {
       const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
       return (
@@ -938,7 +1379,10 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
             catalog={catalog}
             profile={profile}
             previewLocked={previewLocked}
-            onChangeProfile={setProfile}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
           />
         </StrictMode>
       );
@@ -950,8 +1394,8 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     const skillSelect = screen.getByLabelText(/Loadout skill/i);
     await user.selectOptions(skillSelect, "MelvorBase:Woodcutting");
 
-    // With previewLocked = false (Woodcutting L35, Combat L25):
-    // Magic Tree (req L75 Woodcutting) and Dragon Helmet (req L70 Combat) are hidden!
+    // With previewLocked = false (Woodcutting L35, Defence L25):
+    // Magic Tree (req L75 Woodcutting) and Dragon Helmet (req L70 Defence) are hidden!
     const targetSelect = screen.getByLabelText(/Auto-equip target/i);
     expect(within(targetSelect).queryByRole("option", { name: /Magic Tree/i })).not.toBeInTheDocument();
     expect(within(targetSelect).getByRole("option", { name: /Normal Tree/i })).toBeInTheDocument();
@@ -983,11 +1427,47 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       );
     });
 
-    // Result summary shows XP/hr gain and applied gear
     expect(await screen.findByText(/\+450/)).toBeInTheDocument();
+
+    // Finding #8: Start an in-flight Auto-Equip on Woodcutting, then switch to Combat before it resolves
+    deferNextCall = true;
+    await user.click(screen.getByRole("button", { name: /Auto-Equip Best Owned/i }));
+    expect(screen.getByRole("button", { name: /Optimizing/i })).toBeDisabled();
+
+    await user.selectOptions(skillSelect, "MelvorBase:Combat");
+    // Busy state clears immediately on skill switch
+    expect(screen.getByRole("button", { name: /Auto-Equip Best Owned/i })).toBeEnabled();
+
+    // Resolving the stale Woodcutting response must NOT overwrite Combat loadout!
+    pendingAutoEquip.resolve?.({
+      ...wcResult,
+      recommended_loadout: {
+        ...wcResult.recommended_loadout,
+        equipment: { "MelvorBase:Helmet": "MelvorBase:DragonHelmet" },
+      },
+    });
+    await Promise.resolve();
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.equipment["MelvorBase:Helmet"]).toBeUndefined();
+
+    // Also verify enemy-override switch cancels in-flight Auto-Equip cleanly
+    await user.click(screen.getByRole("button", { name: /Auto-Equip Best Owned/i }));
+    expect(screen.getByRole("button", { name: /Optimizing/i })).toBeDisabled();
+    const enemyOverrideSelect = screen.getByLabelText(/Per-Enemy Combat Override/i);
+    await user.selectOptions(enemyOverrideSelect, "MelvorBase:Cow");
+    expect(screen.getByRole("button", { name: /Auto-Equip Best Owned/i })).toBeEnabled();
+    pendingAutoEquip.resolve?.({
+      ...wcResult,
+      recommended_loadout: {
+        ...wcResult.recommended_loadout,
+        equipment: { "MelvorBase:Helmet": "MelvorBase:DragonHelmet" },
+      },
+    });
+    await Promise.resolve();
+    expect(latestProfile.slayer_preferences.enemy_loadouts["MelvorBase:Cow"]).toBeUndefined();
 
     // Re-render with previewLocked = true: locked targets and equipment appear tagged as Locked!
     rerender(<LoadoutHarness previewLocked={true} />);
+    await user.selectOptions(screen.getByLabelText(/Loadout skill/i), "MelvorBase:Woodcutting");
     const unlockedTargetSelect = screen.getByLabelText(/Auto-equip target/i);
     expect(
       within(unlockedTargetSelect).getByRole("option", { name: /Magic Tree.*Locked/i }),
@@ -1015,7 +1495,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     expect(screen.getByText("CS")).toBeInTheDocument();
   });
 
-  it("SaveImportModal discovers local .sav files, imports with warnings, and GlobalHeader triggers Steam sync", async () => {
+  it("Finding #6: SaveImportModal isolates discoverSeqRef from importSeqRef so manual import never leaves loadingSaves stuck true", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
     const importedProfile = buildTestProfile(catalog);
@@ -1050,8 +1530,16 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       warnings: ["Skipped 1 unrecognized legacy stat key"],
     };
 
+    const discoverDeferred: { resolve: ((val: DiscoveredSave[]) => void) | null } = {
+      resolve: null,
+    };
+
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "discover_local_saves") return discovered;
+      if (cmd === "discover_local_saves") {
+        return new Promise<DiscoveredSave[]>((resolve) => {
+          discoverDeferred.resolve = resolve;
+        });
+      }
       if (cmd === "import_local_save") return importDto;
       throw new Error(`Unexpected IPC call: ${cmd}`);
     });
@@ -1068,37 +1556,25 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       </StrictMode>,
     );
 
-    expect(await screen.findByText("Imported Hero")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Import slot1\.sav/i }));
+    // Discovery is still loading while user runs a manual path import
+    expect(screen.getByText(/Scanning local Melvor Idle 2 Steam save directories/i)).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Manual \.sav File Path/i), "/tmp/manual.sav");
+    await user.click(screen.getByRole("button", { name: /Import Path/i }));
 
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("import_local_save", {
-        path: discovered[0].path,
-        save_to_profiles: true,
-      });
-      expect(onImported).toHaveBeenCalledWith(importDto);
+      expect(onImported).toHaveBeenCalledWith(importDto, true);
     });
     expect(screen.getByText(/Skipped 1 unrecognized legacy stat key/i)).toBeInTheDocument();
 
+    // Now discover_local_saves resolves — loadingSaves MUST finish cleanly and render slot1.sav!
+    discoverDeferred.resolve?.(discovered);
+    expect(await screen.findByText("Imported Hero")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Scanning local Melvor Idle 2 Steam save directories/i),
+    ).not.toBeInTheDocument();
+
     // GlobalHeader smoke check
     const onSyncSteam = vi.fn(async () => {});
-    const syncStatus: SyncStatusDto = {
-      synced: true,
-      patch_updated: false,
-      install: null,
-      fingerprint: catalog.fingerprint,
-      cache_dir: "/tmp/cache",
-      icons_cached: 300,
-      item_count: 750,
-      skill_count: 20,
-      enemy_count: 95,
-      dungeon_count: 10,
-      unmodeled_schema_warnings: [],
-      tier1_stats: catalog.tier1_stats,
-      synced_at_epoch_ms: Date.now(),
-      message: "Synced Melvor Idle 2 data cleanly",
-    };
-
     render(
       <GlobalHeader
         activeTab="profile"
@@ -1121,7 +1597,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
         onOpenCreateClone={() => {}}
         onDeleteProfile={async () => {}}
         onOpenSaveImport={() => {}}
-        syncStatus={syncStatus}
+        syncStatus={buildSyncStatus(catalog)}
         syncing={false}
         onSyncSteam={onSyncSteam}
         catalog={catalog}
@@ -1146,6 +1622,98 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     expect(screen.getByRole("tab", { name: /Combat Lab/i })).toBeInTheDocument();
   });
 
+  it("Finding #7: App marks unsaved .sav imports dirty and rejects duplicate profile IDs in Create/Clone modal", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const existingProfile = buildTestProfile(catalog);
+    existingProfile.id = "existing_hero";
+    existingProfile.name = "Existing Hero";
+
+    const importedProfile = buildTestProfile(catalog);
+    importedProfile.id = "save_unsaved";
+    importedProfile.name = "Unsaved Import";
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: "existing_hero",
+            name: "Existing Hero",
+            schema_version: 1,
+            total_level: 100,
+            is_demo: false,
+            updated_at_epoch_ms: Date.now(),
+          },
+        ];
+      }
+      if (cmd === "load_profile") return existingProfile;
+      if (cmd === "discover_local_saves") return [];
+      if (cmd === "import_local_save") {
+        return { profile: importedProfile, warnings: [] } satisfies SaveImportDto;
+      }
+      if (cmd === "save_profile" || cmd === "clone_profile") {
+        throw new Error(`Should not overwrite existing profile via ${cmd}`);
+      }
+      throw new Error(`Unexpected IPC call: ${cmd}`);
+    });
+
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    // Wait for initial catalog & profile bootstrap
+    expect(await screen.findByDisplayValue("Existing Hero")).toBeInTheDocument();
+
+    // 1. Open Save Import modal, uncheck immediate persistence, and import
+    const importButtons = screen.getAllByRole("button", { name: /Import \.sav/i });
+    await user.click(importButtons[0]);
+
+    const persistCheckbox = screen.getByRole("checkbox", {
+      name: /Save imported profile to local profiles folder immediately/i,
+    });
+    expect(persistCheckbox).toBeChecked();
+    await user.click(persistCheckbox);
+    expect(persistCheckbox).not.toBeChecked();
+
+    await user.type(screen.getByLabelText(/Manual \.sav File Path/i), "/tmp/unsaved.sav");
+    await user.click(screen.getByRole("button", { name: /Import Path/i }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("import_local_save", {
+        path: "/tmp/unsaved.sav",
+        save_to_profiles: false,
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /^Done$/i }));
+
+    // Imported profile is active AND marked dirty ("Save*" / "Save Profile*")!
+    expect(screen.getByDisplayValue("Unsaved Import")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save*" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save Profile*" })).toBeInTheDocument();
+
+    // 2. Open New / Clone modal and attempt to collide with "existing_hero" in both Clone (dirty) and Fresh modes
+    await user.click(screen.getByRole("button", { name: /New or clone profile/i }));
+    const idInput = screen.getByLabelText(/Profile File ID/i);
+    await user.clear(idInput);
+    await user.type(idInput, "existing_hero");
+    await user.click(screen.getByRole("button", { name: /^Clone Profile$/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/already exists/i);
+
+    await user.click(screen.getByRole("radio", { name: /Fresh Level-1 Profile/i }));
+    await user.clear(idInput);
+    await user.type(idInput, "existing_hero");
+    await user.click(screen.getByRole("button", { name: /^Create Profile$/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/already exists/i);
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("save_profile", expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith("clone_profile", expect.anything());
+  });
+
   it("supports Astrology nodes, Farming/Ranching mirrors, Slayer block/skip, Loadout depletion modes, and SaveImportModal dialog close hygiene", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
@@ -1162,22 +1730,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
             isDirty={true}
             saving={false}
             previewLocked={false}
-            syncStatus={{
-              synced: true,
-              patch_updated: false,
-              install: null,
-              fingerprint: catalog.fingerprint,
-              cache_dir: "/tmp/cache",
-              icons_cached: 10,
-              item_count: catalog.items.length,
-              skill_count: catalog.skills.length,
-              enemy_count: catalog.enemies.length,
-              dungeon_count: 0,
-              unmodeled_schema_warnings: [],
-              tier1_stats: catalog.tier1_stats,
-              synced_at_epoch_ms: Date.now(),
-              message: "Synced",
-            }}
+            syncStatus={buildSyncStatus(catalog)}
             onChangeProfile={setProfile}
             onSaveProfile={async (p) => {
               savedProfiles.push(p);

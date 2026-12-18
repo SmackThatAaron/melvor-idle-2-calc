@@ -375,6 +375,12 @@ export function App() {
       setCreateError(idErr);
       return;
     }
+    if (profiles.some((p) => p.id.toLowerCase() === trimmedId.toLowerCase())) {
+      setCreateError(
+        `A profile with ID "${trimmedId}" already exists. Choose a different profile ID.`,
+      );
+      return;
+    }
 
     const seq = ++createSeqRef.current;
     setCreateBusy(true);
@@ -447,10 +453,12 @@ export function App() {
   );
 
   const handleImportedSave = useCallback(
-    (result: SaveImportDto) => {
+    (result: SaveImportDto, savedToProfiles: boolean) => {
       setActiveProfile(result.profile);
-      setIsProfileDirty(false);
-      void refreshProfileList();
+      setIsProfileDirty(!savedToProfiles);
+      if (savedToProfiles) {
+        void refreshProfileList();
+      }
       setStatusNotice({
         kind: "info",
         text:

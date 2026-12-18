@@ -9,7 +9,7 @@ export interface SaveImportModalProps {
   open: boolean;
   catalogReady: boolean;
   onClose: () => void;
-  onImported: (result: SaveImportDto) => void;
+  onImported: (result: SaveImportDto, savedToProfiles: boolean) => void;
 }
 
 export function SaveImportModal({
@@ -21,7 +21,8 @@ export function SaveImportModal({
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const isMountedRef = useRef(true);
-  const requestSeqRef = useRef(0);
+  const discoverSeqRef = useRef(0);
+  const importSeqRef = useRef(0);
   const pressedOutsideRef = useRef(false);
 
   const [saves, setSaves] = useState<DiscoveredSave[]>([]);
@@ -36,21 +37,22 @@ export function SaveImportModal({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      requestSeqRef.current += 1;
+      discoverSeqRef.current += 1;
+      importSeqRef.current += 1;
     };
   }, []);
 
   const refreshDiscoveredSaves = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
+    const seq = ++discoverSeqRef.current;
     setLoadingSaves(true);
     setError(null);
     try {
       const found = await discoverLocalSaves();
-      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      if (!isMountedRef.current || seq !== discoverSeqRef.current) return;
       setSaves(found);
       setLoadingSaves(false);
     } catch (err) {
-      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      if (!isMountedRef.current || seq !== discoverSeqRef.current) return;
       setLoadingSaves(false);
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -67,8 +69,9 @@ export function SaveImportModal({
       }
       void refreshDiscoveredSaves();
     } else {
-      // Strict <dialog> close cleanup: bump request seq and clear all busy/error states.
-      requestSeqRef.current += 1;
+      // Strict <dialog> close cleanup: bump both seq refs and clear all busy/error states.
+      discoverSeqRef.current += 1;
+      importSeqRef.current += 1;
       setLoadingSaves(false);
       setImportingPath(null);
       setError(null);
@@ -117,7 +120,8 @@ export function SaveImportModal({
     if (dialog) {
       dialog.returnValue = "";
     }
-    requestSeqRef.current += 1;
+    discoverSeqRef.current += 1;
+    importSeqRef.current += 1;
     setLoadingSaves(false);
     setImportingPath(null);
     setError(null);
@@ -132,18 +136,19 @@ export function SaveImportModal({
       setError("Please select or enter a path to a Melvor Idle 2 .sav file.");
       return;
     }
-    const seq = ++requestSeqRef.current;
+    const seq = ++importSeqRef.current;
+    const shouldPersist = saveToProfiles;
     setImportingPath(trimmed);
     setError(null);
     setImportResult(null);
     try {
-      const dto = await importLocalSave(trimmed, saveToProfiles);
-      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      const dto = await importLocalSave(trimmed, shouldPersist);
+      if (!isMountedRef.current || seq !== importSeqRef.current) return;
       setImportingPath(null);
       setImportResult(dto);
-      onImported(dto);
+      onImported(dto, shouldPersist);
     } catch (err) {
-      if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      if (!isMountedRef.current || seq !== importSeqRef.current) return;
       setImportingPath(null);
       setError(err instanceof Error ? err.message : String(err));
     }

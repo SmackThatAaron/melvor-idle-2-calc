@@ -187,8 +187,13 @@ export function OwnedItemsPanel({
 
   const setConsumableQuantity = (itemId: string, qty: number) => {
     const next = { ...profile.owned_pool.consumable_quantities };
+    const bankQty = profile.owned_pool.bank_quantities[itemId] ?? 0;
     if (qty <= 0) {
-      delete next[itemId];
+      if (bankQty > 0) {
+        next[itemId] = 0;
+      } else {
+        delete next[itemId];
+      }
     } else {
       next[itemId] = qty;
     }
@@ -202,17 +207,22 @@ export function OwnedItemsPanel({
   };
 
   const setBankQuantity = (itemId: string, qty: number) => {
-    const next = { ...profile.owned_pool.bank_quantities };
+    const nextBank = { ...profile.owned_pool.bank_quantities };
+    const nextConsumables = { ...profile.owned_pool.consumable_quantities };
     if (qty <= 0) {
-      delete next[itemId];
+      delete nextBank[itemId];
+      if (nextConsumables[itemId] === 0) {
+        delete nextConsumables[itemId];
+      }
     } else {
-      next[itemId] = qty;
+      nextBank[itemId] = qty;
     }
     onChangeProfile({
       ...profile,
       owned_pool: {
         ...profile.owned_pool,
-        bank_quantities: next,
+        bank_quantities: nextBank,
+        consumable_quantities: nextConsumables,
       },
     });
   };

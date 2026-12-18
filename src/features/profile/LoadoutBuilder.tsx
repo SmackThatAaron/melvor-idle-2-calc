@@ -86,10 +86,23 @@ export function LoadoutBuilder({
   previewLocked,
   onChangeProfile,
 }: LoadoutBuilderProps) {
-  const defaultSkillId =
-    catalog.skills.find((s) => s.id === "MelvorBase:Combat")?.id ??
-    catalog.skills[0]?.id ??
-    "MelvorBase:Combat";
+  const loadoutSkillOptions = useMemo(() => {
+    const hasCombat =
+      catalog.skills.some((s) => s.is_combat || s.id === "MelvorBase:Combat") ||
+      catalog.enemies.length > 0 ||
+      catalog.dungeons.length > 0;
+    const options: Array<{ id: string; display_name: string }> = [];
+    if (hasCombat) {
+      options.push({ id: "MelvorBase:Combat", display_name: "Combat" });
+    }
+    for (const s of catalog.skills) {
+      if (s.is_combat || s.id === "MelvorBase:Combat") continue;
+      options.push({ id: s.id, display_name: s.display_name });
+    }
+    return options;
+  }, [catalog.skills, catalog.enemies.length, catalog.dungeons.length]);
+
+  const defaultSkillId = loadoutSkillOptions[0]?.id ?? "MelvorBase:Combat";
 
   const [selectedSkillId, setSelectedSkillId] = useState<string>(defaultSkillId);
   const [enemyOverrideId, setEnemyOverrideId] = useState<string>("");
@@ -120,6 +133,16 @@ export function LoadoutBuilder({
   const isCombatContext =
     selectedSkillId === "MelvorBase:Combat" ||
     Boolean(catalog.skills.find((s) => s.id === selectedSkillId)?.is_combat);
+  const loadoutSkillKey = isCombatContext ? "MelvorBase:Combat" : selectedSkillId;
+
+  // Cancel any in-flight Auto-Equip response whenever the active profile, skill, or enemy changes.
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setAutoEquipping(false);
+    setAutoEquipResult(null);
+    setAutoEquipError(null);
+    setPreviousLoadout(null);
+  }, [profile.id, loadoutSkillKey, enemyOverrideId]);
 
   const activeLoadout: SkillLoadout = useMemo(() => {
     if (isCombatContext && enemyOverrideId) {
@@ -129,8 +152,8 @@ export function LoadoutBuilder({
         createEmptySkillLoadout()
       );
     }
-    return profile.skill_loadouts[selectedSkillId] ?? createEmptySkillLoadout();
-  }, [profile, selectedSkillId, enemyOverrideId, isCombatContext]);
+    return profile.skill_loadouts[loadoutSkillKey] ?? createEmptySkillLoadout();
+  }, [profile, loadoutSkillKey, enemyOverrideId, isCombatContext]);
 
   const commitLoadout = (nextLoadout: SkillLoadout) => {
     if (isCombatContext && enemyOverrideId) {
@@ -151,7 +174,7 @@ export function LoadoutBuilder({
       ...profile,
       skill_loadouts: {
         ...profile.skill_loadouts,
-        [selectedSkillId]: nextLoadout,
+        [loadoutSkillKey]: nextLoadout,
       },
     });
   };
@@ -194,7 +217,7 @@ export function LoadoutBuilder({
       }
     } else {
       for (const r of catalog.recipes) {
-        if (r.skill_id !== selectedSkillId) continue;
+        if (r.skill_id !== loadoutSkillKey) continue;
         const evalRes = evaluateRequirementsLocal(r.requirements, profile, catalog);
         if (!evalRes.unlocked && !previewLocked) continue;
         let autoTarget: AutoEquipTarget | null = null;
@@ -213,7 +236,7 @@ export function LoadoutBuilder({
       }
     }
     return out;
-  }, [catalog, isCombatContext, selectedSkillId, profile, previewLocked]);
+  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked]);
 
   const effectiveTarget = useMemo(() => {
     if (isCombatContext && enemyOverrideId) {
@@ -331,11 +354,20 @@ export function LoadoutBuilder({
 
   const skillToolbeltSlots = useMemo(() => {
     return catalog.toolbelt_slots.filter((slot) => {
-      if (slot.skill_id && slot.skill_id !== selectedSkillId) return false;
+      if (slot.skill_id) {
+        if (isCombatContext) {
+          const slotIsCombatSkill =
+            slot.skill_id === "MelvorBase:Combat" ||
+            Boolean(catalog.skills.find((s) => s.id === slot.skill_id)?.is_combat);
+          if (!slotIsCombatSkill) return false;
+        } else if (slot.skill_id !== loadoutSkillKey) {
+          return false;
+        }
+      }
       const evalRes = evaluateRequirementsLocal(slot.unlock_requirements, profile, catalog);
       return evalRes.unlocked || previewLocked;
     });
-  }, [catalog, selectedSkillId, profile, previewLocked]);
+  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked]);
 
   const consumableLists = useMemo(() => {
     return {
@@ -347,9 +379,18 @@ export function LoadoutBuilder({
     };
   }, [catalog.items]);
 
-  const equippedWeapon = activeLoadout.equipment["MelvorBase:Weapon"]
-    ? itemMap.get(activeLoadout.equipment["MelvorBase:Weapon"])
-    : undefined;
+  const equippedWeapon = useMemo(() => {
+    const directId = activeLoadout.equipment["MelvorBase:Weapon"];
+    if (directId) {
+      const direct = itemMap.get(directId);
+      if (direct) return direct;
+    }
+    for (const itemId of Object.values(activeLoadout.equipment)) {
+      const it = itemMap.get(itemId);
+      if (it?.is_weapon) return it;
+    }
+    return undefined;
+  }, [activeLoadout.equipment, itemMap]);
 
   const availableStances = useMemo(() => {
     if (!equippedWeapon?.weapon_type) return catalog.attack_stances;
@@ -371,17 +412,20 @@ export function LoadoutBuilder({
               <select
                 id="loadout-skill-select"
                 aria-label="Loadout skill"
-                value={selectedSkillId}
+                value={loadoutSkillKey}
                 onChange={(e) => {
+                  requestSeqRef.current += 1;
                   setSelectedSkillId(e.target.value);
                   setEnemyOverrideId("");
                   setSelectedTargetKey("");
+                  setAutoEquipping(false);
                   setAutoEquipResult(null);
                   setAutoEquipError(null);
+                  setPreviousLoadout(null);
                 }}
                 className="mt-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-semibold text-slate-100"
               >
-                {catalog.skills.map((s) => (
+                {loadoutSkillOptions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.display_name}
                   </option>
@@ -398,7 +442,14 @@ export function LoadoutBuilder({
                   <select
                     id="loadout-enemy-override"
                     value={enemyOverrideId}
-                    onChange={(e) => setEnemyOverrideId(e.target.value)}
+                    onChange={(e) => {
+                      requestSeqRef.current += 1;
+                      setEnemyOverrideId(e.target.value);
+                      setAutoEquipping(false);
+                      setAutoEquipResult(null);
+                      setAutoEquipError(null);
+                      setPreviousLoadout(null);
+                    }}
                     className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                   >
                     <option value="">Default Combat Loadout</option>
@@ -638,10 +689,7 @@ export function LoadoutBuilder({
 
               const candidates = catalog.items
                 .filter(
-                  (it) =>
-                    it.is_equipment &&
-                    (it.equipment_slot_type === slot.fits_type ||
-                      it.occupies_slots.includes(slot.id)),
+                  (it) => it.is_equipment && it.equipment_slot_type === slot.fits_type,
                 )
                 .map((it) => {
                   const req = evaluateRequirementsLocal(it.equipment_requirements, profile, catalog);
@@ -772,7 +820,7 @@ export function LoadoutBuilder({
               </div>
             )}
 
-            {selectedSkillId === "MelvorBase:Hunting" && (
+            {loadoutSkillKey === "MelvorBase:Hunting" && (
               <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-200">
                 <input
                   type="checkbox"
@@ -831,6 +879,7 @@ export function LoadoutBuilder({
                       .filter(
                         (sp) =>
                           previewLocked ||
+                          sp.id === activeLoadout.magic_spell ||
                           evaluateRequirementsLocal(sp.unlock_requirements, profile, catalog)
                             .unlocked,
                       )
@@ -862,6 +911,7 @@ export function LoadoutBuilder({
                       .filter(
                         (im) =>
                           previewLocked ||
+                          im.id === activeLoadout.magic_imbuement ||
                           evaluateRequirementsLocal(im.unlock_requirements, profile, catalog)
                             .unlocked,
                       )
@@ -936,8 +986,9 @@ export function LoadoutBuilder({
                       const chosenPrayer = activeLoadout.prayers[ps.id] ?? "";
                       const prayersForSlot = catalog.prayers.filter(
                         (p) =>
-                          p.fits_in_slot === ps.id &&
+                          (p.fits_in_slot === ps.fits_type || p.fits_in_slot === ps.id) &&
                           (previewLocked ||
+                            p.id === chosenPrayer ||
                             evaluateRequirementsLocal(p.unlock_requirements, profile, catalog)
                               .unlocked),
                       );

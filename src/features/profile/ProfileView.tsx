@@ -46,7 +46,10 @@ export function ProfileView({
   const [showWarnings, setShowWarnings] = useState(false);
 
   const totalLevel = Object.values(profile.skills).reduce((sum, s) => sum + (s?.level ?? 0), 0);
-  const gp = profile.owned_pool.currencies["MelvorBase:GoldPieces"] ?? 0;
+  const gp =
+    profile.owned_pool.currencies["MelvorBase:GP"] ??
+    profile.owned_pool.currencies["MelvorBase:GoldPieces"] ??
+    0;
   const slayerCoins = profile.owned_pool.currencies["MelvorBase:SlayerCoins"] ?? 0;
   const schemaWarnings =
     catalog?.unmodeled_schema_warnings ?? syncStatus?.unmodeled_schema_warnings ?? [];
