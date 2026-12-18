@@ -9271,3 +9271,81 @@ fn test_wave_c2_runner_worst_dungeon_wave_fractional_slayer_tier2_and_multipath_
             && r.display_name == "Twin Course (Right Route)"
     ));
 }
+
+#[test]
+fn test_continuous_and_single_window_multistep_schedule_never_reports_zero_target_xp() {
+    let catalog = Arc::new(build_supply_chain_catalog());
+    // Multi-step chain: CopperOre (Mining) -> CopperBar (Smithing), with only a tiny starting
+    // bank of CopperOre so naive 24h Smithing stalls early.
+    let mut profile = default_test_profile();
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:CopperOre", 50);
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    let mut req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::SkillAction(SkillActionTarget::Artisan {
+            skill_id: "MelvorBase:Smithing".to_string(),
+            recipe_id: "MelvorBase:SmeltCopperBar".to_string(),
+            alternative_reward_mode_id: None,
+        }),
+    );
+    req.objective = ObjectiveMetric::TrueNetGpPerHr;
+    req.target_skill_id = Some("MelvorBase:Smithing".to_string());
+    req.stage1_trials = 8;
+
+    // 1. Continuous mode must proportionally split the 24h day across upstream Mining + root Smithing
+    let cont_report = runner
+        .optimize_afk_schedule(&req, &AfkSchedule::Continuous, &token)
+        .expect("Continuous schedule optimization succeeds");
+    assert!(
+        cont_report.blocks.len() >= 2,
+        "Continuous multi-step schedule must split into upstream + root blocks, got {:?}",
+        cont_report.blocks
+    );
+    assert!(
+        approx_eq(cont_report.cycle_hours, 24.0, 1e-3),
+        "Continuous cycle must sum to 24h, got {}",
+        cont_report.cycle_hours
+    );
+    assert!(
+        cont_report.true_xp_per_day > 1_000.0,
+        "Continuous schedule must earn substantial target Smithing XP/day (never 0!), got {}",
+        cont_report.true_xp_per_day
+    );
+    assert!(
+        cont_report.xp_per_day_gain > 0.0,
+        "Continuous auto-balanced schedule must beat stalled root baseline on target XP/day, got gain {}",
+        cont_report.xp_per_day_gain
+    );
+    assert!(
+        cont_report.idle_waste_fraction < 0.1,
+        "Continuous proportional split should have near-zero idle waste, got {}",
+        cont_report.idle_waste_fraction
+    );
+
+    // 2. SingleWindow (24h once-a-day check-in) on a multi-step chain must expand to a 2-window
+    // alternating cycle (gather -> craft) instead of abandoning Smithing at 0 XP/day!
+    let single_report = runner
+        .optimize_afk_schedule(
+            &req,
+            &AfkSchedule::SingleWindow {
+                hours: 24.0,
+                offline_cap_hours: None,
+            },
+            &token,
+        )
+        .expect("SingleWindow schedule optimization succeeds");
+    assert_eq!(
+        single_report.blocks.len(),
+        2,
+        "Stalled SingleWindow multi-step chain should expand to a 2-window alternating cycle"
+    );
+    assert!(
+        single_report.true_xp_per_day > 1_000.0,
+        "SingleWindow multi-step schedule must earn real Smithing XP/day (never 0!), got {}",
+        single_report.true_xp_per_day
+    );
+}

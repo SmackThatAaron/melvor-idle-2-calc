@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatSignedDelta } from "../../lib/format";
+import { getSourceIconUrl } from "../../lib/gameIcons";
 import { previewAlternatives } from "../../lib/ipc";
 import type {
   AlternativePreview,
@@ -271,10 +272,10 @@ export function SourceDropdown({
       style={fixedStyle ?? undefined}
       className={`${
         fixedStyle ? "z-50" : "fixed left-2 top-2 z-50 w-[440px] max-w-[92vw]"
-      } overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl`}
+      } mi2-popover overflow-hidden`}
     >
       {/* Header + Filter Input */}
-      <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
+      <div className="flex items-center gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)] px-3 py-2">
         <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
         <input
           type="text"
@@ -339,15 +340,17 @@ export function SourceDropdown({
             const lockedReasons = lockDescriptions(alt);
             const isLocked = alt.requirement_status !== "Unlocked";
             const isPref = preferredSourceId === alt.source_id;
-            const iconUrl = resolveIconForEntity(catalog, node.item_id, alt.skill_id);
+            const iconUrl =
+              getSourceIconUrl(catalog, alt.source_kind, alt.skill_id) ??
+              resolveIconForEntity(catalog, node.item_id, alt.skill_id);
 
             return (
               <div
                 key={alt.source_id}
                 className={`flex items-start gap-1.5 rounded-lg border p-2 transition ${
                   alt.is_current_selection
-                    ? "border-amber-500/45 bg-amber-500/10"
-                    : "border-slate-800 bg-slate-900/70 hover:border-slate-600 hover:bg-slate-800/80"
+                    ? "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)]"
+                    : "border-[var(--mi2-border)] bg-[var(--mi2-surface)] hover:border-[var(--mi2-border-strong)] hover:bg-[var(--mi2-surface-hover)]"
                 }`}
               >
                 <button
@@ -465,6 +468,8 @@ export function SourceDropdown({
     </div>
   ) : null;
 
+  const triggerIconUrl = getSourceIconUrl(catalog, node.source_kind, node.skill_id);
+
   return (
     <div ref={containerRef} className="relative inline-block max-w-full">
       <button
@@ -473,8 +478,17 @@ export function SourceDropdown({
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={handleToggle}
-        className="group inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1 text-left text-xs font-medium text-slate-100 transition hover:border-amber-500/60 hover:bg-slate-900"
+        className="group inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1 text-left text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
       >
+        {triggerIconUrl && (
+          <GameIcon
+            iconUrl={triggerIconUrl}
+            label={node.source_label}
+            size={16}
+            decorative
+            className="mi2-sprite"
+          />
+        )}
         <span className="truncate">{node.source_label}</span>
         <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
           {reasonBadge.text}

@@ -25,6 +25,7 @@ import {
   formatPercent,
   shortEntityId,
 } from "../../lib/format";
+import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
 import {
   cancelSim,
   onRankingsBatch,
@@ -74,6 +75,49 @@ export type RankingSortColumn =
   | "Method";
 
 type SortDirection = "ascending" | "descending";
+
+type MoneyGuideCategory = "All" | "Combat" | "Skilling" | "Processing" | "Gathering" | "Passive";
+
+const MONEY_GUIDE_CATEGORIES: MoneyGuideCategory[] = [
+  "All",
+  "Combat",
+  "Skilling",
+  "Processing",
+  "Gathering",
+  "Passive",
+];
+
+const GATHERING_SKILL_IDS = new Set([
+  "MelvorBase:Woodcutting",
+  "MelvorBase:Mining",
+  "MelvorBase:Fishing",
+  "MelvorBase:Hunting",
+  "MelvorBase:Thieving",
+  "MelvorBase:Astrology",
+  "MelvorBase:Agility",
+]);
+
+const PASSIVE_SKILL_IDS = new Set(["MelvorBase:Farming", "MelvorBase:Ranching"]);
+
+function matchesMoneyGuideCategory(
+  row: SkillRankingRow,
+  category: MoneyGuideCategory,
+  combatSkillIds: Set<string>,
+): boolean {
+  if (category === "All") return true;
+  const isCombat =
+    "Combat" in row.target ||
+    row.skill_id === "MelvorBase:Combat" ||
+    row.skill_id === "MelvorBase:Slayer" ||
+    combatSkillIds.has(row.skill_id);
+  if (category === "Combat") return isCombat;
+  if (category === "Skilling") return !isCombat;
+  if (category === "Passive") {
+    return PASSIVE_SKILL_IDS.has(row.skill_id) || "Passive" in row.target;
+  }
+  if (category === "Gathering") return !isCombat && GATHERING_SKILL_IDS.has(row.skill_id);
+  return !isCombat && !GATHERING_SKILL_IDS.has(row.skill_id) && !PASSIVE_SKILL_IDS.has(row.skill_id);
+}
 
 type BufferedRankingEvent =
   | { kind: "batch"; payload: RankingsBatchPayload }
@@ -281,6 +325,7 @@ export function RankingsView({
     initialSkillFilter ?? "",
   );
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
   const [scheduleAware, setScheduleAware] = useState<boolean>(
     initialObjective === "BestAfkSchedule",
   );
@@ -633,11 +678,17 @@ export function RankingsView({
     [catalog?.combat_areas],
   );
 
+  const combatSkillIds = useMemo(
+    () => new Set((catalog?.skills ?? []).filter((s) => s.is_combat).map((s) => s.id)),
+    [catalog?.skills],
+  );
+
   const visibleRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = rows.filter((row) => {
       if (isTier1ForbiddenRow(row)) return false;
       if (!previewLocked && row.requirement_status !== "Unlocked") return false;
+      if (!matchesMoneyGuideCategory(row, categoryFilter, combatSkillIds)) return false;
       if (!q) return true;
       const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
       const areaId =
@@ -659,7 +710,29 @@ export function RankingsView({
       compareRankingRows(a, b, sortColumn, sortDirection),
     );
     return sorted;
-  }, [rows, searchQuery, previewLocked, skillNameMap, areaNameMap, sortColumn, sortDirection]);
+  }, [
+    rows,
+    searchQuery,
+    categoryFilter,
+    combatSkillIds,
+    previewLocked,
+    skillNameMap,
+    areaNameMap,
+    sortColumn,
+    sortDirection,
+  ]);
+
+  const topGpRow = useMemo(() => {
+    let best: SkillRankingRow | null = null;
+    for (const r of visibleRows) {
+      if (!best || r.true_net_gp_per_hr > best.true_net_gp_per_hr) {
+        best = r;
+      }
+    }
+    return best;
+  }, [visibleRows]);
+
+  const gpIconUrl = getGameUiIcon(catalog, "gp");
 
   const targetIdCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -719,11 +792,86 @@ export function RankingsView({
 
   return (
     <div className="space-y-3">
+      {/* OSRS Wiki-Inspired Money Making Guide Hero */}
+      <section className="mi2-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)]">
+            <GameIcon
+              iconUrl={gpIconUrl}
+              label="Money Making Guide"
+              size={22}
+              decorative
+              className="mi2-sprite"
+            />
+          </div>
+          <div>
+            <h2 className="text-[14.5px] font-semibold tracking-tight text-[var(--mi2-text)]">
+              Money Making Guide &amp; Skill Rankings
+            </h2>
+            <p className="text-[11.5px] text-[var(--mi2-text-muted)]">
+              True recursive net GP/hr &amp; XP/hr across your unlocked skills, accounting for raw
+              sub-components, consumables, and AFK check-ins.
+            </p>
+          </div>
+        </div>
+
+        {topGpRow && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-[var(--mi2-gold-border)] bg-[var(--mi2-bg)]/85 px-3 py-2 text-left">
+            <GameIcon
+              iconUrl={topGpRow.icon || resolveIconForEntity(catalog, topGpRow.target_id, topGpRow.skill_id)}
+              label="Best unlocked rate"
+              size={24}
+              decorative
+              className="mi2-sprite"
+            />
+            <div>
+              <div className="text-[10px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
+                Best Unlocked Rate
+              </div>
+              <div className="mi2-mono text-xs font-semibold text-[var(--mi2-gold)]">
+                {formatCompact(topGpRow.true_net_gp_per_hr)} GP/hr
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectTarget(topGpRow.target)}
+              aria-label="Inspect top ranked method"
+              className="ml-1 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
+            >
+              Inspect #1
+            </button>
+          </div>
+        )}
+      </section>
+
       {/* Filter & Objective Toolbar */}
       <section
         aria-label="Skill ranking filters and sort controls"
-        className="rounded-xl border border-slate-800 bg-slate-900/75 p-3.5 shadow-sm"
+        className="mi2-card p-3.5"
       >
+        {/* OSRS Wiki Category Pills */}
+        <div
+          role="group"
+          aria-label="Money guide categories"
+          className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-[var(--mi2-border)] pb-2.5"
+        >
+          {MONEY_GUIDE_CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              aria-pressed={categoryFilter === cat}
+              onClick={() => setCategoryFilter(cat)}
+              className={`rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
+                categoryFilter === cat
+                  ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                  : "border border-transparent bg-[var(--mi2-bg)]/70 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Skill Filter */}
           <div className="flex items-center gap-1.5">
@@ -850,7 +998,7 @@ export function RankingsView({
                 if (!listenersReady) return;
                 void launchRankings(rankingRequest);
               }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Re-Rank
@@ -926,14 +1074,14 @@ export function RankingsView({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
-        className="mi2-table-wrapper rounded-xl border border-slate-800 bg-slate-900/75"
+        className="mi2-table-wrapper mi2-card overflow-hidden"
       >
         <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
           <caption id={captionId} className="visually-hidden">
             Skill ranking browser comparing true net GP/hr, effective target XP/hr, total multi-skill
             XP/hr, step-only XP/hr, safe combat kills/hr, and AFK schedule daily yields
           </caption>
-          <thead className="sticky top-0 z-10 bg-slate-950/95 text-[11px] font-semibold tracking-wide text-slate-400 uppercase backdrop-blur">
+          <thead className="sticky top-0 z-10 bg-[var(--mi2-rail)] text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
             <tr>
               <th
                 scope="col"
@@ -1140,10 +1288,17 @@ export function RankingsView({
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="truncate font-semibold text-slate-100 group-hover:text-amber-200">
+                            <span className="truncate font-semibold text-[var(--mi2-text)] group-hover:text-[#f5d388]">
                               {row.display_name}
                             </span>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                            <span className="inline-flex items-center gap-1 rounded bg-[var(--mi2-surface-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mi2-text-muted)]">
+                              <GameIcon
+                                iconUrl={getSkillIconUrl(catalog, row.skill_id)}
+                                label={skillLabel}
+                                size={12}
+                                decorative
+                                className="mi2-sprite"
+                              />
                               {skillLabel}
                             </span>
                             {areaLabel && (
@@ -1182,20 +1337,29 @@ export function RankingsView({
                     </th>
 
                     {/* True Net GP/hr */}
-                    <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
+                    <td className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right align-middle">
                       <div
-                        className={`font-semibold ${
+                        className={`mi2-mono inline-flex items-center justify-end gap-1 font-semibold ${
                           row.true_net_gp_per_hr > 0
-                            ? "text-emerald-300"
+                            ? "text-[var(--mi2-gold)]"
                             : row.true_net_gp_per_hr < 0
-                              ? "text-rose-300"
-                              : "text-slate-300"
+                              ? "text-[var(--mi2-crimson)]"
+                              : "text-[var(--mi2-text-muted)]"
                         }`}
                       >
-                        {formatCompact(row.true_net_gp_per_hr)} GP/hr
+                        {gpIconUrl && (
+                          <GameIcon
+                            iconUrl={gpIconUrl}
+                            label="GP"
+                            size={13}
+                            decorative
+                            className="mi2-sprite"
+                          />
+                        )}
+                        <span>{formatCompact(row.true_net_gp_per_hr)} GP/hr</span>
                       </div>
                       {Math.abs(row.step_only_gp_per_hr - row.true_net_gp_per_hr) > 1 && (
-                        <div className="text-[10px] text-slate-500">
+                        <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
                           Step: {formatCompact(row.step_only_gp_per_hr)} GP/hr
                         </div>
                       )}

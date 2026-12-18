@@ -15,7 +15,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
-import { formatNumber, formatSignedDelta } from "../../lib/format";
+import { WidgetGrid } from "../../components/WidgetGrid";
+import { formatCompact, formatGp, formatNumber, formatSignedDelta } from "../../lib/format";
+import { getGameUiIcon } from "../../lib/gameIcons";
 import {
   cancelSim,
   onSimComplete,
@@ -25,6 +27,12 @@ import {
   runAutoEquip,
   startChainSim,
 } from "../../lib/ipc";
+import {
+  loadWidgetLayout,
+  saveWidgetLayout,
+  type CalcWidgetId,
+  type PersistedWidgetLayout,
+} from "../../lib/widgetLayout";
 import {
   evaluateRequirementsLocal,
   type AutoEquipGoal,
@@ -52,9 +60,11 @@ import {
 } from "../../lib/types";
 import { AfkTimelineTab } from "./AfkTimelineTab";
 import { DagGraphTab } from "./DagGraphTab";
+import { GearBuffsWidget } from "./GearBuffsWidget";
 import { HistogramDrawer } from "./HistogramDrawer";
 import { KpiStrip } from "./KpiStrip";
 import { PinBaselineBar, type PinnedBaseline } from "./PinBaselineBar";
+import { SkillMethodsWidget } from "./SkillMethodsWidget";
 import { StatInspectorDrawer } from "./StatInspectorDrawer";
 import {
   SupplyTreeTable,
@@ -77,6 +87,12 @@ export interface CalculatorViewProps {
   previewLocked: boolean;
   trialDepth: TrialDepth;
   selectedTarget: ChainTarget | null;
+  activeSkillId?: string | null;
+  onSelectSkillId?: (skillId: string) => void;
+  widgetLayout?: PersistedWidgetLayout;
+  editWidgetsMode?: boolean;
+  onChangeWidgetLayout?: (next: PersistedWidgetLayout) => void;
+  onDoneEditWidgets?: () => void;
   cancelGeneration?: number;
   onSelectTarget: (target: ChainTarget | null) => void;
   onChangeProfile: (next: PlayerProfile) => void;
@@ -114,6 +130,12 @@ export function CalculatorView({
   previewLocked,
   trialDepth,
   selectedTarget,
+  activeSkillId = null,
+  onSelectSkillId,
+  widgetLayout: controlledWidgetLayout,
+  editWidgetsMode = false,
+  onChangeWidgetLayout,
+  onDoneEditWidgets,
   cancelGeneration = 0,
   onSelectTarget,
   onChangeProfile,
@@ -129,6 +151,21 @@ export function CalculatorView({
   onSimCancelled,
 }: CalculatorViewProps) {
   const [subTab, setSubTab] = useState<CalculatorSubTab>("tree");
+  const [internalWidgetLayout, setInternalWidgetLayout] = useState<PersistedWidgetLayout>(() =>
+    loadWidgetLayout(),
+  );
+  const effectiveWidgetLayout = controlledWidgetLayout ?? internalWidgetLayout;
+  const handleWidgetLayoutChange = useCallback(
+    (next: PersistedWidgetLayout) => {
+      if (onChangeWidgetLayout) {
+        onChangeWidgetLayout(next);
+      } else {
+        setInternalWidgetLayout(next);
+        saveWidgetLayout(next);
+      }
+    },
+    [onChangeWidgetLayout],
+  );
   const [mode, setMode] = useState<CalcMode>(initialMode ?? "SteadyState");
   const [progressionMode, setProgressionMode] = useState<ProgressionMode>(
     (initialMode ?? "SteadyState") === "SteadyState" ? "FrozenSnapshot" : "Dynamic",
@@ -1116,10 +1153,10 @@ export function CalculatorView({
       {isRunning && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-200 tabular-nums"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-3.5 py-2 text-xs text-[#b5d4ff] tabular-nums"
         >
           <div className="flex items-center gap-2">
-            <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-300" aria-hidden="true" />
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--mi2-sky)]" aria-hidden="true" />
             <span>
               {localProgress
                 ? `Refining Monte Carlo Stage 2: ${Math.round(localProgress.fraction * 100)}% (${formatNumber(localProgress.trialsCompleted)}/${formatNumber(localProgress.trialsTotal)} trials)`
@@ -1129,7 +1166,7 @@ export function CalculatorView({
           <button
             type="button"
             onClick={handleCancelActiveSim}
-            className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-slate-900/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200 hover:border-rose-500/50 hover:text-rose-200"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-sky)]/40 bg-[var(--mi2-surface)] px-2 py-0.5 text-[11px] font-semibold text-[#b5d4ff] hover:border-[var(--mi2-crimson)]/50 hover:text-[var(--mi2-crimson)]"
           >
             <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
             Cancel
@@ -1141,17 +1178,17 @@ export function CalculatorView({
       {simError && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/45 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200"
+          className="flex items-center justify-between gap-2 rounded-xl border border-[var(--mi2-crimson)]/45 bg-[var(--mi2-crimson-soft)] px-3.5 py-2 text-xs text-[#f7a8a8]"
         >
           <span className="inline-flex items-center gap-1.5">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <AlertTriangle className="h-4 w-4 shrink-0 text-[var(--mi2-crimson)]" aria-hidden="true" />
             {simError}
           </span>
           <button
             type="button"
             aria-label="Dismiss simulation error"
             onClick={() => setSimErrorBundle(null)}
-            className="rounded p-0.5 hover:bg-rose-500/20"
+            className="rounded p-0.5 hover:bg-[var(--mi2-crimson)]/20"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -1162,10 +1199,10 @@ export function CalculatorView({
       {autoEquipBanner && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-100 tabular-nums"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--mi2-emerald)]/40 bg-[var(--mi2-emerald-soft)] px-3.5 py-2 text-xs text-[#a5edd0] tabular-nums"
         >
           <div className="flex flex-wrap items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+            <CheckCircle2 className="h-4 w-4 text-[var(--mi2-emerald)]" aria-hidden="true" />
             <span>
               Auto-Equip applied to <strong>{autoEquipBanner.nodeLabel}</strong> (
               {autoEquipBanner.result.slot_diffs.length} slot change(s) ·{" "}
@@ -1178,7 +1215,7 @@ export function CalculatorView({
               type="button"
               disabled={savingAutoEquip}
               onClick={() => void handleSaveAutoEquipToProfile()}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--mi2-emerald)]/25 px-2.5 py-1 text-[11px] font-semibold text-[#d2f9e8] hover:bg-[var(--mi2-emerald)]/35 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Save className="h-3 w-3" aria-hidden="true" />
               {savingAutoEquip ? "Saving…" : "Save Loadout to Profile"}
@@ -1187,7 +1224,7 @@ export function CalculatorView({
               type="button"
               aria-label="Dismiss auto-equip banner"
               onClick={() => setAutoEquipBanner(null)}
-              className="rounded p-0.5 text-emerald-300 hover:bg-emerald-500/20"
+              className="rounded p-0.5 text-[var(--mi2-emerald)] hover:bg-[var(--mi2-emerald)]/20"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -1199,97 +1236,43 @@ export function CalculatorView({
       {preferredNotice && (
         <div
           role="status"
-          className="flex items-center justify-between rounded-xl border border-sky-500/35 bg-sky-500/10 px-3.5 py-1.5 text-xs text-sky-200"
+          className="flex items-center justify-between rounded-xl border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-3.5 py-1.5 text-xs text-[#b5d4ff]"
         >
-          <span>{preferredNotice} (Click Save in the header to persist to disk.)</span>
+          <span>{preferredNotice} (Click Save in the sidebar to persist to disk.)</span>
           <button
             type="button"
             aria-label="Dismiss preferred source notice"
             onClick={() => setPreferredNotice(null)}
-            className="rounded p-0.5 hover:bg-sky-500/20"
+            className="rounded p-0.5 hover:bg-[var(--mi2-sky)]/20"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
 
-      {/* Empty State when no target selected yet */}
-      {!selectedTarget && (
-        <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center">
-          <Target className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
-          <h1 className="text-base font-bold text-slate-100">
-            Choose a Supply-Chain Target to Simulate
-          </h1>
-          <p className="mx-auto mt-1.5 max-w-xl text-xs text-slate-400">
-            Search any live item, recipe, gathering node, enemy, dungeon, or Slayer Master above to
-            solve its full recursive supply chain, compare alternative sources with live inline
-            deltas, and optimize AFK check-in blocks.
-          </p>
-
-          {activeModeSkillId && activeModeSkillName && onOpenRankingsForSkill && (
-            <div className="mt-4 flex flex-col items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onOpenRankingsForSkill(activeModeSkillId, objective)}
-                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-amber-400"
-              >
-                <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                Find Best {activeModeSkillName} Method in Rankings
-              </button>
-              <p className="text-[11px] text-slate-400">
-                Or pick a specific unlocked {activeModeSkillName} activity below to simulate its
-                full supply chain toward your goal:
-              </p>
-            </div>
-          )}
-
-          {quickPickTargets.length > 0 && (
-            <div className="mx-auto mt-5 max-w-3xl">
-              <div className="mb-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
-                {activeModeSkillName
-                  ? `Quick-Start Unlocked ${activeModeSkillName} Activities`
-                  : "Quick-Start Unlocked Activities"}
-              </div>
-              <div className="flex flex-wrap justify-center gap-2">
-                {quickPickTargets.map((pick) => (
-                  <button
-                    key={pick.key}
-                    type="button"
-                    onClick={() => onSelectTarget(pick.target)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-amber-500/60 hover:bg-slate-900"
-                  >
-                    <GameIcon iconUrl={pick.iconUrl} label={pick.label} size={18} decorative />
-                    <span>{pick.label}</span>
-                    <span className="text-[10px] text-slate-400">({pick.subtitle})</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Active Report Workspace */}
+      {/* Active KPI + Baseline Bar */}
       {selectedTarget && (
         <>
-          <PinBaselineBar
-            currentReport={report}
-            pinnedBaseline={pinnedBaseline}
-            onPinBaseline={() => {
-              if (!report) return;
-              setPinnedBaseline({
-                label: targetMeta.label,
-                report,
-              });
-            }}
-            onClearBaseline={() => setPinnedBaseline(null)}
-            onOpenHistogram={() => setHistogramOpen(true)}
-            onOpenStatInspector={() => {
-              if (report) setInspectedNodePathKey(report.root.node_path_key);
-              setStatInspectorOpen(true);
-            }}
-            warningCount={warningCount}
-          />
+          {!effectiveWidgetLayout.widgets.some((w) => w.id === "baseline") && (
+            <PinBaselineBar
+              currentReport={report}
+              pinnedBaseline={pinnedBaseline}
+              onPinBaseline={() => {
+                if (!report) return;
+                setPinnedBaseline({
+                  label: targetMeta.label,
+                  report,
+                });
+              }}
+              onClearBaseline={() => setPinnedBaseline(null)}
+              onOpenHistogram={() => setHistogramOpen(true)}
+              onOpenStatInspector={() => {
+                if (report) setInspectedNodePathKey(report.root.node_path_key);
+                setStatInspectorOpen(true);
+              }}
+              warningCount={warningCount}
+            />
+          )}
 
           <KpiStrip
             report={report}
@@ -1301,108 +1284,391 @@ export function CalculatorView({
               setStatInspectorOpen(true);
             }}
           />
-
-          {/* Sub-View Tabs (Supply Tree | DAG Graph | AFK Timeline) */}
-          <div className="border-b border-slate-800">
-            <div
-              role="tablist"
-              aria-label="Supply-chain workspace views"
-              className="flex items-center gap-1 overflow-x-auto"
-            >
-              {SUB_TABS.map((tab, idx) => {
-                const Icon = tab.icon;
-                const selected = subTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    ref={(el) => {
-                      subTabRefs.current[tab.id] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    id={`calc-subtab-${tab.id}`}
-                    tabIndex={selected ? 0 : -1}
-                    aria-selected={selected}
-                    onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
-                    onClick={() => setSubTab(tab.id)}
-                    className={`mi2-subtab relative inline-flex shrink-0 items-center gap-1.5 px-3.5 py-2 text-xs font-semibold transition ${
-                      selected
-                        ? "text-amber-200"
-                        : "text-slate-400 hover:text-slate-100"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Sub-View Panels */}
-          {!report && !isRunning && !simError && (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center text-xs text-slate-400">
-              <Sparkles className="mx-auto mb-2 h-6 w-6 text-amber-400" aria-hidden="true" />
-              Click Simulate to evaluate this supply chain.
-            </div>
-          )}
-
-          {subTab === "tree" && report && chainRequest && (
-            <div role="tabpanel" aria-labelledby="calc-subtab-tree">
-              <SupplyTreeTable
-                report={report}
-                chainRequest={chainRequest}
-                catalog={catalog}
-                profile={profile}
-                previewLocked={previewLocked}
-                reportMatchesRequest={reportMatchesRequest}
-                nodeOverrides={nodeOverrides}
-                keepByproducts={keepByproducts}
-                autoEquippingPathKey={autoEquippingPathKey}
-                onSwapSource={handleSwapSource}
-                onResetSourceOverride={handleResetSourceOverride}
-                onSavePreferredSource={handleSavePreferredSource}
-                onToggleBankFirst={handleToggleBankFirst}
-                onChangeConsumableMode={handleChangeConsumableMode}
-                onToggleKeepByproduct={handleToggleKeepByproduct}
-                onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
-                onInspectNodeStats={handleInspectNodeStats}
-                onOpenCombatLab={onOpenCombatLab}
-              />
-            </div>
-          )}
-
-          {subTab === "dag" && report && chainRequest && (
-            <div role="tabpanel" aria-labelledby="calc-subtab-dag">
-              <DagGraphTab
-                report={report}
-                chainRequest={chainRequest}
-                catalog={catalog}
-                profile={profile}
-                previewLocked={previewLocked}
-                onSwapSource={handleSwapSource}
-                onResetSourceOverride={handleResetSourceOverride}
-                onSavePreferredSource={handleSavePreferredSource}
-                onInspectNodeStats={handleInspectNodeStats}
-                onOpenCombatLab={onOpenCombatLab}
-              />
-            </div>
-          )}
-
-          {subTab === "afk" && (
-            <div role="tabpanel" aria-labelledby="calc-subtab-afk">
-              <AfkTimelineTab
-                chainRequest={chainRequest}
-                report={report}
-                profile={profile}
-                catalog={catalog}
-                isChainRunning={isRunning}
-                onOpenAfkScheduleModal={onOpenAfkSchedule}
-              />
-            </div>
-          )}
         </>
       )}
+
+      {/* Customizable Apple Widget Grid */}
+      <WidgetGrid
+        layout={effectiveWidgetLayout}
+        editMode={editWidgetsMode}
+        onChangeLayout={handleWidgetLayoutChange}
+        onDoneEdit={() => onDoneEditWidgets?.()}
+        renderWidget={(widgetId: CalcWidgetId) => {
+          if (widgetId === "methods") {
+            return (
+              <SkillMethodsWidget
+                catalog={catalog}
+                profile={profile}
+                previewLocked={previewLocked}
+                activeSkillId={activeSkillId}
+                onSelectSkillId={onSelectSkillId}
+                selectedTarget={selectedTarget}
+                onSelectTarget={(nextTarget) => {
+                  setAutoEquipBanner(null);
+                  onSelectTarget(nextTarget);
+                }}
+                mode={mode}
+                onChangeMode={handleChangeMode}
+                objective={objective}
+                report={report}
+                onOpenRankingsForSkill={onOpenRankingsForSkill}
+              />
+            );
+          }
+
+          if (widgetId === "chain") {
+            if (!selectedTarget) {
+              return (
+                <div className="p-6 text-center">
+                  <Target
+                    className="mx-auto mb-3 h-8 w-8 text-[var(--mi2-gold)]"
+                    aria-hidden="true"
+                  />
+                  <h2 className="text-base font-bold text-[var(--mi2-text)]">
+                    Choose a Supply-Chain Target to Simulate
+                  </h2>
+                  <p className="mx-auto mt-1.5 max-w-md text-xs text-[var(--mi2-text-muted)]">
+                    Click any method in the Skill Methods table or search above to solve its full
+                    recursive supply chain, compare alternative sources with live deltas, and
+                    optimize AFK check-in blocks.
+                  </p>
+
+                  {activeModeSkillId && activeModeSkillName && onOpenRankingsForSkill && (
+                    <div className="mt-4 flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onOpenRankingsForSkill(activeModeSkillId, objective)}
+                        className="mi2-btn-gold inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold shadow-sm"
+                      >
+                        <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                        Find Best {activeModeSkillName} Method in Rankings
+                      </button>
+                      <p className="text-[11px] text-[var(--mi2-text-muted)]">
+                        Or pick an unlocked {activeModeSkillName} activity below:
+                      </p>
+                    </div>
+                  )}
+
+                  {quickPickTargets.length > 0 && (
+                    <div className="mx-auto mt-4 max-w-2xl">
+                      <div className="mb-2 text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
+                        {activeModeSkillName
+                          ? `Quick-Start Unlocked ${activeModeSkillName} Activities`
+                          : "Quick-Start Unlocked Activities"}
+                      </div>
+                      <div className="flex flex-wrap justify-center gap-2">
+                        {quickPickTargets.map((pick) => (
+                          <button
+                            key={pick.key}
+                            type="button"
+                            onClick={() => onSelectTarget(pick.target)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
+                          >
+                            <GameIcon
+                              iconUrl={pick.iconUrl}
+                              label={pick.label}
+                              size={18}
+                              decorative
+                              className="mi2-sprite"
+                            />
+                            <span>{pick.label}</span>
+                            <span className="text-[10px] text-[var(--mi2-text-dim)]">
+                              ({pick.subtitle})
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div className="flex flex-col">
+                {/* Sub-View Tabs (Supply Tree | DAG Graph | AFK Timeline) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)]/70 px-3 pt-2">
+                  <div
+                    role="tablist"
+                    aria-label="Supply-chain workspace views"
+                    className="flex items-center gap-1 overflow-x-auto"
+                  >
+                    {SUB_TABS.map((tab, idx) => {
+                      const Icon = tab.icon;
+                      const selected = subTab === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          ref={(el) => {
+                            subTabRefs.current[tab.id] = el;
+                          }}
+                          type="button"
+                          role="tab"
+                          id={`calc-subtab-${tab.id}`}
+                          tabIndex={selected ? 0 : -1}
+                          aria-selected={selected}
+                          onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+                          onClick={() => setSubTab(tab.id)}
+                          className={`mi2-subtab relative inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
+                            selected
+                              ? "text-[#f5d388]"
+                              : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 pb-1.5 text-[11px] text-[var(--mi2-text-muted)]">
+                    <GameIcon
+                      iconUrl={targetMeta.iconUrl}
+                      label={targetMeta.label}
+                      size={16}
+                      decorative
+                      className="mi2-sprite"
+                    />
+                    <span className="max-w-[180px] truncate font-medium text-[var(--mi2-text)]">
+                      {targetMeta.label}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3.5">
+                  {!report && !isRunning && !simError && (
+                    <div className="rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60 p-8 text-center text-xs text-[var(--mi2-text-muted)]">
+                      <Sparkles
+                        className="mx-auto mb-2 h-6 w-6 text-[var(--mi2-gold)]"
+                        aria-hidden="true"
+                      />
+                      Click Simulate to evaluate this supply chain.
+                    </div>
+                  )}
+
+                  {subTab === "tree" && report && chainRequest && (
+                    <div role="tabpanel" aria-labelledby="calc-subtab-tree">
+                      <SupplyTreeTable
+                        report={report}
+                        chainRequest={chainRequest}
+                        catalog={catalog}
+                        profile={profile}
+                        previewLocked={previewLocked}
+                        reportMatchesRequest={reportMatchesRequest}
+                        nodeOverrides={nodeOverrides}
+                        keepByproducts={keepByproducts}
+                        autoEquippingPathKey={autoEquippingPathKey}
+                        onSwapSource={handleSwapSource}
+                        onResetSourceOverride={handleResetSourceOverride}
+                        onSavePreferredSource={handleSavePreferredSource}
+                        onToggleBankFirst={handleToggleBankFirst}
+                        onChangeConsumableMode={handleChangeConsumableMode}
+                        onToggleKeepByproduct={handleToggleKeepByproduct}
+                        onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
+                        onInspectNodeStats={handleInspectNodeStats}
+                        onOpenCombatLab={onOpenCombatLab}
+                      />
+                    </div>
+                  )}
+
+                  {subTab === "dag" && report && chainRequest && (
+                    <div role="tabpanel" aria-labelledby="calc-subtab-dag">
+                      <DagGraphTab
+                        report={report}
+                        chainRequest={chainRequest}
+                        catalog={catalog}
+                        profile={profile}
+                        previewLocked={previewLocked}
+                        onSwapSource={handleSwapSource}
+                        onResetSourceOverride={handleResetSourceOverride}
+                        onSavePreferredSource={handleSavePreferredSource}
+                        onInspectNodeStats={handleInspectNodeStats}
+                        onOpenCombatLab={onOpenCombatLab}
+                      />
+                    </div>
+                  )}
+
+                  {subTab === "afk" && (
+                    <div role="tabpanel" aria-labelledby="calc-subtab-afk">
+                      <AfkTimelineTab
+                        chainRequest={chainRequest}
+                        report={report}
+                        profile={profile}
+                        catalog={catalog}
+                        isChainRunning={isRunning}
+                        onOpenAfkScheduleModal={onOpenAfkSchedule}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          }
+
+          if (widgetId === "afk") {
+            return (
+              <div className="p-3.5">
+                <div className="mb-3 flex items-center justify-between border-b border-[var(--mi2-border)] pb-2">
+                  <div className="flex items-center gap-2">
+                    <CalendarClock className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+                    <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+                      24h AFK Cycle
+                    </h2>
+                  </div>
+                </div>
+                {selectedTarget ? (
+                  <AfkTimelineTab
+                    chainRequest={chainRequest}
+                    report={report}
+                    profile={profile}
+                    catalog={catalog}
+                    isChainRunning={isRunning}
+                    onOpenAfkScheduleModal={onOpenAfkSchedule}
+                  />
+                ) : (
+                  <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
+                    Select any method to auto-balance its 24h AFK check-in schedule.
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          if (widgetId === "gear") {
+            return (
+              <GearBuffsWidget
+                catalog={catalog}
+                profile={profile}
+                activeSkillId={activeSkillId}
+                report={report}
+                autoEquippingPathKey={autoEquippingPathKey}
+                onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
+                onInspectNodeStats={handleInspectNodeStats}
+              />
+            );
+          }
+
+          if (widgetId === "dag") {
+            return (
+              <div className="p-3.5">
+                <div className="mb-3 flex items-center gap-2 border-b border-[var(--mi2-border)] pb-2">
+                  <GitFork className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+                  <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+                    Supply-Chain DAG Graph
+                  </h2>
+                </div>
+                {report && chainRequest ? (
+                  <DagGraphTab
+                    report={report}
+                    chainRequest={chainRequest}
+                    catalog={catalog}
+                    profile={profile}
+                    previewLocked={previewLocked}
+                    onSwapSource={handleSwapSource}
+                    onResetSourceOverride={handleResetSourceOverride}
+                    onSavePreferredSource={handleSavePreferredSource}
+                    onInspectNodeStats={handleInspectNodeStats}
+                    onOpenCombatLab={onOpenCombatLab}
+                  />
+                ) : (
+                  <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
+                    Select any method to inspect its interactive dependency graph.
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          if (widgetId === "histogram") {
+            return (
+              <div className="p-4 space-y-3">
+                <div className="flex items-center justify-between border-b border-[var(--mi2-border)] pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <GameIcon
+                      iconUrl={getGameUiIcon(catalog, "completion")}
+                      label="Monte Carlo Spread"
+                      size={20}
+                      decorative
+                      className="mi2-sprite"
+                    />
+                    <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+                      Monte Carlo Spread (P10 / P50 / P90)
+                    </h2>
+                  </div>
+                  {report && (
+                    <button
+                      type="button"
+                      onClick={() => setHistogramOpen(true)}
+                      className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
+                    >
+                      Full Ledger
+                    </button>
+                  )}
+                </div>
+                {report ? (
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
+                      <div className="text-[10px] text-[var(--mi2-text-dim)]">P10 (Lucky)</div>
+                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-emerald)]">
+                        {formatCompact(report.target_xp_per_hr_dist.p10)} XP/hr
+                      </div>
+                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                        {formatGp(report.net_gp_per_hr_dist.p10)}/hr
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--mi2-gold-border)]/50 bg-[var(--mi2-bg)]/70 p-2.5">
+                      <div className="text-[10px] text-[#f5d388]">P50 (Median)</div>
+                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text)]">
+                        {formatCompact(report.target_xp_per_hr_dist.p50)} XP/hr
+                      </div>
+                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                        {formatGp(report.net_gp_per_hr_dist.p50)}/hr
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
+                      <div className="text-[10px] text-[var(--mi2-text-dim)]">P90 (Unlucky)</div>
+                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text-muted)]">
+                        {formatCompact(report.target_xp_per_hr_dist.p90)} XP/hr
+                      </div>
+                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                        {formatGp(report.net_gp_per_hr_dist.p90)}/hr
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="py-5 text-center text-xs text-[var(--mi2-text-muted)]">
+                    Simulate a target to view P10 / P50 / P90 variance bounds.
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          return (
+            <div className="p-3">
+              <PinBaselineBar
+                currentReport={report}
+                pinnedBaseline={pinnedBaseline}
+                onPinBaseline={() => {
+                  if (!report) return;
+                  setPinnedBaseline({
+                    label: targetMeta.label,
+                    report,
+                  });
+                }}
+                onClearBaseline={() => setPinnedBaseline(null)}
+                onOpenHistogram={() => setHistogramOpen(true)}
+                onOpenStatInspector={() => {
+                  if (report) setInspectedNodePathKey(report.root.node_path_key);
+                  setStatInspectorOpen(true);
+                }}
+                warningCount={warningCount}
+              />
+            </div>
+          );
+        }}
+      />
 
       {/* Slide-Over Drawers (native <dialog>) */}
       <HistogramDrawer

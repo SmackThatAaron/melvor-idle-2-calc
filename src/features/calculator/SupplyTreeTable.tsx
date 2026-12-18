@@ -20,6 +20,7 @@ import {
   formatHours,
   shortEntityId,
 } from "../../lib/format";
+import { getGameUiIcon } from "../../lib/gameIcons";
 import type {
   AutoEquipTarget,
   CatalogIndexDto,
@@ -303,6 +304,8 @@ export function SupplyTreeTable({
   };
 
   const keepSet = useMemo(() => new Set(keepByproducts), [keepByproducts]);
+  const bankIconUrl = getGameUiIcon(catalog, "bank");
+  const gpIconUrl = getGameUiIcon(catalog, "gp");
 
   return (
     <div className="space-y-2.5">
@@ -350,34 +353,34 @@ export function SupplyTreeTable({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
-        className="mi2-table-wrapper rounded-xl border border-slate-800 bg-slate-900/75"
+        className="mi2-table-wrapper rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60"
       >
-        <table className="w-full min-w-[980px] border-separate border-spacing-0 text-left text-xs">
+        <table className="w-full min-w-[920px] border-separate border-spacing-0 text-left text-xs">
           <caption id={captionId} className="visually-hidden">
             Supply-chain breakdown table showing recursive dependencies, acquisition sources,
             consumable depletion controls, time, XP, and GP cost
           </caption>
-          <thead className="sticky top-0 z-10 bg-slate-950/95 text-[11px] font-semibold tracking-wide text-slate-400 uppercase backdrop-blur">
+          <thead className="sticky top-0 z-10 bg-[var(--mi2-rail)] text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
             <tr>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5">
                 Item / Step
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right">
                 Qty Needed
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5">
                 Source (Inline Δ)
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5">
                 Loadout / Consumables / Controls
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right">
                 Active / Passive
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right">
                 Skill XP
               </th>
-              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+              <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right">
                 GP / Input Cost
               </th>
             </tr>
@@ -449,7 +452,13 @@ export function SupplyTreeTable({
                         <span className="mt-1 inline-block h-3.5 w-4 shrink-0 border-b border-l border-slate-700/70" aria-hidden="true" />
                       )}
 
-                      <GameIcon iconUrl={iconUrl} label={node.display_name} size={22} decorative />
+                      <GameIcon
+                        iconUrl={iconUrl}
+                        label={node.display_name}
+                        size={22}
+                        decorative
+                        className="mi2-sprite"
+                      />
 
                       <div className="min-w-0">
                         <div className="font-semibold text-slate-100">{node.display_name}</div>
@@ -642,7 +651,17 @@ export function SupplyTreeTable({
                               : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
                           }`}
                         >
-                          <Archive className="h-3 w-3" aria-hidden="true" />
+                          {bankIconUrl ? (
+                            <GameIcon
+                              iconUrl={bankIconUrl}
+                              label="Bank"
+                              size={13}
+                              decorative
+                              className="mi2-sprite"
+                            />
+                          ) : (
+                            <Archive className="h-3 w-3" aria-hidden="true" />
+                          )}
                           Use Bank First
                         </button>
 
@@ -663,7 +682,17 @@ export function SupplyTreeTable({
                                   : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
                             }`}
                           >
-                            <Coins className="h-3 w-3" aria-hidden="true" />
+                            {gpIconUrl ? (
+                              <GameIcon
+                                iconUrl={gpIconUrl}
+                                label="GP"
+                                size={13}
+                                decorative
+                                className="mi2-sprite"
+                              />
+                            ) : (
+                              <Coins className="h-3 w-3" aria-hidden="true" />
+                            )}
                             Byproducts:{" "}
                             {allByproductsKept
                               ? "Keep"

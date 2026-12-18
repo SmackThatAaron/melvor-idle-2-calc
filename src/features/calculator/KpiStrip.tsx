@@ -107,20 +107,20 @@ export function KpiStrip({
     <section aria-label="Headline simulation KPIs" className="space-y-2.5">
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
         {/* Card 1: True Net GP/hr */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+        <div className="mi2-card p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--mi2-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
-              <Coins className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              <Coins className="h-3.5 w-3.5 text-[var(--mi2-gold)]" aria-hidden="true" />
               True Net GP/hr
             </span>
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+            <span className="rounded bg-[var(--mi2-surface-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--mi2-text-muted)]">
               {effectiveDenominator === "ActiveTime" ? "Active Denom" : "Wall-Clock"}
             </span>
           </div>
-          <div className="mt-1.5 text-xl font-bold tracking-tight text-amber-300 tabular-nums">
+          <div className="mi2-mono mt-1.5 text-xl font-bold tracking-tight text-[var(--mi2-gold)]">
             {formatRate(report.true_net_gp_per_hr, "GP")}
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
             <span>Step-only: {formatRate(report.step_only_gp_per_hr, "GP")}</span>
             <span
               className={`font-medium ${marginToneClass}`}
@@ -132,21 +132,21 @@ export function KpiStrip({
         </div>
 
         {/* Card 2: Effective Target XP/hr + Total Multi-Skill XP/hr */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+        <div className="mi2-card p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--mi2-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              <Sparkles className="h-3.5 w-3.5 text-[var(--mi2-emerald)]" aria-hidden="true" />
               Effective Target XP/hr
             </span>
-            <span className="text-[10px] text-slate-400">
+            <span className="text-[10px] text-[var(--mi2-text-dim)]">
               {Object.keys(report.xp_by_skill).length} skill(s)
             </span>
           </div>
-          <div className="mt-1.5 text-xl font-bold tracking-tight text-emerald-300 tabular-nums">
+          <div className="mi2-mono mt-1.5 text-xl font-bold tracking-tight text-[var(--mi2-emerald)]">
             {formatRate(report.effective_target_xp_per_hr, "XP")}
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
-            <span className="text-sky-300">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
+            <span className="text-[var(--mi2-sky)]">
               Total: {formatRate(report.total_combined_xp_per_hr, "XP")}
             </span>
             <span>Step-only: {formatRate(report.step_only_xp_per_hr, "XP")}</span>
@@ -154,32 +154,34 @@ export function KpiStrip({
         </div>
 
         {/* Card 3: Active & Passive Wall-Clock Time */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+        <div className="mi2-card p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--mi2-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
-              <Clock className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              <Clock className="h-3.5 w-3.5 text-[var(--mi2-sky)]" aria-hidden="true" />
               Active &amp; Passive Time
             </span>
-            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+            <span className="rounded bg-[var(--mi2-sky)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#9ec5fc] tabular-nums">
               Out: {formatCompact(report.output_quantity)}
             </span>
           </div>
-          <div className="mt-1.5 flex items-baseline gap-2.5 tabular-nums">
+          <div className="mi2-mono mt-1.5 flex items-baseline gap-2.5">
             <span
               className={`text-xl font-bold tracking-tight ${
-                effectiveDenominator === "ActiveTime" ? "text-slate-100" : "text-slate-300"
+                effectiveDenominator === "ActiveTime"
+                  ? "text-[var(--mi2-text)]"
+                  : "text-[var(--mi2-text-muted)]"
               }`}
             >
               {formatHours(report.active_hours)}
             </span>
-            <span className="text-xs text-slate-400">active</span>
+            <span className="text-xs text-[var(--mi2-text-dim)]">active</span>
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
             <span
               className={
                 effectiveDenominator === "WallClockMax"
-                  ? "font-semibold text-amber-300"
-                  : "text-slate-400"
+                  ? "font-semibold text-[var(--mi2-gold)]"
+                  : "text-[var(--mi2-text-muted)]"
               }
             >
               Passive wall: {formatHours(report.passive_wall_hours)}
@@ -189,17 +191,17 @@ export function KpiStrip({
         </div>
 
         {/* Card 4: P10–P90 Distribution Band */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+        <div className="mi2-card p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--mi2-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
-              <BarChart3 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+              <BarChart3 className="h-3.5 w-3.5 text-[#a78bfa]" aria-hidden="true" />
               P10–P90 Band
             </span>
             <span
               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
                 isStage1Preview
-                  ? "bg-amber-500/20 text-amber-200"
-                  : "bg-emerald-500/15 text-emerald-300"
+                  ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                  : "bg-[var(--mi2-emerald-soft)] text-[var(--mi2-emerald)]"
               }`}
             >
               {isStage1Preview
@@ -207,10 +209,10 @@ export function KpiStrip({
                 : `${formatNumber(report.trials_completed)} trials`}
             </span>
           </div>
-          <div className="mt-1.5 text-sm font-semibold text-slate-100 tabular-nums">
+          <div className="mi2-mono mt-1.5 text-sm font-semibold text-[var(--mi2-text)]">
             {formatHours(report.time_hours_dist.p10)} – {formatHours(report.time_hours_dist.p90)}
           </div>
-          <div className="mt-2 flex items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+          <div className="mt-2 flex items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
             <span>
               GP: {formatCompact(report.net_gp_per_hr_dist.p10)}–
               {formatCompact(report.net_gp_per_hr_dist.p90)}/hr
@@ -219,14 +221,14 @@ export function KpiStrip({
               <button
                 type="button"
                 onClick={onOpenHistogram}
-                className="font-semibold text-violet-300 hover:text-violet-200 hover:underline"
+                className="font-semibold text-[#c4b5fd] hover:underline"
               >
                 Histograms
               </button>
               <button
                 type="button"
                 onClick={onOpenStatInspector}
-                className="font-semibold text-sky-300 hover:text-sky-200 hover:underline"
+                className="font-semibold text-[var(--mi2-sky)] hover:underline"
               >
                 Stats
               </button>

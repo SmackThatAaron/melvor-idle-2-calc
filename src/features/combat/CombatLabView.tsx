@@ -787,14 +787,14 @@ export function CombatLabView({
       {/* Top Target Picker & Combat Controls */}
       <section
         aria-label="Combat Lab target and simulation controls"
-        className="rounded-xl border border-slate-800 bg-slate-900/75 p-3.5 shadow-sm"
+        className="mi2-card p-3.5"
       >
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Category Switcher */}
           <div
             role="group"
             aria-label="Combat target category"
-            className="inline-flex overflow-hidden rounded-md border border-slate-700 bg-slate-950"
+            className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)]"
           >
             {(
               [
@@ -810,8 +810,8 @@ export function CombatLabView({
                 onClick={() => handlePickerKindSwitch(cat.id)}
                 className={`px-2.5 py-1.5 text-xs font-semibold transition ${
                   pickerKind === cat.id
-                    ? "bg-amber-500/20 text-amber-200"
-                    : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                    ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                    : "text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
                 }`}
               >
                 {cat.label}

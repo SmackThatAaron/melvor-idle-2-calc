@@ -792,13 +792,13 @@ export function TargetPicker({
   return (
     <section
       aria-label="Target and calculation controls"
-      className="rounded-xl border border-slate-800 bg-slate-900/75 p-3.5 shadow-sm"
+      className="mi2-card p-3.5"
     >
       {/* Row 1: Target Combobox + Objective + Progression + Run */}
       <div className="flex flex-wrap items-center gap-2.5">
         {/* Selected Target Pill + Search Combobox */}
-        <div ref={containerRef} className="relative min-w-[280px] flex-1">
-          <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 focus-within:border-amber-500/70">
+        <div ref={containerRef} className="relative min-w-[260px] flex-1">
+          <div className="flex items-center gap-2 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 focus-within:border-[var(--mi2-gold-border)]">
             {selectedTarget ? (
               <GameIcon
                 iconUrl={selectedMeta.iconUrl}
@@ -877,10 +877,10 @@ export function TargetPicker({
               id={listboxId}
               role="listbox"
               aria-label="Available targets"
-              className="absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl"
+              className="mi2-popover absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden"
             >
               {/* Category Filter Pills */}
-              <div className="flex flex-wrap items-center gap-1 border-b border-slate-800 bg-slate-900/90 px-2.5 py-2">
+              <div className="flex flex-wrap items-center gap-1 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)] px-2.5 py-2">
                 <Search className="mr-1 h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                 {CATEGORY_TABS.map((cat) => (
                   <button
@@ -1029,7 +1029,7 @@ export function TargetPicker({
             type="button"
             disabled={isRunning}
             onClick={onRunNow}
-            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isRunning ? (
               <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -1043,7 +1043,7 @@ export function TargetPicker({
             type="button"
             onClick={() => onFindBestForSkill(activeModeSkillId)}
             title={`Rank all unlocked ${activeModeSkillName} methods to pick the best one for this goal`}
-            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
+            className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
           >
             <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
             Find Best {activeModeSkillName}
@@ -1057,7 +1057,7 @@ export function TargetPicker({
               inputRef.current?.focus();
             }}
             title="Select a recipe, item, enemy, dungeon, or Slayer Master first"
-            className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-3 py-1.5 text-xs font-semibold text-[#f5d388] transition hover:brightness-110"
           >
             <Search className="h-3.5 w-3.5" aria-hidden="true" />
             Pick Target
@@ -1066,7 +1066,7 @@ export function TargetPicker({
       </div>
 
       {/* Row 2: Calculation Mode Bar + Parameter Inputs */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2.5">
+      <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--mi2-border)] pt-2.5">
         <span className="text-[11px] font-medium text-slate-400">Mode</span>
         <div
           role="group"

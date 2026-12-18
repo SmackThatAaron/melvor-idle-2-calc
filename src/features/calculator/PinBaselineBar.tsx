@@ -77,7 +77,7 @@ export function PinBaselineBar({
       : null;
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-800 bg-slate-900/60 px-3.5 py-2 text-xs">
+    <div className="mi2-card flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2 text-xs">
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"

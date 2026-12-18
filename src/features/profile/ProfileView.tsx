@@ -9,7 +9,9 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
+import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatNumber } from "../../lib/format";
+import { getGameUiIcon } from "../../lib/gameIcons";
 import type { CatalogIndexDto, PlayerProfile, SyncStatusDto } from "../../lib/types";
 import { LoadoutBuilder } from "./LoadoutBuilder";
 import { OwnedItemsPanel } from "./OwnedItemsPanel";
@@ -62,10 +64,10 @@ export function ProfileView({
 
   if (!catalog) {
     return (
-      <div className="mx-auto max-w-2xl rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center">
-        <Sparkles className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
-        <h1 className="text-lg font-bold text-slate-100">Sync Melvor Idle 2 Game Data</h1>
-        <p className="mt-2 text-xs text-slate-400">
+      <div className="mi2-card mx-auto max-w-2xl p-8 text-center">
+        <Sparkles className="mx-auto mb-3 h-8 w-8 text-[var(--mi2-gold)]" aria-hidden="true" />
+        <h1 className="text-lg font-bold text-[var(--mi2-text)]">Sync Melvor Idle 2 Game Data</h1>
+        <p className="mt-2 text-xs text-[var(--mi2-text-muted)]">
           {syncStatus?.message ||
             "Connect your local Melvor Idle 2 Steam installation to extract live items, skills, recipes, enemies, and icons."}
         </p>
@@ -73,7 +75,7 @@ export function ProfileView({
           <button
             type="button"
             onClick={() => void onSyncSteam().catch(() => {})}
-            className="inline-flex items-center gap-2 rounded-md bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+            className="mi2-btn-gold inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             Sync from Steam
@@ -83,13 +85,16 @@ export function ProfileView({
     );
   }
 
+  const gpIconUrl = getGameUiIcon(catalog, "gp");
+  const bankIconUrl = getGameUiIcon(catalog, "bank");
+
   return (
     <div className="space-y-4">
       {/* Top Profile Identity & Persistence Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
+      <div className="mi2-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
-            <label htmlFor="profile-display-name" className="text-xs font-medium text-slate-400">
+            <label htmlFor="profile-display-name" className="text-xs font-medium text-[var(--mi2-text-muted)]">
               Profile Name
             </label>
             <input
@@ -97,23 +102,29 @@ export function ProfileView({
               type="text"
               value={profile.name}
               onChange={(e) => onChangeProfile({ ...profile, name: e.target.value })}
-              className="w-48 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-sm font-semibold text-slate-100"
+              className="w-48 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1 text-sm font-semibold text-[var(--mi2-text)]"
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300 tabular-nums">
-            <span className="rounded bg-slate-800 px-2 py-1">
-              Total Lv <strong className="text-amber-300">{formatNumber(totalLevel)}</strong>
+          <div className="mi2-mono flex flex-wrap items-center gap-2 text-xs text-[var(--mi2-text-muted)]">
+            <span className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/80 px-2.5 py-1">
+              Total Lv <strong className="text-[var(--mi2-gold)]">{formatNumber(totalLevel)}</strong>
             </span>
-            <span className="rounded bg-slate-800 px-2 py-1">
-              GP <strong className="text-emerald-300">{formatCompact(gp)}</strong>
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/80 px-2.5 py-1">
+              {gpIconUrl && (
+                <GameIcon iconUrl={gpIconUrl} label="GP" size={14} decorative className="mi2-sprite" />
+              )}
+              GP <strong className="text-[var(--mi2-emerald)]">{formatCompact(gp)}</strong>
             </span>
-            <span className="rounded bg-slate-800 px-2 py-1">
-              Slayer Coins <strong className="text-sky-300">{formatCompact(slayerCoins)}</strong>
+            <span className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/80 px-2.5 py-1">
+              Slayer Coins <strong className="text-[var(--mi2-sky)]">{formatCompact(slayerCoins)}</strong>
             </span>
-            <span className="rounded bg-slate-800 px-2 py-1">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/80 px-2.5 py-1">
+              {bankIconUrl && (
+                <GameIcon iconUrl={bankIconUrl} label="Bank" size={14} decorative className="mi2-sprite" />
+              )}
               Owned Gear{" "}
-              <strong className="text-slate-100">{profile.owned_pool.owned_items.length}</strong>
+              <strong className="text-[var(--mi2-text)]">{profile.owned_pool.owned_items.length}</strong>
             </span>
           </div>
         </div>
@@ -124,7 +135,7 @@ export function ProfileView({
               type="button"
               aria-expanded={showWarnings}
               onClick={() => setShowWarnings((w) => !w)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-xs font-medium text-[#f5d388] hover:brightness-110"
             >
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
               {schemaWarnings.length} Schema Warning{schemaWarnings.length === 1 ? "" : "s"}
@@ -134,7 +145,7 @@ export function ProfileView({
           <button
             type="button"
             onClick={onOpenSaveImport}
-            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-emerald)]/35 bg-[var(--mi2-emerald-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--mi2-emerald)] hover:brightness-110"
           >
             <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
             Import .sav
@@ -144,10 +155,10 @@ export function ProfileView({
             type="button"
             disabled={saving}
             onClick={() => void onSaveProfile(profile).catch(() => {})}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-semibold transition ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
               isDirty
-                ? "bg-amber-500 text-slate-950 hover:bg-amber-400"
-                : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
+                ? "mi2-btn-gold"
+                : "border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
             }`}
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />

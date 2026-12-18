@@ -1,26 +1,25 @@
 import {
   AlertTriangle,
-  Calculator,
+  Check,
   Clock,
   CloudSun,
   CopyPlus,
-  Eye,
   FileUp,
   FolderSearch,
-  Layers,
+  LayoutGrid,
+  PanelLeftOpen,
   RefreshCw,
   Save,
-  Shield,
-  SlidersHorizontal,
+  Settings,
   Sparkles,
   Trash2,
-  Trophy,
   X,
   XCircle,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { formatAfkScheduleSummary, formatNumber } from "../lib/format";
+import { getGameUiIcon, getSkillIconUrl, type GameUiIconKey } from "../lib/gameIcons";
 import { pickSteamDirectory } from "../lib/ipc";
 import type {
   CatalogIndexDto,
@@ -33,6 +32,8 @@ import type {
   TrialDepth,
   WorkspaceTab,
 } from "../lib/types";
+import type { WidgetPresetId } from "../lib/widgetLayout";
+import { GameIcon } from "./GameIcon";
 
 export interface GlobalHeaderProps {
   activeTab: WorkspaceTab;
@@ -60,13 +61,43 @@ export interface GlobalHeaderProps {
   onCancelSim: () => void;
   onOpenAfkSchedule: () => void;
   onChangeTimeWeather: (next: TimeWeatherConfig) => void;
+  // Optional App-shell topbar integration props
+  layout?: "standalone" | "topbar";
+  sidebarCollapsed?: boolean;
+  onExpandSidebar?: () => void;
+  activeSkillId?: string | null;
+  editWidgetsMode?: boolean;
+  onToggleEditWidgets?: () => void;
+  activeWidgetPreset?: WidgetPresetId;
+  onSelectWidgetPreset?: (preset: Exclude<WidgetPresetId, "custom">) => void;
+  steamModalOpen?: boolean;
+  onSteamModalOpenChange?: (open: boolean) => void;
+  deleteDialogOpen?: boolean;
+  onDeleteDialogOpenChange?: (open: boolean) => void;
 }
 
-const WORKSPACE_TABS: Array<{ id: WorkspaceTab; label: string; icon: typeof Calculator }> = [
-  { id: "calculator", label: "Calculator", icon: Calculator },
-  { id: "rankings", label: "Rankings", icon: Trophy },
-  { id: "profile", label: "Profile & Loadouts", icon: SlidersHorizontal },
-  { id: "combat", label: "Combat Lab", icon: Shield },
+const STANDALONE_TABS: Array<{
+  id: WorkspaceTab;
+  label: string;
+  accessibleName: string;
+  iconKey: GameUiIconKey;
+}> = [
+  { id: "calculator", label: "Calculator", accessibleName: "Calculator", iconKey: "crafting" },
+  {
+    id: "rankings",
+    label: "Money Guide",
+    accessibleName: "Money Guide & Rankings",
+    iconKey: "gp",
+  },
+  { id: "profile", label: "Profile & Loadouts", accessibleName: "Profile & Loadouts", iconKey: "bank" },
+  { id: "combat", label: "Combat Lab", accessibleName: "Combat Lab", iconKey: "combat" },
+];
+
+const PRESET_PILLS: Array<{ id: Exclude<WidgetPresetId, "custom">; label: string }> = [
+  { id: "osrsSplit", label: "Table + Chain" },
+  { id: "tableOnly", label: "Full Table" },
+  { id: "afkFocus", label: "AFK Focus" },
+  { id: "studio", label: "Full Studio" },
 ];
 
 export function GlobalHeader({
@@ -95,17 +126,49 @@ export function GlobalHeader({
   onCancelSim,
   onOpenAfkSchedule,
   onChangeTimeWeather,
+  layout = "standalone",
+  sidebarCollapsed = false,
+  onExpandSidebar,
+  activeSkillId = null,
+  editWidgetsMode = false,
+  onToggleEditWidgets,
+  activeWidgetPreset = "osrsSplit",
+  onSelectWidgetPreset,
+  steamModalOpen: controlledSteamOpen,
+  onSteamModalOpenChange,
+  deleteDialogOpen: controlledDeleteOpen,
+  onDeleteDialogOpenChange,
 }: GlobalHeaderProps) {
-  const [steamModalOpen, setSteamModalOpen] = useState(false);
+  const [internalSteamOpen, setInternalSteamOpen] = useState(false);
   const [steamPathInput, setSteamPathInput] = useState("");
   const [steamModalBusy, setSteamModalBusy] = useState(false);
   const [steamModalError, setSteamModalError] = useState<string | null>(null);
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [internalDeleteOpen, setInternalDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const steamModalOpen = controlledSteamOpen ?? internalSteamOpen;
+  const setSteamModalOpen = (open: boolean) => {
+    if (onSteamModalOpenChange) {
+      onSteamModalOpenChange(open);
+    } else {
+      setInternalSteamOpen(open);
+    }
+  };
+
+  const deleteDialogOpen = controlledDeleteOpen ?? internalDeleteOpen;
+  const setDeleteDialogOpen = (open: boolean) => {
+    if (onDeleteDialogOpenChange) {
+      onDeleteDialogOpenChange(open);
+    } else {
+      setInternalDeleteOpen(open);
+    }
+  };
 
   const steamDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
+  const settingsContainerRef = useRef<HTMLDivElement | null>(null);
   const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const isMountedRef = useRef(true);
   const steamSeqRef = useRef(0);
@@ -124,6 +187,28 @@ export function GlobalHeader({
       deleteSeqRef.current += 1;
     };
   }, []);
+
+  // Light-dismiss Settings popover on click outside or Escape
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const container = settingsContainerRef.current;
+      if (container && !container.contains(e.target as Node)) {
+        setSettingsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [settingsOpen]);
 
   useEffect(() => {
     const dialog = steamDialogRef.current;
@@ -243,17 +328,17 @@ export function GlobalHeader({
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     let nextIdx: number | null = null;
     if (e.key === "ArrowRight") {
-      nextIdx = (idx + 1) % WORKSPACE_TABS.length;
+      nextIdx = (idx + 1) % STANDALONE_TABS.length;
     } else if (e.key === "ArrowLeft") {
-      nextIdx = (idx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
+      nextIdx = (idx - 1 + STANDALONE_TABS.length) % STANDALONE_TABS.length;
     } else if (e.key === "Home") {
       nextIdx = 0;
     } else if (e.key === "End") {
-      nextIdx = WORKSPACE_TABS.length - 1;
+      nextIdx = STANDALONE_TABS.length - 1;
     }
     if (nextIdx !== null) {
       e.preventDefault();
-      const nextTab = WORKSPACE_TABS[nextIdx].id;
+      const nextTab = STANDALONE_TABS[nextIdx].id;
       onSelectTab(nextTab);
       const nextEl =
         tabButtonRefs.current[nextTab] ?? document.getElementById(`workspace-tab-${nextTab}`);
@@ -273,205 +358,145 @@ export function GlobalHeader({
   const schemaWarningCount =
     syncStatus?.unmodeled_schema_warnings.length ?? catalog?.unmodeled_schema_warnings.length ?? 0;
 
+  const activeSkillSummary =
+    activeSkillId && catalog ? catalog.skills.find((s) => s.id === activeSkillId) ?? null : null;
+
+  const nonDefaultSettingCount =
+    (previewLocked ? 1 : 0) +
+    (denominator !== "ActiveTime" ? 1 : 0) +
+    (trialDepth !== 2000 ? 1 : 0) +
+    (isPinnedEnv ? 1 : 0);
+
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
-  return (
-    <header className="sticky top-0 z-30 border-b border-slate-800 bg-[#0b111e]/95 backdrop-blur">
-      {/* Row 1: Brand, Workspace Tabs, Steam Sync */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-2.5">
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-amber-500/20 text-amber-400 ring-1 ring-amber-500/40">
-              <Layers className="h-4 w-4" aria-hidden="true" />
-            </div>
-            <div>
-              <span className="text-sm font-bold tracking-tight text-slate-100">
-                Melvor Idle 2
-              </span>
-              <span className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-amber-300 uppercase">
-                Calc
-              </span>
-            </div>
-          </div>
+  const renderSettingsPopover = () => (
+    <div ref={settingsContainerRef} className="relative">
+      <button
+        type="button"
+        aria-expanded={settingsOpen}
+        aria-haspopup="dialog"
+        aria-label="Simulation Settings"
+        onClick={() => setSettingsOpen((o) => !o)}
+        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+          settingsOpen || nonDefaultSettingCount > 0
+            ? "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+            : "border-[var(--mi2-border)] bg-[var(--mi2-surface)] text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
+        }`}
+      >
+        <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Settings</span>
+        {nonDefaultSettingCount > 0 && (
+          <span className="mi2-mono rounded-full bg-[var(--mi2-gold)] px-1.5 py-0.2 text-[10px] font-bold text-[#16120b]">
+            {nonDefaultSettingCount}
+          </span>
+        )}
+      </button>
 
-          <nav aria-label="Workspace">
-            <div role="tablist" className="flex items-center gap-1 rounded-lg bg-slate-900/90 p-1 ring-1 ring-slate-800">
-              {WORKSPACE_TABS.map((tab, idx) => {
-                const Icon = tab.icon;
-                const selected = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    ref={(el) => {
-                      tabButtonRefs.current[tab.id] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    id={`workspace-tab-${tab.id}`}
-                    tabIndex={selected ? 0 : -1}
-                    aria-selected={selected}
-                    aria-controls={`workspace-panel-${tab.id}`}
-                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                    onClick={() => onSelectTab(tab.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-                      selected
-                        ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/50"
-                        : "text-slate-400 hover:bg-slate-800/80 hover:text-slate-100"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </nav>
-        </div>
-
-        {/* Steam Sync Status + Controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="status"
-            className={`inline-flex items-center gap-2 rounded-md border px-2.5 py-1 text-xs tabular-nums ${
-              syncStatus?.synced
-                ? syncStatus.patch_updated
-                  ? "border-sky-500/40 bg-sky-500/10 text-sky-200"
-                  : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                : "border-amber-500/40 bg-amber-500/10 text-amber-200"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                syncing
-                  ? "animate-pulse bg-amber-400"
-                  : syncStatus?.synced
-                    ? "bg-emerald-400"
-                    : "bg-amber-400"
-              }`}
-              aria-hidden="true"
-            />
-            {syncing ? (
-              <span>Syncing Steam data…</span>
-            ) : syncStatus?.synced ? (
-              <span>
-                {syncStatus.patch_updated ? "Patch Updated" : "Steam Synced"} ·{" "}
-                {formatNumber(syncStatus.item_count)} items
-              </span>
-            ) : (
-              <span>Not Synced</span>
-            )}
-            {schemaWarningCount > 0 && (
-              <span
-                className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
-                title={`${schemaWarningCount} unmodeled schema warning(s)`}
-              >
-                <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                {schemaWarningCount}
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void onSyncSteam().catch(() => {})}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-100 transition hover:border-amber-500/60 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`}
-              aria-hidden="true"
-            />
-            Sync from Steam
-          </button>
-
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => setSteamModalOpen(true)}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100 disabled:opacity-60"
-            aria-label="Choose Steam folder"
-          >
-            <FolderSearch className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden xl:inline">Steam Folder</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Row 2: Profile Actions, Environment, AFK Schedule, Denominator, Preview Locked, Trial Depth */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2 text-xs">
-        {/* Profile Controls */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <label htmlFor="global-profile-select" className="text-[11px] font-medium text-slate-400">
-            Profile
-          </label>
-          <select
-            id="global-profile-select"
-            value={activeProfile.id}
-            onChange={(e) => onSelectProfile(e.target.value)}
-            className="max-w-[180px] rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-100"
-          >
-            {!isSavedInList && (
-              <option value={activeProfile.id}>{activeProfile.name} (Unsaved)</option>
-            )}
-            {profiles.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} (Lv {p.total_level})
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            disabled={savingProfile}
-            onClick={() => void onSaveProfile().catch(() => {})}
-            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-              isProfileDirty
-                ? "bg-amber-500 text-slate-950 hover:bg-amber-400"
-                : "border border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700"
-            }`}
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            {savingProfile ? "Saving…" : isProfileDirty ? "Save*" : "Save"}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenCreateClone}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-slate-100"
-            aria-label="New or clone profile"
-          >
-            <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>New / Clone</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSaveImport}
-            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-          >
-            <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Import .sav</span>
-          </button>
-
-          {isSavedInList && (
+      {settingsOpen && (
+        <div
+          role="dialog"
+          aria-label="Simulation Settings"
+          className="mi2-popover mi2-pop-in absolute right-0 top-full z-50 mt-2 w-[320px] space-y-3.5 p-4 text-xs"
+        >
+          <div className="flex items-center justify-between border-b border-[var(--mi2-border)] pb-2.5">
+            <span className="text-[12.5px] font-semibold text-[var(--mi2-text)]">
+              Simulation Settings
+            </span>
             <button
               type="button"
-              onClick={() => setDeleteDialogOpen(true)}
-              aria-label={`Delete profile ${activeProfile.name}`}
-              className="rounded-md border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300"
+              onClick={() => setSettingsOpen(false)}
+              aria-label="Close settings"
+              className="rounded p-1 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
             >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
-          )}
-        </div>
+          </div>
 
-        {/* Simulation Context Controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Environment Time/Weather */}
-          <div className="flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900/90 px-2 py-1">
-            <CloudSun className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-            <label htmlFor="global-env-mode" className="visually-hidden">
-              Environment time and weather mode
+          {/* Rate Basis */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[var(--mi2-text)]">Rate Basis</span>
+              <span className="text-[10.5px] text-[var(--mi2-text-dim)]">GP/hr &amp; XP/hr</span>
+            </div>
+            <div
+              role="group"
+              aria-label="Rate denominator"
+              className="grid grid-cols-2 overflow-hidden rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={denominator === "ActiveTime"}
+                onClick={() => onChangeDenominator("ActiveTime")}
+                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition ${
+                  denominator === "ActiveTime"
+                    ? "bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Active Time
+              </button>
+              <button
+                type="button"
+                aria-pressed={denominator === "WallClockMax"}
+                onClick={() => onChangeDenominator("WallClockMax")}
+                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition ${
+                  denominator === "WallClockMax"
+                    ? "bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Wall-Clock
+              </button>
+            </div>
+          </div>
+
+          {/* Trial Depth */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[var(--mi2-text)]">Monte Carlo Depth</span>
+              <span className="text-[10.5px] text-[var(--mi2-text-dim)]">Precision vs speed</span>
+            </div>
+            <div
+              role="group"
+              aria-label="Monte Carlo trial depth"
+              className="grid grid-cols-2 overflow-hidden rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] p-0.5 tabular-nums"
+            >
+              <button
+                type="button"
+                aria-pressed={trialDepth === 2000}
+                onClick={() => onChangeTrialDepth(2000)}
+                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition ${
+                  trialDepth === 2000
+                    ? "bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                2,000 Fast
+              </button>
+              <button
+                type="button"
+                aria-pressed={trialDepth === 10000}
+                onClick={() => onChangeTrialDepth(10000)}
+                className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11.5px] font-medium transition ${
+                  trialDepth === 10000
+                    ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                <Sparkles className="h-3 w-3" aria-hidden="true" />
+                10,000 Deep
+              </button>
+            </div>
+          </div>
+
+          {/* Day & Weather */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="global-env-mode"
+              className="flex items-center gap-1.5 font-medium text-[var(--mi2-text)]"
+            >
+              <CloudSun className="h-3.5 w-3.5 text-[var(--mi2-sky)]" aria-hidden="true" />
+              <span>Day &amp; Weather</span>
             </label>
             <select
               id="global-env-mode"
@@ -488,23 +513,16 @@ export function GlobalHeader({
                   });
                 }
               }}
-              className="bg-transparent text-xs font-medium text-slate-200 focus:outline-none"
+              className="w-full rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs text-[var(--mi2-text)]"
             >
-              <option value="average" className="bg-slate-900">
-                Average Full Cycle
-              </option>
-              <option value="pinned" className="bg-slate-900">
-                Pinned Time/Weather
-              </option>
+              <option value="average">Average Full Cycle</option>
+              <option value="pinned">Pinned Time/Weather</option>
             </select>
-
             {isPinnedEnv && (
-              <>
-                <label htmlFor="global-env-day" className="visually-hidden">
-                  Pinned day segment
-                </label>
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
                 <select
                   id="global-env-day"
+                  aria-label="Pinned day segment"
                   value={pinnedDay}
                   onChange={(e) =>
                     onChangeTimeWeather({
@@ -514,7 +532,7 @@ export function GlobalHeader({
                       },
                     })
                   }
-                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-200"
+                  className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2 py-1 text-[11px] text-[var(--mi2-text)]"
                 >
                   <option value="">Any Time</option>
                   {(catalog?.day_segments ?? []).map((ds) => (
@@ -523,11 +541,9 @@ export function GlobalHeader({
                     </option>
                   ))}
                 </select>
-                <label htmlFor="global-env-weather" className="visually-hidden">
-                  Pinned weather type
-                </label>
                 <select
                   id="global-env-weather"
+                  aria-label="Pinned weather type"
                   value={pinnedWeather}
                   onChange={(e) =>
                     onChangeTimeWeather({
@@ -537,7 +553,7 @@ export function GlobalHeader({
                       },
                     })
                   }
-                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-200"
+                  className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2 py-1 text-[11px] text-[var(--mi2-text)]"
                 >
                   <option value="">Any Weather</option>
                   {(catalog?.weather_types ?? []).map((wt) => (
@@ -546,123 +562,430 @@ export function GlobalHeader({
                     </option>
                   ))}
                 </select>
-              </>
+              </div>
             )}
           </div>
 
-          {/* AFK Schedule Pill */}
-          <button
-            type="button"
-            onClick={onOpenAfkSchedule}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 tabular-nums transition hover:border-amber-500/60 hover:text-amber-200"
-          >
-            <Clock className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-            <span>
-              AFK: {formatAfkScheduleSummary(activeProfile.afk_schedule, activeProfile.offline_cap_hours)}
+          {/* Preview Locked (What-If) Switch */}
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 px-3 py-2.5">
+            <div>
+              <div className="font-medium text-[var(--mi2-text)]">Preview Locked (What-If)</div>
+              <div className="text-[10.5px] text-[var(--mi2-text-dim)]">
+                Include unowned items &amp; higher-level methods
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={previewLocked}
+              aria-label="Preview Locked (What-If)"
+              onClick={onTogglePreviewLocked}
+              className="mi2-switch"
+            />
+          </div>
+
+          {/* AFK Schedule quick link */}
+          <div className="flex items-center justify-between border-t border-[var(--mi2-border)] pt-2.5">
+            <span className="text-[11px] text-[var(--mi2-text-muted)]">
+              AFK:{" "}
+              <strong className="text-[var(--mi2-text)]">
+                {formatAfkScheduleSummary(activeProfile.afk_schedule, activeProfile.offline_cap_hours)}
+              </strong>
             </span>
-          </button>
-
-          {/* Denominator Switch */}
-          <div
-            role="group"
-            aria-label="Rate denominator"
-            className="inline-flex overflow-hidden rounded-md border border-slate-700 bg-slate-950"
-          >
             <button
               type="button"
-              aria-pressed={denominator === "ActiveTime"}
-              onClick={() => onChangeDenominator("ActiveTime")}
-              className={`px-2 py-1 text-xs font-medium transition ${
-                denominator === "ActiveTime"
-                  ? "bg-slate-700 text-slate-100"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
+              onClick={() => {
+                setSettingsOpen(false);
+                onOpenAfkSchedule();
+              }}
+              className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-gold)] hover:border-[var(--mi2-gold-border)]"
             >
-              Active Time
-            </button>
-            <button
-              type="button"
-              aria-pressed={denominator === "WallClockMax"}
-              onClick={() => onChangeDenominator("WallClockMax")}
-              className={`px-2 py-1 text-xs font-medium transition ${
-                denominator === "WallClockMax"
-                  ? "bg-slate-700 text-slate-100"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Wall-Clock
+              Edit AFK
             </button>
           </div>
+        </div>
+      )}
+    </div>
+  );
 
-          {/* Preview Locked (What-If) Toggle */}
-          <button
-            type="button"
-            aria-pressed={previewLocked}
-            onClick={onTogglePreviewLocked}
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
-              previewLocked
-                ? "border-amber-500/70 bg-amber-500/15 text-amber-200"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
-            }`}
-          >
-            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Preview Locked (What-If)</span>
-          </button>
+  // Page identity for thin topbar mode
+  const topbarIdentity = (() => {
+    if (activeTab === "calculator" && activeSkillSummary) {
+      return {
+        iconUrl: activeSkillSummary.icon_url ?? getSkillIconUrl(catalog, activeSkillSummary.id),
+        title: `${activeSkillSummary.display_name} Calculator`,
+        badge: `Lv ${activeProfile.skills[activeSkillSummary.id]?.level ?? 1}`,
+      };
+    }
+    if (activeTab === "calculator") {
+      return {
+        iconUrl: getGameUiIcon(catalog, "crafting"),
+        title: "Skill & Supply-Chain Calculator",
+        badge: null,
+      };
+    }
+    if (activeTab === "rankings") {
+      return {
+        iconUrl: getGameUiIcon(catalog, "gp"),
+        title: "Money Making Guide",
+        badge: "True Net GP/hr",
+      };
+    }
+    if (activeTab === "combat") {
+      return {
+        iconUrl: getGameUiIcon(catalog, "combat"),
+        title: "Combat & Auto-Eat Lab",
+        badge: null,
+      };
+    }
+    return {
+      iconUrl: getGameUiIcon(catalog, "bank"),
+      title: "Profile & Loadouts",
+      badge: activeProfile.name,
+    };
+  })();
 
-          {/* Trial Depth + Live Progress */}
-          <div
-            role="group"
-            aria-label="Monte Carlo trial depth"
-            className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-950 tabular-nums"
-          >
-            <button
-              type="button"
-              aria-pressed={trialDepth === 2000}
-              onClick={() => onChangeTrialDepth(2000)}
-              className={`px-2 py-1 text-xs font-medium transition ${
-                trialDepth === 2000
-                  ? "bg-slate-700 text-slate-100"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              2,000
-            </button>
-            <button
-              type="button"
-              aria-pressed={trialDepth === 10000}
-              onClick={() => onChangeTrialDepth(10000)}
-              className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium transition ${
-                trialDepth === 10000
-                  ? "bg-amber-500/25 text-amber-200"
-                  : "text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              <Sparkles className="h-3 w-3" aria-hidden="true" />
-              10,000 Deep
-            </button>
-          </div>
-
-          {simProgress && (
-            <div
-              role="status"
-              className="inline-flex items-center gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200 tabular-nums"
-            >
-              <span>
-                {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
-                {formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
-              </span>
+  return (
+    <header className="sticky top-0 z-30 border-b border-[var(--mi2-border)] bg-[var(--mi2-bg)]/92 backdrop-blur-md">
+      {layout === "topbar" ? (
+        <div className="flex h-12 items-center justify-between gap-3 px-4">
+          {/* Left: Sidebar expand + Active Context */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            {sidebarCollapsed && onExpandSidebar && (
               <button
                 type="button"
-                onClick={onCancelSim}
-                aria-label="Cancel active simulation"
-                className="text-sky-300 hover:text-rose-300"
+                onClick={onExpandSidebar}
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-1.5 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
               >
-                <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
               </button>
-            </div>
-          )}
+            )}
+            <GameIcon
+              iconUrl={topbarIdentity.iconUrl}
+              label={topbarIdentity.title}
+              size={22}
+              decorative
+              className="mi2-sprite"
+            />
+            <h1 className="truncate text-[14px] font-semibold tracking-tight text-[var(--mi2-text)]">
+              {topbarIdentity.title}
+            </h1>
+            {topbarIdentity.badge && (
+              <span className="mi2-mono hidden rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--mi2-text-muted)] sm:inline-flex">
+                {topbarIdentity.badge}
+              </span>
+            )}
+          </div>
+
+          {/* Right: Live Progress, Active Override Chips, Layout Presets + Customize (Calculator), Settings Popover */}
+          <div className="flex shrink-0 items-center gap-2">
+            {simProgress && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-2 rounded-lg border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
+              >
+                <span>
+                  {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
+                  {formatNumber(simProgress.trialsCompleted)}/
+                  {formatNumber(simProgress.trialsTotal)})
+                </span>
+                <button
+                  type="button"
+                  onClick={onCancelSim}
+                  aria-label="Cancel active simulation"
+                  className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
+                >
+                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            {/* Quiet override badges so defaults stay calm */}
+            {previewLocked && (
+              <span className="hidden rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[#f5d388] lg:inline-flex">
+                What-If
+              </span>
+            )}
+            {denominator === "WallClockMax" && (
+              <span className="hidden rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mi2-text-muted)] lg:inline-flex">
+                Wall-Clock
+              </span>
+            )}
+            {trialDepth === 10000 && (
+              <span className="hidden rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[#f5d388] lg:inline-flex">
+                10k Deep
+              </span>
+            )}
+
+            {/* Calculator Widget Presets & Customize toggle */}
+            {activeTab === "calculator" && onSelectWidgetPreset && (
+              <div
+                role="group"
+                aria-label="Calculator layout presets"
+                className="hidden items-center gap-0.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-0.5 xl:inline-flex"
+              >
+                {PRESET_PILLS.map((p) => {
+                  const active = activeWidgetPreset === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onSelectWidgetPreset(p.id)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                        active
+                          ? "bg-[var(--mi2-surface-hover)] text-[var(--mi2-text)]"
+                          : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeTab === "calculator" && onToggleEditWidgets && (
+              <button
+                type="button"
+                aria-pressed={editWidgetsMode}
+                onClick={onToggleEditWidgets}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                  editWidgetsMode
+                    ? "mi2-btn-gold"
+                    : "border border-[var(--mi2-border)] bg-[var(--mi2-surface)] text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)]"
+                }`}
+              >
+                {editWidgetsMode ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Done</span>
+                  </>
+                ) : (
+                  <>
+                    <LayoutGrid className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Customize</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {renderSettingsPopover()}
+          </div>
         </div>
-      </div>
+      ) : (
+        /* Standalone fallback header (preserves standalone GlobalHeader unit tests cleanly) */
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <GameIcon
+                iconUrl={getGameUiIcon(catalog, "mastery")}
+                label="Melvor Idle 2"
+                size={22}
+                decorative
+                className="mi2-sprite"
+              />
+              <span className="text-sm font-bold tracking-tight text-[var(--mi2-text)]">
+                Melvor Idle 2
+              </span>
+            </div>
+
+            <nav aria-label="Workspace">
+              <div
+                role="tablist"
+                className="flex items-center gap-1 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-rail)] p-1"
+              >
+                {STANDALONE_TABS.map((tab, idx) => {
+                  const selected = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      ref={(el) => {
+                        tabButtonRefs.current[tab.id] = el;
+                      }}
+                      type="button"
+                      role="tab"
+                      id={`workspace-tab-${tab.id}`}
+                      tabIndex={selected ? 0 : -1}
+                      aria-selected={selected}
+                      aria-controls={`workspace-panel-${tab.id}`}
+                      aria-label={tab.accessibleName}
+                      onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                      onClick={() => onSelectTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition ${
+                        selected
+                          ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                          : "border border-transparent text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
+                      }`}
+                    >
+                      <GameIcon
+                        iconUrl={getGameUiIcon(catalog, tab.iconKey)}
+                        label={tab.label}
+                        size={16}
+                        decorative
+                        className="mi2-sprite"
+                      />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="global-profile-select" className="visually-hidden">
+              Profile
+            </label>
+            <select
+              id="global-profile-select"
+              value={activeProfile.id}
+              onChange={(e) => onSelectProfile(e.target.value)}
+              className="max-w-[160px] rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text)]"
+            >
+              {!isSavedInList && (
+                <option value={activeProfile.id}>{activeProfile.name} (Unsaved)</option>
+              )}
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} (Lv {p.total_level})
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              disabled={savingProfile}
+              onClick={() => void onSaveProfile().catch(() => {})}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold ${
+                isProfileDirty
+                  ? "mi2-btn-gold"
+                  : "border border-[var(--mi2-border)] bg-[var(--mi2-surface)] text-[var(--mi2-text)]"
+              }`}
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              {savingProfile ? "Saving…" : isProfileDirty ? "Save*" : "Save"}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenCreateClone}
+              aria-label="New or clone profile"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text-muted)]"
+            >
+              <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New / Clone</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSaveImport}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-emerald)]/30 bg-[var(--mi2-emerald-soft)] px-2 py-1 text-xs text-[var(--mi2-emerald)]"
+            >
+              <FileUp className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Import .sav</span>
+            </button>
+
+            {isSavedInList && (
+              <button
+                type="button"
+                onClick={() => setDeleteDialogOpen(true)}
+                aria-label={`Delete profile ${activeProfile.name}`}
+                className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-1 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-crimson)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenAfkSchedule}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text)]"
+            >
+              <Clock className="h-3.5 w-3.5 text-[var(--mi2-gold)]" aria-hidden="true" />
+              <span>
+                AFK:{" "}
+                {formatAfkScheduleSummary(activeProfile.afk_schedule, activeProfile.offline_cap_hours)}
+              </span>
+            </button>
+
+            <div
+              role="status"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text-muted)] tabular-nums"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  syncing
+                    ? "animate-pulse bg-[var(--mi2-gold)]"
+                    : syncStatus?.synced
+                      ? "bg-[var(--mi2-emerald)]"
+                      : "bg-[var(--mi2-gold)]"
+                }`}
+                aria-hidden="true"
+              />
+              {syncing ? (
+                <span>Syncing Steam data…</span>
+              ) : syncStatus?.synced ? (
+                <span>{formatNumber(syncStatus.item_count)} items</span>
+              ) : (
+                <span>Not Synced</span>
+              )}
+              {schemaWarningCount > 0 && (
+                <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--mi2-gold)]">
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  {schemaWarningCount}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void onSyncSteam().catch(() => {})}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-semibold text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              Sync from Steam
+            </button>
+
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => setSteamModalOpen(true)}
+              aria-label="Choose Steam folder"
+              className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-1.5 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+            >
+              <FolderSearch className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            {simProgress && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-2 rounded-md border border-[var(--mi2-sky)]/40 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
+              >
+                <span>
+                  {simProgress.label} {Math.round(simProgress.fraction * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={onCancelSim}
+                  aria-label="Cancel active simulation"
+                  className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
+                >
+                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            {renderSettingsPopover()}
+          </div>
+        </div>
+      )}
 
       {/* Steam Folder Picker Modal */}
       <dialog
@@ -675,18 +998,18 @@ export function GlobalHeader({
           setSteamModalError(null);
           setSteamModalOpen(false);
         }}
-        className="w-full max-w-lg text-slate-100"
+        className="w-full max-w-lg text-[var(--mi2-text)]"
         {...closedByAny}
       >
-        <div className="flex items-center justify-between border-b border-slate-700 px-5 py-3.5">
-          <h1 id={steamTitleId} className="text-sm font-semibold text-slate-100">
+        <div className="flex items-center justify-between border-b border-[var(--mi2-border)] px-5 py-3.5">
+          <h1 id={steamTitleId} className="text-sm font-semibold text-[var(--mi2-text)]">
             Melvor Idle 2 Steam Install Folder
           </h1>
           <button
             type="button"
             onClick={() => setSteamModalOpen(false)}
             aria-label="Close Steam folder dialog"
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="rounded p-1 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -698,13 +1021,13 @@ export function GlobalHeader({
           }}
           className="space-y-4 p-5"
         >
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-[var(--mi2-text-muted)]">
             Select your Melvor Idle 2 Steam installation directory containing{" "}
-            <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-200">
+            <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
               MelvorIdle2.x86_64
             </code>{" "}
             or{" "}
-            <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-200">
+            <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
               MelvorIdle2.exe
             </code>
             . Leave blank and click Reset to use automatic Steam library detection.
@@ -722,12 +1045,12 @@ export function GlobalHeader({
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
-              className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100"
+              className="min-w-0 flex-1 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-3 py-1.5 text-xs text-[var(--mi2-text)]"
             />
             <button
               type="button"
               onClick={() => void handleBrowseSteamFolder()}
-              className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
             >
               Browse
             </button>
@@ -735,7 +1058,7 @@ export function GlobalHeader({
           {steamModalError && (
             <div
               role="alert"
-              className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+              className="rounded-lg border border-[var(--mi2-crimson)]/40 bg-[var(--mi2-crimson-soft)] px-3 py-2 text-xs text-[var(--mi2-crimson)]"
             >
               {steamModalError}
             </div>
@@ -745,7 +1068,7 @@ export function GlobalHeader({
               type="button"
               disabled={steamModalBusy}
               onClick={() => void handleSteamSyncFromModal("")}
-              className="rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+              className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] px-3 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] disabled:opacity-50"
             >
               Reset to Auto-Detect
             </button>
@@ -753,14 +1076,14 @@ export function GlobalHeader({
               <button
                 type="button"
                 onClick={() => setSteamModalOpen(false)}
-                className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={steamModalBusy}
-                className="rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                className="mi2-btn-gold rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
               >
                 {steamModalBusy ? "Syncing…" : "Sync Folder"}
               </button>
@@ -780,16 +1103,16 @@ export function GlobalHeader({
           setDeleteError(null);
           setDeleteDialogOpen(false);
         }}
-        className="w-full max-w-md text-slate-100"
+        className="w-full max-w-md text-[var(--mi2-text)]"
         {...closedByAny}
       >
         <div className="space-y-4 p-5">
-          <h1 id={deleteTitleId} className="text-base font-semibold text-slate-100">
+          <h1 id={deleteTitleId} className="text-base font-semibold text-[var(--mi2-text)]">
             Delete profile &ldquo;{activeProfile.name}&rdquo;?
           </h1>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-[var(--mi2-text-muted)]">
             This removes{" "}
-            <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-200">
+            <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
               {activeProfile.id}.json
             </code>{" "}
             from your local calculator profiles directory. Your Melvor Idle 2 Steam save files are
@@ -798,7 +1121,7 @@ export function GlobalHeader({
           {deleteError && (
             <div
               role="alert"
-              className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+              className="rounded-lg border border-[var(--mi2-crimson)]/40 bg-[var(--mi2-crimson-soft)] px-3 py-2 text-xs text-[var(--mi2-crimson)]"
             >
               {deleteError}
             </div>
@@ -808,7 +1131,7 @@ export function GlobalHeader({
               type="button"
               autoFocus
               onClick={() => setDeleteDialogOpen(false)}
-              className="rounded-md border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+              className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-3.5 py-1.5 text-xs font-semibold text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
             >
               Cancel
             </button>
@@ -816,7 +1139,7 @@ export function GlobalHeader({
               type="button"
               disabled={deleting}
               onClick={() => void handleConfirmDelete()}
-              className="rounded-md bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+              className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
             >
               {deleting ? "Deleting…" : "Delete Profile"}
             </button>

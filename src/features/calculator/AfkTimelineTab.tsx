@@ -220,11 +220,11 @@ export function AfkTimelineTab({
   return (
     <div data-testid="afk-timeline-panel" className="space-y-3.5">
       {/* Header Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-800 bg-slate-900/80 px-3.5 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 px-3.5 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <CalendarClock className="h-4 w-4 text-amber-400" aria-hidden="true" />
-          <span className="font-semibold text-slate-100">AFK Check-In Schedule:</span>
-          <span className="rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200 tabular-nums">
+          <CalendarClock className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+          <span className="font-semibold text-[var(--mi2-text)]">AFK Check-In Schedule:</span>
+          <span className="mi2-mono rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-0.5 font-semibold text-[#f5d388]">
             {formatAfkScheduleSummary(
               activeAfkReport?.schedule ?? profile.afk_schedule,
               activeAfkReport?.offline_cap_hours ?? profile.offline_cap_hours,
@@ -233,7 +233,7 @@ export function AfkTimelineTab({
           <button
             type="button"
             onClick={onOpenAfkScheduleModal}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-amber-500/60 hover:text-amber-200"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
             Edit AFK Schedule

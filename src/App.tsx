@@ -2,6 +2,7 @@ import { CopyPlus, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { AfkScheduleModal } from "./components/AfkScheduleModal";
+import { AppSidebar } from "./components/AppSidebar";
 import { GlobalHeader } from "./components/GlobalHeader";
 import { CalculatorView } from "./features/calculator/CalculatorView";
 import { CombatLabView } from "./features/combat/CombatLabView";
@@ -12,6 +13,13 @@ import {
   slugifyProfileId,
   validateProfileIdClient,
 } from "./lib/format";
+import {
+  WIDGET_PRESETS,
+  loadWidgetLayout,
+  saveWidgetLayout,
+  type PersistedWidgetLayout,
+  type WidgetPresetId,
+} from "./lib/widgetLayout";
 import {
   cancelSim,
   cloneProfile,
@@ -45,8 +53,8 @@ import {
 } from "./lib/types";
 
 const TAB_TITLES: Record<WorkspaceTab, string> = {
-  calculator: "Supply-Chain Calculator | Melvor Idle 2 Calculator",
-  rankings: "Skill Rankings | Melvor Idle 2 Calculator",
+  calculator: "Skill & Supply-Chain Calculator | Melvor Idle 2 Calculator",
+  rankings: "Money Making Guide & Rankings | Melvor Idle 2 Calculator",
   profile: "Profile & Loadouts | Melvor Idle 2 Calculator",
   combat: "Combat & Auto-Eat Lab | Melvor Idle 2 Calculator",
 };
@@ -99,6 +107,14 @@ export function App() {
     nonce: number;
   } | null>(null);
   const [selectedCombatTarget, setSelectedCombatTarget] = useState<CombatTarget | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
+  const [widgetLayout, setWidgetLayout] = useState<PersistedWidgetLayout>(() =>
+    loadWidgetLayout(),
+  );
+  const [editWidgetsMode, setEditWidgetsMode] = useState(false);
+  const [steamModalOpen, setSteamModalOpen] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   const [afkModalOpen, setAfkModalOpen] = useState(false);
   const [saveImportOpen, setSaveImportOpen] = useState(false);
@@ -631,17 +647,49 @@ export function App() {
     setActiveTab("combat");
   }, []);
 
+  const handleSelectSidebarSkill = useCallback((skillId: string) => {
+    setActiveSkillId(skillId);
+    setActiveTab("calculator");
+  }, []);
+
+  const handleChangeWidgetLayout = useCallback((next: PersistedWidgetLayout) => {
+    setWidgetLayout(next);
+    saveWidgetLayout(next);
+  }, []);
+
+  const handleSelectWidgetPreset = useCallback(
+    (preset: Exclude<WidgetPresetId, "custom">) => {
+      handleChangeWidgetLayout({
+        preset,
+        widgets: WIDGET_PRESETS[preset].map((w) => ({ ...w })),
+      });
+    },
+    [handleChangeWidgetLayout],
+  );
+
+  const handleSelectTab = useCallback((tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    if (tab !== "calculator") {
+      setEditWidgetsMode(false);
+    }
+  }, []);
+
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#080c14] text-slate-100">
+    <div className="flex min-h-screen bg-[var(--mi2-bg)] text-[var(--mi2-text)]">
       <a href="#main-content" className="visually-hidden">
         Skip to main content
       </a>
 
-      <GlobalHeader
+      <AppSidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
+        activeSkillId={activeSkillId}
+        onSelectSkill={handleSelectSidebarSkill}
+        catalog={catalog}
         profiles={profiles}
         activeProfile={activeProfile}
         isProfileDirty={isProfileDirty}
@@ -652,46 +700,81 @@ export function App() {
           setCreateMode("clone");
           setCreateModalOpen(true);
         }}
-        onDeleteProfile={handleDeleteProfile}
+        onOpenDeleteProfile={() => setDeleteDialogOpen(true)}
         onOpenSaveImport={() => setSaveImportOpen(true)}
+        onOpenAfkSchedule={() => setAfkModalOpen(true)}
         syncStatus={syncStatus}
         syncing={syncing}
-        onSyncSteam={handleSyncSteam}
-        catalog={catalog}
-        denominator={denominator}
-        onChangeDenominator={setDenominator}
-        previewLocked={previewLocked}
-        onTogglePreviewLocked={() => setPreviewLocked((v) => !v)}
-        trialDepth={trialDepth}
-        onChangeTrialDepth={setTrialDepth}
-        simProgress={simProgress}
-        onCancelSim={handleCancelSim}
-        onOpenAfkSchedule={() => setAfkModalOpen(true)}
-        onChangeTimeWeather={handleChangeTimeWeather}
+        onSyncSteam={() => handleSyncSteam()}
+        onOpenSteamFolder={() => setSteamModalOpen(true)}
       />
 
-      {statusNotice && (
-        <div
-          role={statusNotice.kind === "error" ? "alert" : "status"}
-          className={`flex items-center justify-between border-b px-4 py-2 text-xs ${
-            statusNotice.kind === "error"
-              ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
-              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-          }`}
-        >
-          <span>{statusNotice.text}</span>
-          <button
-            type="button"
-            aria-label="Dismiss notification"
-            onClick={() => setStatusNotice(null)}
-            className="rounded p-0.5 opacity-80 hover:opacity-100"
-          >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      )}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <GlobalHeader
+          layout="topbar"
+          sidebarCollapsed={sidebarCollapsed}
+          onExpandSidebar={() => setSidebarCollapsed(false)}
+          activeSkillId={activeSkillId}
+          editWidgetsMode={editWidgetsMode}
+          onToggleEditWidgets={() => setEditWidgetsMode((v) => !v)}
+          activeWidgetPreset={widgetLayout.preset}
+          onSelectWidgetPreset={handleSelectWidgetPreset}
+          steamModalOpen={steamModalOpen}
+          onSteamModalOpenChange={setSteamModalOpen}
+          deleteDialogOpen={deleteDialogOpen}
+          onDeleteDialogOpenChange={setDeleteDialogOpen}
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          profiles={profiles}
+          activeProfile={activeProfile}
+          isProfileDirty={isProfileDirty}
+          savingProfile={savingProfile}
+          onSelectProfile={(id) => void handleSelectProfile(id)}
+          onSaveProfile={() => handleSaveProfile()}
+          onOpenCreateClone={() => {
+            setCreateMode("clone");
+            setCreateModalOpen(true);
+          }}
+          onDeleteProfile={handleDeleteProfile}
+          onOpenSaveImport={() => setSaveImportOpen(true)}
+          syncStatus={syncStatus}
+          syncing={syncing}
+          onSyncSteam={handleSyncSteam}
+          catalog={catalog}
+          denominator={denominator}
+          onChangeDenominator={setDenominator}
+          previewLocked={previewLocked}
+          onTogglePreviewLocked={() => setPreviewLocked((v) => !v)}
+          trialDepth={trialDepth}
+          onChangeTrialDepth={setTrialDepth}
+          simProgress={simProgress}
+          onCancelSim={handleCancelSim}
+          onOpenAfkSchedule={() => setAfkModalOpen(true)}
+          onChangeTimeWeather={handleChangeTimeWeather}
+        />
 
-      <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-[1600px] flex-1 p-4">
+        {statusNotice && (
+          <div
+            role={statusNotice.kind === "error" ? "alert" : "status"}
+            className={`flex items-center justify-between border-b px-4 py-2 text-xs ${
+              statusNotice.kind === "error"
+                ? "border-[var(--mi2-crimson)]/35 bg-[var(--mi2-crimson-soft)] text-[#f7a8a8]"
+                : "border-[var(--mi2-emerald)]/30 bg-[var(--mi2-emerald-soft)] text-[#9be8c4]"
+            }`}
+          >
+            <span>{statusNotice.text}</span>
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => setStatusNotice(null)}
+              className="rounded p-0.5 opacity-80 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-[1640px] flex-1 p-4">
         {activeTab === "profile" && (
           <div role="tabpanel" id="workspace-panel-profile" aria-labelledby="workspace-tab-profile">
             <ProfileView
@@ -724,6 +807,12 @@ export function App() {
               previewLocked={previewLocked}
               trialDepth={trialDepth}
               selectedTarget={selectedCalculatorTarget}
+              activeSkillId={activeSkillId}
+              onSelectSkillId={setActiveSkillId}
+              widgetLayout={widgetLayout}
+              editWidgetsMode={editWidgetsMode}
+              onChangeWidgetLayout={handleChangeWidgetLayout}
+              onDoneEditWidgets={() => setEditWidgetsMode(false)}
               cancelGeneration={simCancelGeneration}
               initialMode={calculatorMode}
               onModeChange={setCalculatorMode}
@@ -827,7 +916,8 @@ export function App() {
             />
           </div>
         )}
-      </main>
+        </main>
+      </div>
 
       <AfkScheduleModal
         open={afkModalOpen}
@@ -855,13 +945,13 @@ export function App() {
           setCreateError(null);
           setCreateModalOpen(false);
         }}
-        className="w-full max-w-md text-slate-100"
+        className="w-full max-w-md text-[var(--mi2-text)]"
         {...closedByAny}
       >
-        <div className="flex items-center justify-between border-b border-slate-700 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-[var(--mi2-border)] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <CopyPlus className="h-4 w-4 text-amber-400" aria-hidden="true" />
-            <h1 id={createTitleId} className="text-sm font-semibold text-slate-100">
+            <CopyPlus className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+            <h1 id={createTitleId} className="text-sm font-semibold text-[var(--mi2-text)]">
               Create or Clone Profile
             </h1>
           </div>
@@ -869,7 +959,7 @@ export function App() {
             type="button"
             onClick={() => setCreateModalOpen(false)}
             aria-label="Close create profile dialog"
-            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            className="rounded p-1 text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)] hover:text-[var(--mi2-text)]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -974,11 +1064,11 @@ export function App() {
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              disabled={createBusy}
-              className="rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
-            >
+              <button
+                type="submit"
+                disabled={createBusy}
+                className="mi2-btn-gold rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+              >
               {createBusy
                 ? "Saving…"
                 : createMode === "clone"

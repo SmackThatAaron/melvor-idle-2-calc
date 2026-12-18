@@ -1,0 +1,487 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { App } from "../../App";
+import { RankingsView } from "../../features/rankings/RankingsView";
+import { createDefaultProfile, type CatalogIndexDto, type SkillRankingRow, type SyncStatusDto } from "../../lib/types";
+
+const mockInvoke = vi.fn();
+const mockListen = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => mockListen(...args),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+}));
+
+type EventHandler = (event: { payload: unknown }) => void;
+let eventListeners: Map<string, Set<EventHandler>>;
+
+function emitEvent(name: string, payload: unknown) {
+  const set = eventListeners.get(name);
+  if (!set) return;
+  for (const h of [...set]) h({ payload });
+}
+
+function buildCatalog(): CatalogIndexDto {
+  return {
+    namespace: "MelvorBase",
+    fingerprint: {
+      binary_size: 1000,
+      binary_mtime_secs: 1700000000,
+      melvor_base_md5: "abc123",
+      pck_entry_count: 500,
+    },
+    skills: [
+      {
+        id: "MelvorBase:Smithing",
+        display_name: "Smithing",
+        icon_url: "mi2icon://localhost/smithing.webp",
+        category: "Artisan",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Mining",
+        display_name: "Mining",
+        icon_url: "mi2icon://localhost/mining.webp",
+        category: "Gathering",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Farming",
+        display_name: "Farming",
+        icon_url: "mi2icon://localhost/farming.webp",
+        category: "Passive",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Attack",
+        display_name: "Attack",
+        icon_url: "mi2icon://localhost/attack.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+    ],
+    currencies: [
+      {
+        id: "MelvorBase:GP",
+        display_name: "Gold Pieces",
+        display_name_short: "GP",
+        icon_url: "mi2icon://localhost/gp.webp",
+        display_priority: 1,
+      },
+    ],
+    items: [
+      {
+        id: "MelvorBase:BronzeBar",
+        display_name: "Bronze Bar",
+        description: "Bronze bar",
+        icon_url: "mi2icon://localhost/bronze_bar.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 45 },
+        bank_tags: ["Smithing"],
+        is_consumable: false,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_compost: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+    ],
+    equipment_slots: [],
+    equipment_set_bonuses: [],
+    toolbelt_slots: [],
+    recipes: [
+      {
+        id: "MelvorBase:SmeltBronzeBar",
+        skill_id: "MelvorBase:Smithing",
+        kind: "artisan",
+        display_name: "Smelt Bronze Bar",
+        icon_url: "mi2icon://localhost/bronze_bar.webp",
+        category: "Bars",
+        target: {
+          SkillAction: {
+            Artisan: {
+              skill_id: "MelvorBase:Smithing",
+              recipe_id: "MelvorBase:SmeltBronzeBar",
+              alternative_reward_mode_id: null,
+            },
+          },
+        },
+        product_item_ids: ["MelvorBase:BronzeBar"],
+        ingredient_item_ids: ["MelvorBase:CopperOre", "MelvorBase:TinOre"],
+        base_experience: 12,
+        base_interval: 2.0,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:MineCopperOre",
+        skill_id: "MelvorBase:Mining",
+        kind: "mining",
+        display_name: "Mine Copper Ore",
+        icon_url: "mi2icon://localhost/copper.webp",
+        category: "Ores",
+        target: { SkillAction: { Mining: { recipe_id: "MelvorBase:MineCopperOre" } } },
+        product_item_ids: [],
+        ingredient_item_ids: [],
+        base_experience: 10,
+        base_interval: 3.0,
+        requirements: [],
+      },
+    ],
+    enemies: [],
+    combat_areas: [],
+    dungeons: [],
+    slayer_masters: [],
+    shop_categories: [],
+    shop_purchases: [],
+    quests: [],
+    pets: [],
+    mastery_guild_ranks: [],
+    mastery_guild_bonuses: [],
+    hunting_animals: [],
+    agility_techniques: [],
+    agility_courses: [],
+    agility_obstacles: [],
+    astrology_constellations: [],
+    astrology_nodes: [],
+    thieving_distractions: [],
+    thieving_heist_bonuses: [],
+    farming_categories: [],
+    farming_plots: [],
+    ranching_lands: [],
+    ranching_enclosures: [],
+    ranching_enclosure_upgrades: [],
+    ranching_animals: [],
+    ranching_animal_variants: [],
+    day_segments: [],
+    weather_types: [],
+    prayers: [],
+    prayer_slots: [],
+    magic_spells: [],
+    imbuements: [],
+    attack_stances: [],
+    weapon_types: [],
+    icon_urls: {
+      "res://Assets/Currencies/GoldPieces.svg": "mi2icon://localhost/gp.webp",
+      "res://Assets/Icons/Bank.png": "mi2icon://localhost/bank.webp",
+      "res://Assets/Icons/Mastery_Icon.png": "mi2icon://localhost/mastery.webp",
+    },
+    unmodeled_schema_warnings: [],
+    tier1_stats: {
+      raw_items: 1,
+      live_items: 1,
+      stripped_items: [],
+      reachability_iterations: 1,
+      raw_bonfires: 0,
+      live_bonfires: 0,
+      raw_shop_purchases: 0,
+      live_shop_purchases: 0,
+      raw_enemies: 0,
+      live_enemies: 0,
+      raw_combat_areas: 0,
+      live_combat_areas: 0,
+      raw_dungeons: 0,
+      live_dungeons: 0,
+      raw_quests: 0,
+      live_quests: 0,
+      raw_pets: 0,
+      live_pets: 0,
+      raw_imbuements: 0,
+      live_imbuements: 0,
+      raw_artisan_recipes: 1,
+      live_artisan_recipes: 1,
+      raw_equipment_slots: 0,
+      live_equipment_slots: 0,
+      raw_prayer_slots: 0,
+      live_prayer_slots: 0,
+      raw_farming_categories: 0,
+      live_farming_categories: 0,
+    },
+  };
+}
+
+function buildSyncStatus(catalog: CatalogIndexDto): SyncStatusDto {
+  return {
+    synced: true,
+    patch_updated: false,
+    install: null,
+    fingerprint: catalog.fingerprint,
+    cache_dir: "/tmp/mi2-cache",
+    icons_cached: 12,
+    item_count: 1792,
+    skill_count: catalog.skills.length,
+    enemy_count: 0,
+    dungeon_count: 0,
+    tier1_stats: catalog.tier1_stats,
+    synced_at_epoch_ms: Date.now(),
+    unmodeled_schema_warnings: [],
+    message: "Synced",
+  };
+}
+
+describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Money Guide", () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockListen.mockReset();
+    eventListeners = new Map();
+    mockListen.mockImplementation(async (name: string, handler: EventHandler) => {
+      let set = eventListeners.get(name);
+      if (!set) {
+        set = new Set();
+        eventListeners.set(name, set);
+      }
+      set.add(handler);
+      return () => {
+        set?.delete(handler);
+      };
+    });
+    if (typeof window !== "undefined" && typeof window.localStorage?.removeItem === "function") {
+      window.localStorage.removeItem("mi2.calc.widgetLayout.v1");
+    }
+  });
+
+  it("navigates via the collapsible Skill Directory rail, updates Settings popover overrides, and customizes Calculator widgets", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("hero", "Eclipse", catalog);
+    profile.skills["MelvorBase:Smithing"] = { level: 35, xp: 22406 };
+    profile.skills["MelvorBase:Mining"] = { level: 42, xp: 45142 };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: profile.id,
+            name: profile.name,
+            schema_version: 1,
+            total_level: 100,
+            is_demo: false,
+            updated_at_epoch_ms: Date.now(),
+          },
+        ];
+      }
+      if (cmd === "load_profile") return profile;
+      if (cmd === "start_chain_sim") return { job_id: 1 };
+      if (cmd === "cancel_sim") return { channel: "all", new_generation: 1 };
+      return null;
+    });
+
+    render(<App />);
+
+    // Wait for Skill Directory rail to populate and click Smithing
+    const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
+    await user.click(smithingRailBtn);
+
+    // Calculator opens with Smithing Methods & Goal Strip visible
+    expect(await screen.findByText(/Smithing Methods/i)).toBeInTheDocument();
+    expect(screen.getByTestId("calc-widget-methods")).toBeInTheDocument();
+    expect(screen.getByTestId("calc-widget-chain")).toBeInTheDocument();
+
+    // Collapse & re-expand sidebar
+    await user.click(screen.getByRole("button", { name: /Collapse sidebar/i }));
+    expect(screen.queryByLabelText(/Skill directory and character sidebar/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Expand sidebar/i }));
+    expect(screen.getByLabelText(/Skill directory and character sidebar/i)).toBeInTheDocument();
+
+    // Settings popover toggles Wall-Clock, 10,000 Deep, Preview Locked (What-If) and dismisses on Escape
+    await user.click(screen.getByRole("button", { name: /Simulation Settings/i }));
+    const popover = screen.getByRole("dialog", { name: /Simulation Settings/i });
+    await user.click(within(popover).getByRole("button", { name: /Wall-Clock/i }));
+    await user.click(within(popover).getByRole("button", { name: /10,000 Deep/i }));
+    await user.click(within(popover).getByRole("switch", { name: /Preview Locked \(What-If\)/i }));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: /Simulation Settings/i })).not.toBeInTheDocument();
+    expect(screen.getByText("What-If")).toBeInTheDocument();
+
+    // Enter Apple Customize Widgets mode, add Equipped Gear & Buffs, switch preset, and finish
+    await user.click(screen.getByRole("button", { name: /Customize/i }));
+    const dock = screen.getByRole("region", { name: /Widget dock/i });
+    await user.click(within(dock).getByRole("button", { name: /Equipped Gear & Buffs/i }));
+    expect(screen.getByTestId("calc-widget-gear")).toBeInTheDocument();
+
+    // Resize Gear widget to Full width and reorder it earlier
+    const gearWidthGroup = screen.getByRole("group", { name: /Width for Equipped Gear & Buffs/i });
+    await user.click(within(gearWidthGroup).getByRole("button", { name: "Full" }));
+    expect(screen.getByTestId("calc-widget-gear")).toHaveClass("col-span-12");
+
+    await user.click(screen.getByRole("button", { name: /Move Equipped Gear & Buffs earlier/i }));
+
+    // Switch to AFK Focus preset via dock
+    await user.click(within(dock).getByRole("button", { name: "AFK Focus" }));
+    expect(screen.getByTestId("calc-widget-afk")).toBeInTheDocument();
+    expect(screen.queryByTestId("calc-widget-gear")).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /^Done$/i })[0]);
+    expect(screen.queryByRole("region", { name: /Widget dock/i })).not.toBeInTheDocument();
+  });
+
+  it("filters OSRS Wiki Money Making Guide rows by Combat, Processing, Gathering, and Passive categories", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("hero", "Eclipse", catalog);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_skill_rankings") return { job_id: 1 };
+      return null;
+    });
+
+    const rows: SkillRankingRow[] = [
+      {
+        target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+        skill_id: "MelvorBase:Combat",
+        target_id: "MelvorBase:Goblin",
+        display_name: "Goblin",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 120000,
+        effective_target_xp_per_hr: 45000,
+        total_combined_xp_per_hr: 45000,
+        step_only_xp_per_hr: 45000,
+        step_only_gp_per_hr: 120000,
+        kills_per_hr: 180,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        rank_score: 120000,
+      },
+      {
+        target: {
+          SkillAction: {
+            Artisan: {
+              skill_id: "MelvorBase:Smithing",
+              recipe_id: "MelvorBase:SmeltBronzeBar",
+              alternative_reward_mode_id: null,
+            },
+          },
+        },
+        skill_id: "MelvorBase:Smithing",
+        target_id: "MelvorBase:SmeltBronzeBar",
+        display_name: "Smelt Bronze Bar",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 65000,
+        effective_target_xp_per_hr: 20000,
+        total_combined_xp_per_hr: 30000,
+        step_only_xp_per_hr: 40000,
+        step_only_gp_per_hr: 70000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        rank_score: 65000,
+      },
+      {
+        target: { SkillAction: { Mining: { recipe_id: "MelvorBase:MineCopperOre" } } },
+        skill_id: "MelvorBase:Mining",
+        target_id: "MelvorBase:MineCopperOre",
+        display_name: "Mine Copper Ore",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 32000,
+        effective_target_xp_per_hr: 15000,
+        total_combined_xp_per_hr: 15000,
+        step_only_xp_per_hr: 15000,
+        step_only_gp_per_hr: 32000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        rank_score: 32000,
+      },
+      {
+        target: { Passive: { Farming: { recipe_id: "MelvorBase:Potato" } } },
+        skill_id: "MelvorBase:Farming",
+        target_id: "MelvorBase:Potato",
+        display_name: "Grow Potatoes",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 18000,
+        effective_target_xp_per_hr: 9000,
+        total_combined_xp_per_hr: 9000,
+        step_only_xp_per_hr: 9000,
+        step_only_gp_per_hr: 18000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 0,
+        passive_wall_hours: 1,
+        afk_stall_warning: false,
+        rank_score: 18000,
+      },
+    ];
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={() => {}}
+        onOpenAfkSchedule={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_skill_rankings", expect.anything());
+    });
+
+    act(() => {
+      emitEvent("rankings:complete", {
+        job_id: 1,
+        total_rows: rows.length,
+        rows,
+      });
+    });
+
+    const catGroup = screen.getByRole("group", { name: /Money guide categories/i });
+    expect(screen.getByTestId("ranking-row-MelvorBase:Goblin")).toBeInTheDocument();
+    expect(screen.getByTestId("ranking-row-MelvorBase:SmeltBronzeBar")).toBeInTheDocument();
+
+    // Filter Combat only
+    await user.click(within(catGroup).getByRole("button", { name: "Combat" }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:Goblin")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:SmeltBronzeBar")).not.toBeInTheDocument();
+
+    // Filter Processing only
+    await user.click(within(catGroup).getByRole("button", { name: "Processing" }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:SmeltBronzeBar")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:MineCopperOre")).not.toBeInTheDocument();
+
+    // Filter Gathering only
+    await user.click(within(catGroup).getByRole("button", { name: "Gathering" }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:MineCopperOre")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:Potato")).not.toBeInTheDocument();
+
+    // Filter Passive only
+    await user.click(within(catGroup).getByRole("button", { name: "Passive" }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:Potato")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:Goblin")).not.toBeInTheDocument();
+  });
+});
