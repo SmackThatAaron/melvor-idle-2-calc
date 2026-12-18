@@ -4,8 +4,131 @@ use std::path::{Path, PathBuf};
 use mi2_pck::ctex::decode_ctex_payload;
 use mi2_pck::pck::PckArchive;
 use mi2_pck::po::parse_po;
-use mi2_pck::steam::{detect_melvor_install, parse_library_folders_vdf};
+use mi2_pck::steam::{SteamPlatform, detect_melvor_install, parse_library_folders_vdf};
 use mi2_pck::{PckError, extract_game_bundle};
+
+/// Build a synthetic Godot 4 PCK v4 archive (without trailing 12-byte embedded footer).
+fn make_synthetic_pck_v4(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    const HEADER_LEN: usize = 104;
+    let file_base = HEADER_LEN as u64;
+
+    let mut data_section = Vec::new();
+    let mut entry_meta = Vec::with_capacity(entries.len());
+    for &(path, bytes, flags) in entries {
+        let rel_offset = data_section.len() as u64;
+        data_section.extend_from_slice(bytes);
+        entry_meta.push((path, rel_offset, bytes.len() as u64, flags));
+    }
+
+    let dir_base = file_base + data_section.len() as u64;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GDPC"); // magic (0..4)
+    out.extend_from_slice(&4u32.to_le_bytes()); // format = 4 (4..8)
+    out.extend_from_slice(&4u32.to_le_bytes()); // major (8..12)
+    out.extend_from_slice(&8u32.to_le_bytes()); // minor (12..16)
+    out.extend_from_slice(&0u32.to_le_bytes()); // patch (16..20)
+    out.extend_from_slice(&2u32.to_le_bytes()); // flags = PACK_REL_FILEBASE (20..24)
+    out.extend_from_slice(&file_base.to_le_bytes()); // file_base (24..32)
+    out.extend_from_slice(&dir_base.to_le_bytes()); // dir_base (32..40)
+    out.resize(HEADER_LEN, 0); // reserved (40..104)
+    out.extend_from_slice(&data_section);
+
+    // Directory table at pck_start + dir_base
+    out.extend_from_slice(&(entry_meta.len() as u32).to_le_bytes());
+    for (path, rel_offset, size, flags) in entry_meta {
+        let path_bytes = path.as_bytes();
+        let padded_len = (path_bytes.len() + 3) & !3;
+        let padded_len = padded_len.max(4);
+        out.extend_from_slice(&(padded_len as u32).to_le_bytes());
+        out.extend_from_slice(path_bytes);
+        out.resize(out.len() + (padded_len - path_bytes.len()), 0);
+        out.extend_from_slice(&rel_offset.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]); // md5 (computed dynamically on fingerprint)
+        out.extend_from_slice(&flags.to_le_bytes());
+    }
+
+    out
+}
+
+/// Build a synthetic Windows PE32+ executable with an optional `"pck"` COFF section and/or
+/// Authenticode Certificate Table (`DataDirectory[4]`).
+fn make_synthetic_pe32_plus(
+    pck_section_payload: Option<&[u8]>,
+    appended_pck_with_footer: Option<&[u8]>,
+    authenticode_trailer: Option<&[u8]>,
+    record_cert_table: bool,
+) -> Vec<u8> {
+    let e_lfanew: usize = 0x80;
+    let opt_hdr_size: usize = 240; // Standard PE32+ Optional Header with 16 DataDirectories
+    let num_sections: u16 = if pck_section_payload.is_some() { 2 } else { 1 };
+
+    let mut exe = vec![0u8; 512];
+    // DOS header
+    exe[0..2].copy_from_slice(b"MZ");
+    exe[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+
+    // PE signature + COFF header (24 bytes)
+    exe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+    exe[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
+    exe[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&num_sections.to_le_bytes());
+    exe[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&(opt_hdr_size as u16).to_le_bytes());
+
+    // Optional Header (PE32+ magic = 0x020B, NumberOfRvaAndSizes = 16 at offset +108)
+    let opt_off = e_lfanew + 24;
+    exe[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+    exe[opt_off + 108..opt_off + 112].copy_from_slice(&16u32.to_le_bytes());
+
+    // Section table immediately follows Optional Header
+    let sec_table_off = opt_off + opt_hdr_size;
+    assert!(sec_table_off + (num_sections as usize) * 40 <= 512);
+
+    // Section 0: `.text` at file offset 512, raw size 512
+    exe[sec_table_off..sec_table_off + 5].copy_from_slice(b".text");
+    exe[sec_table_off + 16..sec_table_off + 20].copy_from_slice(&512u32.to_le_bytes());
+    exe[sec_table_off + 20..sec_table_off + 24].copy_from_slice(&512u32.to_le_bytes());
+    // Append `.text` raw body (512 bytes)
+    exe.extend_from_slice(&[0x90u8; 512]);
+
+    // Optional Section 1: `pck` at file offset 1024, padded to 512-byte FileAlignment
+    if let Some(pck_bytes) = pck_section_payload {
+        let raw_ptr = exe.len() as u32;
+        let aligned_len = pck_bytes.len().div_ceil(512) * 512;
+        let sec1_off = sec_table_off + 40;
+        exe[sec1_off..sec1_off + 3].copy_from_slice(b"pck");
+        exe[sec1_off + 8..sec1_off + 12].copy_from_slice(&(pck_bytes.len() as u32).to_le_bytes());
+        exe[sec1_off + 16..sec1_off + 20].copy_from_slice(&(aligned_len as u32).to_le_bytes());
+        exe[sec1_off + 20..sec1_off + 24].copy_from_slice(&raw_ptr.to_le_bytes());
+
+        exe.extend_from_slice(pck_bytes);
+        exe.resize(raw_ptr as usize + aligned_len, 0);
+    }
+
+    // Optional appended PCK + 12-byte `<Q4s` footer
+    if let Some(pck_bytes) = appended_pck_with_footer {
+        exe.extend_from_slice(pck_bytes);
+        exe.extend_from_slice(&(pck_bytes.len() as u64).to_le_bytes());
+        exe.extend_from_slice(b"GDPC");
+    }
+
+    // Optional trailing Authenticode signature blob
+    if let Some(sig) = authenticode_trailer {
+        if record_cert_table {
+            // Simulate signtool 8-byte alignment padding before WIN_CERTIFICATE
+            let pad = (8 - (exe.len() % 8)) % 8;
+            exe.resize(exe.len() + pad, 0);
+            let cert_offset = exe.len() as u32;
+            let cert_size = sig.len() as u32;
+            // DataDirectory[4] (Certificate Table) is at opt_off + 144 in PE32+
+            exe[opt_off + 144..opt_off + 148].copy_from_slice(&cert_offset.to_le_bytes());
+            exe[opt_off + 148..opt_off + 152].copy_from_slice(&cert_size.to_le_bytes());
+        }
+        exe.extend_from_slice(sig);
+    }
+
+    exe
+}
 
 /// Build a synthetic Godot 4 GST2 v1 `.ctex` payload with the exact 56-byte header.
 fn make_synthetic_gst2(width: u32, height: u32, data_fmt: u32, payload: &[u8]) -> Vec<u8> {
@@ -113,10 +236,40 @@ fn test_ctex_gst2_webp_and_png_decoding() {
         Err(PckError::InvalidCtex(_))
     ));
 
+    // Reject truncated compressed header (between 40 and 56 bytes for WebP/PNG)
+    assert!(matches!(
+        decode_ctex_payload(&ctex_webp[..48]),
+        Err(PckError::InvalidCtex(_))
+    ));
+
     // Reject truncated payload
     assert!(matches!(
         decode_ctex_payload(&ctex_webp[..ctex_webp.len() - 4]),
         Err(PckError::InvalidCtex(_))
+    ));
+
+    // Raw GST2 texture (data_fmt == 0) has no 4-byte payload_len at offset 52..56:
+    // must return UnsupportedCtexFormat(0) even when total length < 56 or bytes 52..56 are 0xFFFFFFFF.
+    let mut raw_short = ctex_webp[..52].to_vec();
+    raw_short[36..40].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        decode_ctex_payload(&raw_short),
+        Err(PckError::UnsupportedCtexFormat(0))
+    ));
+
+    let mut raw_with_pixels = raw_short.clone();
+    raw_with_pixels.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x11, 0x22, 0x33, 0x44]);
+    assert!(matches!(
+        decode_ctex_payload(&raw_with_pixels),
+        Err(PckError::UnsupportedCtexFormat(0))
+    ));
+
+    // Basis Universal (data_fmt == 3) with only the 40-byte common header -> UnsupportedCtexFormat(3)
+    let mut basis_hdr = ctex_webp[..40].to_vec();
+    basis_hdr[36..40].copy_from_slice(&3u32.to_le_bytes());
+    assert!(matches!(
+        decode_ctex_payload(&basis_hdr),
+        Err(PckError::UnsupportedCtexFormat(3))
     ));
 }
 
@@ -198,6 +351,141 @@ fn test_invalid_and_encrypted_pck_returns_typed_error() {
         PckArchive::open(&enc_path),
         Err(PckError::EncryptedArchive)
     ));
+}
+
+#[test]
+fn test_extract_game_bundle_propagates_non_missing_icon_read_errors() {
+    let base_json = br#"{"Objects":[{"Icon":"res://Assets/Icons/test.png"}]}"#;
+    let po_bytes = b"msgid \"Test\"\nmsgstr \"Test\"\n";
+    let import_bytes = b"[deps]\npath=\"res://.godot/imported/test.ctex\"\n";
+
+    // Case 1: Encrypted `.import` entry must propagate `EncryptedArchive`, not be silently skipped.
+    let tmp1 = tempfile::tempdir().expect("tempdir");
+    let pck1_path = tmp1.path().join("MelvorIdle2.pck");
+    let pck1 = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+        ("Assets/Icons/test.png.import", import_bytes, 1), // ENTRY_FLAG_ENCRYPTED
+    ]);
+    fs::write(&pck1_path, &pck1).unwrap();
+    let install1 = detect_melvor_install(Some(&pck1_path)).expect("detect synthetic pck");
+    let cache1 = tempfile::tempdir().expect("cache1");
+    assert!(matches!(
+        extract_game_bundle(&install1, cache1.path()),
+        Err(PckError::EncryptedArchive)
+    ));
+
+    // Case 2: Encrypted `.ctex` entry referenced by a valid `.import` must propagate `EncryptedArchive`.
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let pck2_path = tmp2.path().join("MelvorIdle2.pck");
+    let pck2 = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+        ("Assets/Icons/test.png.import", import_bytes, 0),
+        (".godot/imported/test.ctex", b"GST2encryptedpayload", 1), // ENTRY_FLAG_ENCRYPTED
+    ]);
+    fs::write(&pck2_path, &pck2).unwrap();
+    let install2 = detect_melvor_install(Some(&pck2_path)).expect("detect synthetic pck");
+    let cache2 = tempfile::tempdir().expect("cache2");
+    assert!(matches!(
+        extract_game_bundle(&install2, cache2.path()),
+        Err(PckError::EncryptedArchive)
+    ));
+
+    // Case 3: Genuinely absent `.import` (`EntryNotFound`) is still skipped cleanly.
+    let tmp3 = tempfile::tempdir().expect("tempdir");
+    let pck3_path = tmp3.path().join("MelvorIdle2.pck");
+    let pck3 = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+    ]);
+    fs::write(&pck3_path, &pck3).unwrap();
+    let install3 = detect_melvor_install(Some(&pck3_path)).expect("detect synthetic pck");
+    let cache3 = tempfile::tempdir().expect("cache3");
+    let bundle3 = extract_game_bundle(&install3, cache3.path()).expect("missing import skips ok");
+    assert!(bundle3.icon_manifest.is_empty());
+}
+
+#[test]
+fn test_windows_pe_embedded_pck_section_and_authenticode_signed_exe() {
+    let base_json = br#"{"Objects":[{"Id":"MelvorBase:Test"}]}"#;
+    let po_bytes = b"msgid \"Sword\"\nmsgstr \"Sword\"\n";
+    let pck_bytes = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+    ]);
+    let fake_authenticode = vec![0x30u8; 137]; // Non-GDPC trailing Authenticode PKCS#7 bytes
+
+    // 1. PE32+ `.exe` with a 512-byte FileAlignment `"pck"` section AND trailing Authenticode bytes.
+    let tmp_sec = tempfile::tempdir().expect("tempdir");
+    let exe_sec_path = tmp_sec.path().join("MelvorIdle2.exe");
+    let pe_sec = make_synthetic_pe32_plus(Some(&pck_bytes), None, Some(&fake_authenticode), true);
+    assert_ne!(&pe_sec[pe_sec.len() - 4..], b"GDPC");
+    fs::write(&exe_sec_path, &pe_sec).unwrap();
+
+    let install = detect_melvor_install(Some(tmp_sec.path())).expect("detect Windows exe dir");
+    assert_eq!(install.platform, SteamPlatform::Windows);
+    assert_eq!(install.binary_path, exe_sec_path);
+
+    let archive = PckArchive::open(&exe_sec_path).expect("should open PE pck section");
+    assert_eq!(archive.list_entries().len(), 2);
+    assert_eq!(
+        archive
+            .read_entry("Data/Packages/MelvorBase.json")
+            .expect("read MelvorBase.json"),
+        base_json
+    );
+    let fp = archive.fingerprint().expect("fingerprint");
+    assert_eq!(fp.pck_entry_count, 2);
+    assert_eq!(fp.melvor_base_md5.len(), 32);
+
+    // 2. PE32+ `.exe` with an appended PCK + `<Q4s` trailer followed by 8-byte aligned
+    //    Authenticode Certificate Table (`DataDirectory[4]`).
+    let tmp_app = tempfile::tempdir().expect("tempdir");
+    let exe_app_path = tmp_app.path().join("MelvorIdle2.exe");
+    // Make PCK length intentionally non-8-byte-aligned via an odd-sized extra entry to exercise
+    // the 0..7 zero alignment padding before `cert_offset`.
+    let odd_pck = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", b"msgid \"X\"\nmsgstr \"Y\"", 0),
+    ]);
+    let pe_app = make_synthetic_pe32_plus(None, Some(&odd_pck), Some(&fake_authenticode), true);
+    assert_ne!(&pe_app[pe_app.len() - 4..], b"GDPC");
+    fs::write(&exe_app_path, &pe_app).unwrap();
+
+    let archive_app =
+        PckArchive::open(&exe_app_path).expect("should open signed appended-PCK PE exe");
+    assert_eq!(
+        archive_app
+            .read_entry("Data/Packages/MelvorBase.json")
+            .expect("read MelvorBase.json"),
+        base_json
+    );
+
+    // 3. Sibling `MelvorIdle2.pck` next to `MelvorIdle2.exe` is preferred by `detect_melvor_install`.
+    let tmp_sib = tempfile::tempdir().expect("tempdir");
+    let sib_exe = tmp_sib.path().join("MelvorIdle2.exe");
+    let sib_pck = tmp_sib.path().join("MelvorIdle2.pck");
+    fs::write(&sib_exe, b"MZstub-without-embedded-pck").unwrap();
+    fs::write(&sib_pck, &pck_bytes).unwrap();
+
+    let install_from_dir =
+        detect_melvor_install(Some(tmp_sib.path())).expect("detect dir with sibling pck");
+    assert_eq!(install_from_dir.platform, SteamPlatform::Windows);
+    assert_eq!(install_from_dir.binary_path, sib_pck);
+
+    let install_from_exe =
+        detect_melvor_install(Some(&sib_exe)).expect("detect exe redirecting to sibling pck");
+    assert_eq!(install_from_exe.platform, SteamPlatform::Windows);
+    assert_eq!(install_from_exe.binary_path, sib_pck);
+
+    let archive_sib = PckArchive::open(&install_from_dir.binary_path).expect("open sibling pck");
+    assert_eq!(
+        archive_sib
+            .read_entry("Locale/en_GB.po")
+            .expect("read en_GB.po"),
+        po_bytes
+    );
 }
 
 #[test]

@@ -656,8 +656,12 @@ Verified by cross-checking `GamesByMalcs.Melvor2.dll` against `MelvorBase.json` 
    - Trailing `Game` fields: `ActionManager`, `RNG`, `[version 7..17: old layout]`, `[version >= 8: EventLog]`, `[version >= 18: PassiveActionManager]`, `[version >= 28: bool OnboardingSkipped]`.
 
 ### 9.4 Key Component Binary Layouts for Profile Import (`mi2-save`)
-- **`<SkillEntity>::Experience` (`ExperienceComponent` -> `BaseExperience`):**
-  - `float64 xp` (if `version < 25`: `int32`; if `version < 29`: `int32`).
+- **`<SkillEntity>::Experience` (`ExperienceComponent` -> `BaseExperience.ReadFrom`):**
+  - Always begins with `float64 xp` (8 bytes, clamped to `>= 0.0`).
+  - Legacy trailing fields are controlled by two independent version checks (NOT `else if`):
+    - `version < 25` (`< Alpha0_11_1`): `float64 xp`, `int32 legacyField1` (discarded), `int32 legacyField2` (discarded) — **16 bytes total**.
+    - `25 <= version < 29` (`Alpha0_11_1`..`Alpha0_11_4`): `float64 xp`, `int32 legacyField2` (discarded) — **12 bytes total**.
+    - `version >= 29` (`>= Alpha0_11_5`, including current `Alpha0_11_9 = 34`): `float64 xp` only — **8 bytes total**.
 - **`MelvorBase:Bank::Inventory` (`BankInventoryComponent`):**
   - `int32 defaultNewItemTab`, `int32 tabCount`; repeat `tabCount` times `BankTabInventory`:
     - `StackableInventory`: `int32 maxStacks`, `int32 minStackQty`, `int32 maxStackQty`, `bool allowCombining`, `bool allowSameItem`, `int32 stackCount`; repeat `stackCount` times: `int32 quantity`, `bool isPlaceholder`, `[version >= 1: bool isLocked]`, `string itemId`.

@@ -75,7 +75,8 @@ impl PckArchive {
             return Err(PckError::InvalidMagic);
         }
 
-        // Locate embedded PCK via trailing 12-byte `<Q4s` footer, or fall back to standalone PCK at offset 0.
+        // Locate embedded PCK via EOF `<Q4s` footer, Windows PE `"pck"` section / pre-Authenticode
+        // footer, or standalone `.pck` header at offset 0.
         let pck_start = locate_pck_start(&mut file, file_len)?;
 
         file.seek(SeekFrom::Start(pck_start))?;
@@ -262,34 +263,192 @@ impl PckArchive {
 }
 
 fn locate_pck_start(file: &mut File, file_len: u64) -> Result<u64, PckError> {
-    // Check embedded PCK footer first: trailing 12 bytes `<Q4s` (`pck_size`, `b"GDPC"`).
-    if file_len >= 12 {
-        file.seek(SeekFrom::End(-12))?;
-        let mut footer = [0u8; 12];
-        file.read_exact(&mut footer)?;
-        if &footer[8..12] == PCK_MAGIC {
-            let pck_size = read_u64_le(&footer, 0);
-            let pck_start = file_len
-                .checked_sub(12)
-                .and_then(|v| v.checked_sub(pck_size))
-                .ok_or_else(|| {
-                    PckError::CorruptArchive(format!(
-                        "embedded PCK size {pck_size} exceeds binary length {file_len}"
-                    ))
-                })?;
-            return Ok(pck_start);
-        }
+    // 1. Check embedded PCK footer at EOF: trailing 12 bytes `<Q4s` (`pck_size`, `b"GDPC"`).
+    if let Some(pck_start) = try_read_footer_before(file, file_len, file_len)? {
+        return Ok(pck_start);
     }
 
-    // Fallback: standalone `.pck` file starting with `GDPC` at offset 0.
-    file.seek(SeekFrom::Start(0))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)?;
-    if &magic == PCK_MAGIC {
+    // 2. Check Windows PE header (`MZ` -> `PE\0\0`) for:
+    //    a) a COFF `"pck"` / `".pck"` section (Godot 4 Windows embedded export, survives FileAlignment
+    //       padding and trailing Authenticode signatures), and
+    //    b) a trailing `<Q4s` GDPC footer immediately preceding the PE Certificate Table (signed
+    //       appended-PCK `.exe`).
+    if let Some(pck_start) = try_locate_pe_pck(file, file_len)? {
+        return Ok(pck_start);
+    }
+
+    // 3. Fallback: standalone `.pck` file starting with `GDPC` at offset 0.
+    if has_gdpc_magic_at(file, 0, file_len)? {
         return Ok(0);
     }
 
     Err(PckError::InvalidMagic)
+}
+
+fn try_read_footer_before(
+    file: &mut File,
+    end_offset: u64,
+    file_len: u64,
+) -> Result<Option<u64>, PckError> {
+    if end_offset < 12 || end_offset > file_len {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(end_offset - 12))?;
+    let mut footer = [0u8; 12];
+    file.read_exact(&mut footer)?;
+    if &footer[8..12] != PCK_MAGIC {
+        return Ok(None);
+    }
+    let pck_size = read_u64_le(&footer, 0);
+    let pck_start = end_offset
+        .checked_sub(12)
+        .and_then(|v| v.checked_sub(pck_size))
+        .ok_or_else(|| {
+            PckError::CorruptArchive(format!(
+                "embedded PCK size {pck_size} exceeds offset {end_offset}"
+            ))
+        })?;
+    if !has_gdpc_magic_at(file, pck_start, file_len)? {
+        return Err(PckError::CorruptArchive(format!(
+            "footer points to {pck_start} without GDPC header"
+        )));
+    }
+    Ok(Some(pck_start))
+}
+
+fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckError> {
+    if file_len < 64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut dos_hdr = [0u8; 64];
+    file.read_exact(&mut dos_hdr)?;
+    if &dos_hdr[0..2] != b"MZ" {
+        return Ok(None);
+    }
+
+    let e_lfanew = read_u32_le(&dos_hdr, 0x3C) as u64;
+    let coff_offset = match e_lfanew.checked_add(4) {
+        Some(v) if v.checked_add(20).is_some_and(|end| end <= file_len) => v,
+        _ => return Ok(None),
+    };
+
+    file.seek(SeekFrom::Start(e_lfanew))?;
+    let mut pe_and_coff = [0u8; 24];
+    file.read_exact(&mut pe_and_coff)?;
+    if &pe_and_coff[0..4] != b"PE\0\0" {
+        return Ok(None);
+    }
+
+    let num_sections = read_u16_le(&pe_and_coff, 6) as usize;
+    let opt_hdr_size = read_u16_le(&pe_and_coff, 20) as u64;
+    let opt_offset = coff_offset + 20;
+    let sec_table_offset = match opt_offset.checked_add(opt_hdr_size) {
+        Some(v) if v <= file_len => v,
+        _ => return Ok(None),
+    };
+
+    // 2a. Scan PE section headers for a `"pck"` or `".pck"` section containing `GDPC`.
+    for idx in 0..num_sections {
+        let Some(sec_off) = sec_table_offset.checked_add((idx as u64) * 40) else {
+            break;
+        };
+        if sec_off.checked_add(40).is_none_or(|end| end > file_len) {
+            break;
+        }
+        file.seek(SeekFrom::Start(sec_off))?;
+        let mut sec = [0u8; 40];
+        file.read_exact(&mut sec)?;
+
+        let name_end = sec[0..8].iter().position(|&b| b == 0).unwrap_or(8);
+        let name = &sec[0..name_end];
+        if name.eq_ignore_ascii_case(b"pck") || name.eq_ignore_ascii_case(b".pck") {
+            let raw_size = read_u32_le(&sec, 16) as u64;
+            let raw_ptr = read_u32_le(&sec, 20) as u64;
+            if raw_size >= 40
+                && raw_ptr.checked_add(40).is_some_and(|end| end <= file_len)
+                && has_gdpc_magic_at(file, raw_ptr, file_len)?
+            {
+                return Ok(Some(raw_ptr));
+            }
+        }
+    }
+
+    // 2b. Check for an appended GDPC trailer right before a Windows Authenticode Certificate Table.
+    if opt_hdr_size >= 136
+        && opt_offset
+            .checked_add(opt_hdr_size)
+            .is_some_and(|e| e <= file_len)
+    {
+        file.seek(SeekFrom::Start(opt_offset))?;
+        let mut magic_buf = [0u8; 2];
+        file.read_exact(&mut magic_buf)?;
+        let opt_magic = u16::from_le_bytes(magic_buf);
+        let cert_dir_rel = match opt_magic {
+            0x010B if opt_hdr_size >= 136 => Some((92u64, 128u64)), // PE32
+            0x020B if opt_hdr_size >= 152 => Some((108u64, 144u64)), // PE32+
+            _ => None,
+        };
+        if let Some((num_rva_rel, cert_rel)) = cert_dir_rel {
+            file.seek(SeekFrom::Start(opt_offset + num_rva_rel))?;
+            let mut rva_buf = [0u8; 4];
+            file.read_exact(&mut rva_buf)?;
+            let num_dirs = u32::from_le_bytes(rva_buf);
+            if num_dirs > 4 {
+                file.seek(SeekFrom::Start(opt_offset + cert_rel))?;
+                let mut cert_entry = [0u8; 8];
+                file.read_exact(&mut cert_entry)?;
+                let cert_offset = read_u32_le(&cert_entry, 0) as u64;
+                let cert_size = read_u32_le(&cert_entry, 4) as u64;
+                if cert_offset >= 12
+                    && cert_size > 0
+                    && cert_offset
+                        .checked_add(cert_size)
+                        .is_some_and(|end| end <= file_len)
+                {
+                    // Authenticode aligns the Certificate Table to an 8-byte boundary by inserting
+                    // 0..7 zero padding bytes after the original executable/PCK trailer.
+                    for pad in 0..8u64 {
+                        let Some(candidate_end) = cert_offset.checked_sub(pad) else {
+                            break;
+                        };
+                        if candidate_end < 12 {
+                            break;
+                        }
+                        if pad > 0 {
+                            file.seek(SeekFrom::Start(candidate_end))?;
+                            let mut pad_bytes = [0u8; 7];
+                            file.read_exact(&mut pad_bytes[..pad as usize])?;
+                            if pad_bytes[..pad as usize].iter().any(|&b| b != 0) {
+                                break;
+                            }
+                        }
+                        if let Some(pck_start) =
+                            try_read_footer_before(file, candidate_end, file_len)?
+                        {
+                            return Ok(Some(pck_start));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn has_gdpc_magic_at(file: &mut File, offset: u64, file_len: u64) -> Result<bool, PckError> {
+    if offset.checked_add(4).is_none_or(|end| end > file_len) {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    Ok(&magic == PCK_MAGIC)
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> u32 {

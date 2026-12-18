@@ -9,6 +9,7 @@ use crate::PckError;
 const MELVOR_APP_FOLDER: &str = "Melvor Idle 2";
 const LINUX_BINARY_NAME: &str = "MelvorIdle2.x86_64";
 const WINDOWS_BINARY_NAME: &str = "MelvorIdle2.exe";
+const SIBLING_PCK_NAME: &str = "MelvorIdle2.pck";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteamPlatform {
@@ -109,7 +110,7 @@ pub fn detect_melvor_install(custom_dir: Option<&Path>) -> Result<MelvorInstall,
     if let Some(dir) = custom_dir {
         return resolve_install_from_path(dir).ok_or_else(|| {
             PckError::InstallNotFound(format!(
-                "Melvor Idle 2 binary ({LINUX_BINARY_NAME} or {WINDOWS_BINARY_NAME}) not found at {}",
+                "Melvor Idle 2 binary ({LINUX_BINARY_NAME}, {WINDOWS_BINARY_NAME}, or {SIBLING_PCK_NAME}) not found at {}",
                 dir.display()
             ))
         });
@@ -148,6 +149,7 @@ pub fn detect_melvor_install(custom_dir: Option<&Path>) -> Result<MelvorInstall,
 fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
     if path.is_file() {
         let name = path.file_name()?.to_string_lossy();
+        let root_dir = path.parent()?.to_path_buf();
         let platform = if name.eq_ignore_ascii_case(WINDOWS_BINARY_NAME) {
             SteamPlatform::Windows
         } else if name.eq_ignore_ascii_case(LINUX_BINARY_NAME) {
@@ -156,24 +158,46 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("pck"))
         {
-            if cfg!(windows) {
-                SteamPlatform::Windows
-            } else {
-                SteamPlatform::Linux
-            }
+            infer_platform_in_dir(&root_dir)
         } else {
             return None;
         };
-        let root_dir = path.parent()?.to_path_buf();
+
+        // For non-embedded Godot exports where a sibling `MelvorIdle2.pck` holds the pack data
+        // next to the executable, point directly at the sibling `.pck`.
+        let binary_path = if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pck"))
+        {
+            let sibling_pck = root_dir.join(SIBLING_PCK_NAME);
+            if sibling_pck.is_file() {
+                sibling_pck
+            } else {
+                path.to_path_buf()
+            }
+        } else {
+            path.to_path_buf()
+        };
+
         return Some(MelvorInstall {
             root_dir,
-            binary_path: path.to_path_buf(),
+            binary_path,
             platform,
         });
     }
 
     if !path.is_dir() {
         return None;
+    }
+
+    // Prefer a sibling `MelvorIdle2.pck` when present (non-embedded Godot export).
+    let sibling_pck = path.join(SIBLING_PCK_NAME);
+    if sibling_pck.is_file() {
+        return Some(MelvorInstall {
+            root_dir: path.to_path_buf(),
+            binary_path: sibling_pck,
+            platform: infer_platform_in_dir(path),
+        });
     }
 
     let checks: &[(&str, SteamPlatform)] = if cfg!(windows) {
@@ -200,6 +224,18 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
     }
 
     None
+}
+
+fn infer_platform_in_dir(dir: &Path) -> SteamPlatform {
+    if dir.join(WINDOWS_BINARY_NAME).is_file() {
+        SteamPlatform::Windows
+    } else if dir.join(LINUX_BINARY_NAME).is_file() {
+        SteamPlatform::Linux
+    } else if cfg!(windows) {
+        SteamPlatform::Windows
+    } else {
+        SteamPlatform::Linux
+    }
 }
 
 fn platform_steam_roots() -> Vec<PathBuf> {

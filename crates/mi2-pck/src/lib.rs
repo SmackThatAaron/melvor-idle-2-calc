@@ -118,8 +118,10 @@ pub fn extract_game_bundle(
             continue;
         };
         let import_entry_path = format!("{rel_asset}.import");
-        let Ok(import_bytes) = archive.read_entry(&import_entry_path) else {
-            continue;
+        let import_bytes = match archive.read_entry(&import_entry_path) {
+            Ok(bytes) => bytes,
+            Err(PckError::EntryNotFound(_)) => continue,
+            Err(err) => return Err(err),
         };
         let Ok(import_text) = std::str::from_utf8(&import_bytes) else {
             continue;
@@ -127,8 +129,10 @@ pub fn extract_game_bundle(
         let Some(ctex_rel_path) = parse_godot_import_ctex_path(import_text) else {
             continue;
         };
-        let Ok(ctex_bytes) = archive.read_entry(&ctex_rel_path) else {
-            continue;
+        let ctex_bytes = match archive.read_entry(&ctex_rel_path) {
+            Ok(bytes) => bytes,
+            Err(PckError::EntryNotFound(_)) => continue,
+            Err(err) => return Err(err),
         };
 
         let decoded = match decode_ctex_payload(&ctex_bytes) {

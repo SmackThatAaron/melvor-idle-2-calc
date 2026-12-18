@@ -201,12 +201,20 @@ static int RunCalibrationAudit(IModule mainModule, CSharpDecompiler decompiler, 
         }
     }
     Console.WriteLine($"Anchors:    {anchors.Length - missing}/{anchors.Length} verified");
+    if (missing > 0)
+    {
+        Console.Error.WriteLine($"ERROR: {missing} required calibration anchor type(s) missing; aborting audit.");
+        return 1;
+    }
 
     // 2. StatGroups
-    var statGroups = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Stats.StatGroups"))!;
-    Console.WriteLine("\nStatGroups:");
-    foreach (var f in statGroups.Fields.Where(f => f.IsConst))
-        Console.WriteLine($"  - {f.Name} = \"{f.GetConstantValue()}\"");
+    var statGroups = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Stats.StatGroups"));
+    if (statGroups != null)
+    {
+        Console.WriteLine("\nStatGroups:");
+        foreach (var f in statGroups.Fields.Where(f => f.IsConst))
+            Console.WriteLine($"  - {f.Name} = \"{f.GetConstantValue()}\"");
+    }
 
     // 3. Stats classes & Modifiable stat counts
     var statsClasses = mainModule.TypeDefinitions
@@ -225,15 +233,22 @@ static int RunCalibrationAudit(IModule mainModule, CSharpDecompiler decompiler, 
     Console.WriteLine($"Total ModifiableStat properties across ComponentStats: {totalModifiable}");
 
     // 4. SaveVersion enum
-    var saveVer = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Saves.SaveVersion"))!;
-    var verFields = saveVer.Fields.Where(f => f.IsConst).ToList();
-    var latest = verFields.OrderBy(f => Convert.ToInt32(f.GetConstantValue())).Last();
-    Console.WriteLine($"\nSaveVersion: {verFields.Count} values; latest = {latest.Name} ({latest.GetConstantValue()})");
+    var saveVer = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Saves.SaveVersion"));
+    if (saveVer != null)
+    {
+        var verFields = saveVer.Fields.Where(f => f.IsConst).ToList();
+        var latest = verFields.OrderBy(f => Convert.ToInt32(f.GetConstantValue())).LastOrDefault();
+        if (latest != null)
+            Console.WriteLine($"\nSaveVersion: {verFields.Count} values; latest = {latest.Name} ({latest.GetConstantValue()})");
+    }
 
     // 5. FarmingDistilleryComponent stub verification
-    var distillery = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Entities.Farming.FarmingDistilleryComponent"))!;
-    var distilleryMethods = distillery.Methods.Where(m => !m.IsConstructor && !m.IsAccessor).Select(m => m.Name).ToList();
-    Console.WriteLine($"FarmingDistilleryComponent non-ctor methods: [{string.Join(", ", distilleryMethods)}] (stub confirmed)");
+    var distillery = mainModule.GetTypeDefinition(new FullTypeName("GamesByMalcs.Melvor2.Entities.Farming.FarmingDistilleryComponent"));
+    if (distillery != null)
+    {
+        var distilleryMethods = distillery.Methods.Where(m => !m.IsConstructor && !m.IsAccessor).Select(m => m.Name).ToList();
+        Console.WriteLine($"FarmingDistilleryComponent non-ctor methods: [{string.Join(", ", distilleryMethods)}] (stub confirmed)");
+    }
 
     // 6. Verify formula-spec.md exists relative to repo root if present
     string? specPath = FindFormulaSpec(Directory.GetCurrentDirectory());
@@ -249,7 +264,7 @@ static int RunCalibrationAudit(IModule mainModule, CSharpDecompiler decompiler, 
         }
     }
 
-    return missing == 0 ? 0 : 1;
+    return 0;
 }
 
 static string? FindFormulaSpec(string startDir)
