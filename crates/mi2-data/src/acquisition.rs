@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::GameCatalog;
 use crate::profile::PlayerProfile;
 use crate::requirements::{
-    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement,
+    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement, append_condition_group,
     evaluate_requirements_with_lookup,
 };
 
@@ -139,11 +139,12 @@ impl AcquisitionIndex {
 
         // 1. Woodcutting
         for (id, r) in &catalog.woodcutting_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat_id) = &r.category
                 && let Some(cat) = catalog.recipe_categories.get(cat_id)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             let make_src = |qty: f64| IndexedSource {
                 source_id: format!("gather:MelvorBase:Woodcutting:{id}"),
@@ -172,11 +173,12 @@ impl AcquisitionIndex {
 
         // 2. Mining
         for (id, r) in &catalog.mining_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat_id) = &r.category
                 && let Some(cat) = catalog.recipe_categories.get(cat_id)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Mining:{id}"),
@@ -235,9 +237,10 @@ impl AcquisitionIndex {
 
         // 3. Fishing
         for (id, r) in &catalog.fishing_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(loc) = catalog.fishing_locations.get(&r.location) {
-                reqs.extend(loc.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &loc.requirements);
             }
             let total_weight: f64 = r.random_products.iter().map(|p| p.weight).sum();
             let make_src = |qty: Option<f64>| IndexedSource {
@@ -271,11 +274,12 @@ impl AcquisitionIndex {
 
         // 4. Artisan (Smithing, Fletching, Crafting, Runecrafting, Beastcrafting)
         for (id, r) in &catalog.artisan_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat_id) = &r.category
                 && let Some(cat) = catalog.recipe_categories.get(cat_id)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             let skill_label = lookup
                 .display_names
@@ -303,11 +307,12 @@ impl AcquisitionIndex {
 
         // 5. Cooking
         for (id, r) in &catalog.cooking_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat_id) = &r.category
                 && let Some(cat) = catalog.recipe_categories.get(cat_id)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             for prod in &r.products {
                 push_item(
@@ -330,11 +335,12 @@ impl AcquisitionIndex {
 
         // 6. Herblore
         for (id, r) in &catalog.herblore_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(group_id) = &r.potion_group
                 && let Some(group) = catalog.herblore_potion_groups.get(group_id)
             {
-                reqs.extend(group.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &group.requirements);
             }
             for prod in &r.products {
                 push_item(
@@ -357,11 +363,12 @@ impl AcquisitionIndex {
 
         // 7. Firemaking & Firemaking Events
         for (id, r) in &catalog.firemaking_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat_id) = &r.category
                 && let Some(cat) = catalog.recipe_categories.get(cat_id)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             for prod in &r.products {
                 push_item(
@@ -474,9 +481,10 @@ impl AcquisitionIndex {
 
         // 9. Hunting
         for (id, a) in &catalog.hunting_animals {
-            let mut reqs = a.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &a.requirements);
             if let Some(loc) = catalog.hunting_locations.get(&a.location) {
-                reqs.extend(loc.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &loc.requirements);
             }
             let make_src = |qty: f64| IndexedSource {
                 source_id: format!("gather:MelvorBase:Hunting:{id}"),
@@ -501,11 +509,38 @@ impl AcquisitionIndex {
                     } else {
                         0.0
                     };
-                    for ep in &sp.extra_products {
-                        push_item(
-                            &ep.item_id,
-                            make_src(sp_prob * ep.chance * ep.quantity as f64),
-                        );
+                    if sp.requirements.is_empty() {
+                        for ep in &sp.extra_products {
+                            push_item(
+                                &ep.item_id,
+                                make_src(sp_prob * ep.chance * ep.quantity as f64),
+                            );
+                        }
+                    } else {
+                        let mut sp_reqs = reqs.clone();
+                        append_condition_group(&mut sp_reqs, &sp.requirements);
+                        for ep in &sp.extra_products {
+                            push_item(
+                                &ep.item_id,
+                                IndexedSource {
+                                    source_id: format!("gather:MelvorBase:Hunting:{id}:{}", sp.id),
+                                    kind: SourceKind::Gathering {
+                                        skill_id: "MelvorBase:Hunting".to_string(),
+                                        recipe_id: id.clone(),
+                                    },
+                                    label: format!(
+                                        "Hunting: {} ({})",
+                                        a.display_name, sp.display_name
+                                    ),
+                                    skill_id: Some("MelvorBase:Hunting".to_string()),
+                                    expected_quantity_per_action: Some(
+                                        sp_prob * ep.chance * ep.quantity as f64,
+                                    ),
+                                    requirements: sp_reqs.clone(),
+                                    any_of_requirement_groups: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -513,9 +548,10 @@ impl AcquisitionIndex {
 
         // 10. Agility
         for (id, c) in &catalog.agility_courses {
-            let mut reqs = c.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &c.requirements);
             if let Some(loc) = catalog.agility_locations.get(&c.location) {
-                reqs.extend(loc.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &loc.requirements);
             }
             if let Some(rewards) = &c.completion_rewards {
                 for item in &rewards.items {
@@ -553,24 +589,39 @@ impl AcquisitionIndex {
                     );
                 }
             }
+            // Timed completion brackets are mutually exclusive (only the single fastest qualifying
+            // tier triggers per completion per `docs/formula-spec.md` §6.2), so aggregate across
+            // tiers via `max` rather than summing.
+            let mut timed_max_by_item: BTreeMap<String, f64> = BTreeMap::new();
             for timed in &c.timed_completion_rewards {
+                let mut tier_sum: BTreeMap<&str, f64> = BTreeMap::new();
                 for item in &timed.items {
-                    push_item(
-                        &item.item_id,
-                        IndexedSource {
-                            source_id: format!("agility:{id}:timed"),
-                            kind: SourceKind::AgilityReward {
-                                course_id: id.clone(),
-                                path_id: None,
-                            },
-                            label: format!("Agility Timed Reward: {}", c.display_name),
-                            skill_id: Some("MelvorBase:Agility".to_string()),
-                            expected_quantity_per_action: Some(item.quantity as f64 * timed.chance),
-                            requirements: reqs.clone(),
-                            any_of_requirement_groups: Vec::new(),
-                        },
-                    );
+                    *tier_sum.entry(item.item_id.as_str()).or_insert(0.0) +=
+                        item.quantity as f64 * timed.chance;
                 }
+                for (item_id, expected) in tier_sum {
+                    timed_max_by_item
+                        .entry(item_id.to_string())
+                        .and_modify(|cur| *cur = cur.max(expected))
+                        .or_insert(expected);
+                }
+            }
+            for (item_id, expected) in timed_max_by_item {
+                push_item(
+                    &item_id,
+                    IndexedSource {
+                        source_id: format!("agility:{id}:timed"),
+                        kind: SourceKind::AgilityReward {
+                            course_id: id.clone(),
+                            path_id: None,
+                        },
+                        label: format!("Agility Timed Reward: {}", c.display_name),
+                        skill_id: Some("MelvorBase:Agility".to_string()),
+                        expected_quantity_per_action: Some(expected),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
             }
             for path_id in &c.paths {
                 if let Some(path) = catalog.agility_course_paths.get(path_id) {
@@ -602,10 +653,11 @@ impl AcquisitionIndex {
 
         // 11. Thieving
         for (id, r) in &catalog.thieving_recipes {
-            let mut reqs = r.requirements.clone();
-            reqs.extend(r.access_requirements.iter().cloned());
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
+            append_condition_group(&mut reqs, &r.access_requirements);
             if let Some(loc) = catalog.thieving_locations.get(&r.category) {
-                reqs.extend(loc.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &loc.requirements);
             }
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Thieving:{id}"),
@@ -696,8 +748,9 @@ impl AcquisitionIndex {
                 let unique: BTreeSet<&String> = cids.iter().collect();
                 for cid in unique {
                     if let Some(c) = catalog.astrology_constellations.get(cid) {
-                        let mut c_reqs = c.requirements.clone();
-                        c_reqs.extend(c.secondary_requirements.iter().cloned());
+                        let mut c_reqs = Vec::new();
+                        append_condition_group(&mut c_reqs, &c.requirements);
+                        append_condition_group(&mut c_reqs, &c.secondary_requirements);
                         any_of.push((c.display_name.clone(), c_reqs));
                     }
                 }
@@ -721,9 +774,10 @@ impl AcquisitionIndex {
 
         // 13. Farming & Grain Mill
         for (id, r) in &catalog.farming_recipes {
-            let mut reqs = r.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
             if let Some(cat) = catalog.farming_categories.get(&r.category) {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             push_item(
                 &r.product.item_id,
@@ -741,14 +795,14 @@ impl AcquisitionIndex {
                 },
             );
         }
-        let grain_mill_reqs: Vec<Requirement> = catalog
-            .grain_mills
-            .values()
-            .flat_map(|m| m.requirements.iter().cloned())
-            .collect();
+        let mut grain_mill_reqs: Vec<Requirement> = Vec::new();
+        for m in catalog.grain_mills.values() {
+            append_condition_group(&mut grain_mill_reqs, &m.requirements);
+        }
         for (id, r) in &catalog.grain_mill_recipes {
-            let mut reqs = r.requirements.clone();
-            reqs.extend(grain_mill_reqs.iter().cloned());
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &r.requirements);
+            append_condition_group(&mut reqs, &grain_mill_reqs);
             push_item(
                 &r.product.item_id,
                 IndexedSource {
@@ -980,11 +1034,12 @@ impl AcquisitionIndex {
 
         // 16. Shop Purchases
         for (id, shop) in &catalog.shop_purchases {
-            let mut reqs = shop.requirements.clone();
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &shop.requirements);
             if let Some(sub) = catalog.shop_subcategories.get(&shop.subcategory)
                 && let Some(cat) = catalog.shop_categories.get(&sub.category)
             {
-                reqs.extend(cat.requirements.iter().cloned());
+                append_condition_group(&mut reqs, &cat.requirements);
             }
             for item in &shop.provides.items {
                 push_item(
@@ -1192,6 +1247,11 @@ impl AcquisitionIndex {
             currency_sources,
             lookup,
         }
+    }
+
+    /// Returns the cached [`RequirementLookup`] built once alongside this index.
+    pub fn lookup(&self) -> &RequirementLookup {
+        &self.lookup
     }
 
     /// Returns all valid acquisition sources for `item_id` (plus `UseBankStock` for live items).

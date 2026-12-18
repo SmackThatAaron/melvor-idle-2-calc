@@ -27,8 +27,8 @@ use crate::raw::{
     is_known_global_stat_group, is_known_object_collection, parse_json_value,
 };
 use crate::requirements::{
-    Requirement, RequirementLookup, RequirementStatus, evaluate_requirements_with_lookup,
-    parse_requirements,
+    Requirement, RequirementStatus, UnmetRequirement, append_condition_group,
+    evaluate_requirements_with_lookup, parse_requirements,
 };
 
 #[derive(Debug, Error)]
@@ -1638,18 +1638,76 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.items
             .values()
             .filter_map(|item| {
-                let mut reqs = Vec::new();
-                if let Some(eq) = &item.capabilities.equipment {
-                    reqs.extend(eq.requirements.iter().cloned());
-                }
-                if let Some(tb) = &item.capabilities.toolbelt {
-                    reqs.extend(tb.requirements.iter().cloned());
-                }
-                let status = evaluate_requirements_with_lookup(&reqs, profile, &lookup);
+                let status = match (&item.capabilities.equipment, &item.capabilities.toolbelt) {
+                    (Some(eq), Some(tb)) => {
+                        let eq_status =
+                            evaluate_requirements_with_lookup(&eq.requirements, profile, lookup);
+                        let tb_status =
+                            evaluate_requirements_with_lookup(&tb.requirements, profile, lookup);
+                        if eq_status.is_unlocked() || tb_status.is_unlocked() {
+                            RequirementStatus::Unlocked
+                        } else {
+                            let mut merged: Vec<UnmetRequirement> = Vec::new();
+                            for unmet in eq_status.unmet().iter().chain(tb_status.unmet().iter()) {
+                                if !merged.contains(unmet) {
+                                    merged.push(unmet.clone());
+                                }
+                            }
+                            RequirementStatus::Locked(merged)
+                        }
+                    }
+                    (Some(eq), None) => {
+                        evaluate_requirements_with_lookup(&eq.requirements, profile, lookup)
+                    }
+                    (None, Some(tb)) => {
+                        evaluate_requirements_with_lookup(&tb.requirements, profile, lookup)
+                    }
+                    (None, None) => RequirementStatus::Unlocked,
+                };
+                (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
+                    id: item.id.clone(),
+                    display_name: item.display_name.clone(),
+                    status,
+                })
+            })
+            .collect()
+    }
+
+    pub fn selectable_equipment_items(
+        &self,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Vec<SelectableEntry> {
+        let lookup = self.acquisition_index.lookup();
+        self.items
+            .values()
+            .filter_map(|item| {
+                let eq = item.capabilities.equipment.as_ref()?;
+                let status = evaluate_requirements_with_lookup(&eq.requirements, profile, lookup);
+                (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
+                    id: item.id.clone(),
+                    display_name: item.display_name.clone(),
+                    status,
+                })
+            })
+            .collect()
+    }
+
+    pub fn selectable_toolbelt_items(
+        &self,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Vec<SelectableEntry> {
+        let lookup = self.acquisition_index.lookup();
+        self.items
+            .values()
+            .filter_map(|item| {
+                let tb = item.capabilities.toolbelt.as_ref()?;
+                let status = evaluate_requirements_with_lookup(&tb.requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: item.id.clone(),
                     display_name: item.display_name.clone(),
@@ -1664,17 +1722,18 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.shop_purchases
             .values()
             .filter_map(|sp| {
-                let mut reqs = sp.requirements.clone();
+                let mut reqs = Vec::new();
+                append_condition_group(&mut reqs, &sp.requirements);
                 if let Some(sub) = self.shop_subcategories.get(&sp.subcategory)
                     && let Some(cat) = self.shop_categories.get(&sub.category)
                 {
-                    reqs.extend(cat.requirements.iter().cloned());
+                    append_condition_group(&mut reqs, &cat.requirements);
                 }
-                let status = evaluate_requirements_with_lookup(&reqs, profile, &lookup);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: sp.id.clone(),
                     display_name: sp.display_name.clone(),
@@ -1689,12 +1748,12 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.combat_areas
             .values()
             .filter_map(|a| {
                 let status =
-                    evaluate_requirements_with_lookup(&a.unlock_requirements, profile, &lookup);
+                    evaluate_requirements_with_lookup(&a.unlock_requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: a.id.clone(),
                     display_name: a.display_name.clone(),
@@ -1709,12 +1768,12 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.dungeons
             .values()
             .filter_map(|d| {
                 let status =
-                    evaluate_requirements_with_lookup(&d.unlock_requirements, profile, &lookup);
+                    evaluate_requirements_with_lookup(&d.unlock_requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: d.id.clone(),
                     display_name: d.display_name.clone(),
@@ -1729,12 +1788,12 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.toolbelt_slots
             .values()
             .filter_map(|s| {
                 let status =
-                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, &lookup);
+                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: s.id.clone(),
                     display_name: s.display_name.clone(),
@@ -1749,12 +1808,12 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.equipment_slots
             .values()
             .filter_map(|s| {
                 let status =
-                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, &lookup);
+                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: s.id.clone(),
                     display_name: s.display_name.clone(),
@@ -1769,12 +1828,12 @@ impl GameCatalog {
         profile: &PlayerProfile,
         preview_locked: bool,
     ) -> Vec<SelectableEntry> {
-        let lookup = RequirementLookup::from_catalog(self);
+        let lookup = self.acquisition_index.lookup();
         self.prayer_slots
             .values()
             .filter_map(|s| {
                 let status =
-                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, &lookup);
+                    evaluate_requirements_with_lookup(&s.unlock_requirements, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: s.id.clone(),
                     display_name: s.id.clone(),

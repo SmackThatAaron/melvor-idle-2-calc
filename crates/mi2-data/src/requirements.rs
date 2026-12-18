@@ -434,6 +434,21 @@ fn parse_single_requirement(
     Requirement { is_or, kind }
 }
 
+/// Appends an independent Melvor Idle 2 `ConditionGroup` onto `dst` using AND semantics.
+///
+/// Forces `is_or = false` on the first element of `group` so a leading `IsOr: true` in raw
+/// game data never fuses with the previous condition already in `dst`, while preserving
+/// internal `is_or` chains within `group`.
+pub fn append_condition_group(dst: &mut Vec<Requirement>, group: &[Requirement]) {
+    let mut iter = group.iter();
+    if let Some(first) = iter.next() {
+        let mut head = first.clone();
+        head.is_or = false;
+        dst.push(head);
+        dst.extend(iter.cloned());
+    }
+}
+
 /// Returns `true` if any requirement is an impossible level gate (`Level > 120`).
 pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
     reqs.iter().any(|req| {
@@ -450,8 +465,7 @@ pub fn evaluate_requirements(
     profile: &PlayerProfile,
     catalog: &GameCatalog,
 ) -> RequirementStatus {
-    let lookup = RequirementLookup::from_catalog(catalog);
-    evaluate_requirements_with_lookup(reqs, profile, &lookup)
+    evaluate_requirements_with_lookup(reqs, profile, catalog.acquisition_index.lookup())
 }
 
 /// Evaluates a `ConditionGroup` using a pre-built [`RequirementLookup`].

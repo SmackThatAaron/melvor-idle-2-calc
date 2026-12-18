@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use mi2_data::acquisition::{AcquisitionIndex, SourceKind};
 use mi2_data::profile::PlayerProfile;
 use mi2_data::requirements::{
-    Requirement, RequirementKind, RequirementStatus, evaluate_requirements,
+    Requirement, RequirementKind, RequirementStatus, append_condition_group, evaluate_requirements,
 };
 use mi2_data::{GameCatalog, SchemaWarningKind, load_catalog, load_catalog_from_str};
 use mi2_pck::ExtractedBundle;
@@ -1196,5 +1196,588 @@ fn test_patch_resilience_unknown_collection_capability_condition_and_scaling() {
         orb.capabilities
             .unknown_capabilities
             .contains_key("MelvorBase:FutureCapability")
+    );
+}
+
+#[test]
+fn test_hunting_rare_species_requirements_gate_dreamleaf() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping real Dreamleaf test: local Steam install not found");
+        return;
+    };
+    let catalog = &shared.catalog;
+
+    // Hunting 99 without MQ13 active: Dreamleaf (from Dreamtail) must be locked.
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hunting", 99);
+
+    let unlocked_sources =
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Dreamleaf", &profile, false);
+    assert!(
+        !unlocked_sources
+            .iter()
+            .any(|s| matches!(s.kind, SourceKind::Gathering { .. })),
+        "Dreamleaf must NOT be unlocked without MQ13 active, got: {unlocked_sources:?}"
+    );
+
+    let preview_sources =
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Dreamleaf", &profile, true);
+    let dreamtail_src = preview_sources
+        .iter()
+        .find(|s| {
+            s.source_id
+                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
+        })
+        .expect("Dreamleaf should have a species-scoped Dreamtail source when preview_locked=true");
+    assert!(
+        matches!(dreamtail_src.status, RequirementStatus::Locked(ref u) if !u.is_empty()),
+        "Dreamtail source must be Locked without MQ13 active"
+    );
+
+    // Activating MQ13 step 0 (or step 1) at Hunting 99 unlocks Dreamleaf.
+    profile
+        .active_quest_steps
+        .insert("MelvorBase:MQ13".to_string(), 0);
+    assert!(
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Dreamleaf", &profile, false)
+            .iter()
+            .any(|s| s.source_id
+                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
+                && s.status.is_unlocked())
+    );
+
+    profile
+        .active_quest_steps
+        .insert("MelvorBase:MQ13".to_string(), 1);
+    assert!(
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Dreamleaf", &profile, false)
+            .iter()
+            .any(|s| s.source_id
+                == "gather:MelvorBase:Hunting:MelvorBase:YellowtailBird:MelvorBase:Dreamtail"
+                && s.status.is_unlocked())
+    );
+
+    // With MQ13 active but Hunting Level 1 (< 40), YellowtailBird requirement keeps it Locked.
+    profile.set_skill_level("MelvorBase:Hunting", 1);
+    assert!(
+        !catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Dreamleaf", &profile, false)
+            .iter()
+            .any(|s| matches!(s.kind, SourceKind::Gathering { .. }))
+    );
+}
+
+#[test]
+fn test_agility_timed_completion_rewards_do_not_overcount() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping real Agility timed reward test: local Steam install not found");
+        return;
+    };
+    let catalog = &shared.catalog;
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Agility", 99);
+
+    for (item_id, course_id) in [
+        ("MelvorBase:NightClimbRewardBox", "MelvorBase:NightClimb"),
+        (
+            "MelvorBase:MoonlightDashRewardBox",
+            "MelvorBase:MoonlightDash",
+        ),
+        (
+            "MelvorBase:MidnightEscapeRewardBox",
+            "MelvorBase:MidnightEscape",
+        ),
+    ] {
+        let sources = catalog
+            .acquisition_index
+            .sources_for_item(item_id, &profile, true);
+        let timed_sources: Vec<_> = sources
+            .iter()
+            .filter(|s| s.source_id == format!("agility:{course_id}:timed"))
+            .collect();
+        assert_eq!(
+            timed_sources.len(),
+            1,
+            "expected exactly one aggregated timed source for {item_id}"
+        );
+        let expected_qty = timed_sources[0]
+            .expected_quantity_per_action
+            .expect("timed agility source must report expected quantity");
+        assert!(
+            expected_qty <= 1.0 + f64::EPSILON,
+            "{item_id} timed reward overcounted mutually exclusive brackets: {expected_qty}"
+        );
+        assert!(
+            (expected_qty - 1.0).abs() < 1e-9,
+            "expected max bracket quantity 1.0 for {item_id}, got {expected_qty}"
+        );
+    }
+}
+
+#[test]
+fn test_append_condition_group_preserves_and_semantics_with_leading_is_or() {
+    let catalog = GameCatalog::default();
+
+    // Case 1: [A(is_or: false)] + [B(is_or: true)] must evaluate as (A AND B), never (A OR B).
+    let group_a = vec![Requirement {
+        is_or: false,
+        kind: RequirementKind::Level {
+            skill_id: "MelvorBase:Mining".to_string(),
+            level: 20,
+        },
+    }];
+    let group_b_leading_or = vec![Requirement {
+        is_or: true,
+        kind: RequirementKind::QuestComplete {
+            quest_id: "MelvorBase:MQ1".to_string(),
+        },
+    }];
+
+    let mut combined = Vec::new();
+    append_condition_group(&mut combined, &group_a);
+    append_condition_group(&mut combined, &group_b_leading_or);
+
+    let mut only_a = PlayerProfile::default();
+    only_a.set_skill_level("MelvorBase:Mining", 20);
+    assert!(matches!(
+        evaluate_requirements(&combined, &only_a, &catalog),
+        RequirementStatus::Locked(_)
+    ));
+
+    let mut only_b = PlayerProfile::default();
+    only_b.complete_quest("MelvorBase:MQ1");
+    assert!(matches!(
+        evaluate_requirements(&combined, &only_b, &catalog),
+        RequirementStatus::Locked(_)
+    ));
+
+    let mut both = only_a;
+    both.complete_quest("MelvorBase:MQ1");
+    assert_eq!(
+        evaluate_requirements(&combined, &both, &catalog),
+        RequirementStatus::Unlocked
+    );
+
+    // Case 2: [A(is_or: false)] + [B(is_or: true), C(is_or: true)] must evaluate as A AND (B OR C).
+    let group_bc = vec![
+        Requirement {
+            is_or: true,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:MQ1".to_string(),
+            },
+        },
+        Requirement {
+            is_or: true,
+            kind: RequirementKind::QuestComplete {
+                quest_id: "MelvorBase:MQ2".to_string(),
+            },
+        },
+    ];
+    let mut combined_abc = Vec::new();
+    append_condition_group(&mut combined_abc, &group_a);
+    append_condition_group(&mut combined_abc, &group_bc);
+
+    let mut a_and_c = PlayerProfile::default();
+    a_and_c.set_skill_level("MelvorBase:Mining", 20);
+    a_and_c.complete_quest("MelvorBase:MQ2");
+    assert_eq!(
+        evaluate_requirements(&combined_abc, &a_and_c, &catalog),
+        RequirementStatus::Unlocked
+    );
+
+    let mut only_c = PlayerProfile::default();
+    only_c.complete_quest("MelvorBase:MQ2");
+    assert!(matches!(
+        evaluate_requirements(&combined_abc, &only_c, &catalog),
+        RequirementStatus::Locked(_)
+    ));
+}
+
+#[test]
+fn test_selectable_items_dual_capability_fire_wizard_hat() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping real FireWizardHat test: local Steam install not found");
+        return;
+    };
+    let catalog = &shared.catalog;
+
+    // Magic 30 / Defence 1 satisfies Toolbelt ([Magic 30]) even though Equipment ([Magic 30, Defence 20]) is locked.
+    let mut mage_pure = PlayerProfile::default();
+    mage_pure.set_skill_level("MelvorBase:Magic", 30);
+    mage_pure.set_skill_level("MelvorBase:Defence", 1);
+
+    let selectable = catalog.selectable_items(&mage_pure, false);
+    assert!(
+        selectable
+            .iter()
+            .any(|e| e.id == "MelvorBase:FireWizardHat" && e.status.is_unlocked()),
+        "FireWizardHat must be Unlocked in selectable_items for Magic 30 / Defence 1 (toolbelt unlocked)"
+    );
+    assert!(
+        catalog
+            .selectable_toolbelt_items(&mage_pure, false)
+            .iter()
+            .any(|e| e.id == "MelvorBase:FireWizardHat" && e.status.is_unlocked())
+    );
+    assert!(
+        !catalog
+            .selectable_equipment_items(&mage_pure, false)
+            .iter()
+            .any(|e| e.id == "MelvorBase:FireWizardHat")
+    );
+
+    // Magic 1 / Defence 1 locks BOTH capabilities and deduplicates Magic Level 30.
+    let fresh = PlayerProfile::default();
+    let preview = catalog.selectable_items(&fresh, true);
+    let hat = preview
+        .iter()
+        .find(|e| e.id == "MelvorBase:FireWizardHat")
+        .expect("FireWizardHat must appear when preview_locked=true");
+    let unmet = match &hat.status {
+        RequirementStatus::Locked(unmet) => unmet,
+        RequirementStatus::Unlocked => {
+            panic!("FireWizardHat must be Locked at Magic 1 / Defence 1")
+        }
+    };
+    let magic_unmet_count = unmet
+        .iter()
+        .filter(|u| u.target_id.as_deref() == Some("MelvorBase:Magic"))
+        .count();
+    assert_eq!(
+        magic_unmet_count, 1,
+        "Magic 30 unmet requirement must not be duplicated across Equipment + Toolbelt: {unmet:?}"
+    );
+    assert!(
+        unmet
+            .iter()
+            .any(|u| u.target_id.as_deref() == Some("MelvorBase:Defence")),
+        "Defence 20 unmet requirement should still be present: {unmet:?}"
+    );
+}
+
+#[test]
+fn test_tier1_strips_impossible_openable_capabilities_prayers_and_runes() {
+    let fixture_json = r#"{
+        "Namespace": "MelvorBase",
+        "GlobalModifierDescriptions": [],
+        "ComponentModifierDescriptions": [],
+        "Objects": {
+            "Currency": [
+                {
+                    "Id": "GoldPieces",
+                    "DisplayName": "Gold Pieces",
+                    "DisplayNameShort": "GP",
+                    "Icon": "res://Assets/Currencies/GoldPieces.svg",
+                    "DisplayPriority": 0
+                },
+                {
+                    "Id": "PrayerPoints",
+                    "DisplayName": "Prayer Points",
+                    "DisplayNameShort": "PP",
+                    "Icon": "res://Assets/Icons/Prayer.png",
+                    "DisplayPriority": 1
+                }
+            ],
+            "Item": [
+                {
+                    "Id": "LockedBox",
+                    "DisplayName": "Locked Box",
+                    "Icon": "res://Assets/Items/Stone.png",
+                    "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 },
+                    "Capabilities": {
+                        "MelvorBase:Openable": {
+                            "AlwaysDrops": [
+                                { "Item": "MelvorBase:OnlyFromLockedBox", "Quantity": 1 },
+                                { "Item": "MelvorBase:SharedGem", "Quantity": 1 }
+                            ],
+                            "DropTable": [],
+                            "Requirements": [
+                                {
+                                    "Type": "MelvorBase:Level",
+                                    "Data": {
+                                        "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" },
+                                        "Level": 121,
+                                        "IsOr": false
+                                    }
+                                }
+                            ]
+                        },
+                        "MelvorBase:Equipment": {
+                            "Type": "MelvorBase:Helmet",
+                            "OccupiesSlots": null,
+                            "Requirements": [
+                                {
+                                    "Type": "MelvorBase:Level",
+                                    "Data": {
+                                        "Component": { "Entity": "MelvorBase:Defence", "Component": "Experience" },
+                                        "Level": 150,
+                                        "IsOr": false
+                                    }
+                                }
+                            ],
+                            "Stats": { "Stats": [], "PowerRatings": [], "ProtectionRatings": [] },
+                            "Bonuses": null,
+                            "CanEquipQuantity": false,
+                            "Attacks": null,
+                            "AmmoType": null,
+                            "ConsumesOn": null
+                        },
+                        "MelvorBase:Toolbelt": {
+                            "FitsInSlot": "MelvorBase:MiningHelmet",
+                            "Requirements": [
+                                {
+                                    "Type": "MelvorBase:Level",
+                                    "Data": {
+                                        "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" },
+                                        "Level": 130,
+                                        "IsOr": false
+                                    }
+                                }
+                            ],
+                            "Bonuses": null,
+                            "CanEquipQuantity": false,
+                            "ConsumesOn": null
+                        }
+                    },
+                    "BankTags": [],
+                    "IgnoreCompletion": false
+                },
+                {
+                    "Id": "OnlyFromLockedBox",
+                    "DisplayName": "Only From Locked Box",
+                    "Icon": "res://Assets/Items/Stone.png",
+                    "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 },
+                    "Capabilities": {},
+                    "BankTags": [],
+                    "IgnoreCompletion": false
+                },
+                {
+                    "Id": "SharedGem",
+                    "DisplayName": "Shared Gem",
+                    "Icon": "res://Assets/Items/Stone.png",
+                    "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 5 },
+                    "Capabilities": {},
+                    "BankTags": [],
+                    "IgnoreCompletion": false
+                },
+                {
+                    "Id": "UnobtainableRune",
+                    "DisplayName": "Unobtainable Rune",
+                    "Icon": "res://Assets/Items/Stone.png",
+                    "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 },
+                    "Capabilities": {},
+                    "BankTags": [],
+                    "IgnoreCompletion": true
+                }
+            ],
+            "MiningRecipe": [
+                {
+                    "Id": "GemRock",
+                    "DisplayName": "Gem Rock",
+                    "Media": "res://Assets/Skills/Mining/Stone.png",
+                    "BaseExperience": 5,
+                    "BaseInterval": 1000,
+                    "BaseProductChance": 0.5,
+                    "Product": { "Item": "MelvorBase:SharedGem", "Quantity": 1 },
+                    "RandomProductsPerHit": [
+                        { "Item": "MelvorBase:LockedBox", "Quantity": 1, "Chance": 0.1 }
+                    ],
+                    "Requirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "PrayerSlot": [
+                {
+                    "Id": "CombatSlot1",
+                    "FitsType": "MelvorBase:CombatPrayer",
+                    "UnlockRequirements": []
+                },
+                {
+                    "Id": "UniqueCombatSlot",
+                    "FitsType": "MelvorBase:UniquePrayer",
+                    "UnlockRequirements": [
+                        {
+                            "Type": "MelvorBase:Level",
+                            "Data": {
+                                "Component": { "Entity": "MelvorBase:Prayer", "Component": "Experience" },
+                                "Level": 150,
+                                "IsOr": false
+                            }
+                        }
+                    ]
+                }
+            ],
+            "Prayer": [
+                {
+                    "Id": "LivePrayer",
+                    "DisplayName": "Live Prayer",
+                    "Icon": "res://Assets/Icons/Prayer.png",
+                    "FitsInSlot": "MelvorBase:CombatPrayer",
+                    "Bonuses": null,
+                    "Cost": { "Currency": "MelvorBase:PrayerPoints", "Quantity": 1 },
+                    "ConsumesOn": null,
+                    "UnlockRequirements": []
+                },
+                {
+                    "Id": "OrphanUniquePrayer",
+                    "DisplayName": "Orphan Unique Prayer",
+                    "Icon": "res://Assets/Icons/Prayer.png",
+                    "FitsInSlot": "MelvorBase:UniquePrayer",
+                    "Bonuses": null,
+                    "Cost": { "Currency": "MelvorBase:PrayerPoints", "Quantity": 1 },
+                    "ConsumesOn": null,
+                    "UnlockRequirements": []
+                }
+            ],
+            "MagicSpell": [
+                {
+                    "Id": "BrokenRuneSpell",
+                    "DisplayName": "Broken Rune Spell",
+                    "Icon": "res://Assets/Icons/Magic.png",
+                    "Book": "MelvorBase:StandardSpells",
+                    "Element": "MelvorBase:Air",
+                    "Stats": { "Stats": [], "PowerRatings": [], "ProtectionRatings": [] },
+                    "RuneCosts": [{ "Item": "MelvorBase:UnobtainableRune", "Quantity": 1 }],
+                    "UnlockRequirements": [],
+                    "AttackOverride": null
+                }
+            ],
+            "Imbuement": [
+                {
+                    "Id": "BrokenRuneImbuement",
+                    "DisplayName": "Broken Rune Imbuement",
+                    "Icon": "res://Assets/Icons/Magic.png",
+                    "Element": "MelvorBase:Air",
+                    "RuneCosts": [{ "Item": "MelvorBase:UnobtainableRune", "Quantity": 1 }],
+                    "UnlockRequirements": [],
+                    "Bonuses": null
+                }
+            ],
+            "Enemy": [
+                {
+                    "Id": "ImpossibleBoss",
+                    "DisplayName": "Impossible Boss",
+                    "Levels": [],
+                    "Stats": { "Stats": [], "PowerRatings": [], "ProtectionRatings": [] },
+                    "Stances": [],
+                    "Drops": { "FixedItems": [], "ItemTables": [], "FixedCurrencies": [] },
+                    "Attacks": [],
+                    "Passives": [],
+                    "Requirements": [
+                        {
+                            "Type": "MelvorBase:Level",
+                            "Data": {
+                                "Component": { "Entity": "MelvorBase:Slayer", "Component": "Experience" },
+                                "Level": 140,
+                                "IsOr": false
+                            }
+                        }
+                    ],
+                    "DisplayRequirements": []
+                }
+            ],
+            "HuntingAnimalSpecies": [
+                {
+                    "Id": "ImpossibleSpecies",
+                    "DisplayName": "Impossible Species",
+                    "ExtraProducts": [],
+                    "Requirements": [
+                        {
+                            "Type": "MelvorBase:Level",
+                            "Data": {
+                                "Component": { "Entity": "MelvorBase:Hunting", "Component": "Experience" },
+                                "Level": 130,
+                                "IsOr": false
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+        "EntityConfig": {
+            "MelvorBase:Mining": {
+                "Recipes": [{ "Priority": 0, "Id": "MelvorBase:GemRock" }]
+            }
+        }
+    }"#;
+
+    let catalog = load_catalog_from_str(fixture_json, "", HashMap::new())
+        .expect("synthetic Tier-1 capability fixture must load cleanly");
+    let profile = PlayerProfile::default();
+
+    // Impossible-level Openable container must not leak sources even when both container & drop are live.
+    assert!(!catalog.items.contains_key("MelvorBase:OnlyFromLockedBox"));
+    let locked_box = catalog
+        .items
+        .get("MelvorBase:LockedBox")
+        .expect("LockedBox itself is mined from GemRock");
+    assert!(locked_box.capabilities.openable.is_none());
+    assert!(locked_box.capabilities.equipment.is_none());
+    assert!(locked_box.capabilities.toolbelt.is_none());
+
+    let shared_gem_sources =
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:SharedGem", &profile, true);
+    assert!(
+        !shared_gem_sources
+            .iter()
+            .any(|s| matches!(s.kind, SourceKind::Openable { .. })),
+        "impossible-level Openable container must NEVER leak a source even when preview_locked=true: {shared_gem_sources:?}"
+    );
+
+    // Stripped prayer slot prunes prayers targeting it; unreachable runes prune spells & imbuements.
+    assert!(catalog.prayers.contains_key("MelvorBase:LivePrayer"));
+    assert!(
+        !catalog
+            .prayers
+            .contains_key("MelvorBase:OrphanUniquePrayer")
+    );
+    assert!(
+        !catalog
+            .magic_spells
+            .contains_key("MelvorBase:BrokenRuneSpell")
+    );
+    assert!(
+        !catalog
+            .imbuements
+            .contains_key("MelvorBase:BrokenRuneImbuement")
+    );
+
+    // Absent EntityConfig sections still strip impossible-level (> 120) enemies & species.
+    assert!(!catalog.enemies.contains_key("MelvorBase:ImpossibleBoss"));
+    assert!(
+        !catalog
+            .hunting_animal_species
+            .contains_key("MelvorBase:ImpossibleSpecies")
+    );
+}
+
+#[test]
+fn test_requirement_lookup_cached_on_acquisition_index() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping real cached lookup test: local Steam install not found");
+        return;
+    };
+    let catalog = &shared.catalog;
+
+    let cached = catalog.acquisition_index.lookup();
+    assert!(cached.display_names.len() > 2000);
+    assert_eq!(cached.mastery_rank_thresholds.len(), 175);
+    assert_eq!(
+        cached
+            .display_names
+            .get("MelvorBase:Woodcutting")
+            .map(String::as_str),
+        Some("Woodcutting")
     );
 }

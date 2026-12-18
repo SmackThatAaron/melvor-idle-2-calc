@@ -80,6 +80,44 @@ pub fn apply_tier1_availability_gate(
     catalog.firemaking_bonfires.clear();
     stats.live_bonfires = 0;
 
+    // Strip impossible-level (> 120) entries on skills, recipe categories/subcategories,
+    // and item capabilities (Equipment, Toolbelt, Openable) unconditionally before reachability.
+    catalog
+        .skills
+        .retain(|_, s| !has_impossible_level(&s.requirements));
+    catalog.recipe_categories.retain(|_, c| {
+        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    });
+    catalog.recipe_subcategories.retain(|_, c| {
+        !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+    });
+    for item in catalog.items.values_mut() {
+        if item
+            .capabilities
+            .openable
+            .as_ref()
+            .is_some_and(|op| has_impossible_level(&op.requirements))
+        {
+            item.capabilities.openable = None;
+        }
+        if item
+            .capabilities
+            .equipment
+            .as_ref()
+            .is_some_and(|eq| has_impossible_level(&eq.requirements))
+        {
+            item.capabilities.equipment = None;
+        }
+        if item
+            .capabilities
+            .toolbelt
+            .as_ref()
+            .is_some_and(|tb| has_impossible_level(&tb.requirements))
+        {
+            item.capabilities.toolbelt = None;
+        }
+    }
+
     let ec_set = |entity: &str, field: &str| -> HashSet<String> {
         extract_entity_config_ids(entity_config, entity, field)
             .into_iter()
@@ -344,11 +382,9 @@ pub fn apply_tier1_availability_gate(
         .values()
         .flat_map(|a| a.rare_species.iter().map(|s| s.species_id.clone()))
         .collect();
-    if hunting_present {
-        catalog
-            .hunting_animal_species
-            .retain(|id, sp| live_species.contains(id) && !has_impossible_level(&sp.requirements));
-    }
+    catalog.hunting_animal_species.retain(|id, sp| {
+        (!hunting_present || live_species.contains(id)) && !has_impossible_level(&sp.requirements)
+    });
     let hunt_journal_ec = ec_set("MelvorBase:Hunting", "JournalLevelBonuses");
     retain_by_ec(
         &mut catalog.hunting_journal_bonuses,
@@ -446,9 +482,9 @@ pub fn apply_tier1_availability_gate(
             .flat_map(|l| l.available_distractions.iter().cloned())
             .collect();
         if !live_distractions.is_empty() {
-            catalog.thieving_distractions.retain(|id, d| {
-                live_distractions.contains(id) && !has_impossible_level(&d.requirements)
-            });
+            catalog
+                .thieving_distractions
+                .retain(|id, _| live_distractions.contains(id));
         }
         let live_heists: HashSet<String> = catalog
             .thieving_recipes
@@ -458,9 +494,15 @@ pub fn apply_tier1_availability_gate(
         if !live_heists.is_empty() {
             catalog
                 .thieving_heist_bonuses
-                .retain(|id, h| live_heists.contains(id) && !has_impossible_level(&h.requirements));
+                .retain(|id, _| live_heists.contains(id));
         }
     }
+    catalog
+        .thieving_distractions
+        .retain(|_, d| !has_impossible_level(&d.requirements));
+    catalog
+        .thieving_heist_bonuses
+        .retain(|_, h| !has_impossible_level(&h.requirements));
 
     // 8. Astrology.
     let astro_present = entity_config.contains_key("MelvorBase:Astrology");
@@ -485,9 +527,9 @@ pub fn apply_tier1_availability_gate(
             live_stars.extend(c.star_nodes.iter().cloned());
             event_queue.extend(c.events.iter().cloned());
         }
-        catalog.astrology_nodes.retain(|id, n| {
-            live_nodes.contains(id) && !has_impossible_level(&n.unlock_requirements)
-        });
+        catalog
+            .astrology_nodes
+            .retain(|id, _| live_nodes.contains(id));
         catalog
             .astrology_star_nodes
             .retain(|id, _| live_stars.contains(id));
@@ -505,17 +547,32 @@ pub fn apply_tier1_availability_gate(
         }
         catalog
             .astrology_observation_events
-            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+            .retain(|id, _| live_events.contains(id));
         catalog
             .astrology_table_events
-            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+            .retain(|id, _| live_events.contains(id));
         catalog
             .astrology_item_events
-            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+            .retain(|id, _| live_events.contains(id));
         catalog
             .astrology_bonuses_events
-            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+            .retain(|id, _| live_events.contains(id));
     }
+    catalog
+        .astrology_nodes
+        .retain(|_, n| !has_impossible_level(&n.unlock_requirements));
+    catalog
+        .astrology_observation_events
+        .retain(|_, e| !has_impossible_level(&e.requirements));
+    catalog
+        .astrology_table_events
+        .retain(|_, e| !has_impossible_level(&e.requirements));
+    catalog
+        .astrology_item_events
+        .retain(|_, e| !has_impossible_level(&e.requirements));
+    catalog
+        .astrology_bonuses_events
+        .retain(|_, e| !has_impossible_level(&e.requirements));
 
     // 9. Farming & Grain Mill (strip Distillery + unattached).
     let farming_present = entity_config.contains_key("MelvorBase:Farming");
@@ -598,13 +655,14 @@ pub fn apply_tier1_availability_gate(
                     queue.push(next.clone());
                 }
             }
-            catalog.ranching_enclosures.retain(|id, e| {
-                reachable_enc.contains(id)
-                    && !has_impossible_level(&e.requirements)
-                    && !has_impossible_level(&e.display_requirements)
-            });
+            catalog
+                .ranching_enclosures
+                .retain(|id, _| reachable_enc.contains(id));
         }
     }
+    catalog.ranching_enclosures.retain(|_, e| {
+        !has_impossible_level(&e.requirements) && !has_impossible_level(&e.display_requirements)
+    });
     let ranch_upgrades_ec = ec_set("MelvorBase:Ranching", "EnclosureUpgrades");
     retain_by_ec(
         &mut catalog.ranching_enclosure_upgrades,
@@ -635,8 +693,11 @@ pub fn apply_tier1_availability_gate(
         }
         catalog
             .ranching_animal_variants
-            .retain(|id, v| live_variants.contains(id) && !has_impossible_level(&v.requirements));
+            .retain(|id, _| live_variants.contains(id));
     }
+    catalog
+        .ranching_animal_variants
+        .retain(|_, v| !has_impossible_level(&v.requirements));
 
     // 11. Shop & Quests.
     let shop_present = entity_config.contains_key("MelvorBase:Shop");
@@ -713,19 +774,26 @@ pub fn apply_tier1_availability_gate(
                 }
             }
         }
-        catalog.enemies.retain(|id, e| {
-            live_enemy_ids.contains(id)
-                && !has_impossible_level(&e.requirements)
-                && !has_impossible_level(&e.display_requirements)
-        });
+        catalog.enemies.retain(|id, _| live_enemy_ids.contains(id));
     }
+    catalog.enemies.retain(|_, e| {
+        !has_impossible_level(&e.requirements) && !has_impossible_level(&e.display_requirements)
+    });
 
     let prayers_ec = ec_set("MelvorBase:Combat", "Prayers");
+    let live_prayer_slot_types: HashSet<String> = catalog
+        .prayer_slots
+        .values()
+        .map(|s| s.fits_type.clone())
+        .collect();
     retain_by_ec(
         &mut catalog.prayers,
         &prayers_ec,
         combat_present && !prayers_ec.is_empty(),
-        |_, p| !has_impossible_level(&p.unlock_requirements),
+        |_, p| {
+            !has_impossible_level(&p.unlock_requirements)
+                && (stats.raw_prayer_slots == 0 || live_prayer_slot_types.contains(&p.fits_in_slot))
+        },
     );
     let spell_books_ec = ec_set("MelvorBase:Combat", "SpellBooks");
     retain_by_ec(
@@ -1101,6 +1169,16 @@ pub fn apply_tier1_availability_gate(
                 .iter()
                 .all(|i| catalog.items.contains_key(&i.item_id))
         })
+    });
+    catalog.magic_spells.retain(|_, s| {
+        s.rune_costs
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.imbuements.retain(|_, i| {
+        i.rune_costs
+            .iter()
+            .all(|r| catalog.items.contains_key(&r.item_id))
     });
     for set_bonus in catalog.equipment_set_bonuses.values_mut() {
         set_bonus
