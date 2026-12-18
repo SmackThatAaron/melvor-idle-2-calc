@@ -6,11 +6,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../../App";
 import type {
   CatalogIndexDto,
+  ChainSimulationReport,
   ChainTarget,
+  DistributionSummary,
   PlayerProfile,
   RankingRequest,
   RankingsBatchPayload,
   RankingsCompletePayload,
+  SimCompletePayload,
+  SimProgressPayload,
   SimProgressState,
   SkillRankingRow,
   SyncStatusDto,
@@ -593,7 +597,8 @@ describe("RankingsView", () => {
       ]);
     });
 
-    // 4. Sort by Step-Only XP/hr -> Smelt Bronze Bar (55k), Mine Copper Ore (31k), Shadow Dragon (26k), Goblin (24k)
+    // 4. Sort by Step-Only XP/hr (client-side only -> must NOT wipe rows or re-invoke start_skill_rankings!)
+    const callsBeforeClientSorts = seenRequests.length;
     await user.selectOptions(sortSelect, "StepOnlyXpPerHr");
     await waitFor(() => {
       expect(getRowTitles()).toEqual([
@@ -603,18 +608,29 @@ describe("RankingsView", () => {
         "Goblin",
       ]);
     });
+    expect(seenRequests.length).toBe(callsBeforeClientSorts);
 
-    // 5. Sort by Safe Combat KPH -> Safe Goblin (420 KPH, 0% death) MUST rank ahead of lethal Shadow Dragon (880 KPH, lethal)!
+    // 5. Sort by Safe Combat KPH (client-side only -> Safe Goblin ranks ahead of lethal Shadow Dragon, zero backend rescan!)
     await user.selectOptions(sortSelect, "SafeCombatKph");
     await waitFor(() => {
       const titles = getRowTitles();
       expect(titles[0]).toBe("Goblin");
       expect(titles[1]).toBe("Shadow Dragon");
     });
+    expect(seenRequests.length).toBe(callsBeforeClientSorts);
+
+    // Clicking Method / Skill header sorts client-side without backend rescan and keeps Sort <select> synced!
+    const methodHeaderBtn = screen.getByRole("button", { name: /Method \/ Skill/i });
+    await user.click(methodHeaderBtn);
+    expect(methodHeaderBtn.closest("th")).toHaveAttribute("aria-sort", "ascending");
+    expect(sortSelect).toHaveValue("Method");
+    expect(getRowTitles()[0]).toBe("Goblin");
+    expect(seenRequests.length).toBe(callsBeforeClientSorts);
 
     // 6. Sort by Best for My AFK Schedule -> sends schedule_aware: true & BestAfkSchedule; Goblin (1.656M/day, 0% waste) > Mine Copper Ore (1.032M/day, 0% waste) > Smelt Bronze Bar (stall) > Shadow Dragon (lethal + stall)
     await user.selectOptions(sortSelect, "BestAfkSchedule");
     await waitFor(() => {
+      expect(seenRequests.length).toBe(callsBeforeClientSorts + 1);
       expect(seenRequests.some((r) => r.schedule_aware && r.objective === "BestAfkSchedule")).toBe(
         true,
       );
@@ -773,6 +789,213 @@ describe("RankingsView", () => {
     await waitFor(() => {
       const calcTab = screen.getByRole("tab", { name: /Calculator/i });
       expect(calcTab).toHaveAttribute("aria-selected", "true");
+    });
+  });
+
+  it("isolates per-channel job IDs in App so high Rankings job IDs (6) never drop subsequent Calculator events (job_id = 2)", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const sampleRows = buildSampleRankingRows();
+    const syncStatus: SyncStatusDto = {
+      synced: true,
+      patch_updated: false,
+      install: null,
+      fingerprint: catalog.fingerprint,
+      cache_dir: "/tmp/cache",
+      icons_cached: 10,
+      item_count: 100,
+      skill_count: 7,
+      enemy_count: 2,
+      dungeon_count: 0,
+      unmodeled_schema_warnings: [],
+      tier1_stats: catalog.tier1_stats,
+      synced_at_epoch_ms: Date.now(),
+      message: "Synced",
+    };
+
+    const dist: DistributionSummary = {
+      mean: 100,
+      p50: 100,
+      p10: 90,
+      p90: 110,
+      min: 80,
+      max: 120,
+      sample_count: 2000,
+      histogram: [{ min: 80, max: 120, count: 2000, fraction: 1 }],
+    };
+
+    const chainReport: ChainSimulationReport = {
+      stage: 2,
+      trials_completed: 2000,
+      target: sampleRows[0].target,
+      mode: "SteadyState",
+      denominator: "ActiveTime",
+      objective: "TrueNetGpPerHr",
+      target_skill_id: "MelvorBase:Smithing",
+      any_cycle_detected: false,
+      output_quantity: 100,
+      active_hours: 1,
+      passive_wall_hours: 0,
+      denominator_hours: 1,
+      output_gp: 85000,
+      byproduct_gp: 0,
+      direct_gp: 0,
+      banked_gp: 0,
+      gp_non_self_farmed_consumables: 0,
+      raw_farmed_inputs_gp: 0,
+      opportunity_cost_margin_total: 0,
+      true_net_gp_per_hr: 85000,
+      effective_target_xp_per_hr: 18000,
+      total_combined_xp_per_hr: 42000,
+      xp_by_skill: { "MelvorBase:Smithing": 18000 },
+      xp_per_hr_by_skill: { "MelvorBase:Smithing": 18000 },
+      step_only_xp_per_hr: 55000,
+      step_only_gp_per_hr: 110000,
+      opportunity_cost_margin_per_hr: 0,
+      net_surplus_byproducts: {},
+      side_drops_credited: {},
+      auto_eat_triggers_per_hr: 0,
+      food_per_hr: 0,
+      death_probability: 0,
+      lethal_oneshot_warning: false,
+      time_hours_dist: dist,
+      net_gp_per_hr_dist: dist,
+      target_xp_per_hr_dist: dist,
+      total_xp_per_hr_dist: dist,
+      food_per_hr_dist: dist,
+      root: {
+        node_path: ["MelvorBase:SmeltBronzeBar"],
+        node_path_key: "MelvorBase:SmeltBronzeBar",
+        item_id: "MelvorBase:BronzeBar",
+        display_name: "Smelt Bronze Bar",
+        is_self_sustain_consumable: false,
+        source_id: "recipe:MelvorBase:SmeltBronzeBar",
+        source_kind: {
+          Recipe: { skill_id: "MelvorBase:Smithing", recipe_id: "MelvorBase:SmeltBronzeBar" },
+        },
+        source_label: "Smelt Bronze Bar",
+        skill_id: "MelvorBase:Smithing",
+        selection_reason: "TargetActivity",
+        cycle_detected: false,
+        cycle_note: null,
+        qty_demanded: 100,
+        qty_from_side_drops: 0,
+        qty_from_bank: 0,
+        qty_farmed: 100,
+        qty_produced: 100,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        passive_slots_allocated: 0,
+        actions_completed: 100,
+        xp_by_skill: { "MelvorBase:Smithing": 18000 },
+        direct_gp_cost: 0,
+        banked_gp_cost: 0,
+        non_self_farmed_consumable_gp_cost: 0,
+        byproducts_produced: {},
+        consumables: [],
+        shared_stock_items: [],
+        auto_eat_triggers_per_hr: 0,
+        food_per_hr: 0,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        requirement_status: "Unlocked",
+        stat_breakdown: null,
+        loadout_used: null,
+        children: [],
+      },
+      displaced_farming_plots: [],
+      displaced_ranching_lands: [],
+      afk_schedule_report: null,
+      warnings: [],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "get_sync_status") return syncStatus;
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: profile.id,
+            name: profile.name,
+            schema_version: 1,
+            total_level: 140,
+            is_demo: false,
+            updated_at_epoch_ms: Date.now(),
+          },
+        ];
+      }
+      if (cmd === "load_profile") return profile;
+      if (cmd === "start_skill_rankings") {
+        // High rankings channel job_id = 6
+        return { job_id: 6 };
+      }
+      if (cmd === "start_chain_sim") {
+        // Independent lower chain channel job_id = 2
+        return { job_id: 2 };
+      }
+      if (cmd === "cancel_sim") {
+        return { channel: args.channel, new_generation: 7 };
+      }
+      return null;
+    });
+
+    render(<App />);
+
+    // Open Rankings -> streams job_id = 6
+    await user.click(await screen.findByRole("tab", { name: /Rankings/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_skill_rankings", expect.anything());
+    });
+
+    act(() => {
+      emitTauriEvent("rankings:batch", {
+        job_id: 6,
+        batch_index: 0,
+        rows: [sampleRows[0]],
+      } satisfies RankingsBatchPayload);
+      emitTauriEvent("rankings:complete", {
+        job_id: 6,
+        total_rows: 1,
+        rows: [sampleRows[0]],
+      } satisfies RankingsCompletePayload);
+    });
+
+    const rowBtn = await screen.findByRole("button", { name: /Smelt Bronze Bar/i });
+    await user.click(rowBtn);
+
+    // Calculator starts chain sim with lower job_id = 2
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    // Emit sim:progress for job_id = 2 -> App header MUST accept & display 50% (1,000/2,000), NOT drop it!
+    act(() => {
+      emitTauriEvent("sim:progress", {
+        job_id: 2,
+        trials_completed: 1000,
+        trials_total: 2000,
+        fraction: 0.5,
+      } satisfies SimProgressPayload);
+    });
+
+    const header = screen.getByRole("banner");
+    await waitFor(() => {
+      expect(within(header).getByText(/50%/)).toBeInTheDocument();
+    });
+
+    // Emit sim:complete for job_id = 2 -> App header MUST accept & clear progress pill!
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: chainReport,
+      } satisfies SimCompletePayload);
+    });
+
+    await waitFor(() => {
+      expect(within(header).queryByText(/50%/)).not.toBeInTheDocument();
+      expect(screen.getByText(/85\.0K GP\/hr/i)).toBeInTheDocument();
     });
   });
 });

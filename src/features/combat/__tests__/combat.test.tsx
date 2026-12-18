@@ -91,32 +91,32 @@ function buildStats(): AggregatedStats {
     },
     component_stats: {},
     auto_eat_threshold: {
-      stat_key: "AutoEatThreshold",
-      final_value: 40,
+      stat_key: "MelvorBase:CombatFood::AutoEatThreshold",
+      final_value: 0.4,
       clamped_from: null,
       contributions: [
         {
           source_kind: "Shop",
           source_id: "MelvorBase:AutoEatTier3",
           source_name: "Auto-Eat Tier III",
-          base_value: 40,
+          base_value: 0.4,
           source_multiplier: 1,
           scaling_factor: 1,
           condition_weight: 1,
-          effective_value: 40,
+          effective_value: 0.4,
           via_stat_group: null,
         },
       ],
     },
     auto_eat_limit: {
-      stat_key: "AutoEatLimit",
-      final_value: 80,
+      stat_key: "MelvorBase:CombatFood::AutoEatLimit",
+      final_value: 0.8,
       clamped_from: null,
       contributions: [],
     },
     auto_eat_efficiency: {
-      stat_key: "AutoEatEfficiency",
-      final_value: 100,
+      stat_key: "MelvorBase:CombatFood::AutoEatEfficiency",
+      final_value: 1.0,
       clamped_from: null,
       contributions: [],
     },
@@ -146,8 +146,8 @@ function buildSnapshot(overrides: Partial<CombatCharacterSnapshot> = {}): Combat
     evasion_ratings: { "MelvorBase:Melee": 7200 },
     power_ratings: { "MelvorBase:Melee": 140 },
     protection_ratings: { "MelvorBase:Physical": 28 },
-    lifesteal: 4,
-    crit_chance: 12,
+    lifesteal: 0.04,
+    crit_chance: 0.12,
     crit_multiplier: 1.5,
     percent_damage_dealt: 10,
     percent_damage_taken: -5,
@@ -655,7 +655,7 @@ function buildSlayerReport(loadout = createEmptySkillLoadout()): CombatLabReport
 }
 
 describe("AutoEatGauge", () => {
-  it("renders green SAFE state when Enemy Max Hit is below Auto-Eat Threshold and 0% death", () => {
+  it("renders green SAFE state when Enemy Max Hit is below Auto-Eat Threshold and 0% death, formatting Rust [0,1] Auto-Eat fractions as exact percentages", () => {
     render(
       <AutoEatGauge
         enemyMaxHit={110}
@@ -671,6 +671,9 @@ describe("AutoEatGauge", () => {
         foodPerHr={85}
         foodGpCostPerHr={6800}
         foodName="Cooked Lobster"
+        autoEatThresholdFraction={0.4}
+        autoEatLimitFraction={0.8}
+        autoEatEfficiencyFraction={1.0}
       />,
     );
 
@@ -681,6 +684,41 @@ describe("AutoEatGauge", () => {
     expect(screen.getByText(/42\.5/)).toBeInTheDocument();
     expect(screen.getByText(/85/)).toBeInTheDocument();
     expect(screen.getByText(/100\.0%/)).toBeInTheDocument();
+    const configSummary = screen.getByTestId("autoeat-config-summary");
+    expect(configSummary).toHaveTextContent("AE Threshold 40%");
+    expect(configSummary).toHaveTextContent("Limit 80%");
+    expect(configSummary).toHaveTextContent("Efficiency 100%");
+  });
+
+  it("treats autoEatSafeMaxHit=0 authoritatively when no food is equipped even if autoEatThresholdHp > 0", () => {
+    render(
+      <AutoEatGauge
+        enemyMaxHit={110}
+        autoEatThresholdHp={240}
+        autoEatSafeMaxHit={0}
+        playerMaxHp={600}
+        playerMaxWard={0}
+        lethalOneShotWarning={true}
+        foodExhaustionDeathRate={0}
+        deathProbability={0.5}
+        survivalProbability={0.5}
+        autoEatTriggersPerHr={0}
+        foodPerHr={0}
+        foodGpCostPerHr={0}
+        autoEatThresholdFraction={0.4}
+        autoEatLimitFraction={0.8}
+        autoEatEfficiencyFraction={1.0}
+      />,
+    );
+
+    const badge = screen.getByTestId("autoeat-status-badge");
+    expect(badge).toHaveAttribute("data-safety", "lethal");
+    expect(badge).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+    expect(badge).toHaveTextContent(/No Food \/ No Auto-Eat/i);
+    expect(screen.getByTestId("autoeat-safe-max-hit")).toHaveTextContent("0 HP");
+    const margin = screen.getByTestId("autoeat-margin-badge");
+    expect(margin).toHaveTextContent(/110 HP over safe limit/i);
+    expect(margin).not.toHaveTextContent(/\+130 HP margin/i);
   });
 
   it("renders red LETHAL ONE-SHOT RISK warning when Enemy Max Hit >= Auto-Eat Safe Max Hit", () => {
@@ -844,6 +882,13 @@ describe("CombatLabView", () => {
     await waitFor(() => {
       expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/SAFE/i);
     });
+
+    // Exact Rust [0,1] fraction formatting: Auto-Eat 40%/80%/100% + Crit 12.0% + Lifesteal 4.0%
+    const configSummary = screen.getByTestId("autoeat-config-summary");
+    expect(configSummary).toHaveTextContent("AE Threshold 40%");
+    expect(configSummary).toHaveTextContent("Limit 80%");
+    expect(configSummary).toHaveTextContent("Efficiency 100%");
+    expect(screen.getAllByText(/12\.0%.*4\.0% LS/).length).toBeGreaterThanOrEqual(2);
 
     // Resource burn metrics: Auto-Eat triggers/hr, food/hr, prayer/hr, Fire Rune/hr, ammo/hr, Burn status effect
     expect(screen.getByText(/42\.5/)).toBeInTheDocument();

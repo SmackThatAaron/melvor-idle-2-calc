@@ -84,12 +84,24 @@ const SORT_SELECTOR_OPTIONS: Array<{ value: RankingSortColumn; label: string }> 
   { value: "StepOnlyXpPerHr", label: "Step-Only XP/hr" },
   { value: "SafeCombatKph", label: "Safe Combat KPH" },
   { value: "BestAfkSchedule", label: "Best for My AFK Schedule" },
+  { value: "Method", label: "Method Name (A–Z)" },
 ];
 
 const TEXT_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
 });
+
+type RankingBackendObjective = Extract<RankingSortColumn, ObjectiveMetric>;
+
+function isBackendObjectiveColumn(col: RankingSortColumn): col is RankingBackendObjective {
+  return (
+    col === "TrueNetGpPerHr" ||
+    col === "EffectiveTargetXpPerHr" ||
+    col === "TotalXpPerHr" ||
+    col === "BestAfkSchedule"
+  );
+}
 
 export function isTier1ForbiddenRow(row: SkillRankingRow): boolean {
   if (isTier1DisabledEntity(row.target_id, row.display_name, row.skill_id)) {
@@ -116,13 +128,6 @@ export function normalizeRankingSkillId(
 
 function rankingRowKey(row: SkillRankingRow): string {
   return `${row.skill_id}::${row.target_id}::${chainTargetKey(row.target)}`;
-}
-
-function sortColumnToObjective(col: RankingSortColumn): ObjectiveMetric {
-  if (col === "TrueNetGpPerHr") return "TrueNetGpPerHr";
-  if (col === "TotalXpPerHr") return "TotalXpPerHr";
-  if (col === "BestAfkSchedule") return "BestAfkSchedule";
-  return "EffectiveTargetXpPerHr";
 }
 
 function computeAfkScheduleScore(row: SkillRankingRow): number {
@@ -219,6 +224,7 @@ export function RankingsView({
   const [selectedSkillFilter, setSelectedSkillFilter] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [scheduleAware, setScheduleAware] = useState<boolean>(false);
+  const [backendObjective, setBackendObjective] = useState<ObjectiveMetric>("TrueNetGpPerHr");
   const [sortColumn, setSortColumn] = useState<RankingSortColumn>("TrueNetGpPerHr");
   const [sortDirection, setSortDirection] = useState<SortDirection>("descending");
   const [sortAnnouncement, setSortAnnouncement] = useState<string>("");
@@ -371,11 +377,7 @@ export function RankingsView({
     };
   }, [applyRankingEvent]);
 
-  const effectiveScheduleAware = scheduleAware || sortColumn === "BestAfkSchedule";
-  const backendObjective = useMemo(
-    () => sortColumnToObjective(sortColumn),
-    [sortColumn],
-  );
+  const effectiveScheduleAware = scheduleAware || backendObjective === "BestAfkSchedule";
   const normalizedSkillId = useMemo(
     () => normalizeRankingSkillId(selectedSkillFilter, catalog),
     [selectedSkillFilter, catalog],
@@ -559,8 +561,11 @@ export function RankingsView({
     const defaultDir: SortDirection = col === "Method" ? "ascending" : "descending";
     setSortColumn(col);
     setSortDirection(defaultDir);
-    if (col === "BestAfkSchedule") {
-      setScheduleAware(true);
+    if (isBackendObjectiveColumn(col)) {
+      setBackendObjective(col);
+      if (col === "BestAfkSchedule") {
+        setScheduleAware(true);
+      }
     }
     const label =
       SORT_SELECTOR_OPTIONS.find((o) => o.value === col)?.label ?? "Method";
@@ -578,8 +583,11 @@ export function RankingsView({
           : "descending";
     setSortColumn(col);
     setSortDirection(nextDir);
-    if (col === "BestAfkSchedule") {
-      setScheduleAware(true);
+    if (isBackendObjectiveColumn(col)) {
+      setBackendObjective(col);
+      if (col === "BestAfkSchedule") {
+        setScheduleAware(true);
+      }
     }
     setSortAnnouncement(`Sorted by ${label}, ${nextDir}, ${visibleRows.length} rows`);
   };
@@ -659,7 +667,7 @@ export function RankingsView({
             <select
               id={sortSelectId}
               aria-label="Sort objective"
-              value={sortColumn === "Method" ? "TrueNetGpPerHr" : sortColumn}
+              value={sortColumn}
               onChange={(e) => handleSelectSortMetric(e.target.value as RankingSortColumn)}
               className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
             >
@@ -678,6 +686,9 @@ export function RankingsView({
             onClick={() => {
               if (effectiveScheduleAware) {
                 setScheduleAware(false);
+                if (backendObjective === "BestAfkSchedule") {
+                  setBackendObjective("TrueNetGpPerHr");
+                }
                 if (sortColumn === "BestAfkSchedule") {
                   setSortColumn("TrueNetGpPerHr");
                   setSortDirection("descending");

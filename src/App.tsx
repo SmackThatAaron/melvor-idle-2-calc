@@ -94,7 +94,8 @@ export function App() {
   const catalogReqSeqRef = useRef(0);
   const profileLoadSeqRef = useRef(0);
   const createSeqRef = useRef(0);
-  const latestSimJobIdRef = useRef(0);
+  const latestChainJobIdRef = useRef(0);
+  const latestRankingsJobIdRef = useRef(0);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const createPressedOutsideRef = useRef(false);
   const createTitleId = useId();
@@ -147,8 +148,8 @@ export function App() {
       unlisteners.push(unSync);
 
       const unProg = await onSimProgress((p) => {
-        if (!isMountedRef.current || p.job_id < latestSimJobIdRef.current) return;
-        latestSimJobIdRef.current = p.job_id;
+        if (!isMountedRef.current || p.job_id < latestChainJobIdRef.current) return;
+        latestChainJobIdRef.current = p.job_id;
         setSimProgress({
           channel: "chain",
           jobId: p.job_id,
@@ -165,9 +166,9 @@ export function App() {
       unlisteners.push(unProg);
 
       const unDone = await onSimComplete((p) => {
-        if (!isMountedRef.current || p.job_id < latestSimJobIdRef.current) return;
-        latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, p.job_id);
-        setSimProgress(null);
+        if (!isMountedRef.current || p.job_id < latestChainJobIdRef.current) return;
+        latestChainJobIdRef.current = Math.max(latestChainJobIdRef.current, p.job_id);
+        setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
       });
       if (!active) {
         unDone();
@@ -176,9 +177,9 @@ export function App() {
       unlisteners.push(unDone);
 
       const unErr = await onSimError((e) => {
-        if (!isMountedRef.current || e.job_id < latestSimJobIdRef.current) return;
-        latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, e.job_id);
-        setSimProgress(null);
+        if (!isMountedRef.current || e.job_id < latestChainJobIdRef.current) return;
+        latestChainJobIdRef.current = Math.max(latestChainJobIdRef.current, e.job_id);
+        setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
         setStatusNotice({ kind: "error", text: `Simulation error: ${e.message}` });
       });
       if (!active) {
@@ -478,14 +479,20 @@ export function App() {
   );
 
   const handleCancelSim = useCallback(() => {
-    latestSimJobIdRef.current = Math.max(
-      latestSimJobIdRef.current,
-      simProgress?.jobId ?? 0,
-    ) + 1;
+    latestChainJobIdRef.current =
+      Math.max(
+        latestChainJobIdRef.current,
+        simProgress?.channel === "chain" ? simProgress.jobId : 0,
+      ) + 1;
+    latestRankingsJobIdRef.current =
+      Math.max(
+        latestRankingsJobIdRef.current,
+        simProgress?.channel === "rankings" ? simProgress.jobId : 0,
+      ) + 1;
     setSimProgress(null);
     setSimCancelGeneration((g) => g + 1);
     void cancelSim("all").catch(() => {});
-  }, [simProgress?.jobId]);
+  }, [simProgress]);
 
   const handleNavigateCalculator = useCallback((target: ChainTarget) => {
     setSelectedCalculatorTarget(target);
@@ -597,16 +604,22 @@ export function App() {
               onOpenCombatLab={handleNavigateCombatLab}
               onSimProgressChange={(prog) => {
                 if (prog) {
-                  latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, prog.jobId);
+                  latestChainJobIdRef.current = Math.max(
+                    latestChainJobIdRef.current,
+                    prog.jobId,
+                  );
+                  setSimProgress(prog);
+                } else {
+                  setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
                 }
-                setSimProgress(prog);
               }}
               onSimCancelled={() => {
-                latestSimJobIdRef.current = Math.max(
-                  latestSimJobIdRef.current,
-                  simProgress?.jobId ?? 0,
-                ) + 1;
-                setSimProgress(null);
+                latestChainJobIdRef.current =
+                  Math.max(
+                    latestChainJobIdRef.current,
+                    simProgress?.channel === "chain" ? simProgress.jobId : 0,
+                  ) + 1;
+                setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
               }}
             />
           </div>
@@ -627,16 +640,23 @@ export function App() {
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onSimProgressChange={(prog) => {
                 if (prog) {
-                  latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, prog.jobId);
+                  if (prog.jobId < latestRankingsJobIdRef.current) return;
+                  latestRankingsJobIdRef.current = Math.max(
+                    latestRankingsJobIdRef.current,
+                    prog.jobId,
+                  );
+                  setSimProgress(prog);
+                } else {
+                  setSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
                 }
-                setSimProgress(prog);
               }}
               onSimCancelled={() => {
-                latestSimJobIdRef.current = Math.max(
-                  latestSimJobIdRef.current,
-                  simProgress?.jobId ?? 0,
-                ) + 1;
-                setSimProgress(null);
+                latestRankingsJobIdRef.current =
+                  Math.max(
+                    latestRankingsJobIdRef.current,
+                    simProgress?.channel === "rankings" ? simProgress.jobId : 0,
+                  ) + 1;
+                setSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
               }}
             />
           </div>

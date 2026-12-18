@@ -6,7 +6,9 @@ use std::thread;
 use std::time::Duration;
 
 use mi2_data::acquisition::AcquisitionIndex;
-use mi2_data::profile::{AfkSchedule, PlayerProfile, SkillLoadout};
+use mi2_data::profile::{
+    AfkSchedule, ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout,
+};
 use mi2_data::{
     ArtisanRecipe, Attack, AttackChance, AttackStance, ChanceItemQty, CombatArea, CombatLevelDef,
     CombatStatDef, CombatStatsBlock, CombatStyle, ComponentModifier, CostBundle, Currency,
@@ -1305,5 +1307,325 @@ fn test_startup_sync_failure_does_not_clobber_synced_catalog() {
             race_state.get_sync_status_core().synced,
             "Concurrent failing startup sync must never leave sync_status.synced = false after manual sync succeeded"
         );
+    }
+}
+
+#[test]
+fn test_live_steam_end_to_end_ipc_and_dto_export() {
+    if detect_melvor_install(None).is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = temp_app_paths(&tmp);
+    let icons_dir = paths.icons_dir();
+    let state = AppState::new(paths);
+
+    // 1. Live Steam sync (strictly read-only against Steam install)
+    let sync_status = state
+        .sync_steam_data_core(None)
+        .expect("live Steam sync must succeed");
+    assert!(sync_status.synced);
+    assert!(sync_status.icons_cached > 100);
+
+    let catalog_dto = state
+        .get_catalog_index_core()
+        .expect("live catalog index must build");
+
+    // 2. Verify real decoded WebP/PNG icon files on disk & zero missing_artwork / Tier-1 stripped entries
+    let mut valid_webp = 0usize;
+    let mut valid_png = 0usize;
+    for entry in fs::read_dir(&icons_dir).unwrap().flatten().take(40) {
+        if let Ok(bytes) = fs::read(entry.path()) {
+            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                valid_webp += 1;
+            } else if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                valid_png += 1;
+            }
+        }
+    }
+    assert!(
+        valid_webp + valid_png >= 20,
+        "Expected decoded WebP/PNG icons on disk, got webp={valid_webp} png={valid_png}"
+    );
+    for url in catalog_dto.icon_urls.values() {
+        assert!(
+            !url.to_lowercase().contains("missing_artwork") && !url.starts_with("res://"),
+            "Catalog icon_urls must never leak missing_artwork or res:// ({url})"
+        );
+    }
+    assert!(
+        catalog_dto.recipes.iter().all(|r| {
+            let s = format!("{} {}", r.id, r.display_name).to_lowercase();
+            !s.contains("bonfire") && !s.contains("distillery")
+        }),
+        "Live catalog recipes must never include FiremakingBonfire or Distillery"
+    );
+    assert!(
+        catalog_dto.equipment_slots.iter().all(|s| {
+            let l = s.id.to_lowercase();
+            !l.contains("ringslot2") && !l.contains("uniquecombatslot")
+        }),
+        "Live catalog equipment slots must never include RingSlot2 or UniqueCombatSlot"
+    );
+
+    // 3. Build live profile (prefer importing local .sav read-only; fallback to level-60 live profile)
+    let mut profile = state
+        .discover_local_saves_core()
+        .into_iter()
+        .find(|s| !s.is_backup)
+        .and_then(|save| {
+            state
+                .import_local_save_core(&save.path.to_string_lossy(), false)
+                .ok()
+        })
+        .map(|imp| imp.profile)
+        .unwrap_or_else(|| {
+            let mut p = PlayerProfile {
+                id: "live_smoke".to_string(),
+                name: "Live Smoke Hero".to_string(),
+                ..PlayerProfile::default()
+            };
+            for skill in &catalog_dto.skills {
+                p.set_skill_level(&skill.id, 60);
+            }
+            p
+        });
+
+    // Ensure Auto-Eat shop purchase & cooked food exist in combat loadout for deterministic verification
+    if let Some(ae_purchase) = catalog_dto.shop_purchases.iter().find(|p| {
+        p.id.to_lowercase().contains("autoeat")
+            || p.display_name.to_lowercase().contains("auto eat")
+    }) {
+        profile
+            .shop_purchases
+            .entry(ae_purchase.id.clone())
+            .or_insert(1);
+    }
+    let live_food = catalog_dto
+        .items
+        .iter()
+        .find(|i| i.is_food && i.base_healing.unwrap_or(0) > 0)
+        .expect("live catalog must contain at least one healing food item");
+    let combat_loadout = profile
+        .skill_loadouts
+        .entry("MelvorBase:Combat".to_string())
+        .or_default();
+    if combat_loadout.food.is_none() {
+        combat_loadout.food = Some(ConsumableSlotConfig {
+            item_id: live_food.id.clone(),
+            depletion_mode: DepletionMode::Infinite,
+            quantity_override: None,
+            enabled: true,
+        });
+    }
+    profile
+        .owned_pool
+        .bank_quantities
+        .entry(live_food.id.clone())
+        .or_insert(5_000);
+    profile.afk_schedule = AfkSchedule::Repeating(vec![6.0, 6.0, 12.0]);
+
+    // 4. Live recursive craft chain + inline alternative-farming dropdown deltas + [6h, 6h, 12h] AFK schedule
+    let (raw_catalog, _) = state.catalog_snapshot().unwrap();
+    let craft_recipe = catalog_dto
+        .recipes
+        .iter()
+        .find(|r| {
+            r.skill_id == "MelvorBase:Smithing"
+                && !r.ingredient_item_ids.is_empty()
+                && r.ingredient_item_ids.iter().any(|ing| {
+                    raw_catalog
+                        .acquisition_index
+                        .sources_for_item(ing, &profile, true)
+                        .len()
+                        >= 2
+                })
+        })
+        .or_else(|| {
+            catalog_dto.recipes.iter().find(|r| {
+                !r.ingredient_item_ids.is_empty()
+                    && r.ingredient_item_ids.iter().any(|ing| {
+                        raw_catalog
+                            .acquisition_index
+                            .sources_for_item(ing, &profile, true)
+                            .len()
+                            >= 2
+                    })
+            })
+        })
+        .expect("live catalog must have a recursive craft recipe with multi-source ingredient");
+
+    let mut chain_req = ChainRequest::new(profile.clone(), craft_recipe.target.clone());
+    chain_req.mode = CalcMode::SteadyState;
+    chain_req.objective = ObjectiveMetric::TrueNetGpPerHr;
+    chain_req.preview_locked = true;
+    chain_req.stage1_trials = 32;
+    chain_req.stage2_trials = 64;
+    chain_req.afk_schedule = Some(AfkSchedule::Repeating(vec![6.0, 6.0, 12.0]));
+
+    let chain_sink = Arc::new(RecordingSink::default());
+    let chain_job = state
+        .start_chain_sim_core(
+            chain_req.clone(),
+            Arc::clone(&chain_sink) as Arc<dyn SimEventSink>,
+        )
+        .expect("live chain sim must start");
+    let chain_report = match chain_job.handle.join().unwrap() {
+        JobOutcome::Completed(rep) => rep,
+        other => panic!("Expected completed live chain sim, got {other:?}"),
+    };
+    assert!(
+        !chain_report.root.children.is_empty(),
+        "Live craft chain for {} must have recursive children",
+        craft_recipe.display_name
+    );
+
+    // Find a child node with >= 2 acquisition alternatives and compute live inline deltas
+    let alt_child = chain_report
+        .root
+        .children
+        .iter()
+        .find(|c| {
+            raw_catalog
+                .acquisition_index
+                .sources_for_item(&c.item_id, &profile, true)
+                .len()
+                >= 2
+        })
+        .unwrap_or(&chain_report.root.children[0]);
+    let alternatives = state
+        .preview_alternatives_core(chain_req.clone(), alt_child.node_path.clone())
+        .expect("live preview_alternatives must succeed");
+    assert!(
+        alternatives.len() >= 2,
+        "Expected >= 2 live alternatives for {}, got {}",
+        alt_child.display_name,
+        alternatives.len()
+    );
+
+    // Optimize [6h, 6h, 12h] AFK schedule
+    let afk_report = state
+        .optimize_afk_schedule_core(AfkScheduleOptimizeRequest {
+            chain_request: chain_req.clone(),
+            schedule: Some(AfkSchedule::Repeating(vec![6.0, 6.0, 12.0])),
+        })
+        .expect("live [6h, 6h, 12h] AFK schedule optimization must succeed");
+    assert_eq!(afk_report.blocks.len(), 3);
+    assert!((afk_report.cycle_hours - 24.0).abs() < 1e-6);
+
+    // 5. Live Combat Lab (with food AND without food) verifying Auto-Eat fractions & safe_max_hit
+    let live_enemy = catalog_dto
+        .enemies
+        .iter()
+        .find(|e| !e.area_ids.is_empty())
+        .expect("live catalog must have an enemy in an area");
+    let combat_target = CombatTarget::EnemyInArea {
+        enemy_id: live_enemy.id.clone(),
+        area_id: live_enemy.area_ids[0].clone(),
+    };
+    let combat_report = state
+        .run_combat_lab_core(CombatLabRequest {
+            profile: profile.clone(),
+            target: combat_target.clone(),
+            duration_hours: 0.5,
+            trials: 32,
+            ..CombatLabRequest::default()
+        })
+        .expect("live combat lab with food must succeed");
+    let ae_thresh_frac = combat_report.final_stats.auto_eat_threshold.final_value;
+    assert!(
+        ae_thresh_frac > 0.0 && ae_thresh_frac <= 1.0,
+        "Live Auto-Eat threshold must be a (0, 1] fraction, got {ae_thresh_frac}"
+    );
+    let enc_with_food = combat_report
+        .encounter_summary
+        .as_ref()
+        .expect("enemy combat lab must include encounter_summary");
+    assert!(
+        enc_with_food.auto_eat_safe_max_hit > 0.0,
+        "With food + Auto-Eat unlocked, auto_eat_safe_max_hit must be > 0"
+    );
+
+    let mut no_food_loadout = combat_report.loadout_used.clone();
+    no_food_loadout.food = None;
+    let combat_no_food_report = state
+        .run_combat_lab_core(CombatLabRequest {
+            profile: profile.clone(),
+            target: combat_target.clone(),
+            loadout_override: Some(no_food_loadout),
+            duration_hours: 0.5,
+            trials: 16,
+            ..CombatLabRequest::default()
+        })
+        .expect("live combat lab without food must succeed");
+    let enc_no_food = combat_no_food_report
+        .encounter_summary
+        .as_ref()
+        .expect("no-food combat lab must include encounter_summary");
+    assert_eq!(
+        enc_no_food.auto_eat_safe_max_hit, 0.0,
+        "Without food equipped, auto_eat_safe_max_hit must be 0.0"
+    );
+    assert!(
+        enc_no_food.auto_eat_threshold_hp > 0.0,
+        "Even without food, auto_eat_threshold_hp remains > 0 when Auto-Eat is unlocked"
+    );
+
+    // 6. Live Skill Rankings (Firemaking -> verify zero FiremakingBonfire + real mi2icon:// URLs)
+    let rank_sink = Arc::new(RecordingSink::default());
+    let rank_job = state
+        .start_skill_rankings_core(
+            RankingRequest {
+                profile: profile.clone(),
+                skill_id: Some("MelvorBase:Firemaking".to_string()),
+                objective: ObjectiveMetric::TrueNetGpPerHr,
+                schedule_aware: true,
+                preview_locked: true,
+            },
+            Arc::clone(&rank_sink) as Arc<dyn SimEventSink>,
+        )
+        .expect("live Firemaking rankings must start");
+    let ranking_rows = match rank_job.handle.join().unwrap() {
+        JobOutcome::Completed(rows) => rows,
+        other => panic!("Expected completed live rankings, got {other:?}"),
+    };
+    assert!(!ranking_rows.is_empty());
+    assert!(ranking_rows.iter().all(|r| {
+        let lower = format!("{} {}", r.target_id, r.display_name).to_lowercase();
+        !lower.contains("bonfire")
+            && !lower.contains("distillery")
+            && !r.icon.to_lowercase().contains("missing_artwork")
+            && !r.icon.starts_with("res://")
+    }));
+
+    // Optional JSON export for live Rust->React UI verification when MI2_EXPORT_LIVE_DTOS_PATH is set
+    if let Ok(export_path) = std::env::var("MI2_EXPORT_LIVE_DTOS_PATH") {
+        let payload = json!({
+            "sync_status": sync_status,
+            "catalog": catalog_dto,
+            "profile": profile,
+            "craft_recipe_name": craft_recipe.display_name,
+            "alt_node_path": alt_child.node_path,
+            "alt_node_path_key": alt_child.node_path_key,
+            "alt_node_display_name": alt_child.display_name,
+            "chain_report": chain_report,
+            "alternatives": alternatives,
+            "afk_report": afk_report,
+            "combat_target": combat_target,
+            "combat_report": combat_report,
+            "combat_no_food_report": combat_no_food_report,
+            "ranking_rows": ranking_rows,
+            "icon_checks": {
+                "valid_webp_sampled": valid_webp,
+                "valid_png_sampled": valid_png,
+                "icons_cached": sync_status.icons_cached
+            }
+        });
+        if let Some(parent) = PathBuf::from(&export_path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&export_path, serde_json::to_vec_pretty(&payload).unwrap())
+            .expect("must write live DTO export JSON");
     }
 }

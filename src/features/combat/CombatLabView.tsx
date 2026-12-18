@@ -1190,9 +1190,9 @@ export function CombatLabView({
                 : null
             }
             slayerAggregateOnly={!gaugeEncounter && Boolean(selectedSlayerMasterId)}
-            autoEatThresholdPct={report.final_stats.auto_eat_threshold.final_value}
-            autoEatLimitPct={report.final_stats.auto_eat_limit.final_value}
-            autoEatEfficiencyPct={report.final_stats.auto_eat_efficiency.final_value}
+            autoEatThresholdFraction={report.final_stats.auto_eat_threshold.final_value}
+            autoEatLimitFraction={report.final_stats.auto_eat_limit.final_value}
+            autoEatEfficiencyFraction={report.final_stats.auto_eat_efficiency.final_value}
           />
 
           {/* Main Diagnostics Grid: Player vs Enemy + Consumable Burn & Status Effects */}
@@ -1355,14 +1355,14 @@ export function CombatLabView({
                           Crit / Lifesteal
                         </th>
                         <td className="px-2 py-1.5 text-right text-slate-100">
-                          {formatNumber(inspectedEncounter.player_snapshot.crit_chance, 1)}% (×
+                          {formatPercent(inspectedEncounter.player_snapshot.crit_chance, 1)} (×
                           {formatNumber(inspectedEncounter.player_snapshot.crit_multiplier, 2)}) ·{" "}
-                          {formatNumber(inspectedEncounter.player_snapshot.lifesteal, 1)}% LS
+                          {formatPercent(inspectedEncounter.player_snapshot.lifesteal, 1)} LS
                         </td>
                         <td className="px-2 py-1.5 text-right text-slate-200">
-                          {formatNumber(inspectedEncounter.enemy_snapshot.crit_chance, 1)}% (×
+                          {formatPercent(inspectedEncounter.enemy_snapshot.crit_chance, 1)} (×
                           {formatNumber(inspectedEncounter.enemy_snapshot.crit_multiplier, 2)}) ·{" "}
-                          {formatNumber(inspectedEncounter.enemy_snapshot.lifesteal, 1)}% LS
+                          {formatPercent(inspectedEncounter.enemy_snapshot.lifesteal, 1)} LS
                         </td>
                       </tr>
                     </tbody>
@@ -1602,10 +1602,7 @@ export function CombatLabView({
                   <tbody>
                     {report.dungeon_waves.map((wave) => {
                       const sum = wave.encounter_summary;
-                      const safeLim =
-                        sum.auto_eat_safe_max_hit > 0
-                          ? sum.auto_eat_safe_max_hit
-                          : sum.auto_eat_threshold_hp;
+                      const safeLim = Math.max(0, sum.auto_eat_safe_max_hit);
                       const isWaveLethal =
                         sum.lethal_oneshot_warning ||
                         (safeLim > 0
@@ -1659,7 +1656,11 @@ export function CombatLabView({
                           >
                             {formatNumber(sum.enemy_worst_case_hit)} HP
                           </td>
-                          <td className="border-b border-slate-800/70 px-3 py-2 text-right text-emerald-300">
+                          <td
+                            className={`border-b border-slate-800/70 px-3 py-2 text-right ${
+                              safeLim > 0 ? "text-emerald-300" : "text-rose-300"
+                            }`}
+                          >
                             {formatNumber(safeLim)} HP
                           </td>
                           <td className="border-b border-slate-800/70 px-3 py-2 text-right text-slate-300">

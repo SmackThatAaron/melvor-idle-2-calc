@@ -24,9 +24,12 @@ export interface AutoEatGaugeProps {
   foodName?: string | null;
   worstWaveLabel?: string | null;
   slayerAggregateOnly?: boolean;
-  autoEatThresholdPct?: number | null;
-  autoEatLimitPct?: number | null;
-  autoEatEfficiencyPct?: number | null;
+  /** Rust `[0, 1]` Auto-Eat threshold fraction (e.g. `0.4` renders as `40%`). */
+  autoEatThresholdFraction?: number | null;
+  /** Rust `[0, 1]` Auto-Eat heal-to limit fraction (e.g. `0.8` renders as `80%`). */
+  autoEatLimitFraction?: number | null;
+  /** Rust Auto-Eat efficiency multiplier (e.g. `1.0` renders as `100%`). */
+  autoEatEfficiencyFraction?: number | null;
 }
 
 function formatHourlyVal(val: number): string {
@@ -35,6 +38,13 @@ function formatHourlyVal(val: number): string {
   if (Math.abs(val) >= 100) return formatNumber(val, 1);
   if (val === Math.trunc(val)) return formatNumber(val, 0);
   return formatNumber(val, 1);
+}
+
+function formatFractionPercent(fraction: number): string {
+  if (!Number.isFinite(fraction)) return "—";
+  const pct = fraction * 100;
+  const decimals = Math.abs(pct - Math.round(pct)) < 0.05 ? 0 : 1;
+  return formatPercent(fraction, decimals);
 }
 
 export function AutoEatGauge({
@@ -53,17 +63,17 @@ export function AutoEatGauge({
   foodName,
   worstWaveLabel,
   slayerAggregateOnly = false,
-  autoEatThresholdPct,
-  autoEatLimitPct,
-  autoEatEfficiencyPct,
+  autoEatThresholdFraction,
+  autoEatLimitFraction,
+  autoEatEfficiencyFraction,
 }: AutoEatGaugeProps) {
-  const effectiveSafeLimit =
-    autoEatSafeMaxHit > 0 ? autoEatSafeMaxHit : autoEatThresholdHp;
+  // Rust `safe_max_hit()` is authoritative: it returns `0` when no food is equipped or
+  // Auto-Eat is inactive even if `autoEatThresholdHp > 0`. Never substitute `autoEatThresholdHp`.
+  const safeMaxHit = Math.max(0, autoEatSafeMaxHit);
 
   const isLethal =
     lethalOneShotWarning ||
-    (!slayerAggregateOnly &&
-      (effectiveSafeLimit > 0 ? enemyMaxHit >= effectiveSafeLimit : enemyMaxHit > 0));
+    (!slayerAggregateOnly && (safeMaxHit > 0 ? enemyMaxHit >= safeMaxHit : enemyMaxHit > 0));
   const isFoodExhaustionRisk = !isLethal && foodExhaustionDeathRate > 0.0001;
   const isSurvivalRisk = !isLethal && !isFoodExhaustionRisk && deathProbability > 0.0001;
 
@@ -74,8 +84,10 @@ export function AutoEatGauge({
       : "safe";
 
   const statusLabel = isLethal
-    ? effectiveSafeLimit <= 0 && !slayerAggregateOnly
-      ? "LETHAL ONE-SHOT RISK (No Auto-Eat)"
+    ? safeMaxHit <= 0 && !slayerAggregateOnly
+      ? autoEatThresholdHp > 0
+        ? "LETHAL ONE-SHOT RISK (No Food / No Auto-Eat)"
+        : "LETHAL ONE-SHOT RISK (No Auto-Eat)"
       : "LETHAL ONE-SHOT RISK"
     : isFoodExhaustionRisk
       ? "FOOD EXHAUSTION RISK"
@@ -86,13 +98,14 @@ export function AutoEatGauge({
   const scaleMax = Math.max(
     playerMaxHp + playerMaxWard,
     enemyMaxHit * 1.15,
-    effectiveSafeLimit * 1.25,
+    safeMaxHit * 1.25,
+    autoEatThresholdHp * 1.1,
     100,
   );
-  const safeZonePct = Math.min(100, Math.max(0, (effectiveSafeLimit / scaleMax) * 100));
+  const safeZonePct = Math.min(100, Math.max(0, (safeMaxHit / scaleMax) * 100));
   const thresholdMarkerPct = Math.min(100, Math.max(0, (autoEatThresholdHp / scaleMax) * 100));
   const enemyHitPct = Math.min(100, Math.max(0, (enemyMaxHit / scaleMax) * 100));
-  const marginHp = effectiveSafeLimit - enemyMaxHit;
+  const marginHp = safeMaxHit - enemyMaxHit;
 
   const borderTone =
     safetyState === "lethal"
@@ -171,20 +184,26 @@ export function AutoEatGauge({
               </span>
               <span>
                 <span className="text-slate-400">Safe Max Hit: </span>
-                <strong className="text-emerald-300">
-                  {formatNumber(effectiveSafeLimit)} HP
+                <strong
+                  data-testid="autoeat-safe-max-hit"
+                  className={safeMaxHit > 0 ? "text-emerald-300" : "text-rose-300"}
+                >
+                  {formatNumber(safeMaxHit)} HP
                 </strong>
               </span>
               <span
+                data-testid="autoeat-margin-badge"
                 className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                  marginHp > 0
+                  marginHp > 0 && safeMaxHit > 0
                     ? "bg-emerald-500/15 text-emerald-300"
                     : "bg-rose-500/20 text-rose-200"
                 }`}
               >
-                {marginHp > 0
-                  ? `+${formatNumber(marginHp)} HP margin`
-                  : `${formatNumber(Math.abs(marginHp))} HP over safe limit`}
+                {safeMaxHit <= 0 && enemyMaxHit > 0
+                  ? `${formatNumber(enemyMaxHit)} HP over safe limit (No Food / No Auto-Eat)`
+                  : marginHp > 0
+                    ? `+${formatNumber(marginHp)} HP margin`
+                    : `${formatNumber(Math.abs(marginHp))} HP over safe limit`}
               </span>
             </div>
           </div>
@@ -195,7 +214,7 @@ export function AutoEatGauge({
             aria-valuemin={0}
             aria-valuemax={Math.round(scaleMax)}
             aria-valuenow={Math.round(enemyMaxHit)}
-            aria-valuetext={`${Math.round(enemyMaxHit)} HP enemy max hit vs ${Math.round(effectiveSafeLimit)} HP Auto-Eat safe max hit (${statusLabel})`}
+            aria-valuetext={`${Math.round(enemyMaxHit)} HP enemy max hit vs ${Math.round(safeMaxHit)} HP Auto-Eat safe max hit (${statusLabel})`}
             className="relative h-7 w-full overflow-hidden rounded-lg border border-slate-700/80 bg-slate-950"
           >
             {/* Safe Green Band */}
@@ -221,20 +240,19 @@ export function AutoEatGauge({
               style={{ width: `${Math.max(enemyHitPct, enemyMaxHit > 0 ? 1.5 : 0)}%` }}
             />
 
-            {/* Auto-Eat Threshold HP vertical marker (if distinct from Safe Max Hit due to Ward) */}
-            {autoEatThresholdHp > 0 &&
-              Math.abs(autoEatThresholdHp - effectiveSafeLimit) > 1 && (
-                <div
-                  title={`Auto-Eat Threshold: ${formatNumber(autoEatThresholdHp)} HP`}
-                  className="absolute inset-y-0 w-0.5 bg-sky-300/80"
-                  style={{ left: `${thresholdMarkerPct}%` }}
-                />
-              )}
+            {/* Auto-Eat Threshold HP vertical marker (if distinct from Safe Max Hit) */}
+            {autoEatThresholdHp > 0 && Math.abs(autoEatThresholdHp - safeMaxHit) > 1 && (
+              <div
+                title={`Auto-Eat Threshold: ${formatNumber(autoEatThresholdHp)} HP`}
+                className="absolute inset-y-0 w-0.5 bg-sky-300/80"
+                style={{ left: `${thresholdMarkerPct}%` }}
+              />
+            )}
 
             {/* Safe Max Hit vertical threshold line */}
-            {effectiveSafeLimit > 0 && (
+            {safeMaxHit > 0 && (
               <div
-                title={`Safe Max Hit Limit: ${formatNumber(effectiveSafeLimit)} HP`}
+                title={`Safe Max Hit Limit: ${formatNumber(safeMaxHit)} HP`}
                 className="absolute inset-y-0 w-0.5 bg-amber-300 shadow-[0_0_8px_rgba(251,191,36,0.8)]"
                 style={{ left: `${safeZonePct}%` }}
               />
@@ -256,13 +274,16 @@ export function AutoEatGauge({
                   <strong className="text-slate-200">{formatNumber(playerMaxHp)}</strong>
                 </span>
               )}
-              {autoEatThresholdPct != null && (
-                <span>
+              {autoEatThresholdFraction != null && (
+                <span data-testid="autoeat-config-summary">
                   AE Threshold{" "}
-                  <strong className="text-slate-200">{formatNumber(autoEatThresholdPct)}%</strong>
-                  {autoEatLimitPct != null && ` · Limit ${formatNumber(autoEatLimitPct)}%`}
-                  {autoEatEfficiencyPct != null &&
-                    ` · Efficiency ${formatNumber(autoEatEfficiencyPct)}%`}
+                  <strong className="text-slate-200">
+                    {formatFractionPercent(autoEatThresholdFraction)}
+                  </strong>
+                  {autoEatLimitFraction != null &&
+                    ` · Limit ${formatFractionPercent(autoEatLimitFraction)}`}
+                  {autoEatEfficiencyFraction != null &&
+                    ` · Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`}
                 </span>
               )}
             </div>
@@ -273,12 +294,14 @@ export function AutoEatGauge({
         <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300 tabular-nums">
           Slayer Master simulations rotate across multiple assigned tasks — empirical survival and
           lethal-task flags reflect your full weighted task pool.
-          {autoEatThresholdPct != null && (
-            <span className="ml-2 text-slate-400">
-              (AE Threshold {formatNumber(autoEatThresholdPct)}%
-              {autoEatLimitPct != null ? ` · Limit ${formatNumber(autoEatLimitPct)}%` : ""}
-              {autoEatEfficiencyPct != null
-                ? ` · Efficiency ${formatNumber(autoEatEfficiencyPct)}%`
+          {autoEatThresholdFraction != null && (
+            <span data-testid="autoeat-config-summary" className="ml-2 text-slate-400">
+              (AE Threshold {formatFractionPercent(autoEatThresholdFraction)}
+              {autoEatLimitFraction != null
+                ? ` · Limit ${formatFractionPercent(autoEatLimitFraction)}`
+                : ""}
+              {autoEatEfficiencyFraction != null
+                ? ` · Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`
                 : ""}
               )
             </span>
