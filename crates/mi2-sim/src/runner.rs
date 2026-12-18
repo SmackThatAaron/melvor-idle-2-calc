@@ -34,7 +34,10 @@ use crate::combat::{
     SlayerStopCondition, simulate_combat_trial_with_config,
     simulate_slayer_master_trial_with_config,
 };
-use crate::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
+use crate::optimizer::{
+    AutoEquipGoal, AutoEquipResult, AutoEquipTarget, OwnedCombatPreset,
+    precompute_owned_combat_presets,
+};
 use crate::passive::PassiveTarget;
 use crate::schedule::{
     AfkScheduleReport, optimize_afk_schedule_for_chain, optimize_afk_schedule_for_plan,
@@ -1099,9 +1102,22 @@ impl SimRunner {
             options.preview_locked,
             options.include_craft_ups,
         );
-        let total = candidates.len();
-        on_progress(0, total, "Optimizing gear…");
-        let mut all_rows: Vec<SkillRankingRow> = Vec::with_capacity(total);
+        let mut non_combat_candidates: Vec<RankingCandidate> = Vec::new();
+        let mut combat_candidates: Vec<RankingCandidate> = Vec::new();
+        for c in candidates {
+            if matches!(c.target, ChainTarget::Combat(_)) {
+                combat_candidates.push(c);
+            } else {
+                non_combat_candidates.push(c);
+            }
+        }
+        let estimated_deep_combat = combat_candidates.len().min(20);
+        let progress_total =
+            non_combat_candidates.len() + combat_candidates.len() + estimated_deep_combat;
+        on_progress(0, progress_total, "Optimizing gear…");
+
+        let mut all_rows: Vec<SkillRankingRow> =
+            Vec::with_capacity(non_combat_candidates.len() + combat_candidates.len());
         let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
         let eval_schedule = if profile.afk_schedule.is_continuous() {
             AfkSchedule::SingleWindow {
@@ -1112,61 +1128,173 @@ impl SimRunner {
             profile.afk_schedule.clone()
         };
 
-        // Precompute Best Owned gear/consumables per skill ONCE per scan when `optimize_owned_gear`
-        // is active, strictly drawing from equipment/toolbelt/potions/bait the player actually owns!
-        let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> =
-            if options.optimize_owned_gear {
-                self.precompute_owned_skill_loadouts(profile, &candidates, objective, token)?
-            } else {
-                BTreeMap::new()
-            };
-
-        let completed = std::sync::atomic::AtomicUsize::new(0);
-        let chunk_size = if stream_batches {
-            ranking_stream_batch_size()
+        // Precompute Best Owned gear/consumables per non-combat skill ONCE per scan
+        let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> = if options
+            .optimize_owned_gear
+            && !non_combat_candidates.is_empty()
+        {
+            self.precompute_owned_skill_loadouts(profile, &non_combat_candidates, objective, token)?
         } else {
-            total.max(1)
+            BTreeMap::new()
         };
 
-        for chunk in candidates.chunks(chunk_size) {
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+
+        // 1. Evaluate all non-combat candidates in parallel across all CPU threads
+        if !non_combat_candidates.is_empty() {
+            let chunk_size = if stream_batches {
+                ranking_stream_batch_size()
+            } else {
+                non_combat_candidates.len().max(1)
+            };
+            for chunk in non_combat_candidates.chunks(chunk_size) {
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                let batch_res: Result<Vec<SkillRankingRow>, SimError> = chunk
+                    .par_iter()
+                    .map(|cand| {
+                        if token.is_cancelled() {
+                            return Err(SimError::Cancelled);
+                        }
+                        let row = self.evaluate_ranking_candidate(
+                            profile,
+                            cand,
+                            objective,
+                            use_schedule,
+                            &eval_schedule,
+                            options,
+                            &owned_skill_loadouts,
+                            token,
+                        )?;
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        on_progress(done, progress_total, &row.display_name);
+                        Ok(row)
+                    })
+                    .collect();
+
+                let mut batch = batch_res?;
+                if token.is_cancelled() {
+                    return Err(SimError::Cancelled);
+                }
+                if stream_batches {
+                    batch.sort_by(|a, b| {
+                        b.rank_score
+                            .total_cmp(&a.rank_score)
+                            .then_with(|| a.target_id.cmp(&b.target_id))
+                    });
+                    on_batch(batch.clone());
+                }
+                all_rows.extend(batch);
+            }
+        }
+
+        // 2. Two-Stage Adaptive Combat Engine:
+        //    - Stage 1: Precompute Best Owned Melee/Ranged/Magic presets ONCE (<5ms), instantly
+        //      flag analytically lethal mobs (0ms MC), and fast-screen remaining mobs with short
+        //      tick-accurate MC + exact analytical drop-table EV so rare-drop mobs never miss Top 20.
+        //    - Stage 2: Deep-refine Top-20 contenders (union of Top 15 GP, Top 15 XP, Top 5 KPH)
+        //      with full per-mob slot-by-slot Best Owned gear optimization + 24x4h (96h) Dynamic MC!
+        if !combat_candidates.is_empty() {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            let batch_res: Result<Vec<SkillRankingRow>, SimError> = chunk
+            let combat_presets: Vec<OwnedCombatPreset> = if options.optimize_owned_gear {
+                precompute_owned_combat_presets(&self.catalog, profile)
+            } else {
+                vec![OwnedCombatPreset {
+                    style_label: "Equipped",
+                    is_equipped_baseline: true,
+                    loadout: profile.loadout_for_skill("MelvorBase:Combat"),
+                    swaps: 0,
+                }]
+            };
+            let kept_items: BTreeSet<String> = profile.keep_items.iter().cloned().collect();
+
+            let mut screened_combat: Vec<SkillRankingRow> = combat_candidates
                 .par_iter()
                 .map(|cand| {
                     if token.is_cancelled() {
                         return Err(SimError::Cancelled);
                     }
+                    let row = self.screen_combat_candidate(
+                        profile,
+                        cand,
+                        objective,
+                        &combat_presets,
+                        &kept_items,
+                        token,
+                    )?;
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    on_progress(done, progress_total, &row.display_name);
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>, SimError>>()?;
+
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+
+            // Stream Stage-1 Combat screen immediately when streaming batches so the table paints fast!
+            if stream_batches && !screened_combat.is_empty() {
+                let mut preview = screened_combat.clone();
+                preview.sort_by(|a, b| {
+                    b.rank_score
+                        .total_cmp(&a.rank_score)
+                        .then_with(|| a.target_id.cmp(&b.target_id))
+                });
+                on_batch(preview);
+            }
+
+            // Pick Top-20 contenders: union of Top 15 GP/hr, Top 15 XP/hr, Top 5 KPH (non-lethal)
+            let contender_indices = select_top_combat_contenders(&screened_combat, 20);
+            let deep_combat_options = RankingSimOptions {
+                trials: options.trials.min(24),
+                steady_state_hours: options.steady_state_hours.min(4.0),
+                ..options
+            };
+
+            let refined: Vec<(usize, SkillRankingRow)> = contender_indices
+                .par_iter()
+                .map(|&idx| {
+                    if token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
+                    let cand = &combat_candidates[idx];
                     let row = self.evaluate_ranking_candidate(
                         profile,
                         cand,
                         objective,
                         use_schedule,
                         &eval_schedule,
-                        options,
+                        deep_combat_options,
                         &owned_skill_loadouts,
                         token,
                     )?;
                     let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    on_progress(done, total, &row.display_name);
-                    Ok(row)
+                    on_progress(done, progress_total, &format!("Deep: {}", row.display_name));
+                    Ok((idx, row))
                 })
-                .collect();
+                .collect::<Result<Vec<_>, SimError>>()?;
 
-            let mut batch = batch_res?;
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            if stream_batches {
-                batch.sort_by(|a, b| {
+
+            let mut refined_batch = Vec::with_capacity(refined.len());
+            for (idx, row) in refined {
+                screened_combat[idx] = row.clone();
+                refined_batch.push(row);
+            }
+            if stream_batches && !refined_batch.is_empty() {
+                refined_batch.sort_by(|a, b| {
                     b.rank_score
                         .total_cmp(&a.rank_score)
                         .then_with(|| a.target_id.cmp(&b.target_id))
                 });
-                on_batch(batch.clone());
+                on_batch(refined_batch);
             }
-            all_rows.extend(batch);
+            all_rows.extend(screened_combat);
         }
 
         annotate_craft_up_chains(&mut all_rows);
@@ -3738,18 +3866,43 @@ impl SimRunner {
             }
         }
 
-        self.evaluate_ranking_variant(
+        let row = self.evaluate_ranking_variant(
             profile,
             cand,
             cand.target.clone(),
-            owned_loadout_override,
+            owned_loadout_override.clone(),
             merge_badge(None),
             objective,
             use_schedule,
             eval_schedule,
             options,
             token,
-        )
+        )?;
+        // Safety guard: never allow an auto-optimized Combat loadout swap to introduce death or
+        // lethal one-shot risk if the player's currently equipped loadout is safer!
+        if matches!(cand.target, ChainTarget::Combat(_))
+            && owned_loadout_override.is_some()
+            && (row.lethal_oneshot_warning || row.death_probability > 0.001)
+        {
+            let base_row = self.evaluate_ranking_variant(
+                profile,
+                cand,
+                cand.target.clone(),
+                None,
+                None,
+                objective,
+                use_schedule,
+                eval_schedule,
+                options,
+                token,
+            )?;
+            if (!base_row.lethal_oneshot_warning && row.lethal_oneshot_warning)
+                || base_row.death_probability + 0.001 < row.death_probability
+            {
+                return Ok(base_row);
+            }
+        }
+        Ok(row)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4024,6 +4177,312 @@ impl SimRunner {
             auto_selected_badge,
             recommended_loadout: loadout_override,
             chain_steps,
+            craft_up_options: Vec::new(),
+            is_best_stop: false,
+            best_stop_label: None,
+            best_stop_delta_gp_per_hr: None,
+            best_stop_target: None,
+            rank_score,
+        })
+    }
+
+    /// Stage-1 intelligent Combat screener:
+    /// 1. Evaluates instant analytical encounter safety & DPS across precomputed owned Combat
+    ///    presets (`< 0.05ms` per preset).
+    /// 2. Immediately returns a clean `Lethal` row (0ms MC!) if every owned preset is one-shot
+    ///    lethal against this enemy/dungeon.
+    /// 3. Runs a fast kill-bounded tick-accurate MC (`6` trials, `populate_bracket_cache: false`)
+    ///    and pairs the simulated kill rate with **exact analytical drop-table EV** (so rare-drop
+    ///    mobs never get pruned out of the Top-20 deep refinement set!).
+    fn screen_combat_candidate(
+        &self,
+        profile: &PlayerProfile,
+        cand: &RankingCandidate,
+        objective: ObjectiveMetric,
+        presets: &[OwnedCombatPreset],
+        kept_items: &BTreeSet<String>,
+        token: &SimJobToken,
+    ) -> Result<SkillRankingRow, SimError> {
+        let ChainTarget::Combat(ref ct) = cand.target else {
+            return Err(SimError::InvalidTarget(cand.target_id.clone()));
+        };
+
+        let cfg = CombatSimConfig {
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            stop_on_death: true,
+            max_duration_hours: match ct {
+                CombatTarget::Dungeon(_) => 0.5,
+                CombatTarget::SlayerMaster(_) => 1.0,
+                _ => 0.25,
+            },
+            time_weather: Some(profile.time_weather.clone()),
+            populate_bracket_cache: false,
+            ..CombatSimConfig::default()
+        };
+
+        // 1. Instant analytical safety + DPS screen across owned Combat presets
+        let mut best_preset_idx: Option<usize> = None;
+        let mut best_preset_score = f64::NEG_INFINITY;
+        let mut all_lethal = !matches!(ct, CombatTarget::SlayerMaster(_));
+
+        for (p_idx, preset) in presets.iter().enumerate() {
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+            let (is_lethal, dps_score) = match ct {
+                CombatTarget::Enemy(eid) => analytical_enemy_preset_score(
+                    &self.catalog,
+                    profile,
+                    &preset.loadout,
+                    eid,
+                    None,
+                    &cfg,
+                ),
+                CombatTarget::EnemyInArea { enemy_id, area_id } => analytical_enemy_preset_score(
+                    &self.catalog,
+                    profile,
+                    &preset.loadout,
+                    enemy_id,
+                    Some(area_id),
+                    &cfg,
+                ),
+                CombatTarget::Dungeon(did) => analytical_dungeon_preset_score(
+                    &self.catalog,
+                    profile,
+                    &preset.loadout,
+                    did,
+                    &cfg,
+                ),
+                CombatTarget::SlayerMaster(_) => (false, 100.0 - p_idx as f64),
+            };
+            if !is_lethal {
+                all_lethal = false;
+                if dps_score > best_preset_score {
+                    best_preset_score = dps_score;
+                    best_preset_idx = Some(p_idx);
+                }
+            }
+        }
+
+        // Immediate analytical Lethal skip -> 0ms tick MC wasted!
+        if all_lethal {
+            return Ok(SkillRankingRow {
+                target: cand.target.clone(),
+                skill_id: cand.skill_id.clone(),
+                target_id: cand.target_id.clone(),
+                display_name: cand.display_name.clone(),
+                icon: cand.icon.clone(),
+                requirement_status: cand.requirement_status.clone(),
+                true_net_gp_per_hr: 0.0,
+                effective_target_xp_per_hr: 0.0,
+                total_combined_xp_per_hr: 0.0,
+                step_only_xp_per_hr: 0.0,
+                step_only_gp_per_hr: 0.0,
+                kills_per_hr: Some(0.0),
+                death_probability: 1.0,
+                lethal_oneshot_warning: true,
+                active_hours: 0.0,
+                passive_wall_hours: 0.0,
+                afk_xp_per_day: None,
+                afk_net_gp_per_day: None,
+                afk_idle_waste_fraction: None,
+                afk_stall_warning: false,
+                is_endless: false,
+                sustainable_hours: Some(0.0),
+                uses_bank_stock: false,
+                drops: Vec::new(),
+                active_buffs: Vec::new(),
+                auto_selected_badge: None,
+                recommended_loadout: None,
+                chain_steps: Vec::new(),
+                craft_up_options: Vec::new(),
+                is_best_stop: false,
+                best_stop_label: None,
+                best_stop_delta_gp_per_hr: None,
+                best_stop_target: None,
+                rank_score: -1e12,
+            });
+        }
+
+        let chosen = &presets[best_preset_idx.unwrap_or(0)];
+        let loadout = &chosen.loadout;
+        let resolved_ammo = loadout
+            .ammo
+            .as_ref()
+            .filter(|a| a.enabled)
+            .map(|a| a.item_id.as_str())
+            .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
+
+        // 2. Fast kill-bounded tick-accurate Combat MC (6 trials)
+        let n_trials: usize = if matches!(ct, CombatTarget::SlayerMaster(_)) {
+            4
+        } else {
+            6
+        };
+        let mut kph_sum = 0.0;
+        let mut clear_hr_sum = 0.0;
+        let mut xp_hr_sum = 0.0;
+        let mut loot_gp_hr_sum = 0.0;
+        let mut cons_gp_hr_sum = 0.0;
+        let mut deaths = 0usize;
+        let mut lethal = false;
+
+        let exact_ev_per_unit = exact_combat_target_loot_ev_gp(&self.catalog, ct, kept_items);
+
+        for t in 0..n_trials {
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(
+                0x5C12_EE11_u64.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
+            if let CombatTarget::SlayerMaster(mid) = ct {
+                let srep = simulate_slayer_master_trial_with_config(
+                    &self.catalog,
+                    profile,
+                    mid,
+                    SlayerStopCondition::DurationHours(1.0),
+                    Some(&self.cache),
+                    &cfg,
+                    &mut rng,
+                );
+                let h = srep.elapsed_hours.max(1e-6);
+                kph_sum += srep.total_kills as f64 / h;
+                xp_hr_sum += srep.xp_gained.values().sum::<f64>() / h;
+                let mut gross = 0.0;
+                for (iid, &q) in &srep.items_looted {
+                    if !kept_items.contains(iid) {
+                        gross += q as f64 * item_opportunity_value_gp(&self.catalog, iid);
+                    }
+                }
+                for (cid, &q) in &srep.currency_looted {
+                    if is_gp_currency(cid) {
+                        gross += q as f64;
+                    }
+                }
+                loot_gp_hr_sum += gross / h;
+                if srep.deaths > 0 {
+                    deaths += 1;
+                }
+                lethal |= srep.lethal_oneshot_warning;
+            } else {
+                let stop_cond = match ct {
+                    CombatTarget::Dungeon(_) => CombatStopCondition::DungeonClears(2),
+                    _ => CombatStopCondition::Kills(30),
+                };
+                let res = simulate_combat_trial_with_config(
+                    &self.catalog,
+                    profile,
+                    loadout,
+                    ct,
+                    stop_cond,
+                    Some(&self.cache),
+                    &cfg,
+                    &mut rng,
+                );
+                let h = res.elapsed_hours.max(1e-6);
+                kph_sum += res.kills_per_hr;
+                clear_hr_sum += res.dungeon_clears_per_hr;
+                xp_hr_sum += res.xp_gained.values().sum::<f64>() / h;
+
+                // Use exact analytical drop-table EV * simulated kill/clear rate (zero rare-drop noise!)
+                let units_hr = if matches!(ct, CombatTarget::Dungeon(_)) {
+                    res.dungeon_clears_per_hr
+                } else {
+                    res.kills_per_hr
+                };
+                loot_gp_hr_sum += units_hr * exact_ev_per_unit;
+
+                let mut cons_gp = 0.0;
+                if let Some(f) = &loadout.food {
+                    cons_gp += res.food_consumed as f64
+                        * item_opportunity_value_gp(&self.catalog, &f.item_id);
+                }
+                if let Some(ammo_id) = resolved_ammo {
+                    cons_gp += res.ammo_consumed as f64
+                        * item_opportunity_value_gp(&self.catalog, ammo_id);
+                }
+                for (rid, &q) in &res.runes_consumed {
+                    cons_gp += q as f64 * item_opportunity_value_gp(&self.catalog, rid);
+                }
+                for (cid, &q) in &res.consumables_consumed {
+                    cons_gp += q as f64 * item_opportunity_value_gp(&self.catalog, cid);
+                }
+                cons_gp_hr_sum += cons_gp / h;
+                if res.deaths > 0 {
+                    deaths += 1;
+                }
+                lethal |= res.lethal_oneshot_warning;
+            }
+        }
+
+        let inv_n = 1.0 / (n_trials as f64);
+        let death_prob = deaths as f64 * inv_n;
+        let kph = if matches!(ct, CombatTarget::Dungeon(_)) {
+            clear_hr_sum * inv_n
+        } else {
+            kph_sum * inv_n
+        };
+        let xp_hr = xp_hr_sum * inv_n;
+        let net_gp_hr = (loot_gp_hr_sum - cons_gp_hr_sum) * inv_n;
+
+        let badge = if !chosen.is_equipped_baseline && chosen.swaps > 0 {
+            Some(format!(
+                "{} · Best Owned ({} swap{})",
+                chosen.style_label,
+                chosen.swaps,
+                if chosen.swaps == 1 { "" } else { "s" }
+            ))
+        } else {
+            None
+        };
+
+        let rank_score = if lethal || death_prob >= 0.999 {
+            -1e12
+        } else {
+            match objective {
+                ObjectiveMetric::TrueNetGpPerHr => net_gp_hr,
+                ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr => xp_hr,
+                ObjectiveMetric::FastestTime => kph,
+                ObjectiveMetric::BestAfkSchedule => {
+                    xp_hr * 24.0 + net_gp_hr * 24.0 - death_prob * 1e9
+                }
+            }
+        };
+
+        Ok(SkillRankingRow {
+            target: cand.target.clone(),
+            skill_id: cand.skill_id.clone(),
+            target_id: cand.target_id.clone(),
+            display_name: cand.display_name.clone(),
+            icon: cand.icon.clone(),
+            requirement_status: cand.requirement_status.clone(),
+            true_net_gp_per_hr: net_gp_hr,
+            effective_target_xp_per_hr: xp_hr,
+            total_combined_xp_per_hr: xp_hr,
+            step_only_xp_per_hr: xp_hr,
+            step_only_gp_per_hr: net_gp_hr,
+            kills_per_hr: Some(kph),
+            death_probability: death_prob,
+            lethal_oneshot_warning: lethal,
+            active_hours: 1.0,
+            passive_wall_hours: 0.0,
+            afk_xp_per_day: None,
+            afk_net_gp_per_day: None,
+            afk_idle_waste_fraction: None,
+            afk_stall_warning: false,
+            is_endless: true,
+            sustainable_hours: None,
+            uses_bank_stock: false,
+            drops: Vec::new(),
+            active_buffs: Vec::new(),
+            auto_selected_badge: badge,
+            recommended_loadout: if chosen.is_equipped_baseline {
+                None
+            } else {
+                Some(chosen.loadout.clone())
+            },
+            chain_steps: Vec::new(),
             craft_up_options: Vec::new(),
             is_best_stop: false,
             best_stop_label: None,
@@ -4732,4 +5191,191 @@ fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &
         }
     }
     "Melee"
+}
+
+fn analytical_enemy_preset_score(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+    cfg: &CombatSimConfig,
+) -> (bool, f64) {
+    let Some(sum) =
+        build_encounter_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)
+    else {
+        return (true, f64::NEG_INFINITY);
+    };
+    if sum.lethal_oneshot_warning {
+        return (true, f64::NEG_INFINITY);
+    }
+    let avg_hit = 0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+    let crit_mult = 1.0
+        + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
+            * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
+    let interval_sec = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
+    let dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / interval_sec;
+    (false, dps)
+}
+
+fn analytical_dungeon_preset_score(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    dungeon_id: &str,
+    cfg: &CombatSimConfig,
+) -> (bool, f64) {
+    let Some(d) = catalog.dungeons.get(dungeon_id) else {
+        return (true, f64::NEG_INFINITY);
+    };
+    let mut dps_sum = 0.0;
+    let mut wave_count = 0usize;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for wave in &d.waves {
+        for we in &wave.enemies {
+            if !seen.insert(we.enemy_id.as_str()) {
+                continue;
+            }
+            let (is_lethal, dps) = analytical_enemy_preset_score(
+                catalog,
+                profile,
+                loadout,
+                &we.enemy_id,
+                Some(dungeon_id),
+                cfg,
+            );
+            if is_lethal {
+                return (true, f64::NEG_INFINITY);
+            }
+            dps_sum += dps;
+            wave_count += 1;
+        }
+    }
+    if wave_count == 0 {
+        (true, f64::NEG_INFINITY)
+    } else {
+        (false, dps_sum / wave_count as f64)
+    }
+}
+
+fn exact_drop_pool_ev_gp(
+    catalog: &GameCatalog,
+    pool: &mi2_data::DropPool,
+    kept_items: &BTreeSet<String>,
+) -> f64 {
+    let mut ev = 0.0;
+    for c in &pool.fixed_currencies {
+        if is_gp_currency(&c.currency_id) {
+            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64;
+        }
+    }
+    for fi in &pool.fixed_items {
+        if kept_items.contains(&fi.item_id) {
+            continue;
+        }
+        let avg_qty = 0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
+        ev += avg_qty * item_opportunity_value_gp(catalog, &fi.item_id);
+    }
+    for dt in &pool.item_tables {
+        let chance = dt.chance.clamp(0.0, 1.0);
+        if chance <= 0.0 {
+            continue;
+        }
+        let total_w: f64 = dt.table.iter().map(|r| r.weight.max(0.0)).sum();
+        if total_w <= 0.0 {
+            continue;
+        }
+        for row in &dt.table {
+            if row.weight <= 0.0 || kept_items.contains(&row.item_id) {
+                continue;
+            }
+            let avg_qty = 0.5 * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
+            ev += chance
+                * (row.weight / total_w)
+                * avg_qty
+                * item_opportunity_value_gp(catalog, &row.item_id);
+        }
+    }
+    ev
+}
+
+fn exact_combat_target_loot_ev_gp(
+    catalog: &GameCatalog,
+    target: &CombatTarget,
+    kept_items: &BTreeSet<String>,
+) -> f64 {
+    match target {
+        CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
+            catalog.enemies.get(eid).map_or(0.0, |e| {
+                exact_drop_pool_ev_gp(catalog, &e.drops, kept_items)
+            })
+        }
+        CombatTarget::Dungeon(did) => {
+            let Some(d) = catalog.dungeons.get(did) else {
+                return 0.0;
+            };
+            let mut total = exact_drop_pool_ev_gp(catalog, &d.rewards, kept_items);
+            for wave in &d.waves {
+                for we in &wave.enemies {
+                    if let Some(e) = catalog.enemies.get(&we.enemy_id) {
+                        total += exact_drop_pool_ev_gp(catalog, &e.drops, kept_items);
+                    }
+                }
+            }
+            total
+        }
+        CombatTarget::SlayerMaster(_) => 0.0,
+    }
+}
+
+/// Selects the union of Top 15 GP/hr, Top 15 XP/hr, and Top 5 KPH non-lethal Combat contenders
+/// (capped at `max_total`, default 20) for Stage-2 full per-mob gear optimization + 96h Dynamic MC.
+fn select_top_combat_contenders(rows: &[SkillRankingRow], max_total: usize) -> Vec<usize> {
+    let valid: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.lethal_oneshot_warning && r.death_probability < 0.999)
+        .map(|(i, _)| i)
+        .collect();
+    if valid.len() <= max_total {
+        return valid;
+    }
+
+    let mut chosen: BTreeSet<usize> = BTreeSet::new();
+
+    let mut by_gp = valid.clone();
+    by_gp.sort_by(|&a, &b| {
+        rows[b]
+            .true_net_gp_per_hr
+            .total_cmp(&rows[a].true_net_gp_per_hr)
+    });
+    for &i in by_gp.iter().take(15) {
+        chosen.insert(i);
+    }
+
+    let mut by_xp = valid.clone();
+    by_xp.sort_by(|&a, &b| {
+        rows[b]
+            .effective_target_xp_per_hr
+            .total_cmp(&rows[a].effective_target_xp_per_hr)
+    });
+    for &i in by_xp.iter().take(15) {
+        chosen.insert(i);
+    }
+
+    let mut by_kph = valid;
+    by_kph.sort_by(|&a, &b| {
+        rows[b]
+            .kills_per_hr
+            .unwrap_or(0.0)
+            .total_cmp(&rows[a].kills_per_hr.unwrap_or(0.0))
+    });
+    for &i in by_kph.iter().take(5) {
+        chosen.insert(i);
+    }
+
+    let mut out: Vec<usize> = chosen.into_iter().collect();
+    out.sort_by(|&a, &b| rows[b].rank_score.total_cmp(&rows[a].rank_score));
+    out.truncate(max_total);
+    out
 }

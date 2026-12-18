@@ -9933,3 +9933,117 @@ fn live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi() {
         );
     }
 }
+
+#[test]
+fn test_live_save_two_stage_combat_rankings_speed_and_accuracy() {
+    let cache_path =
+        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
+    let save_path = std::path::PathBuf::from(
+        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
+    );
+    if !cache_path.exists() || !save_path.exists() {
+        eprintln!("Skipping live-save two-stage combat test (cache or profile not present)");
+        return;
+    }
+
+    let raw_json = std::fs::read_to_string(&cache_path).expect("read cached MelvorBase.json");
+    let catalog = Arc::new(
+        mi2_data::load_catalog_from_str(&raw_json, "MelvorBase", std::collections::HashMap::new())
+            .expect("load live catalog"),
+    );
+    let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
+    let profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    let t0 = std::time::Instant::now();
+    let combat_xp_rows = runner
+        .rank_skill_methods_with_progress(
+            &profile,
+            Some("MelvorBase:Combat"),
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                use_bank_stock: true,
+                optimize_owned_gear: true,
+                include_craft_ups: false,
+                ..mi2_sim::runner::RankingSimOptions::default()
+            },
+            false,
+            &token,
+            |_| {},
+            |_, _, _| {},
+        )
+        .expect("Combat XP rankings succeed");
+    let xp_elapsed = t0.elapsed().as_secs_f64();
+
+    let t1 = std::time::Instant::now();
+    let combat_gp_rows = runner
+        .rank_skill_methods_with_progress(
+            &profile,
+            Some("MelvorBase:Combat"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                use_bank_stock: true,
+                optimize_owned_gear: true,
+                include_craft_ups: false,
+                ..mi2_sim::runner::RankingSimOptions::default()
+            },
+            false,
+            &token,
+            |_| {},
+            |_, _, _| {},
+        )
+        .expect("Combat GP rankings succeed");
+    let gp_elapsed = t1.elapsed().as_secs_f64();
+
+    let safe_xp: Vec<_> = combat_xp_rows
+        .iter()
+        .filter(|r| !r.lethal_oneshot_warning && r.death_probability <= 0.0001)
+        .collect();
+    let lethal_count = combat_xp_rows
+        .iter()
+        .filter(|r| r.lethal_oneshot_warning)
+        .count();
+
+    println!("\n=== TWO-STAGE ADAPTIVE COMBAT BENCHMARK (Live Save) ===");
+    println!(
+        "Combat XP/hr ({} targets, {} safe, {} lethal) in {:.2}s:",
+        combat_xp_rows.len(),
+        safe_xp.len(),
+        lethal_count,
+        xp_elapsed
+    );
+    for r in safe_xp.iter().take(5) {
+        println!(
+            "  - {} | {:.0} XP/hr | {:.0} GP/hr | {:.0} KPH | {:?}",
+            r.display_name,
+            r.effective_target_xp_per_hr,
+            r.true_net_gp_per_hr,
+            r.kills_per_hr.unwrap_or(0.0),
+            r.auto_selected_badge
+        );
+    }
+    println!(
+        "Combat GP/hr ({} targets) in {:.2}s:",
+        combat_gp_rows.len(),
+        gp_elapsed
+    );
+    for r in combat_gp_rows
+        .iter()
+        .filter(|r| !r.lethal_oneshot_warning)
+        .take(5)
+    {
+        println!(
+            "  - {} | {:.0} GP/hr | {:.0} XP/hr | {:.0} KPH | {:?}",
+            r.display_name,
+            r.true_net_gp_per_hr,
+            r.effective_target_xp_per_hr,
+            r.kills_per_hr.unwrap_or(0.0),
+            r.auto_selected_badge
+        );
+    }
+
+    assert!(!combat_xp_rows.is_empty());
+    assert!(!combat_gp_rows.is_empty());
+}

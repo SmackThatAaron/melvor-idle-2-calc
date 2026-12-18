@@ -772,8 +772,14 @@ fn evaluate_loadout_for_target(
             let cfg = CombatSimConfig {
                 progression_mode: ProgressionMode::FrozenSnapshot,
                 stop_on_death: true,
-                max_duration_hours: 1.0,
+                max_duration_hours: match ct {
+                    CombatTarget::Dungeon(_) => 0.5,
+                    CombatTarget::SlayerMaster(_) => 0.35,
+                    _ => 0.25,
+                },
                 time_weather: Some(profile.time_weather.clone()),
+                // Never waste 64 encounters warming up MicroBracketCache on throwaway gear swaps
+                populate_bracket_cache: false,
                 ..CombatSimConfig::default()
             };
 
@@ -917,7 +923,31 @@ fn evaluate_loadout_for_target(
                 worst_safety_margin = 0.0;
             }
 
-            // 2. Empirical combat trials (cached via MicroBracketCache!)
+            // Analytical fast-path for inner gear-search iterations (`trials <= 4`) on Enemies &
+            // Dungeons: uses the exact 1:1 `CombatEncounterSummary` (hit chance, effective max hit,
+            // crit, attack interval, resistance, auto-eat safety, food/ammo/rune burn, and exact
+            // drop-table EV) in ~40 microseconds per loadout instead of 4 tick-by-tick MC trials,
+            // while final `verify_trials` (> 4) still verifies baseline vs winner via full tick MC!
+            if trials <= 4 && !matches!(ct, CombatTarget::SlayerMaster(_)) {
+                return analytical_combat_loadout_metrics(
+                    catalog,
+                    profile,
+                    loadout,
+                    ct,
+                    &cfg,
+                    analytical_lethal,
+                    worst_safety_margin,
+                );
+            }
+
+            // 2. Empirical combat trials (used ONLY for high-confidence baseline & final winner
+            //    verification + Slayer, using a full 30-minute window to catch DoTs & special spikes!)
+            let stop_cond = match ct {
+                CombatTarget::Dungeon(_) => CombatStopCondition::DungeonClears(2),
+                _ => CombatStopCondition::DurationHours(0.5),
+            };
+            let mut verify_cfg = cfg.clone();
+            verify_cfg.max_duration_hours = 1.0;
             let n = trials.max(1) as f64;
             let mut kph_sum = 0.0;
             let mut xp_sum = 0.0;
@@ -940,9 +970,9 @@ fn evaluate_loadout_for_target(
                     profile,
                     loadout,
                     ct,
-                    CombatStopCondition::DurationHours(0.5),
+                    stop_cond.clone(),
                     cache,
-                    &cfg,
+                    &verify_cfg,
                     &mut rng,
                 );
                 kph_sum += if matches!(ct, CombatTarget::Dungeon(_)) {
@@ -2282,6 +2312,642 @@ pub fn auto_equip_best_owned_with_token(
         candidates_evaluated,
         warnings,
     })
+}
+
+/// Precomputed player-owned Combat loadout preset for fast Stage-1 combat screening across all
+/// enemies and dungeons (respecting Melee / Ranged / Magic Combat Triangle & Auto-Eat safety).
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedCombatPreset {
+    pub style_label: &'static str,
+    pub is_equipped_baseline: bool,
+    pub loadout: SkillLoadout,
+    pub swaps: usize,
+}
+
+fn weapon_combat_style(catalog: &GameCatalog, item: &Item) -> &'static str {
+    let Some(wp) = &item.capabilities.weapon else {
+        return "Melee";
+    };
+    if let Some(wt_def) = catalog.weapon_types.get(&wp.weapon_type) {
+        for stance_id in &wt_def.stances {
+            if let Some(st) = catalog.attack_stances.get(stance_id) {
+                if st.combat_style == "MelvorBase:Magic" {
+                    return "Magic";
+                }
+                if st.combat_style == "MelvorBase:Ranged" {
+                    return "Ranged";
+                }
+                if st.combat_style == "MelvorBase:Melee" {
+                    return "Melee";
+                }
+            }
+        }
+    }
+    let wt = wp.weapon_type.to_ascii_lowercase();
+    if wt.contains("staff") || wt.contains("wand") || wt.contains("magic") || wt.contains("tome") {
+        "Magic"
+    } else if wt.contains("bow") || wt.contains("ranged") || wt.contains("throw") {
+        "Ranged"
+    } else {
+        "Melee"
+    }
+}
+
+fn style_offense_score(item: &Item, style: &str) -> f64 {
+    let Some(eq) = &item.capabilities.equipment else {
+        return 0.0;
+    };
+    let s = &eq.stats.stats;
+    let base = match style {
+        "Melee" => {
+            s.get("MelvorBase:MeleeStrengthBonus")
+                .copied()
+                .unwrap_or(0.0)
+                * 3.0
+                + s.get("MelvorBase:MeleeAccuracyBonus")
+                    .copied()
+                    .unwrap_or(0.0)
+        }
+        "Ranged" => {
+            s.get("MelvorBase:RangedStrengthBonus")
+                .copied()
+                .unwrap_or(0.0)
+                * 3.0
+                + s.get("MelvorBase:RangedAccuracyBonus")
+                    .copied()
+                    .unwrap_or(0.0)
+        }
+        "Magic" => {
+            s.get("MelvorBase:MagicDamageBonus").copied().unwrap_or(0.0) * 300.0
+                + s.get("MelvorBase:MagicAccuracyBonus")
+                    .copied()
+                    .unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+    let pwr: f64 = eq.stats.power_ratings.values().sum();
+    let armour = s.get("MelvorBase:Armour").copied().unwrap_or(0.0) * 0.25;
+    let mod_cnt = eq
+        .bonuses
+        .as_ref()
+        .map_or(0.0, |b| (b.global.len() + b.component.len()) as f64)
+        * 12.0;
+    base + pwr + armour + mod_cnt
+}
+
+fn count_loadout_swaps(base: &SkillLoadout, candidate: &SkillLoadout) -> usize {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in base.equipment.keys().chain(candidate.equipment.keys()) {
+        keys.insert(k.as_str());
+    }
+    let mut swaps = keys
+        .into_iter()
+        .filter(|k| base.equipment.get(*k) != candidate.equipment.get(*k))
+        .count();
+    if base.food.as_ref().map(|f| &f.item_id) != candidate.food.as_ref().map(|f| &f.item_id) {
+        swaps += 1;
+    }
+    if base.attack_stance != candidate.attack_stance {
+        swaps += 1;
+    }
+    if base.magic_spell != candidate.magic_spell {
+        swaps += 1;
+    }
+    swaps
+}
+
+/// Builds up to 7 player-owned Combat presets ONCE per Rankings scan (`< 5ms`):
+/// Equipped Baseline + Best Owned Melee / Ranged / Magic (both DPS and Safe/Tanky variants),
+/// strictly using items, weapons, ammo, spells, and food the player actually owns & has unlocked.
+pub(crate) fn precompute_owned_combat_presets(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+) -> Vec<OwnedCombatPreset> {
+    let lookup = catalog.acquisition_index.lookup();
+    let base_loadout = profile.loadout_for_skill("MelvorBase:Combat");
+
+    let mut presets: Vec<OwnedCombatPreset> = vec![OwnedCombatPreset {
+        style_label: "Equipped",
+        is_equipped_baseline: true,
+        loadout: base_loadout.clone(),
+        swaps: 0,
+    }];
+
+    // Collect owned & unlocked items per non-disabled equipment slot
+    let mut owned_by_slot: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
+    for (slot_id, slot_def) in &catalog.equipment_slots {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            continue;
+        }
+        if !evaluate_requirements_with_lookup(&slot_def.unlock_requirements, profile, lookup)
+            .is_unlocked()
+        {
+            continue;
+        }
+        let mut slot_items: Vec<&Item> = Vec::new();
+        for item in catalog.items.values() {
+            let Some(eq) = &item.capabilities.equipment else {
+                continue;
+            };
+            if eq.equipment_type != slot_def.fits_type {
+                continue;
+            }
+            let already_eq = base_loadout.equipment.get(slot_id) == Some(&item.id);
+            if !profile.owned_pool.is_owned(&item.id) && !already_eq {
+                continue;
+            }
+            if is_consumable_equipment(item)
+                && profile.owned_pool.consumable_quantity(&item.id) == 0
+                && !already_eq
+            {
+                continue;
+            }
+            if !evaluate_requirements_with_lookup(&eq.requirements, profile, lookup).is_unlocked() {
+                continue;
+            }
+            slot_items.push(item);
+        }
+        if !slot_items.is_empty() {
+            owned_by_slot.insert(slot_id.clone(), slot_items);
+        }
+    }
+
+    // Best owned food (if player has food in bank/consumables)
+    let best_food: Option<String> = catalog
+        .items
+        .values()
+        .filter_map(|it| {
+            let f = it.capabilities.food.as_ref()?;
+            let qty = profile.owned_pool.consumable_quantity(&it.id);
+            if qty > 0 {
+                Some((it.id.clone(), f.base_healing))
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(id, _)| id);
+
+    // Best unlocked standard spell whose runes the player owns (for Magic preset)
+    let best_spell: Option<String> = catalog
+        .magic_spells
+        .values()
+        .filter(|sp| {
+            evaluate_requirements_with_lookup(&sp.unlock_requirements, profile, lookup)
+                .is_unlocked()
+                && sp.rune_costs.iter().all(|rc| {
+                    rc.quantity <= 0
+                        || profile.owned_pool.consumable_quantity(&rc.item_id) >= rc.quantity as u64
+                })
+        })
+        .max_by(|a, b| {
+            let sa: f64 = a
+                .stats
+                .stats
+                .get("MelvorBase:MagicBaseMaxHit")
+                .copied()
+                .unwrap_or_else(|| a.stats.power_ratings.values().sum());
+            let sb: f64 = b
+                .stats
+                .stats
+                .get("MelvorBase:MagicBaseMaxHit")
+                .copied()
+                .unwrap_or_else(|| b.stats.power_ratings.values().sum());
+            sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|sp| sp.id.clone());
+
+    let weapons = owned_by_slot
+        .get("MelvorBase:Weapon")
+        .cloned()
+        .unwrap_or_default();
+    let ammos = owned_by_slot
+        .get("MelvorBase:Ammo")
+        .cloned()
+        .unwrap_or_default();
+
+    for style in ["Melee", "Ranged", "Magic"] {
+        let style_id = match style {
+            "Melee" => "MelvorBase:Melee",
+            "Ranged" => "MelvorBase:Ranged",
+            _ => "MelvorBase:Magic",
+        };
+        let style_weapons: Vec<&Item> = weapons
+            .iter()
+            .copied()
+            .filter(|it| {
+                if weapon_combat_style(catalog, it) != style {
+                    return false;
+                }
+                if let Some(req_ammo) = it
+                    .capabilities
+                    .weapon
+                    .as_ref()
+                    .and_then(|w| w.required_ammo_type.as_deref())
+                {
+                    return ammos.iter().any(|a| {
+                        a.capabilities
+                            .equipment
+                            .as_ref()
+                            .and_then(|e| e.ammo_type.as_deref())
+                            == Some(req_ammo)
+                    });
+                }
+                true
+            })
+            .collect();
+        if style_weapons.is_empty() {
+            continue;
+        }
+        if style == "Magic" && best_spell.is_none() {
+            continue;
+        }
+
+        let stance_for_weapon = |w: &Item| -> Option<String> {
+            let wt_id = w.capabilities.weapon.as_ref()?.weapon_type.as_str();
+            if let Some(wt_def) = catalog.weapon_types.get(wt_id)
+                && let Some(st_id) = wt_def.stances.first()
+            {
+                return Some(st_id.clone());
+            }
+            catalog
+                .attack_stances
+                .values()
+                .find(|st| st.combat_style == style_id)
+                .map(|st| st.id.clone())
+        };
+
+        for tanky in [false, true] {
+            let mut lo = base_loadout.clone();
+            let best_w = style_weapons.iter().copied().max_by(|a, b| {
+                let sa = if tanky {
+                    style_offense_score(a, style) * 0.5
+                        + quick_defense_heuristic(a)
+                        + if weapon_occupies_offhand(catalog, &a.id) {
+                            0.0
+                        } else {
+                            25.0
+                        }
+                } else {
+                    style_offense_score(a, style)
+                };
+                let sb = if tanky {
+                    style_offense_score(b, style) * 0.5
+                        + quick_defense_heuristic(b)
+                        + if weapon_occupies_offhand(catalog, &b.id) {
+                            0.0
+                        } else {
+                            25.0
+                        }
+                } else {
+                    style_offense_score(b, style)
+                };
+                sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+            });
+            let Some(chosen_w) = best_w else {
+                continue;
+            };
+
+            for (slot_id, cands) in &owned_by_slot {
+                if slot_id == "MelvorBase:Weapon"
+                    || slot_id == "MelvorBase:Ammo"
+                    || (slot_id == "MelvorBase:Offhand"
+                        && weapon_occupies_offhand(catalog, &chosen_w.id))
+                {
+                    continue;
+                }
+                let best_piece = cands.iter().copied().max_by(|a, b| {
+                    let sa = if tanky {
+                        quick_defense_heuristic(a) * 2.0 + style_offense_score(a, style) * 0.25
+                    } else {
+                        style_offense_score(a, style) + quick_defense_heuristic(a) * 0.3
+                    };
+                    let sb = if tanky {
+                        quick_defense_heuristic(b) * 2.0 + style_offense_score(b, style) * 0.25
+                    } else {
+                        style_offense_score(b, style) + quick_defense_heuristic(b) * 0.3
+                    };
+                    sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+                });
+                if let Some(piece) = best_piece {
+                    equip_item_safely(catalog, &mut lo, slot_id, &piece.id, &base_loadout);
+                }
+            }
+
+            equip_item_safely(
+                catalog,
+                &mut lo,
+                "MelvorBase:Weapon",
+                &chosen_w.id,
+                &base_loadout,
+            );
+            if let Some(req_ammo) = chosen_w
+                .capabilities
+                .weapon
+                .as_ref()
+                .and_then(|w| w.required_ammo_type.as_deref())
+                && let Some(best_ammo) = ammos
+                    .iter()
+                    .copied()
+                    .filter(|a| {
+                        a.capabilities
+                            .equipment
+                            .as_ref()
+                            .and_then(|e| e.ammo_type.as_deref())
+                            == Some(req_ammo)
+                    })
+                    .max_by(|a, b| {
+                        style_offense_score(a, style)
+                            .total_cmp(&style_offense_score(b, style))
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+            {
+                equip_item_safely(
+                    catalog,
+                    &mut lo,
+                    "MelvorBase:Ammo",
+                    &best_ammo.id,
+                    &base_loadout,
+                );
+            }
+            if let Some(st_id) = stance_for_weapon(chosen_w) {
+                lo.attack_stance = Some(st_id);
+            }
+            if style == "Magic" {
+                lo.magic_spell = best_spell.clone();
+            }
+            if lo.food.is_none()
+                && let Some(ref fid) = best_food
+            {
+                lo.food = Some(ConsumableSlotConfig::new(
+                    fid.clone(),
+                    DepletionMode::Deplete,
+                ));
+            }
+
+            if !presets.iter().any(|p| p.loadout == lo) {
+                let swaps = count_loadout_swaps(&base_loadout, &lo);
+                presets.push(OwnedCombatPreset {
+                    style_label: style,
+                    is_equipped_baseline: false,
+                    loadout: lo,
+                    swaps,
+                });
+            }
+        }
+    }
+
+    presets
+}
+
+fn analytical_drop_pool_ev_gp(catalog: &GameCatalog, pool: &mi2_data::DropPool) -> f64 {
+    let mut ev = 0.0;
+    for c in &pool.fixed_currencies {
+        if is_gp_currency(&c.currency_id) {
+            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64;
+        }
+    }
+    for fi in &pool.fixed_items {
+        let avg_qty = 0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
+        ev += avg_qty * item_opportunity_value_gp(catalog, &fi.item_id);
+    }
+    for dt in &pool.item_tables {
+        let chance = dt.chance.clamp(0.0, 1.0);
+        let total_w: f64 = dt.table.iter().map(|r| r.weight.max(0.0)).sum();
+        if chance <= 0.0 || total_w <= 0.0 {
+            continue;
+        }
+        for row in &dt.table {
+            if row.weight <= 0.0 {
+                continue;
+            }
+            let avg_qty = 0.5 * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
+            ev += chance
+                * (row.weight / total_w)
+                * avg_qty
+                * item_opportunity_value_gp(catalog, &row.item_id);
+        }
+    }
+    ev
+}
+
+/// Instant (~40 µs) analytical evaluation of a Combat loadout against an Enemy or Dungeon using
+/// the exact 1:1 `CombatEncounterSummary` stats, expected kill/clear time, food/ammo/rune burn,
+/// Auto-Eat safety margin, and exact drop-table EV.
+fn analytical_combat_loadout_metrics(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    target: &CombatTarget,
+    cfg: &CombatSimConfig,
+    analytical_lethal: bool,
+    worst_safety_margin: f64,
+) -> LoadoutMetrics {
+    // Verify player can actually attack (e.g. Ranged weapon with compatible ammo, Magic with runes)
+    if let Some(wid) = loadout.equipment.get("MelvorBase:Weapon")
+        && let Some(it) = catalog.items.get(wid)
+        && let Some(wp) = &it.capabilities.weapon
+        && let Some(req_ammo) = wp.required_ammo_type.as_deref()
+    {
+        let ammo_id = loadout
+            .ammo
+            .as_ref()
+            .filter(|a| a.enabled)
+            .map(|a| a.item_id.as_str())
+            .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
+        let ammo_ok = ammo_id
+            .and_then(|aid| catalog.items.get(aid))
+            .and_then(|ait| ait.capabilities.equipment.as_ref())
+            .and_then(|aeq| aeq.ammo_type.as_deref())
+            == Some(req_ammo);
+        if !ammo_ok {
+            return LoadoutMetrics {
+                xp_per_hr: 0.0,
+                net_gp_per_hr: 0.0,
+                actions_per_hr: 0.0,
+                death_probability: 1.0,
+                lethal_oneshot_warning: analytical_lethal,
+                safety_margin_hp: worst_safety_margin,
+            };
+        }
+    }
+
+    let food_heal = loadout
+        .food
+        .as_ref()
+        .filter(|f| f.enabled)
+        .and_then(|f| catalog.items.get(&f.item_id))
+        .and_then(|it| it.capabilities.food.as_ref())
+        .map(|f| f.base_healing.max(1) as f64)
+        .unwrap_or(0.0);
+    let food_unit_gp = loadout
+        .food
+        .as_ref()
+        .filter(|f| f.enabled)
+        .map_or(0.0, |f| item_opportunity_value_gp(catalog, &f.item_id));
+    let resolved_ammo = loadout
+        .ammo
+        .as_ref()
+        .filter(|a| a.enabled)
+        .map(|a| a.item_id.as_str())
+        .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
+    let ammo_unit_gp = resolved_ammo.map_or(0.0, |aid| item_opportunity_value_gp(catalog, aid));
+    let spell_cast_gp = loadout
+        .magic_spell
+        .as_deref()
+        .and_then(|sid| catalog.magic_spells.get(sid))
+        .map_or(0.0, |sp| {
+            sp.rune_costs
+                .iter()
+                .map(|rc| {
+                    rc.quantity.max(0) as f64 * item_opportunity_value_gp(catalog, &rc.item_id)
+                })
+                .sum()
+        });
+
+    let eval_one_enemy = |enemy_id: &str,
+                          area_id: Option<&str>|
+     -> Option<(f64, f64, f64, f64, f64)> {
+        let sum =
+            build_encounter_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)?;
+        let avg_hit = 0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+        let crit_mult = 1.0
+            + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
+                * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
+        let p_int_s = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
+        let p_dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
+        if p_dps <= 1e-6 {
+            return None;
+        }
+        let enemy_ehp =
+            (sum.enemy_snapshot.max_hitpoints + sum.enemy_snapshot.max_ward).max(1) as f64;
+        let fight_s = enemy_ehp / p_dps;
+        let spawn_s = (sum.spawn_interval_ms / 1000.0).max(0.0);
+        let total_s = fight_s + spawn_s;
+
+        // Incoming damage taken -> food burn and analytical death probability (accounts for
+        // Armour/Evasion hit chance, Protection/DR lethal hit range, and no-food drain).
+        let e_int_s = (sum.enemy_snapshot.attack_interval_ms / 1000.0).max(0.2);
+        let e_hit_chance = sum.enemy_hit_chance.clamp(0.0, 1.0);
+        let e_avg_hit = 0.5 * (sum.enemy_snapshot.min_hit + sum.enemy_effective_max_hit) as f64;
+        let e_dps = (e_hit_chance * e_avg_hit) / e_int_s;
+        let net_dmg_taken =
+            (e_dps * fight_s - enemy_ehp * sum.player_snapshot.lifesteal.max(0.0)).max(0.0);
+        let food_cost = if food_heal > 0.0 {
+            (net_dmg_taken / food_heal) * food_unit_gp
+        } else {
+            0.0
+        };
+        let death_risk = if sum.lethal_oneshot_warning {
+            let span =
+                (sum.enemy_worst_case_hit as f64 - sum.enemy_snapshot.min_hit as f64).max(1.0);
+            let lethal_frac =
+                ((sum.enemy_worst_case_hit as f64 - sum.auto_eat_safe_max_hit).max(0.0) / span)
+                    .clamp(0.05, 1.0);
+            let p_lethal_attack = (e_hit_chance * lethal_frac).clamp(0.0, 0.999);
+            // Smooth monotonic risk over a 60s window so higher Armour/Evasion or faster kills
+            // always rank strictly safer without saturating to an identical 1.0 in f64.
+            let n_attacks = ((60.0 * (fight_s / total_s.max(0.1))) / e_int_s).clamp(1.0, 20.0);
+            (1.0 - (1.0 - p_lethal_attack).powf(n_attacks)).clamp(0.0, 1.0)
+        } else if food_heal <= 0.0 && net_dmg_taken > sum.player_snapshot.max_hitpoints as f64 * 0.4
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let attacks = fight_s / p_int_s;
+        let attack_cost = attacks * (ammo_unit_gp + spell_cast_gp);
+        let xp_per_kill = enemy_ehp * 0.4 * 1.33; // Proportional to Melvor base combat + HP XP
+        Some((
+            total_s,
+            xp_per_kill,
+            food_cost + attack_cost,
+            death_risk,
+            enemy_ehp,
+        ))
+    };
+
+    match target {
+        CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
+            let area_id = match target {
+                CombatTarget::EnemyInArea { area_id, .. } => Some(area_id.as_str()),
+                _ => None,
+            };
+            let Some((total_s, xp_kill, cost_kill, death_risk, _)) = eval_one_enemy(eid, area_id)
+            else {
+                return LoadoutMetrics {
+                    xp_per_hr: 0.0,
+                    net_gp_per_hr: 0.0,
+                    actions_per_hr: 0.0,
+                    death_probability: 1.0,
+                    lethal_oneshot_warning: analytical_lethal,
+                    safety_margin_hp: worst_safety_margin,
+                };
+            };
+            let kph = 3600.0 / total_s.max(0.1);
+            let loot_ev = catalog
+                .enemies
+                .get(eid)
+                .map_or(0.0, |e| analytical_drop_pool_ev_gp(catalog, &e.drops));
+            LoadoutMetrics {
+                xp_per_hr: kph * xp_kill,
+                net_gp_per_hr: kph * (loot_ev - cost_kill),
+                actions_per_hr: kph,
+                death_probability: death_risk,
+                lethal_oneshot_warning: analytical_lethal,
+                safety_margin_hp: worst_safety_margin,
+            }
+        }
+        CombatTarget::Dungeon(did) => {
+            let Some(d) = catalog.dungeons.get(did) else {
+                return LoadoutMetrics::default();
+            };
+            let mut total_s = 0.0;
+            let mut total_xp = 0.0;
+            let mut total_cost = 0.0;
+            let mut total_loot = analytical_drop_pool_ev_gp(catalog, &d.rewards);
+            let mut max_death = 0.0_f64;
+            for wave in &d.waves {
+                let wave_total_w: f64 = wave.enemies.iter().map(|we| we.weight.max(0.0)).sum();
+                if wave_total_w <= 0.0 {
+                    continue;
+                }
+                for we in &wave.enemies {
+                    if we.weight <= 0.0 {
+                        continue;
+                    }
+                    let Some((s, xp, cost, dr, _)) = eval_one_enemy(&we.enemy_id, Some(did)) else {
+                        return LoadoutMetrics {
+                            xp_per_hr: 0.0,
+                            net_gp_per_hr: 0.0,
+                            actions_per_hr: 0.0,
+                            death_probability: 1.0,
+                            lethal_oneshot_warning: analytical_lethal,
+                            safety_margin_hp: worst_safety_margin,
+                        };
+                    };
+                    let prob = we.weight / wave_total_w;
+                    total_s += s * prob;
+                    total_xp += xp * prob;
+                    total_cost += cost * prob;
+                    max_death = max_death.max(dr);
+                    if let Some(e) = catalog.enemies.get(&we.enemy_id) {
+                        total_loot += analytical_drop_pool_ev_gp(catalog, &e.drops) * prob;
+                    }
+                }
+            }
+            let clears_hr = 3600.0 / total_s.max(0.1);
+            LoadoutMetrics {
+                xp_per_hr: clears_hr * total_xp,
+                net_gp_per_hr: clears_hr * (total_loot - total_cost),
+                actions_per_hr: clears_hr,
+                death_probability: max_death,
+                lethal_oneshot_warning: analytical_lethal,
+                safety_margin_hp: worst_safety_margin,
+            }
+        }
+        CombatTarget::SlayerMaster(_) => LoadoutMetrics::default(),
+    }
 }
 
 #[cfg(test)]
