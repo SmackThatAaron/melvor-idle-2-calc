@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --mi2-bg: #080c14;
+  --mi2-surface: #0f1623;
+  --mi2-surface-elevated: #161f31;
+  --mi2-surface-hover: #1d283f;
+  --mi2-border: #25324a;
+  --mi2-border-strong: #37496b;
+  --mi2-text: #f1f5f9;
+  --mi2-text-muted: #94a3b8;
+  --mi2-text-dim: #64748b;
+  --mi2-gold: #eab308;
+  --mi2-gold-soft: rgb(234 179 8 / 0.16);
+  --mi2-emerald: #10b981;
+  --mi2-emerald-soft: rgb(16 185 129 / 0.16);
+  --mi2-crimson: #ef4444;
+  --mi2-crimson-soft: rgb(239 68 68 / 0.16);
+  --mi2-amber: #f59e0b;
+  --mi2-amber-soft: rgb(245 158 11 / 0.16);
+  --mi2-sky: #38bdf8;
+  --mi2-scrollbar-track: #0b101b;
+  --mi2-scrollbar-thumb: #334155;
+
+  accent-color: var(--mi2-gold);
+  scrollbar-color: var(--mi2-scrollbar-thumb) var(--mi2-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-track {
+    background: var(--mi2-scrollbar-track);
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--mi2-scrollbar-thumb);
+    border-radius: 9999px;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  background-color: var(--mi2-bg);
+  color: var(--mi2-text);
+  font-family:
+    Inter,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--mi2-gold);
+  outline-offset: 2px;
+}
+
+/* Native <dialog> modal scroll containment & backdrop styling (Modern Web Guidance) */
+dialog {
+  padding: 0;
+  border: 1px solid var(--mi2-border-strong);
+  border-radius: 0.75rem;
+  background-color: var(--mi2-surface);
+  color: var(--mi2-text);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+}
+
+dialog::backdrop {
+  background-color: rgb(3 7 18 / 0.75);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

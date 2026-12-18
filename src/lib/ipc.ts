@@ -1,0 +1,251 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
+
+import type {
+  AfkScheduleOptimizeRequest,
+  AfkScheduleReport,
+  AlternativePreview,
+  AutoEquipRequest,
+  AutoEquipResult,
+  CancelSimDto,
+  CatalogIndexDto,
+  ChainRequest,
+  CombatLabReport,
+  CombatLabRequest,
+  DiscoveredSave,
+  JobStartedDto,
+  PlayerProfile,
+  ProfileSummary,
+  RankingRequest,
+  RankingsBatchPayload,
+  RankingsCompletePayload,
+  SaveImportDto,
+  SimChannel,
+  SimCompletePayload,
+  SimErrorPayload,
+  SimProgressPayload,
+  SimStage1Payload,
+  SteamInstallDto,
+  SyncStatusDto,
+} from "./types";
+
+export const IPC_EVENTS = {
+  SIM_STAGE1: "sim:stage1",
+  SIM_PROGRESS: "sim:progress",
+  SIM_COMPLETE: "sim:complete",
+  SIM_ERROR: "sim:error",
+  RANKINGS_BATCH: "rankings:batch",
+  RANKINGS_COMPLETE: "rankings:complete",
+  RANKINGS_ERROR: "rankings:error",
+  SYNC_STATUS: "sync:status",
+} as const;
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+// ==================== Steam & Catalog Commands ====================
+
+export function detectSteamInstall(
+  customPath?: string | null,
+): Promise<SteamInstallDto | null> {
+  return invoke<SteamInstallDto | null>("detect_steam_install", {
+    custom_path: customPath ?? null,
+  });
+}
+
+export function getSyncStatus(): Promise<SyncStatusDto> {
+  return invoke<SyncStatusDto>("get_sync_status", {});
+}
+
+export function syncSteamData(customPath?: string | null): Promise<SyncStatusDto> {
+  return invoke<SyncStatusDto>("sync_steam_data", {
+    custom_path: customPath ?? null,
+  });
+}
+
+export function getCatalogIndex(): Promise<CatalogIndexDto> {
+  return invoke<CatalogIndexDto>("get_catalog_index", {});
+}
+
+// ==================== Profile & Save Import Commands ====================
+
+export function listProfiles(): Promise<ProfileSummary[]> {
+  return invoke<ProfileSummary[]>("list_profiles", {});
+}
+
+export function loadProfile(profileId: string): Promise<PlayerProfile> {
+  return invoke<PlayerProfile>("load_profile", { profile_id: profileId });
+}
+
+export function saveProfile(profile: PlayerProfile): Promise<ProfileSummary> {
+  return invoke<ProfileSummary>("save_profile", { profile });
+}
+
+export function cloneProfile(
+  sourceId: string,
+  newId: string,
+  newName: string,
+): Promise<PlayerProfile> {
+  return invoke<PlayerProfile>("clone_profile", {
+    source_id: sourceId,
+    new_id: newId,
+    new_name: newName,
+  });
+}
+
+export function deleteProfile(profileId: string): Promise<void> {
+  return invoke<void>("delete_profile", { profile_id: profileId });
+}
+
+export function discoverLocalSaves(): Promise<DiscoveredSave[]> {
+  return invoke<DiscoveredSave[]>("discover_local_saves", {});
+}
+
+export function importLocalSave(
+  path: string,
+  saveToProfiles = true,
+): Promise<SaveImportDto> {
+  return invoke<SaveImportDto>("import_local_save", {
+    path,
+    save_to_profiles: saveToProfiles,
+  });
+}
+
+// ==================== Simulation, Rankings & Optimizer Commands ====================
+
+export function startChainSim(req: ChainRequest): Promise<JobStartedDto> {
+  return invoke<JobStartedDto>("start_chain_sim", { req });
+}
+
+export function previewAlternatives(
+  req: ChainRequest,
+  nodePath: string[],
+): Promise<AlternativePreview[]> {
+  return invoke<AlternativePreview[]>("preview_alternatives", {
+    req,
+    node_path: nodePath,
+  });
+}
+
+export function startSkillRankings(req: RankingRequest): Promise<JobStartedDto> {
+  return invoke<JobStartedDto>("start_skill_rankings", { req });
+}
+
+export function runAutoEquip(req: AutoEquipRequest): Promise<AutoEquipResult> {
+  return invoke<AutoEquipResult>("run_auto_equip", { req });
+}
+
+export function runCombatLab(req: CombatLabRequest): Promise<CombatLabReport> {
+  return invoke<CombatLabReport>("run_combat_lab", { req });
+}
+
+export function optimizeAfkSchedule(
+  req: AfkScheduleOptimizeRequest,
+): Promise<AfkScheduleReport> {
+  return invoke<AfkScheduleReport>("optimize_afk_schedule", { req });
+}
+
+export function cancelSim(channel: SimChannel): Promise<CancelSimDto> {
+  return invoke<CancelSimDto>("cancel_sim", { channel });
+}
+
+// ==================== Native File / Folder Pickers ====================
+
+export async function pickSteamDirectory(): Promise<string | null> {
+  const selected = await openNativeDialog({
+    directory: true,
+    multiple: false,
+    title: "Select Melvor Idle 2 Steam Install Folder",
+  });
+  if (typeof selected === "string" && selected.trim()) {
+    return selected;
+  }
+  return null;
+}
+
+export async function pickSaveFile(): Promise<string | null> {
+  const selected = await openNativeDialog({
+    directory: false,
+    multiple: false,
+    title: "Select Melvor Idle 2 Save File (.sav)",
+    filters: [
+      {
+        name: "Melvor Idle 2 Save",
+        extensions: ["sav", "bak"],
+      },
+    ],
+  });
+  if (typeof selected === "string" && selected.trim()) {
+    return selected;
+  }
+  return null;
+}
+
+// ==================== Streaming Event Subscriptions ====================
+
+async function safeListen<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  try {
+    return await listen<T>(eventName, (event) => handler(event.payload));
+  } catch {
+    return () => {};
+  }
+}
+
+export function onSyncStatus(
+  handler: (payload: SyncStatusDto) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SyncStatusDto>(IPC_EVENTS.SYNC_STATUS, handler);
+}
+
+export function onSimStage1(
+  handler: (payload: SimStage1Payload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SimStage1Payload>(IPC_EVENTS.SIM_STAGE1, handler);
+}
+
+export function onSimProgress(
+  handler: (payload: SimProgressPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SimProgressPayload>(IPC_EVENTS.SIM_PROGRESS, handler);
+}
+
+export function onSimComplete(
+  handler: (payload: SimCompletePayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SimCompletePayload>(IPC_EVENTS.SIM_COMPLETE, handler);
+}
+
+export function onSimError(
+  handler: (payload: SimErrorPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SimErrorPayload>(IPC_EVENTS.SIM_ERROR, handler);
+}
+
+export function onRankingsBatch(
+  handler: (payload: RankingsBatchPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<RankingsBatchPayload>(IPC_EVENTS.RANKINGS_BATCH, handler);
+}
+
+export function onRankingsComplete(
+  handler: (payload: RankingsCompletePayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<RankingsCompletePayload>(
+    IPC_EVENTS.RANKINGS_COMPLETE,
+    handler,
+  );
+}
+
+export function onRankingsError(
+  handler: (payload: SimErrorPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<SimErrorPayload>(IPC_EVENTS.RANKINGS_ERROR, handler);
+}
