@@ -587,6 +587,7 @@ fn evaluate_loadout_for_target(
                 }
                 if res.food_consumed > 0
                     && let Some(f) = &loadout.food
+                    && !res.consumables_consumed.contains_key(&f.item_id)
                 {
                     net_gp -=
                         res.food_consumed as f64 * item_opportunity_value_gp(catalog, &f.item_id);

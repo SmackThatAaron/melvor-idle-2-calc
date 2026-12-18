@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -6,19 +6,21 @@ use std::time::{Duration, Instant};
 use mi2_data::acquisition::{AcquisitionIndex, SourceKind};
 use mi2_data::profile::{
     AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment, PlayerProfile,
-    SkillLoadout,
+    RanchingAnimalSlot, RanchingEnclosureAssignment, SkillLoadout,
 };
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ArtisanRecipe, Attack, AttackChance, AttackStance, ChanceItemQty, CombatArea, CombatLevelDef,
     CombatStatDef, CombatStatsBlock, CombatStyle, ComponentModifier, CostBundle, Currency,
-    CurrencyQty, DamageExperienceGain, DropPool, Enemy, EnemyStanceWeight, EquipmentCapability,
-    EquipmentSetBonus, EquipmentSetBonusTier, EquipmentSlot, FarmingCategory, FarmingPlot,
-    FarmingRecipe, FoodCapability, GameCatalog, HerbloreRecipe, Item, ItemCapabilities, ItemQty,
-    LevelRatio, MiningRecipe, ModifierBundle, NamedIconEntry, ShopCategory, ShopProvides,
-    ShopPurchase, ShopSubcategory, Skill, StatKey, ThievingLocation, ThievingRecipe,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType, WeightedItemDrop,
-    load_catalog,
+    CurrencyQty, CurrencyRange, DamageExperienceGain, DropPool, Dungeon, DungeonWave,
+    DungeonWaveEnemy, Enemy, EnemyStanceWeight, EquipmentCapability, EquipmentSetBonus,
+    EquipmentSetBonusTier, EquipmentSlot, FarmingCategory, FarmingPlot, FarmingRecipe,
+    FoodCapability, GameCatalog, HerbloreRecipe, Item, ItemCapabilities, ItemQty, LevelRatio,
+    MagicSpell, MiningRecipe, ModifierBundle, NamedIconEntry, Prayer, PrayerSlot, RanchingAnimal,
+    RanchingAnimalVariant, RanchingEnclosure, RanchingLand, RanchingVariantRef, ShopCategory,
+    ShopProvides, ShopPurchase, ShopSubcategory, Skill, SlayerMaster, StatKey, ThievingLocation,
+    ThievingRecipe, ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType,
+    WeightedItemDrop, load_catalog,
 };
 use mi2_pck::steam::detect_melvor_install;
 use mi2_pck::{ExtractedBundle, extract_game_bundle};
@@ -28,9 +30,14 @@ use mi2_sim::chain::{
 };
 use mi2_sim::combat::CombatTarget;
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipTarget};
+use mi2_sim::passive::{PassiveDemand, partition_passive_slots, simulate_passive_trial};
 use mi2_sim::runner::{CombatLabRequest, SimError, SimJobToken, SimProgressEvent, SimRunner};
 use mi2_sim::schedule::{ScheduleStepCandidate, evaluate_afk_schedule_plan};
-use mi2_sim::skills::{ProgressionMode, SkillActionTarget};
+use mi2_sim::skills::{
+    ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
+};
+use rand_core::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -2759,7 +2766,6 @@ fn load_live_catalog() -> Option<Arc<GameCatalog>> {
 #[test]
 fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
     let Some(catalog) = load_live_catalog() else {
-        eprintln!("Skipping live catalog test (Melvor Idle 2 Steam install not detected)");
         return;
     };
 
@@ -2834,24 +2840,14 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
     chain_req.stage1_trials = 64;
     chain_req.stage2_trials = 256;
 
-    let t0 = Instant::now();
     let chain_rep = runner
         .run_chain_two_stage(&chain_req, &token, |_| {})
         .expect("live Smithing chain succeeds");
-    let chain_ms = t0.elapsed().as_millis();
     assert!(chain_rep.active_hours > 0.0);
     assert!(chain_rep.effective_target_xp_per_hr > 0.0);
     assert_eq!(chain_rep.net_gp_per_hr_dist.histogram.len(), 24);
-    eprintln!(
-        "[LIVE SMOKE] Smithing chain `{}` (256 trials): {} ms, true_net_gp/hr={:.1}, eff_xp/hr={:.1}",
-        target_item_id,
-        chain_ms,
-        chain_rep.true_net_gp_per_hr,
-        chain_rep.effective_target_xp_per_hr
-    );
 
     // 2. Alternative previews on root or first child
-    let t_alt = Instant::now();
     let preview_path = chain_rep
         .root
         .children
@@ -2862,15 +2858,8 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
         .preview_node_alternatives(&chain_req, &preview_path, &token)
         .expect("live alternative previews succeed");
     assert!(!alts.is_empty());
-    eprintln!(
-        "[LIVE SMOKE] preview_node_alternatives ({} alts on {:?}): {} ms",
-        alts.len(),
-        preview_path,
-        t_alt.elapsed().as_millis()
-    );
 
     // 3. Skill Rankings: Firemaking & Farming — verify ZERO FiremakingBonfire / Distillery!
-    let t_fm = Instant::now();
     let batches_seen = AtomicUsize::new(0);
     let fm_rows = runner
         .rank_skill_methods(
@@ -2890,13 +2879,7 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
     for row in &fm_rows {
         assert!(!row.target_id.contains("Bonfire"));
     }
-    eprintln!(
-        "[LIVE SMOKE] rank_skill_methods Firemaking ({} rows): {} ms",
-        fm_rows.len(),
-        t_fm.elapsed().as_millis()
-    );
 
-    let t_farm = Instant::now();
     let farm_rows = runner
         .rank_skill_methods(
             Some("MelvorBase:Farming"),
@@ -2909,14 +2892,8 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
     for row in &farm_rows {
         assert!(!row.target_id.contains("Distillery"));
     }
-    eprintln!(
-        "[LIVE SMOKE] rank_skill_methods Farming ({} rows, schedule_aware): {} ms",
-        farm_rows.len(),
-        t_farm.elapsed().as_millis()
-    );
 
     // 4. Auto-Equip Best Owned on live Golbin & verify zero disabled slots
-    let t_ae = Instant::now();
     let enemy_id = if catalog.enemies.contains_key("MelvorBase:Golbin") {
         "MelvorBase:Golbin".to_string()
     } else {
@@ -2938,14 +2915,8 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
             .prayers
             .contains_key("MelvorBase:UniqueCombatSlot")
     );
-    eprintln!(
-        "[LIVE SMOKE] auto_equip_best_owned ({} candidates): {} ms",
-        ae.candidates_evaluated,
-        t_ae.elapsed().as_millis()
-    );
 
     // 5. Combat Lab on live enemy
-    let t_lab = Instant::now();
     let lab_req = CombatLabRequest {
         profile: profile.clone(),
         target: CombatTarget::Enemy(enemy_id),
@@ -2960,13 +2931,8 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
     assert!(lab_rep.encounter_summary.is_some());
     assert!(lab_rep.kills_per_hr > 0.0);
     assert_eq!(lab_rep.kills_per_hr_dist.histogram.len(), 24);
-    eprintln!(
-        "[LIVE SMOKE] run_combat_lab (32 trials): {} ms",
-        t_lab.elapsed().as_millis()
-    );
 
     // 6. AFK Schedule Optimizer on live chain
-    let t_sched = Instant::now();
     let sched_rep = runner
         .optimize_afk_schedule(
             &chain_req,
@@ -2976,13 +2942,6 @@ fn test_live_catalog_supply_chain_rankings_auto_equip_and_combat_lab() {
         .expect("live AFK schedule optimization succeeds");
     assert_eq!(sched_rep.blocks.len(), 3);
     assert!(approx_eq(sched_rep.cycle_hours, 24.0, 1e-6));
-    eprintln!(
-        "[LIVE SMOKE] optimize_afk_schedule [6h, 6h, 12h]: {} ms",
-        t_sched.elapsed().as_millis()
-    );
-
-    // Verify clean BTreeSet import usage if needed
-    let _: BTreeSet<String> = BTreeSet::new();
 }
 
 #[test]
@@ -3067,4 +3026,2417 @@ fn test_calc_modes_max_from_stock_target_level_and_offline_cap() {
         1e-6
     ));
     assert!(approx_eq(sched_rep.blocks[0].idle_waste_hours, 12.0, 0.05));
+}
+
+// ==================== Round 1 Code Review Regression Tests (Findings #1-#9) ====================
+
+#[test]
+fn test_review1_infinite_consumable_ignores_rune_deplete_mode() {
+    let catalog = Arc::new(build_supply_chain_catalog());
+    let mut profile = default_test_profile();
+    // Tiny consumable stock (only 3 potions) while rune_depletion_mode == Deplete!
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:SmithingPotion", 3);
+
+    let smith_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:SmithingPotion".to_string(),
+            depletion_mode: DepletionMode::Infinite,
+            quantity_override: None,
+            enabled: true,
+        }),
+        rune_depletion_mode: DepletionMode::Deplete,
+        ..SkillLoadout::default()
+    };
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Smithing".to_string(), smith_lo.clone());
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // 1. Chain execution: Infinite potion on BOTH CopperSwordDry and child CopperBar must NOT
+    //    drain shared stock or mark depleted_mid_run even though rune_depletion_mode == Deplete!
+    let mut req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Item {
+            item_id: "MelvorBase:CopperSwordDry".to_string(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(10);
+    req.stage1_trials = 8;
+    req.stage2_trials = 8;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &token, |_| {})
+        .expect("chain with Infinite potion and Deplete runes succeeds");
+    let sword_pot = rep
+        .root
+        .consumables
+        .iter()
+        .find(|s| s.item_id == "MelvorBase:SmithingPotion")
+        .expect("root tracks SmithingPotion");
+    assert!(!sword_pot.depleted_mid_run);
+    assert!(sword_pot.total_consumed >= 10.0);
+
+    let bar_node = find_node(&rep.root, "MelvorBase:CopperBar").expect("CopperBar child exists");
+    let bar_pot = bar_node
+        .consumables
+        .iter()
+        .find(|s| s.item_id == "MelvorBase:SmithingPotion")
+        .expect("bar tracks SmithingPotion");
+    assert!(!bar_pot.depleted_mid_run);
+
+    // 2. AFK Schedule evaluation: Infinite potion with stock=3 and rune_depletion_mode=Deplete
+    //    must emit ZERO P90 shortfall warnings!
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:CopperOre", 50_000);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:ShopFlux", 50_000);
+    let step = ScheduleStepCandidate {
+        node_path_key: "root".to_string(),
+        item_id: "MelvorBase:CopperBar".to_string(),
+        activity_label: "Smelt Copper Bar".to_string(),
+        target: ChainTarget::SkillAction(SkillActionTarget::Artisan {
+            skill_id: "MelvorBase:Smithing".to_string(),
+            recipe_id: "MelvorBase:SmeltCopperBar".to_string(),
+            alternative_reward_mode_id: None,
+        }),
+        loadout: smith_lo,
+        is_input_bounded: true,
+    };
+    let sched_eval = evaluate_afk_schedule_plan(
+        &catalog,
+        &profile,
+        &AfkSchedule::SingleWindow {
+            hours: 2.0,
+            offline_cap_hours: None,
+        },
+        &[step],
+        Some("MelvorBase:Smithing"),
+        8,
+        42,
+        None,
+        &token,
+    )
+    .expect("schedule evaluation succeeds");
+    assert!(
+        sched_eval.p90_shortfall_warnings.is_empty(),
+        "Infinite potion must not create AFK shortfall warnings: {:?}",
+        sched_eval.p90_shortfall_warnings
+    );
+    let pot_req = sched_eval.blocks[0]
+        .stock_requirements
+        .iter()
+        .find(|r| r.item_id == "MelvorBase:SmithingPotion")
+        .expect("potion P90 requirement tracked");
+    assert!(!pot_req.has_p90_shortfall);
+    assert!(approx_eq(pot_req.p90_shortfall, 0.0, 1e-6));
+}
+
+#[test]
+fn test_review2_manual_farming_ranking_uses_wall_clock_hours() {
+    let mut cat = build_supply_chain_catalog();
+    // Tune FarmHerb to exact 1.0h growth, 100 XP/harvest, 1 herb = 50 GP, 0 disease/pest
+    cat.items.get_mut("MelvorBase:FarmHerb").unwrap().sells_for = gp(50);
+    let herb_recipe = cat.farming_recipes.get_mut("MelvorBase:GrowHerb").unwrap();
+    herb_recipe.base_experience = 100.0;
+    herb_recipe.base_interval = 3_600_000.0; // 1.0h
+    herb_recipe.product = ItemQty {
+        item_id: "MelvorBase:FarmHerb".to_string(),
+        quantity: 1,
+    };
+    herb_recipe.ingredients = CostBundle::default();
+    herb_recipe.disease_value_adjuster = -10.0;
+    herb_recipe.pest_value_adjuster = -10.0;
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+
+    let catalog = Arc::new(cat);
+    let mut profile = default_test_profile();
+    // Explicitly manual plot (auto_plant=false, auto_harvest=false) -> incurs 2s UI click overhead!
+    profile.farming.plot_assignments.insert(
+        "MelvorBase:HerbPlot1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: None,
+            providing_bonuses: false,
+            compost_item_id: None,
+            auto_plant: false,
+            auto_harvest: false,
+            auto_compost: false,
+            auto_water: false,
+        },
+    );
+    profile.afk_schedule = AfkSchedule::SingleWindow {
+        hours: 6.0,
+        offline_cap_hours: None,
+    };
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile);
+    let token = SimJobToken::new();
+
+    // 1. Continuous ranking (`schedule_aware = false`): ~100 XP/hr & ~50 GP/hr (NOT ~180,000 XP/hr!)
+    let rows_cont = runner
+        .rank_skill_methods(
+            Some("MelvorBase:Farming"),
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            false,
+            &token,
+            |_| {},
+        )
+        .expect("continuous Farming rankings succeed");
+    assert_eq!(rows_cont.len(), 1);
+    let r_cont = &rows_cont[0];
+    assert!(
+        (90.0..=110.0).contains(&r_cont.effective_target_xp_per_hr),
+        "expected realistic ~100 XP/hr wall-clock rate, got {}",
+        r_cont.effective_target_xp_per_hr
+    );
+    assert!(
+        (45.0..=55.0).contains(&r_cont.true_net_gp_per_hr),
+        "expected realistic ~50 GP/hr wall-clock rate, got {}",
+        r_cont.true_net_gp_per_hr
+    );
+
+    // 2. Schedule-aware ranking (`schedule_aware = true`, 6h check-ins): 4 harvests/day = 400 XP/day & 200 GP/day!
+    let rows_sched = runner
+        .rank_skill_methods(
+            Some("MelvorBase:Farming"),
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            true,
+            &token,
+            |_| {},
+        )
+        .expect("schedule-aware Farming rankings succeed");
+    assert_eq!(rows_sched.len(), 1);
+    let r_sched = &rows_sched[0];
+    let xp_day = r_sched.afk_xp_per_day.expect("afk_xp_per_day set");
+    let gp_day = r_sched.afk_net_gp_per_day.expect("afk_net_gp_per_day set");
+    assert!(
+        (380.0..=420.0).contains(&xp_day),
+        "expected realistic ~400 XP/day under 6h check-ins, got {xp_day}"
+    );
+    assert!(
+        (190.0..=210.0).contains(&gp_day),
+        "expected realistic ~200 GP/day under 6h check-ins, got {gp_day}"
+    );
+}
+
+#[test]
+fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
+    let mut cat = GameCatalog::default();
+    add_base_currencies_and_skills(&mut cat);
+    cat.skills.insert(
+        "MelvorBase:Ranching".to_string(),
+        make_skill("MelvorBase:Ranching", "Ranching", false),
+    );
+    cat.skills.insert(
+        "MelvorBase:Crafting".to_string(),
+        make_skill("MelvorBase:Crafting", "Crafting", false),
+    );
+
+    for (id, name, sell) in [
+        ("MelvorBase:HerbSeed", "Herb Seed", 5),
+        ("MelvorBase:SharedHerb", "Shared Herb", 15),
+        ("MelvorBase:HerbalThread", "Herbal Thread", 40),
+        ("MelvorBase:HerbalDye", "Herbal Dye", 40),
+        ("MelvorBase:Wool", "Wool", 12),
+        ("MelvorBase:Sheepskin", "Sheepskin", 20),
+        ("MelvorBase:AnimalFeed", "Animal Feed", 4),
+        ("MelvorBase:HerbalCloak", "Herbal Cloak", 250),
+    ] {
+        cat.items.insert(id.to_string(), make_item(id, name, sell));
+    }
+
+    // Shop sources for HerbSeed (5 GP) and AnimalFeed (4 GP)
+    for (sid, item_id, cost) in [
+        ("MelvorBase:BuyHerbSeed", "MelvorBase:HerbSeed", 5),
+        ("MelvorBase:BuyAnimalFeed", "MelvorBase:AnimalFeed", 4),
+    ] {
+        cat.shop_purchases.insert(
+            sid.to_string(),
+            ShopPurchase {
+                id: sid.to_string(),
+                display_name: sid.to_string(),
+                icon: String::new(),
+                description: None,
+                subcategory: "MelvorBase:General".to_string(),
+                provides: ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: item_id.to_string(),
+                        quantity: 1,
+                    }],
+                    currencies: Vec::new(),
+                    bonuses: None,
+                },
+                costs: CostBundle {
+                    items: Vec::new(),
+                    currencies: vec![gp(cost)],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: 0,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+
+    // Farming: SharedHerb (2 per harvest, 1 HerbSeed per harvest, 100 Farming XP, 1h growth)
+    cat.farming_categories.insert(
+        "MelvorBase:Herb".to_string(),
+        FarmingCategory {
+            id: "MelvorBase:Herb".to_string(),
+            display_name: "Herb".to_string(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    for pid in ["MelvorBase:HerbPlot1", "MelvorBase:HerbPlot2"] {
+        cat.farming_plots.insert(
+            pid.to_string(),
+            FarmingPlot {
+                id: pid.to_string(),
+                display_name: pid.to_string(),
+                category: "MelvorBase:Herb".to_string(),
+                costs: CostBundle::default(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+    cat.farming_recipes.insert(
+        "MelvorBase:GrowSharedHerb".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:GrowSharedHerb".to_string(),
+            display_name: "Shared Herb".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Herb".to_string(),
+            base_experience: 100.0,
+            base_interval: 3_600_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:SharedHerb".to_string(),
+                quantity: 2,
+            },
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:HerbSeed".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            disease_value_adjuster: -10.0,
+            pest_value_adjuster: -10.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Ranching: WoolSheep (2 Wool primary + 1 Sheepskin byproduct per tick, 80 Ranching XP, eats 1 AnimalFeed)
+    cat.ranching_lands.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingLand {
+            id: "MelvorBase:Land1".to_string(),
+            display_name: "Land 1".to_string(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.ranching_enclosures.insert(
+        "MelvorBase:SheepPen".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:SheepPen".to_string(),
+            display_name: "Sheep Pen".to_string(),
+            icon: String::new(),
+            animals: vec!["MelvorBase:WoolSheep".to_string()],
+            animal_limit: 1,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.ranching_animal_variants.insert(
+        "MelvorBase:SheepBase".to_string(),
+        RanchingAnimalVariant {
+            id: "MelvorBase:SheepBase".to_string(),
+            display_name: "Base Sheep".to_string(),
+            icon: String::new(),
+            requirements: Vec::new(),
+            self_bonuses: Vec::new(),
+            global_bonuses: None,
+        },
+    );
+    cat.ranching_animals.insert(
+        "MelvorBase:WoolSheep".to_string(),
+        RanchingAnimal {
+            id: "MelvorBase:WoolSheep".to_string(),
+            display_name: "Wool Sheep".to_string(),
+            display_name_plural: None,
+            icon: String::new(),
+            base_experience: 80.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 0.0,
+            lifespan_interval: 86_400_000.0 * 100.0,
+            product_interval: 7_200_000.0, // 2h (> 1h feed tick so AnimalFeed is consumed!)
+            base_variant: Some("MelvorBase:SheepBase".to_string()),
+            variants: Vec::new(),
+            products: vec![
+                ItemQty {
+                    item_id: "MelvorBase:Wool".to_string(),
+                    quantity: 2,
+                },
+                ItemQty {
+                    item_id: "MelvorBase:Sheepskin".to_string(),
+                    quantity: 2,
+                },
+            ],
+            eats: vec![ItemQty {
+                item_id: "MelvorBase:AnimalFeed".to_string(),
+                quantity: 1,
+            }],
+            treats: Vec::new(),
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Two Crafting branches both requiring 2 SharedHerb, merged at HerbalCloak (+ 2 Wool from Ranching)
+    for (rid, prod_id) in [
+        ("MelvorBase:MakeHerbalThread", "MelvorBase:HerbalThread"),
+        ("MelvorBase:MakeHerbalDye", "MelvorBase:HerbalDye"),
+    ] {
+        cat.artisan_recipes.insert(
+            rid.to_string(),
+            ArtisanRecipe {
+                id: rid.to_string(),
+                skill_id: "MelvorBase:Crafting".to_string(),
+                display_name: rid.to_string(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "MelvorBase:SharedHerb".to_string(),
+                        quantity: 2,
+                    }],
+                    currencies: Vec::new(),
+                },
+                products: vec![ChanceItemQty {
+                    item_id: prod_id.to_string(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+    cat.artisan_recipes.insert(
+        "MelvorBase:MakeHerbalCloak".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeHerbalCloak".to_string(),
+            skill_id: "MelvorBase:Crafting".to_string(),
+            display_name: "Herbal Cloak".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 25.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![
+                    ItemQty {
+                        item_id: "MelvorBase:HerbalThread".to_string(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:HerbalDye".to_string(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:Wool".to_string(),
+                        quantity: 2,
+                    },
+                ],
+                currencies: Vec::new(),
+            },
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:HerbalCloak".to_string(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+
+    let catalog = Arc::new(cat);
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Ranching", 50);
+    profile.set_skill_level("MelvorBase:Crafting", 50);
+    profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:HerbPlot1".to_string());
+    profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:HerbPlot2".to_string());
+    for pid in ["MelvorBase:HerbPlot1", "MelvorBase:HerbPlot2"] {
+        profile.farming.plot_assignments.insert(
+            pid.to_string(),
+            FarmingPlotAssignment {
+                recipe_id: None,
+                providing_bonuses: false,
+                compost_item_id: None,
+                auto_plant: true,
+                auto_harvest: true,
+                auto_compost: false,
+                auto_water: false,
+            },
+        );
+    }
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    profile.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:SheepPen".to_string(),
+            active_upgrades: Default::default(),
+            animals: Vec::new(),
+            auto_buy_animals: Default::default(),
+        },
+    );
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:HerbalCloak".to_string(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(1);
+    req.stage1_trials = 8;
+    req.stage2_trials = 8;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &token, |_| {})
+        .expect("multi-passive Farming + Ranching chain succeeds");
+
+    // Reference direct passive batch simulation for exact expected Farming + Ranching totals
+    let ref_demands = vec![
+        PassiveDemand::farming("MelvorBase:GrowSharedHerb", 2),
+        PassiveDemand::farming("MelvorBase:GrowSharedHerb", 2),
+        PassiveDemand::ranching(
+            "MelvorBase:WoolSheep",
+            Some("MelvorBase:Wool".to_string()),
+            2,
+        ),
+    ];
+    let ref_plan = partition_passive_slots(
+        &catalog,
+        &req.profile,
+        &ref_demands,
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut ref_rng = Xoshiro256PlusPlus::seed_from_u64(0x1234_5678);
+    let ref_out = simulate_passive_trial(&catalog, &req.profile, &ref_plan, &mut ref_rng);
+    let expected_farm_xp = ref_out
+        .xp_by_skill
+        .get("MelvorBase:Farming")
+        .copied()
+        .unwrap_or(0.0);
+    let expected_ranch_xp = ref_out
+        .xp_by_skill
+        .get("MelvorBase:Ranching")
+        .copied()
+        .unwrap_or(0.0);
+    let expected_sheepskin = ref_out
+        .byproducts
+        .get("MelvorBase:Sheepskin")
+        .copied()
+        .unwrap_or(0) as f64;
+    let expected_seeds = ref_out
+        .ingredients_consumed
+        .get("MelvorBase:HerbSeed")
+        .copied()
+        .unwrap_or(0) as f64;
+    let expected_feed = ref_out
+        .ingredients_consumed
+        .get("MelvorBase:AnimalFeed")
+        .copied()
+        .unwrap_or(0) as f64;
+
+    // 1. Exact Farming XP and Ranching XP matching the batch (ZERO 50% loss when mixed!)
+    let farm_xp = rep
+        .xp_by_skill
+        .get("MelvorBase:Farming")
+        .copied()
+        .unwrap_or(0.0);
+    let ranch_xp = rep
+        .xp_by_skill
+        .get("MelvorBase:Ranching")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        approx_eq(farm_xp, expected_farm_xp, 1e-6),
+        "expected exact {expected_farm_xp} Farming XP across 2 shared-herb allocations, got {farm_xp}"
+    );
+    assert!(
+        approx_eq(ranch_xp, expected_ranch_xp, 1e-6),
+        "expected exact {expected_ranch_xp} Ranching XP alongside Farming allocations, got {ranch_xp}"
+    );
+
+    // 2. Single-counted Sheepskin byproduct (NOT 3x!) and ZERO phantom SharedHerb surplus!
+    let sheepskin = rep
+        .net_surplus_byproducts
+        .get("MelvorBase:Sheepskin")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        expected_sheepskin > 0.0 && approx_eq(sheepskin, expected_sheepskin, 1e-6),
+        "expected exact {expected_sheepskin} Sheepskin byproduct (single-counted), got {sheepskin}"
+    );
+    let phantom_herb = rep
+        .net_surplus_byproducts
+        .get("MelvorBase:SharedHerb")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        approx_eq(phantom_herb, 0.0, 1e-6),
+        "expected ZERO phantom SharedHerb surplus, got {phantom_herb}"
+    );
+    assert!(
+        approx_eq(rep.byproduct_gp, expected_sheepskin * 20.0, 1e-6),
+        "expected exact {} GP byproduct valuation ({expected_sheepskin} Sheepskin), got {}",
+        expected_sheepskin * 20.0,
+        rep.byproduct_gp
+    );
+
+    // 3. Non-duplicated upstream HerbSeed & AnimalFeed orders across all allocations!
+    fn sum_demanded(node: &NodeReport, item_id: &str) -> f64 {
+        let own = if node.item_id == item_id {
+            node.qty_demanded
+        } else {
+            0.0
+        };
+        own + node
+            .children
+            .iter()
+            .map(|c| sum_demanded(c, item_id))
+            .sum::<f64>()
+    }
+    let total_seeds = sum_demanded(&rep.root, "MelvorBase:HerbSeed");
+    assert!(
+        approx_eq(total_seeds, expected_seeds, 1e-6),
+        "expected exact {expected_seeds} total HerbSeed ordered across shared-crop branches, got {total_seeds}"
+    );
+    let total_feed = sum_demanded(&rep.root, "MelvorBase:AnimalFeed");
+    assert!(
+        expected_feed > 0.0 && approx_eq(total_feed, expected_feed, 1e-6),
+        "expected exact {expected_feed} non-duplicated AnimalFeed order, got {total_feed}"
+    );
+}
+
+#[test]
+fn test_review4_no_food_double_counting_in_chain_and_auto_equip() {
+    let mut cat = build_supply_chain_catalog();
+    // Food worth 50 GP, farmed deterministically in 2s via MineFood
+    let mut bread = make_item("MelvorBase:Bread", "Bread", 50);
+    bread.capabilities.food = Some(FoodCapability {
+        base_healing: 25,
+        bonuses: None,
+    });
+    cat.items.insert(bread.id.clone(), bread);
+    cat.items.insert(
+        "MelvorBase:StolenCoinPouch".to_string(),
+        make_item("MelvorBase:StolenCoinPouch", "Stolen Pouch", 100),
+    );
+    cat.mining_recipes.insert(
+        "MelvorBase:FarmBread".to_string(),
+        MiningRecipe {
+            id: "MelvorBase:FarmBread".to_string(),
+            display_name: "Bake Bread".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 2_000.0,
+            base_product_chance: 1.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Bread".to_string(),
+                quantity: 1,
+            },
+            random_products_per_hit: Vec::new(),
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.thieving_locations.insert(
+        "MelvorBase:MarketSquare".to_string(),
+        ThievingLocation {
+            id: "MelvorBase:MarketSquare".to_string(),
+            display_name: "Market Square".to_string(),
+            icon: String::new(),
+            available_distractions: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.thieving_recipes.insert(
+        "MelvorBase:PickpocketGuard".to_string(),
+        ThievingRecipe {
+            id: "MelvorBase:PickpocketGuard".to_string(),
+            display_name: "Guard".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:MarketSquare".to_string(),
+            recipe_type: None,
+            base_experience: 30.0,
+            base_interval: 2_000.0,
+            stages: 2,
+            damage: 30, // Triggers Auto-Eat without one-shotting 100 HP player!
+            perception: 120.0,
+            base_currency_loot_chance: 0.0,
+            currency_reward: None,
+            base_common_loot_chance: 0.0,
+            common_drop_table: Vec::new(),
+            base_rare_loot_chance: 0.0,
+            rare_drop_table: Vec::new(),
+            completion_drop_table: vec![WeightedItemDrop {
+                item_id: "MelvorBase:StolenCoinPouch".to_string(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 100.0,
+            }],
+            heist_bonuses: Vec::new(),
+            requirements: Vec::new(),
+            access_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let catalog = Arc::new(cat);
+
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Hitpoints", 20); // 200 HP -> Auto-Eat threshold 50 HP
+    profile.set_skill_level("MelvorBase:Thieving", 30);
+
+    // Part A: SelfSustain food in chain.rs must demand exact 1x food_consumed (NOT 2x!)
+    let ss_lo = SkillLoadout {
+        food: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:Bread".to_string(),
+            depletion_mode: DepletionMode::SelfSustain,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Thieving".to_string(), ss_lo);
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+    let mut req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::SkillAction(SkillActionTarget::Thieving {
+            recipe_id: "MelvorBase:PickpocketGuard".to_string(),
+        }),
+    );
+    req.mode = CalcMode::TargetQuantity(40);
+    req.stage1_trials = 16;
+    req.stage2_trials = 16;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &token, |_| {})
+        .expect("Thieving SelfSustain chain succeeds");
+    let parent_food_consumed = rep
+        .root
+        .consumables
+        .iter()
+        .find(|c| c.item_id == "MelvorBase:Bread")
+        .map_or(0.0, |c| c.total_consumed);
+    assert!(parent_food_consumed > 0.0, "Thieving should consume food");
+    let bread_child = find_node(&rep.root, "MelvorBase:Bread").expect("SelfSustain Bread child");
+    assert!(
+        approx_eq(bread_child.qty_demanded, parent_food_consumed, 1e-6),
+        "SelfSustain food child demanded {} must equal 1x parent food_consumed {} (not 2x!)",
+        bread_child.qty_demanded,
+        parent_food_consumed
+    );
+    assert!(approx_eq(rep.gp_non_self_farmed_consumables, 0.0, 1e-6));
+
+    // Part B: optimizer.rs Auto-Equip MaxNetGpPerHr on Thieving deducts exact 1x food GP cost!
+    let mut inf_profile = profile;
+    let inf_lo = SkillLoadout {
+        food: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:Bread".to_string(),
+            depletion_mode: DepletionMode::Infinite,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    inf_profile
+        .skill_loadouts
+        .insert("MelvorBase:Thieving".to_string(), inf_lo.clone());
+
+    let thiev_target = SkillActionTarget::Thieving {
+        recipe_id: "MelvorBase:PickpocketGuard".to_string(),
+    };
+    let ae = runner.auto_equip_best_owned(
+        &inf_profile,
+        &AutoEquipTarget::SkillAction(thiev_target.clone()),
+        AutoEquipGoal::MaxNetGpPerHr,
+        false,
+    );
+
+    // Independently compute expected 1x-food vs 2x-food GP/hr using optimizer's exact 4 seeds & 0.5h window
+    let cfg = SkillSimConfig {
+        stop_condition: StopCondition::DurationHours(0.5),
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        max_duration_hours: 1.0,
+        enforce_ingredient_stock: false,
+        stop_on_death: true,
+        time_weather: Some(inf_profile.time_weather.clone()),
+        ..SkillSimConfig::default()
+    };
+    let mut gp_1x_sum = 0.0;
+    let mut gp_2x_sum = 0.0;
+    let mut food_seen = 0u64;
+    for t in 0..4usize {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(
+            0xAE01_2026_0001u64.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        );
+        let res = simulate_skill_trial(
+            &catalog,
+            &inf_profile,
+            &inf_lo,
+            &thiev_target,
+            &cfg,
+            &mut rng,
+        );
+        food_seen += res.food_consumed;
+        let h = res.elapsed_hours.max(1e-6);
+        let prod_gp: f64 = res
+            .items_produced
+            .get("MelvorBase:StolenCoinPouch")
+            .copied()
+            .unwrap_or(0) as f64
+            * 100.0;
+        let food_gp = res.food_consumed as f64 * 50.0;
+        gp_1x_sum += (prod_gp - food_gp) / h;
+        gp_2x_sum += (prod_gp - 2.0 * food_gp) / h;
+    }
+    assert!(food_seen > 0);
+    let expected_1x = gp_1x_sum / 4.0;
+    let wrong_2x = gp_2x_sum / 4.0;
+    assert!(
+        approx_eq(ae.recommended_net_gp_per_hr, expected_1x, 1e-4),
+        "Auto-Equip net_gp_per_hr ({}) must match 1x food GP deduction ({}), not 2x ({})",
+        ae.recommended_net_gp_per_hr,
+        expected_1x,
+        wrong_2x
+    );
+}
+
+#[test]
+fn test_review5_passive_displacement_preserves_automation_and_honors_false_override() {
+    let mut cat = build_supply_chain_catalog();
+    cat.skills.insert(
+        "MelvorBase:Ranching".to_string(),
+        make_skill("MelvorBase:Ranching", "Ranching", false),
+    );
+    cat.items.insert(
+        "MelvorBase:BonusFlower".to_string(),
+        make_item("MelvorBase:BonusFlower", "Bonus Flower", 10),
+    );
+    cat.items.insert(
+        "MelvorBase:Wool".to_string(),
+        make_item("MelvorBase:Wool", "Wool", 10),
+    );
+    cat.items.insert(
+        "MelvorBase:DisplacedBundle".to_string(),
+        make_item("MelvorBase:DisplacedBundle", "Displaced Bundle", 200),
+    );
+
+    // Growing flower in HerbPlot1 grants +50% Mining XP when grown
+    cat.farming_recipes.insert(
+        "MelvorBase:BonusFlower".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:BonusFlower".to_string(),
+            display_name: "Bonus Flower".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:HerbPatch".to_string(),
+            base_experience: 10.0,
+            base_interval: 3_600_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:BonusFlower".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: -10.0,
+            pest_value_adjuster: -10.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Experience",
+                    "PercentXPGained",
+                    0.50,
+                    Some(json!({
+                        "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" }
+                    })),
+                )],
+                combat_effect: Vec::new(),
+            }),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    // FarmHerb: 1h growth, 1 herb, 0 seeds/disease
+    let herb_rec = cat.farming_recipes.get_mut("MelvorBase:GrowHerb").unwrap();
+    herb_rec.base_interval = 3_600_000.0;
+    herb_rec.product = ItemQty {
+        item_id: "MelvorBase:FarmHerb".to_string(),
+        quantity: 1,
+    };
+    herb_rec.ingredients = CostBundle::default();
+    herb_rec.disease_value_adjuster = -10.0;
+    herb_rec.pest_value_adjuster = -10.0;
+
+    // Ranching enclosure with a variant granting another +50% Mining XP
+    cat.ranching_lands.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingLand {
+            id: "MelvorBase:Land1".to_string(),
+            display_name: "Land 1".to_string(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.ranching_enclosures.insert(
+        "MelvorBase:SheepPen".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:SheepPen".to_string(),
+            display_name: "Sheep Pen".to_string(),
+            icon: String::new(),
+            animals: vec!["MelvorBase:WoolSheep".to_string()],
+            animal_limit: 1,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.ranching_animal_variants.insert(
+        "MelvorBase:GoldenSheep".to_string(),
+        RanchingAnimalVariant {
+            id: "MelvorBase:GoldenSheep".to_string(),
+            display_name: "Golden Sheep".to_string(),
+            icon: String::new(),
+            requirements: Vec::new(),
+            self_bonuses: Vec::new(),
+            global_bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Experience",
+                    "PercentXPGained",
+                    0.50,
+                    Some(json!({
+                        "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" }
+                    })),
+                )],
+                combat_effect: Vec::new(),
+            }),
+        },
+    );
+    cat.ranching_animals.insert(
+        "MelvorBase:WoolSheep".to_string(),
+        RanchingAnimal {
+            id: "MelvorBase:WoolSheep".to_string(),
+            display_name: "Wool Sheep".to_string(),
+            display_name_plural: None,
+            icon: String::new(),
+            base_experience: 40.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 0.0,
+            lifespan_interval: 86_400_000.0 * 100.0,
+            product_interval: 3_600_000.0,
+            base_variant: Some("MelvorBase:GoldenSheep".to_string()),
+            variants: vec![RanchingVariantRef {
+                variant_id: "MelvorBase:GoldenSheep".to_string(),
+                weight: 1.0,
+            }],
+            products: vec![ItemQty {
+                item_id: "MelvorBase:Wool".to_string(),
+                quantity: 1,
+            }],
+            eats: Vec::new(),
+            treats: Vec::new(),
+            requires_pets: false,
+            pack_satisfaction_bonuses: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Bundle needing 1 CopperOre (active Mining) + 1 FarmHerb (Farming) + 1 Wool (Ranching)
+    cat.artisan_recipes.insert(
+        "MelvorBase:MakeBundle".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeBundle".to_string(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: "Displaced Bundle".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![
+                    ItemQty {
+                        item_id: "MelvorBase:CopperOre".to_string(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:FarmHerb".to_string(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "MelvorBase:Wool".to_string(),
+                        quantity: 1,
+                    },
+                ],
+                currencies: Vec::new(),
+            },
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:DisplacedBundle".to_string(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let catalog = Arc::new(cat);
+
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Ranching", 50);
+    profile.farming.displace_global_buffs = true;
+    profile.ranching.displace_global_buffs = true;
+    // Automated HerbPlot1 currently growing BonusFlower!
+    profile.farming.plot_assignments.insert(
+        "MelvorBase:HerbPlot1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: Some("MelvorBase:BonusFlower".to_string()),
+            providing_bonuses: true,
+            compost_item_id: None,
+            auto_plant: true,
+            auto_harvest: true,
+            auto_compost: false,
+            auto_water: false,
+        },
+    );
+    // Land1 enclosure currently holding GoldenSheep!
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    profile.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:SheepPen".to_string(),
+            active_upgrades: Default::default(),
+            animals: vec![RanchingAnimalSlot {
+                animal_id: "MelvorBase:WoolSheep".to_string(),
+                variant_id: Some("MelvorBase:GoldenSheep".to_string()),
+                count: 1,
+            }],
+            auto_buy_animals: Default::default(),
+        },
+    );
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // Run 1: displace_global_buffs = true (from profile) under 12h check-in schedule.
+    // Plot automation MUST remain intact (passive_wall_hours == 1.0h, NOT padded to 12.0h!)
+    // AND active Mining XP loses both +50% buffs (base 20 XP/ore, NOT 40 XP/ore!).
+    let mut req_disp = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Item {
+            item_id: "MelvorBase:DisplacedBundle".to_string(),
+        },
+    );
+    req_disp.mode = CalcMode::TargetQuantity(1);
+    req_disp.afk_schedule = Some(AfkSchedule::SingleWindow {
+        hours: 12.0,
+        offline_cap_hours: None,
+    });
+    req_disp.stage1_trials = 8;
+    req_disp.stage2_trials = 8;
+
+    let rep_disp = runner
+        .run_chain_two_stage(&req_disp, &token, |_| {})
+        .expect("displaced passive chain succeeds");
+    assert!(
+        rep_disp
+            .displaced_farming_plots
+            .contains("MelvorBase:HerbPlot1")
+    );
+    assert!(
+        rep_disp
+            .displaced_ranching_lands
+            .contains("MelvorBase:Land1")
+    );
+    let herb_node = find_node(&rep_disp.root, "MelvorBase:FarmHerb").expect("FarmHerb node");
+    assert!(
+        approx_eq(herb_node.passive_wall_hours, 1.0, 0.05),
+        "displacing HerbPlot1 must preserve auto_plant/auto_harvest (1.0h, not 12h manual lag), got {}",
+        herb_node.passive_wall_hours
+    );
+    let wool_node = find_node(&rep_disp.root, "MelvorBase:Wool").expect("Wool node");
+    assert!(
+        wool_node.passive_slots_allocated >= 1 && approx_eq(wool_node.qty_produced, 1.0, 1e-6),
+        "displacing Land1 must preserve SheepPen enclosure so WoolSheep still produces Wool"
+    );
+    let mining_xp_disp = rep_disp
+        .xp_by_skill
+        .get("MelvorBase:Mining")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        approx_eq(mining_xp_disp, 20.0, 1e-6),
+        "displaced active Mining XP should be unbuffed 20.0, got {mining_xp_disp}"
+    );
+
+    // Run 2: Explicitly override `req.displace_global_buffs = Some(false)` even while
+    // `profile.{farming,ranching}.displace_global_buffs == true` -> buffs MUST remain active!
+    let mut req_keep = req_disp;
+    req_keep.displace_global_buffs = Some(false);
+    let rep_keep = runner
+        .run_chain_two_stage(&req_keep, &token, |_| {})
+        .expect("non-displaced override succeeds");
+    assert!(rep_keep.displaced_farming_plots.is_empty());
+    assert!(rep_keep.displaced_ranching_lands.is_empty());
+    let mining_xp_keep = rep_keep
+        .xp_by_skill
+        .get("MelvorBase:Mining")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        mining_xp_keep > mining_xp_disp + 15.0,
+        "req.displace_global_buffs = Some(false) must keep global buffs active (got {mining_xp_keep} vs {mining_xp_disp})"
+    );
+}
+
+#[test]
+fn test_review6_shared_stock_pre_exec_keeps_self_sustain_and_respects_yield() {
+    let mut cat = build_supply_chain_catalog();
+    cat.currencies.insert(
+        "MelvorBase:CraftToken".to_string(),
+        Currency {
+            id: "MelvorBase:CraftToken".to_string(),
+            display_name: "Craft Token".to_string(),
+            display_name_short: "CT".to_string(),
+            icon: String::new(),
+            display_priority: 3,
+        },
+    );
+    let mut shared_pot = make_item("MelvorBase:SharedToolPot", "Shared Tool Potion", 10);
+    shared_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:SmithingPotionSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:ArtisanCreateRecipe".to_string(),
+            data: json!({}),
+        }],
+    });
+    cat.items.insert(shared_pot.id.clone(), shared_pot);
+
+    let mut self_pot = make_item("MelvorBase:SelfBuffPot", "Self Buff Potion", 8);
+    self_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:ExtraPotSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:ArtisanCreateRecipe".to_string(),
+            data: json!({}),
+        }],
+    });
+    cat.items.insert(self_pot.id.clone(), self_pot);
+    cat.toolbelt_slots.insert(
+        "MelvorBase:ExtraPotSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:ExtraPotSlot".to_string(),
+            display_name: "Extra Potion".to_string(),
+            skill_id: Some("MelvorBase:Smithing".to_string()),
+            fits_type: "MelvorBase:ExtraPotion".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    cat.items.insert(
+        "MelvorBase:ArrowBundle".to_string(),
+        make_item("MelvorBase:ArrowBundle", "Arrow Bundle", 5),
+    );
+    cat.items.insert(
+        "MelvorBase:RawShaft".to_string(),
+        make_item("MelvorBase:RawShaft", "Raw Shaft", 12),
+    );
+
+    // Upstream 1: RawShaft crafted in Smithing using `SharedToolPot` (Deplete!) -> triggers shares_finite_stock_with_descendant!
+    cat.artisan_recipes.insert(
+        "MelvorBase:MakeRawShaft".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeRawShaft".to_string(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: "Raw Shaft".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:RawShaft".to_string(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    // Upstream 2: SelfBuffPot gathered deterministically via Mining (1s)
+    cat.mining_recipes.insert(
+        "MelvorBase:FarmSelfBuffPot".to_string(),
+        MiningRecipe {
+            id: "MelvorBase:FarmSelfBuffPot".to_string(),
+            display_name: "Gather SelfBuffPot".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 5.0,
+            base_interval: 1_000.0,
+            base_product_chance: 1.0,
+            product: ItemQty {
+                item_id: "MelvorBase:SelfBuffPot".to_string(),
+                quantity: 1,
+            },
+            random_products_per_hit: Vec::new(),
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    // Upstream 3: Non-GP currency CraftToken bought in Shop for 5 GP each
+    cat.shop_purchases.insert(
+        "MelvorBase:BuyCraftToken".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:BuyCraftToken".to_string(),
+            display_name: "Buy Craft Token".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: "MelvorBase:General".to_string(),
+            provides: ShopProvides {
+                items: Vec::new(),
+                currencies: vec![CurrencyQty {
+                    currency_id: "MelvorBase:CraftToken".to_string(),
+                    quantity: 1,
+                }],
+                bonuses: None,
+            },
+            costs: CostBundle {
+                items: Vec::new(),
+                currencies: vec![gp(5)],
+            },
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Downstream root: ArrowBundle produces **10 per craft** from 1 RawShaft + 1 CraftToken,
+    // and uses Deplete SharedToolPot + SelfSustain SelfBuffPot!
+    cat.artisan_recipes.insert(
+        "MelvorBase:MakeArrowBundle".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:MakeArrowBundle".to_string(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: "Arrow Bundle".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 20.0,
+            base_interval: 1_000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:RawShaft".to_string(),
+                    quantity: 1,
+                }],
+                currencies: vec![CurrencyQty {
+                    currency_id: "MelvorBase:CraftToken".to_string(),
+                    quantity: 1,
+                }],
+            },
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:ArrowBundle".to_string(),
+                quantity: 10,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let catalog = Arc::new(cat);
+
+    let mut profile = default_test_profile();
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:SharedToolPot", 100);
+    let mut smith_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:SharedToolPot".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    smith_lo.extra_consumables.insert(
+        "MelvorBase:ExtraPotSlot".to_string(),
+        ConsumableSlotConfig {
+            item_id: "MelvorBase:SelfBuffPot".to_string(),
+            depletion_mode: DepletionMode::SelfSustain,
+            quantity_override: None,
+            enabled: true,
+        },
+    );
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Smithing".to_string(), smith_lo);
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:ArrowBundle".to_string(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(100); // 100 ArrowBundle => 10 crafts => 10 RawShaft, 10 CraftToken, 10 SelfBuffPot!
+    req.stage1_trials = 8;
+    req.stage2_trials = 8;
+
+    let rep = runner
+        .run_chain_two_stage(&req, &token, |_| {})
+        .expect("shared-stock pre-exec chain succeeds");
+
+    assert!(
+        rep.root
+            .shared_stock_items
+            .contains(&"MelvorBase:SharedToolPot".to_string()),
+        "root & descendant share Deplete SharedToolPot"
+    );
+    // 1. Pre-executed RawShaft MUST respect yield=10 (10 shafts, NOT 100!)
+    let shaft_node = find_node(&rep.root, "MelvorBase:RawShaft").expect("RawShaft node");
+    assert!(
+        approx_eq(shaft_node.qty_demanded, 10.0, 1e-6),
+        "expected 10 RawShaft (100 / yield 10), got {}",
+        shaft_node.qty_demanded
+    );
+    // 2. Non-GP currency child CraftToken MUST NOT be skipped (10 tokens = 50 GP)!
+    let token_node = find_node(&rep.root, "MelvorBase:CraftToken").expect("CraftToken child");
+    assert!(
+        approx_eq(token_node.qty_demanded, 10.0, 1e-6),
+        "non-GP currency child CraftToken must execute (expected 10), got {}",
+        token_node.qty_demanded
+    );
+    assert!(approx_eq(token_node.direct_gp_cost, 50.0, 1e-6));
+    // 3. SelfSustain consumable child SelfBuffPot MUST NOT be skipped!
+    let ss_node = find_node(&rep.root, "MelvorBase:SelfBuffPot").expect("SelfBuffPot child");
+    assert!(
+        ss_node.qty_demanded >= 10.0 && ss_node.active_hours > 0.0,
+        "SelfSustain child must execute even when parent pre-executes shared-stock ingredients (demanded={}, h={})",
+        ss_node.qty_demanded,
+        ss_node.active_hours
+    );
+}
+
+#[test]
+fn test_review7_afk_schedule_combat_consumables_mining_food_and_optional_potion_p90() {
+    // Subtest A: Mining with food + optional Deplete MiningPotion (stock=50, 2h block needs ~3600)
+    let mut cat = build_supply_chain_catalog();
+    let mut bread = make_item("MelvorBase:Bread", "Bread", 5);
+    bread.capabilities.food = Some(FoodCapability {
+        base_healing: 25,
+        bonuses: None,
+    });
+    cat.items.insert(bread.id.clone(), bread);
+
+    let mut mine_pot = make_item("MelvorBase:MiningPotion", "Mining Potion", 10);
+    mine_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:MiningPotionSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:Experience",
+                "PercentXPGained",
+                0.15,
+                None,
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:GlobalActionPerformed".to_string(),
+            data: json!({ "IsSubAction": false }),
+        }],
+    });
+    cat.items.insert(mine_pot.id.clone(), mine_pot);
+    cat.toolbelt_slots.insert(
+        "MelvorBase:MiningPotionSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:MiningPotionSlot".to_string(),
+            display_name: "Mining Potion".to_string(),
+            skill_id: Some("MelvorBase:Mining".to_string()),
+            fits_type: "MelvorBase:Potion".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let catalog = Arc::new(cat);
+
+    let mut profile = default_test_profile();
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:MiningPotion", 50);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:Bread", 10);
+    let mine_lo = SkillLoadout {
+        food: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:Bread".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: true,
+        }),
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:MiningPotion".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Mining".to_string(), mine_lo);
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+    let mine_req = ChainRequest::new(
+        profile,
+        ChainTarget::SkillAction(SkillActionTarget::Mining {
+            recipe_id: "MelvorBase:MineCopper".to_string(),
+        }),
+    );
+    let mine_sched = runner
+        .optimize_afk_schedule(
+            &mine_req,
+            &AfkSchedule::SingleWindow {
+                hours: 2.0,
+                offline_cap_hours: None,
+            },
+            &token,
+        )
+        .expect("Mining schedule optimization succeeds");
+
+    assert_eq!(mine_sched.blocks.len(), 1);
+    let blk = &mine_sched.blocks[0];
+    // Mining is a non-damage skill -> MUST NOT be marked input-bounded merely because food is set!
+    assert!(
+        !blk.is_input_bounded,
+        "Mining must NOT be marked is_input_bounded just because loadout.food is configured"
+    );
+    // Mining continues unbuffed after 50 potions exhaust, reaching full 2.0h DurationReached...
+    assert!(approx_eq(blk.active_hours_used, 2.0, 0.05));
+    // ...yet Pass B MUST STILL run and report true ~3600 P90 potion requirement & shortfall!
+    let pot_req = blk
+        .stock_requirements
+        .iter()
+        .find(|r| r.item_id == "MelvorBase:MiningPotion")
+        .expect("MiningPotion P90 requirement present");
+    assert!(
+        pot_req.p90_needed > 1_000.0 && pot_req.has_p90_shortfall && pot_req.p90_shortfall > 950.0,
+        "optional Deplete potion exhausting mid-block must still report full-block P90 shortfall (got p90={}, shortfall={})",
+        pot_req.p90_needed,
+        pot_req.p90_shortfall
+    );
+    assert!(
+        !mine_sched.p90_shortfall_warnings.is_empty(),
+        "expected P90 shortfall warning for exhausted optional MiningPotion"
+    );
+
+    // Subtest B: Combat Mage with finite Deplete runes + DamagePotion
+    let mut ccat = build_combat_auto_equip_catalog();
+    ccat.skills.insert(
+        "MelvorBase:Magic".to_string(),
+        make_skill("MelvorBase:Magic", "Magic", true),
+    );
+    ccat.combat_styles.insert(
+        "MelvorBase:Magic".to_string(),
+        CombatStyle {
+            id: "MelvorBase:Magic".to_string(),
+            display_name: "Magic".to_string(),
+            icon: String::new(),
+            max_hitpoints_level: "MelvorBase:Hitpoints".to_string(),
+            max_ward_stat: "MelvorBase:MaximumWard".to_string(),
+            armour_stat: "MelvorBase:Armour".to_string(),
+            lifesteal_stat: "MelvorBase:Lifesteal".to_string(),
+            attack_interval_stat: "MelvorBase:AttackInterval".to_string(),
+            accuracy_rating_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Magic".to_string(),
+                ratio: 1.0,
+            }],
+            evasion_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Defence".to_string(),
+                ratio: 1.0,
+            }],
+            max_hit_formula: Some(TypedData {
+                kind: "MelvorBase:MagicDamageBonus".to_string(),
+                data: json!({
+                    "DamageBonusStat": "MelvorBase:MagicDamageBonus",
+                    "SpellMaxHitStat": "MelvorBase:SpellMaxHit"
+                }),
+            }),
+            combat_level_ratios: vec![LevelRatio {
+                level_id: "MelvorBase:Magic".to_string(),
+                ratio: 0.65,
+            }],
+            uses_spells: true,
+        },
+    );
+    ccat.attack_stances.insert(
+        "MelvorBase:Offensive".to_string(),
+        AttackStance {
+            id: "MelvorBase:Offensive".to_string(),
+            display_name: "Offensive".to_string(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Magic".to_string(),
+            accuracy_stat: "MelvorBase:OffensiveAttackBonus".to_string(),
+            evasion_stat: "MelvorBase:SlashDefenceBonus".to_string(),
+            experience_gain: vec![DamageExperienceGain {
+                skill_id: "MelvorBase:Magic".to_string(),
+                experience_per_damage: 0.4,
+            }],
+            bonuses: None,
+        },
+    );
+    ccat.weapon_types.insert(
+        "MelvorBase:Staff".to_string(),
+        WeaponType {
+            id: "MelvorBase:Staff".to_string(),
+            display_name: "Staff".to_string(),
+            stances: vec!["MelvorBase:Offensive".to_string()],
+        },
+    );
+    for (id, is_pct) in [
+        ("MelvorBase:OffensiveAttackBonus", false),
+        ("MelvorBase:MagicDamageBonus", true),
+        ("MelvorBase:SpellMaxHit", false),
+    ] {
+        ccat.combat_stats.insert(
+            id.to_string(),
+            CombatStatDef {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                display_name_short: None,
+                icon: String::new(),
+                is_percent: is_pct,
+                allow_negative: true,
+                display_priority: 0,
+                category: None,
+            },
+        );
+    }
+    ccat.elements.insert(
+        "MelvorBase:Air".to_string(),
+        NamedIconEntry {
+            id: "MelvorBase:Air".to_string(),
+            display_name: "Air".to_string(),
+            icon: String::new(),
+        },
+    );
+    ccat.items.insert(
+        "MelvorBase:AirRune".to_string(),
+        make_item("MelvorBase:AirRune", "Air Rune", 4),
+    );
+    let mut staff = make_item("MelvorBase:MageStaff", "Mage Staff", 100);
+    staff.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: Vec::new(),
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([
+                ("MelvorBase:AttackInterval".to_string(), 2_000.0),
+                ("MelvorBase:OffensiveAttackBonus".to_string(), 60.0),
+                ("MelvorBase:MagicDamageBonus".to_string(), 0.25),
+            ]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 80.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    staff.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Staff".to_string(),
+        damage_type: "MelvorBase:Normal".to_string(),
+        elements: vec!["MelvorBase:Air".to_string()],
+        required_ammo_type: None,
+    });
+    ccat.items.insert(staff.id.clone(), staff);
+    ccat.magic_spells.insert(
+        "MelvorBase:AirBolt".to_string(),
+        MagicSpell {
+            id: "MelvorBase:AirBolt".to_string(),
+            display_name: "Air Bolt".to_string(),
+            icon: String::new(),
+            book: "MelvorBase:Standard".to_string(),
+            element: "MelvorBase:Air".to_string(),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:SpellMaxHit".to_string(), 50.0)]),
+                power_ratings: BTreeMap::new(),
+                protection_ratings: BTreeMap::new(),
+            },
+            rune_costs: vec![ItemQty {
+                item_id: "MelvorBase:AirRune".to_string(),
+                quantity: 2,
+            }],
+            unlock_requirements: Vec::new(),
+            attack_override: None,
+        },
+    );
+    // Weak safe mob so Mage never dies, only runs out of AirRunes
+    let weak_mob = Enemy {
+        id: "MelvorBase:WeakGoblin".to_string(),
+        display_name: "Weak Goblin".to_string(),
+        icon: String::new(),
+        levels: BTreeMap::from([
+            ("MelvorBase:Hitpoints".to_string(), 20),
+            ("MelvorBase:Attack".to_string(), 5),
+            ("MelvorBase:Strength".to_string(), 5),
+            ("MelvorBase:Defence".to_string(), 5),
+        ]),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([
+                ("MelvorBase:AttackInterval".to_string(), 3_000.0),
+                ("MelvorBase:MeleeStrengthBonus".to_string(), 5.0),
+            ]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+            protection_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+        },
+        damage_type: Some("MelvorBase:Normal".to_string()),
+        element: Some("MelvorBase:Neutral".to_string()),
+        stances: vec![EnemyStanceWeight {
+            stance_id: "MelvorBase:Slash".to_string(),
+            weight: 100.0,
+        }],
+        drops: DropPool::default(),
+        attacks: vec![AttackChance {
+            attack_id: "MelvorBase:NormalAttack".to_string(),
+            chance: 1.0,
+        }],
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    ccat.enemies.insert(weak_mob.id.clone(), weak_mob);
+    ccat.acquisition_index = AcquisitionIndex::build(&ccat);
+    let ccat = Arc::new(ccat);
+
+    let mut cprof = default_test_profile();
+    cprof.set_skill_level("MelvorBase:Magic", 40);
+    cprof.set_skill_level("MelvorBase:Hitpoints", 40);
+    // Only 200 AirRunes (100 casts ~ 3-5 min) + 20 DamagePotions for a 2h block!
+    cprof
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:AirRune", 200);
+    cprof
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:DamagePotion", 20);
+    let mut mage_lo = SkillLoadout::default();
+    mage_lo.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:MageStaff".to_string(),
+    );
+    mage_lo.attack_stance = Some("MelvorBase:Offensive".to_string());
+    mage_lo.magic_spell = Some("MelvorBase:AirBolt".to_string());
+    mage_lo.rune_depletion_mode = DepletionMode::Deplete;
+    mage_lo.potion = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:DamagePotion".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: None,
+        enabled: true,
+    });
+    cprof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), mage_lo);
+
+    let crunner = SimRunner::new(Arc::clone(&ccat), cprof.clone());
+    let combat_req = ChainRequest::new(
+        cprof,
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:WeakGoblin".to_string())),
+    );
+    let combat_sched = crunner
+        .optimize_afk_schedule(
+            &combat_req,
+            &AfkSchedule::SingleWindow {
+                hours: 2.0,
+                offline_cap_hours: None,
+            },
+            &token,
+        )
+        .expect("Combat Mage schedule succeeds");
+
+    let cblk = &combat_sched.blocks[0];
+    assert!(
+        cblk.is_input_bounded,
+        "Combat Mage with magic_spell + rune_depletion_mode=Deplete MUST be marked is_input_bounded"
+    );
+    assert!(
+        cblk.idle_waste_hours > 1.0,
+        "Combat Mage with only 200 AirRunes must stall mid-block (got idle_waste={})",
+        cblk.idle_waste_hours
+    );
+    assert!(
+        cblk.stock_requirements
+            .iter()
+            .any(|r| r.item_id == "MelvorBase:AirRune" && r.has_p90_shortfall),
+        "AirRune shortfall must be flagged"
+    );
+    assert!(
+        cblk.stock_requirements
+            .iter()
+            .any(|r| r.item_id == "MelvorBase:DamagePotion" && r.has_p90_shortfall),
+        "DamagePotion shortfall must be flagged"
+    );
+}
+
+#[test]
+fn test_review8_preview_excludes_mining_global_bonus_and_combat_lab_dungeon_slayer() {
+    // Subtest A: preview_node_alternatives excludes MelvorBase:MiningGlobalBonus
+    let mut cat = build_supply_chain_catalog();
+    cat.items.insert(
+        "MelvorBase:MagicStone".to_string(),
+        make_item("MelvorBase:MagicStone", "Magic Stone", 15),
+    );
+    cat.mining_stone_items
+        .push("MelvorBase:MagicStone".to_string());
+    cat.shop_purchases.insert(
+        "MelvorBase:BuyMagicStone".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:BuyMagicStone".to_string(),
+            display_name: "Buy Magic Stone".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: "MelvorBase:General".to_string(),
+            provides: ShopProvides {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:MagicStone".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+                bonuses: None,
+            },
+            costs: CostBundle {
+                items: Vec::new(),
+                currencies: vec![gp(25)],
+            },
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    cat.acquisition_index = AcquisitionIndex::build(&cat);
+    let catalog = Arc::new(cat);
+    let profile = default_test_profile();
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    let mut stone_req = ChainRequest::new(
+        profile,
+        ChainTarget::Item {
+            item_id: "MelvorBase:MagicStone".to_string(),
+        },
+    );
+    stone_req.mode = CalcMode::TargetQuantity(5);
+    let alts = runner
+        .preview_node_alternatives(&stone_req, &["MelvorBase:MagicStone".to_string()], &token)
+        .expect("preview_node_alternatives succeeds");
+    assert!(
+        !alts.iter().any(|a| matches!(
+            &a.source_kind,
+            SourceKind::Gathering { recipe_id, .. } if recipe_id == "MelvorBase:MiningGlobalBonus"
+        )),
+        "MiningGlobalBonus must NEVER leak into preview_node_alternatives: {alts:?}"
+    );
+
+    // Subtest B + C: Dungeon Wave 2 lethal warning + SlayerMaster multi-trial per_enemy & final_stats
+    let mut ccat = build_combat_auto_equip_catalog();
+    ccat.skills.insert(
+        "MelvorBase:Slayer".to_string(),
+        make_skill("MelvorBase:Slayer", "Slayer", true),
+    );
+    // Safe enemy A & B (quick kills!)
+    for (eid, name) in [
+        ("MelvorBase:SafeSlimeA", "Safe Slime A"),
+        ("MelvorBase:SafeSlimeB", "Safe Slime B"),
+    ] {
+        ccat.enemies.insert(
+            eid.to_string(),
+            Enemy {
+                id: eid.to_string(),
+                display_name: name.to_string(),
+                icon: String::new(),
+                levels: BTreeMap::from([
+                    ("MelvorBase:Hitpoints".to_string(), 15),
+                    ("MelvorBase:Attack".to_string(), 5),
+                    ("MelvorBase:Strength".to_string(), 5),
+                    ("MelvorBase:Defence".to_string(), 5),
+                ]),
+                stats: CombatStatsBlock {
+                    stats: BTreeMap::from([
+                        ("MelvorBase:AttackInterval".to_string(), 3_000.0),
+                        ("MelvorBase:MeleeStrengthBonus".to_string(), 2.0),
+                    ]),
+                    power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+                    protection_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+                },
+                damage_type: Some("MelvorBase:Normal".to_string()),
+                element: Some("MelvorBase:Neutral".to_string()),
+                stances: vec![EnemyStanceWeight {
+                    stance_id: "MelvorBase:Slash".to_string(),
+                    weight: 100.0,
+                }],
+                drops: DropPool::default(),
+                attacks: vec![AttackChance {
+                    attack_id: "MelvorBase:NormalAttack".to_string(),
+                    chance: 1.0,
+                }],
+                passives: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+    }
+    // 2-wave Dungeon: Wave 1 = SafeSlimeA (safe), Wave 2 = HeavyBoss (lethal one-shot without defensive gear!)
+    ccat.dungeons.insert(
+        "MelvorBase:TwoWaveLair".to_string(),
+        Dungeon {
+            id: "MelvorBase:TwoWaveLair".to_string(),
+            display_name: "Two Wave Lair".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Dungeons".to_string(),
+            difficulty: None,
+            darkness: 0,
+            waves: vec![
+                DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "MelvorBase:SafeSlimeA".to_string(),
+                        weight: 100.0,
+                    }],
+                    count: 50, // Many safe slimes in Wave 1 so short trial may still be in Wave 1!
+                },
+                DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "MelvorBase:HeavyBoss".to_string(),
+                        weight: 100.0,
+                    }],
+                    count: 1,
+                },
+            ],
+            rewards: DropPool::default(),
+            passives: Vec::new(),
+            effect: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Slayer area with TWO equal enemies + SlayerMaster
+    ccat.combat_areas.insert(
+        "MelvorBase:SlayerCave".to_string(),
+        CombatArea {
+            id: "MelvorBase:SlayerCave".to_string(),
+            display_name: "Slayer Cave".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Slayer".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec![
+                "MelvorBase:SafeSlimeA".to_string(),
+                "MelvorBase:SafeSlimeB".to_string(),
+            ],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    ccat.slayer_masters.insert(
+        "MelvorBase:TestMaster".to_string(),
+        SlayerMaster {
+            id: "MelvorBase:TestMaster".to_string(),
+            display_name: "Test Master".to_string(),
+            icon: String::new(),
+            areas: vec!["MelvorBase:SlayerCave".to_string()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 25,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 10,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 100,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".to_string(),
+        },
+    );
+    ccat.acquisition_index = AcquisitionIndex::build(&ccat);
+    let ccat = Arc::new(ccat);
+
+    let mut cprof = default_test_profile();
+    cprof.set_skill_level("MelvorBase:Hitpoints", 50);
+    cprof.set_skill_level("MelvorBase:Attack", 50);
+    cprof.set_skill_level("MelvorBase:Strength", 50);
+    cprof.set_skill_level("MelvorBase:Defence", 50);
+    cprof.set_skill_level("MelvorBase:Slayer", 50);
+    let mut naked_sword_lo = SkillLoadout::default();
+    naked_sword_lo.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:SteelSword".to_string(),
+    );
+    naked_sword_lo.attack_stance = Some("MelvorBase:Slash".to_string());
+    naked_sword_lo.food = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:BasicFood".to_string(),
+        depletion_mode: DepletionMode::Infinite,
+        quantity_override: None,
+        enabled: true,
+    });
+    cprof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), naked_sword_lo.clone());
+
+    let crunner = SimRunner::new(Arc::clone(&ccat), cprof.clone());
+
+    // B: Dungeon lethal warning MUST check ALL waves (Wave 2 boss is lethal even when Wave 1 is safe!)
+    let dung_rep = crunner
+        .run_combat_lab(
+            &CombatLabRequest {
+                profile: cprof.clone(),
+                target: CombatTarget::Dungeon("MelvorBase:TwoWaveLair".to_string()),
+                loadout_override: Some(naked_sword_lo.clone()),
+                duration_hours: 0.05, // Short enough that Wave 1 isn't even finished yet!
+                trials: 8,
+                ..CombatLabRequest::default()
+            },
+            &token,
+        )
+        .expect("Dungeon Combat Lab succeeds");
+    assert_eq!(dung_rep.dungeon_waves.len(), 2);
+    assert!(
+        !dung_rep.dungeon_waves[0]
+            .encounter_summary
+            .lethal_oneshot_warning
+    );
+    assert!(
+        dung_rep.dungeon_waves[1]
+            .encounter_summary
+            .lethal_oneshot_warning
+    );
+    assert!(
+        dung_rep.lethal_oneshot_warning,
+        "Dungeon CombatLabReport.lethal_oneshot_warning must reflect Wave 2 lethality"
+    );
+
+    // C: SlayerMaster aggregates slayer_per_enemy across ALL trials AND populates final_stats!
+    let slayer_rep = crunner
+        .run_combat_lab(
+            &CombatLabRequest {
+                profile: cprof,
+                target: CombatTarget::SlayerMaster("MelvorBase:TestMaster".to_string()),
+                loadout_override: Some(naked_sword_lo),
+                duration_hours: 0.05, // ~1 short task per trial -> single trial only hits 1 enemy, 32 trials hit BOTH!
+                trials: 32,
+                ..CombatLabRequest::default()
+            },
+            &token,
+        )
+        .expect("SlayerMaster Combat Lab succeeds");
+    assert!(
+        slayer_rep
+            .slayer_per_enemy
+            .contains_key("MelvorBase:SafeSlimeA")
+            && slayer_rep
+                .slayer_per_enemy
+                .contains_key("MelvorBase:SafeSlimeB"),
+        "SlayerMaster Combat Lab must aggregate per_enemy across all trials (got {:?})",
+        slayer_rep.slayer_per_enemy.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        slayer_rep.final_stats.auto_eat_threshold.final_value > 0.0
+            || !slayer_rep.final_stats.global_stats.is_empty()
+            || !slayer_rep.final_stats.component_stats.is_empty(),
+        "SlayerMaster Combat Lab must populate final_stats (got {:?})",
+        slayer_rep.final_stats
+    );
+}
+
+#[test]
+fn test_review9_slayer_master_currency_node_honors_loadout_and_consumables() {
+    let mut ccat = build_combat_auto_equip_catalog();
+    ccat.skills.insert(
+        "MelvorBase:Ranged".to_string(),
+        make_skill("MelvorBase:Ranged", "Ranged", true),
+    );
+    ccat.skills.insert(
+        "MelvorBase:Slayer".to_string(),
+        make_skill("MelvorBase:Slayer", "Slayer", true),
+    );
+    ccat.skills.insert(
+        "MelvorBase:Prayer".to_string(),
+        make_skill("MelvorBase:Prayer", "Prayer", true),
+    );
+    ccat.combat_styles.insert(
+        "MelvorBase:Ranged".to_string(),
+        CombatStyle {
+            id: "MelvorBase:Ranged".to_string(),
+            display_name: "Ranged".to_string(),
+            icon: String::new(),
+            max_hitpoints_level: "MelvorBase:Hitpoints".to_string(),
+            max_ward_stat: "MelvorBase:MaximumWard".to_string(),
+            armour_stat: "MelvorBase:Armour".to_string(),
+            lifesteal_stat: "MelvorBase:Lifesteal".to_string(),
+            attack_interval_stat: "MelvorBase:AttackInterval".to_string(),
+            accuracy_rating_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Ranged".to_string(),
+                ratio: 1.0,
+            }],
+            evasion_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Defence".to_string(),
+                ratio: 1.0,
+            }],
+            max_hit_formula: Some(TypedData {
+                kind: "MelvorBase:StrengthBonus".to_string(),
+                data: json!({
+                    "StrengthBonusStat": "MelvorBase:RangedStrengthBonus",
+                    "Levels": [{ "Level": "MelvorBase:Ranged", "Ratio": 1.0 }]
+                }),
+            }),
+            combat_level_ratios: vec![LevelRatio {
+                level_id: "MelvorBase:Ranged".to_string(),
+                ratio: 0.65,
+            }],
+            uses_spells: false,
+        },
+    );
+    ccat.attack_stances.insert(
+        "MelvorBase:Accurate".to_string(),
+        AttackStance {
+            id: "MelvorBase:Accurate".to_string(),
+            display_name: "Accurate".to_string(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Ranged".to_string(),
+            accuracy_stat: "MelvorBase:AccurateAttackBonus".to_string(),
+            evasion_stat: "MelvorBase:SlashDefenceBonus".to_string(),
+            experience_gain: vec![DamageExperienceGain {
+                skill_id: "MelvorBase:Ranged".to_string(),
+                experience_per_damage: 0.4,
+            }],
+            bonuses: None,
+        },
+    );
+    ccat.weapon_types.insert(
+        "MelvorBase:Bow".to_string(),
+        WeaponType {
+            id: "MelvorBase:Bow".to_string(),
+            display_name: "Bow".to_string(),
+            stances: vec!["MelvorBase:Accurate".to_string()],
+        },
+    );
+    for id in [
+        "MelvorBase:AccurateAttackBonus",
+        "MelvorBase:RangedStrengthBonus",
+    ] {
+        ccat.combat_stats.insert(
+            id.to_string(),
+            CombatStatDef {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                display_name_short: None,
+                icon: String::new(),
+                is_percent: false,
+                allow_negative: true,
+                display_priority: 0,
+                category: None,
+            },
+        );
+    }
+    ccat.equipment_slots.insert(
+        "MelvorBase:Ammo".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:Ammo".to_string(),
+            display_name: "Ammo".to_string(),
+            fits_type: "MelvorBase:Ammo".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    ccat.prayer_slots.insert(
+        "MelvorBase:CombatPrayer".to_string(),
+        PrayerSlot {
+            id: "MelvorBase:CombatPrayer".to_string(),
+            fits_type: "MelvorBase:CombatPrayer".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    let mut bow = make_item("MelvorBase:TestBow", "Test Bow", 100);
+    bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: Vec::new(),
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([
+                ("MelvorBase:AttackInterval".to_string(), 2_000.0),
+                ("MelvorBase:AccurateAttackBonus".to_string(), 60.0),
+                ("MelvorBase:RangedStrengthBonus".to_string(), 30.0),
+            ]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 80.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".to_string(),
+        damage_type: "MelvorBase:Normal".to_string(),
+        elements: vec!["MelvorBase:Neutral".to_string()],
+        required_ammo_type: Some("MelvorBase:Arrows".to_string()),
+    });
+    ccat.items.insert(bow.id.clone(), bow);
+
+    let mut arrow = make_item("MelvorBase:IronArrow", "Iron Arrow", 6);
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".to_string(),
+        occupies_slots: Vec::new(),
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:RangedStrengthBonus".to_string(), 10.0)]),
+            power_ratings: BTreeMap::new(),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: Some("MelvorBase:Arrows".to_string()),
+        consumes_on: Vec::new(),
+    });
+    ccat.items.insert(arrow.id.clone(), arrow);
+
+    ccat.prayers.insert(
+        "MelvorBase:SharpEye".to_string(),
+        Prayer {
+            id: "MelvorBase:SharpEye".to_string(),
+            display_name: "Sharp Eye".to_string(),
+            icon: String::new(),
+            fits_in_slot: "MelvorBase:CombatPrayer".to_string(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Character",
+                    "PercentMaxHit",
+                    0.10,
+                    Some(char_ctx("Player")),
+                )],
+                combat_effect: Vec::new(),
+            }),
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".to_string(),
+                quantity: 2,
+            },
+            consumes_on: Some(TypedData {
+                kind: "MelvorBase:AttackTurn".to_string(),
+                data: json!({
+                    "Character": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                }),
+            }),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    // Slayer mob dropping fixed 100 GoldPieces per kill
+    ccat.enemies.insert(
+        "MelvorBase:GoldSlime".to_string(),
+        Enemy {
+            id: "MelvorBase:GoldSlime".to_string(),
+            display_name: "Gold Slime".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([
+                ("MelvorBase:Hitpoints".to_string(), 25),
+                ("MelvorBase:Attack".to_string(), 5),
+                ("MelvorBase:Strength".to_string(), 5),
+                ("MelvorBase:Defence".to_string(), 5),
+            ]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([
+                    ("MelvorBase:AttackInterval".to_string(), 3_000.0),
+                    ("MelvorBase:MeleeStrengthBonus".to_string(), 2.0),
+                ]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+                protection_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 5.0)]),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Slash".to_string(),
+                weight: 100.0,
+            }],
+            drops: DropPool {
+                fixed_items: Vec::new(),
+                item_tables: Vec::new(),
+                fixed_currencies: vec![CurrencyRange {
+                    currency_id: "MelvorBase:GoldPieces".to_string(),
+                    min_quantity: 100,
+                    max_quantity: 100,
+                }],
+            },
+            attacks: vec![AttackChance {
+                attack_id: "MelvorBase:NormalAttack".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    ccat.combat_areas.insert(
+        "MelvorBase:GoldCave".to_string(),
+        CombatArea {
+            id: "MelvorBase:GoldCave".to_string(),
+            display_name: "Gold Cave".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Slayer".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec!["MelvorBase:GoldSlime".to_string()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    ccat.slayer_masters.insert(
+        "MelvorBase:GoldMaster".to_string(),
+        SlayerMaster {
+            id: "MelvorBase:GoldMaster".to_string(),
+            display_name: "Gold Master".to_string(),
+            icon: String::new(),
+            areas: vec!["MelvorBase:GoldCave".to_string()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 10,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 5,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 50,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".to_string(),
+        },
+    );
+    ccat.acquisition_index = AcquisitionIndex::build(&ccat);
+    let ccat = Arc::new(ccat);
+
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    profile.set_skill_level("MelvorBase:Ranged", 50);
+    profile.set_skill_level("MelvorBase:Defence", 50);
+    profile.set_skill_level("MelvorBase:Slayer", 50);
+    profile.set_skill_level("MelvorBase:Prayer", 50);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:IronArrow", 10_000);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:DamagePotion", 10_000);
+    profile
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 10_000);
+    // Notice: profile's default Combat loadout is completely EMPTY (unarmed, no ammo/potion/prayer!)
+
+    // Supply a node-level loadout override equipping Bow + IronArrow + DamagePotion + SharpEye Prayer!
+    let mut override_lo = SkillLoadout::default();
+    override_lo.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    override_lo.equipment.insert(
+        "MelvorBase:Ammo".to_string(),
+        "MelvorBase:IronArrow".to_string(),
+    );
+    override_lo.attack_stance = Some("MelvorBase:Accurate".to_string());
+    override_lo.ammo = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:IronArrow".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: None,
+        enabled: true,
+    });
+    override_lo.potion = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:DamagePotion".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: None,
+        enabled: true,
+    });
+    override_lo.prayers.insert(
+        "MelvorBase:CombatPrayer".to_string(),
+        "MelvorBase:SharpEye".to_string(),
+    );
+    override_lo.prayer_depletion_mode = DepletionMode::Deplete;
+
+    let runner = SimRunner::new(Arc::clone(&ccat), profile.clone());
+    let token = SimJobToken::new();
+    let mut req = ChainRequest::new(
+        profile,
+        ChainTarget::Currency {
+            currency_id: "MelvorBase:SlayerCoins".to_string(),
+        },
+    );
+    req.mode = CalcMode::TargetQuantity(50);
+    req.stage1_trials = 8;
+    req.stage2_trials = 8;
+    req.node_overrides.insert(
+        "MelvorBase:SlayerCoins".to_string(),
+        ChainNodeOverride {
+            loadout: Some(override_lo),
+            ..ChainNodeOverride::default()
+        },
+    );
+
+    let rep = runner
+        .run_chain_two_stage(&req, &token, |_| {})
+        .expect("SlayerMaster currency chain with loadout override succeeds");
+
+    // 1. Overridden Ranged loadout was actually used -> Ranged XP > 0, IronArrow + DamagePotion + PrayerPoints recorded!
+    assert!(
+        rep.xp_by_skill
+            .get("MelvorBase:Ranged")
+            .copied()
+            .unwrap_or(0.0)
+            > 0.0,
+        "SlayerMaster currency node must use node loadout override (expected Ranged XP > 0, got {:?})",
+        rep.xp_by_skill
+    );
+    let cons_qty = |id: &str| {
+        rep.root
+            .consumables
+            .iter()
+            .find(|c| c.item_id == id)
+            .map_or(0.0, |c| c.total_consumed)
+    };
+    assert!(
+        cons_qty("MelvorBase:IronArrow") > 0.0,
+        "SlayerMaster currency node must record ammo_consumed"
+    );
+    assert!(
+        cons_qty("MelvorBase:DamagePotion") > 0.0,
+        "SlayerMaster currency node must record consumables_consumed (DamagePotion)"
+    );
+    assert!(
+        cons_qty("MelvorBase:PrayerPoints") > 0.0,
+        "SlayerMaster currency node must record prayer_points_consumed"
+    );
+    // 2. Non-self consumable GP cost reflects ammo + potion cost, and looted GP flows into byproduct_gp!
+    assert!(
+        rep.gp_non_self_farmed_consumables > 0.0,
+        "SlayerMaster currency node must account for ammo + potion GP cost"
+    );
+    assert!(
+        rep.byproduct_gp > 0.0,
+        "SlayerMaster currency node must record currency_looted GP into byproduct_gp (got {})",
+        rep.byproduct_gp
+    );
 }

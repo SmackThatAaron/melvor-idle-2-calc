@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::{
     ChainRequest, ChainTarget, ObjectiveMetric, ResolvedDagPlan, compute_distribution_summary,
-    is_gp_currency, item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan,
-    source_direct_costs, source_kind_to_combat_target, source_kind_to_passive_target,
-    source_kind_to_skill_target,
+    is_deplete_consumable_on_loadout, is_gp_currency, item_opportunity_value_gp,
+    item_sell_price_gp, resolve_dag_plan, source_direct_costs, source_kind_to_combat_target,
+    source_kind_to_passive_target, source_kind_to_skill_target,
 };
 use crate::combat::{
     CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget, MicroBracketCache,
@@ -191,7 +191,11 @@ fn make_infinite_consumables_loadout(loadout: &SkillLoadout) -> SkillLoadout {
     lo
 }
 
-fn consumable_kind_label(loadout: &SkillLoadout, item_id: &str) -> &'static str {
+fn consumable_kind_label(
+    catalog: &GameCatalog,
+    loadout: &SkillLoadout,
+    item_id: &str,
+) -> &'static str {
     if loadout.food.as_ref().is_some_and(|c| c.item_id == item_id) {
         return "Food";
     }
@@ -211,27 +215,170 @@ fn consumable_kind_label(loadout: &SkillLoadout, item_id: &str) -> &'static str 
     if loadout.trap.as_ref().is_some_and(|c| c.item_id == item_id) {
         return "Trap";
     }
+    let is_rune = loadout
+        .magic_spell
+        .as_deref()
+        .and_then(|sid| catalog.magic_spells.get(sid))
+        .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == item_id))
+        || loadout
+            .magic_imbuement
+            .as_deref()
+            .and_then(|iid| catalog.imbuements.get(iid))
+            .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == item_id));
+    if is_rune {
+        return "Rune";
+    }
     "Consumable"
 }
 
-fn is_step_deplete_item(loadout: &SkillLoadout, item_id: &str) -> bool {
-    let check = |s: &Option<ConsumableSlotConfig>| {
-        s.as_ref().is_some_and(|c| {
-            c.enabled && c.item_id == item_id && c.depletion_mode == DepletionMode::Deplete
-        })
-    };
-    if check(&loadout.food)
-        || check(&loadout.potion)
-        || check(&loadout.bait)
-        || check(&loadout.trap)
-        || check(&loadout.ammo)
-        || loadout.extra_consumables.values().any(|c| {
+fn is_step_deplete_item(catalog: &GameCatalog, loadout: &SkillLoadout, item_id: &str) -> bool {
+    is_deplete_consumable_on_loadout(catalog, loadout, item_id)
+}
+
+fn target_can_take_damage(target: &ChainTarget) -> bool {
+    match target {
+        ChainTarget::Combat(_) => true,
+        ChainTarget::SkillAction(st) => {
+            matches!(st.skill_id(), "MelvorBase:Thieving" | "MelvorBase:Agility")
+        }
+        _ => false,
+    }
+}
+
+fn is_halting_deplete_consumable(
+    catalog: &GameCatalog,
+    target: &ChainTarget,
+    loadout: &SkillLoadout,
+    item_id: &str,
+) -> bool {
+    if target_can_take_damage(target)
+        && loadout.food.as_ref().is_some_and(|c| {
             c.enabled && c.item_id == item_id && c.depletion_mode == DepletionMode::Deplete
         })
     {
         return true;
     }
-    loadout.rune_depletion_mode == DepletionMode::Deplete
+    if matches!(target, ChainTarget::Combat(_))
+        && loadout.ammo.as_ref().is_some_and(|c| {
+            c.enabled && c.item_id == item_id && c.depletion_mode == DepletionMode::Deplete
+        })
+    {
+        return true;
+    }
+    if matches!(target, ChainTarget::SkillAction(st) if st.skill_id() == "MelvorBase:Hunting")
+        && loadout.trap.as_ref().is_some_and(|c| {
+            c.enabled && c.item_id == item_id && c.depletion_mode == DepletionMode::Deplete
+        })
+    {
+        return true;
+    }
+    if loadout.rune_depletion_mode == DepletionMode::Deplete
+        && loadout
+            .magic_spell
+            .as_deref()
+            .and_then(|sid| catalog.magic_spells.get(sid))
+            .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == item_id))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if any active `DepletionMode::Deplete` consumable on `loadout` (including
+/// optional buff consumables like potions/bait that let the activity continue unbuffed after
+/// exhausting) ran out or started empty during Pass A, meaning Pass B MUST run to compute the
+/// true full-block P90 requirement and shortfall warning.
+fn any_deplete_consumable_exhausted(
+    catalog: &GameCatalog,
+    target: &ChainTarget,
+    loadout: &SkillLoadout,
+    inv: &BTreeMap<String, u64>,
+    consumed_all: &BTreeMap<String, u64>,
+    food_exhausted: bool,
+) -> bool {
+    if food_exhausted {
+        return true;
+    }
+    let check_slot = |slot: &ConsumableSlotConfig, is_food: bool| -> bool {
+        if !slot.enabled || slot.depletion_mode != DepletionMode::Deplete {
+            return false;
+        }
+        let start_stock = slot
+            .quantity_override
+            .unwrap_or_else(|| inv.get(&slot.item_id).copied().unwrap_or(0));
+        let used = consumed_all.get(&slot.item_id).copied().unwrap_or(0);
+        if used > 0 && used >= start_stock {
+            return true;
+        }
+        if start_stock == 0 && (!is_food || target_can_take_damage(target)) {
+            return true;
+        }
+        false
+    };
+    if let Some(f) = &loadout.food
+        && check_slot(f, true)
+    {
+        return true;
+    }
+    for slot in [&loadout.potion, &loadout.bait, &loadout.trap, &loadout.ammo]
+        .into_iter()
+        .flatten()
+    {
+        if check_slot(slot, false) {
+            return true;
+        }
+    }
+    for cfg in loadout.extra_consumables.values() {
+        if check_slot(cfg, false) {
+            return true;
+        }
+    }
+    if loadout.rune_depletion_mode == DepletionMode::Deplete {
+        if let Some(sp) = loadout
+            .magic_spell
+            .as_deref()
+            .and_then(|sid| catalog.magic_spells.get(sid))
+        {
+            for rc in &sp.rune_costs {
+                let start_stock = inv.get(&rc.item_id).copied().unwrap_or(0);
+                let used = consumed_all.get(&rc.item_id).copied().unwrap_or(0);
+                if start_stock == 0 || used >= start_stock {
+                    return true;
+                }
+            }
+        }
+        if let Some(im) = loadout
+            .magic_imbuement
+            .as_deref()
+            .and_then(|iid| catalog.imbuements.get(iid))
+        {
+            for rc in &im.rune_costs {
+                let start_stock = inv.get(&rc.item_id).copied().unwrap_or(0);
+                let used = consumed_all.get(&rc.item_id).copied().unwrap_or(0);
+                if start_stock == 0 || used >= start_stock {
+                    return true;
+                }
+            }
+        }
+    }
+    for item_id in loadout.toolbelt.values().chain(loadout.equipment.values()) {
+        if is_step_deplete_item(catalog, loadout, item_id) {
+            let start_stock = inv.get(item_id).copied().unwrap_or(0);
+            let used = consumed_all.get(item_id).copied().unwrap_or(0);
+            if start_stock == 0 || used >= start_stock {
+                return true;
+            }
+        }
+    }
+    for (cid, &used) in consumed_all {
+        if used > 0 && is_step_deplete_item(catalog, loadout, cid) {
+            let start_stock = inv.get(cid).copied().unwrap_or(0);
+            if used >= start_stock {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Evaluates an explicit sequence of [`ScheduleStepCandidate`] assignments across `schedule`
@@ -445,10 +592,29 @@ fn simulate_single_block(
                         &cfg_bounded,
                         &mut rng,
                     );
-                    // Reuse Pass A for P90 when it ran the full block cleanly without stalling!
+                    // Reuse Pass A for P90 ONLY when it ran the full block cleanly without stalling
+                    // AND without exhausting any active `Deplete` consumable (including optional
+                    // buffs like potions/bait that allow the activity to continue unbuffed!).
+                    let mut pass_a_cons = res.consumables_consumed.clone();
+                    if res.food_consumed > 0
+                        && let Some(f) = &step.loadout.food
+                    {
+                        pass_a_cons
+                            .entry(f.item_id.clone())
+                            .or_insert(res.food_consumed);
+                    }
+                    let depleted_any = any_deplete_consumable_exhausted(
+                        catalog,
+                        &step.target,
+                        &step.loadout,
+                        inv,
+                        &pass_a_cons,
+                        false,
+                    );
                     let ran_full = res.elapsed_hours >= effective_cap - 1e-4
                         && res.deaths == 0
-                        && matches!(res.stop_reason, StopReason::DurationReached);
+                        && matches!(res.stop_reason, StopReason::DurationReached)
+                        && !depleted_any;
                     let res_u = if ran_full {
                         None
                     } else {
@@ -528,7 +694,7 @@ fn simulate_single_block(
                         .or_insert(res.food_consumed);
                 }
                 for (cid, q) in cons_all {
-                    if is_step_deplete_item(&step.loadout, &cid) {
+                    if is_step_deplete_item(catalog, &step.loadout, &cid) {
                         *cons_deplete_sums.entry(cid.clone()).or_insert(0.0) += q as f64;
                     }
                     blk_gp -= q as f64 * item_opportunity_value_gp(catalog, &cid);
@@ -594,9 +760,32 @@ fn simulate_single_block(
                         &cfg_bounded,
                         &mut rng,
                     );
+                    let mut pass_a_cons = res.consumables_consumed.clone();
+                    if res.food_consumed > 0
+                        && let Some(f) = &step.loadout.food
+                    {
+                        *pass_a_cons.entry(f.item_id.clone()).or_insert(0) += res.food_consumed;
+                    }
+                    if res.ammo_consumed > 0
+                        && let Some(a) = &step.loadout.ammo
+                    {
+                        *pass_a_cons.entry(a.item_id.clone()).or_insert(0) += res.ammo_consumed;
+                    }
+                    for (rid, &q) in &res.runes_consumed {
+                        *pass_a_cons.entry(rid.clone()).or_insert(0) += q;
+                    }
+                    let depleted_any = any_deplete_consumable_exhausted(
+                        catalog,
+                        &step.target,
+                        &step.loadout,
+                        inv,
+                        &pass_a_cons,
+                        res.food_exhausted,
+                    );
                     let ran_full = res.elapsed_hours >= effective_cap - 1e-4
                         && res.deaths == 0
-                        && matches!(res.stop_reason, CombatStopReason::DurationReached);
+                        && matches!(res.stop_reason, CombatStopReason::DurationReached)
+                        && !depleted_any;
                     let res_u = if ran_full {
                         None
                     } else {
@@ -665,7 +854,7 @@ fn simulate_single_block(
                     *cons_all.entry(rid.clone()).or_insert(0) += q;
                 }
                 for (cid, q) in cons_all {
-                    if is_step_deplete_item(&step.loadout, &cid) {
+                    if is_step_deplete_item(catalog, &step.loadout, &cid) {
                         *cons_deplete_sums.entry(cid.clone()).or_insert(0.0) += q as f64;
                     }
                     blk_gp -= q as f64 * item_opportunity_value_gp(catalog, &cid);
@@ -750,14 +939,14 @@ fn simulate_single_block(
     for (cid, vals) in p90_cons_samples {
         let dist = compute_distribution_summary(&vals);
         let avail = inv.get(&cid).copied().unwrap_or(0) as f64;
-        let is_deplete = is_step_deplete_item(&step.loadout, &cid);
+        let is_deplete = is_step_deplete_item(catalog, &step.loadout, &cid);
         let shortfall = if is_deplete {
             (dist.p90 - avail).max(0.0)
         } else {
             0.0
         };
         let has_shortfall = is_deplete && shortfall > 1e-6;
-        let kind = consumable_kind_label(&step.loadout, &cid).to_string();
+        let kind = consumable_kind_label(catalog, &step.loadout, &cid).to_string();
         let name = item_display_name(catalog, &cid);
         if has_shortfall {
             warnings.push(format!(
@@ -888,21 +1077,28 @@ pub(crate) fn extract_schedule_candidates(
             .items
             .iter()
             .any(|i| i.quantity > 0 && !shop_items.contains(&i.item_id));
-        let has_deplete_required_consumable = node
-            .loadout
-            .food
-            .as_ref()
-            .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete)
-            || node
+        let food_bounded = target_can_take_damage(&target)
+            && node
+                .loadout
+                .food
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete);
+        let ammo_bounded = matches!(&target, ChainTarget::Combat(_))
+            && node
                 .loadout
                 .ammo
                 .as_ref()
-                .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete)
-            || node
+                .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete);
+        let rune_bounded = node.loadout.magic_spell.is_some()
+            && node.loadout.rune_depletion_mode == DepletionMode::Deplete;
+        let trap_bounded = matches!(&target, ChainTarget::SkillAction(st) if st.skill_id() == "MelvorBase:Hunting")
+            && node
                 .loadout
                 .trap
                 .as_ref()
                 .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete);
+        let has_deplete_required_consumable =
+            food_bounded || ammo_bounded || rune_bounded || trap_bounded;
         let is_bounded =
             has_non_shop_ingredient || (has_deplete_required_consumable && max_block_hours > 0.0);
 
@@ -996,7 +1192,7 @@ fn profile_step_fast(
                     .or_insert(res.food_consumed);
             }
             for (cid, q) in cons_all {
-                if is_step_deplete_item(&step.loadout, &cid) {
+                if is_step_deplete_item(catalog, &step.loadout, &cid) {
                     *fp.consumed_deplete_per_hr.entry(cid.clone()).or_insert(0.0) += q as f64 / h;
                 }
                 gp -= (q as f64 * item_opportunity_value_gp(catalog, &cid)) / h;
@@ -1036,16 +1232,25 @@ fn profile_step_fast(
                     gp += q as f64 / h;
                 }
             }
+            let mut cons_all = res.consumables_consumed.clone();
             if res.food_consumed > 0
                 && let Some(f) = &step.loadout.food
             {
-                if is_step_deplete_item(&step.loadout, &f.item_id) {
-                    *fp.consumed_deplete_per_hr
-                        .entry(f.item_id.clone())
-                        .or_insert(0.0) += res.food_consumed as f64 / h;
+                *cons_all.entry(f.item_id.clone()).or_insert(0) += res.food_consumed;
+            }
+            if res.ammo_consumed > 0
+                && let Some(a) = &step.loadout.ammo
+            {
+                *cons_all.entry(a.item_id.clone()).or_insert(0) += res.ammo_consumed;
+            }
+            for (rid, &q) in &res.runes_consumed {
+                *cons_all.entry(rid.clone()).or_insert(0) += q;
+            }
+            for (cid, q) in cons_all {
+                if is_step_deplete_item(catalog, &step.loadout, &cid) {
+                    *fp.consumed_deplete_per_hr.entry(cid.clone()).or_insert(0.0) += q as f64 / h;
                 }
-                gp -=
-                    (res.food_consumed as f64 * item_opportunity_value_gp(catalog, &f.item_id)) / h;
+                gp -= (q as f64 * item_opportunity_value_gp(catalog, &cid)) / h;
             }
             for (sid, &xp) in &res.xp_gained {
                 fp.xp_per_hr.insert(sid.clone(), xp / h);
@@ -1072,6 +1277,7 @@ struct FastPlanScore {
 
 #[allow(clippy::too_many_arguments)]
 fn fast_evaluate_assignment(
+    catalog: &GameCatalog,
     blocks: &[f64],
     offline_cap: Option<f64>,
     candidates: &[ScheduleStepCandidate],
@@ -1117,7 +1323,9 @@ fn fast_evaluate_assignment(
                 if run_h < cap_h * 1.08 {
                     p90_shortfall_count += 1;
                 }
-                max_run = max_run.min(run_h);
+                if is_halting_deplete_consumable(catalog, &step.target, &step.loadout, cid) {
+                    max_run = max_run.min(run_h);
+                }
             }
         }
         let active = max_run.clamp(0.0, cap_h);
@@ -1322,6 +1530,7 @@ pub(crate) fn optimize_afk_schedule_for_chain(
                 rem /= m;
             }
             let eval = fast_evaluate_assignment(
+                catalog,
                 &blocks,
                 offline_cap,
                 &candidates,
@@ -1355,6 +1564,7 @@ pub(crate) fn optimize_afk_schedule_for_chain(
         best_indices = cur.clone();
         best_score = score_fast_plan(
             &fast_evaluate_assignment(
+                catalog,
                 &blocks,
                 offline_cap,
                 &candidates,
@@ -1379,6 +1589,7 @@ pub(crate) fn optimize_afk_schedule_for_chain(
                     cur[pos] = cand_i;
                     let sc = score_fast_plan(
                         &fast_evaluate_assignment(
+                            catalog,
                             &blocks,
                             offline_cap,
                             &candidates,

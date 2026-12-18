@@ -14,8 +14,8 @@ use thiserror::Error;
 
 use crate::chain::{
     CalcMode, ChainRequest, ChainSimulationReport, ChainTarget, ChainTrialSample,
-    DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric, aggregate_chain_trials,
-    compute_distribution_summary, find_plan_node_by_path, is_gp_currency,
+    DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric, RateDenominator,
+    aggregate_chain_trials, compute_distribution_summary, find_plan_node_by_path, is_gp_currency,
     item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan, simulate_chain_trial,
     source_can_produce_item,
 };
@@ -28,7 +28,7 @@ use crate::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
 use crate::passive::PassiveTarget;
 use crate::schedule::{AfkScheduleReport, optimize_afk_schedule_for_chain};
 use crate::skills::{ProgressionMode, SkillActionTarget};
-use crate::stats::AggregatedStats;
+use crate::stats::{AggregatedStats, ModifierContext, aggregate_stats};
 
 const STAGE1_CHUNK_SIZE: usize = 32;
 const STAGE2_CHUNK_SIZE: usize = 64;
@@ -588,6 +588,25 @@ impl SimRunner {
                 ) {
                     return false;
                 }
+                if matches!(
+                    &c.kind,
+                    SourceKind::Gathering { recipe_id, .. }
+                        if recipe_id == "MelvorBase:MiningGlobalBonus"
+                ) {
+                    return false;
+                }
+                if matches!(
+                    &c.kind,
+                    SourceKind::Passive { skill_id, recipe_id }
+                        if skill_id == "MelvorBase:Farming"
+                            && self
+                                .catalog
+                                .farming_recipes
+                                .get(recipe_id)
+                                .is_some_and(|r| r.category == DISABLED_DISTILLERY_CATEGORY)
+                ) {
+                    return false;
+                }
                 if !is_currency {
                     let lo = c
                         .skill_id
@@ -850,6 +869,7 @@ impl SimRunner {
 
         let mut encounter_summary = None;
         let mut dungeon_waves = Vec::new();
+        let mut pre_lethal_warning = false;
         match &req.target {
             CombatTarget::Enemy(eid) => {
                 if !self.catalog.enemies.contains_key(eid) {
@@ -885,31 +905,36 @@ impl SimRunner {
                         SimError::InvalidTarget(format!("unknown dungeon `{did}`"))
                     })?;
                 for (w_idx, wave) in d.waves.iter().enumerate() {
-                    if let Some(first) = wave.enemies.first()
-                        && let Some(sum) = build_encounter_summary(
+                    let mut wave_pushed = false;
+                    for enemy_entry in &wave.enemies {
+                        if let Some(sum) = build_encounter_summary(
                             &self.catalog,
                             &req.profile,
                             &loadout,
-                            &first.enemy_id,
+                            &enemy_entry.enemy_id,
                             Some(did),
                             false,
-                        )
-                    {
-                        let enemy_name = self
-                            .catalog
-                            .enemies
-                            .get(&first.enemy_id)
-                            .map_or_else(|| first.enemy_id.clone(), |e| e.display_name.clone());
-                        if encounter_summary.is_none() {
-                            encounter_summary = Some(sum.clone());
+                        ) {
+                            pre_lethal_warning |= sum.lethal_oneshot_warning;
+                            if !wave_pushed {
+                                let enemy_name =
+                                    self.catalog.enemies.get(&enemy_entry.enemy_id).map_or_else(
+                                        || enemy_entry.enemy_id.clone(),
+                                        |e| e.display_name.clone(),
+                                    );
+                                if encounter_summary.is_none() {
+                                    encounter_summary = Some(sum.clone());
+                                }
+                                dungeon_waves.push(DungeonWaveSummary {
+                                    wave_index: w_idx,
+                                    enemy_id: enemy_entry.enemy_id.clone(),
+                                    enemy_name,
+                                    count: wave.count,
+                                    encounter_summary: sum,
+                                });
+                                wave_pushed = true;
+                            }
                         }
-                        dungeon_waves.push(DungeonWaveSummary {
-                            wave_index: w_idx,
-                            enemy_id: first.enemy_id.clone(),
-                            enemy_name,
-                            count: wave.count,
-                            encounter_summary: sum,
-                        });
                     }
                 }
             }
@@ -943,9 +968,13 @@ impl SimRunner {
         let mut clears_per_hr_sum = 0.0;
         let mut deaths_trials = 0usize;
         let mut food_death_trials = 0usize;
-        let mut lethal_warning = encounter_summary
-            .as_ref()
-            .is_some_and(|s| s.lethal_oneshot_warning);
+        let mut lethal_warning = pre_lethal_warning
+            || encounter_summary
+                .as_ref()
+                .is_some_and(|s| s.lethal_oneshot_warning)
+            || dungeon_waves
+                .iter()
+                .any(|w| w.encounter_summary.lethal_oneshot_warning);
         let mut ae_per_hr_sum = 0.0;
         let mut food_per_hr_sum = 0.0;
         let mut food_gp_hr_sum = 0.0;
@@ -961,9 +990,29 @@ impl SimRunner {
         let mut final_stats: Option<AggregatedStats> = None;
 
         if let CombatTarget::SlayerMaster(mid) = &req.target {
+            #[derive(Default)]
+            struct SlayerEnemyAccum {
+                enemy_id: String,
+                area_id: String,
+                tasks_assigned: f64,
+                tasks_completed: f64,
+                tasks_skipped: f64,
+                tasks_extended: f64,
+                kills: f64,
+                elapsed_hours: f64,
+                slayer_xp: f64,
+                slayer_coins_gross: f64,
+                deaths: f64,
+            }
+
             let mut prof = req.profile.clone();
             prof.skill_loadouts
                 .insert("MelvorBase:Combat".to_string(), loadout.clone());
+            let mut stats_ctx = ModifierContext::for_combat().with_fighting_slayer_task(true);
+            stats_ctx.slayer_master_id = Some(mid.clone());
+            final_stats = Some(aggregate_stats(&self.catalog, &prof, &loadout, &stats_ctx));
+
+            let mut slayer_enemy_accum: BTreeMap<String, SlayerEnemyAccum> = BTreeMap::new();
 
             let mut cursor = 0;
             while cursor < trials {
@@ -1043,11 +1092,50 @@ impl SimRunner {
                     fph_vals.push(r.food_per_hr);
                     gp_vals.push((gross_gp - cons_gp) / h);
 
-                    if slayer_per_enemy.is_empty() {
-                        slayer_per_enemy = r.per_enemy;
+                    for (eid, eb) in r.per_enemy {
+                        let acc =
+                            slayer_enemy_accum
+                                .entry(eid)
+                                .or_insert_with(|| SlayerEnemyAccum {
+                                    enemy_id: eb.enemy_id.clone(),
+                                    area_id: eb.area_id.clone(),
+                                    ..SlayerEnemyAccum::default()
+                                });
+                        if acc.area_id.is_empty() {
+                            acc.area_id = eb.area_id;
+                        }
+                        acc.tasks_assigned += eb.tasks_assigned as f64;
+                        acc.tasks_completed += eb.tasks_completed as f64;
+                        acc.tasks_skipped += eb.tasks_skipped as f64;
+                        acc.tasks_extended += eb.tasks_extended as f64;
+                        acc.kills += eb.kills as f64;
+                        acc.elapsed_hours += eb.elapsed_hours;
+                        acc.slayer_xp += eb.slayer_xp;
+                        acc.slayer_coins_gross += eb.slayer_coins_gross as f64;
+                        acc.deaths += eb.deaths as f64;
                     }
                 }
                 cursor = end;
+            }
+
+            let inv_n = 1.0 / (trials as f64);
+            for (eid, acc) in slayer_enemy_accum {
+                slayer_per_enemy.insert(
+                    eid,
+                    SlayerEnemyBreakdown {
+                        enemy_id: acc.enemy_id,
+                        area_id: acc.area_id,
+                        tasks_assigned: (acc.tasks_assigned * inv_n).round() as u64,
+                        tasks_completed: (acc.tasks_completed * inv_n).round() as u64,
+                        tasks_skipped: (acc.tasks_skipped * inv_n).round() as u64,
+                        tasks_extended: (acc.tasks_extended * inv_n).round() as u64,
+                        kills: (acc.kills * inv_n).round() as u64,
+                        elapsed_hours: acc.elapsed_hours * inv_n,
+                        slayer_xp: acc.slayer_xp * inv_n,
+                        slayer_coins_gross: (acc.slayer_coins_gross * inv_n).round() as u64,
+                        deaths: (acc.deaths * inv_n).round() as u64,
+                    },
+                );
             }
         } else {
             let mut cursor = 0;
@@ -1513,8 +1601,13 @@ impl SimRunner {
         req.objective = objective;
         req.preview_locked = preview_locked;
         req.target_skill_id = Some(cand.skill_id.clone());
+        if matches!(cand.target, ChainTarget::Passive(_)) {
+            req.denominator = RateDenominator::WallClockMax;
+        }
         if use_schedule {
             req.afk_schedule = Some(eval_schedule.clone());
+        } else {
+            req.afk_schedule = Some(AfkSchedule::Continuous);
         }
         req.stage1_trials = 12;
         req.stage2_trials = 12;
@@ -1552,10 +1645,25 @@ impl SimRunner {
 
         if use_schedule {
             if matches!(cand.target, ChainTarget::Passive(_)) {
-                // Purely passive target already aligned to `eval_schedule` above!
-                let day_h = 24.0;
-                afk_xp_per_day = Some(rep.effective_target_xp_per_hr * day_h);
-                afk_net_gp_per_day = Some(rep.true_net_gp_per_hr * day_h);
+                // Purely passive target already aligned to `eval_schedule` above; derive daily
+                // projections strictly from wall-clock hours `max(active_hours, passive_wall_hours)`.
+                let wall_h = rep.active_hours.max(rep.passive_wall_hours);
+                if wall_h > 1e-9 {
+                    let target_xp = rep
+                        .xp_by_skill
+                        .get(&cand.skill_id)
+                        .copied()
+                        .unwrap_or_else(|| rep.xp_by_skill.values().sum());
+                    let net_gp = rep.output_gp + rep.byproduct_gp
+                        - rep.direct_gp
+                        - rep.banked_gp
+                        - rep.gp_non_self_farmed_consumables;
+                    afk_xp_per_day = Some((target_xp / wall_h) * 24.0);
+                    afk_net_gp_per_day = Some((net_gp / wall_h) * 24.0);
+                } else {
+                    afk_xp_per_day = Some(0.0);
+                    afk_net_gp_per_day = Some(0.0);
+                }
                 afk_idle_waste_fraction = Some(0.0);
                 afk_stall_warning = false;
             } else {
