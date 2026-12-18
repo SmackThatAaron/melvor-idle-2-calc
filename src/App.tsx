@@ -20,9 +20,6 @@ import {
   getSyncStatus,
   listProfiles,
   loadProfile,
-  onSimComplete,
-  onSimError,
-  onSimProgress,
   onSyncStatus,
   saveProfile,
   syncSteamData,
@@ -51,6 +48,22 @@ const TAB_TITLES: Record<WorkspaceTab, string> = {
   profile: "Profile & Loadouts | Melvor Idle 2 Calculator",
   combat: "Combat & Auto-Eat Lab | Melvor Idle 2 Calculator",
 };
+
+function mergeMissingCatalogSkills(
+  prev: PlayerProfile,
+  catalog: CatalogIndexDto,
+): PlayerProfile {
+  const defaults = buildDefaultSkills(catalog);
+  let changed = false;
+  const nextSkills = { ...prev.skills };
+  for (const [skillId, prog] of Object.entries(defaults)) {
+    if (!nextSkills[skillId]) {
+      nextSkills[skillId] = prog;
+      changed = true;
+    }
+  }
+  return changed ? { ...prev, skills: nextSkills } : prev;
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("profile");
@@ -93,32 +106,40 @@ export function App() {
 
   const isMountedRef = useRef(true);
   const isProfileDirtyRef = useRef(false);
+  const activeProfileRef = useRef(activeProfile);
+  activeProfileRef.current = activeProfile;
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const profileRevisionRef = useRef(0);
   const catalogReqSeqRef = useRef(0);
   const profileLoadSeqRef = useRef(0);
   const createSeqRef = useRef(0);
+  const prevCreateOpenRef = useRef(false);
+  const createCustomInputRef = useRef(false);
+  const createModeRef = useRef(createMode);
+  createModeRef.current = createMode;
+  const manualSyncInFlightRef = useRef(false);
   const latestChainJobIdRef = useRef(0);
   const latestRankingsJobIdRef = useRef(0);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const createPressedOutsideRef = useRef(false);
   const createTitleId = useId();
 
+  const setDirtyState = useCallback((dirty: boolean) => {
+    isProfileDirtyRef.current = dirty;
+    setIsProfileDirty(dirty);
+  }, []);
+
   useEffect(() => {
     document.title = TAB_TITLES[activeTab];
   }, [activeTab]);
 
-  // Hydrate untouched starter profile's skills once the live catalog loads so first launch
-  // displays realistic starting levels (Hitpoints 10, all others 1) instead of Total Lv 0.
+  // Merge any missing catalog skill IDs once the live catalog loads while preserving
+  // all existing skill levels/XP (including starter Hitpoints Lv 10 and dirty edits).
   useEffect(() => {
-    if (!catalog || isProfileDirty) return;
-    setActiveProfile((prev) => {
-      if (Object.keys(prev.skills).length > 0) return prev;
-      return { ...prev, skills: buildDefaultSkills(catalog) };
-    });
-  }, [catalog, isProfileDirty]);
-
-  useEffect(() => {
-    isProfileDirtyRef.current = isProfileDirty;
-  }, [isProfileDirty]);
+    if (!catalog) return;
+    setActiveProfile((prev) => mergeMissingCatalogSkills(prev, catalog));
+  }, [catalog]);
 
   const fetchCatalog = useCallback(async () => {
     const seq = ++catalogReqSeqRef.current;
@@ -126,13 +147,7 @@ export function App() {
       const idx = await getCatalogIndex();
       if (!isMountedRef.current || seq !== catalogReqSeqRef.current) return;
       setCatalog(idx);
-      if (!isProfileDirtyRef.current) {
-        setActiveProfile((prev) =>
-          Object.keys(prev.skills).length > 0
-            ? prev
-            : { ...prev, skills: buildDefaultSkills(idx) },
-        );
-      }
+      setActiveProfile((prev) => mergeMissingCatalogSkills(prev, idx));
     } catch {
       // Catalog unavailable until synced.
     }
@@ -157,9 +172,11 @@ export function App() {
 
     const bind = async () => {
       const unSync = await onSyncStatus((status) => {
-        if (!isMountedRef.current) return;
+        if (!active || !isMountedRef.current) return;
         setSyncStatus(status);
-        setSyncing(false);
+        if (!manualSyncInFlightRef.current) {
+          setSyncing(false);
+        }
         if (status.synced) {
           void fetchCatalog();
         }
@@ -169,47 +186,6 @@ export function App() {
         return;
       }
       unlisteners.push(unSync);
-
-      const unProg = await onSimProgress((p) => {
-        if (!isMountedRef.current || p.job_id < latestChainJobIdRef.current) return;
-        latestChainJobIdRef.current = p.job_id;
-        setSimProgress({
-          channel: "chain",
-          jobId: p.job_id,
-          trialsCompleted: p.trials_completed,
-          trialsTotal: p.trials_total,
-          fraction: p.fraction,
-          label: "Simulating",
-        });
-      });
-      if (!active) {
-        unProg();
-        return;
-      }
-      unlisteners.push(unProg);
-
-      const unDone = await onSimComplete((p) => {
-        if (!isMountedRef.current || p.job_id < latestChainJobIdRef.current) return;
-        latestChainJobIdRef.current = Math.max(latestChainJobIdRef.current, p.job_id);
-        setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
-      });
-      if (!active) {
-        unDone();
-        return;
-      }
-      unlisteners.push(unDone);
-
-      const unErr = await onSimError((e) => {
-        if (!isMountedRef.current || e.job_id < latestChainJobIdRef.current) return;
-        latestChainJobIdRef.current = Math.max(latestChainJobIdRef.current, e.job_id);
-        setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
-        setStatusNotice({ kind: "error", text: `Simulation error: ${e.message}` });
-      });
-      if (!active) {
-        unErr();
-        return;
-      }
-      unlisteners.push(unErr);
     };
 
     void bind();
@@ -218,24 +194,35 @@ export function App() {
     const bootstrap = async () => {
       try {
         const status = await getSyncStatus();
-        if (!isMountedRef.current) return;
-        setSyncStatus(status);
+        if (!active || !isMountedRef.current) return;
+        setSyncStatus((prev) => (prev?.synced && !status.synced ? prev : status));
         if (status.synced) {
           await fetchCatalog();
+          if (!active || !isMountedRef.current) return;
         }
       } catch {
         // Non-Tauri browser preview without backend.
       }
 
+      if (!active || !isMountedRef.current) return;
+      const loadSeq = ++profileLoadSeqRef.current;
       try {
         const list = await listProfiles();
-        if (!isMountedRef.current) return;
+        if (!active || !isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
         setProfiles(list);
-        if (list.length > 0) {
+        if (list.length > 0 && !isProfileDirtyRef.current) {
           const loaded = await loadProfile(list[0].id);
-          if (!isMountedRef.current) return;
+          if (
+            !active ||
+            !isMountedRef.current ||
+            loadSeq !== profileLoadSeqRef.current ||
+            isProfileDirtyRef.current
+          ) {
+            return;
+          }
+          profileRevisionRef.current += 1;
           setActiveProfile(loaded);
-          setIsProfileDirty(false);
+          setDirtyState(false);
         }
       } catch {
         // Keep starter profile.
@@ -254,30 +241,38 @@ export function App() {
         unlisten();
       }
     };
-  }, [fetchCatalog]);
+  }, [fetchCatalog, setDirtyState]);
 
   // Synchronize Create/Clone native <dialog> & reset state cleanly on close.
   useEffect(() => {
     const dialog = createDialogRef.current;
+    const wasOpen = prevCreateOpenRef.current;
+    prevCreateOpenRef.current = createModalOpen;
     if (createModalOpen) {
-      const defaultName =
-        createMode === "clone" ? `${activeProfile.name} Copy` : "New Profile";
-      setNewProfileName(defaultName);
-      setNewProfileId(slugifyProfileId(defaultName));
-      setCreateBusy(false);
-      setCreateError(null);
+      if (!wasOpen) {
+        createCustomInputRef.current = false;
+        const defaultName =
+          createModeRef.current === "clone"
+            ? `${activeProfileRef.current.name} Copy`
+            : "New Profile";
+        setNewProfileName(defaultName);
+        setNewProfileId(slugifyProfileId(defaultName));
+        setCreateBusy(false);
+        setCreateError(null);
+      }
       if (dialog && !dialog.open) {
         dialog.showModal();
       }
     } else {
       createSeqRef.current += 1;
+      createCustomInputRef.current = false;
       setCreateBusy(false);
       setCreateError(null);
       if (dialog && dialog.open) {
         dialog.close();
       }
     }
-  }, [createModalOpen, createMode, activeProfile.name]);
+  }, [createModalOpen]);
 
   // Light-dismiss fallback for Create/Clone <dialog> on WebKitGTK.
   useEffect(() => {
@@ -307,43 +302,57 @@ export function App() {
 
   const handleSyncSteam = useCallback(
     async (customPath?: string | null) => {
+      manualSyncInFlightRef.current = true;
       setSyncing(true);
       setStatusNotice(null);
       try {
         const status = await syncSteamData(customPath ?? null);
         if (!isMountedRef.current) return;
         setSyncStatus(status);
-        setSyncing(false);
         if (status.synced) {
           await fetchCatalog();
           if (!isMountedRef.current) return;
+          setSimProgress(null);
+          setSimCancelGeneration((g) => g + 1);
           setStatusNotice({ kind: "info", text: status.message });
         }
       } catch (err) {
         if (!isMountedRef.current) return;
-        setSyncing(false);
         const msg = err instanceof Error ? err.message : String(err);
         setStatusNotice({ kind: "error", text: `Steam sync failed: ${msg}` });
         throw err;
+      } finally {
+        manualSyncInFlightRef.current = false;
+        if (isMountedRef.current) {
+          setSyncing(false);
+        }
       }
     },
     [fetchCatalog],
   );
 
-  const handleChangeProfile = useCallback((next: PlayerProfile) => {
-    setActiveProfile(next);
-    setIsProfileDirty(true);
-  }, []);
+  const handleChangeProfile = useCallback(
+    (next: PlayerProfile) => {
+      profileLoadSeqRef.current += 1;
+      profileRevisionRef.current += 1;
+      setActiveProfile(next);
+      setDirtyState(true);
+    },
+    [setDirtyState],
+  );
 
   const handleSaveProfile = useCallback(
     async (overrideProfile?: PlayerProfile) => {
-      const target = overrideProfile ?? activeProfile;
+      const target = overrideProfile ?? activeProfileRef.current;
+      const saveRev = profileRevisionRef.current;
       setSavingProfile(true);
       setStatusNotice(null);
       try {
         await saveProfile(target);
         if (!isMountedRef.current) return;
-        setIsProfileDirty(false);
+        if (profileRevisionRef.current === saveRev) {
+          setDirtyState(false);
+        }
         setSavingProfile(false);
         await refreshProfileList();
         if (!isMountedRef.current) return;
@@ -356,45 +365,102 @@ export function App() {
         throw err;
       }
     },
-    [activeProfile, refreshProfileList],
+    [refreshProfileList, setDirtyState],
   );
 
-  const handleSelectProfile = useCallback(async (profileId: string) => {
-    const seq = ++profileLoadSeqRef.current;
-    setStatusNotice(null);
-    try {
-      const loaded = await loadProfile(profileId);
-      if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
-      setActiveProfile(loaded);
-      setIsProfileDirty(false);
-    } catch (err) {
-      if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      setStatusNotice({ kind: "error", text: `Failed to load profile: ${msg}` });
-    }
-  }, []);
+  const handleSelectProfile = useCallback(
+    async (profileId: string) => {
+      const seq = ++profileLoadSeqRef.current;
+      setStatusNotice(null);
+      try {
+        const loaded = await loadProfile(profileId);
+        if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
+        profileRevisionRef.current += 1;
+        setActiveProfile(loaded);
+        setDirtyState(false);
+      } catch (err) {
+        if (!isMountedRef.current || seq !== profileLoadSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setStatusNotice({ kind: "error", text: `Failed to load profile: ${msg}` });
+      }
+    },
+    [setDirtyState],
+  );
 
   const handleDeleteProfile = useCallback(
     async (profileId: string) => {
       await deleteProfile(profileId);
       if (!isMountedRef.current) return;
-      const remaining = await refreshProfileList();
-      if (!isMountedRef.current) return;
-      if (remaining.length > 0) {
-        const next = await loadProfile(remaining[0].id);
-        if (!isMountedRef.current) return;
-        setActiveProfile(next);
+      const loadSeq = ++profileLoadSeqRef.current;
+
+      let remaining: ProfileSummary[] | null = null;
+      let listError: string | null = null;
+      try {
+        remaining = await listProfiles();
+      } catch (err) {
+        listError = err instanceof Error ? err.message : String(err);
+      }
+      if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+
+      if (remaining !== null) {
+        setProfiles(remaining);
+      } else {
+        setProfiles((prev) => prev.filter((p) => p.id !== profileId));
+      }
+
+      const candidates =
+        remaining ?? profilesRef.current.filter((p) => p.id !== profileId);
+
+      let nextProfile: PlayerProfile | null = null;
+      let loadError: string | null = null;
+      for (const candidate of candidates) {
+        try {
+          const loaded = await loadProfile(candidate.id);
+          if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+          nextProfile = loaded;
+          break;
+        } catch (err) {
+          if (!isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
+          loadError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      profileRevisionRef.current += 1;
+      if (nextProfile) {
+        setActiveProfile(nextProfile);
+        setDirtyState(false);
+        if (listError) {
+          setStatusNotice({
+            kind: "error",
+            text: `Deleted profile "${profileId}", but failed to refresh profile list: ${listError}`,
+          });
+        } else if (loadError) {
+          setStatusNotice({
+            kind: "info",
+            text: `Deleted profile "${profileId}" and switched to "${nextProfile.name}" (skipped an unreadable profile).`,
+          });
+        } else {
+          setStatusNotice({ kind: "info", text: `Deleted profile "${profileId}".` });
+        }
       } else {
         setActiveProfile(createDefaultProfile("default", "Main Profile", catalog));
+        setDirtyState(false);
+        if (listError || loadError) {
+          setStatusNotice({
+            kind: "error",
+            text: `Deleted profile "${profileId}", but failed to load a replacement profile (${loadError ?? listError}). Loaded starter profile.`,
+          });
+        } else {
+          setStatusNotice({ kind: "info", text: `Deleted profile "${profileId}".` });
+        }
       }
-      setIsProfileDirty(false);
-      setStatusNotice({ kind: "info", text: `Deleted profile "${profileId}".` });
     },
-    [catalog, refreshProfileList],
+    [catalog, setDirtyState],
   );
 
   const handleCreateOrCloneSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (createBusy) return;
     const trimmedName = newProfileName.trim();
     const trimmedId = newProfileId.trim();
     if (!trimmedName) {
@@ -418,12 +484,13 @@ export function App() {
     setCreateError(null);
     try {
       let created: PlayerProfile;
-      const isSourceSaved = profiles.some((p) => p.id === activeProfile.id);
-      if (createMode === "clone" && isSourceSaved && !isProfileDirty) {
-        created = await cloneProfile(activeProfile.id, trimmedId, trimmedName);
+      const current = activeProfileRef.current;
+      const isSourceSaved = profiles.some((p) => p.id === current.id);
+      if (createMode === "clone" && isSourceSaved && !isProfileDirtyRef.current) {
+        created = await cloneProfile(current.id, trimmedId, trimmedName);
       } else if (createMode === "clone") {
         created = {
-          ...activeProfile,
+          ...current,
           id: trimmedId,
           name: trimmedName,
           updated_at_epoch_ms: Date.now(),
@@ -434,8 +501,10 @@ export function App() {
         await saveProfile(created);
       }
       if (!isMountedRef.current || seq !== createSeqRef.current) return;
+      profileLoadSeqRef.current += 1;
+      profileRevisionRef.current += 1;
       setActiveProfile(created);
-      setIsProfileDirty(false);
+      setDirtyState(false);
       setCreateBusy(false);
       setCreateModalOpen(false);
       await refreshProfileList();
@@ -453,40 +522,65 @@ export function App() {
 
   const handleApplyAfkSchedule = useCallback(
     async (schedule: AfkSchedule, offlineCapHours: number | null) => {
+      const current = activeProfileRef.current;
       const next: PlayerProfile = {
-        ...activeProfile,
+        ...current,
         afk_schedule: schedule,
         offline_cap_hours: offlineCapHours,
       };
-      setActiveProfile(next);
       const isSaved = profiles.some((p) => p.id === next.id);
-      if (isSaved) {
+      if (isSaved && !isProfileDirtyRef.current) {
+        const saveRev = profileRevisionRef.current;
         await saveProfile(next);
         if (!isMountedRef.current) return;
-        setIsProfileDirty(false);
+        profileLoadSeqRef.current += 1;
+        if (profileRevisionRef.current === saveRev) {
+          profileRevisionRef.current += 1;
+          setActiveProfile(next);
+          setDirtyState(false);
+        } else {
+          profileRevisionRef.current += 1;
+          setActiveProfile((prev) => ({
+            ...prev,
+            afk_schedule: schedule,
+            offline_cap_hours: offlineCapHours,
+          }));
+          setDirtyState(true);
+        }
         await refreshProfileList();
       } else {
-        setIsProfileDirty(true);
+        profileLoadSeqRef.current += 1;
+        profileRevisionRef.current += 1;
+        setActiveProfile((prev) => ({
+          ...prev,
+          afk_schedule: schedule,
+          offline_cap_hours: offlineCapHours,
+        }));
+        setDirtyState(true);
       }
     },
-    [activeProfile, profiles, refreshProfileList],
+    [profiles, refreshProfileList, setDirtyState],
   );
 
   const handleChangeTimeWeather = useCallback(
     (timeWeather: TimeWeatherConfig) => {
+      profileLoadSeqRef.current += 1;
+      profileRevisionRef.current += 1;
       setActiveProfile((prev) => ({
         ...prev,
         time_weather: timeWeather,
       }));
-      setIsProfileDirty(true);
+      setDirtyState(true);
     },
-    [],
+    [setDirtyState],
   );
 
   const handleImportedSave = useCallback(
     (result: SaveImportDto, savedToProfiles: boolean) => {
+      profileLoadSeqRef.current += 1;
+      profileRevisionRef.current += 1;
       setActiveProfile(result.profile);
-      setIsProfileDirty(!savedToProfiles);
+      setDirtyState(!savedToProfiles);
       if (savedToProfiles) {
         void refreshProfileList();
       }
@@ -498,7 +592,7 @@ export function App() {
             : `Imported "${result.profile.name}" cleanly.`,
       });
     },
-    [refreshProfileList],
+    [refreshProfileList, setDirtyState],
   );
 
   const handleCancelSim = useCallback(() => {
@@ -591,6 +685,7 @@ export function App() {
         {activeTab === "profile" && (
           <div role="tabpanel" id="workspace-panel-profile" aria-labelledby="workspace-tab-profile">
             <ProfileView
+              key={activeProfile.id}
               catalog={catalog}
               profile={activeProfile}
               isDirty={isProfileDirty}
@@ -627,6 +722,7 @@ export function App() {
               onOpenCombatLab={handleNavigateCombatLab}
               onSimProgressChange={(prog) => {
                 if (prog) {
+                  if (prog.jobId < latestChainJobIdRef.current) return;
                   latestChainJobIdRef.current = Math.max(
                     latestChainJobIdRef.current,
                     prog.jobId,
@@ -762,8 +858,17 @@ export function App() {
                 type="radio"
                 name="profile_create_mode"
                 value="clone"
+                disabled={createBusy}
                 checked={createMode === "clone"}
-                onChange={() => setCreateMode("clone")}
+                onChange={() => {
+                  setCreateMode("clone");
+                  setCreateError(null);
+                  if (!createCustomInputRef.current) {
+                    const defaultName = `${activeProfile.name} Copy`;
+                    setNewProfileName(defaultName);
+                    setNewProfileId(slugifyProfileId(defaultName));
+                  }
+                }}
               />
               <span>Clone &ldquo;{activeProfile.name}&rdquo;</span>
             </label>
@@ -772,8 +877,16 @@ export function App() {
                 type="radio"
                 name="profile_create_mode"
                 value="new"
+                disabled={createBusy}
                 checked={createMode === "new"}
-                onChange={() => setCreateMode("new")}
+                onChange={() => {
+                  setCreateMode("new");
+                  setCreateError(null);
+                  if (!createCustomInputRef.current) {
+                    setNewProfileName("New Profile");
+                    setNewProfileId(slugifyProfileId("New Profile"));
+                  }
+                }}
               />
               <span>Fresh Level-1 Profile</span>
             </label>
@@ -788,6 +901,7 @@ export function App() {
               type="text"
               value={newProfileName}
               onChange={(e) => {
+                createCustomInputRef.current = true;
                 setNewProfileName(e.target.value);
                 setNewProfileId(slugifyProfileId(e.target.value));
                 setCreateError(null);
@@ -806,6 +920,7 @@ export function App() {
               type="text"
               value={newProfileId}
               onChange={(e) => {
+                createCustomInputRef.current = true;
                 setNewProfileId(e.target.value);
                 setCreateError(null);
               }}

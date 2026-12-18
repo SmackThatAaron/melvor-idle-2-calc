@@ -159,6 +159,16 @@ function formatHourly(val: number): string {
   return formatNumber(val, 1);
 }
 
+function formatSlayerCount(val: number): string {
+  if (!Number.isFinite(val)) return "—";
+  if (Math.abs(val) < 1e-9) return "0";
+  if (Math.abs(val) < 0.05) return formatNumber(val, 2);
+  if (Math.abs(val) < 10 && Math.abs(val - Math.round(val)) > 1e-6) {
+    return formatNumber(val, 1);
+  }
+  return formatNumber(val, 0);
+}
+
 function formatAttackSpeed(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return "—";
   return `${(ms / 1000).toFixed(2)}s`;
@@ -204,6 +214,7 @@ export function CombatLabView({
 
   const [reportBundle, setReportBundle] = useState<{
     targetKey: string;
+    durationHours: number;
     report: CombatLabReport;
   } | null>(null);
   const [errorBundle, setErrorBundle] = useState<{
@@ -212,11 +223,16 @@ export function CombatLabView({
   } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [isAutoEquipping, setIsAutoEquipping] = useState(false);
+  const [savingAutoEquip, setSavingAutoEquip] = useState(false);
   const [selectedWaveIndex, setSelectedWaveIndex] = useState<number | null>(null);
   const [statInspectorOpen, setStatInspectorOpen] = useState(false);
 
   const report =
     reportBundle && reportBundle.targetKey === currentTargetKey ? reportBundle.report : null;
+  const reportDurationHours =
+    reportBundle && reportBundle.targetKey === currentTargetKey
+      ? reportBundle.durationHours
+      : durationHours;
   const simError =
     errorBundle && errorBundle.targetKey === currentTargetKey ? errorBundle.message : null;
 
@@ -225,6 +241,7 @@ export function CombatLabView({
   const runSeqRef = useRef(0);
   const autoEquipSeqRef = useRef(0);
   const isRunningRef = useRef(false);
+  const isAutoEquippingRef = useRef(false);
   const prevCancelGenRef = useRef(cancelGeneration);
 
   const waveCaptionId = useId();
@@ -236,12 +253,17 @@ export function CombatLabView({
     isMountedRef.current = true;
     return () => {
       const wasRunning = isRunningRef.current;
+      const wasAutoEquipping = isAutoEquippingRef.current;
       isMountedRef.current = false;
       isRunningRef.current = false;
+      isAutoEquippingRef.current = false;
       runSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
       if (wasRunning) {
         void cancelSim("combat_lab").catch(() => {});
+      }
+      if (wasAutoEquipping) {
+        void cancelSim("auto_equip").catch(() => {});
       }
     };
   }, []);
@@ -254,6 +276,13 @@ export function CombatLabView({
     }
   }, [selectedTarget]);
 
+  // Invalidate in-flight Auto-Equip requests whenever target or profile changes
+  useEffect(() => {
+    autoEquipSeqRef.current += 1;
+    isAutoEquippingRef.current = false;
+    setIsAutoEquipping(false);
+  }, [currentTargetKey, profile]);
+
   // Respond to GlobalHeader cancelGeneration
   useEffect(() => {
     if (cancelGeneration === prevCancelGenRef.current) return;
@@ -261,6 +290,7 @@ export function CombatLabView({
     runSeqRef.current += 1;
     autoEquipSeqRef.current += 1;
     isRunningRef.current = false;
+    isAutoEquippingRef.current = false;
     setIsRunning(false);
     setIsAutoEquipping(false);
   }, [cancelGeneration]);
@@ -268,6 +298,7 @@ export function CombatLabView({
   const combatRequest = useMemo<CombatLabRequest | null>(() => {
     if (!selectedTarget) return null;
     const isSlayerMaster = "SlayerMaster" in selectedTarget;
+    const isDungeon = "Dungeon" in selectedTarget;
     return {
       profile,
       target: selectedTarget,
@@ -275,7 +306,7 @@ export function CombatLabView({
       duration_hours: durationHours,
       trials: trialDepth === 10000 ? 1000 : 250,
       progression_mode: progressionMode,
-      fighting_slayer_task: isSlayerMaster ? true : fightingSlayerTask,
+      fighting_slayer_task: isSlayerMaster ? true : isDungeon ? false : fightingSlayerTask,
       slayer_master_id: isSlayerMaster ? selectedTarget.SlayerMaster : null,
       time_weather: profile.time_weather,
     };
@@ -292,6 +323,7 @@ export function CombatLabView({
   const executeCombatLab = useCallback(async (req: CombatLabRequest) => {
     const seq = ++runSeqRef.current;
     const reqKey = combatTargetKey(req.target);
+    const reqDuration = req.duration_hours ?? 1;
     isRunningRef.current = true;
     setIsRunning(true);
     setErrorBundle(null);
@@ -301,20 +333,33 @@ export function CombatLabView({
       if (!isMountedRef.current || seq !== runSeqRef.current) return;
       isRunningRef.current = false;
       setIsRunning(false);
-      setReportBundle({ targetKey: reqKey, report: res });
+      setReportBundle({ targetKey: reqKey, durationHours: reqDuration, report: res });
     } catch (err) {
       if (!isMountedRef.current || seq !== runSeqRef.current) return;
       isRunningRef.current = false;
       setIsRunning(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) {
+        return;
+      }
       setErrorBundle({
         targetKey: reqKey,
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       });
     }
   }, []);
 
   useEffect(() => {
-    if (!combatRequest) return;
+    if (!combatRequest) {
+      const wasRunning = isRunningRef.current;
+      runSeqRef.current += 1;
+      isRunningRef.current = false;
+      setIsRunning(false);
+      if (wasRunning) {
+        void cancelSim("combat_lab").catch(() => {});
+      }
+      return;
+    }
     void executeCombatLab(combatRequest);
   }, [combatRequest, executeCombatLab]);
 
@@ -322,6 +367,7 @@ export function CombatLabView({
     if (!selectedTarget) return;
     const seq = ++autoEquipSeqRef.current;
     const reqKey = combatTargetKey(selectedTarget);
+    isAutoEquippingRef.current = true;
     setIsAutoEquipping(true);
     setErrorBundle(null);
 
@@ -333,6 +379,7 @@ export function CombatLabView({
         include_consumables: includeConsumablesAutoEquip,
       });
       if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+      isAutoEquippingRef.current = false;
       setIsAutoEquipping(false);
       setLoadoutOverrideBundle({
         targetKey: reqKey,
@@ -341,16 +388,21 @@ export function CombatLabView({
       });
     } catch (err) {
       if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+      isAutoEquippingRef.current = false;
       setIsAutoEquipping(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) {
+        return;
+      }
       setErrorBundle({
         targetKey: reqKey,
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       });
     }
   }, [selectedTarget, profile, includeConsumablesAutoEquip]);
 
   const handleSaveAutoEquipToProfile = useCallback(async () => {
-    if (!activeAutoEquipResult || !selectedTarget) return;
+    if (!activeAutoEquipResult || !selectedTarget || savingAutoEquip) return;
     const enemyId =
       "Enemy" in selectedTarget
         ? selectedTarget.Enemy
@@ -360,34 +412,45 @@ export function CombatLabView({
     const hasEnemyOverride = Boolean(
       enemyId && profile.slayer_preferences.enemy_loadouts[enemyId],
     );
-    const next: PlayerProfile = hasEnemyOverride && enemyId
-      ? {
-          ...profile,
-          slayer_preferences: {
-            ...profile.slayer_preferences,
-            enemy_loadouts: {
-              ...profile.slayer_preferences.enemy_loadouts,
-              [enemyId]: activeAutoEquipResult.recommended_loadout,
+    const next: PlayerProfile =
+      hasEnemyOverride && enemyId
+        ? {
+            ...profile,
+            slayer_preferences: {
+              ...profile.slayer_preferences,
+              enemy_loadouts: {
+                ...profile.slayer_preferences.enemy_loadouts,
+                [enemyId]: activeAutoEquipResult.recommended_loadout,
+              },
             },
-          },
-        }
-      : {
-          ...profile,
-          skill_loadouts: {
-            ...profile.skill_loadouts,
-            "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
-          },
-        };
+          }
+        : {
+            ...profile,
+            skill_loadouts: {
+              ...profile.skill_loadouts,
+              "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
+            },
+          };
+    setSavingAutoEquip(true);
+    setLoadoutOverrideBundle(null);
     onChangeProfile(next);
     try {
       await onSaveProfile(next);
     } catch {
       // Surfaced via App status notice
+    } finally {
+      if (isMountedRef.current) {
+        setSavingAutoEquip(false);
+      }
     }
-    if (isMountedRef.current) {
-      setLoadoutOverrideBundle(null);
-    }
-  }, [activeAutoEquipResult, selectedTarget, profile, onChangeProfile, onSaveProfile]);
+  }, [
+    activeAutoEquipResult,
+    selectedTarget,
+    savingAutoEquip,
+    profile,
+    onChangeProfile,
+    onSaveProfile,
+  ]);
 
   // Catalog lookup maps
   const itemMap = useMemo(
@@ -411,7 +474,7 @@ export function CombatLabView({
     [catalog?.skills],
   );
 
-  // Target Picker option lists (honoring previewLocked and Tier-1 stripping)
+  // Target Picker option lists (honoring previewLocked, area unlock requirements, and Tier-1 stripping)
   const enemyOptions = useMemo(() => {
     if (!catalog) return [];
     const out: Array<{
@@ -420,23 +483,65 @@ export function CombatLabView({
       unlocked: boolean;
       lockReason: string;
       areaIds: string[];
+      defaultAreaId: string | null;
       iconUrl: string | null;
     }> = [];
     for (const e of catalog.enemies) {
       if (isTier1DisabledEntity(e.id, e.display_name)) continue;
-      const evalRes = evaluateRequirementsLocal(e.requirements, profile, catalog);
-      if (!previewLocked && !evalRes.unlocked) continue;
+      const areas = e.area_ids
+        .map((aid) => areaMap.get(aid))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a));
+
+      let unlocked = false;
+      let lockReason = "Locked";
+      let defaultAreaId: string | null = e.area_ids[0] ?? null;
+
+      if (areas.length > 0) {
+        let firstEval = evaluateRequirementsLocal(
+          [...areas[0].unlock_requirements, ...e.requirements],
+          profile,
+          catalog,
+        );
+        if (firstEval.unlocked) {
+          unlocked = true;
+          lockReason = "";
+          defaultAreaId = areas[0].id;
+        } else {
+          lockReason = firstEval.reasons[0] ?? "Locked";
+          defaultAreaId = areas[0].id;
+          for (const candidate of areas.slice(1)) {
+            const candEval = evaluateRequirementsLocal(
+              [...candidate.unlock_requirements, ...e.requirements],
+              profile,
+              catalog,
+            );
+            if (candEval.unlocked) {
+              unlocked = true;
+              lockReason = "";
+              defaultAreaId = candidate.id;
+              break;
+            }
+          }
+        }
+      } else {
+        const evalRes = evaluateRequirementsLocal(e.requirements, profile, catalog);
+        unlocked = evalRes.unlocked;
+        lockReason = evalRes.reasons[0] ?? "Locked";
+      }
+
+      if (!previewLocked && !unlocked) continue;
       out.push({
         id: e.id,
         label: e.display_name,
-        unlocked: evalRes.unlocked,
-        lockReason: evalRes.reasons[0] ?? "Locked",
+        unlocked,
+        lockReason,
         areaIds: e.area_ids,
+        defaultAreaId,
         iconUrl: e.icon_url,
       });
     }
     return out;
-  }, [catalog, profile, previewLocked]);
+  }, [catalog, areaMap, profile, previewLocked]);
 
   const dungeonOptions = useMemo(() => {
     if (!catalog) return [];
@@ -508,10 +613,24 @@ export function CombatLabView({
   const currentEnemyAreas = useMemo(() => {
     if (!selectedEnemyId) return [];
     const enemy = enemyMap.get(selectedEnemyId);
-    return (enemy?.area_ids ?? [])
-      .map((aid) => areaMap.get(aid))
-      .filter((a): a is NonNullable<typeof a> => Boolean(a));
-  }, [selectedEnemyId, enemyMap, areaMap]);
+    const out: Array<{
+      area: NonNullable<ReturnType<typeof areaMap.get>>;
+      unlocked: boolean;
+      lockReason: string;
+    }> = [];
+    for (const aid of enemy?.area_ids ?? []) {
+      const area = areaMap.get(aid);
+      if (!area) continue;
+      const evalRes = evaluateRequirementsLocal(area.unlock_requirements, profile, catalog);
+      if (!previewLocked && !evalRes.unlocked && aid !== selectedAreaId) continue;
+      out.push({
+        area,
+        unlocked: evalRes.unlocked,
+        lockReason: evalRes.reasons[0] ?? "Locked",
+      });
+    }
+    return out;
+  }, [selectedEnemyId, selectedAreaId, enemyMap, areaMap, profile, catalog, previewLocked]);
 
   const targetMeta = useMemo(
     () => describeCombatTarget(selectedTarget, catalog),
@@ -544,15 +663,18 @@ export function CombatLabView({
     return report.encounter_summary ?? null;
   }, [report, worstDungeonWave]);
 
-  const equippedFoodItem = report?.loadout_used.food?.item_id
-    ? itemMap.get(report.loadout_used.food.item_id)
-    : null;
-  const equippedPotionItem = report?.loadout_used.potion?.item_id
-    ? itemMap.get(report.loadout_used.potion.item_id)
-    : null;
-  const equippedAmmoItem = report?.loadout_used.ammo?.item_id
-    ? itemMap.get(report.loadout_used.ammo.item_id)
-    : null;
+  const equippedFoodItem =
+    report?.loadout_used.food?.enabled && report.loadout_used.food.item_id
+      ? itemMap.get(report.loadout_used.food.item_id)
+      : null;
+  const equippedPotionItem =
+    report?.loadout_used.potion?.enabled && report.loadout_used.potion.item_id
+      ? itemMap.get(report.loadout_used.potion.item_id)
+      : null;
+  const equippedAmmoItem =
+    report?.loadout_used.ammo?.enabled && report.loadout_used.ammo.item_id
+      ? itemMap.get(report.loadout_used.ammo.item_id)
+      : null;
 
   const activePrayerNames = useMemo(() => {
     if (!report) return [];
@@ -586,7 +708,11 @@ export function CombatLabView({
     return Array.from(enemyIdOrder).map((eid) => {
       const enemy = enemyMap.get(eid);
       const breakdown = report?.slayer_per_enemy[eid] ?? null;
-      const areaId = breakdown?.area_id || enemy?.area_ids[0] || "";
+      const areaId =
+        breakdown?.area_id ||
+        master?.areas.find((aid) => enemy?.area_ids.includes(aid)) ||
+        enemy?.area_ids[0] ||
+        "";
       const area = areaId ? areaMap.get(areaId) : null;
       const isBlocked = blocked.has(eid);
       const isSkipped = !isBlocked && skipped.has(eid);
@@ -631,8 +757,8 @@ export function CombatLabView({
       const e = enemyOptions[0];
       onSelectTarget(
         e
-          ? e.areaIds[0]
-            ? { EnemyInArea: { enemy_id: e.id, area_id: e.areaIds[0] } }
+          ? e.defaultAreaId
+            ? { EnemyInArea: { enemy_id: e.id, area_id: e.defaultAreaId } }
             : { Enemy: e.id }
           : null,
       );
@@ -724,7 +850,7 @@ export function CombatLabView({
                 }
                 if (pickerKind === "enemy") {
                   const found = enemyOptions.find((x) => x.id === id);
-                  const areaId = found?.areaIds[0];
+                  const areaId = found?.defaultAreaId;
                   onSelectTarget(
                     areaId ? { EnemyInArea: { enemy_id: id, area_id: areaId } } : { Enemy: id },
                   );
@@ -809,13 +935,14 @@ export function CombatLabView({
                 }}
                 className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
               >
-                <option value="">No Area Modifier</option>
-                {currentEnemyAreas.map((area) => (
+                <option value="">Default Area (Auto)</option>
+                {currentEnemyAreas.map(({ area, unlocked, lockReason }) => (
                   <option key={area.id} value={area.id}>
                     {area.display_name}
                     {area.darkness > 0
                       ? ` · Darkness ${area.darkness} (-${Math.min(area.darkness, 20) * 5}% w/o Light)`
                       : ""}
+                    {!unlocked ? ` [Locked: ${lockReason}]` : ""}
                   </option>
                 ))}
               </select>
@@ -957,39 +1084,76 @@ export function CombatLabView({
 
       {/* Auto-Equip Preview Banner */}
       {activeAutoEquipResult && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-100 tabular-nums"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-            <span>
-              <strong>Safe Combat Auto-Equip applied</strong> (
-              {activeAutoEquipResult.slot_diffs.length} slot change(s) ·{" "}
-              {formatSignedDelta(activeAutoEquipResult.delta_xp_per_hr, "XP/hr")} ·{" "}
-              {formatSignedDelta(activeAutoEquipResult.delta_net_gp_per_hr, "GP/hr")} · Death{" "}
-              {formatPercent(activeAutoEquipResult.baseline_death_probability, 1)} →{" "}
-              {formatPercent(activeAutoEquipResult.recommended_death_probability, 1)})
-            </span>
+        <div className="space-y-2">
+          <div
+            role="status"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs tabular-nums ${
+              activeAutoEquipResult.recommended_lethal_oneshot_warning
+                ? "border-amber-500/50 bg-amber-500/10 text-amber-100"
+                : "border-emerald-500/45 bg-emerald-500/10 text-emerald-100"
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {activeAutoEquipResult.recommended_lethal_oneshot_warning ? (
+                <AlertTriangle className="h-4 w-4 text-amber-400" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              )}
+              <span>
+                <strong>Safe Combat Auto-Equip applied</strong> (
+                {activeAutoEquipResult.slot_diffs.length} slot change(s) ·{" "}
+                {formatSignedDelta(activeAutoEquipResult.delta_xp_per_hr, "XP/hr")} ·{" "}
+                {formatSignedDelta(activeAutoEquipResult.delta_net_gp_per_hr, "GP/hr")} · Death{" "}
+                {formatPercent(activeAutoEquipResult.baseline_death_probability, 1)} →{" "}
+                {formatPercent(activeAutoEquipResult.recommended_death_probability, 1)})
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={savingAutoEquip}
+                onClick={() => void handleSaveAutoEquipToProfile()}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Save className="h-3 w-3" aria-hidden="true" />
+                {savingAutoEquip ? "Saving…" : "Save Loadout to Profile"}
+              </button>
+              <button
+                type="button"
+                disabled={savingAutoEquip}
+                onClick={() => setLoadoutOverrideBundle(null)}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                Revert
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleSaveAutoEquipToProfile()}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35"
+
+          {(activeAutoEquipResult.warnings.length > 0 ||
+            activeAutoEquipResult.recommended_lethal_oneshot_warning) && (
+            <div
+              role="alert"
+              data-testid="auto-equip-warnings-banner"
+              className="rounded-xl border border-amber-500/50 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-100"
             >
-              <Save className="h-3 w-3" aria-hidden="true" />
-              Save Loadout to Profile
-            </button>
-            <button
-              type="button"
-              onClick={() => setLoadoutOverrideBundle(null)}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800"
-            >
-              <RotateCcw className="h-3 w-3" aria-hidden="true" />
-              Revert
-            </button>
-          </div>
+              <div className="flex items-center gap-1.5 font-semibold text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+                <span>Auto-Equip Warnings</span>
+              </div>
+              <ul className="mt-1 space-y-0.5 text-[11px] text-amber-100/90">
+                {activeAutoEquipResult.recommended_lethal_oneshot_warning && (
+                  <li>
+                    • Recommended loadout still carries lethal one-shot risk — upgrade HP, DR, or
+                    Auto-Eat tier before idling.
+                  </li>
+                )}
+                {activeAutoEquipResult.warnings.map((w, idx) => (
+                  <li key={`${idx}-${w}`}>• {w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
@@ -1035,8 +1199,8 @@ export function CombatLabView({
                   type="button"
                   onClick={() =>
                     onSelectTarget(
-                      e.areaIds[0]
-                        ? { EnemyInArea: { enemy_id: e.id, area_id: e.areaIds[0] } }
+                      e.defaultAreaId
+                        ? { EnemyInArea: { enemy_id: e.id, area_id: e.defaultAreaId } }
                         : { Enemy: e.id },
                     )
                   }
@@ -1169,7 +1333,7 @@ export function CombatLabView({
                 {formatPercent(report.survival_probability, 1)} Safe
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
-                Death {formatPercent(report.death_probability, 1)} · {durationHours}h window
+                Death {formatPercent(report.death_probability, 1)} · {reportDurationHours}h window
               </div>
             </div>
           </section>
@@ -1476,9 +1640,11 @@ export function CombatLabView({
                     {equippedPotionItem?.display_name ?? "None"}
                   </div>
                   <div className="text-[10px] text-slate-500">
-                    {report.loadout_used.potion
+                    {report.loadout_used.potion?.enabled
                       ? `Mode: ${report.loadout_used.potion.depletion_mode}`
-                      : "No potion configured"}
+                      : report.loadout_used.potion
+                        ? "Potion disabled"
+                        : "No potion configured"}
                   </div>
                 </div>
               </div>
@@ -1831,9 +1997,9 @@ export function CombatLabView({
                         </td>
 
                         <td className="border-b border-slate-800/70 px-3 py-2 text-right text-slate-200">
-                          {formatNumber(row.tasksAssigned)}{" "}
+                          {formatSlayerCount(row.tasksAssigned)}{" "}
                           <span className="text-[10px] text-slate-400">
-                            ({formatPercent(row.taskShare, 0)})
+                            ({formatPercent(row.taskShare, row.taskShare > 0 && row.taskShare < 0.01 ? 1 : 0)})
                           </span>
                         </td>
 
@@ -1858,7 +2024,7 @@ export function CombatLabView({
                             row.deaths > 0 ? "text-rose-300" : "text-emerald-300"
                           }`}
                         >
-                          {formatNumber(row.deaths)}
+                          {formatSlayerCount(row.deaths)}
                         </td>
                       </tr>
                     ))}

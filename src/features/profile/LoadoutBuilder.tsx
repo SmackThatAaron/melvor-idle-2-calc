@@ -52,23 +52,39 @@ interface TargetOption {
   unlocked: boolean;
 }
 
-function isPotion(item: ItemSummaryDto): boolean {
+function isPotionToolbeltSlot(slot: { id: string; fits_type: string }): boolean {
   return (
-    item.bank_tags.some((t) => t.toLowerCase().includes("potion")) ||
-    (item.toolbelt_slot ?? "").toLowerCase().includes("potion") ||
-    item.display_name.toLowerCase().includes("potion")
+    slot.id.includes("Potion") ||
+    slot.fits_type.includes("Potion") ||
+    /potion/i.test(slot.id) ||
+    /potion/i.test(slot.fits_type)
   );
 }
 
-function isBait(item: ItemSummaryDto): boolean {
+function itemMatchesToolbeltSlot(
+  item: ItemSummaryDto | undefined,
+  slot: { id: string; fits_type: string },
+): boolean {
+  return Boolean(
+    item &&
+      item.is_toolbelt &&
+      (item.toolbelt_slot === slot.id || item.toolbelt_slot === slot.fits_type),
+  );
+}
+
+function isFallbackBait(item: ItemSummaryDto): boolean {
   return (
-    item.bank_tags.some((t) => t.toLowerCase().includes("bait")) ||
-    item.display_name.toLowerCase().includes("bait") ||
-    (item.toolbelt_slot ?? "").toLowerCase().includes("bait")
+    !item.is_openable &&
+    (item.bank_tags.some((t) => t.toLowerCase().includes("bait")) ||
+      item.display_name.toLowerCase().includes("bait") ||
+      (item.toolbelt_slot ?? "").toLowerCase().includes("bait"))
   );
 }
 
 function isTrap(item: ItemSummaryDto): boolean {
+  if (item.is_hunting_trap !== undefined) {
+    return Boolean(item.is_hunting_trap);
+  }
   return (
     item.bank_tags.some((t) => t.toLowerCase().includes("trap")) ||
     item.display_name.toLowerCase().includes("trap") ||
@@ -119,6 +135,8 @@ export function LoadoutBuilder({
 
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -158,14 +176,22 @@ export function LoadoutBuilder({
     return profile.skill_loadouts[loadoutSkillKey] ?? createEmptySkillLoadout();
   }, [profile, loadoutSkillKey, enemyOverrideId, isCombatContext]);
 
-  const commitLoadout = (nextLoadout: SkillLoadout) => {
+  const commitLoadout = (
+    nextLoadout: SkillLoadout,
+    options: { cancelPendingAutoEquip?: boolean } = {},
+  ) => {
+    if (options.cancelPendingAutoEquip !== false) {
+      requestSeqRef.current += 1;
+      setAutoEquipping(false);
+    }
+    const latestProfile = profileRef.current;
     if (isCombatContext && enemyOverrideId) {
       onChangeProfile({
-        ...profile,
+        ...latestProfile,
         slayer_preferences: {
-          ...profile.slayer_preferences,
+          ...latestProfile.slayer_preferences,
           enemy_loadouts: {
-            ...profile.slayer_preferences.enemy_loadouts,
+            ...latestProfile.slayer_preferences.enemy_loadouts,
             [enemyOverrideId]: nextLoadout,
           },
         },
@@ -174,9 +200,9 @@ export function LoadoutBuilder({
     }
 
     onChangeProfile({
-      ...profile,
+      ...latestProfile,
       skill_loadouts: {
-        ...profile.skill_loadouts,
+        ...latestProfile.skill_loadouts,
         [loadoutSkillKey]: nextLoadout,
       },
     });
@@ -187,7 +213,12 @@ export function LoadoutBuilder({
     const out: TargetOption[] = [];
     if (isCombatContext) {
       for (const enemy of catalog.enemies) {
-        const evalRes = evaluateRequirementsLocal(enemy.requirements, profile, catalog);
+        const evalRes = evaluateRequirementsLocal(
+          enemy.requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
         if (!evalRes.unlocked && !previewLocked) continue;
         out.push({
           key: `enemy:${enemy.id}`,
@@ -197,7 +228,12 @@ export function LoadoutBuilder({
         });
       }
       for (const d of catalog.dungeons) {
-        const evalRes = evaluateRequirementsLocal(d.unlock_requirements, profile, catalog);
+        const evalRes = evaluateRequirementsLocal(
+          d.unlock_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
         if (!evalRes.unlocked && !previewLocked) continue;
         out.push({
           key: `dungeon:${d.id}`,
@@ -207,7 +243,12 @@ export function LoadoutBuilder({
         });
       }
       for (const m of catalog.slayer_masters) {
-        const evalRes = evaluateRequirementsLocal(m.unlock_requirements, profile, catalog);
+        const evalRes = evaluateRequirementsLocal(
+          m.unlock_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
         if (!evalRes.unlocked && !previewLocked) continue;
         out.push({
           key: `slayer:${m.id}`,
@@ -221,7 +262,12 @@ export function LoadoutBuilder({
     } else {
       for (const r of catalog.recipes) {
         if (r.skill_id !== loadoutSkillKey) continue;
-        const evalRes = evaluateRequirementsLocal(r.requirements, profile, catalog);
+        const evalRes = evaluateRequirementsLocal(
+          r.requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
         if (!evalRes.unlocked && !previewLocked) continue;
         let autoTarget: AutoEquipTarget | null = null;
         if ("SkillAction" in r.target) {
@@ -239,17 +285,63 @@ export function LoadoutBuilder({
       }
     }
     return out;
-  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked]);
+  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked, activeLoadout]);
 
-  const effectiveTarget = useMemo(() => {
+  const effectiveTarget = useMemo<TargetOption | null>(() => {
     if (isCombatContext && enemyOverrideId) {
       const match = targetOptions.find((t) => t.key === `enemy:${enemyOverrideId}`);
       if (match) return match;
+      const enemy = catalog.enemies.find((e) => e.id === enemyOverrideId);
+      const evalRes = enemy
+        ? evaluateRequirementsLocal(enemy.requirements, profile, catalog, activeLoadout)
+        : { unlocked: false, reasons: [] };
+      const displayName = enemy?.display_name ?? shortEntityId(enemyOverrideId);
+      return {
+        key: `enemy:${enemyOverrideId}`,
+        label: evalRes.unlocked ? `Enemy: ${displayName}` : `Enemy: ${displayName} [Locked]`,
+        target: { Combat: { Enemy: enemyOverrideId } },
+        unlocked: evalRes.unlocked,
+      };
     }
     return (
       targetOptions.find((t) => t.key === selectedTargetKey) ?? targetOptions[0] ?? null
     );
-  }, [targetOptions, selectedTargetKey, isCombatContext, enemyOverrideId]);
+  }, [
+    targetOptions,
+    selectedTargetKey,
+    isCombatContext,
+    enemyOverrideId,
+    catalog,
+    profile,
+    activeLoadout,
+  ]);
+
+  const skillToolbeltSlots = useMemo(() => {
+    return catalog.toolbelt_slots.filter((slot) => {
+      if (slot.skill_id) {
+        if (isCombatContext) {
+          const slotIsCombatSkill =
+            slot.skill_id === "MelvorBase:Combat" ||
+            Boolean(catalog.skills.find((s) => s.id === slot.skill_id)?.is_combat);
+          if (!slotIsCombatSkill) return false;
+        } else if (slot.skill_id !== loadoutSkillKey) {
+          return false;
+        }
+      }
+      const evalRes = evaluateRequirementsLocal(
+        slot.unlock_requirements,
+        profile,
+        catalog,
+        activeLoadout,
+      );
+      return evalRes.unlocked || previewLocked;
+    });
+  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked, activeLoadout]);
+
+  const activePotionToolbeltSlots = useMemo(
+    () => skillToolbeltSlots.filter((slot) => isPotionToolbeltSlot(slot)),
+    [skillToolbeltSlots],
+  );
 
   const ammoSlotId = useMemo(
     () =>
@@ -259,8 +351,23 @@ export function LoadoutBuilder({
     [catalog.equipment_slots],
   );
 
-  // Equip an item into an equipment slot while resolving 2-handed `occupies_slots` conflicts
-  // and keeping `equipment["MelvorBase:Ammo"]` <-> `loadout.ammo` synchronized bidirectionally.
+  const resolveValidStancesForWeapon = (weaponId: string | undefined): string[] | null => {
+    if (weaponId) {
+      const weapon = itemMap.get(weaponId);
+      if (weapon?.weapon_type) {
+        const wt = catalog.weapon_types.find((w) => w.id === weapon.weapon_type);
+        if (wt && wt.stances.length > 0) return wt.stances;
+      }
+    }
+    const meleeStances = catalog.attack_stances
+      .filter((st) => st.combat_style === "MelvorBase:Melee" || st.combat_style === "Melee")
+      .map((st) => st.id);
+    return meleeStances.length > 0 ? meleeStances : null;
+  };
+
+  // Equip an item into an equipment slot while resolving 2-handed `occupies_slots` conflicts,
+  // clearing incompatible attack stances, and keeping `equipment["MelvorBase:Ammo"]` <-> `loadout.ammo`
+  // synchronized bidirectionally.
   const handleEquipmentChange = (slotId: string, itemId: string) => {
     const isAmmoSlot =
       slotId === ammoSlotId ||
@@ -306,26 +413,84 @@ export function LoadoutBuilder({
         };
       }
     }
-    commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: nextAmmo });
+    let nextAttackStance = activeLoadout.attack_stance ?? null;
+    if (
+      nextAttackStance &&
+      (slotId === "MelvorBase:Weapon" ||
+        nextEquip["MelvorBase:Weapon"] !== activeLoadout.equipment["MelvorBase:Weapon"])
+    ) {
+      const validStances = resolveValidStancesForWeapon(nextEquip["MelvorBase:Weapon"]);
+      if (validStances && !validStances.includes(nextAttackStance)) {
+        nextAttackStance = null;
+      }
+    }
+    commitLoadout({
+      ...activeLoadout,
+      equipment: nextEquip,
+      ammo: nextAmmo,
+      attack_stance: nextAttackStance,
+    });
   };
 
   const handleToolbeltChange = (slotId: string, itemId: string) => {
+    const slotDef = catalog.toolbelt_slots.find((s) => s.id === slotId);
+    const isPotSlot = slotDef ? isPotionToolbeltSlot(slotDef) : /potion/i.test(slotId);
     const nextTb = { ...activeLoadout.toolbelt };
-    if (!itemId) delete nextTb[slotId];
-    else nextTb[slotId] = itemId;
-    commitLoadout({ ...activeLoadout, toolbelt: nextTb });
+    let nextPotion = activeLoadout.potion ?? null;
+    if (!itemId) {
+      const removedId = nextTb[slotId];
+      delete nextTb[slotId];
+      if (isPotSlot || (removedId && nextPotion?.item_id === removedId)) {
+        nextPotion = null;
+      }
+    } else {
+      // H5: Deduplicate sibling toolbelt slots holding the same item.
+      for (const [otherSlotId, otherItemId] of Object.entries(nextTb)) {
+        if (otherSlotId !== slotId && otherItemId === itemId) {
+          delete nextTb[otherSlotId];
+        }
+      }
+      nextTb[slotId] = itemId;
+      if (isPotSlot) {
+        const samePotion = nextPotion?.item_id === itemId;
+        nextPotion = {
+          item_id: itemId,
+          depletion_mode: nextPotion?.depletion_mode ?? "Deplete",
+          quantity_override: samePotion ? (nextPotion?.quantity_override ?? null) : null,
+          enabled: true,
+        };
+      }
+    }
+    commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: nextPotion });
   };
 
   const updateConsumableSlot = (
     field: "food" | "potion" | "bait" | "trap" | "ammo",
     patch: Partial<ConsumableSlotConfig> | null,
   ) => {
+    const clearPotionToolbelt = (tb: Record<string, string>, prevItemId?: string) => {
+      for (const slot of activePotionToolbeltSlots) {
+        delete tb[slot.id];
+      }
+      if (prevItemId) {
+        for (const [sId, equipped] of Object.entries(tb)) {
+          if (equipped === prevItemId) delete tb[sId];
+        }
+      }
+    };
+
     if (patch === null) {
       if (field === "ammo") {
         const nextEquip = { ...activeLoadout.equipment };
         delete nextEquip[ammoSlotId];
         delete nextEquip["MelvorBase:Ammo"];
         commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: null });
+        return;
+      }
+      if (field === "potion") {
+        const nextTb = { ...activeLoadout.toolbelt };
+        clearPotionToolbelt(nextTb, activeLoadout.potion?.item_id);
+        commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: null });
         return;
       }
       commitLoadout({ ...activeLoadout, [field]: null });
@@ -337,7 +502,11 @@ export function LoadoutBuilder({
       existing?.item_id ??
       (field === "ammo"
         ? (activeLoadout.equipment[ammoSlotId] ?? activeLoadout.equipment["MelvorBase:Ammo"] ?? "")
-        : "");
+        : field === "potion"
+          ? (activePotionToolbeltSlots
+              .map((s) => activeLoadout.toolbelt[s.id])
+              .find((id): id is string => Boolean(id)) ?? "")
+          : "");
     if (!itemId) {
       if (field === "ammo") {
         const nextEquip = { ...activeLoadout.equipment };
@@ -346,27 +515,87 @@ export function LoadoutBuilder({
         commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: null });
         return;
       }
+      if (field === "potion") {
+        const nextTb = { ...activeLoadout.toolbelt };
+        clearPotionToolbelt(nextTb, existing?.item_id);
+        commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: null });
+        return;
+      }
       commitLoadout({ ...activeLoadout, [field]: null });
       return;
     }
+    const isSameItem = existing?.item_id === itemId;
     const nextSlot: ConsumableSlotConfig = {
       item_id: itemId,
       depletion_mode: patch.depletion_mode ?? existing?.depletion_mode ?? "Deplete",
       quantity_override:
         patch.quantity_override !== undefined
           ? patch.quantity_override
-          : (existing?.quantity_override ?? null),
-      enabled: patch.enabled ?? existing?.enabled ?? true,
+          : isSameItem
+            ? (existing?.quantity_override ?? null)
+            : null,
+      enabled:
+        patch.enabled !== undefined
+          ? patch.enabled
+          : isSameItem
+            ? (existing?.enabled ?? true)
+            : true,
     };
     if (field === "ammo") {
       const nextEquip = { ...activeLoadout.equipment };
       if (nextSlot.enabled) {
+        // H3: Evict weapons that occupy the ammo slot (Javelins, Boomerangs, 2H Throwing Hammers).
+        for (const [otherSlot, otherItemId] of Object.entries(nextEquip)) {
+          if (otherSlot === ammoSlotId || otherSlot === "MelvorBase:Ammo") continue;
+          const other = itemMap.get(otherItemId);
+          if (
+            other?.occupies_slots.includes(ammoSlotId) ||
+            other?.occupies_slots.includes("MelvorBase:Ammo")
+          ) {
+            delete nextEquip[otherSlot];
+          }
+        }
         nextEquip[ammoSlotId] = itemId;
       } else {
         delete nextEquip[ammoSlotId];
         delete nextEquip["MelvorBase:Ammo"];
       }
-      commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: nextSlot });
+      let nextAttackStance = activeLoadout.attack_stance ?? null;
+      if (
+        nextAttackStance &&
+        nextEquip["MelvorBase:Weapon"] !== activeLoadout.equipment["MelvorBase:Weapon"]
+      ) {
+        const validStances = resolveValidStancesForWeapon(nextEquip["MelvorBase:Weapon"]);
+        if (validStances && !validStances.includes(nextAttackStance)) {
+          nextAttackStance = null;
+        }
+      }
+      commitLoadout({
+        ...activeLoadout,
+        equipment: nextEquip,
+        ammo: nextSlot,
+        attack_stance: nextAttackStance,
+      });
+      return;
+    }
+    if (field === "potion") {
+      const nextTb = { ...activeLoadout.toolbelt };
+      clearPotionToolbelt(nextTb, existing?.item_id);
+      if (nextSlot.enabled) {
+        const itemDef = itemMap.get(itemId);
+        const matchingSlot =
+          activePotionToolbeltSlots.find((s) => itemMatchesToolbeltSlot(itemDef, s)) ??
+          activePotionToolbeltSlots[0];
+        if (matchingSlot) {
+          for (const [otherSlotId, otherItemId] of Object.entries(nextTb)) {
+            if (otherSlotId !== matchingSlot.id && otherItemId === itemId) {
+              delete nextTb[otherSlotId];
+            }
+          }
+          nextTb[matchingSlot.id] = itemId;
+        }
+      }
+      commitLoadout({ ...activeLoadout, toolbelt: nextTb, potion: nextSlot });
       return;
     }
     commitLoadout({
@@ -384,9 +613,30 @@ export function LoadoutBuilder({
     setAutoEquipping(true);
     setAutoEquipError(null);
     const snapshotBefore = activeLoadout;
+    let reqProfile = profileRef.current;
+    if (isCombatContext && !enemyOverrideId && "Combat" in effectiveTarget.target) {
+      const combatTarget = effectiveTarget.target.Combat;
+      const targetEnemyId =
+        "Enemy" in combatTarget
+          ? combatTarget.Enemy
+          : "EnemyInArea" in combatTarget
+            ? combatTarget.EnemyInArea.enemy_id
+            : null;
+      if (targetEnemyId && reqProfile.slayer_preferences.enemy_loadouts[targetEnemyId]) {
+        const nextEnemyLoadouts = { ...reqProfile.slayer_preferences.enemy_loadouts };
+        delete nextEnemyLoadouts[targetEnemyId];
+        reqProfile = {
+          ...reqProfile,
+          slayer_preferences: {
+            ...reqProfile.slayer_preferences,
+            enemy_loadouts: nextEnemyLoadouts,
+          },
+        };
+      }
+    }
     try {
       const res = await runAutoEquip({
-        profile,
+        profile: reqProfile,
         target: effectiveTarget.target,
         goal,
         include_consumables: includeConsumables,
@@ -395,7 +645,7 @@ export function LoadoutBuilder({
       setAutoEquipping(false);
       setPreviousLoadout(snapshotBefore);
       setAutoEquipResult(res);
-      commitLoadout(res.recommended_loadout);
+      commitLoadout(res.recommended_loadout, { cancelPendingAutoEquip: false });
     } catch (err) {
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       setAutoEquipping(false);
@@ -403,45 +653,166 @@ export function LoadoutBuilder({
     }
   };
 
-  // Active Equipment Set Bonuses computed live against equipped items.
+  // Active Equipment & Toolbelt Set Bonuses computed live against equipped items.
   const activeSetBonuses = useMemo(() => {
     const equippedSet = new Set(Object.values(activeLoadout.equipment));
+    const toolbeltSet = new Set(Object.values(activeLoadout.toolbelt));
+    if (activeLoadout.potion?.enabled && activeLoadout.potion.item_id) {
+      toolbeltSet.add(activeLoadout.potion.item_id);
+    }
+    for (const cfg of Object.values(activeLoadout.extra_consumables)) {
+      if (cfg.enabled && cfg.item_id) {
+        toolbeltSet.add(cfg.item_id);
+      }
+    }
     return catalog.equipment_set_bonuses
       .map((sb) => {
-        const count = sb.items.filter((id) => equippedSet.has(id)).length;
+        const eqCount = sb.items.filter((id) => equippedSet.has(id)).length;
+        const tbCount = sb.items.filter((id) => toolbeltSet.has(id)).length;
+        const count = Math.max(eqCount, tbCount);
         const maxTier = Math.max(...sb.tier_counts, 0);
-        const activeTier = sb.tier_counts.filter((t) => count >= t).pop() ?? 0;
+        const activeTier = Math.max(0, ...sb.tier_counts.filter((t) => count >= t));
         return { sb, count, maxTier, activeTier };
       })
       .filter((entry) => entry.count > 0);
-  }, [catalog.equipment_set_bonuses, activeLoadout.equipment]);
+  }, [
+    catalog.equipment_set_bonuses,
+    activeLoadout.equipment,
+    activeLoadout.toolbelt,
+    activeLoadout.potion,
+    activeLoadout.extra_consumables,
+  ]);
 
-  const skillToolbeltSlots = useMemo(() => {
-    return catalog.toolbelt_slots.filter((slot) => {
-      if (slot.skill_id) {
-        if (isCombatContext) {
-          const slotIsCombatSkill =
-            slot.skill_id === "MelvorBase:Combat" ||
-            Boolean(catalog.skills.find((s) => s.id === slot.skill_id)?.is_combat);
-          if (!slotIsCombatSkill) return false;
-        } else if (slot.skill_id !== loadoutSkillKey) {
-          return false;
-        }
-      }
-      const evalRes = evaluateRequirementsLocal(slot.unlock_requirements, profile, catalog);
-      return evalRes.unlocked || previewLocked;
-    });
-  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked]);
+  const huntingPreferredBaitSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const animal of catalog.hunting_animals) {
+      if (animal.preferred_bait) set.add(animal.preferred_bait);
+    }
+    return set;
+  }, [catalog.hunting_animals]);
 
   const consumableLists = useMemo(() => {
+    const potionSlotKeys = new Set<string>();
+    for (const slot of activePotionToolbeltSlots) {
+      potionSlotKeys.add(slot.id);
+      potionSlotKeys.add(slot.fits_type);
+    }
+    const currentPotionId =
+      activeLoadout.potion?.item_id ??
+      activePotionToolbeltSlots
+        .map((s) => activeLoadout.toolbelt[s.id])
+        .find((id): id is string => Boolean(id)) ??
+      "";
+    const currentAmmoId =
+      activeLoadout.ammo?.item_id ??
+      activeLoadout.equipment[ammoSlotId] ??
+      activeLoadout.equipment["MelvorBase:Ammo"] ??
+      "";
+
+    const potion = catalog.items
+      .filter((it) => {
+        if (!it.is_toolbelt || !it.toolbelt_slot) return false;
+        if (!potionSlotKeys.has(it.toolbelt_slot)) return false;
+        const req = evaluateRequirementsLocal(
+          it.toolbelt_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
+        return req.unlocked || previewLocked || it.id === currentPotionId;
+      })
+      .map((it) => ({
+        item: it,
+        unlocked: evaluateRequirementsLocal(
+          it.toolbelt_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        ).unlocked,
+      }));
+
+    const bait = catalog.items
+      .filter((it) => {
+        if (it.is_openable) return false;
+        if (loadoutSkillKey === "MelvorBase:Fishing") {
+          if (it.is_fishing_bait !== undefined) return Boolean(it.is_fishing_bait);
+          return isFallbackBait(it);
+        }
+        if (loadoutSkillKey === "MelvorBase:Hunting") {
+          if (huntingPreferredBaitSet.has(it.id)) return true;
+          if (huntingPreferredBaitSet.size === 0 && it.is_fishing_bait === undefined) {
+            return isFallbackBait(it);
+          }
+          return false;
+        }
+        const fishingBait =
+          it.is_fishing_bait !== undefined ? Boolean(it.is_fishing_bait) : isFallbackBait(it);
+        return fishingBait || huntingPreferredBaitSet.has(it.id);
+      })
+      .map((item) => ({ item, unlocked: true }));
+
+    const ammo = catalog.items
+      .filter((it) => isAmmo(it))
+      .map((item) => ({
+        item,
+        unlocked: evaluateRequirementsLocal(
+          item.equipment_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        ).unlocked,
+      }))
+      .filter((entry) => entry.unlocked || previewLocked || entry.item.id === currentAmmoId);
+
     return {
-      food: catalog.items.filter((i) => i.is_food),
-      potion: catalog.items.filter((i) => isPotion(i)),
-      bait: catalog.items.filter((i) => isBait(i)),
-      trap: catalog.items.filter((i) => isTrap(i)),
-      ammo: catalog.items.filter((i) => isAmmo(i)),
+      food: catalog.items.filter((i) => i.is_food).map((item) => ({ item, unlocked: true })),
+      potion,
+      bait,
+      trap: catalog.items.filter((i) => isTrap(i)).map((item) => ({ item, unlocked: true })),
+      ammo,
     };
-  }, [catalog.items]);
+  }, [
+    catalog,
+    profile,
+    previewLocked,
+    activeLoadout,
+    activePotionToolbeltSlots,
+    ammoSlotId,
+    loadoutSkillKey,
+    huntingPreferredBaitSet,
+  ]);
+
+  const extraConsumableCandidates = useMemo(() => {
+    const usedItemIds = new Set(
+      Object.values(activeLoadout.extra_consumables).map((c) => c.item_id),
+    );
+    return catalog.items
+      .filter((it) => {
+        if (!(it.is_consumable || it.can_equip_quantity)) return false;
+        if (!it.is_toolbelt || !it.toolbelt_slot) return false;
+        if (usedItemIds.has(it.id)) return false;
+        const matchesActiveSlot = skillToolbeltSlots.some((s) =>
+          itemMatchesToolbeltSlot(it, s),
+        );
+        if (!matchesActiveSlot) return false;
+        const req = evaluateRequirementsLocal(
+          it.toolbelt_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        );
+        return req.unlocked || previewLocked;
+      })
+      .map((item) => ({
+        item,
+        unlocked: evaluateRequirementsLocal(
+          item.toolbelt_requirements,
+          profile,
+          catalog,
+          activeLoadout,
+        ).unlocked,
+      }));
+  }, [catalog, profile, previewLocked, skillToolbeltSlots, activeLoadout]);
 
   const equippedWeapon = useMemo(() => {
     const directId = activeLoadout.equipment["MelvorBase:Weapon"];
@@ -517,24 +888,42 @@ export function LoadoutBuilder({
                     className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                   >
                     <option value="">Default Combat Loadout</option>
-                    {catalog.enemies.map((en) => (
-                      <option key={en.id} value={en.id}>
-                        {en.display_name}
-                        {profile.slayer_preferences.enemy_loadouts[en.id] ? " (Custom)" : ""}
-                      </option>
-                    ))}
+                    {catalog.enemies
+                      .map((en) => ({
+                        en,
+                        unlocked: evaluateRequirementsLocal(
+                          en.requirements,
+                          profile,
+                          catalog,
+                          activeLoadout,
+                        ).unlocked,
+                      }))
+                      .filter(
+                        ({ en, unlocked }) =>
+                          unlocked || previewLocked || en.id === enemyOverrideId,
+                      )
+                      .map(({ en, unlocked }) => (
+                        <option key={en.id} value={en.id}>
+                          {en.display_name}
+                          {profile.slayer_preferences.enemy_loadouts[en.id] ? " (Custom)" : ""}
+                          {unlocked ? "" : " [Locked]"}
+                        </option>
+                      ))}
                   </select>
                   {enemyOverrideId &&
                     profile.slayer_preferences.enemy_loadouts[enemyOverrideId] && (
                       <button
                         type="button"
                         onClick={() => {
-                          const next = { ...profile.slayer_preferences.enemy_loadouts };
+                          requestSeqRef.current += 1;
+                          setAutoEquipping(false);
+                          const latestProfile = profileRef.current;
+                          const next = { ...latestProfile.slayer_preferences.enemy_loadouts };
                           delete next[enemyOverrideId];
                           onChangeProfile({
-                            ...profile,
+                            ...latestProfile,
                             slayer_preferences: {
-                              ...profile.slayer_preferences,
+                              ...latestProfile.slayer_preferences,
                               enemy_loadouts: next,
                             },
                           });
@@ -572,22 +961,37 @@ export function LoadoutBuilder({
           <div>
             <label htmlFor="auto-equip-target" className="block text-[11px] text-slate-400">
               Auto-equip target
+              {isCombatContext && enemyOverrideId && (
+                <span className="ml-1 text-[10px] text-amber-300">(Per-Enemy Override)</span>
+              )}
             </label>
             <select
               id="auto-equip-target"
               aria-label="Auto-equip target"
+              disabled={isCombatContext && Boolean(enemyOverrideId)}
+              title={
+                isCombatContext && enemyOverrideId
+                  ? "Locked to the selected Per-Enemy Combat Override"
+                  : undefined
+              }
               value={effectiveTarget?.key ?? ""}
               onChange={(e) => setSelectedTargetKey(e.target.value)}
-              className="mt-1 max-w-xs rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+              className="mt-1 max-w-xs rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 disabled:cursor-not-allowed disabled:opacity-70"
             >
-              {targetOptions.length === 0 ? (
+              {!effectiveTarget && targetOptions.length === 0 ? (
                 <option value="">No unlocked targets</option>
               ) : (
-                targetOptions.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.label}
-                  </option>
-                ))
+                <>
+                  {effectiveTarget &&
+                    !targetOptions.some((opt) => opt.key === effectiveTarget.key) && (
+                      <option value={effectiveTarget.key}>{effectiveTarget.label}</option>
+                    )}
+                  {targetOptions.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </>
               )}
             </select>
           </div>
@@ -745,7 +1149,12 @@ export function LoadoutBuilder({
           </h2>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {catalog.equipment_slots.map((slot) => {
-              const slotReq = evaluateRequirementsLocal(slot.unlock_requirements, profile, catalog);
+              const slotReq = evaluateRequirementsLocal(
+                slot.unlock_requirements,
+                profile,
+                catalog,
+                activeLoadout,
+              );
               if (!slotReq.unlocked && !previewLocked) return null;
 
               const isAmmoSlot = slot.id === ammoSlotId || slot.fits_type === "MelvorBase:Ammo";
@@ -759,7 +1168,12 @@ export function LoadoutBuilder({
                   (it) => it.is_equipment && it.equipment_slot_type === slot.fits_type,
                 )
                 .map((it) => {
-                  const req = evaluateRequirementsLocal(it.equipment_requirements, profile, catalog);
+                  const req = evaluateRequirementsLocal(
+                    it.equipment_requirements,
+                    profile,
+                    catalog,
+                    activeLoadout,
+                  );
                   const owned = isItemOwnedInPool(profile.owned_pool, it.id);
                   return { item: it, unlocked: req.unlocked, owned };
                 })
@@ -820,19 +1234,23 @@ export function LoadoutBuilder({
             ) : (
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {skillToolbeltSlots.map((slot) => {
-                  const equippedId = activeLoadout.toolbelt[slot.id] ?? "";
+                  const isPotSlot = isPotionToolbeltSlot(slot);
+                  const equippedId =
+                    activeLoadout.toolbelt[slot.id] ??
+                    (isPotSlot &&
+                    activeLoadout.potion?.enabled &&
+                    itemMatchesToolbeltSlot(itemMap.get(activeLoadout.potion.item_id), slot)
+                      ? activeLoadout.potion.item_id
+                      : "");
                   const equippedItem = equippedId ? itemMap.get(equippedId) : undefined;
                   const candidates = catalog.items
-                    .filter(
-                      (it) =>
-                        it.is_toolbelt &&
-                        (it.toolbelt_slot === slot.id || it.toolbelt_slot === slot.fits_type),
-                    )
+                    .filter((it) => itemMatchesToolbeltSlot(it, slot))
                     .map((it) => {
                       const req = evaluateRequirementsLocal(
                         it.toolbelt_requirements,
                         profile,
                         catalog,
+                        activeLoadout,
                       );
                       const owned = isItemOwnedInPool(profile.owned_pool, it.id);
                       return { item: it, unlocked: req.unlocked, owned };
@@ -943,16 +1361,23 @@ export function LoadoutBuilder({
                   >
                     <option value="">None</option>
                     {catalog.magic_spells
+                      .map((sp) => ({
+                        sp,
+                        unlocked: evaluateRequirementsLocal(
+                          sp.unlock_requirements,
+                          profile,
+                          catalog,
+                          activeLoadout,
+                        ).unlocked,
+                      }))
                       .filter(
-                        (sp) =>
-                          previewLocked ||
-                          sp.id === activeLoadout.magic_spell ||
-                          evaluateRequirementsLocal(sp.unlock_requirements, profile, catalog)
-                            .unlocked,
+                        ({ sp, unlocked }) =>
+                          previewLocked || sp.id === activeLoadout.magic_spell || unlocked,
                       )
-                      .map((sp) => (
+                      .map(({ sp, unlocked }) => (
                         <option key={sp.id} value={sp.id}>
                           {sp.display_name} ({sp.element})
+                          {unlocked ? "" : " [Locked]"}
                         </option>
                       ))}
                   </select>
@@ -975,16 +1400,23 @@ export function LoadoutBuilder({
                   >
                     <option value="">None</option>
                     {catalog.imbuements
+                      .map((im) => ({
+                        im,
+                        unlocked: evaluateRequirementsLocal(
+                          im.unlock_requirements,
+                          profile,
+                          catalog,
+                          activeLoadout,
+                        ).unlocked,
+                      }))
                       .filter(
-                        (im) =>
-                          previewLocked ||
-                          im.id === activeLoadout.magic_imbuement ||
-                          evaluateRequirementsLocal(im.unlock_requirements, profile, catalog)
-                            .unlocked,
+                        ({ im, unlocked }) =>
+                          previewLocked || im.id === activeLoadout.magic_imbuement || unlocked,
                       )
-                      .map((im) => (
+                      .map(({ im, unlocked }) => (
                         <option key={im.id} value={im.id}>
                           {im.display_name} ({im.element})
+                          {unlocked ? "" : " [Locked]"}
                         </option>
                       ))}
                   </select>
@@ -1048,17 +1480,24 @@ export function LoadoutBuilder({
                         ps.unlock_requirements,
                         profile,
                         catalog,
+                        activeLoadout,
                       );
                       if (!psReq.unlocked && !previewLocked) return null;
                       const chosenPrayer = activeLoadout.prayers[ps.id] ?? "";
-                      const prayersForSlot = catalog.prayers.filter(
-                        (p) =>
-                          (p.fits_in_slot === ps.fits_type || p.fits_in_slot === ps.id) &&
-                          (previewLocked ||
-                            p.id === chosenPrayer ||
-                            evaluateRequirementsLocal(p.unlock_requirements, profile, catalog)
-                              .unlocked),
-                      );
+                      const prayersForSlot = catalog.prayers
+                        .filter((p) => p.fits_in_slot === ps.fits_type || p.fits_in_slot === ps.id)
+                        .map((p) => ({
+                          p,
+                          unlocked: evaluateRequirementsLocal(
+                            p.unlock_requirements,
+                            profile,
+                            catalog,
+                            activeLoadout,
+                          ).unlocked,
+                        }))
+                        .filter(
+                          ({ p, unlocked }) => previewLocked || p.id === chosenPrayer || unlocked,
+                        );
                       return (
                         <div key={ps.id}>
                           <label
@@ -1079,9 +1518,10 @@ export function LoadoutBuilder({
                             className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
                           >
                             <option value="">None</option>
-                            {prayersForSlot.map((p) => (
+                            {prayersForSlot.map(({ p, unlocked }) => (
                               <option key={p.id} value={p.id}>
                                 {p.display_name}
+                                {unlocked ? "" : " [Locked]"}
                               </option>
                             ))}
                           </select>
@@ -1112,17 +1552,21 @@ export function LoadoutBuilder({
             ] as const
           ).map(([field, label, options]) => {
             const rawCfg = activeLoadout[field];
-            const equippedAmmoFallback =
+            const equippedFallbackId =
               field === "ammo"
                 ? (activeLoadout.equipment[ammoSlotId] ??
                   activeLoadout.equipment["MelvorBase:Ammo"] ??
                   "")
-                : "";
+                : field === "potion"
+                  ? (activePotionToolbeltSlots
+                      .map((s) => activeLoadout.toolbelt[s.id])
+                      .find((id): id is string => Boolean(id)) ?? "")
+                  : "";
             const cfg: ConsumableSlotConfig | null | undefined =
               rawCfg ??
-              (equippedAmmoFallback
+              (equippedFallbackId
                 ? {
-                    item_id: equippedAmmoFallback,
+                    item_id: equippedFallbackId,
                     depletion_mode: "Deplete",
                     quantity_override: null,
                     enabled: true,
@@ -1159,11 +1603,13 @@ export function LoadoutBuilder({
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
                 >
                   <option value="">None</option>
-                  {options.map((it) => {
+                  {options.map(({ item: it, unlocked }) => {
                     const qty = getEffectiveConsumableQty(profile.owned_pool, it.id);
                     return (
                       <option key={it.id} value={it.id}>
-                        {it.display_name} {qty > 0 ? `(${formatCompact(qty)})` : ""}
+                        {it.display_name}
+                        {qty > 0 ? ` (${formatCompact(qty)})` : ""}
+                        {unlocked ? "" : " [Locked]"}
                       </option>
                     );
                   })}
@@ -1252,12 +1698,19 @@ export function LoadoutBuilder({
                   const itemId = e.target.value;
                   if (!itemId) return;
                   e.target.value = "";
-                  const key = itemId;
+                  const chosenItem = itemMap.get(itemId);
+                  const matchingSlots = skillToolbeltSlots.filter((s) =>
+                    itemMatchesToolbeltSlot(chosenItem, s),
+                  );
+                  const chosenSlot =
+                    matchingSlots.find((s) => !activeLoadout.extra_consumables[s.id]) ??
+                    matchingSlots[0];
+                  if (!chosenSlot) return;
                   commitLoadout({
                     ...activeLoadout,
                     extra_consumables: {
                       ...activeLoadout.extra_consumables,
-                      [key]: {
+                      [chosenSlot.id]: {
                         item_id: itemId,
                         depletion_mode: "Deplete",
                         quantity_override: null,
@@ -1269,17 +1722,12 @@ export function LoadoutBuilder({
                 className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
               >
                 <option value="">+ Add extra consumable…</option>
-                {catalog.items
-                  .filter(
-                    (it) =>
-                      (it.is_consumable || it.can_equip_quantity) &&
-                      !activeLoadout.extra_consumables[it.id],
-                  )
-                  .map((it) => (
-                    <option key={it.id} value={it.id}>
-                      {it.display_name}
-                    </option>
-                  ))}
+                {extraConsumableCandidates.map(({ item: it, unlocked }) => (
+                  <option key={it.id} value={it.id}>
+                    {it.display_name}
+                    {unlocked ? "" : " [Locked]"}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -1289,39 +1737,31 @@ export function LoadoutBuilder({
               {Object.entries(activeLoadout.extra_consumables).map(([slotKey, cfg]) => {
                 const it = itemMap.get(cfg.item_id);
                 const label = it?.display_name ?? shortEntityId(cfg.item_id);
+                const slotDef = catalog.toolbelt_slots.find((s) => s.id === slotKey);
+                const slotLabel = slotDef?.display_name ?? shortEntityId(slotKey);
+                const updateExtra = (patch: Partial<ConsumableSlotConfig>) =>
+                  commitLoadout({
+                    ...activeLoadout,
+                    extra_consumables: {
+                      ...activeLoadout.extra_consumables,
+                      [slotKey]: { ...cfg, ...patch },
+                    },
+                  });
                 return (
                   <div
                     key={slotKey}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+                    className="space-y-2 rounded border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
                   >
-                    <div className="flex items-center gap-2">
-                      <GameIcon iconUrl={it?.icon_url} label={label} size={18} decorative />
-                      <span className="font-medium text-slate-200">{label}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <select
-                        aria-label={`${label} depletion mode`}
-                        value={cfg.depletion_mode}
-                        onChange={(e) =>
-                          commitLoadout({
-                            ...activeLoadout,
-                            extra_consumables: {
-                              ...activeLoadout.extra_consumables,
-                              [slotKey]: {
-                                ...cfg,
-                                depletion_mode: e.target.value as DepletionMode,
-                              },
-                            },
-                          })
-                        }
-                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-200"
-                      >
-                        {DEPLETION_MODES.map((m) => (
-                          <option key={m.value} value={m.value}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <GameIcon iconUrl={it?.icon_url} label={label} size={18} decorative />
+                        <div>
+                          <span className="font-medium text-slate-200">{label}</span>
+                          <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                            {slotLabel}
+                          </span>
+                        </div>
+                      </div>
                       <button
                         type="button"
                         aria-label={`Remove ${label}`}
@@ -1334,6 +1774,59 @@ export function LoadoutBuilder({
                       >
                         Remove
                       </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <select
+                        aria-label={`${label} depletion mode`}
+                        value={cfg.depletion_mode}
+                        onChange={(e) =>
+                          updateExtra({ depletion_mode: e.target.value as DepletionMode })
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-200"
+                      >
+                        {DEPLETION_MODES.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <label className="inline-flex items-center gap-1 text-[11px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          aria-label={`Enable ${label}`}
+                          checked={cfg.enabled}
+                          onChange={(e) => updateExtra({ enabled: e.target.checked })}
+                        />
+                        <span>Enabled</span>
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          htmlFor={`extra-consumable-override-${slotKey}`}
+                          className="text-[10px] text-slate-400"
+                        >
+                          Qty
+                        </label>
+                        <input
+                          id={`extra-consumable-override-${slotKey}`}
+                          aria-label={`${label} quantity override`}
+                          type="number"
+                          min={0}
+                          placeholder="Pool"
+                          value={cfg.quantity_override ?? ""}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            if (raw === "") {
+                              updateExtra({ quantity_override: null });
+                            } else {
+                              const parsed = Number.parseInt(raw, 10);
+                              if (Number.isFinite(parsed) && parsed >= 0) {
+                                updateExtra({ quantity_override: parsed });
+                              }
+                            }
+                          }}
+                          className="w-20 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-right text-[11px] text-slate-100 tabular-nums placeholder:text-slate-500"
+                        />
+                      </div>
                     </div>
                   </div>
                 );

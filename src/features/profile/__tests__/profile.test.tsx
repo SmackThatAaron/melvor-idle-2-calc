@@ -7,7 +7,11 @@ import { App } from "../../../App";
 import { AfkScheduleModal } from "../../../components/AfkScheduleModal";
 import { GameIcon } from "../../../components/GameIcon";
 import { GlobalHeader } from "../../../components/GlobalHeader";
-import { normalizeGameIconUrl } from "../../../lib/format";
+import {
+  formatCompact,
+  formatHours,
+  normalizeGameIconUrl,
+} from "../../../lib/format";
 import type {
   AfkSchedule,
   AutoEquipResult,
@@ -17,7 +21,13 @@ import type {
   SaveImportDto,
   SyncStatusDto,
 } from "../../../lib/types";
-import { createDefaultProfile } from "../../../lib/types";
+import {
+  agilityTechniqueXpForLevel,
+  createDefaultProfile,
+  huntingJournalXpForLevel,
+  isItemOwnedInPool,
+  standardXpForLevel,
+} from "../../../lib/types";
 import { LoadoutBuilder } from "../LoadoutBuilder";
 import { OwnedItemsPanel } from "../OwnedItemsPanel";
 import { ProfileView } from "../ProfileView";
@@ -1271,7 +1281,9 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
 
     const prayerSlot2 = screen.getByLabelText(/Combat Slot2/i);
     expect(prayerSlot2).toHaveValue("MelvorBase:Piety");
-    expect(within(prayerSlot2).getByRole("option", { name: "Piety" })).toBeInTheDocument();
+    expect(
+      within(prayerSlot2).getByRole("option", { name: /Piety \[Locked\]/i }),
+    ).toBeInTheDocument();
 
     // Finding #3: 2H weapon appears in Weapon slot and NEVER in Offhand slot
     const weaponSlot = screen.getByLabelText(/Weapon slot/i);
@@ -1770,10 +1782,10 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     await user.click(screen.getByRole("button", { name: /Slayer & Thieving/i }));
     await user.click(screen.getByRole("checkbox", { name: /Block Goblin/i }));
 
-    // Loadout Builder: set active potion + switch DepletionMode to SelfSustain
+    // Loadout Builder: set active Combat potion + switch DepletionMode to SelfSustain
     await user.click(screen.getByRole("tab", { name: /Loadout Builder/i }));
     const potionSelect = screen.getByLabelText(/Active Potion/i);
-    await user.selectOptions(potionSelect, "MelvorBase:WoodcuttingPotionII");
+    await user.selectOptions(potionSelect, "MelvorBase:CombatPotionI");
     const depletionSelect = screen.getByLabelText(/Active Potion depletion mode/i);
     await user.selectOptions(depletionSelect, "SelfSustain");
 
@@ -1791,6 +1803,9 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       "MelvorBase:Goblin",
     );
     expect(saved.skill_loadouts["MelvorBase:Combat"]?.potion?.depletion_mode).toBe("SelfSustain");
+    expect(
+      saved.skill_loadouts["MelvorBase:Combat"]?.toolbelt["MelvorBase:CombatPotion"],
+    ).toBe("MelvorBase:CombatPotionI");
 
     // SaveImportModal close-cleanup hygiene: closing mid-import resets busy state cleanly
     const pendingImport: { resolve: ((val: SaveImportDto) => void) | null } = { resolve: null };
@@ -2109,5 +2124,893 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       charges_left: 250,
       is_activated: true,
     });
+  });
+
+  it("Wave E1 (C1, C2, H4): syncs Potion <-> Toolbelt Potion bidirectionally, filters strictly by skill toolbelt slot, resets stale overrides on swap, and keys extra_consumables by ToolbeltSlot ID", async () => {
+    const user = userEvent.setup();
+    const base = buildMockCatalog();
+    const catalog: CatalogIndexDto = {
+      ...base,
+      toolbelt_slots: [
+        ...base.toolbelt_slots,
+        {
+          id: "MelvorBase:CombatUtility",
+          display_name: "Combat Utility",
+          skill_id: "MelvorBase:Combat",
+          fits_type: "MelvorBase:CombatUtility",
+          unlock_requirements: [],
+        },
+      ],
+      items: [
+        ...base.items,
+        {
+          id: "MelvorBase:CombatPotionII",
+          display_name: "Combat Potion II",
+          description: "+10% melee accuracy",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 80 },
+          bank_tags: ["MelvorBase:Potion"],
+          is_consumable: true,
+          is_equipment: false,
+          is_toolbelt: true,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: "MelvorBase:CombatPotion",
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: true,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:QuestFakePotion",
+          display_name: "Quest Mystery Potion",
+          description: "Non-toolbelt quest item",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 0 },
+          bank_tags: ["MelvorBase:Potion"],
+          is_consumable: false,
+          is_equipment: false,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:WhetstoneCharge",
+          display_name: "Whetstone Charge",
+          description: "Combat utility consumable",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 20 },
+          bank_tags: ["MelvorBase:Toolbelt"],
+          is_consumable: true,
+          is_equipment: false,
+          is_toolbelt: true,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: "MelvorBase:CombatUtility",
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: true,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+      ],
+    };
+
+    const initialProfile = buildTestProfile(catalog);
+    let latestProfile = initialProfile;
+    function Harness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      return (
+        <StrictMode>
+          <LoadoutBuilder
+            catalog={catalog}
+            profile={profile}
+            previewLocked={false}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<Harness />);
+
+    const potionSelect = screen.getByLabelText(/Active Potion/i);
+    const toolbeltPotionSelect = screen.getByLabelText(/Combat Potion toolbelt slot/i);
+
+    // Strict filtering: Combat Potion I & II appear; Woodcutting Potion II & non-toolbelt Quest potion do NOT
+    expect(within(potionSelect).getByRole("option", { name: /^Combat Potion I$/i })).toBeInTheDocument();
+    expect(within(potionSelect).getByRole("option", { name: /^Combat Potion II$/i })).toBeInTheDocument();
+    expect(
+      within(potionSelect).queryByRole("option", { name: /Woodcutting Potion II/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(potionSelect).queryByRole("option", { name: /Quest Mystery Potion/i }),
+    ).not.toBeInTheDocument();
+
+    // Selecting potion updates toolbelt potion slot too
+    await user.selectOptions(potionSelect, "MelvorBase:CombatPotionI");
+    expect(toolbeltPotionSelect).toHaveValue("MelvorBase:CombatPotionI");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.toolbelt["MelvorBase:CombatPotion"]).toBe(
+      "MelvorBase:CombatPotionI",
+    );
+
+    // Set quantity_override and disable potion -> toolbelt slot clears so no ghost buff stays equipped
+    const overrideInput = document.getElementById("consumable-override-potion") as HTMLInputElement;
+    await user.type(overrideInput, "75");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.potion?.quantity_override).toBe(75);
+
+    const potionCard = potionSelect.closest("div")!;
+    const enabledCheckbox = within(potionCard).getByRole("checkbox");
+    await user.click(enabledCheckbox);
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.potion?.enabled).toBe(false);
+    expect(
+      latestProfile.skill_loadouts["MelvorBase:Combat"]?.toolbelt["MelvorBase:CombatPotion"],
+    ).toBeUndefined();
+
+    // Swapping to Combat Potion II resets stale quantity_override=null & enabled=true and syncs toolbelt
+    await user.selectOptions(potionSelect, "MelvorBase:CombatPotionII");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.potion).toMatchObject({
+      item_id: "MelvorBase:CombatPotionII",
+      quantity_override: null,
+      enabled: true,
+    });
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.toolbelt["MelvorBase:CombatPotion"]).toBe(
+      "MelvorBase:CombatPotionII",
+    );
+
+    // Clearing via toolbelt potion slot clears Active Potion too
+    await user.selectOptions(toolbeltPotionSelect, "");
+    expect(potionSelect).toHaveValue("");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.potion).toBeNull();
+
+    // C2: Extra Consumables keyed by ToolbeltSlot ID ("MelvorBase:CombatUtility") with enabled + qty override
+    const addExtraSelect = screen.getByLabelText(/Add extra consumable item/i);
+    await user.selectOptions(addExtraSelect, "MelvorBase:WhetstoneCharge");
+    const extras = latestProfile.skill_loadouts["MelvorBase:Combat"]?.extra_consumables ?? {};
+    expect(extras["MelvorBase:CombatUtility"]).toEqual({
+      item_id: "MelvorBase:WhetstoneCharge",
+      depletion_mode: "Deplete",
+      quantity_override: null,
+      enabled: true,
+    });
+    expect(extras["MelvorBase:WhetstoneCharge"]).toBeUndefined();
+
+    // Cannot add duplicate WhetstoneCharge
+    expect(
+      within(addExtraSelect).queryByRole("option", { name: /Whetstone Charge/i }),
+    ).not.toBeInTheDocument();
+
+    // Toggle enabled & set quantity override on extra consumable row
+    await user.click(screen.getByRole("checkbox", { name: /Enable Whetstone Charge/i }));
+    const extraQty = screen.getByLabelText(/Whetstone Charge quantity override/i);
+    await user.type(extraQty, "120");
+    expect(
+      latestProfile.skill_loadouts["MelvorBase:Combat"]?.extra_consumables["MelvorBase:CombatUtility"],
+    ).toMatchObject({
+      enabled: false,
+      quantity_override: 120,
+    });
+  });
+
+  it("Wave E1 (C3, M2, M7): classifies is_hunting_trap items (BasicSnare) in LoadoutBuilder & OwnedItemsPanel, excludes Rune Platebody/Bows from Runes & Ammo, and zeroes stock when unchecking Owned", async () => {
+    const user = userEvent.setup();
+    const base = buildMockCatalog();
+    const catalog: CatalogIndexDto = {
+      ...base,
+      items: [
+        ...base.items,
+        {
+          id: "MelvorBase:BasicSnare",
+          display_name: "Basic Snare",
+          description: "Catches small forest game",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 12 },
+          bank_tags: ["MelvorBase:Hunting"],
+          is_consumable: true,
+          is_equipment: false,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          is_hunting_trap: true,
+          is_fishing_bait: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:RunePlatebody",
+          display_name: "Rune Platebody",
+          description: "Runite chest armour",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 1500 },
+          bank_tags: ["MelvorBase:Equipment"],
+          is_consumable: false,
+          is_equipment: true,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          is_hunting_trap: false,
+          is_fishing_bait: false,
+          equipment_slot_type: "MelvorBase:Platebody",
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:OakShortbow",
+          display_name: "Oak Shortbow",
+          description: "Ranged bow",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 100 },
+          bank_tags: ["MelvorBase:Equipment"],
+          is_consumable: false,
+          is_equipment: true,
+          is_toolbelt: false,
+          is_weapon: true,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          is_hunting_trap: false,
+          is_fishing_bait: false,
+          equipment_slot_type: "MelvorBase:Weapon",
+          occupies_slots: ["MelvorBase:Offhand"],
+          toolbelt_slot: null,
+          weapon_type: "MelvorBase:Bow",
+          damage_type: "MelvorBase:Ranged",
+          elements: [],
+          ammo_type: "MelvorBase:Arrows",
+          required_ammo_type: "MelvorBase:Arrows",
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:AirRune",
+          display_name: "Air Rune",
+          description: "Elemental rune",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 5 },
+          bank_tags: ["MelvorBase:Magic"],
+          is_consumable: true,
+          is_equipment: false,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          is_hunting_trap: false,
+          is_fishing_bait: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+      ],
+    };
+
+    const initialProfile = buildTestProfile(catalog);
+    initialProfile.owned_pool.bank_quantities["MelvorBase:BasicSnare"] = 30;
+    let latestProfile = initialProfile;
+
+    function Harness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      return (
+        <StrictMode>
+          <ProfileView
+            catalog={catalog}
+            profile={profile}
+            isDirty={false}
+            saving={false}
+            previewLocked={false}
+            syncStatus={buildSyncStatus(catalog)}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+            onSaveProfile={async () => {}}
+            onOpenSaveImport={() => {}}
+            onSyncSteam={async () => {}}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<Harness />);
+
+    // 1. OwnedItemsPanel: BasicSnare appears in Bait & Traps; unchecking Owned removes bank stock too
+    await user.click(screen.getByRole("tab", { name: /Owned Items & Consumables/i }));
+    await user.click(screen.getByRole("button", { name: /Bait & Traps/i }));
+    expect(screen.getByText("Basic Snare")).toBeInTheDocument();
+
+    const snareOwnedCb = screen.getByRole("checkbox", { name: /Own Basic Snare/i });
+    expect(snareOwnedCb).toBeChecked();
+    await user.click(snareOwnedCb);
+    expect(snareOwnedCb).not.toBeChecked();
+    expect(isItemOwnedInPool(latestProfile.owned_pool, "MelvorBase:BasicSnare")).toBe(false);
+
+    // 2. OwnedItemsPanel: Runes & Ammo includes Air Rune and EXCLUDES Rune Platebody & Oak Shortbow
+    await user.click(screen.getByRole("button", { name: /Runes & Ammo/i }));
+    expect(screen.getByText("Air Rune")).toBeInTheDocument();
+    expect(screen.queryByText("Rune Platebody")).not.toBeInTheDocument();
+    expect(screen.queryByText("Oak Shortbow")).not.toBeInTheDocument();
+
+    // 3. LoadoutBuilder: BasicSnare appears in Hunting Trap selector
+    await user.click(screen.getByRole("tab", { name: /Loadout Builder/i }));
+    const trapSelect = document.getElementById("consumable-item-trap") as HTMLSelectElement;
+    expect(within(trapSelect).getByRole("option", { name: /Basic Snare/i })).toBeInTheDocument();
+  });
+
+  it("Wave E1 (C4, H6, H7, H8, H9, M4, L3): syncs Skill/Hunting/Agility XP on level edits, re-enables 0-charge Aurora, renders Mastery 5% + Auto-active, cleans Farming/Ranching ghosts & caps Ranching animal_limit", async () => {
+    const user = userEvent.setup();
+    const base = buildMockCatalog();
+    const catalog: CatalogIndexDto = {
+      ...base,
+      mastery_guild_ranks: [
+        {
+          id: "MelvorBase:WoodcuttingRank1",
+          skill_id: "MelvorBase:Woodcutting",
+          display_name: "Novice Logger",
+          point_percent_required: 0.05,
+        },
+      ],
+      mastery_guild_bonuses: [
+        {
+          id: "MelvorBase:WoodcuttingBonusDerived",
+          skill_id: "MelvorBase:Woodcutting",
+          display_name: "Forest Mastery",
+          custom_description: "+3% Woodcutting XP",
+          requirements: [
+            { is_or: false, kind: { Level: { skill_id: "MelvorBase:Woodcutting", level: 10 } } },
+          ],
+        },
+      ],
+      rare_bonuses_events: [
+        {
+          id: "MelvorBase:CombatAurora",
+          display_name: "Combat Aurora",
+          icon_url: null,
+          charges: 180,
+          skill_id: "MelvorBase:Combat",
+          requirements: [],
+        },
+      ],
+      farming_categories: [
+        ...base.farming_categories,
+        {
+          id: "MelvorBase:SpecialTree",
+          display_name: "Special Tree",
+          icon_url: null,
+          can_water: false,
+          can_compost: false,
+        },
+      ],
+      farming_plots: [
+        ...base.farming_plots,
+        {
+          id: "MelvorBase:NoCompostPlot",
+          display_name: "Dry Tree Plot",
+          category: "MelvorBase:SpecialTree",
+          costs: { items: [], currencies: [] },
+          requirements: [],
+        },
+      ],
+      ranching_enclosures: [
+        {
+          id: "MelvorBase:SmallPen",
+          display_name: "Small Pen",
+          icon_url: null,
+          animals: ["MelvorBase:Chicken"],
+          animal_limit: 2,
+          costs: { items: [], currencies: [] },
+          upgrades_to: null,
+          requirements: [],
+        },
+      ],
+      ranching_animals: [
+        {
+          id: "MelvorBase:Chicken",
+          display_name: "Chicken",
+          icon_url: null,
+          base_variant: "MelvorBase:WhiteChicken",
+          variants: ["MelvorBase:GoldenChicken"],
+          products: [],
+          requirements: [],
+        },
+      ],
+      ranching_animal_variants: [
+        {
+          id: "MelvorBase:GoldenChicken",
+          display_name: "Golden Chicken",
+          icon_url: null,
+          has_global_bonuses: true,
+          requirements: [],
+        },
+      ],
+    };
+
+    const initialProfile = buildTestProfile(catalog);
+    initialProfile.skills["MelvorBase:Woodcutting"] = {
+      level: 80,
+      xp: standardXpForLevel(80) + 500,
+    };
+    initialProfile.active_rare_bonus_events = {
+      "MelvorBase:Combat": {
+        event_id: "MelvorBase:CombatAurora",
+        charges_left: 0,
+        is_activated: true,
+      },
+    };
+    initialProfile.farming.unlocked_plots = ["MelvorBase:AllotmentPlot1", "MelvorBase:NoCompostPlot"];
+    initialProfile.unlocked_farming_plots = ["MelvorBase:AllotmentPlot1", "MelvorBase:NoCompostPlot"];
+    initialProfile.farming.plot_assignments["MelvorBase:AllotmentPlot1"] = {
+      recipe_id: "MelvorBase:Potato",
+      providing_bonuses: true,
+      compost_item_id: null,
+      auto_plant: true,
+      auto_harvest: true,
+      auto_compost: false,
+      auto_water: false,
+    };
+    initialProfile.ranching.unlocked_lands = ["MelvorBase:MeadowLand1"];
+    initialProfile.unlocked_ranching_lands = ["MelvorBase:MeadowLand1"];
+
+    let latestProfile = initialProfile;
+    function Harness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      return (
+        <StrictMode>
+          <ProfileView
+            catalog={catalog}
+            profile={profile}
+            isDirty={false}
+            saving={false}
+            previewLocked={false}
+            syncStatus={buildSyncStatus(catalog)}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+            onSaveProfile={async () => {}}
+            onOpenSaveImport={() => {}}
+            onSyncSteam={async () => {}}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<Harness />);
+
+    // 1. C4: Downward skill edit & Reset All to 1 reset stale high XP cleanly
+    const wcLevel = screen.getByLabelText(/Woodcutting level/i);
+    await user.clear(wcLevel);
+    await user.type(wcLevel, "20");
+    await user.tab();
+    expect(latestProfile.skills["MelvorBase:Woodcutting"]).toEqual({
+      level: 20,
+      xp: standardXpForLevel(20),
+    });
+
+    await user.click(screen.getByRole("button", { name: /Reset All to 1/i }));
+    expect(latestProfile.skills["MelvorBase:Woodcutting"]).toEqual({ level: 1, xp: 0 });
+
+    // Restore Woodcutting level to 15 so derived Mastery Guild bonus is active
+    await user.clear(wcLevel);
+    await user.type(wcLevel, "15");
+    await user.tab();
+
+    // Hunting Journal bidirectional sync
+    await user.click(screen.getByRole("button", { name: /Hunting Journal/i }));
+    const rabbitLvl = screen.getByLabelText(/Forest Rabbit journal level/i);
+    await user.clear(rabbitLvl);
+    await user.type(rabbitLvl, "10");
+    await user.tab();
+    expect(latestProfile.hunting_journal["MelvorBase:ForestRabbit"]?.journal_xp).toBe(
+      huntingJournalXpForLevel(10),
+    );
+
+    // Agility Technique bidirectional sync
+    await user.click(screen.getByRole("button", { name: /Agility Techniques/i }));
+    const vaultLvl = screen.getByLabelText(/Vaulting technique level/i);
+    await user.clear(vaultLvl);
+    await user.type(vaultLvl, "12");
+    await user.tab();
+    expect(latestProfile.agility_techniques["MelvorBase:Vaulting"]?.xp).toBe(
+      agilityTechniqueXpForLevel(12),
+    );
+
+    // 2. H8: Skill Aurora with charges_left === 0 re-enables with default ev.charges (180)
+    await user.click(screen.getByRole("button", { name: /^Astrology$/i }));
+    const auroraCb = screen.getByRole("checkbox", { name: /Combat Aurora/i });
+    expect(auroraCb).not.toBeChecked();
+    await user.click(auroraCb);
+    expect(auroraCb).toBeChecked();
+    expect(latestProfile.active_rare_bonus_events?.["MelvorBase:Combat"]).toEqual({
+      event_id: "MelvorBase:CombatAurora",
+      charges_left: 180,
+      is_activated: true,
+    });
+
+    // 3. H9 & M4: Mastery Guild 0.05 -> "5%" and derived-active bonus displays Auto-active & checked
+    await user.click(screen.getByRole("button", { name: /Mastery Guild/i }));
+    expect(screen.getByText("5%")).toBeInTheDocument();
+    expect(screen.getByText("Auto-active")).toBeInTheDocument();
+    const bonusCb = screen.getByRole("checkbox", { name: /Forest Mastery/i });
+    expect(bonusCb).toBeChecked();
+
+    // 4. H6 & L3: Farming plot uncheck deletes ghost plot_assignments; Dry Tree Plot hides Compost/Auto Water
+    await user.click(screen.getByRole("button", { name: /^Farming$/i }));
+    expect(document.getElementById("plot-compost-MelvorBase:NoCompostPlot")).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: /Allotment Plot 1/i }));
+    expect(latestProfile.farming.plot_assignments["MelvorBase:AllotmentPlot1"]).toBeUndefined();
+    expect(latestProfile.unlocked_farming_plots).not.toContain("MelvorBase:AllotmentPlot1");
+
+    // 5. H6 & H7: Ranching animal_limit cap, variant_id: null, and unchecking land deletes ghost enclosure
+    await user.click(screen.getByRole("button", { name: /^Ranching$/i }));
+    const encSelect = document.getElementById("ranch-enc-MelvorBase:MeadowLand1") as HTMLSelectElement;
+    await user.selectOptions(encSelect, "MelvorBase:SmallPen");
+
+    const addAnimalBtn = screen.getByRole("button", { name: /\+ Add Animal/i });
+    await user.click(addAnimalBtn);
+    expect(latestProfile.ranching.enclosures["MelvorBase:MeadowLand1"]?.animals[0]).toEqual({
+      animal_id: "MelvorBase:Chicken",
+      variant_id: null,
+      count: 1,
+    });
+    expect(addAnimalBtn).toBeEnabled();
+    await user.click(addAnimalBtn);
+    // Limit is 2: button MUST now be disabled!
+    expect(addAnimalBtn).toBeDisabled();
+
+    // Unchecking land deletes enclosures & unlocked_ranching_enclosures ghost entries
+    await user.click(screen.getByRole("checkbox", { name: /Green Meadow/i }));
+    expect(latestProfile.ranching.enclosures["MelvorBase:MeadowLand1"]).toBeUndefined();
+    expect(latestProfile.unlocked_ranching_enclosures["MelvorBase:MeadowLand1"]).toBeUndefined();
+  });
+
+  it("Wave E1: formats boundary hours/compact numbers cleanly and keeps AfkScheduleModal submitting state intact when schedule prop updates while open", async () => {
+    expect(formatHours(0.9999)).toBe("1h");
+    expect(formatCompact(999_999)).toBe("1.00M");
+
+    const user = userEvent.setup();
+    const pendingRef: { resolve: (() => void) | null } = { resolve: null };
+    const onApply = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          pendingRef.resolve = resolve;
+        }),
+    );
+
+    function PropUpdateHarness() {
+      const [open, setOpen] = useState(true);
+      const [schedule, setSchedule] = useState<AfkSchedule>("Continuous");
+      return (
+        <StrictMode>
+          <button
+            type="button"
+            onClick={() => setSchedule({ SingleWindow: { hours: 12, offline_cap_hours: null } })}
+          >
+            Mutate Schedule Prop
+          </button>
+          <AfkScheduleModal
+            open={open}
+            schedule={schedule}
+            offlineCapHours={null}
+            onClose={() => setOpen(false)}
+            onApply={onApply}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<PropUpdateHarness />);
+
+    await user.click(screen.getByRole("radio", { name: /Multi-Block Repeating/i }));
+    // Repeating blocks exceeding 8760h are rejected
+    const block0 = screen.getByLabelText(/Block 1 \(h\)/i);
+    await user.clear(block0);
+    await user.type(block0, "9000");
+    await user.click(screen.getByRole("button", { name: /Apply Schedule/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/8,760/i);
+    expect(onApply).not.toHaveBeenCalled();
+
+    // Valid submit enters submitting state; prop change while open must NOT reset submitting!
+    await user.clear(block0);
+    await user.type(block0, "6");
+    await user.click(screen.getByRole("button", { name: /Apply Schedule/i }));
+    expect(screen.getByRole("button", { name: /Applying/i })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /Mutate Schedule Prop/i }));
+    expect(screen.getByRole("button", { name: /Applying/i })).toBeDisabled();
+
+    pendingRef.resolve?.();
+    await waitFor(() => {
+      expect(onApply).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("Wave E1 (H3, M3, M6, L1, GlobalHeader M2): evicts ammo-occupying weapons, resets incompatible stance, counts toolbelt set bonuses, prefers GoldPieces over GP:0, and supports WAI-ARIA tablist focus", async () => {
+    const user = userEvent.setup();
+    const base = buildMockCatalog();
+    const catalog: CatalogIndexDto = {
+      ...base,
+      equipment_slots: [
+        ...base.equipment_slots,
+        {
+          id: "MelvorBase:Ammo",
+          display_name: "Ammo",
+          fits_type: "MelvorBase:Ammo",
+          unlock_requirements: [],
+        },
+      ],
+      equipment_set_bonuses: [
+        ...base.equipment_set_bonuses,
+        {
+          id: "MelvorBase:LoggerToolbeltSet",
+          display_name: "Master Logger Set",
+          items: ["MelvorBase:BronzeAxe", "MelvorBase:WoodcuttingPotionII"],
+          tier_counts: [2],
+        },
+      ],
+      items: [
+        ...base.items,
+        {
+          id: "MelvorBase:BronzeJavelin",
+          display_name: "Bronze Javelin",
+          description: "Throwing weapon occupying Ammo slot",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 10 },
+          bank_tags: ["MelvorBase:Equipment"],
+          is_consumable: false,
+          is_equipment: true,
+          is_toolbelt: false,
+          is_weapon: true,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: "MelvorBase:Weapon",
+          occupies_slots: ["MelvorBase:Ammo"],
+          toolbelt_slot: null,
+          weapon_type: "MelvorBase:Javelin",
+          damage_type: "MelvorBase:Ranged",
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:IronArrow",
+          display_name: "Iron Arrow",
+          description: "Standard iron arrows",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 5 },
+          bank_tags: ["MelvorBase:Ammo"],
+          is_consumable: true,
+          is_equipment: true,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: "MelvorBase:Ammo",
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: "MelvorBase:Arrows",
+          base_healing: null,
+          can_equip_quantity: true,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+      ],
+      attack_stances: [
+        ...base.attack_stances,
+        {
+          id: "MelvorBase:Accurate",
+          display_name: "Accurate",
+          icon_url: null,
+          combat_style: "MelvorBase:Ranged",
+        },
+      ],
+      weapon_types: [
+        ...base.weapon_types,
+        {
+          id: "MelvorBase:Javelin",
+          display_name: "Javelin",
+          stances: ["MelvorBase:Accurate"],
+        },
+      ],
+    };
+
+    const initialProfile = buildTestProfile(catalog);
+    initialProfile.owned_pool.currencies = {
+      "MelvorBase:GP": 0,
+      "MelvorBase:GoldPieces": 250000,
+    };
+    initialProfile.skill_loadouts["MelvorBase:Combat"] = {
+      equipment: { "MelvorBase:Weapon": "MelvorBase:BronzeJavelin" },
+      toolbelt: {},
+      food: null,
+      potion: null,
+      bait: null,
+      trap: null,
+      ammo: null,
+      extra_consumables: {},
+      attack_stance: "MelvorBase:Accurate",
+      magic_spell: null,
+      magic_imbuement: null,
+      prayers: {},
+      rune_depletion_mode: "Deplete",
+      prayer_depletion_mode: "Deplete",
+      trapless_enabled: false,
+    };
+    initialProfile.skill_loadouts["MelvorBase:Woodcutting"] = {
+      equipment: {},
+      toolbelt: {
+        "MelvorBase:WoodcuttingAxe": "MelvorBase:BronzeAxe",
+        "MelvorBase:WoodcuttingPotion": "MelvorBase:WoodcuttingPotionII",
+      },
+      food: null,
+      potion: null,
+      bait: null,
+      trap: null,
+      ammo: null,
+      extra_consumables: {},
+      attack_stance: null,
+      magic_spell: null,
+      magic_imbuement: null,
+      prayers: {},
+      rune_depletion_mode: "Deplete",
+      prayer_depletion_mode: "Deplete",
+      trapless_enabled: false,
+    };
+
+    let latestProfile = initialProfile;
+    function Harness() {
+      const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+      const [tab, setTab] = useState<"calculator" | "rankings" | "profile" | "combat">("profile");
+      return (
+        <StrictMode>
+          <GlobalHeader
+            activeTab={tab}
+            onSelectTab={setTab}
+            profiles={[]}
+            activeProfile={profile}
+            isProfileDirty={false}
+            savingProfile={false}
+            onSelectProfile={() => {}}
+            onSaveProfile={async () => {}}
+            onOpenCreateClone={() => {}}
+            onDeleteProfile={async () => {}}
+            onOpenSaveImport={() => {}}
+            syncStatus={buildSyncStatus(catalog)}
+            syncing={false}
+            onSyncSteam={async () => {}}
+            catalog={catalog}
+            denominator="ActiveTime"
+            onChangeDenominator={() => {}}
+            previewLocked={false}
+            onTogglePreviewLocked={() => {}}
+            trialDepth={2000}
+            onChangeTrialDepth={() => {}}
+            simProgress={null}
+            onCancelSim={() => {}}
+            onOpenAfkSchedule={() => {}}
+            onChangeTimeWeather={() => {}}
+          />
+          <ProfileView
+            catalog={catalog}
+            profile={profile}
+            isDirty={false}
+            saving={false}
+            previewLocked={false}
+            syncStatus={buildSyncStatus(catalog)}
+            onChangeProfile={(next) => {
+              latestProfile = next;
+              setProfile(next);
+            }}
+            onSaveProfile={async () => {}}
+            onOpenSaveImport={() => {}}
+            onSyncSteam={async () => {}}
+          />
+        </StrictMode>
+      );
+    }
+
+    render(<Harness />);
+
+    // L1: GoldPieces (250.0K) takes precedence over GP: 0
+    expect(screen.getByText("250.0K")).toBeInTheDocument();
+
+    // GlobalHeader M2: WAI-ARIA roving tabIndex & Home/End focus movement
+    const profileTab = screen.getByRole("tab", { name: /Profile & Loadouts/i });
+    const calcTab = screen.getByRole("tab", { name: /Calculator/i });
+    const combatTab = screen.getByRole("tab", { name: /Combat Lab/i });
+    expect(profileTab).toHaveAttribute("tabindex", "0");
+    expect(calcTab).toHaveAttribute("tabindex", "-1");
+    profileTab.focus();
+    await user.keyboard("{Home}");
+    expect(calcTab).toHaveFocus();
+    expect(calcTab).toHaveAttribute("tabindex", "0");
+    await user.keyboard("{End}");
+    expect(combatTab).toHaveFocus();
+
+    // H3 & M6: Equipping Ranged Ammo evicts Bronze Javelin (occupies_slots: ["MelvorBase:Ammo"])
+    // and clears incompatible Ranged stance "MelvorBase:Accurate"
+    await user.click(screen.getByRole("tab", { name: /Loadout Builder/i }));
+    const ammoConsumable = document.getElementById("consumable-item-ammo") as HTMLSelectElement;
+    await user.selectOptions(ammoConsumable, "MelvorBase:IronArrow");
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.equipment["MelvorBase:Ammo"]).toBe(
+      "MelvorBase:IronArrow",
+    );
+    expect(
+      latestProfile.skill_loadouts["MelvorBase:Combat"]?.equipment["MelvorBase:Weapon"],
+    ).toBeUndefined();
+    expect(latestProfile.skill_loadouts["MelvorBase:Combat"]?.attack_stance).toBeNull();
+
+    // M3: Toolbelt set bonus displays active count (2/2) on Woodcutting loadout
+    await user.selectOptions(screen.getByLabelText(/Loadout skill/i), "MelvorBase:Woodcutting");
+    expect(screen.getByText(/Master Logger Set \(2\/2\)/i)).toBeInTheDocument();
   });
 });

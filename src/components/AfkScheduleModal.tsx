@@ -69,6 +69,11 @@ export function AfkScheduleModal({
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const pressedOutsideRef = useRef(false);
+  const prevOpenRef = useRef(false);
+  const scheduleRef = useRef(schedule);
+  const offlineCapHoursRef = useRef(offlineCapHours);
+  scheduleRef.current = schedule;
+  offlineCapHoursRef.current = offlineCapHours;
 
   const initial = deriveDraftState(schedule, offlineCapHours);
   const [mode, setMode] = useState<ScheduleMode>(initial.mode);
@@ -91,15 +96,19 @@ export function AfkScheduleModal({
   // Synchronize native <dialog> top-layer state & enforce <dialog> close cleanup hygiene.
   useEffect(() => {
     const dialog = dialogRef.current;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
     if (open) {
-      const next = deriveDraftState(schedule, offlineCapHours);
-      setMode(next.mode);
-      setSingleHours(next.singleHours);
-      setBlocks(next.blocks);
-      setCapEnabled(next.capEnabled);
-      setCapHours(next.capHours);
-      setValidationError(null);
-      setSubmitting(false);
+      if (!wasOpen) {
+        const next = deriveDraftState(scheduleRef.current, offlineCapHoursRef.current);
+        setMode(next.mode);
+        setSingleHours(next.singleHours);
+        setBlocks(next.blocks);
+        setCapEnabled(next.capEnabled);
+        setCapHours(next.capHours);
+        setValidationError(null);
+        setSubmitting(false);
+      }
 
       if (dialog && !dialog.open) {
         dialog.showModal();
@@ -113,7 +122,7 @@ export function AfkScheduleModal({
         dialog.close();
       }
     }
-  }, [open, schedule, offlineCapHours]);
+  }, [open]);
 
   // Light-dismiss fallback for engines without HTMLDialogElement `closedBy` support.
   useEffect(() => {
@@ -149,6 +158,13 @@ export function AfkScheduleModal({
     };
   }, []);
 
+  const handleRequestClose = () => {
+    requestSeqRef.current += 1;
+    setSubmitting(false);
+    setValidationError(null);
+    onClose();
+  };
+
   const handleNativeClose = () => {
     const dialog = dialogRef.current;
     if (dialog) {
@@ -162,13 +178,15 @@ export function AfkScheduleModal({
     }
   };
 
-  const cycleTotalHours = blocks.reduce((acc, raw) => {
+  const rawCycleTotalHours = blocks.reduce((acc, raw) => {
     const parsed = Number(raw);
     return Number.isFinite(parsed) && parsed > 0 ? acc + parsed : acc;
   }, 0);
+  const cycleTotalHours = Number(rawCycleTotalHours.toFixed(2));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setValidationError(null);
 
     let parsedCap: number | null = null;
@@ -210,6 +228,13 @@ export function AfkScheduleModal({
         }
         parsedBlocks.push(hrs);
       }
+      const total = parsedBlocks.reduce((acc, hrs) => acc + hrs, 0);
+      if (!Number.isFinite(total) || total <= 0 || total > 8760) {
+        setValidationError(
+          "Repeating AFK cycle total must be a finite duration between 0 and 8,760 hours.",
+        );
+        return;
+      }
       nextSchedule = { Repeating: parsedBlocks };
     }
 
@@ -246,7 +271,7 @@ export function AfkScheduleModal({
         </div>
         <button
           type="button"
-          onClick={onClose}
+          onClick={handleRequestClose}
           aria-label="Close AFK schedule dialog"
           className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
         >
@@ -500,7 +525,7 @@ export function AfkScheduleModal({
         <div className="flex items-center justify-end gap-2.5 border-t border-slate-800 pt-4">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="rounded-md border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
             Cancel

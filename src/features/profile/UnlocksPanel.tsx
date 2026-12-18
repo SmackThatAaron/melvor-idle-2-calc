@@ -4,9 +4,15 @@ import { type InputHTMLAttributes, useMemo, useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
 import { shortEntityId } from "../../lib/format";
 import {
+  agilityTechniqueLevelFromXp,
+  agilityTechniqueXpForLevel,
   evaluateRequirementsLocal,
   HUNTING_JOURNAL_LEVEL_CAP,
+  huntingJournalLevelFromXp,
+  huntingJournalXpForLevel,
   MAX_LIVE_SKILL_LEVEL,
+  standardLevelFromXp,
+  standardXpForLevel,
   type CatalogIndexDto,
   type FarmingPlotAssignment,
   type PlayerProfile,
@@ -56,11 +62,16 @@ function toggleInList(list: string[], id: string, include: boolean): string[] {
   return Array.from(set).sort();
 }
 
+function formatFloatInputValue(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Number.isInteger(value) ? value : Number(value.toFixed(2));
+}
+
 function DraftNumberInput({
   value,
   min,
   max,
-  step = 1,
+  step,
   integer = true,
   onCommit,
   ...rest
@@ -77,6 +88,7 @@ function DraftNumberInput({
 >) {
   const [draft, setDraft] = useState<string | null>(null);
   const displayed = draft !== null ? draft : String(value);
+  const resolvedStep = step ?? (integer ? 1 : "any");
 
   return (
     <input
@@ -84,7 +96,7 @@ function DraftNumberInput({
       type="number"
       min={min}
       max={max}
-      step={step}
+      step={resolvedStep}
       value={displayed}
       onChange={(e) => {
         const raw = e.target.value;
@@ -126,6 +138,11 @@ export function UnlocksPanel({
     return map;
   }, [catalog.astrology_nodes]);
 
+  const farmingCategoryMap = useMemo(
+    () => new Map(catalog.farming_categories.map((c) => [c.id, c])),
+    [catalog.farming_categories],
+  );
+
   const farmingRecipes = useMemo(
     () => catalog.recipes.filter((r) => r.kind === "farming"),
     [catalog.recipes],
@@ -143,17 +160,31 @@ export function UnlocksPanel({
 
   const normalizedQuery = search.trim().toLowerCase();
 
-  const updateSkill = (skillId: string, level: number, xp?: number) => {
+  const updateSkill = (skillId: string, patch: { level?: number; xp?: number }) => {
     const prev =
       profile.skills[skillId] ??
       (skillId === "MelvorBase:Hitpoints" ? { level: 10, xp: 1154 } : { level: 1, xp: 0 });
+    let nextLevel = prev.level;
+    let nextXp = prev.xp;
+    if (patch.xp !== undefined) {
+      nextXp = Math.max(0, patch.xp);
+      nextLevel = standardLevelFromXp(nextXp, MAX_LIVE_SKILL_LEVEL);
+    } else if (patch.level !== undefined) {
+      nextLevel = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(1, Math.floor(patch.level)));
+      const minXp = standardXpForLevel(nextLevel);
+      const maxXpExclusive =
+        nextLevel < MAX_LIVE_SKILL_LEVEL ? standardXpForLevel(nextLevel + 1) : Infinity;
+      if (prev.xp < minXp || prev.xp >= maxXpExclusive) {
+        nextXp = minXp;
+      }
+    }
     onChangeProfile({
       ...profile,
       skills: {
         ...profile.skills,
         [skillId]: {
-          level,
-          xp: xp !== undefined ? xp : prev.xp,
+          level: nextLevel,
+          xp: nextXp,
         },
       },
     });
@@ -161,10 +192,16 @@ export function UnlocksPanel({
 
   const setAllSkillLevels = (level: number) => {
     const nextSkills = { ...profile.skills };
+    const clampedLevel = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(1, Math.floor(level)));
+    const minXp = standardXpForLevel(clampedLevel);
+    const maxXpExclusive =
+      clampedLevel < MAX_LIVE_SKILL_LEVEL ? standardXpForLevel(clampedLevel + 1) : Infinity;
     for (const s of catalog.skills) {
+      const prevXp = nextSkills[s.id]?.xp ?? 0;
+      const nextXp = prevXp < minXp || prevXp >= maxXpExclusive ? minXp : prevXp;
       nextSkills[s.id] = {
-        level,
-        xp: nextSkills[s.id]?.xp ?? 0,
+        level: clampedLevel,
+        xp: nextXp,
       };
     }
     onChangeProfile({ ...profile, skills: nextSkills });
@@ -179,11 +216,31 @@ export function UnlocksPanel({
       journal_level: 1,
       journal_xp: 0,
     };
+    const next = { ...prev, ...patch };
+    if (patch.journal_xp !== undefined && patch.journal_level === undefined) {
+      next.journal_xp = Math.max(0, patch.journal_xp);
+      next.journal_level = huntingJournalLevelFromXp(
+        next.journal_xp,
+        HUNTING_JOURNAL_LEVEL_CAP,
+      );
+    } else if (patch.journal_level !== undefined && patch.journal_xp === undefined) {
+      const lvl = Math.min(
+        HUNTING_JOURNAL_LEVEL_CAP,
+        Math.max(1, Math.floor(patch.journal_level)),
+      );
+      next.journal_level = lvl;
+      const minXp = huntingJournalXpForLevel(lvl);
+      const maxXpExclusive =
+        lvl < HUNTING_JOURNAL_LEVEL_CAP ? huntingJournalXpForLevel(lvl + 1) : Infinity;
+      if (prev.journal_xp < minXp || prev.journal_xp >= maxXpExclusive) {
+        next.journal_xp = minXp;
+      }
+    }
     onChangeProfile({
       ...profile,
       hunting_journal: {
         ...profile.hunting_journal,
-        [animalId]: { ...prev, ...patch },
+        [animalId]: next,
       },
     });
   };
@@ -192,12 +249,27 @@ export function UnlocksPanel({
     techId: string,
     patch: Partial<{ level: number; xp: number }>,
   ) => {
+    const techCap =
+      catalog.agility_techniques.find((t) => t.id === techId)?.level_cap ?? MAX_LIVE_SKILL_LEVEL;
     const prev = profile.agility_techniques[techId] ?? { level: 1, xp: 0 };
+    const next = { ...prev, ...patch };
+    if (patch.xp !== undefined && patch.level === undefined) {
+      next.xp = Math.max(0, patch.xp);
+      next.level = agilityTechniqueLevelFromXp(next.xp, techCap);
+    } else if (patch.level !== undefined && patch.xp === undefined) {
+      const lvl = Math.min(techCap, Math.max(1, Math.floor(patch.level)));
+      next.level = lvl;
+      const minXp = agilityTechniqueXpForLevel(lvl);
+      const maxXpExclusive = lvl < techCap ? agilityTechniqueXpForLevel(lvl + 1) : Infinity;
+      if (prev.xp < minXp || prev.xp >= maxXpExclusive) {
+        next.xp = minXp;
+      }
+    }
     onChangeProfile({
       ...profile,
       agility_techniques: {
         ...profile.agility_techniques,
-        [techId]: { ...prev, ...patch },
+        [techId]: next,
       },
     });
   };
@@ -229,13 +301,21 @@ export function UnlocksPanel({
   };
 
   const updateFarmingPlotUnlocked = (plotId: string, unlocked: boolean) => {
-    const nextUnlocked = toggleInList(profile.farming.unlocked_plots, plotId, unlocked);
+    const union = Array.from(
+      new Set([...profile.farming.unlocked_plots, ...profile.unlocked_farming_plots]),
+    );
+    const nextUnlocked = toggleInList(union, plotId, unlocked);
+    const nextAssignments = { ...profile.farming.plot_assignments };
+    if (!unlocked) {
+      delete nextAssignments[plotId];
+    }
     onChangeProfile({
       ...profile,
       unlocked_farming_plots: nextUnlocked,
       farming: {
         ...profile.farming,
         unlocked_plots: nextUnlocked,
+        plot_assignments: nextAssignments,
       },
     });
   };
@@ -266,13 +346,24 @@ export function UnlocksPanel({
   };
 
   const updateRanchingLandUnlocked = (landId: string, unlocked: boolean) => {
-    const nextLands = toggleInList(profile.ranching.unlocked_lands, landId, unlocked);
+    const union = Array.from(
+      new Set([...profile.ranching.unlocked_lands, ...profile.unlocked_ranching_lands]),
+    );
+    const nextLands = toggleInList(union, landId, unlocked);
+    const nextEnclosures = { ...profile.ranching.enclosures };
+    const nextMirrors = { ...profile.unlocked_ranching_enclosures };
+    if (!unlocked) {
+      delete nextEnclosures[landId];
+      delete nextMirrors[landId];
+    }
     onChangeProfile({
       ...profile,
       unlocked_ranching_lands: nextLands,
+      unlocked_ranching_enclosures: nextMirrors,
       ranching: {
         ...profile.ranching,
         unlocked_lands: nextLands,
+        enclosures: nextEnclosures,
       },
     });
   };
@@ -326,9 +417,26 @@ export function UnlocksPanel({
     });
   };
 
+  const visibleSlayerMasters = useMemo(() => {
+    return catalog.slayer_masters
+      .map((m) => {
+        const req = evaluateRequirementsLocal(m.unlock_requirements, profile, catalog);
+        const cfg = profile.slayer_preferences.masters[m.id];
+        const hasConfig = Boolean(
+          cfg &&
+            (cfg.auto_slayer ||
+              cfg.blocked_enemies.length > 0 ||
+              cfg.skipped_enemies.length > 0 ||
+              cfg.extended_enemies.length > 0),
+        );
+        return { master: m, unlocked: req.unlocked, hasConfig };
+      })
+      .filter(({ unlocked, hasConfig }) => unlocked || previewLocked || hasConfig);
+  }, [catalog, profile, previewLocked]);
+
   const activeMaster =
-    catalog.slayer_masters.find((m) => m.id === selectedSlayerMasterId) ??
-    catalog.slayer_masters[0] ??
+    visibleSlayerMasters.find((m) => m.master.id === selectedSlayerMasterId)?.master ??
+    visibleSlayerMasters[0]?.master ??
     null;
 
   return (
@@ -458,7 +566,7 @@ export function UnlocksPanel({
                         min={1}
                         max={MAX_LIVE_SKILL_LEVEL}
                         value={prog.level}
-                        onCommit={(lvl) => updateSkill(skill.id, lvl)}
+                        onCommit={(lvl) => updateSkill(skill.id, { level: lvl })}
                         className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
                       />
                     </div>
@@ -472,8 +580,8 @@ export function UnlocksPanel({
                         min={0}
                         step="any"
                         integer={false}
-                        value={Math.floor(prog.xp)}
-                        onCommit={(xp) => updateSkill(skill.id, prog.level, xp)}
+                        value={formatFloatInputValue(prog.xp)}
+                        onCommit={(xp) => updateSkill(skill.id, { xp })}
                         className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
                       />
                     </div>
@@ -592,7 +700,7 @@ export function UnlocksPanel({
                           aria-label={`${animal.display_name} journal XP`}
                           min={0}
                           integer={false}
-                          value={Math.floor(entry.journal_xp)}
+                          value={formatFloatInputValue(entry.journal_xp)}
                           onCommit={(xp) =>
                             updateHuntingAnimal(animal.id, {
                               journal_xp: xp,
@@ -677,7 +785,7 @@ export function UnlocksPanel({
                         aria-label={`${tech.display_name} technique XP`}
                         min={0}
                         integer={false}
-                        value={Math.floor(prog.xp)}
+                        value={formatFloatInputValue(prog.xp)}
                         onCommit={(xp) => updateAgilityTechnique(tech.id, { xp })}
                         className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
                       />
@@ -709,11 +817,22 @@ export function UnlocksPanel({
                   className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
                   <option value="">None</option>
-                  {catalog.agility_courses.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.display_name}
-                    </option>
-                  ))}
+                  {catalog.agility_courses
+                    .map((c) => ({
+                      c,
+                      unlocked: evaluateRequirementsLocal(c.requirements, profile, catalog)
+                        .unlocked,
+                    }))
+                    .filter(
+                      ({ c, unlocked }) =>
+                        unlocked || previewLocked || c.id === profile.active_agility_course,
+                    )
+                    .map(({ c, unlocked }) => (
+                      <option key={c.id} value={c.id}>
+                        {c.display_name}
+                        {unlocked ? "" : " [Locked]"}
+                      </option>
+                    ))}
                 </select>
               </div>
               <div>
@@ -838,11 +957,24 @@ export function UnlocksPanel({
                   className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
                 >
                   <option value="">None</option>
-                  {(catalog.astrology_bonuses_events ?? []).map((ev) => (
-                    <option key={ev.id} value={ev.id}>
-                      {ev.display_name} ({ev.charges} base charges)
-                    </option>
-                  ))}
+                  {(catalog.astrology_bonuses_events ?? [])
+                    .map((ev) => ({
+                      ev,
+                      unlocked: evaluateRequirementsLocal(ev.requirements, profile, catalog)
+                        .unlocked,
+                    }))
+                    .filter(
+                      ({ ev, unlocked }) =>
+                        unlocked ||
+                        previewLocked ||
+                        ev.id === profile.active_astrology_bonus_event?.event_id,
+                    )
+                    .map(({ ev, unlocked }) => (
+                      <option key={ev.id} value={ev.id}>
+                        {ev.display_name} ({ev.charges} base charges)
+                        {unlocked ? "" : " [Locked]"}
+                      </option>
+                    ))}
                 </select>
 
                 {profile.active_astrology_bonus_event && (
@@ -907,11 +1039,11 @@ export function UnlocksPanel({
                 {(catalog.rare_bonuses_events ?? []).map((ev) => {
                   const skillKey = ev.skill_id ?? ev.id;
                   const reqEval = evaluateRequirementsLocal(ev.requirements, profile, catalog);
-                  if (!reqEval.unlocked && !previewLocked) return null;
                   const active = profile.active_rare_bonus_events?.[skillKey];
                   const isChecked = Boolean(
                     active && active.event_id === ev.id && active.is_activated && active.charges_left > 0,
                   );
+                  if (!reqEval.unlocked && !previewLocked && !isChecked) return null;
                   return (
                     <div
                       key={ev.id}
@@ -932,7 +1064,10 @@ export function UnlocksPanel({
                             if (e.target.checked) {
                               nextMap[skillKey] = {
                                 event_id: ev.id,
-                                charges_left: active?.charges_left ?? ev.charges,
+                                charges_left:
+                                  active && active.event_id === ev.id && active.charges_left > 0
+                                    ? active.charges_left
+                                    : ev.charges,
                                 is_activated: true,
                               };
                             } else {
@@ -945,7 +1080,12 @@ export function UnlocksPanel({
                           }}
                         />
                         <GameIcon iconUrl={ev.icon_url} label={ev.display_name} size={18} decorative />
-                        <span className="truncate font-medium">{ev.display_name}</span>
+                        <span className="truncate font-medium">
+                          {ev.display_name}
+                          {!reqEval.unlocked && (
+                            <span className="ml-1 text-[10px] text-amber-300">[Locked]</span>
+                          )}
+                        </span>
                       </label>
                       {isChecked && active && (
                         <DraftNumberInput
@@ -1006,7 +1146,7 @@ export function UnlocksPanel({
                       aria-label={`${c.display_name} knowledge`}
                       min={0}
                       integer={false}
-                      value={Math.floor(state.knowledge)}
+                      value={formatFloatInputValue(state.knowledge)}
                       onCommit={(knowledge) =>
                         updateConstellation(c.id, (cur) => ({ ...cur, knowledge }))
                       }
@@ -1022,6 +1162,10 @@ export function UnlocksPanel({
                       {c.minor_nodes.map((nodeId, idx) => {
                         const node = astrologyNodeMap.get(nodeId);
                         const checked = state.unlocked_minor_nodes.includes(nodeId);
+                        const nodeReq = node
+                          ? evaluateRequirementsLocal(node.unlock_requirements, profile, catalog)
+                          : { unlocked: true, reasons: [] };
+                        if (!nodeReq.unlocked && !previewLocked && !checked) return null;
                         const threshold = c.minor_node_unlock_knowledge[idx];
                         return (
                           <label
@@ -1046,6 +1190,9 @@ export function UnlocksPanel({
                               <span className="font-medium">
                                 {node?.display_name ?? shortEntityId(nodeId)}
                               </span>
+                              {!nodeReq.unlocked && (
+                                <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                              )}
                               {threshold != null && (
                                 <span className="ml-1.5 text-[10px] text-slate-400 tabular-nums">
                                   ({threshold} Knowledge)
@@ -1071,6 +1218,10 @@ export function UnlocksPanel({
                       {c.major_nodes.map((nodeId) => {
                         const node = astrologyNodeMap.get(nodeId);
                         const checked = state.unlocked_major_nodes.includes(nodeId);
+                        const nodeReq = node
+                          ? evaluateRequirementsLocal(node.unlock_requirements, profile, catalog)
+                          : { unlocked: true, reasons: [] };
+                        if (!nodeReq.unlocked && !previewLocked && !checked) return null;
                         return (
                           <label
                             key={nodeId}
@@ -1094,6 +1245,9 @@ export function UnlocksPanel({
                               <span className="font-medium text-amber-200">
                                 {node?.display_name ?? shortEntityId(nodeId)}
                               </span>
+                              {!nodeReq.unlocked && (
+                                <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                              )}
                               {node?.description && (
                                 <span className="block text-[11px] text-slate-400">
                                   {node.description}
@@ -1248,6 +1402,10 @@ export function UnlocksPanel({
                 .map((rank) => {
                   const sid = rank.skill_id ?? "MelvorBase:Global";
                   const unlocked = (profile.mastery_guild_ranks[sid] ?? []).includes(rank.id);
+                  const pctDisplay =
+                    rank.point_percent_required <= 1
+                      ? Math.round(rank.point_percent_required * 100)
+                      : rank.point_percent_required;
                   return (
                     <label
                       key={rank.id}
@@ -1271,7 +1429,7 @@ export function UnlocksPanel({
                         <span>{rank.display_name}</span>
                       </span>
                       <span className="text-[11px] text-slate-400 tabular-nums">
-                        {rank.point_percent_required}%
+                        {pctDisplay}%
                       </span>
                     </label>
                   );
@@ -1296,8 +1454,10 @@ export function UnlocksPanel({
                 )
                 .map((bonus) => {
                   const reqEval = evaluateRequirementsLocal(bonus.requirements, profile, catalog);
-                  if (!reqEval.unlocked && !previewLocked) return null;
-                  const unlocked = profile.mastery_guild_bonuses.includes(bonus.id);
+                  const explicit = profile.mastery_guild_bonuses.includes(bonus.id);
+                  const derivedActive = bonus.requirements.length > 0 && reqEval.unlocked;
+                  if (!reqEval.unlocked && !previewLocked && !explicit) return null;
+                  const isActive = explicit || derivedActive;
                   return (
                     <label
                       key={bonus.id}
@@ -1309,7 +1469,13 @@ export function UnlocksPanel({
                     >
                       <input
                         type="checkbox"
-                        checked={unlocked}
+                        checked={isActive}
+                        disabled={derivedActive && !explicit}
+                        title={
+                          derivedActive && !explicit
+                            ? "Auto-active because all Mastery Guild requirements are met"
+                            : undefined
+                        }
                         onChange={(e) =>
                           onChangeProfile({
                             ...profile,
@@ -1323,6 +1489,14 @@ export function UnlocksPanel({
                       />
                       <span>
                         <span className="font-medium">{bonus.display_name}</span>
+                        {derivedActive && (
+                          <span className="ml-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            Auto-active
+                          </span>
+                        )}
+                        {!reqEval.unlocked && (
+                          <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                        )}
                         {bonus.custom_description && (
                           <span className="block text-[11px] text-slate-400">
                             {bonus.custom_description}
@@ -1487,14 +1661,36 @@ export function UnlocksPanel({
           <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
             {catalog.farming_plots.map((plot) => {
               const reqEval = evaluateRequirementsLocal(plot.requirements, profile, catalog);
-              if (!reqEval.unlocked && !previewLocked) return null;
               const isUnlocked =
                 profile.farming.unlocked_plots.includes(plot.id) ||
                 profile.unlocked_farming_plots.includes(plot.id);
+              if (!reqEval.unlocked && !previewLocked && !isUnlocked) return null;
               const assign = profile.farming.plot_assignments[plot.id];
-              const matchingCrops = farmingRecipes.filter(
-                (r) => !r.category || r.category === plot.category,
-              );
+              const plotCategory = farmingCategoryMap.get(plot.category);
+              const canCompost = plotCategory ? plotCategory.can_compost : true;
+              const canWater = plotCategory ? plotCategory.can_water : true;
+              const matchingCrops = farmingRecipes
+                .filter((r) => !r.category || r.category === plot.category)
+                .map((crop) => ({
+                  crop,
+                  unlocked: evaluateRequirementsLocal(crop.requirements, profile, catalog).unlocked,
+                }))
+                .filter(
+                  ({ crop, unlocked }) =>
+                    unlocked || previewLocked || crop.id === assign?.recipe_id,
+                );
+              const plotToggles: Array<
+                readonly [
+                  "providing_bonuses" | "auto_plant" | "auto_harvest" | "auto_compost" | "auto_water",
+                  string,
+                ]
+              > = [
+                ["providing_bonuses", "Grown Bonus Active"],
+                ["auto_plant", "Auto Plant"],
+                ["auto_harvest", "Auto Harvest"],
+                ...(canCompost ? ([["auto_compost", "Auto Compost"]] as const) : []),
+                ...(canWater ? ([["auto_water", "Auto Water"]] as const) : []),
+              ];
               return (
                 <div
                   key={plot.id}
@@ -1507,7 +1703,12 @@ export function UnlocksPanel({
                         checked={isUnlocked}
                         onChange={(e) => updateFarmingPlotUnlocked(plot.id, e.target.checked)}
                       />
-                      <span>{plot.display_name}</span>
+                      <span>
+                        {plot.display_name}
+                        {!reqEval.unlocked && (
+                          <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                        )}
+                      </span>
                     </label>
                     <span className="text-[11px] text-slate-400">
                       {shortEntityId(plot.category)}
@@ -1535,51 +1736,46 @@ export function UnlocksPanel({
                             className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
                           >
                             <option value="">Empty</option>
-                            {matchingCrops.map((crop) => (
+                            {matchingCrops.map(({ crop, unlocked }) => (
                               <option key={crop.id} value={crop.id}>
                                 {crop.display_name}
+                                {unlocked ? "" : " [Locked]"}
                               </option>
                             ))}
                           </select>
                         </div>
 
-                        <div>
-                          <label
-                            htmlFor={`plot-compost-${plot.id}`}
-                            className="block text-[10px] text-slate-400"
-                          >
-                            Compost
-                          </label>
-                          <select
-                            id={`plot-compost-${plot.id}`}
-                            value={assign?.compost_item_id ?? ""}
-                            onChange={(e) =>
-                              updateFarmingAssignment(plot.id, {
-                                compost_item_id: e.target.value || null,
-                              })
-                            }
-                            className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                          >
-                            <option value="">None</option>
-                            {compostItems.map((it) => (
-                              <option key={it.id} value={it.id}>
-                                {it.display_name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        {canCompost && (
+                          <div>
+                            <label
+                              htmlFor={`plot-compost-${plot.id}`}
+                              className="block text-[10px] text-slate-400"
+                            >
+                              Compost
+                            </label>
+                            <select
+                              id={`plot-compost-${plot.id}`}
+                              value={assign?.compost_item_id ?? ""}
+                              onChange={(e) =>
+                                updateFarmingAssignment(plot.id, {
+                                  compost_item_id: e.target.value || null,
+                                })
+                              }
+                              className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                            >
+                              <option value="">None</option>
+                              {compostItems.map((it) => (
+                                <option key={it.id} value={it.id}>
+                                  {it.display_name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
-                        {(
-                          [
-                            ["providing_bonuses", "Grown Bonus Active"],
-                            ["auto_plant", "Auto Plant"],
-                            ["auto_harvest", "Auto Harvest"],
-                            ["auto_compost", "Auto Compost"],
-                            ["auto_water", "Auto Water"],
-                          ] as const
-                        ).map(([field, label]) => (
+                        {plotToggles.map(([field, label]) => (
                           <label key={field} className="inline-flex items-center gap-1">
                             <input
                               type="checkbox"
@@ -1645,11 +1841,20 @@ export function UnlocksPanel({
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {catalog.ranching_lands.map((land) => {
               const reqEval = evaluateRequirementsLocal(land.requirements, profile, catalog);
-              if (!reqEval.unlocked && !previewLocked) return null;
               const unlocked =
                 profile.ranching.unlocked_lands.includes(land.id) ||
                 profile.unlocked_ranching_lands.includes(land.id);
+              if (!reqEval.unlocked && !previewLocked && !unlocked) return null;
               const encAssign = profile.ranching.enclosures[land.id];
+              const visibleEnclosures = catalog.ranching_enclosures
+                .map((enc) => ({
+                  enc,
+                  unlocked: evaluateRequirementsLocal(enc.requirements, profile, catalog).unlocked,
+                }))
+                .filter(
+                  ({ enc, unlocked: encUnlocked }) =>
+                    encUnlocked || previewLocked || enc.id === encAssign?.enclosure_id,
+                );
               return (
                 <div
                   key={land.id}
@@ -1668,7 +1873,12 @@ export function UnlocksPanel({
                         size={20}
                         decorative
                       />
-                      <span>{land.display_name}</span>
+                      <span>
+                        {land.display_name}
+                        {!reqEval.unlocked && (
+                          <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                        )}
+                      </span>
                     </label>
                   </div>
 
@@ -1686,23 +1896,44 @@ export function UnlocksPanel({
                           value={encAssign?.enclosure_id ?? ""}
                           onChange={(e) => {
                             const encId = e.target.value;
-                            updateRanchingEnclosure(land.id, (cur) =>
-                              encId
-                                ? {
-                                    enclosure_id: encId,
-                                    active_upgrades: cur?.active_upgrades ?? [],
-                                    animals: cur?.animals ?? [],
-                                    auto_buy_animals: cur?.auto_buy_animals ?? [],
-                                  }
-                                : null,
-                            );
+                            updateRanchingEnclosure(land.id, (cur) => {
+                              if (!encId) return null;
+                              const nextEncDef = catalog.ranching_enclosures.find(
+                                (enc) => enc.id === encId,
+                              );
+                              const allowedSet =
+                                nextEncDef && nextEncDef.animals.length > 0
+                                  ? new Set(nextEncDef.animals)
+                                  : null;
+                              const filtered = (cur?.animals ?? []).filter(
+                                (a) => !allowedSet || allowedSet.has(a.animal_id),
+                              );
+                              const limit = nextEncDef?.animal_limit ?? Infinity;
+                              let remaining = limit;
+                              const clampedAnimals: typeof filtered = [];
+                              for (const slot of filtered) {
+                                if (remaining <= 0) break;
+                                const count = Math.min(Math.max(1, slot.count), remaining);
+                                clampedAnimals.push({ ...slot, count });
+                                remaining -= count;
+                              }
+                              return {
+                                enclosure_id: encId,
+                                active_upgrades: cur?.active_upgrades ?? [],
+                                animals: clampedAnimals,
+                                auto_buy_animals: (cur?.auto_buy_animals ?? []).filter(
+                                  (id) => !allowedSet || allowedSet.has(id),
+                                ),
+                              };
+                            });
                           }}
                           className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
                         >
                           <option value="">None</option>
-                          {catalog.ranching_enclosures.map((enc) => (
+                          {visibleEnclosures.map(({ enc, unlocked: encUnlocked }) => (
                             <option key={enc.id} value={enc.id}>
                               {enc.display_name} (max {enc.animal_limit})
+                              {encUnlocked ? "" : " [Locked]"}
                             </option>
                           ))}
                         </select>
@@ -1710,32 +1941,50 @@ export function UnlocksPanel({
 
                       {encAssign && catalog.ranching_enclosure_upgrades.length > 0 && (
                         <div className="flex flex-wrap gap-2">
-                          {catalog.ranching_enclosure_upgrades.map((upg) => (
-                            <label
-                              key={upg.id}
-                              className="inline-flex items-center gap-1 text-[11px] text-slate-300"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={encAssign.active_upgrades.includes(upg.id)}
-                                onChange={(e) =>
-                                  updateRanchingEnclosure(land.id, (cur) =>
-                                    cur
-                                      ? {
-                                          ...cur,
-                                          active_upgrades: toggleInList(
-                                            cur.active_upgrades,
-                                            upg.id,
-                                            e.target.checked,
-                                          ),
-                                        }
-                                      : null,
-                                  )
-                                }
-                              />
-                              <span>{upg.display_name}</span>
-                            </label>
-                          ))}
+                          {catalog.ranching_enclosure_upgrades
+                            .map((upg) => ({
+                              upg,
+                              unlocked: evaluateRequirementsLocal(
+                                upg.requirements,
+                                profile,
+                                catalog,
+                              ).unlocked,
+                            }))
+                            .filter(
+                              ({ upg, unlocked: upgUnlocked }) =>
+                                upgUnlocked ||
+                                previewLocked ||
+                                encAssign.active_upgrades.includes(upg.id),
+                            )
+                            .map(({ upg, unlocked: upgUnlocked }) => (
+                              <label
+                                key={upg.id}
+                                className="inline-flex items-center gap-1 text-[11px] text-slate-300"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={encAssign.active_upgrades.includes(upg.id)}
+                                  onChange={(e) =>
+                                    updateRanchingEnclosure(land.id, (cur) =>
+                                      cur
+                                        ? {
+                                            ...cur,
+                                            active_upgrades: toggleInList(
+                                              cur.active_upgrades,
+                                              upg.id,
+                                              e.target.checked,
+                                            ),
+                                          }
+                                        : null,
+                                    )
+                                  }
+                                />
+                                <span>
+                                  {upg.display_name}
+                                  {upgUnlocked ? "" : " [Locked]"}
+                                </span>
+                              </label>
+                            ))}
                         </div>
                       )}
 
@@ -1743,37 +1992,55 @@ export function UnlocksPanel({
                         const encDef = catalog.ranching_enclosures.find(
                           (e) => e.id === encAssign.enclosure_id,
                         );
-                        const allowedAnimals = catalog.ranching_animals.filter(
-                          (a) => !encDef || encDef.animals.length === 0 || encDef.animals.includes(a.id),
+                        const limit = encDef?.animal_limit ?? 20;
+                        const totalCount = encAssign.animals.reduce((s, a) => s + a.count, 0);
+                        const encAnimals = catalog.ranching_animals
+                          .filter(
+                            (a) =>
+                              !encDef ||
+                              encDef.animals.length === 0 ||
+                              encDef.animals.includes(a.id),
+                          )
+                          .map((a) => ({
+                            animal: a,
+                            unlocked: evaluateRequirementsLocal(a.requirements, profile, catalog)
+                              .unlocked,
+                          }));
+                        const addableAnimals = encAnimals.filter(
+                          ({ unlocked: aUnlocked }) => aUnlocked || previewLocked,
                         );
                         return (
                           <div className="space-y-1.5 border-t border-slate-800/70 pt-2">
                             <div className="flex items-center justify-between">
                               <span className="text-[10px] font-semibold text-slate-400">
-                                Housed Animals ({encAssign.animals.reduce((s, a) => s + a.count, 0)}/
-                                {encDef?.animal_limit ?? "?"})
+                                Housed Animals ({totalCount}/{encDef?.animal_limit ?? "?"})
                               </span>
-                              {allowedAnimals.length > 0 && (
+                              {addableAnimals.length > 0 && (
                                 <button
                                   type="button"
+                                  disabled={totalCount >= limit}
                                   onClick={() =>
-                                    updateRanchingEnclosure(land.id, (cur) =>
-                                      cur
-                                        ? {
-                                            ...cur,
-                                            animals: [
-                                              ...cur.animals,
-                                              {
-                                                animal_id: allowedAnimals[0].id,
-                                                variant_id: allowedAnimals[0].base_variant ?? null,
-                                                count: 1,
-                                              },
-                                            ],
-                                          }
-                                        : null,
-                                    )
+                                    updateRanchingEnclosure(land.id, (cur) => {
+                                      if (!cur) return null;
+                                      const curTotal = cur.animals.reduce(
+                                        (s, a) => s + a.count,
+                                        0,
+                                      );
+                                      if (curTotal >= limit) return cur;
+                                      return {
+                                        ...cur,
+                                        animals: [
+                                          ...cur.animals,
+                                          {
+                                            animal_id: addableAnimals[0].animal.id,
+                                            variant_id: null,
+                                            count: 1,
+                                          },
+                                        ],
+                                      };
+                                    })
                                   }
-                                  className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-slate-700"
+                                  className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   + Add Animal
                                 </button>
@@ -1784,15 +2051,34 @@ export function UnlocksPanel({
                               const animalDef = catalog.ranching_animals.find(
                                 (a) => a.id === slot.animal_id,
                               );
-                              const variants = catalog.ranching_animal_variants.filter(
-                                (v) =>
-                                  !animalDef ||
-                                  animalDef.variants.length === 0 ||
-                                  animalDef.variants.includes(v.id),
+                              const rowAnimals = encAnimals.filter(
+                                ({ animal, unlocked: aUnlocked }) =>
+                                  aUnlocked || previewLocked || animal.id === slot.animal_id,
                               );
+                              const variants = catalog.ranching_animal_variants
+                                .filter(
+                                  (v) =>
+                                    !animalDef ||
+                                    animalDef.variants.length === 0 ||
+                                    animalDef.variants.includes(v.id),
+                                )
+                                .map((v) => ({
+                                  variant: v,
+                                  unlocked: evaluateRequirementsLocal(
+                                    v.requirements,
+                                    profile,
+                                    catalog,
+                                  ).unlocked,
+                                }))
+                                .filter(
+                                  ({ variant, unlocked: vUnlocked }) =>
+                                    vUnlocked || previewLocked || variant.id === slot.variant_id,
+                                );
+                              const otherRowsCount = totalCount - slot.count;
+                              const rowMax = Math.max(1, limit - otherRowsCount);
                               return (
                                 <div
-                                  key={slotIdx}
+                                  key={`${slot.animal_id}-${slot.variant_id ?? "base"}-${slotIdx}`}
                                   className="flex flex-wrap items-center gap-1.5 rounded bg-slate-950/70 p-1.5"
                                 >
                                   <select
@@ -1800,25 +2086,23 @@ export function UnlocksPanel({
                                     value={slot.animal_id}
                                     onChange={(e) => {
                                       const nextId = e.target.value;
-                                      const nextDef = catalog.ranching_animals.find(
-                                        (a) => a.id === nextId,
-                                      );
                                       updateRanchingEnclosure(land.id, (cur) => {
                                         if (!cur) return null;
                                         const animals = [...cur.animals];
                                         animals[slotIdx] = {
                                           ...animals[slotIdx],
                                           animal_id: nextId,
-                                          variant_id: nextDef?.base_variant ?? null,
+                                          variant_id: null,
                                         };
                                         return { ...cur, animals };
                                       });
                                     }}
                                     className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-100"
                                   >
-                                    {allowedAnimals.map((a) => (
+                                    {rowAnimals.map(({ animal: a, unlocked: aUnlocked }) => (
                                       <option key={a.id} value={a.id}>
                                         {a.display_name}
+                                        {aUnlocked ? "" : " [Locked]"}
                                       </option>
                                     ))}
                                   </select>
@@ -1841,9 +2125,10 @@ export function UnlocksPanel({
                                       className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[11px] text-slate-100"
                                     >
                                       <option value="">Base</option>
-                                      {variants.map((v) => (
+                                      {variants.map(({ variant: v, unlocked: vUnlocked }) => (
                                         <option key={v.id} value={v.id}>
                                           {v.display_name}
+                                          {vUnlocked ? "" : " [Locked]"}
                                         </option>
                                       ))}
                                     </select>
@@ -1852,13 +2137,21 @@ export function UnlocksPanel({
                                   <DraftNumberInput
                                     aria-label={`Animal ${slotIdx + 1} count`}
                                     min={1}
-                                    max={encDef?.animal_limit ?? 20}
+                                    max={rowMax}
                                     value={slot.count}
                                     onCommit={(count) =>
                                       updateRanchingEnclosure(land.id, (cur) => {
                                         if (!cur) return null;
                                         const animals = [...cur.animals];
-                                        animals[slotIdx] = { ...animals[slotIdx], count };
+                                        const others = cur.animals.reduce(
+                                          (sum, a, idx) => (idx === slotIdx ? sum : sum + a.count),
+                                          0,
+                                        );
+                                        const maxForRow = Math.max(1, limit - others);
+                                        animals[slotIdx] = {
+                                          ...animals[slotIdx],
+                                          count: Math.min(Math.max(1, count), maxForRow),
+                                        };
                                         return { ...cur, animals };
                                       })
                                     }
@@ -1915,11 +2208,16 @@ export function UnlocksPanel({
                     onChange={(e) => setSelectedSlayerMasterId(e.target.value)}
                     className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
                   >
-                    {catalog.slayer_masters.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.display_name}
-                      </option>
-                    ))}
+                    {visibleSlayerMasters.length === 0 ? (
+                      <option value="">No unlocked masters</option>
+                    ) : (
+                      visibleSlayerMasters.map(({ master: m, unlocked }) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name}
+                          {unlocked ? "" : " [Locked]"}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </div>
@@ -1936,6 +2234,17 @@ export function UnlocksPanel({
                   current_task_length: 0,
                   current_task_progress: 0,
                 };
+                const unlockedBlockSlots =
+                  previewLocked ||
+                  !activeMaster.block_slot_requirements ||
+                  activeMaster.block_slot_requirements.length === 0
+                    ? activeMaster.block_slot_count
+                    : activeMaster.block_slot_requirements.filter(
+                        (reqs) => evaluateRequirementsLocal(reqs, profile, catalog).unlocked,
+                      ).length;
+                const hasBlockSlotLimit =
+                  activeMaster.block_slot_count > 0 ||
+                  (activeMaster.block_slot_requirements?.length ?? 0) > 0;
                 return (
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center gap-4 text-xs">
@@ -1953,7 +2262,7 @@ export function UnlocksPanel({
                         <span>Auto-Slayer Enabled</span>
                       </label>
                       <span className="text-slate-400 tabular-nums">
-                        Blocked: {cfg.blocked_enemies.length}/{activeMaster.block_slot_count} ·
+                        Blocked: {cfg.blocked_enemies.length}/{unlockedBlockSlots} ·
                         Skipped: {cfg.skipped_enemies.length} · Extended:{" "}
                         {cfg.extended_enemies.length}
                       </span>
@@ -2004,8 +2313,8 @@ export function UnlocksPanel({
                                     checked={isBlocked}
                                     disabled={
                                       !isBlocked &&
-                                      activeMaster.block_slot_count > 0 &&
-                                      cfg.blocked_enemies.length >= activeMaster.block_slot_count
+                                      hasBlockSlotLimit &&
+                                      cfg.blocked_enemies.length >= unlockedBlockSlots
                                     }
                                     onChange={(e) =>
                                       updateSlayerMaster(activeMaster.id, (cur) => ({
@@ -2073,28 +2382,59 @@ export function UnlocksPanel({
                   Thieving Distractions
                 </h3>
                 <div className="space-y-1.5">
-                  {catalog.thieving_distractions.map((d) => (
-                    <label
-                      key={d.id}
-                      className="flex items-center gap-2 rounded border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-200"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={profile.thieving_distractions.includes(d.id)}
-                        onChange={(e) =>
-                          onChangeProfile({
-                            ...profile,
-                            thieving_distractions: toggleInList(
-                              profile.thieving_distractions,
-                              d.id,
-                              e.target.checked,
-                            ),
-                          })
-                        }
-                      />
-                      <span>{d.display_name}</span>
-                    </label>
-                  ))}
+                  {catalog.thieving_distractions.map((d) => {
+                    const reqEval = evaluateRequirementsLocal(d.requirements, profile, catalog);
+                    const linkedOwned =
+                      !d.linked_shop_purchase ||
+                      (profile.shop_purchases[d.linked_shop_purchase] ?? 0) > 0;
+                    const isUnlocked = reqEval.unlocked && linkedOwned;
+                    const explicit = profile.thieving_distractions.includes(d.id);
+                    const derivedActive =
+                      (d.requirements.length > 0 || d.linked_shop_purchase != null) && isUnlocked;
+                    if (!isUnlocked && !previewLocked && !explicit) return null;
+                    return (
+                      <label
+                        key={d.id}
+                        className={`flex items-center gap-2 rounded border px-3 py-2 text-xs ${
+                          isUnlocked
+                            ? "border-slate-800 bg-slate-900/70 text-slate-200"
+                            : "border-amber-500/35 bg-amber-500/5 text-amber-200"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={explicit || derivedActive}
+                          disabled={derivedActive && !explicit}
+                          title={
+                            derivedActive && !explicit
+                              ? "Auto-active because unlock requirements and shop purchase are met"
+                              : undefined
+                          }
+                          onChange={(e) =>
+                            onChangeProfile({
+                              ...profile,
+                              thieving_distractions: toggleInList(
+                                profile.thieving_distractions,
+                                d.id,
+                                e.target.checked,
+                              ),
+                            })
+                          }
+                        />
+                        <span>
+                          {d.display_name}
+                          {derivedActive && (
+                            <span className="ml-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              Auto-active
+                            </span>
+                          )}
+                          {!isUnlocked && (
+                            <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -2103,28 +2443,54 @@ export function UnlocksPanel({
                   Thieving Heist Bonuses
                 </h3>
                 <div className="space-y-1.5">
-                  {catalog.thieving_heist_bonuses.map((h) => (
-                    <label
-                      key={h.id}
-                      className="flex items-center gap-2 rounded border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs text-slate-200"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={profile.thieving_heist_bonuses.includes(h.id)}
-                        onChange={(e) =>
-                          onChangeProfile({
-                            ...profile,
-                            thieving_heist_bonuses: toggleInList(
-                              profile.thieving_heist_bonuses,
-                              h.id,
-                              e.target.checked,
-                            ),
-                          })
-                        }
-                      />
-                      <span>{h.display_name}</span>
-                    </label>
-                  ))}
+                  {catalog.thieving_heist_bonuses.map((h) => {
+                    const reqEval = evaluateRequirementsLocal(h.requirements, profile, catalog);
+                    const explicit = profile.thieving_heist_bonuses.includes(h.id);
+                    const derivedActive = h.requirements.length > 0 && reqEval.unlocked;
+                    if (!reqEval.unlocked && !previewLocked && !explicit) return null;
+                    return (
+                      <label
+                        key={h.id}
+                        className={`flex items-center gap-2 rounded border px-3 py-2 text-xs ${
+                          reqEval.unlocked
+                            ? "border-slate-800 bg-slate-900/70 text-slate-200"
+                            : "border-amber-500/35 bg-amber-500/5 text-amber-200"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={explicit || derivedActive}
+                          disabled={derivedActive && !explicit}
+                          title={
+                            derivedActive && !explicit
+                              ? "Auto-active because all requirements are met"
+                              : undefined
+                          }
+                          onChange={(e) =>
+                            onChangeProfile({
+                              ...profile,
+                              thieving_heist_bonuses: toggleInList(
+                                profile.thieving_heist_bonuses,
+                                h.id,
+                                e.target.checked,
+                              ),
+                            })
+                          }
+                        />
+                        <span>
+                          {h.display_name}
+                          {derivedActive && (
+                            <span className="ml-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              Auto-active
+                            </span>
+                          )}
+                          {!reqEval.unlocked && (
+                            <span className="ml-1.5 text-[10px] text-amber-300">[Locked]</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             </div>

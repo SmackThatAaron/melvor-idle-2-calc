@@ -26,8 +26,12 @@ export interface PinBaselineBarProps {
   warningCount: number;
 }
 
-function deltaToneClass(value: number, lowerIsBetter = false): string {
-  if (Math.abs(value) < 1e-6) {
+function deltaToneClass(
+  value: number,
+  lowerIsBetter = false,
+  neutralThreshold = 1e-6,
+): string {
+  if (!Number.isFinite(value) || Math.abs(value) < neutralThreshold) {
     return "border-slate-700 bg-slate-800/80 text-slate-300";
   }
   const favorable = lowerIsBetter ? value < 0 : value > 0;
@@ -45,6 +49,18 @@ export function PinBaselineBar({
   onOpenStatInspector,
   warningCount,
 }: PinBaselineBarProps) {
+  const modeMatches =
+    pinnedBaseline && currentReport
+      ? JSON.stringify(currentReport.mode) === JSON.stringify(pinnedBaseline.report.mode)
+      : true;
+  const denomMatches =
+    pinnedBaseline && currentReport
+      ? currentReport.denominator === pinnedBaseline.report.denominator
+      : true;
+  const isSteadyState =
+    currentReport?.mode === "SteadyState" || pinnedBaseline?.report.mode === "SteadyState";
+  const showDeltaTime = !isSteadyState && modeMatches && denomMatches;
+
   const diff =
     pinnedBaseline && currentReport
       ? {
@@ -97,17 +113,34 @@ export function PinBaselineBar({
               <GitCompare className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
               vs {pinnedBaseline.label}:
             </span>
-            <span
-              className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
-                diff.deltaTime,
-                true,
-              )}`}
-            >
-              Δ Time {formatSignedHours(diff.deltaTime)}
-            </span>
+            {(!modeMatches || !denomMatches) && (
+              <span
+                data-testid="baseline-mismatch-badge"
+                className="rounded-md border border-amber-500/45 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200"
+              >
+                {!modeMatches && !denomMatches
+                  ? "Mode & Denom differ"
+                  : !modeMatches
+                    ? "Mode differs"
+                    : "Denom differs"}
+              </span>
+            )}
+            {showDeltaTime && (
+              <span
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
+                  diff.deltaTime,
+                  true,
+                  1 / 7200,
+                )}`}
+              >
+                Δ Time {formatSignedHours(diff.deltaTime)}
+              </span>
+            )}
             <span
               className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
                 diff.deltaGp,
+                false,
+                0.5,
               )}`}
             >
               {formatSignedDelta(diff.deltaGp, "GP/hr")}
@@ -115,6 +148,8 @@ export function PinBaselineBar({
             <span
               className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
                 diff.deltaTargetXp,
+                false,
+                0.5,
               )}`}
             >
               {formatSignedDelta(diff.deltaTargetXp, "XP/hr")}
@@ -122,6 +157,8 @@ export function PinBaselineBar({
             <span
               className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
                 diff.deltaTotalXp,
+                false,
+                0.5,
               )}`}
             >
               {formatSignedDelta(diff.deltaTotalXp, "Total XP/hr")}
@@ -130,6 +167,7 @@ export function PinBaselineBar({
               className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${deltaToneClass(
                 diff.deltaDeathPct,
                 true,
+                0.05,
               )}`}
             >
               {formatSignedDeathPct(diff.deltaDeathPct)}

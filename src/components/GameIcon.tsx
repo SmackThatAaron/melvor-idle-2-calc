@@ -46,6 +46,7 @@ export function GameIcon({
         height={size}
         loading="lazy"
         decoding="async"
+        onLoad={() => setFailedSrc(null)}
         onError={() => setFailedSrc(resolvedUrl)}
         className={`shrink-0 rounded object-contain select-none ${className}`}
         style={{ width: size, height: size }}

@@ -6,6 +6,7 @@ import {
   MiniMap,
   Position,
   ReactFlow,
+  useReactFlow,
   type Edge,
   type Node,
   type NodeProps,
@@ -35,7 +36,8 @@ export interface DagGraphTabProps {
   profile: PlayerProfile;
   previewLocked: boolean;
   onSwapSource: (node: NodeReport, sourceId: string) => void;
-  onSavePreferredSource: (itemId: string, sourceId: string) => void;
+  onResetSourceOverride?: (nodePathKey: string) => void;
+  onSavePreferredSource: (itemId: string, sourceId: string, nodePathKey?: string) => void;
   onInspectNodeStats: (node: NodeReport) => void;
   onOpenCombatLab: (target: CombatTarget) => void;
 }
@@ -128,6 +130,14 @@ function SupplyChainNodeCard({ data }: NodeProps<SupplyDagNode>) {
 const NODE_TYPES = {
   supplyNode: SupplyChainNodeCard,
 };
+
+function DagFitViewSync({ topologyKey }: { topologyKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    void fitView({ padding: 0.2 });
+  }, [fitView, topologyKey]);
+  return null;
+}
 
 function buildLayeredDag(
   root: NodeReport,
@@ -225,6 +235,7 @@ export function DagGraphTab({
   profile,
   previewLocked,
   onSwapSource,
+  onResetSourceOverride,
   onSavePreferredSource,
   onInspectNodeStats,
   onOpenCombatLab,
@@ -248,6 +259,7 @@ export function DagGraphTab({
     [report.root, catalog, selectedNode.node_path_key],
   );
 
+  const topologyKey = useMemo(() => nodes.map((n) => n.id).join("|"), [nodes]);
   const combatTarget = sourceKindToCombatTarget(selectedNode.source_kind, catalog);
 
   return (
@@ -269,16 +281,35 @@ export function DagGraphTab({
             </div>
           </div>
 
-          <SourceDropdown
-            key={selectedNode.node_path_key}
-            node={selectedNode}
-            chainRequest={chainRequest}
-            catalog={catalog}
-            previewLocked={previewLocked}
-            preferredSourceId={profile.preferred_sources[selectedNode.item_id]}
-            onSelectSource={(sourceId) => onSwapSource(selectedNode, sourceId)}
-            onSavePreferredSource={onSavePreferredSource}
-          />
+          {selectedNode.selection_reason === "TargetActivity" ? (
+            <div
+              data-testid={`dag-static-source-badge-${selectedNode.node_path_key}`}
+              className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-slate-950/75 px-2.5 py-1 text-xs font-medium text-slate-100"
+            >
+              <span className="truncate">{selectedNode.source_label}</span>
+              <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                Target
+              </span>
+            </div>
+          ) : (
+            <SourceDropdown
+              key={selectedNode.node_path_key}
+              node={selectedNode}
+              chainRequest={chainRequest}
+              catalog={catalog}
+              previewLocked={previewLocked}
+              preferredSourceId={profile.preferred_sources[selectedNode.item_id]}
+              onSelectSource={(sourceId) => onSwapSource(selectedNode, sourceId)}
+              onResetSourceOverride={
+                onResetSourceOverride
+                  ? () => onResetSourceOverride(selectedNode.node_path_key)
+                  : undefined
+              }
+              onSavePreferredSource={(itemId, sourceId) =>
+                onSavePreferredSource(itemId, sourceId, selectedNode.node_path_key)
+              }
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -310,6 +341,7 @@ export function DagGraphTab({
           nodes={nodes}
           edges={edges}
           nodeTypes={NODE_TYPES}
+          nodesDraggable={false}
           fitView
           fitViewOptions={{ padding: 0.2 }}
           minZoom={0.35}
@@ -317,6 +349,7 @@ export function DagGraphTab({
           onNodeClick={(_evt, node) => setSelectedPathKey(node.id)}
           proOptions={{ hideAttribution: true }}
         >
+          <DagFitViewSync topologyKey={topologyKey} />
           <Background color="#1e293b" gap={20} />
           <Controls className="!border-slate-700 !bg-slate-900 !text-slate-200" />
           <MiniMap

@@ -12,11 +12,14 @@ import {
   formatXp,
   shortEntityId,
 } from "../../lib/format";
-import type {
-  CatalogIndexDto,
-  ChainSimulationReport,
-  DistributionSummary,
-  PlayerProfile,
+import {
+  MAX_LIVE_SKILL_LEVEL,
+  standardLevelFromXp,
+  standardXpForLevel,
+  type CatalogIndexDto,
+  type ChainSimulationReport,
+  type DistributionSummary,
+  type PlayerProfile,
 } from "../../lib/types";
 import { resolveIconForEntity } from "./TargetPicker";
 
@@ -30,21 +33,17 @@ export interface HistogramDrawerProps {
 
 type DistMetricKey = "time" | "netGp" | "targetXp" | "totalXp" | "food";
 
-/** Standard Melvor/OSRS level XP formula for mid-run milestone estimation. */
-function xpForLevel(level: number): number {
-  let points = 0;
-  for (let l = 1; l < level; l += 1) {
-    points += Math.floor(l + 300 * Math.pow(2, l / 7));
+function clampStartXpForLevel(startLvl: number, rawXp: number | undefined): number {
+  const clampedLvl = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(1, Math.floor(startLvl)));
+  const minXp = standardXpForLevel(clampedLvl);
+  const candidate = rawXp != null && Number.isFinite(rawXp) ? rawXp : minXp;
+  if (clampedLvl >= MAX_LIVE_SKILL_LEVEL) {
+    return Math.max(minXp, candidate);
   }
-  return Math.floor(points / 4);
-}
-
-function levelFromXp(xp: number): number {
-  let lvl = 1;
-  while (lvl < 120 && xpForLevel(lvl + 1) <= xp) {
-    lvl += 1;
-  }
-  return lvl;
+  const nextLvlXp = standardXpForLevel(clampedLvl + 1);
+  if (candidate < minXp) return minXp;
+  if (candidate >= nextLvlXp) return Math.max(minXp, nextLvlXp - 1);
+  return candidate;
 }
 
 function DistributionChart({
@@ -59,7 +58,12 @@ function DistributionChart({
   lowerIsBetter?: boolean;
 }) {
   const bins = dist.histogram;
-  const maxFrac = Math.max(0.01, ...bins.map((b) => b.fraction));
+  const maxFrac = Math.max(0.01, ...bins.map((b) => (Number.isFinite(b.fraction) ? b.fraction : 0)));
+  const isZeroVariance =
+    bins.length === 0 ||
+    !Number.isFinite(dist.min) ||
+    !Number.isFinite(dist.max) ||
+    dist.max - dist.min <= 1e-12;
 
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3.5">
@@ -112,7 +116,7 @@ function DistributionChart({
 
       {/* SVG Histogram Bars */}
       <div className="mt-3">
-        {bins.length === 0 ? (
+        {isZeroVariance ? (
           <div className="rounded bg-slate-900 py-6 text-center text-xs text-slate-500">
             Zero variance across simulated trials.
           </div>
@@ -124,6 +128,9 @@ function DistributionChart({
             className="h-32 w-full"
           >
             {bins.map((bin, idx) => {
+              if (bin.count === 0 || bin.fraction <= 0) {
+                return null;
+              }
               const barWidth = Math.max(8, Math.floor(Math.max(240, bins.length * 16) / bins.length) - 3);
               const step = Math.max(240, bins.length * 16) / bins.length;
               const h = Math.max(3, (bin.fraction / maxFrac) * 86);
@@ -217,9 +224,9 @@ export function HistogramDrawer({
       .map(([skillId, xpGained]) => {
         const skill = catalog?.skills.find((s) => s.id === skillId);
         const start = profile.skills[skillId];
-        const startLvl = start?.level ?? 1;
-        const startXp = start?.xp && start.xp > 0 ? start.xp : xpForLevel(startLvl);
-        const endLvl = levelFromXp(startXp + xpGained);
+        const startLvl = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(1, Math.floor(start?.level ?? 1)));
+        const startXp = clampStartXpForLevel(startLvl, start?.xp);
+        const endLvl = standardLevelFromXp(startXp + xpGained);
         return {
           skillId,
           displayName: skill?.display_name ?? shortEntityId(skillId),

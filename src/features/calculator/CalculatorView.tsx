@@ -160,6 +160,7 @@ export function CalculatorView({
 
   const [reportBundle, setReportBundle] = useState<{
     targetKey: string | null;
+    request: ChainRequest | null;
     report: ChainSimulationReport;
     isStage1Preview: boolean;
   } | null>(null);
@@ -188,18 +189,27 @@ export function CalculatorView({
   const [inspectedNodePathKey, setInspectedNodePathKey] = useState<string | null>(null);
 
   const [autoEquippingPathKey, setAutoEquippingPathKey] = useState<string | null>(null);
+  const [savingAutoEquip, setSavingAutoEquip] = useState(false);
   const [autoEquipBanner, setAutoEquipBanner] = useState<{
     nodeLabel: string;
+    nodePathKey: string;
+    enemyId: string | null;
     result: AutoEquipResult;
   } | null>(null);
   const [preferredNotice, setPreferredNotice] = useState<string | null>(null);
 
-  // StrictMode, fast-job buffering, and Review Focus #5 out-of-order job refs
+  // StrictMode, fast-job buffering, serialized IPC launch queue, and out-of-order job refs
   const isMountedRef = useRef(true);
+  const activeTargetKeyRef = useRef<string | null>(currentTargetKey);
+  activeTargetKeyRef.current = currentTargetKey;
   const activeJobIdRef = useRef<number | null>(null);
   const activeLaunchTargetKeyRef = useRef<string | null>(currentTargetKey);
+  const activeLaunchReqRef = useRef<ChainRequest | null>(null);
   const maxRetiredJobIdRef = useRef(0);
   const pendingLaunchRef = useRef(false);
+  const inFlightLaunchRef = useRef(false);
+  const queuedReqRef = useRef<ChainRequest | null>(null);
+  const cancelOrUnmountSeqRef = useRef(0);
   const isRunningRef = useRef(false);
   const eventBufferRef = useRef<Map<number, BufferedSimEvent[]>>(new Map());
   const launchSeqRef = useRef(0);
@@ -207,6 +217,7 @@ export function CalculatorView({
   const prevCancelGenRef = useRef(cancelGeneration);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
+  const subTabRefs = useRef<Partial<Record<CalculatorSubTab, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
     onSimProgressChangeRef.current = onSimProgressChange;
@@ -216,11 +227,24 @@ export function CalculatorView({
     onSimCancelledRef.current = onSimCancelled;
   }, [onSimCancelled]);
 
+  // Invalidate in-flight Auto-Equip and clear banners whenever the active target changes
+  useEffect(() => {
+    autoEquipSeqRef.current += 1;
+    setAutoEquippingPathKey(null);
+    setAutoEquipBanner(null);
+    setSavingAutoEquip(false);
+  }, [currentTargetKey]);
+
   const applySimEvent = useCallback(
-    (ev: BufferedSimEvent, targetKey: string | null): "terminal" | "progress" | "stage1" => {
+    (
+      ev: BufferedSimEvent,
+      targetKey: string | null,
+      request: ChainRequest | null,
+    ): "terminal" | "progress" | "stage1" => {
       if (ev.kind === "stage1") {
         setReportBundle({
           targetKey,
+          request,
           report: ev.payload.report,
           isStage1Preview: true,
         });
@@ -244,6 +268,7 @@ export function CalculatorView({
         isRunningRef.current = false;
         setReportBundle({
           targetKey,
+          request,
           report: ev.payload.report,
           isStage1Preview: false,
         });
@@ -276,7 +301,7 @@ export function CalculatorView({
       const activeId = activeJobIdRef.current;
       if (activeId !== null) {
         if (jobId !== activeId) return;
-        applySimEvent(ev, activeLaunchTargetKeyRef.current);
+        applySimEvent(ev, activeLaunchTargetKeyRef.current, activeLaunchReqRef.current);
         return;
       }
       if (pendingLaunchRef.current && jobId > maxRetiredJobIdRef.current) {
@@ -308,10 +333,12 @@ export function CalculatorView({
 
     return () => {
       active = false;
-      const wasRunning = isRunningRef.current;
+      const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
       isMountedRef.current = false;
       isRunningRef.current = false;
       pendingLaunchRef.current = false;
+      queuedReqRef.current = null;
+      cancelOrUnmountSeqRef.current += 1;
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
           maxRetiredJobIdRef.current,
@@ -319,6 +346,7 @@ export function CalculatorView({
         );
       }
       activeJobIdRef.current = null;
+      activeLaunchReqRef.current = null;
       eventBufferRef.current.clear();
       launchSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
@@ -363,10 +391,55 @@ export function CalculatorView({
     trialDepth,
   ]);
 
+  const reportMatchesRequest = Boolean(
+    reportBundle &&
+      reportBundle.targetKey === currentTargetKey &&
+      chainRequest !== null &&
+      reportBundle.request === chainRequest,
+  );
+
+  const stopLocalSimState = useCallback(() => {
+    launchSeqRef.current += 1;
+    cancelOrUnmountSeqRef.current += 1;
+    queuedReqRef.current = null;
+    pendingLaunchRef.current = false;
+    eventBufferRef.current.clear();
+    if (activeJobIdRef.current !== null) {
+      maxRetiredJobIdRef.current = Math.max(
+        maxRetiredJobIdRef.current,
+        activeJobIdRef.current,
+      );
+    }
+    activeJobIdRef.current = null;
+    activeLaunchReqRef.current = null;
+    isRunningRef.current = false;
+    setIsRunning(false);
+    setLocalProgress(null);
+    onSimProgressChangeRef.current?.(null);
+  }, []);
+
   const launchChainSim = useCallback(
     async (req: ChainRequest) => {
-      const seq = ++launchSeqRef.current;
       const reqTargetKey = chainTargetKey(req.target);
+      // Serialize overlapping startChainSim IPC invokes through a single-slot queue
+      // so rapid edits never acquire backend begin_next_token() out-of-order.
+      if (inFlightLaunchRef.current) {
+        launchSeqRef.current += 1;
+        queuedReqRef.current = req;
+        activeLaunchTargetKeyRef.current = reqTargetKey;
+        activeLaunchReqRef.current = req;
+        isRunningRef.current = true;
+        setIsRunning(true);
+        setSimErrorBundle(null);
+        setLocalProgress(null);
+        onSimProgressChangeRef.current?.(null);
+        return;
+      }
+
+      const seq = ++launchSeqRef.current;
+      const cancelSnapshot = cancelOrUnmountSeqRef.current;
+      inFlightLaunchRef.current = true;
+
       // Retire previous active job ID and buffer events for the incoming job while awaiting IPC
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
@@ -376,6 +449,7 @@ export function CalculatorView({
       }
       activeJobIdRef.current = null;
       activeLaunchTargetKeyRef.current = reqTargetKey;
+      activeLaunchReqRef.current = req;
       pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       isRunningRef.current = true;
@@ -383,9 +457,37 @@ export function CalculatorView({
       setSimErrorBundle(null);
       setLocalProgress(null);
       onSimProgressChangeRef.current?.(null);
+
       try {
         const started = await startChainSim(req);
-        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        inFlightLaunchRef.current = false;
+
+        if (isMountedRef.current && queuedReqRef.current !== null) {
+          maxRetiredJobIdRef.current = Math.max(maxRetiredJobIdRef.current, started.job_id);
+          eventBufferRef.current.clear();
+          const queued = queuedReqRef.current;
+          queuedReqRef.current = null;
+          void launchChainSim(queued);
+          return;
+        }
+
+        const cancelledOrUnmounted =
+          !isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot;
+        if (cancelledOrUnmounted) {
+          maxRetiredJobIdRef.current = Math.max(maxRetiredJobIdRef.current, started.job_id);
+          eventBufferRef.current.clear();
+          queuedReqRef.current = null;
+          onSimCancelledRef.current?.();
+          void cancelSim("chain").catch(() => {});
+          return;
+        }
+
+        if (seq !== launchSeqRef.current) {
+          maxRetiredJobIdRef.current = Math.max(maxRetiredJobIdRef.current, started.job_id);
+          eventBufferRef.current.clear();
+          return;
+        }
+
         pendingLaunchRef.current = false;
         activeJobIdRef.current = started.job_id;
 
@@ -395,7 +497,7 @@ export function CalculatorView({
         let reachedTerminal = false;
         let sawProgress = false;
         for (const ev of buffered) {
-          const outcome = applySimEvent(ev, reqTargetKey);
+          const outcome = applySimEvent(ev, reqTargetKey, req);
           if (outcome === "terminal") reachedTerminal = true;
           if (outcome === "progress") sawProgress = true;
         }
@@ -411,7 +513,19 @@ export function CalculatorView({
           });
         }
       } catch (err) {
-        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        inFlightLaunchRef.current = false;
+        if (isMountedRef.current && queuedReqRef.current !== null) {
+          const queued = queuedReqRef.current;
+          queuedReqRef.current = null;
+          void launchChainSim(queued);
+          return;
+        }
+        const cancelledOrUnmounted =
+          !isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot;
+        if (cancelledOrUnmounted || seq !== launchSeqRef.current) {
+          queuedReqRef.current = null;
+          return;
+        }
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
         isRunningRef.current = false;
@@ -427,28 +541,30 @@ export function CalculatorView({
     [applySimEvent],
   );
 
-  // Automatically simulate once Tauri listeners are bound and whenever chainRequest changes
-  useEffect(() => {
-    if (!listenersReady || !chainRequest) return;
-    void launchChainSim(chainRequest);
-  }, [listenersReady, chainRequest, launchChainSim]);
+  const catalogMd5 = catalog?.fingerprint?.melvor_base_md5 ?? null;
+  const syncedAtEpochMs = syncStatus?.synced_at_epoch_ms ?? null;
 
-  const stopLocalSimState = useCallback(() => {
-    launchSeqRef.current += 1;
-    pendingLaunchRef.current = false;
-    eventBufferRef.current.clear();
-    if (activeJobIdRef.current !== null) {
-      maxRetiredJobIdRef.current = Math.max(
-        maxRetiredJobIdRef.current,
-        activeJobIdRef.current,
-      );
+  // Automatically simulate once Tauri listeners are bound and whenever chainRequest or catalog sync changes
+  useEffect(() => {
+    if (!chainRequest) {
+      const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
+      stopLocalSimState();
+      if (wasRunning) {
+        onSimCancelledRef.current?.();
+        void cancelSim("chain").catch(() => {});
+      }
+      return;
     }
-    activeJobIdRef.current = null;
-    isRunningRef.current = false;
-    setIsRunning(false);
-    setLocalProgress(null);
-    onSimProgressChangeRef.current?.(null);
-  }, []);
+    if (!listenersReady) return;
+    void launchChainSim(chainRequest);
+  }, [
+    listenersReady,
+    chainRequest,
+    catalogMd5,
+    syncedAtEpochMs,
+    launchChainSim,
+    stopLocalSimState,
+  ]);
 
   // Respond immediately when GlobalHeader's Cancel button is clicked
   useEffect(() => {
@@ -494,19 +610,83 @@ export function CalculatorView({
     [updateNodeOverride],
   );
 
+  const handleResetSourceOverride = useCallback(
+    (nodePathKey: string) => {
+      setOverrideBundle((prev) => {
+        const baseOverrides =
+          prev.targetKey === currentTargetKey ? prev.nodeOverrides : {};
+        const baseKeep =
+          prev.targetKey === currentTargetKey ? prev.keepByproducts : [];
+        const existing = baseOverrides[nodePathKey];
+        if (!existing || existing.source_id == null) return prev;
+        const { source_id: _removed, ...rest } = existing;
+        const nextOverrides = { ...baseOverrides };
+        if (Object.keys(rest).length === 0) {
+          delete nextOverrides[nodePathKey];
+        } else {
+          nextOverrides[nodePathKey] = rest;
+        }
+        return {
+          targetKey: currentTargetKey,
+          nodeOverrides: nextOverrides,
+          keepByproducts: baseKeep,
+        };
+      });
+    },
+    [currentTargetKey],
+  );
+
   const handleSavePreferredSource = useCallback(
-    (itemId: string, sourceId: string) => {
+    (itemId: string, sourceId: string, nodePathKey?: string) => {
+      const isRemoving = profile.preferred_sources[itemId] === sourceId;
+      const nextPreferred = { ...profile.preferred_sources };
+      if (isRemoving) {
+        delete nextPreferred[itemId];
+      } else {
+        nextPreferred[itemId] = sourceId;
+      }
       const next: PlayerProfile = {
         ...profile,
-        preferred_sources: {
-          ...profile.preferred_sources,
-          [itemId]: sourceId,
-        },
+        preferred_sources: nextPreferred,
       };
       onChangeProfile(next);
-      setPreferredNotice(`Saved preferred source for ${itemId.split(":").pop() ?? itemId}.`);
+
+      if (!isRemoving) {
+        setOverrideBundle((prev) => {
+          if (prev.targetKey !== currentTargetKey) return prev;
+          let changed = false;
+          const nextOverrides: Record<string, ChainNodeOverride> = {};
+          for (const [k, entry] of Object.entries(prev.nodeOverrides)) {
+            const matchesNode =
+              (nodePathKey != null && k === nodePathKey) ||
+              k === itemId ||
+              k.endsWith(`/${itemId}`);
+            if (matchesNode && entry.source_id != null) {
+              changed = true;
+              const { source_id: _removed, ...rest } = entry;
+              if (Object.keys(rest).length > 0) {
+                nextOverrides[k] = rest;
+              }
+            } else {
+              nextOverrides[k] = entry;
+            }
+          }
+          if (!changed) return prev;
+          return {
+            ...prev,
+            nodeOverrides: nextOverrides,
+          };
+        });
+      }
+
+      const shortName = itemId.split(":").pop() ?? itemId;
+      setPreferredNotice(
+        isRemoving
+          ? `Cleared preferred source for ${shortName}.`
+          : `Saved preferred source for ${shortName}.`,
+      );
     },
-    [profile, onChangeProfile],
+    [profile, onChangeProfile, currentTargetKey],
   );
 
   const handleToggleBankFirst = useCallback(
@@ -561,10 +741,17 @@ export function CalculatorView({
       if (!target) return;
       const seq = ++autoEquipSeqRef.current;
       const reqTargetKey = chainTargetKey(chainRequest.target);
+      const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
+      const enemyId =
+        combatTarget && "Enemy" in combatTarget
+          ? combatTarget.Enemy
+          : combatTarget && "EnemyInArea" in combatTarget
+            ? combatTarget.EnemyInArea.enemy_id
+            : null;
       setAutoEquippingPathKey(node.node_path_key);
       setSimErrorBundle(null);
       try {
-        const isCombat = sourceKindToCombatTarget(node.source_kind, catalog) !== null;
+        const isCombat = combatTarget !== null;
         let goal: AutoEquipGoal = "MaxXpPerHr";
         if (isCombat && objective !== "TrueNetGpPerHr") {
           goal = "BestCombatSafeAutoEat";
@@ -579,19 +766,38 @@ export function CalculatorView({
           goal,
           include_consumables: false,
         });
-        if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+        if (
+          !isMountedRef.current ||
+          seq !== autoEquipSeqRef.current ||
+          reqTargetKey !== activeTargetKeyRef.current
+        ) {
+          return;
+        }
         setAutoEquippingPathKey(null);
-        setAutoEquipBanner({ nodeLabel: node.display_name, result });
+        setAutoEquipBanner({
+          nodeLabel: node.display_name,
+          nodePathKey: node.node_path_key,
+          enemyId,
+          result,
+        });
         updateNodeOverride(node.node_path_key, (prev) => ({
           ...prev,
           loadout: result.recommended_loadout,
         }));
       } catch (err) {
-        if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
+        if (
+          !isMountedRef.current ||
+          seq !== autoEquipSeqRef.current ||
+          reqTargetKey !== activeTargetKeyRef.current
+        ) {
+          return;
+        }
         setAutoEquippingPathKey(null);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancelled/i.test(msg)) return;
         setSimErrorBundle({
           targetKey: reqTargetKey,
-          message: err instanceof Error ? err.message : String(err),
+          message: msg,
         });
       }
     },
@@ -599,25 +805,68 @@ export function CalculatorView({
   );
 
   const handleSaveAutoEquipToProfile = useCallback(async () => {
-    if (!autoEquipBanner) return;
-    const { skill_id, recommended_loadout } = autoEquipBanner.result;
-    const next: PlayerProfile = {
-      ...profile,
-      skill_loadouts: {
-        ...profile.skill_loadouts,
-        [skill_id]: recommended_loadout,
-      },
-    };
+    if (!autoEquipBanner || savingAutoEquip) return;
+    const { nodePathKey, enemyId, result } = autoEquipBanner;
+    const { skill_id, recommended_loadout } = result;
+    const hasEnemyOverride = Boolean(
+      enemyId && profile.slayer_preferences.enemy_loadouts[enemyId],
+    );
+    const next: PlayerProfile =
+      hasEnemyOverride && enemyId
+        ? {
+            ...profile,
+            slayer_preferences: {
+              ...profile.slayer_preferences,
+              enemy_loadouts: {
+                ...profile.slayer_preferences.enemy_loadouts,
+                [enemyId]: recommended_loadout,
+              },
+            },
+          }
+        : {
+            ...profile,
+            skill_loadouts: {
+              ...profile.skill_loadouts,
+              [skill_id]: recommended_loadout,
+            },
+          };
+    setSavingAutoEquip(true);
     onChangeProfile(next);
     try {
       await onSaveProfile(next);
-    } catch {
-      // Error surfaced via parent status notice
-    }
-    if (isMountedRef.current) {
+      if (!isMountedRef.current) return;
+      setOverrideBundle((prev) => {
+        if (prev.targetKey !== currentTargetKey) return prev;
+        const existing = prev.nodeOverrides[nodePathKey];
+        if (!existing || existing.loadout == null) return prev;
+        const { loadout: _removed, ...rest } = existing;
+        const nextOverrides = { ...prev.nodeOverrides };
+        if (Object.keys(rest).length === 0) {
+          delete nextOverrides[nodePathKey];
+        } else {
+          nextOverrides[nodePathKey] = rest;
+        }
+        return {
+          ...prev,
+          nodeOverrides: nextOverrides,
+        };
+      });
       setAutoEquipBanner(null);
+    } catch {
+      // Keep banner visible on failure; error surfaced via parent status notice
+    } finally {
+      if (isMountedRef.current) {
+        setSavingAutoEquip(false);
+      }
     }
-  }, [autoEquipBanner, profile, onChangeProfile, onSaveProfile]);
+  }, [
+    autoEquipBanner,
+    savingAutoEquip,
+    profile,
+    onChangeProfile,
+    onSaveProfile,
+    currentTargetKey,
+  ]);
 
   const handleInspectNodeStats = useCallback((node: NodeReport) => {
     setInspectedNodePathKey(node.node_path_key);
@@ -678,12 +927,21 @@ export function CalculatorView({
   }, [catalog, profile, previewLocked]);
 
   const handleSubTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    let nextIdx: number | null = null;
     if (e.key === "ArrowRight") {
-      e.preventDefault();
-      setSubTab(SUB_TABS[(idx + 1) % SUB_TABS.length].id);
+      nextIdx = (idx + 1) % SUB_TABS.length;
     } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + SUB_TABS.length) % SUB_TABS.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = SUB_TABS.length - 1;
+    }
+    if (nextIdx !== null) {
       e.preventDefault();
-      setSubTab(SUB_TABS[(idx - 1 + SUB_TABS.length) % SUB_TABS.length].id);
+      const nextId = SUB_TABS[nextIdx].id;
+      setSubTab(nextId);
+      subTabRefs.current[nextId]?.focus();
     }
   };
 
@@ -780,11 +1038,12 @@ export function CalculatorView({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={savingAutoEquip}
               onClick={() => void handleSaveAutoEquipToProfile()}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35"
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/35 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Save className="h-3 w-3" aria-hidden="true" />
-              Save Loadout to Profile
+              {savingAutoEquip ? "Saving…" : "Save Loadout to Profile"}
             </button>
             <button
               type="button"
@@ -899,9 +1158,13 @@ export function CalculatorView({
                 return (
                   <button
                     key={tab.id}
+                    ref={(el) => {
+                      subTabRefs.current[tab.id] = el;
+                    }}
                     type="button"
                     role="tab"
                     id={`calc-subtab-${tab.id}`}
+                    tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
                     onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
                     onClick={() => setSubTab(tab.id)}
@@ -935,10 +1198,12 @@ export function CalculatorView({
                 catalog={catalog}
                 profile={profile}
                 previewLocked={previewLocked}
+                reportMatchesRequest={reportMatchesRequest}
                 nodeOverrides={nodeOverrides}
                 keepByproducts={keepByproducts}
                 autoEquippingPathKey={autoEquippingPathKey}
                 onSwapSource={handleSwapSource}
+                onResetSourceOverride={handleResetSourceOverride}
                 onSavePreferredSource={handleSavePreferredSource}
                 onToggleBankFirst={handleToggleBankFirst}
                 onChangeConsumableMode={handleChangeConsumableMode}
@@ -959,6 +1224,7 @@ export function CalculatorView({
                 profile={profile}
                 previewLocked={previewLocked}
                 onSwapSource={handleSwapSource}
+                onResetSourceOverride={handleResetSourceOverride}
                 onSavePreferredSource={handleSavePreferredSource}
                 onInspectNodeStats={handleInspectNodeStats}
                 onOpenCombatLab={onOpenCombatLab}
@@ -973,6 +1239,7 @@ export function CalculatorView({
                 report={report}
                 profile={profile}
                 catalog={catalog}
+                isChainRunning={isRunning}
                 onOpenAfkScheduleModal={onOpenAfkSchedule}
               />
             </div>

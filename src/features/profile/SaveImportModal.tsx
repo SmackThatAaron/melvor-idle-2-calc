@@ -23,6 +23,7 @@ export function SaveImportModal({
   const isMountedRef = useRef(true);
   const discoverSeqRef = useRef(0);
   const importSeqRef = useRef(0);
+  const browseSeqRef = useRef(0);
   const pressedOutsideRef = useRef(false);
 
   const [saves, setSaves] = useState<DiscoveredSave[]>([]);
@@ -30,6 +31,7 @@ export function SaveImportModal({
   const [manualPath, setManualPath] = useState("");
   const [saveToProfiles, setSaveToProfiles] = useState(true);
   const [importingPath, setImportingPath] = useState<string | null>(null);
+  const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<SaveImportDto | null>(null);
 
@@ -39,6 +41,7 @@ export function SaveImportModal({
       isMountedRef.current = false;
       discoverSeqRef.current += 1;
       importSeqRef.current += 1;
+      browseSeqRef.current += 1;
     };
   }, []);
 
@@ -63,17 +66,20 @@ export function SaveImportModal({
     if (open) {
       setError(null);
       setImportingPath(null);
+      setBrowsing(false);
       setImportResult(null);
       if (dialog && !dialog.open) {
         dialog.showModal();
       }
       void refreshDiscoveredSaves();
     } else {
-      // Strict <dialog> close cleanup: bump both seq refs and clear all busy/error states.
+      // Strict <dialog> close cleanup: bump all seq refs and clear all busy/error states.
       discoverSeqRef.current += 1;
       importSeqRef.current += 1;
+      browseSeqRef.current += 1;
       setLoadingSaves(false);
       setImportingPath(null);
+      setBrowsing(false);
       setError(null);
       setImportResult(null);
       if (dialog && dialog.open) {
@@ -122,15 +128,19 @@ export function SaveImportModal({
     }
     discoverSeqRef.current += 1;
     importSeqRef.current += 1;
+    browseSeqRef.current += 1;
     setLoadingSaves(false);
     setImportingPath(null);
+    setBrowsing(false);
     setError(null);
+    setImportResult(null);
     if (open) {
       onClose();
     }
   };
 
   const runImport = async (path: string) => {
+    if (!catalogReady || importingPath !== null) return;
     const trimmed = path.trim();
     if (!trimmed) {
       setError("Please select or enter a path to a Melvor Idle 2 .sav file.");
@@ -155,15 +165,20 @@ export function SaveImportModal({
   };
 
   const handleBrowseSaveFile = async () => {
+    if (browsing || importingPath !== null) return;
+    const seq = ++browseSeqRef.current;
+    setBrowsing(true);
     setError(null);
     try {
       const picked = await pickSaveFile();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== browseSeqRef.current) return;
+      setBrowsing(false);
       if (picked) {
         setManualPath(picked);
       }
     } catch {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== browseSeqRef.current) return;
+      setBrowsing(false);
       setError("Native file dialog unavailable — paste the full path to your .sav file below.");
     }
   };
@@ -334,8 +349,9 @@ export function SaveImportModal({
             />
             <button
               type="button"
+              disabled={browsing || importingPath !== null}
               onClick={() => void handleBrowseSaveFile()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
               Browse

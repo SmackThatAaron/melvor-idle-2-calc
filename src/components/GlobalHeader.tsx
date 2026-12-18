@@ -106,9 +106,13 @@ export function GlobalHeader({
 
   const steamDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
+  const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const isMountedRef = useRef(true);
   const steamSeqRef = useRef(0);
   const deleteSeqRef = useRef(0);
+  const prevSteamOpenRef = useRef(false);
+  const steamRootDirRef = useRef(syncStatus?.install?.root_dir ?? "");
+  steamRootDirRef.current = syncStatus?.install?.root_dir ?? "";
   const steamTitleId = useId();
   const deleteTitleId = useId();
 
@@ -123,10 +127,14 @@ export function GlobalHeader({
 
   useEffect(() => {
     const dialog = steamDialogRef.current;
+    const wasOpen = prevSteamOpenRef.current;
+    prevSteamOpenRef.current = steamModalOpen;
     if (steamModalOpen) {
-      setSteamPathInput(syncStatus?.install?.root_dir ?? "");
-      setSteamModalBusy(false);
-      setSteamModalError(null);
+      if (!wasOpen) {
+        setSteamPathInput(steamRootDirRef.current);
+        setSteamModalBusy(false);
+        setSteamModalError(null);
+      }
       if (dialog && !dialog.open) dialog.showModal();
     } else {
       steamSeqRef.current += 1;
@@ -134,7 +142,7 @@ export function GlobalHeader({
       setSteamModalError(null);
       if (dialog && dialog.open) dialog.close();
     }
-  }, [steamModalOpen, syncStatus?.install?.root_dir]);
+  }, [steamModalOpen]);
 
   useEffect(() => {
     const dialog = deleteDialogRef.current;
@@ -184,20 +192,22 @@ export function GlobalHeader({
   }, []);
 
   const handleBrowseSteamFolder = async () => {
+    const seq = steamSeqRef.current;
     setSteamModalError(null);
     try {
       const picked = await pickSteamDirectory();
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== steamSeqRef.current) return;
       if (picked) {
         setSteamPathInput(picked);
       }
     } catch {
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || seq !== steamSeqRef.current) return;
       setSteamModalError("Native folder dialog unavailable — enter the Steam folder path directly.");
     }
   };
 
   const handleSteamSyncFromModal = async (overridePath: string | null) => {
+    if (steamModalBusy) return;
     const seq = ++steamSeqRef.current;
     setSteamModalBusy(true);
     setSteamModalError(null);
@@ -214,6 +224,7 @@ export function GlobalHeader({
   };
 
   const handleConfirmDelete = async () => {
+    if (deleting) return;
     const seq = ++deleteSeqRef.current;
     setDeleting(true);
     setDeleteError(null);
@@ -230,12 +241,23 @@ export function GlobalHeader({
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    let nextIdx: number | null = null;
     if (e.key === "ArrowRight") {
-      e.preventDefault();
-      onSelectTab(WORKSPACE_TABS[(idx + 1) % WORKSPACE_TABS.length].id);
+      nextIdx = (idx + 1) % WORKSPACE_TABS.length;
     } else if (e.key === "ArrowLeft") {
+      nextIdx = (idx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = WORKSPACE_TABS.length - 1;
+    }
+    if (nextIdx !== null) {
       e.preventDefault();
-      onSelectTab(WORKSPACE_TABS[(idx - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length].id);
+      const nextTab = WORKSPACE_TABS[nextIdx].id;
+      onSelectTab(nextTab);
+      const nextEl =
+        tabButtonRefs.current[nextTab] ?? document.getElementById(`workspace-tab-${nextTab}`);
+      nextEl?.focus();
     }
   };
 
@@ -280,9 +302,13 @@ export function GlobalHeader({
                 return (
                   <button
                     key={tab.id}
+                    ref={(el) => {
+                      tabButtonRefs.current[tab.id] = el;
+                    }}
                     type="button"
                     role="tab"
                     id={`workspace-tab-${tab.id}`}
+                    tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
                     aria-controls={`workspace-panel-${tab.id}`}
                     onKeyDown={(e) => handleTabKeyDown(e, idx)}
@@ -644,6 +670,9 @@ export function GlobalHeader({
         aria-labelledby={steamTitleId}
         onClose={() => {
           if (steamDialogRef.current) steamDialogRef.current.returnValue = "";
+          steamSeqRef.current += 1;
+          setSteamModalBusy(false);
+          setSteamModalError(null);
           setSteamModalOpen(false);
         }}
         className="w-full max-w-lg text-slate-100"
@@ -746,6 +775,9 @@ export function GlobalHeader({
         aria-labelledby={deleteTitleId}
         onClose={() => {
           if (deleteDialogRef.current) deleteDialogRef.current.returnValue = "";
+          deleteSeqRef.current += 1;
+          setDeleting(false);
+          setDeleteError(null);
           setDeleteDialogOpen(false);
         }}
         className="w-full max-w-md text-slate-100"

@@ -38,34 +38,50 @@ function isPotionItem(item: ItemSummaryDto): boolean {
   );
 }
 
-function isBaitOrTrap(item: ItemSummaryDto): boolean {
+function isBaitOrTrap(item: ItemSummaryDto, huntingPreferredBaits?: Set<string>): boolean {
+  if (item.is_openable) return false;
+  if (huntingPreferredBaits?.has(item.id)) return true;
   const lower = item.display_name.toLowerCase();
   const tb = (item.toolbelt_slot ?? "").toLowerCase();
-  return (
-    lower.includes("bait") ||
-    lower.includes("trap") ||
-    tb.includes("bait") ||
-    tb.includes("trap") ||
-    item.bank_tags.some((t) => /bait|trap/i.test(t))
-  );
+  const isTrap =
+    item.is_hunting_trap !== undefined
+      ? Boolean(item.is_hunting_trap)
+      : lower.includes("trap") ||
+        tb.includes("trap") ||
+        item.bank_tags.some((t) => /trap/i.test(t));
+  const isBait =
+    item.is_fishing_bait !== undefined
+      ? Boolean(item.is_fishing_bait)
+      : lower.includes("bait") ||
+        tb.includes("bait") ||
+        item.bank_tags.some((t) => /bait/i.test(t));
+  return isTrap || isBait;
 }
 
 function isRuneOrAmmo(item: ItemSummaryDto): boolean {
-  const lower = item.display_name.toLowerCase();
   return (
-    item.ammo_type !== null ||
-    lower.includes("rune") ||
-    item.bank_tags.some((t) => /rune|ammo|arrow|bolt/i.test(t))
+    item.equipment_slot_type === "MelvorBase:Ammo" ||
+    (!item.is_weapon && item.ammo_type !== null) ||
+    (!item.is_equipment &&
+      !item.is_toolbelt &&
+      item.is_consumable &&
+      (/\brune\b/i.test(item.display_name) ||
+        item.bank_tags.some(
+          (t) => /rune|ammo|arrow|bolt/i.test(t) && !/runecrafting/i.test(t),
+        )))
   );
 }
 
-function isProfessionConsumable(item: ItemSummaryDto): boolean {
+function isProfessionConsumable(
+  item: ItemSummaryDto,
+  huntingPreferredBaits?: Set<string>,
+): boolean {
   if (
     item.is_consumable ||
     item.is_food ||
     item.can_equip_quantity ||
     isPotionItem(item) ||
-    isBaitOrTrap(item) ||
+    isBaitOrTrap(item, huntingPreferredBaits) ||
     isRuneOrAmmo(item)
   ) {
     return true;
@@ -73,7 +89,11 @@ function isProfessionConsumable(item: ItemSummaryDto): boolean {
   return /\b(feed|charcoal|compost|coal|treat)\b/i.test(item.display_name);
 }
 
-function matchesCategory(item: ItemSummaryDto, category: ItemCategory): boolean {
+function matchesCategory(
+  item: ItemSummaryDto,
+  category: ItemCategory,
+  huntingPreferredBaits?: Set<string>,
+): boolean {
   switch (category) {
     case "all":
       return true;
@@ -86,11 +106,11 @@ function matchesCategory(item: ItemSummaryDto, category: ItemCategory): boolean 
     case "food":
       return item.is_food;
     case "bait_traps":
-      return isBaitOrTrap(item);
+      return isBaitOrTrap(item, huntingPreferredBaits);
     case "runes_ammo":
       return isRuneOrAmmo(item);
     case "consumables":
-      return isProfessionConsumable(item);
+      return isProfessionConsumable(item, huntingPreferredBaits);
     case "bank":
       return !item.is_equipment && !item.is_toolbelt;
   }
@@ -119,7 +139,7 @@ function DraftQuantityInput({
         if (raw.trim() === "") return;
         const parsed = Number.parseInt(raw, 10);
         if (!Number.isFinite(parsed) || parsed < 0) return;
-        onCommit(parsed);
+        onCommit(Math.min(parsed, Number.MAX_SAFE_INTEGER));
       }}
       onBlur={() => {
         if (draft !== null && draft.trim() === "") {
@@ -142,6 +162,14 @@ export function OwnedItemsPanel({
   const [ownedOnly, setOwnedOnly] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
 
+  const huntingPreferredBaits = useMemo(() => {
+    const set = new Set<string>();
+    for (const animal of catalog.hunting_animals) {
+      if (animal.preferred_bait) set.add(animal.preferred_bait);
+    }
+    return set;
+  }, [catalog.hunting_animals]);
+
   const allBankTags = useMemo(() => {
     const tags = new Set<string>();
     for (const it of catalog.items) {
@@ -155,7 +183,7 @@ export function OwnedItemsPanel({
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
     return catalog.items.filter((item) => {
-      if (!matchesCategory(item, category)) return false;
+      if (!matchesCategory(item, category, huntingPreferredBaits)) return false;
       if (tagFilter !== "all" && !item.bank_tags.includes(tagFilter)) return false;
       if (ownedOnly && !isItemOwnedInPool(profile.owned_pool, item.id)) return false;
       if (
@@ -168,19 +196,36 @@ export function OwnedItemsPanel({
       }
       return true;
     });
-  }, [catalog.items, category, tagFilter, ownedOnly, query, profile.owned_pool]);
+  }, [
+    catalog.items,
+    category,
+    tagFilter,
+    ownedOnly,
+    query,
+    profile.owned_pool,
+    huntingPreferredBaits,
+  ]);
 
   const displayedItems = filteredItems.slice(0, visibleLimit);
 
   const setOwnedItem = (itemId: string, owned: boolean) => {
     const set = new Set(profile.owned_pool.owned_items);
-    if (owned) set.add(itemId);
-    else set.delete(itemId);
+    const nextBank = { ...profile.owned_pool.bank_quantities };
+    const nextConsumables = { ...profile.owned_pool.consumable_quantities };
+    if (owned) {
+      set.add(itemId);
+    } else {
+      set.delete(itemId);
+      delete nextBank[itemId];
+      delete nextConsumables[itemId];
+    }
     onChangeProfile({
       ...profile,
       owned_pool: {
         ...profile.owned_pool,
         owned_items: Array.from(set).sort(),
+        bank_quantities: nextBank,
+        consumable_quantities: nextConsumables,
       },
     });
   };
@@ -228,14 +273,20 @@ export function OwnedItemsPanel({
   };
 
   const setCurrencyQuantity = (currencyId: string, qty: number) => {
+    const nextCurrencies = {
+      ...profile.owned_pool.currencies,
+      [currencyId]: qty,
+    };
+    if (currencyId === "MelvorBase:GoldPieces" && "MelvorBase:GP" in nextCurrencies) {
+      delete nextCurrencies["MelvorBase:GP"];
+    } else if (currencyId === "MelvorBase:GP" && "MelvorBase:GoldPieces" in nextCurrencies) {
+      delete nextCurrencies["MelvorBase:GoldPieces"];
+    }
     onChangeProfile({
       ...profile,
       owned_pool: {
         ...profile.owned_pool,
-        currencies: {
-          ...profile.owned_pool.currencies,
-          [currencyId]: qty,
-        },
+        currencies: nextCurrencies,
       },
     });
   };
@@ -250,7 +301,14 @@ export function OwnedItemsPanel({
           </h2>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             {catalog.currencies.map((cur) => {
-              const val = profile.owned_pool.currencies[cur.id] ?? 0;
+              const isGpCurrency =
+                cur.id === "MelvorBase:GoldPieces" || cur.id === "MelvorBase:GP";
+              const val = isGpCurrency
+                ? (profile.owned_pool.currencies[cur.id] ||
+                  profile.owned_pool.currencies["MelvorBase:GoldPieces"] ||
+                  profile.owned_pool.currencies["MelvorBase:GP"] ||
+                  0)
+                : (profile.owned_pool.currencies[cur.id] ?? 0);
               return (
                 <div
                   key={cur.id}
@@ -415,8 +473,8 @@ export function OwnedItemsPanel({
           </thead>
           <tbody className="divide-y divide-slate-800/70">
             {displayedItems.map((item) => {
-              const checked = profile.owned_pool.owned_items.includes(item.id);
-              const showConsumableInput = isProfessionConsumable(item);
+              const checked = isItemOwnedInPool(profile.owned_pool, item.id);
+              const showConsumableInput = isProfessionConsumable(item, huntingPreferredBaits);
               const consumableQty = getEffectiveConsumableQty(profile.owned_pool, item.id);
               const bankQty = profile.owned_pool.bank_quantities[item.id] ?? 0;
 

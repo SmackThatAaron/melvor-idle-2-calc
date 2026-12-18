@@ -130,6 +130,21 @@ function rankingRowKey(row: SkillRankingRow): string {
   return `${row.skill_id}::${row.target_id}::${chainTargetKey(row.target)}`;
 }
 
+function isCombatRow(row: SkillRankingRow): boolean {
+  return row.kills_per_hr != null || "Combat" in row.target;
+}
+
+function compareFiniteMetric(aVal: number, bVal: number, factor: number): number {
+  const aFinite = Number.isFinite(aVal);
+  const bFinite = Number.isFinite(bVal);
+  if (!aFinite && !bFinite) return 0;
+  if (!aFinite) return 1;
+  if (!bFinite) return -1;
+  if (aVal < bVal) return -1 * factor;
+  if (aVal > bVal) return 1 * factor;
+  return 0;
+}
+
 function computeAfkScheduleScore(row: SkillRankingRow): number {
   const dayXp = row.afk_xp_per_day ?? row.effective_target_xp_per_hr * 24;
   const dayGp = row.afk_net_gp_per_day ?? row.true_net_gp_per_hr * 24;
@@ -139,23 +154,32 @@ function computeAfkScheduleScore(row: SkillRankingRow): number {
   return dayXp + dayGp - wastePenalty - lethalPenalty - deathPenalty;
 }
 
-function compareSafeCombatRows(a: SkillRankingRow, b: SkillRankingRow): number {
-  const aIsCombat = a.kills_per_hr != null;
-  const bIsCombat = b.kills_per_hr != null;
-  if (aIsCombat !== bIsCombat) return aIsCombat ? 1 : -1;
+function compareSafeCombatRows(
+  a: SkillRankingRow,
+  b: SkillRankingRow,
+  factor: number,
+): number {
+  const aIsCombat = isCombatRow(a);
+  const bIsCombat = isCombatRow(b);
+  // Keep non-combat "—" rows at the bottom regardless of sort direction
+  if (aIsCombat !== bIsCombat) return aIsCombat ? -1 : 1;
   if (!aIsCombat && !bIsCombat) {
-    return a.effective_target_xp_per_hr - b.effective_target_xp_per_hr;
+    return compareFiniteMetric(
+      a.effective_target_xp_per_hr,
+      b.effective_target_xp_per_hr,
+      factor,
+    );
   }
   const safetyTier = (r: SkillRankingRow): number => {
     if (r.lethal_oneshot_warning) return 0;
-    if (r.death_probability > 0.0001) return 1;
+    if (!Number.isFinite(r.death_probability) || r.death_probability > 0.0001) return 1;
     return 2;
   };
   const tierDiff = safetyTier(a) - safetyTier(b);
-  if (tierDiff !== 0) return tierDiff;
+  if (tierDiff !== 0) return tierDiff * factor;
   const aKph = (a.kills_per_hr ?? 0) * (1 - a.death_probability);
   const bKph = (b.kills_per_hr ?? 0) * (1 - b.death_probability);
-  return aKph - bKph;
+  return compareFiniteMetric(aKph, bKph, factor);
 }
 
 function compareRankingRows(
@@ -165,28 +189,40 @@ function compareRankingRows(
   direction: SortDirection,
 ): number {
   const factor = direction === "ascending" ? 1 : -1;
-  let diff = 0;
+  let cmp = 0;
 
   if (col === "Method") {
-    diff = TEXT_COLLATOR.compare(a.display_name, b.display_name);
+    cmp = TEXT_COLLATOR.compare(a.display_name, b.display_name) * factor;
   } else if (col === "TrueNetGpPerHr") {
-    diff = a.true_net_gp_per_hr - b.true_net_gp_per_hr;
+    cmp = compareFiniteMetric(a.true_net_gp_per_hr, b.true_net_gp_per_hr, factor);
   } else if (col === "EffectiveTargetXpPerHr") {
-    diff = a.effective_target_xp_per_hr - b.effective_target_xp_per_hr;
+    cmp = compareFiniteMetric(
+      a.effective_target_xp_per_hr,
+      b.effective_target_xp_per_hr,
+      factor,
+    );
   } else if (col === "TotalXpPerHr") {
-    diff = a.total_combined_xp_per_hr - b.total_combined_xp_per_hr;
+    cmp = compareFiniteMetric(
+      a.total_combined_xp_per_hr,
+      b.total_combined_xp_per_hr,
+      factor,
+    );
   } else if (col === "StepOnlyXpPerHr") {
-    diff = a.step_only_xp_per_hr - b.step_only_xp_per_hr;
+    cmp = compareFiniteMetric(a.step_only_xp_per_hr, b.step_only_xp_per_hr, factor);
   } else if (col === "SafeCombatKph") {
-    diff = compareSafeCombatRows(a, b);
+    cmp = compareSafeCombatRows(a, b, factor);
   } else {
-    diff = computeAfkScheduleScore(a) - computeAfkScheduleScore(b);
+    cmp = compareFiniteMetric(computeAfkScheduleScore(a), computeAfkScheduleScore(b), factor);
   }
 
-  if (Math.abs(diff) > 1e-9) {
-    return diff * factor;
+  if (cmp !== 0) {
+    return cmp;
   }
-  return TEXT_COLLATOR.compare(a.display_name, b.display_name);
+  const nameTie = TEXT_COLLATOR.compare(a.display_name, b.display_name);
+  if (nameTie !== 0) {
+    return nameTie;
+  }
+  return rankingRowKey(a).localeCompare(rankingRowKey(b));
 }
 
 function extractLockTooltip(row: SkillRankingRow): string {
@@ -248,6 +284,7 @@ export function RankingsView({
   const pendingLaunchRef = useRef(false);
   const isScanningRef = useRef(false);
   const launchSeqRef = useRef(0);
+  const cancelOrUnmountSeqRef = useRef(0);
   const rowMapRef = useRef<Map<string, SkillRankingRow>>(new Map());
   const eventBufferRef = useRef<Map<number, BufferedRankingEvent[]>>(new Map());
   const prevCancelGenRef = useRef(cancelGeneration);
@@ -353,10 +390,11 @@ export function RankingsView({
 
     return () => {
       active = false;
-      const wasScanning = isScanningRef.current;
+      const wasScanning = isScanningRef.current || pendingLaunchRef.current;
       isMountedRef.current = false;
       isScanningRef.current = false;
       pendingLaunchRef.current = false;
+      cancelOrUnmountSeqRef.current += 1;
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
           maxRetiredJobIdRef.current,
@@ -397,6 +435,7 @@ export function RankingsView({
   const launchRankings = useCallback(
     async (req: RankingRequest) => {
       const seq = ++launchSeqRef.current;
+      const cancelSnapshot = cancelOrUnmountSeqRef.current;
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
           maxRetiredJobIdRef.current,
@@ -417,7 +456,16 @@ export function RankingsView({
 
       try {
         const started = await startSkillRankings(req);
-        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        if (!isMountedRef.current || seq !== launchSeqRef.current) {
+          maxRetiredJobIdRef.current = Math.max(
+            maxRetiredJobIdRef.current,
+            started.job_id,
+          );
+          if (!isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot) {
+            void cancelSim("rankings").catch(() => {});
+          }
+          return;
+        }
         pendingLaunchRef.current = false;
         activeJobIdRef.current = started.job_id;
 
@@ -462,6 +510,7 @@ export function RankingsView({
 
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;
+    cancelOrUnmountSeqRef.current += 1;
     pendingLaunchRef.current = false;
     eventBufferRef.current.clear();
     if (activeJobIdRef.current !== null) {
@@ -537,6 +586,11 @@ export function RankingsView({
     return map;
   }, [catalog?.skills]);
 
+  const areaNameMap = useMemo(
+    () => new Map((catalog?.combat_areas ?? []).map((a) => [a.id, a.display_name])),
+    [catalog?.combat_areas],
+  );
+
   const visibleRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = rows.filter((row) => {
@@ -544,10 +598,18 @@ export function RankingsView({
       if (!previewLocked && row.requirement_status !== "Unlocked") return false;
       if (!q) return true;
       const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
+      const areaId =
+        "Combat" in row.target && "EnemyInArea" in row.target.Combat
+          ? row.target.Combat.EnemyInArea.area_id
+          : null;
+      const areaLabel = areaId
+        ? (areaNameMap.get(areaId) ?? shortEntityId(areaId)).toLowerCase()
+        : "";
       return (
         row.display_name.toLowerCase().includes(q) ||
         row.target_id.toLowerCase().includes(q) ||
-        skillLabel.includes(q)
+        skillLabel.includes(q) ||
+        (areaLabel !== "" && areaLabel.includes(q))
       );
     });
 
@@ -555,7 +617,15 @@ export function RankingsView({
       compareRankingRows(a, b, sortColumn, sortDirection),
     );
     return sorted;
-  }, [rows, searchQuery, previewLocked, skillNameMap, sortColumn, sortDirection]);
+  }, [rows, searchQuery, previewLocked, skillNameMap, areaNameMap, sortColumn, sortDirection]);
+
+  const targetIdCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of visibleRows) {
+      counts.set(r.target_id, (counts.get(r.target_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [visibleRows]);
 
   const handleSelectSortMetric = (col: RankingSortColumn) => {
     const defaultDir: SortDirection = col === "Method" ? "ascending" : "descending";
@@ -733,8 +803,12 @@ export function RankingsView({
           ) : (
             <button
               type="button"
-              onClick={() => void launchRankings(rankingRequest)}
-              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
+              disabled={!listenersReady}
+              onClick={() => {
+                if (!listenersReady) return;
+                void launchRankings(rankingRequest);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Re-Rank
@@ -757,6 +831,14 @@ export function RankingsView({
               >
                 <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
                 Scanning methods{batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}
+              </span>
+            )}
+            {wasCancelled && !isScanning && rows.length > 0 && (
+              <span
+                role="status"
+                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-200"
+              >
+                Scan cancelled (partial results)
               </span>
             )}
             {effectiveScheduleAware && (
@@ -955,29 +1037,43 @@ export function RankingsView({
                     ? "Streaming skill rankings from simulation engine…"
                     : wasCancelled && rows.length === 0
                       ? "Ranking scan cancelled — click Re-Rank to run again."
-                      : rows.length === 0
-                        ? "No unlocked methods matched this skill filter. Try switching skills or enabling Preview Locked."
-                        : `No methods match "${searchQuery}".`}
+                      : searchQuery.trim() !== ""
+                        ? `No methods match "${searchQuery.trim()}".`
+                        : "No unlocked methods matched this skill filter. Try switching skills or enabling Preview Locked."}
                 </td>
               </tr>
             ) : (
               visibleRows.map((row) => {
                 const rowKey = rankingRowKey(row);
                 const skillLabel = skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id);
+                const areaId =
+                  "Combat" in row.target && "EnemyInArea" in row.target.Combat
+                    ? row.target.Combat.EnemyInArea.area_id
+                    : null;
+                const areaLabel = areaId
+                  ? (areaNameMap.get(areaId) ?? shortEntityId(areaId))
+                  : null;
+                const rowTestId =
+                  (targetIdCounts.get(row.target_id) ?? 0) > 1
+                    ? `ranking-row-${row.target_id}::${areaId ?? rowKey}`
+                    : `ranking-row-${row.target_id}`;
                 const iconUrl =
                   row.icon || resolveIconForEntity(catalog, row.target_id, row.skill_id);
                 const isLocked = row.requirement_status !== "Unlocked";
                 const lockBadge = extractPrimaryLockBadge(row);
                 const lockTooltip = extractLockTooltip(row);
-                const isCombat = row.kills_per_hr != null;
+                const isCombat = isCombatRow(row);
                 const isSafeCombat =
-                  isCombat && !row.lethal_oneshot_warning && row.death_probability <= 0.0001;
+                  isCombat &&
+                  !row.lethal_oneshot_warning &&
+                  Number.isFinite(row.death_probability) &&
+                  row.death_probability <= 0.0001;
 
                 return (
                   <tr
                     key={rowKey}
                     data-target-name={row.display_name}
-                    data-testid={`ranking-row-${row.target_id}`}
+                    data-testid={rowTestId}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).closest("button")) return;
                       onSelectTarget(row.target);
@@ -1008,6 +1104,11 @@ export function RankingsView({
                             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                               {skillLabel}
                             </span>
+                            {areaLabel && (
+                              <span className="rounded bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                {areaLabel}
+                              </span>
+                            )}
                             {isLocked && (
                               <span
                                 title={lockTooltip}

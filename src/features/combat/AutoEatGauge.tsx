@@ -47,6 +47,10 @@ function formatFractionPercent(fraction: number): string {
   return formatPercent(fraction, decimals);
 }
 
+function nonNegFinite(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
 export function AutoEatGauge({
   enemyMaxHit,
   autoEatThresholdHp,
@@ -67,15 +71,26 @@ export function AutoEatGauge({
   autoEatLimitFraction,
   autoEatEfficiencyFraction,
 }: AutoEatGaugeProps) {
+  // Sanitize all 5 numeric gauge inputs against NaN/Infinity/negative values.
   // Rust `safe_max_hit()` is authoritative: it returns `0` when no food is equipped or
   // Auto-Eat is inactive even if `autoEatThresholdHp > 0`. Never substitute `autoEatThresholdHp`.
-  const safeMaxHit = Math.max(0, autoEatSafeMaxHit);
+  const safeEnemyMaxHit = nonNegFinite(enemyMaxHit);
+  const safeThresholdHp = nonNegFinite(autoEatThresholdHp);
+  const safeMaxHit = nonNegFinite(autoEatSafeMaxHit);
+  const safePlayerMaxHp = nonNegFinite(playerMaxHp);
+  const safePlayerMaxWard = nonNegFinite(playerMaxWard);
+
+  const safeFoodExhaustionRate = nonNegFinite(foodExhaustionDeathRate);
+  const safeDeathProb = nonNegFinite(deathProbability);
+  const safeSurvivalProb = Number.isFinite(survivalProbability)
+    ? Math.min(1, Math.max(0, survivalProbability))
+    : 0;
 
   const isLethal =
     lethalOneShotWarning ||
-    (!slayerAggregateOnly && enemyMaxHit > safeMaxHit);
-  const isFoodExhaustionRisk = !isLethal && foodExhaustionDeathRate > 0.0001;
-  const isSurvivalRisk = !isLethal && !isFoodExhaustionRisk && deathProbability > 0.0001;
+    (!slayerAggregateOnly && safeEnemyMaxHit > safeMaxHit);
+  const isFoodExhaustionRisk = !isLethal && safeFoodExhaustionRate > 0.0001;
+  const isSurvivalRisk = !isLethal && !isFoodExhaustionRisk && safeDeathProb > 0.0001;
 
   const safetyState: "lethal" | "warning" | "safe" = isLethal
     ? "lethal"
@@ -85,7 +100,7 @@ export function AutoEatGauge({
 
   const statusLabel = isLethal
     ? safeMaxHit <= 0 && !slayerAggregateOnly
-      ? autoEatThresholdHp > 0
+      ? safeThresholdHp > 0
         ? "LETHAL ONE-SHOT RISK (No Food / No Auto-Eat)"
         : "LETHAL ONE-SHOT RISK (No Auto-Eat)"
       : "LETHAL ONE-SHOT RISK"
@@ -96,16 +111,60 @@ export function AutoEatGauge({
         : "SAFE (0% death)";
 
   const scaleMax = Math.max(
-    playerMaxHp + playerMaxWard,
-    enemyMaxHit * 1.15,
+    safePlayerMaxHp + safePlayerMaxWard,
+    safeEnemyMaxHit * 1.15,
     safeMaxHit * 1.25,
-    autoEatThresholdHp * 1.1,
+    safeThresholdHp * 1.1,
     100,
   );
   const safeZonePct = Math.min(100, Math.max(0, (safeMaxHit / scaleMax) * 100));
-  const thresholdMarkerPct = Math.min(100, Math.max(0, (autoEatThresholdHp / scaleMax) * 100));
-  const enemyHitPct = Math.min(100, Math.max(0, (enemyMaxHit / scaleMax) * 100));
-  const marginHp = safeMaxHit - enemyMaxHit;
+  const thresholdMarkerPct = Math.min(100, Math.max(0, (safeThresholdHp / scaleMax) * 100));
+  const enemyHitPct = Math.min(100, Math.max(0, (safeEnemyMaxHit / scaleMax) * 100));
+  const marginHp = safeMaxHit - safeEnemyMaxHit;
+
+  const marginBadgeInfo = (() => {
+    if (isLethal && marginHp >= 0 && safeMaxHit > 0) {
+      return {
+        tone: "bg-rose-500/20 text-rose-200",
+        text: `Lethal risk (+${formatNumber(marginHp)} HP static margin)`,
+      };
+    }
+    if (safeMaxHit <= 0 && safeEnemyMaxHit > 0) {
+      return {
+        tone: "bg-rose-500/20 text-rose-200",
+        text: `${formatNumber(safeEnemyMaxHit)} HP over safe limit (No Food / No Auto-Eat)`,
+      };
+    }
+    if (!isLethal && safeEnemyMaxHit <= 0) {
+      return {
+        tone: "bg-emerald-500/15 text-emerald-300",
+        text: `+${formatNumber(Math.max(0, marginHp))} HP margin`,
+      };
+    }
+    if (!isLethal && marginHp >= 0 && safeMaxHit > 0) {
+      return {
+        tone: "bg-emerald-500/15 text-emerald-300",
+        text: `+${formatNumber(marginHp)} HP margin`,
+      };
+    }
+    return {
+      tone: "bg-rose-500/20 text-rose-200",
+      text: `${formatNumber(Math.abs(marginHp))} HP over safe limit`,
+    };
+  })();
+
+  const autoEatConfigParts: string[] = [];
+  if (autoEatThresholdFraction != null) {
+    autoEatConfigParts.push(`AE Threshold ${formatFractionPercent(autoEatThresholdFraction)}`);
+  }
+  if (autoEatLimitFraction != null) {
+    autoEatConfigParts.push(`Limit ${formatFractionPercent(autoEatLimitFraction)}`);
+  }
+  if (autoEatEfficiencyFraction != null) {
+    autoEatConfigParts.push(`Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`);
+  }
+  const hasAutoEatConfig = autoEatConfigParts.length > 0;
+  const noFoodEquipped = !slayerAggregateOnly && safeMaxHit <= 0 && !foodName;
 
   const borderTone =
     safetyState === "lethal"
@@ -174,13 +233,13 @@ export function AutoEatGauge({
                   isLethal ? "text-rose-300" : "text-slate-100"
                 }`}
               >
-                {formatNumber(enemyMaxHit)} HP
+                {formatNumber(safeEnemyMaxHit)} HP
               </strong>
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <span>
                 <span className="text-slate-400">Auto-Eat Threshold: </span>
-                <strong className="text-slate-200">{formatNumber(autoEatThresholdHp)} HP</strong>
+                <strong className="text-slate-200">{formatNumber(safeThresholdHp)} HP</strong>
               </span>
               <span>
                 <span className="text-slate-400">Safe Max Hit: </span>
@@ -193,17 +252,9 @@ export function AutoEatGauge({
               </span>
               <span
                 data-testid="autoeat-margin-badge"
-                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                  marginHp >= 0 && safeMaxHit > 0
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-rose-500/20 text-rose-200"
-                }`}
+                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${marginBadgeInfo.tone}`}
               >
-                {safeMaxHit <= 0 && enemyMaxHit > 0
-                  ? `${formatNumber(enemyMaxHit)} HP over safe limit (No Food / No Auto-Eat)`
-                  : marginHp >= 0 && safeMaxHit > 0
-                    ? `+${formatNumber(marginHp)} HP margin`
-                    : `${formatNumber(Math.abs(marginHp))} HP over safe limit`}
+                {marginBadgeInfo.text}
               </span>
             </div>
           </div>
@@ -213,8 +264,8 @@ export function AutoEatGauge({
             aria-label="Enemy max hit versus Auto-Eat safe threshold"
             aria-valuemin={0}
             aria-valuemax={Math.round(scaleMax)}
-            aria-valuenow={Math.round(enemyMaxHit)}
-            aria-valuetext={`${Math.round(enemyMaxHit)} HP enemy max hit vs ${Math.round(safeMaxHit)} HP Auto-Eat safe max hit (${statusLabel})`}
+            aria-valuenow={Math.round(safeEnemyMaxHit)}
+            aria-valuetext={`${Math.round(safeEnemyMaxHit)} HP enemy max hit vs ${Math.round(safeMaxHit)} HP Auto-Eat safe max hit (${statusLabel})`}
             className="relative h-7 w-full overflow-hidden rounded-lg border border-slate-700/80 bg-slate-950"
           >
             {/* Safe Green Band */}
@@ -237,13 +288,13 @@ export function AutoEatGauge({
                     ? "bg-gradient-to-r from-amber-600 to-amber-400"
                     : "bg-gradient-to-r from-emerald-600 to-emerald-400"
               }`}
-              style={{ width: `${Math.max(enemyHitPct, enemyMaxHit > 0 ? 1.5 : 0)}%` }}
+              style={{ width: `${Math.max(enemyHitPct, safeEnemyMaxHit > 0 ? 1.5 : 0)}%` }}
             />
 
             {/* Auto-Eat Threshold HP vertical marker (if distinct from Safe Max Hit) */}
-            {autoEatThresholdHp > 0 && Math.abs(autoEatThresholdHp - safeMaxHit) > 1 && (
+            {safeThresholdHp > 0 && Math.abs(safeThresholdHp - safeMaxHit) > 1 && (
               <div
-                title={`Auto-Eat Threshold: ${formatNumber(autoEatThresholdHp)} HP`}
+                title={`Auto-Eat Threshold: ${formatNumber(safeThresholdHp)} HP`}
                 className="absolute inset-y-0 w-0.5 bg-sky-300/80"
                 style={{ left: `${thresholdMarkerPct}%` }}
               />
@@ -262,28 +313,21 @@ export function AutoEatGauge({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 tabular-nums">
             <span>0 HP</span>
             <div className="flex flex-wrap items-center gap-3">
-              {playerMaxWard > 0 && (
+              {safePlayerMaxWard > 0 && (
                 <span>
-                  Max HP <strong className="text-slate-200">{formatNumber(playerMaxHp)}</strong> +
-                  Ward <strong className="text-sky-300">{formatNumber(playerMaxWard)}</strong>
+                  Max HP <strong className="text-slate-200">{formatNumber(safePlayerMaxHp)}</strong> +
+                  Ward <strong className="text-sky-300">{formatNumber(safePlayerMaxWard)}</strong>
                 </span>
               )}
-              {playerMaxWard <= 0 && (
+              {safePlayerMaxWard <= 0 && (
                 <span>
                   Player Max HP{" "}
-                  <strong className="text-slate-200">{formatNumber(playerMaxHp)}</strong>
+                  <strong className="text-slate-200">{formatNumber(safePlayerMaxHp)}</strong>
                 </span>
               )}
-              {autoEatThresholdFraction != null && (
+              {hasAutoEatConfig && (
                 <span data-testid="autoeat-config-summary">
-                  AE Threshold{" "}
-                  <strong className="text-slate-200">
-                    {formatFractionPercent(autoEatThresholdFraction)}
-                  </strong>
-                  {autoEatLimitFraction != null &&
-                    ` · Limit ${formatFractionPercent(autoEatLimitFraction)}`}
-                  {autoEatEfficiencyFraction != null &&
-                    ` · Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`}
+                  {autoEatConfigParts.join(" · ")}
                 </span>
               )}
             </div>
@@ -294,16 +338,9 @@ export function AutoEatGauge({
         <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300 tabular-nums">
           Slayer Master simulations rotate across multiple assigned tasks — empirical survival and
           lethal-task flags reflect your full weighted task pool.
-          {autoEatThresholdFraction != null && (
+          {hasAutoEatConfig && (
             <span data-testid="autoeat-config-summary" className="ml-2 text-slate-400">
-              (AE Threshold {formatFractionPercent(autoEatThresholdFraction)}
-              {autoEatLimitFraction != null
-                ? ` · Limit ${formatFractionPercent(autoEatLimitFraction)}`
-                : ""}
-              {autoEatEfficiencyFraction != null
-                ? ` · Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`
-                : ""}
-              )
+              ({autoEatConfigParts.join(" · ")})
             </span>
           )}
         </div>
@@ -340,17 +377,17 @@ export function AutoEatGauge({
           </div>
           <div
             className={`mt-0.5 text-sm font-bold ${
-              survivalProbability >= 0.999
+              safeDeathProb <= 0.0001 && safeSurvivalProb >= 0.9999
                 ? "text-emerald-300"
-                : survivalProbability >= 0.9
+                : safeSurvivalProb >= 0.9
                   ? "text-amber-200"
                   : "text-rose-300"
             }`}
           >
-            {formatPercent(survivalProbability, 1)}
+            {formatPercent(safeSurvivalProb, 1)}
           </div>
           <div className="text-[10px] text-slate-400">
-            Death Risk: {formatPercent(deathProbability, 1)}
+            Death Risk: {formatPercent(safeDeathProb, 1)}
           </div>
         </div>
 
@@ -360,15 +397,23 @@ export function AutoEatGauge({
           </div>
           <div
             className={`mt-0.5 text-sm font-bold ${
-              foodExhaustionDeathRate > 0.0001 ? "text-amber-300" : "text-emerald-300"
+              safeFoodExhaustionRate > 0.0001
+                ? "text-amber-300"
+                : noFoodEquipped
+                  ? "text-rose-300"
+                  : "text-emerald-300"
             }`}
           >
-            {formatPercent(foodExhaustionDeathRate, 1)}
+            {noFoodEquipped && safeFoodExhaustionRate <= 0.0001
+              ? "—"
+              : formatPercent(safeFoodExhaustionRate, 1)}
           </div>
           <div className="text-[10px] text-slate-400">
-            {foodExhaustionDeathRate > 0.0001
+            {safeFoodExhaustionRate > 0.0001
               ? "Stock runs dry mid-session"
-              : "Food stock sufficient"}
+              : noFoodEquipped
+                ? "No food equipped"
+                : "Food stock sufficient"}
           </div>
         </div>
       </div>

@@ -42,6 +42,8 @@ export interface TargetSearchEntry {
   skillId: string | null;
   requirements: Requirement[];
   searchHaystack: string;
+  enemyId?: string;
+  enemyAreaIds?: string[];
 }
 
 export interface TargetPickerProps {
@@ -113,7 +115,196 @@ export function isTier1DisabledEntity(
 }
 
 export function chainTargetKey(target: ChainTarget): string {
-  return JSON.stringify(target);
+  if ("Item" in target) return `Item:${target.Item.item_id}`;
+  if ("Currency" in target) return `Currency:${target.Currency.currency_id}`;
+  if ("Combat" in target) {
+    const ct = target.Combat;
+    if ("Enemy" in ct) return `Combat:Enemy:${ct.Enemy}`;
+    if ("EnemyInArea" in ct) {
+      return `Combat:EnemyInArea:${ct.EnemyInArea.enemy_id}:${ct.EnemyInArea.area_id}`;
+    }
+    if ("Dungeon" in ct) return `Combat:Dungeon:${ct.Dungeon}`;
+    return `Combat:SlayerMaster:${ct.SlayerMaster}`;
+  }
+  if ("SkillAction" in target) {
+    const sa = target.SkillAction;
+    if ("Woodcutting" in sa) return `SkillAction:Woodcutting:${sa.Woodcutting.recipe_id}`;
+    if ("Mining" in sa) return `SkillAction:Mining:${sa.Mining.recipe_id}`;
+    if ("Fishing" in sa) {
+      return `SkillAction:Fishing:${sa.Fishing.recipe_id}:${sa.Fishing.priority_product_id ?? ""}`;
+    }
+    if ("Artisan" in sa) {
+      return `SkillAction:Artisan:${sa.Artisan.skill_id}:${sa.Artisan.recipe_id}:${sa.Artisan.alternative_reward_mode_id ?? ""}`;
+    }
+    if ("Cooking" in sa) return `SkillAction:Cooking:${sa.Cooking.recipe_id}`;
+    if ("Herblore" in sa) return `SkillAction:Herblore:${sa.Herblore.recipe_id}`;
+    if ("Firemaking" in sa) return `SkillAction:Firemaking:${sa.Firemaking.recipe_id}`;
+    if ("Hunting" in sa) return `SkillAction:Hunting:${sa.Hunting.animal_id}`;
+    if ("Agility" in sa) return `SkillAction:Agility:${sa.Agility.course_id}:${sa.Agility.path_id}`;
+    if ("Thieving" in sa) return `SkillAction:Thieving:${sa.Thieving.recipe_id}`;
+    return `SkillAction:Astrology:${sa.Astrology.constellation_id}`;
+  }
+  const pa = target.Passive;
+  if ("Farming" in pa) return `Passive:Farming:${pa.Farming.recipe_id}`;
+  if ("GrainMill" in pa) return `Passive:GrainMill:${pa.GrainMill.recipe_id}`;
+  return `Passive:Ranching:${pa.Ranching.animal_id}:${pa.Ranching.target_item_id ?? ""}`;
+}
+
+function baseActivityKey(target: ChainTarget): string | null {
+  if ("SkillAction" in target) {
+    const sa = target.SkillAction;
+    if ("Woodcutting" in sa) return `sa:Woodcutting:${sa.Woodcutting.recipe_id}`;
+    if ("Mining" in sa) return `sa:Mining:${sa.Mining.recipe_id}`;
+    if ("Fishing" in sa) return `sa:Fishing:${sa.Fishing.recipe_id}`;
+    if ("Artisan" in sa) return `sa:Artisan:${sa.Artisan.skill_id}:${sa.Artisan.recipe_id}`;
+    if ("Cooking" in sa) return `sa:Cooking:${sa.Cooking.recipe_id}`;
+    if ("Herblore" in sa) return `sa:Herblore:${sa.Herblore.recipe_id}`;
+    if ("Firemaking" in sa) return `sa:Firemaking:${sa.Firemaking.recipe_id}`;
+    if ("Hunting" in sa) return `sa:Hunting:${sa.Hunting.animal_id}`;
+    if ("Agility" in sa) return `sa:Agility:${sa.Agility.course_id}:${sa.Agility.path_id}`;
+    if ("Thieving" in sa) return `sa:Thieving:${sa.Thieving.recipe_id}`;
+    return `sa:Astrology:${sa.Astrology.constellation_id}`;
+  }
+  if ("Passive" in target) {
+    const pa = target.Passive;
+    if ("Farming" in pa) return `pa:Farming:${pa.Farming.recipe_id}`;
+    if ("GrainMill" in pa) return `pa:GrainMill:${pa.GrainMill.recipe_id}`;
+    return `pa:Ranching:${pa.Ranching.animal_id}`;
+  }
+  return null;
+}
+
+function fallbackDescribeActivityTarget(
+  target: ChainTarget,
+  catalog: CatalogIndexDto | null,
+): { label: string; subtitle: string; iconUrl: string | null } {
+  if ("SkillAction" in target) {
+    const sa = target.SkillAction;
+    if ("Woodcutting" in sa) {
+      return {
+        label: shortEntityId(sa.Woodcutting.recipe_id),
+        subtitle: "Woodcutting",
+        iconUrl: resolveIconForEntity(catalog, sa.Woodcutting.recipe_id, "MelvorBase:Woodcutting"),
+      };
+    }
+    if ("Mining" in sa) {
+      return {
+        label: shortEntityId(sa.Mining.recipe_id),
+        subtitle: "Mining",
+        iconUrl: resolveIconForEntity(catalog, sa.Mining.recipe_id, "MelvorBase:Mining"),
+      };
+    }
+    if ("Fishing" in sa) {
+      return {
+        label: shortEntityId(sa.Fishing.recipe_id),
+        subtitle: "Fishing",
+        iconUrl: resolveIconForEntity(catalog, sa.Fishing.recipe_id, "MelvorBase:Fishing"),
+      };
+    }
+    if ("Artisan" in sa) {
+      const skillName =
+        catalog?.skills.find((s) => s.id === sa.Artisan.skill_id)?.display_name ??
+        shortEntityId(sa.Artisan.skill_id);
+      return {
+        label: shortEntityId(sa.Artisan.recipe_id),
+        subtitle: skillName,
+        iconUrl: resolveIconForEntity(catalog, sa.Artisan.recipe_id, sa.Artisan.skill_id),
+      };
+    }
+    if ("Cooking" in sa) {
+      return {
+        label: shortEntityId(sa.Cooking.recipe_id),
+        subtitle: "Cooking",
+        iconUrl: resolveIconForEntity(catalog, sa.Cooking.recipe_id, "MelvorBase:Cooking"),
+      };
+    }
+    if ("Herblore" in sa) {
+      return {
+        label: shortEntityId(sa.Herblore.recipe_id),
+        subtitle: "Herblore",
+        iconUrl: resolveIconForEntity(catalog, sa.Herblore.recipe_id, "MelvorBase:Herblore"),
+      };
+    }
+    if ("Firemaking" in sa) {
+      return {
+        label: shortEntityId(sa.Firemaking.recipe_id),
+        subtitle: "Firemaking",
+        iconUrl: resolveIconForEntity(catalog, sa.Firemaking.recipe_id, "MelvorBase:Firemaking"),
+      };
+    }
+    if ("Hunting" in sa) {
+      const animal = catalog?.hunting_animals.find((a) => a.id === sa.Hunting.animal_id);
+      return {
+        label: animal?.display_name ?? shortEntityId(sa.Hunting.animal_id),
+        subtitle: "Hunting",
+        iconUrl:
+          animal?.icon_url ??
+          resolveIconForEntity(catalog, sa.Hunting.animal_id, "MelvorBase:Hunting"),
+      };
+    }
+    if ("Agility" in sa) {
+      const course = catalog?.agility_courses.find((c) => c.id === sa.Agility.course_id);
+      const path = course?.paths.find((p) => p.id === sa.Agility.path_id);
+      return {
+        label: course
+          ? path
+            ? `${course.display_name} (${path.display_name})`
+            : course.display_name
+          : shortEntityId(sa.Agility.course_id),
+        subtitle: "Agility",
+        iconUrl:
+          course?.icon_url ??
+          resolveIconForEntity(catalog, sa.Agility.course_id, "MelvorBase:Agility"),
+      };
+    }
+    if ("Thieving" in sa) {
+      return {
+        label: shortEntityId(sa.Thieving.recipe_id),
+        subtitle: "Thieving",
+        iconUrl: resolveIconForEntity(catalog, sa.Thieving.recipe_id, "MelvorBase:Thieving"),
+      };
+    }
+    const constellation = catalog?.astrology_constellations.find(
+      (c) => c.id === sa.Astrology.constellation_id,
+    );
+    return {
+      label: constellation?.display_name ?? shortEntityId(sa.Astrology.constellation_id),
+      subtitle: "Astrology",
+      iconUrl:
+        constellation?.icon_url ??
+        resolveIconForEntity(catalog, sa.Astrology.constellation_id, "MelvorBase:Astrology"),
+    };
+  }
+  if ("Passive" in target) {
+    const pa = target.Passive;
+    if ("Farming" in pa) {
+      return {
+        label: shortEntityId(pa.Farming.recipe_id),
+        subtitle: "Farming",
+        iconUrl: resolveIconForEntity(catalog, pa.Farming.recipe_id, "MelvorBase:Farming"),
+      };
+    }
+    if ("GrainMill" in pa) {
+      return {
+        label: shortEntityId(pa.GrainMill.recipe_id),
+        subtitle: "Grain Mill",
+        iconUrl: resolveIconForEntity(catalog, pa.GrainMill.recipe_id, "MelvorBase:Farming"),
+      };
+    }
+    const animal = catalog?.ranching_animals.find((a) => a.id === pa.Ranching.animal_id);
+    return {
+      label: animal?.display_name ?? shortEntityId(pa.Ranching.animal_id),
+      subtitle: "Ranching",
+      iconUrl:
+        animal?.icon_url ??
+        resolveIconForEntity(catalog, pa.Ranching.animal_id, "MelvorBase:Ranching"),
+    };
+  }
+  return {
+    label: "Activity",
+    subtitle: "Activity",
+    iconUrl: null,
+  };
 }
 
 export function resolveIconForEntity(
@@ -203,8 +394,13 @@ export function describeChainTarget(
     };
   }
   if ("SkillAction" in target || "Passive" in target) {
-    const targetJson = chainTargetKey(target);
-    const matchingRecipe = catalog?.recipes.find((r) => chainTargetKey(r.target) === targetJson);
+    const exactKey = chainTargetKey(target);
+    const baseKey = baseActivityKey(target);
+    const matchingRecipe =
+      catalog?.recipes.find((r) => chainTargetKey(r.target) === exactKey) ??
+      (baseKey
+        ? catalog?.recipes.find((r) => baseActivityKey(r.target) === baseKey)
+        : undefined);
     if (matchingRecipe) {
       const skillName =
         catalog?.skills.find((s) => s.id === matchingRecipe.skill_id)?.display_name ??
@@ -217,9 +413,10 @@ export function describeChainTarget(
           resolveIconForEntity(catalog, matchingRecipe.id, matchingRecipe.skill_id),
       };
     }
+    return fallbackDescribeActivityTarget(target, catalog);
   }
   return {
-    label: shortEntityId(JSON.stringify(target)),
+    label: "Activity",
     subtitle: "Activity",
     iconUrl: null,
   };
@@ -286,6 +483,7 @@ export function TargetPicker({
   const [modeSkillId, setModeSkillId] = useState<string>("");
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
   const inputId = useId();
 
@@ -331,6 +529,11 @@ export function TargetPicker({
     }
     return map;
   }, [catalog?.skills]);
+
+  const combatAreaMap = useMemo(
+    () => new Map((catalog?.combat_areas ?? []).map((a) => [a.id, a])),
+    [catalog?.combat_areas],
+  );
 
   const allEntries = useMemo<TargetSearchEntry[]>(() => {
     if (!catalog) return [];
@@ -383,6 +586,8 @@ export function TargetPicker({
         skillId: "MelvorBase:Combat",
         requirements: enemy.requirements,
         searchHaystack: `${enemy.display_name} ${shortEntityId(enemy.id)} combat enemy ${enemy.element ?? ""}`,
+        enemyId: enemy.id,
+        enemyAreaIds: enemy.area_ids,
       });
     }
 
@@ -444,12 +649,53 @@ export function TargetPicker({
 
     for (const entry of allEntries) {
       if (category !== "all" && entry.category !== category) continue;
-      const evalReq = evaluateRequirementsLocal(entry.requirements, profile, catalog);
+
+      let resolvedEntry = entry;
+      let evalReq = evaluateRequirementsLocal(entry.requirements, profile, catalog);
+
+      // For enemies, merge area unlock requirements and prefer the first unlocked area
+      if (entry.category === "enemy" && entry.enemyId && entry.enemyAreaIds?.length) {
+        const areas = entry.enemyAreaIds
+          .map((aid) => combatAreaMap.get(aid))
+          .filter((a): a is NonNullable<typeof a> => Boolean(a));
+        if (areas.length > 0) {
+          let chosenArea = areas[0];
+          let chosenEval = evaluateRequirementsLocal(
+            [...areas[0].unlock_requirements, ...entry.requirements],
+            profile,
+            catalog,
+          );
+          if (!chosenEval.unlocked) {
+            for (const candidate of areas.slice(1)) {
+              const candEval = evaluateRequirementsLocal(
+                [...candidate.unlock_requirements, ...entry.requirements],
+                profile,
+                catalog,
+              );
+              if (candEval.unlocked) {
+                chosenArea = candidate;
+                chosenEval = candEval;
+                break;
+              }
+            }
+          }
+          evalReq = chosenEval;
+          resolvedEntry = {
+            ...entry,
+            target: {
+              Combat: {
+                EnemyInArea: { enemy_id: entry.enemyId, area_id: chosenArea.id },
+              },
+            },
+          };
+        }
+      }
+
       if (!previewLocked && !evalReq.unlocked) continue;
-      const score = fuzzyScore(query, entry.searchHaystack);
+      const score = fuzzyScore(query, resolvedEntry.searchHaystack);
       if (score <= 0) continue;
       scored.push({
-        entry,
+        entry: resolvedEntry,
         unlocked: evalReq.unlocked,
         lockReasons: evalReq.reasons,
         score: score + (evalReq.unlocked ? 50 : 0),
@@ -458,7 +704,17 @@ export function TargetPicker({
 
     scored.sort((a, b) => b.score - a.score || a.entry.label.localeCompare(b.entry.label));
     return scored.slice(0, 48);
-  }, [allEntries, category, profile, catalog, previewLocked, query]);
+  }, [allEntries, category, profile, catalog, combatAreaMap, previewLocked, query]);
+
+  const safeActiveIndex =
+    filteredEntries.length === 0
+      ? -1
+      : Math.min(Math.max(activeIndex, 0), filteredEntries.length - 1);
+
+  useEffect(() => {
+    if (!open || safeActiveIndex < 0) return;
+    optionRefs.current[safeActiveIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [open, safeActiveIndex]);
 
   const selectedMeta = useMemo(
     () => describeChainTarget(selectedTarget, catalog),
@@ -497,6 +753,7 @@ export function TargetPicker({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!open && (e.key === "ArrowDown" || e.key === "Enter")) {
       setOpen(true);
+      setActiveIndex(0);
       return;
     }
     if (!open) return;
@@ -505,13 +762,17 @@ export function TargetPicker({
       setOpen(false);
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveIndex((prev) => Math.min(filteredEntries.length - 1, prev + 1));
+      setActiveIndex((prev) =>
+        filteredEntries.length === 0 ? 0 : Math.min(filteredEntries.length - 1, Math.max(0, prev + 1)),
+      );
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setActiveIndex((prev) => Math.max(0, prev - 1));
-    } else if (e.key === "Enter" && filteredEntries[activeIndex]) {
+      setActiveIndex((prev) =>
+        filteredEntries.length === 0 ? 0 : Math.max(0, Math.min(filteredEntries.length - 1, prev - 1)),
+      );
+    } else if (e.key === "Enter" && safeActiveIndex >= 0 && filteredEntries[safeActiveIndex]) {
       e.preventDefault();
-      handleSelectEntry(filteredEntries[activeIndex].entry);
+      handleSelectEntry(filteredEntries[safeActiveIndex].entry);
     }
   };
 
@@ -546,6 +807,11 @@ export function TargetPicker({
               aria-expanded={open}
               aria-controls={listboxId}
               aria-autocomplete="list"
+              aria-activedescendant={
+                open && safeActiveIndex >= 0
+                  ? `${listboxId}-option-${safeActiveIndex}`
+                  : undefined
+              }
               value={query}
               placeholder={
                 selectedTarget
@@ -636,13 +902,17 @@ export function TargetPicker({
                     return (
                       <button
                         key={entry.key}
+                        ref={(el) => {
+                          optionRefs.current[idx] = el;
+                        }}
+                        id={`${listboxId}-option-${idx}`}
                         type="button"
                         role="option"
                         aria-selected={isSelected}
                         onMouseEnter={() => setActiveIndex(idx)}
                         onClick={() => handleSelectEntry(entry)}
                         className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                          idx === activeIndex
+                          idx === safeActiveIndex
                             ? "bg-slate-800 text-slate-100"
                             : "text-slate-200 hover:bg-slate-800/70"
                         } ${isSelected ? "ring-1 ring-amber-500/50" : ""}`}
@@ -801,6 +1071,21 @@ export function TargetPicker({
                   onChangeMode({ TargetQuantity: parsed });
                 }
               }}
+              onBlur={() => {
+                const fallback =
+                  typeof mode === "object" && "TargetQuantity" in mode
+                    ? mode.TargetQuantity
+                    : 100;
+                const parsed = Math.round(Number(qtyInput));
+                const next =
+                  qtyInput.trim() === "" || !Number.isFinite(parsed)
+                    ? fallback
+                    : Math.max(1, parsed);
+                setQtyInput(String(next));
+                if (next !== fallback) {
+                  onChangeMode({ TargetQuantity: next });
+                }
+              }}
               className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
             />
           </div>
@@ -824,6 +1109,23 @@ export function TargetPicker({
                 if (raw.trim() !== "" && Number.isFinite(lvl) && lvl >= 2 && lvl <= 120) {
                   onChangeMode({
                     TargetLevel: { skill_id: modeSkillId || null, target_level: lvl },
+                  });
+                }
+              }}
+              onBlur={() => {
+                const fallback =
+                  typeof mode === "object" && "TargetLevel" in mode
+                    ? mode.TargetLevel.target_level
+                    : 60;
+                const parsed = Math.round(Number(levelInput));
+                const next =
+                  levelInput.trim() === "" || !Number.isFinite(parsed)
+                    ? fallback
+                    : Math.min(120, Math.max(2, parsed));
+                setLevelInput(String(next));
+                if (next !== fallback) {
+                  onChangeMode({
+                    TargetLevel: { skill_id: modeSkillId || null, target_level: next },
                   });
                 }
               }}
@@ -873,6 +1175,19 @@ export function TargetPicker({
                   onChangeMode({ TargetXp: { skill_id: modeSkillId || null, xp_gain: xp } });
                 }
               }}
+              onBlur={() => {
+                const fallback =
+                  typeof mode === "object" && "TargetXp" in mode ? mode.TargetXp.xp_gain : 50000;
+                const parsed = Number(xpInput);
+                const next =
+                  xpInput.trim() === "" || !Number.isFinite(parsed)
+                    ? fallback
+                    : Math.max(1, parsed);
+                setXpInput(String(next));
+                if (next !== fallback) {
+                  onChangeMode({ TargetXp: { skill_id: modeSkillId || null, xp_gain: next } });
+                }
+              }}
               className="w-28 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
             />
             <label htmlFor="calc-target-xp-skill" className="visually-hidden">
@@ -915,6 +1230,19 @@ export function TargetPicker({
                 const hrs = Number(raw);
                 if (raw.trim() !== "" && Number.isFinite(hrs) && hrs >= 0.1) {
                   onChangeMode({ TargetDuration: hrs });
+                }
+              }}
+              onBlur={() => {
+                const fallback =
+                  typeof mode === "object" && "TargetDuration" in mode ? mode.TargetDuration : 4;
+                const parsed = Number(durationInput);
+                const next =
+                  durationInput.trim() === "" || !Number.isFinite(parsed)
+                    ? fallback
+                    : Math.max(0.1, parsed);
+                setDurationInput(String(next));
+                if (next !== fallback) {
+                  onChangeMode({ TargetDuration: next });
                 }
               }}
               className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"

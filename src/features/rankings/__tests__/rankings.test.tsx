@@ -998,4 +998,211 @@ describe("RankingsView", () => {
       expect(screen.getByText(/85\.0K GP\/hr/i)).toBeInTheDocument();
     });
   });
+
+  it("Wave E2: sorts NaN to bottom in both directions, keeps non-combat rows at bottom in SafeCombatKph ascending, renders 0 KPH on null-KPH combat rows, and disables Re-Rank until listeners bind", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    catalog.combat_areas.push({
+      id: "MelvorBase:GoblinCave",
+      display_name: "Goblin Cave",
+      icon_url: null,
+      category: "Standard",
+      difficulty: "Normal",
+      darkness: 0,
+      enemies: ["MelvorBase:Goblin"],
+      unlock_requirements: [],
+    });
+    const profile = buildMockProfile(catalog);
+
+    const pendingListeners: Array<() => void> = [];
+    mockListen.mockImplementation((eventName: string, handler: EventHandler) => {
+      return new Promise<() => void>((resolve) => {
+        pendingListeners.push(() => {
+          let set = eventListeners.get(eventName);
+          if (!set) {
+            set = new Set();
+            eventListeners.set(eventName, set);
+          }
+          set.add(handler);
+          resolve(() => {
+            set?.delete(handler);
+          });
+        });
+      });
+    });
+
+    const baseRows = buildSampleRankingRows();
+    const nanRow: SkillRankingRow = {
+      ...baseRows[0],
+      target: {
+        SkillAction: { Mining: { recipe_id: "MelvorBase:GlitchVein" } },
+      },
+      target_id: "MelvorBase:GlitchVein",
+      display_name: "Glitch Vein",
+      true_net_gp_per_hr: Number.NaN,
+      effective_target_xp_per_hr: Number.NaN,
+    };
+    const nullKphCombatRow: SkillRankingRow = {
+      ...baseRows[2],
+      target: {
+        Combat: {
+          EnemyInArea: {
+            enemy_id: "MelvorBase:Goblin",
+            area_id: "MelvorBase:GoblinCave",
+          },
+        },
+      },
+      target_id: "MelvorBase:Goblin",
+      display_name: "Goblin Cave Scout",
+      kills_per_hr: null,
+      death_probability: 0.25,
+      lethal_oneshot_warning: false,
+    };
+    const testRows = [nanRow, baseRows[0], baseRows[2], nullKphCombatRow, baseRows[3]];
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_skill_rankings") {
+        emitTauriEvent("rankings:complete", {
+          job_id: 21,
+          total_rows: testRows.length,
+          rows: testRows,
+        } satisfies RankingsCompletePayload);
+        return { job_id: 21 };
+      }
+      if (cmd === "cancel_sim") return { channel: "rankings", new_generation: 2 };
+      return null;
+    });
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={true}
+        onSelectTarget={vi.fn()}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    // 1. Re-Rank MUST be disabled before listeners finish binding
+    expect(screen.getByRole("button", { name: /Re-Rank/i })).toBeDisabled();
+
+    await act(async () => {
+      for (const finish of pendingListeners) finish();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Goblin Cave Scout")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Re-Rank/i })).toBeEnabled();
+
+    // 2. NaN row sorts to the BOTTOM in TrueNetGpPerHr descending AND ascending
+    const gpDescTitles = getRowTitles();
+    expect(gpDescTitles[gpDescTitles.length - 1]).toBe("Glitch Vein");
+
+    const gpHeaderBtn = screen.getByRole("button", { name: /True Net GP\/hr/i });
+    await user.click(gpHeaderBtn); // toggles to ascending
+    const gpAscTitles = getRowTitles();
+    expect(gpAscTitles[gpAscTitles.length - 1]).toBe("Glitch Vein");
+
+    // 3. SafeCombatKph ascending STILL keeps non-combat rows at the bottom (below all 3 combat rows)
+    const kphHeaderBtn = screen.getByRole("button", { name: /Safe Combat KPH/i });
+    await user.click(kphHeaderBtn); // descending
+    await user.click(kphHeaderBtn); // ascending
+    const kphAscTitles = getRowTitles();
+    // First 3 rows must be the 3 combat rows (Shadow Dragon, Goblin Cave Scout, Goblin), last 2 non-combat
+    expect(kphAscTitles.slice(0, 3)).toEqual([
+      "Shadow Dragon",
+      "Goblin Cave Scout",
+      "Goblin",
+    ]);
+    expect(kphAscTitles.slice(3)).toEqual(["Smelt Bronze Bar", "Glitch Vein"]);
+
+    // 4. Null-KPH combat row renders "0 KPH" + death badge, and multi-area Goblin rows get unique testids & area labels
+    const caveRow = screen.getByTestId("ranking-row-MelvorBase:Goblin::MelvorBase:GoblinCave");
+    expect(within(caveRow).getByText(/0 KPH/i)).toBeInTheDocument();
+    expect(within(caveRow).getByText(/25\.0% death/i)).toBeInTheDocument();
+    expect(within(caveRow).getByText("Goblin Cave")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("ranking-row-MelvorBase:Goblin::MelvorBase:GoblinVillage"),
+    ).toBeInTheDocument();
+  });
+
+  it("Wave E2: cancels leaked startSkillRankings worker if unmounted/cancelled while IPC is in-flight and shows partial-results badge", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const sampleRows = buildSampleRankingRows();
+
+    let resolveStart!: (val: { job_id: number }) => void;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "start_skill_rankings") {
+        return new Promise<{ job_id: number }>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      if (cmd === "cancel_sim") {
+        return Promise.resolve({ channel: "rankings", new_generation: 3 });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { rerender } = render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        cancelGeneration={0}
+        onSelectTarget={vi.fn()}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_skill_rankings", expect.anything());
+    });
+
+    // Cancel via cancelGeneration BEFORE start_skill_rankings resolves
+    rerender(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        cancelGeneration={1}
+        onSelectTarget={vi.fn()}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    // Now start_skill_rankings resolves -> MUST call cancel_sim("rankings") so worker doesn't leak
+    await act(async () => {
+      resolveStart({ job_id: 99 });
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "rankings" });
+    });
+
+    // Now trigger a fresh scan, emit a partial batch, then click Cancel Scan -> shows partial results badge
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_skill_rankings") return { job_id: 100 };
+      if (cmd === "cancel_sim") return { channel: "rankings", new_generation: 4 };
+      return null;
+    });
+
+    await user.click(screen.getByRole("button", { name: /Re-Rank/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Cancel Scan/i })).toBeInTheDocument();
+    });
+
+    act(() => {
+      emitTauriEvent("rankings:batch", {
+        job_id: 100,
+        batch_index: 0,
+        rows: [sampleRows[0]],
+      } satisfies RankingsBatchPayload);
+    });
+
+    await user.click(screen.getByRole("button", { name: /Cancel Scan/i }));
+    expect(screen.getByText(/Scan cancelled \(partial results\)/i)).toBeInTheDocument();
+  });
 });

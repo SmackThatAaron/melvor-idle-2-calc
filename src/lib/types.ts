@@ -126,10 +126,20 @@ export type RequirementKind =
     }
   | { MasteryGuildRank: { skill_id: string; rank_id: string } }
   | { AstrologyMajorNodeUnlocked: { major_node_id: string } }
+  | { AstrologyMinorNodeUnlockCount: { constellation_id?: string | null; count: number } }
+  | { AstrologyMajorNodeUnlockCount: { constellation_id?: string | null; count: number } }
   | { AgilityTechniqueLevel: { technique_id: string; level: number } }
   | { AgilityNumTechniquesLevel: { num_techniques: number; level: number } }
+  | { AgilityShortcutsCreated: { count: number } }
   | { EquipmentItemEquipped: { item_id: string; quantity: number } }
   | { ToolbeltItemEquipped: { skill_id: string; item_id: string; quantity: number } }
+  | { CharacterUsingCombatStyle: { style_id: string } }
+  | { PetUnlocked: { pet_id: string } }
+  | { ValueStatistic: { statistic_id: string; value: number } }
+  | { RanchingAnimalStatistic: { statistic_id: string; animal_id: string; value: number } }
+  | { HuntingMaxLevelAnimals: { level: number; count: number } }
+  | { HuntingUniqueRareSpeciesFound: { count: number } }
+  | { HuntingUniqueCollectablesFound: { count: number } }
   | { ItemStatistic: { statistic_id: string; item_id: string; value: number } }
   | { EnemyStatistic: { statistic_id: string; enemy_id: string; value: number } }
   | { DungeonStatistic: { statistic_id: string; dungeon_id: string; value: number } }
@@ -257,7 +267,11 @@ export interface SlayerPreferences {
 export interface FarmingPlotAssignment {
   recipe_id?: string | null;
   providing_bonuses: boolean;
+  is_growing?: boolean | null;
+  is_watered?: boolean;
   compost_item_id?: string | null;
+  selected_recipe_id?: string | null;
+  selected_compost_item_id?: string | null;
   auto_plant: boolean;
   auto_harvest: boolean;
   auto_compost: boolean;
@@ -332,6 +346,10 @@ export interface PlayerProfile {
   hunting_species_statistics: Record<string, Record<string, number>>;
   farming_recipe_statistics: Record<string, Record<string, number>>;
   currency_statistics: Record<string, Record<string, number>>;
+  ranching_animal_statistics?: Record<string, Record<string, number>>;
+  simple_statistics?: Record<string, number>;
+  hunting_unique_rare_species_found?: number;
+  hunting_unique_collectables_found?: number;
   hunting_journal: Record<string, HuntingAnimalProgress>;
   agility_techniques: Record<string, AgilityTechniqueProgress>;
   agility_shortcuts: string[];
@@ -717,6 +735,7 @@ export interface AfkScheduleReport {
   baseline_evaluation?: AfkScheduleEvaluation | null;
   idle_waste_saved_hours: number;
   xp_per_day_gain: number;
+  total_xp_per_day_gain?: number;
   net_gp_per_day_gain: number;
 }
 
@@ -1008,6 +1027,7 @@ export type SimChannel =
   | "alternatives"
   | "combat_lab"
   | "afk_schedule"
+  | "auto_equip"
   | "all";
 
 export interface JobStartedDto {
@@ -1088,6 +1108,8 @@ export interface ItemSummaryDto {
   is_food: boolean;
   is_compost: boolean;
   is_openable: boolean;
+  is_hunting_trap?: boolean;
+  is_fishing_bait?: boolean;
   equipment_slot_type: string | null;
   occupies_slots: string[];
   toolbelt_slot: string | null;
@@ -1095,6 +1117,7 @@ export interface ItemSummaryDto {
   damage_type: string | null;
   elements: string[];
   ammo_type: string | null;
+  required_ammo_type?: string | null;
   base_healing: number | null;
   can_equip_quantity: boolean;
   equipment_requirements: Requirement[];
@@ -1183,6 +1206,7 @@ export interface SlayerMasterSummaryDto {
   base_task_length: number;
   reroll_cost: CurrencyQty;
   block_slot_count: number;
+  block_slot_requirements?: Requirement[][];
   block_cost: CurrencyQty;
   reward_currency: string;
   unlock_requirements: Requirement[];
@@ -1549,10 +1573,95 @@ export function createEmptySkillLoadout(): SkillLoadout {
   };
 }
 
+// ==================== Calibrated Melvor Idle 2 XP Curves ====================
+
+export function standardXpForLevel(level: number): number {
+  const lvl = Math.floor(level);
+  if (!Number.isFinite(lvl) || lvl <= 1) return 0;
+  const base = Math.pow(2, 1 / 7);
+  let xpSum = 0;
+  let threshold = 0;
+  for (let i = 1; i < lvl; i += 1) {
+    xpSum += Math.floor(i + 300 * Math.pow(base, i));
+    threshold = Math.floor(0.25 * xpSum);
+  }
+  return threshold;
+}
+
+export function standardLevelFromXp(xp: number, levelCap = MAX_LIVE_SKILL_LEVEL): number {
+  if (!Number.isFinite(xp) || xp <= 0 || levelCap <= 1) return 1;
+  const base = Math.pow(2, 1 / 7);
+  let xpSum = 0;
+  let level = 1;
+  for (let i = 1; i < levelCap; i += 1) {
+    xpSum += Math.floor(i + 300 * Math.pow(base, i));
+    const nextThreshold = Math.floor(0.25 * xpSum);
+    if (xp >= nextThreshold) {
+      level = i + 1;
+    } else {
+      break;
+    }
+  }
+  return level;
+}
+
+export function huntingJournalXpForLevel(level: number): number {
+  const lvl = Math.floor(level);
+  if (!Number.isFinite(lvl) || lvl <= 1) return 0;
+  const base = Math.pow(2, 1 / 7);
+  return Math.floor(
+    (1 / 12) * (lvl * lvl - lvl + 100 * ((Math.pow(2, lvl / 3.5) - base) / (base - 1))),
+  );
+}
+
+export function huntingJournalLevelFromXp(
+  xp: number,
+  levelCap = HUNTING_JOURNAL_LEVEL_CAP,
+): number {
+  if (!Number.isFinite(xp) || xp <= 0 || levelCap <= 1) return 1;
+  let level = 1;
+  for (let candidate = 2; candidate <= levelCap; candidate += 1) {
+    if (xp >= huntingJournalXpForLevel(candidate)) {
+      level = candidate;
+    } else {
+      break;
+    }
+  }
+  return level;
+}
+
+export function agilityTechniqueXpForLevel(level: number): number {
+  const lvl = Math.floor(level);
+  if (!Number.isFinite(lvl) || lvl <= 1) return 0;
+  const c = 1 / 3.25;
+  const twoC = Math.pow(2, c);
+  return Math.floor(
+    (1 / 6) * (lvl * lvl - lvl + 600 * ((Math.pow(2, lvl / 3.25) - twoC) / (twoC - 1))),
+  );
+}
+
+export function agilityTechniqueLevelFromXp(
+  xp: number,
+  levelCap = MAX_LIVE_SKILL_LEVEL,
+): number {
+  if (!Number.isFinite(xp) || xp <= 0 || levelCap <= 1) return 1;
+  let level = 1;
+  for (let candidate = 2; candidate <= levelCap; candidate += 1) {
+    if (xp >= agilityTechniqueXpForLevel(candidate)) {
+      level = candidate;
+    } else {
+      break;
+    }
+  }
+  return level;
+}
+
 export function buildDefaultSkills(
   catalog?: CatalogIndexDto | null,
 ): Record<string, SkillProgress> {
-  const skills: Record<string, SkillProgress> = {};
+  const skills: Record<string, SkillProgress> = {
+    "MelvorBase:Hitpoints": { level: 10, xp: 1154 },
+  };
   if (catalog) {
     for (const s of catalog.skills) {
       skills[s.id] =
@@ -1598,6 +1707,10 @@ export function createDefaultProfile(
     hunting_species_statistics: {},
     farming_recipe_statistics: {},
     currency_statistics: {},
+    ranching_animal_statistics: {},
+    simple_statistics: {},
+    hunting_unique_rare_species_found: 0,
+    hunting_unique_collectables_found: 0,
     hunting_journal: {},
     agility_techniques: {},
     agility_shortcuts: [],
@@ -1688,10 +1801,143 @@ function labelForId(id: string, catalog?: CatalogIndexDto | null): string {
   return idx >= 0 ? id.slice(idx + 1) : id;
 }
 
+function equippedItemQuantityLocal(
+  profile: PlayerProfile,
+  itemId: string,
+  activeLoadoutOverride?: SkillLoadout | null,
+): number {
+  const combatLo = activeLoadoutOverride ?? profile.skill_loadouts["MelvorBase:Combat"];
+  let qty = 0;
+  if (combatLo) {
+    let slotsEquipped = 0;
+    for (const eqId of Object.values(combatLo.equipment)) {
+      if (eqId === itemId) slotsEquipped += 1;
+    }
+    const checkConsumable = (cfg?: ConsumableSlotConfig | null): number | null => {
+      if (!cfg || cfg.item_id !== itemId || !cfg.enabled) return null;
+      if (cfg.quantity_override != null) return Math.max(0, cfg.quantity_override);
+      const poolQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
+      if (poolQty > 0) return poolQty;
+      return cfg.depletion_mode === "Deplete" ? 0 : Math.max(slotsEquipped, 1);
+    };
+    const ammoQty = checkConsumable(combatLo.ammo);
+    if (ammoQty !== null) {
+      qty = Math.max(qty, ammoQty);
+    } else {
+      let extraQty: number | null = null;
+      for (const cfg of Object.values(combatLo.extra_consumables)) {
+        const q = checkConsumable(cfg);
+        if (q !== null) {
+          extraQty = extraQty === null ? q : Math.max(extraQty, q);
+        }
+      }
+      if (extraQty !== null) {
+        qty = Math.max(qty, extraQty);
+      } else if (slotsEquipped > 0) {
+        qty = Math.max(qty, slotsEquipped);
+      }
+    }
+  }
+  const legacy = profile.equipped_items[itemId] ?? 0;
+  return Math.max(qty, legacy);
+}
+
+function toolbeltEquippedQuantityLocal(
+  profile: PlayerProfile,
+  skillId: string,
+  itemId: string,
+  activeLoadoutOverride?: SkillLoadout | null,
+): number {
+  const lo = activeLoadoutOverride ?? profile.skill_loadouts[skillId];
+  let qty = 0;
+  if (lo) {
+    let slotsEquipped = 0;
+    for (const tbId of Object.values(lo.toolbelt)) {
+      if (tbId === itemId) slotsEquipped += 1;
+    }
+    const checkConsumable = (cfg?: ConsumableSlotConfig | null): number | null => {
+      if (!cfg || cfg.item_id !== itemId || !cfg.enabled) return null;
+      if (cfg.quantity_override != null) return Math.max(0, cfg.quantity_override);
+      const poolQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
+      if (poolQty > 0) return poolQty;
+      return cfg.depletion_mode === "Deplete" ? 0 : Math.max(slotsEquipped, 1);
+    };
+    const candidates = [
+      checkConsumable(lo.potion),
+      checkConsumable(lo.bait),
+      checkConsumable(lo.trap),
+      ...Object.values(lo.extra_consumables).map((c) => checkConsumable(c)),
+    ].filter((q): q is number => q !== null);
+    if (candidates.length > 0) {
+      qty = Math.max(qty, ...candidates);
+    } else if (slotsEquipped > 0) {
+      qty = Math.max(qty, slotsEquipped);
+    }
+  }
+  const legacy = profile.equipped_toolbelt_items[itemId] ?? 0;
+  return Math.max(qty, legacy);
+}
+
+function readNestedStat(
+  map: Record<string, Record<string, number>> | undefined,
+  statId: string,
+  targetId: string,
+): number {
+  return map?.[statId]?.[targetId] ?? 0;
+}
+
+function resolveCombatStyleLocal(
+  profile: PlayerProfile,
+  catalog?: CatalogIndexDto | null,
+  activeLoadoutOverride?: SkillLoadout | null,
+): string {
+  const combatLo = activeLoadoutOverride ?? profile.skill_loadouts["MelvorBase:Combat"];
+  if (!combatLo || !catalog) return "MelvorBase:Melee";
+  if (combatLo.attack_stance) {
+    const st = catalog.attack_stances.find((s) => s.id === combatLo.attack_stance);
+    if (st) return st.combat_style;
+  }
+  const weaponId = combatLo.equipment["MelvorBase:Weapon"];
+  if (weaponId) {
+    const item = catalog.items.find((i) => i.id === weaponId);
+    if (item?.weapon_type) {
+      const wt = catalog.weapon_types.find((w) => w.id === item.weapon_type);
+      const firstStanceId = wt?.stances[0];
+      if (firstStanceId) {
+        const st = catalog.attack_stances.find((s) => s.id === firstStanceId);
+        if (st) return st.combat_style;
+      }
+    }
+  }
+  return "MelvorBase:Melee";
+}
+
+function isMasteryRankMetLocal(
+  skillId: string,
+  rankId: string,
+  profile: PlayerProfile,
+  catalog?: CatalogIndexDto | null,
+): boolean {
+  const owned = profile.mastery_guild_ranks[skillId] ?? [];
+  if (owned.includes(rankId)) return true;
+  if (!catalog) return false;
+  const reqRank = catalog.mastery_guild_ranks.find((r) => r.id === rankId);
+  if (!reqRank) return false;
+  if (reqRank.point_percent_required <= 0) return true;
+  for (const ownedId of owned) {
+    const ownedRank = catalog.mastery_guild_ranks.find((r) => r.id === ownedId);
+    if (ownedRank && ownedRank.point_percent_required >= reqRank.point_percent_required) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function evaluateSingleRequirement(
   req: Requirement,
   profile: PlayerProfile,
   catalog?: CatalogIndexDto | null,
+  activeLoadoutOverride?: SkillLoadout | null,
 ): { met: boolean; reason: string } {
   const k = req.kind;
   if (k === "DemoLocked") {
@@ -1721,9 +1967,25 @@ function evaluateSingleRequirement(
     const name = labelForId(k.QuestComplete.quest_id, catalog);
     return { met, reason: `Quest: ${name}` };
   }
+  if ("QuestStepActive" in k) {
+    const activeStep = profile.active_quest_steps[k.QuestStepActive.quest_id];
+    const met = activeStep === k.QuestStepActive.step;
+    const name = labelForId(k.QuestStepActive.quest_id, catalog);
+    return { met, reason: `Quest Step: ${name} Step ${k.QuestStepActive.step}` };
+  }
+  if ("QuestTaskGoalActive" in k) {
+    const activeStep = profile.active_quest_steps[k.QuestTaskGoalActive.quest_id];
+    const met = activeStep === k.QuestTaskGoalActive.step;
+    const name = labelForId(k.QuestTaskGoalActive.quest_id, catalog);
+    return { met, reason: `Quest Goal: ${name} Step ${k.QuestTaskGoalActive.step}` };
+  }
   if ("MasteryGuildRank" in k) {
-    const ranks = profile.mastery_guild_ranks[k.MasteryGuildRank.skill_id] ?? [];
-    const met = ranks.includes(k.MasteryGuildRank.rank_id);
+    const met = isMasteryRankMetLocal(
+      k.MasteryGuildRank.skill_id,
+      k.MasteryGuildRank.rank_id,
+      profile,
+      catalog,
+    );
     const name = labelForId(k.MasteryGuildRank.rank_id, catalog);
     return { met, reason: `Mastery Rank: ${name}` };
   }
@@ -1734,6 +1996,32 @@ function evaluateSingleRequirement(
     const name = labelForId(k.AstrologyMajorNodeUnlocked.major_node_id, catalog);
     return { met, reason: `Astrology Star: ${name}` };
   }
+  if ("AstrologyMinorNodeUnlockCount" in k) {
+    const cid = k.AstrologyMinorNodeUnlockCount.constellation_id;
+    const cur = cid
+      ? (profile.astrology_constellations[cid]?.unlocked_minor_nodes.length ?? 0)
+      : Object.values(profile.astrology_constellations).reduce(
+          (sum, c) => sum + c.unlocked_minor_nodes.length,
+          0,
+        );
+    return {
+      met: cur >= k.AstrologyMinorNodeUnlockCount.count,
+      reason: `Astrology Minor Nodes (${cur}/${k.AstrologyMinorNodeUnlockCount.count})`,
+    };
+  }
+  if ("AstrologyMajorNodeUnlockCount" in k) {
+    const cid = k.AstrologyMajorNodeUnlockCount.constellation_id;
+    const cur = cid
+      ? (profile.astrology_constellations[cid]?.unlocked_major_nodes.length ?? 0)
+      : Object.values(profile.astrology_constellations).reduce(
+          (sum, c) => sum + c.unlocked_major_nodes.length,
+          0,
+        );
+    return {
+      met: cur >= k.AstrologyMajorNodeUnlockCount.count,
+      reason: `Astrology Major Nodes (${cur}/${k.AstrologyMajorNodeUnlockCount.count})`,
+    };
+  }
   if ("AgilityTechniqueLevel" in k) {
     const cur = profile.agility_techniques[k.AgilityTechniqueLevel.technique_id]?.level ?? 1;
     const name = labelForId(k.AgilityTechniqueLevel.technique_id, catalog);
@@ -1743,17 +2031,247 @@ function evaluateSingleRequirement(
     };
   }
   if ("AgilityNumTechniquesLevel" in k) {
-    const count = Object.values(profile.agility_techniques).filter(
-      (t) => t.level >= k.AgilityNumTechniquesLevel.level,
-    ).length;
+    const techIds = catalog?.agility_techniques.map((t) => t.id) ?? [];
+    const count =
+      techIds.length > 0
+        ? techIds.filter(
+            (tid) =>
+              (profile.agility_techniques[tid]?.level ?? 1) >= k.AgilityNumTechniquesLevel.level,
+          ).length
+        : Object.values(profile.agility_techniques).filter(
+            (t) => t.level >= k.AgilityNumTechniquesLevel.level,
+          ).length;
     return {
       met: count >= k.AgilityNumTechniquesLevel.num_techniques,
       reason: `${k.AgilityNumTechniquesLevel.num_techniques} Agility Techniques at Lv ${k.AgilityNumTechniquesLevel.level}`,
     };
   }
-  // Statistic / runtime requirements default to permissive in client preview so users can inspect
-  // while authoritative gating happens in Rust `mi2-data::requirements`.
-  return { met: true, reason: "" };
+  if ("AgilityShortcutsCreated" in k) {
+    const cur = profile.agility_shortcuts.length;
+    return {
+      met: cur >= k.AgilityShortcutsCreated.count,
+      reason: `Agility Shortcuts (${cur}/${k.AgilityShortcutsCreated.count})`,
+    };
+  }
+  if ("EquipmentItemEquipped" in k) {
+    const cur = equippedItemQuantityLocal(
+      profile,
+      k.EquipmentItemEquipped.item_id,
+      activeLoadoutOverride,
+    );
+    const name = labelForId(k.EquipmentItemEquipped.item_id, catalog);
+    return {
+      met: cur >= k.EquipmentItemEquipped.quantity,
+      reason: `Equip: ${name} (${cur}/${k.EquipmentItemEquipped.quantity})`,
+    };
+  }
+  if ("ToolbeltItemEquipped" in k) {
+    const cur = toolbeltEquippedQuantityLocal(
+      profile,
+      k.ToolbeltItemEquipped.skill_id,
+      k.ToolbeltItemEquipped.item_id,
+      activeLoadoutOverride,
+    );
+    const name = labelForId(k.ToolbeltItemEquipped.item_id, catalog);
+    return {
+      met: cur >= k.ToolbeltItemEquipped.quantity,
+      reason: `Toolbelt: ${name} (${cur}/${k.ToolbeltItemEquipped.quantity})`,
+    };
+  }
+  if ("CharacterUsingCombatStyle" in k) {
+    const curStyle = resolveCombatStyleLocal(profile, catalog, activeLoadoutOverride);
+    const name = labelForId(k.CharacterUsingCombatStyle.style_id, catalog);
+    return {
+      met: curStyle === k.CharacterUsingCombatStyle.style_id,
+      reason: `Combat Style: ${name}`,
+    };
+  }
+  if ("PetUnlocked" in k) {
+    const met = profile.owned_pets.includes(k.PetUnlocked.pet_id);
+    const name = labelForId(k.PetUnlocked.pet_id, catalog);
+    return { met, reason: `Pet: ${name}` };
+  }
+  if ("ValueStatistic" in k) {
+    const statId = k.ValueStatistic.statistic_id;
+    let cur = profile.simple_statistics?.[statId] ?? 0;
+    if (cur === 0 && statId === "MelvorBase:AstrologyTotalMinorNodesUnlocked") {
+      cur = Object.values(profile.astrology_constellations).reduce(
+        (sum, c) => sum + c.unlocked_minor_nodes.length,
+        0,
+      );
+    } else if (cur === 0 && statId === "MelvorBase:AstrologyTotalMajorNodesUnlocked") {
+      cur = Object.values(profile.astrology_constellations).reduce(
+        (sum, c) => sum + c.unlocked_major_nodes.length,
+        0,
+      );
+    }
+    return {
+      met: cur >= k.ValueStatistic.value,
+      reason: `${labelForId(statId, catalog)} (${cur}/${k.ValueStatistic.value})`,
+    };
+  }
+  if ("RanchingAnimalStatistic" in k) {
+    const cur = readNestedStat(
+      profile.ranching_animal_statistics,
+      k.RanchingAnimalStatistic.statistic_id,
+      k.RanchingAnimalStatistic.animal_id,
+    );
+    return {
+      met: cur >= k.RanchingAnimalStatistic.value,
+      reason: `${labelForId(k.RanchingAnimalStatistic.animal_id, catalog)} (${cur}/${k.RanchingAnimalStatistic.value})`,
+    };
+  }
+  if ("HuntingMaxLevelAnimals" in k) {
+    const cur = Object.values(profile.hunting_journal).filter(
+      (h) => h.journal_level >= k.HuntingMaxLevelAnimals.level,
+    ).length;
+    return {
+      met: cur >= k.HuntingMaxLevelAnimals.count,
+      reason: `Hunting Journal Lv ${k.HuntingMaxLevelAnimals.level} (${cur}/${k.HuntingMaxLevelAnimals.count})`,
+    };
+  }
+  if ("HuntingUniqueRareSpeciesFound" in k) {
+    const cur = profile.hunting_unique_rare_species_found ?? 0;
+    return {
+      met: cur >= k.HuntingUniqueRareSpeciesFound.count,
+      reason: `Rare Hunting Species (${cur}/${k.HuntingUniqueRareSpeciesFound.count})`,
+    };
+  }
+  if ("HuntingUniqueCollectablesFound" in k) {
+    const cur = profile.hunting_unique_collectables_found ?? 0;
+    return {
+      met: cur >= k.HuntingUniqueCollectablesFound.count,
+      reason: `Hunting Collectables (${cur}/${k.HuntingUniqueCollectablesFound.count})`,
+    };
+  }
+  if ("ItemStatistic" in k) {
+    let cur = readNestedStat(
+      profile.item_statistics,
+      k.ItemStatistic.statistic_id,
+      k.ItemStatistic.item_id,
+    );
+    if (
+      cur === 0 &&
+      k.ItemStatistic.statistic_id === "MelvorBase:BankItemFound" &&
+      (profile.discovered_items.includes(k.ItemStatistic.item_id) ||
+        isItemOwnedInPool(profile.owned_pool, k.ItemStatistic.item_id))
+    ) {
+      cur = 1;
+    }
+    return {
+      met: cur >= k.ItemStatistic.value,
+      reason: `Item Stat: ${labelForId(k.ItemStatistic.item_id, catalog)} (${cur}/${k.ItemStatistic.value})`,
+    };
+  }
+  if ("EnemyStatistic" in k) {
+    const cur = readNestedStat(
+      profile.enemy_statistics,
+      k.EnemyStatistic.statistic_id,
+      k.EnemyStatistic.enemy_id,
+    );
+    return {
+      met: cur >= k.EnemyStatistic.value,
+      reason: `Enemy Stat: ${labelForId(k.EnemyStatistic.enemy_id, catalog)} (${cur}/${k.EnemyStatistic.value})`,
+    };
+  }
+  if ("DungeonStatistic" in k) {
+    const cur = readNestedStat(
+      profile.dungeon_statistics,
+      k.DungeonStatistic.statistic_id,
+      k.DungeonStatistic.dungeon_id,
+    );
+    return {
+      met: cur >= k.DungeonStatistic.value,
+      reason: `Dungeon Clears: ${labelForId(k.DungeonStatistic.dungeon_id, catalog)} (${cur}/${k.DungeonStatistic.value})`,
+    };
+  }
+  if ("SlayerMasterStatistic" in k) {
+    const cur = readNestedStat(
+      profile.slayer_master_statistics,
+      k.SlayerMasterStatistic.statistic_id,
+      k.SlayerMasterStatistic.master_id,
+    );
+    return {
+      met: cur >= k.SlayerMasterStatistic.value,
+      reason: `Slayer Tasks: ${labelForId(k.SlayerMasterStatistic.master_id, catalog)} (${cur}/${k.SlayerMasterStatistic.value})`,
+    };
+  }
+  if ("AgilityCourseStatistic" in k) {
+    const cur = readNestedStat(
+      profile.agility_course_statistics,
+      k.AgilityCourseStatistic.statistic_id,
+      k.AgilityCourseStatistic.course_id,
+    );
+    return {
+      met: cur >= k.AgilityCourseStatistic.value,
+      reason: `Agility Course: ${labelForId(k.AgilityCourseStatistic.course_id, catalog)} (${cur}/${k.AgilityCourseStatistic.value})`,
+    };
+  }
+  if ("AstrologyEventStatistic" in k) {
+    const cur = readNestedStat(
+      profile.astrology_event_statistics,
+      k.AstrologyEventStatistic.statistic_id,
+      k.AstrologyEventStatistic.event_id,
+    );
+    return {
+      met: cur >= k.AstrologyEventStatistic.value,
+      reason: `Astrology Event: ${labelForId(k.AstrologyEventStatistic.event_id, catalog)} (${cur}/${k.AstrologyEventStatistic.value})`,
+    };
+  }
+  if ("HuntingAnimalStatistic" in k) {
+    const cur = readNestedStat(
+      profile.hunting_animal_statistics,
+      k.HuntingAnimalStatistic.statistic_id,
+      k.HuntingAnimalStatistic.animal_id,
+    );
+    return {
+      met: cur >= k.HuntingAnimalStatistic.value,
+      reason: `Hunting: ${labelForId(k.HuntingAnimalStatistic.animal_id, catalog)} (${cur}/${k.HuntingAnimalStatistic.value})`,
+    };
+  }
+  if ("HuntingAnimalSpecies" in k) {
+    const cur = readNestedStat(
+      profile.hunting_species_statistics,
+      k.HuntingAnimalSpecies.statistic_id,
+      k.HuntingAnimalSpecies.species_id,
+    );
+    return {
+      met: cur >= k.HuntingAnimalSpecies.value,
+      reason: `Hunting Species: ${labelForId(k.HuntingAnimalSpecies.species_id, catalog)} (${cur}/${k.HuntingAnimalSpecies.value})`,
+    };
+  }
+  if ("FarmingRecipeStatistic" in k) {
+    const cur = readNestedStat(
+      profile.farming_recipe_statistics,
+      k.FarmingRecipeStatistic.statistic_id,
+      k.FarmingRecipeStatistic.recipe_id,
+    );
+    return {
+      met: cur >= k.FarmingRecipeStatistic.value,
+      reason: `Farming: ${labelForId(k.FarmingRecipeStatistic.recipe_id, catalog)} (${cur}/${k.FarmingRecipeStatistic.value})`,
+    };
+  }
+  if ("CurrencyStatistic" in k) {
+    const cur = readNestedStat(
+      profile.currency_statistics,
+      k.CurrencyStatistic.statistic_id,
+      k.CurrencyStatistic.currency_id,
+    );
+    return {
+      met: cur >= k.CurrencyStatistic.value,
+      reason: `Currency Stat: ${labelForId(k.CurrencyStatistic.currency_id, catalog)} (${cur}/${k.CurrencyStatistic.value})`,
+    };
+  }
+  if ("RuntimeState" in k) {
+    return { met: true, reason: "" };
+  }
+  if ("Unknown" in k) {
+    return {
+      met: false,
+      reason: `Requirement: ${labelForId(k.Unknown.raw_type, catalog)}`,
+    };
+  }
+  return { met: false, reason: "Requirement unmet" };
 }
 
 /**
@@ -1764,6 +2282,7 @@ export function evaluateRequirementsLocal(
   reqs: Requirement[],
   profile: PlayerProfile,
   catalog?: CatalogIndexDto | null,
+  activeLoadoutOverride?: SkillLoadout | null,
 ): LocalRequirementEvaluation {
   if (!reqs || reqs.length === 0) {
     return { unlocked: true, reasons: [] };
@@ -1776,14 +2295,14 @@ export function evaluateRequirementsLocal(
       end += 1;
     }
     if (end - i === 1) {
-      const res = evaluateSingleRequirement(reqs[i], profile, catalog);
+      const res = evaluateSingleRequirement(reqs[i], profile, catalog, activeLoadoutOverride);
       if (!res.met && res.reason) {
         reasons.push(res.reason);
       }
     } else {
       const groupResults = reqs
         .slice(i, end)
-        .map((r) => evaluateSingleRequirement(r, profile, catalog));
+        .map((r) => evaluateSingleRequirement(r, profile, catalog, activeLoadoutOverride));
       if (!groupResults.some((r) => r.met)) {
         const joined = groupResults
           .map((r) => r.reason)

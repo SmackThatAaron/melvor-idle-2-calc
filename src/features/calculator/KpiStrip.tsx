@@ -37,15 +37,17 @@ export function formatSignedHours(deltaHours: number): string {
 
 export function formatSignedDeathPct(deltaPct: number): string {
   if (!Number.isFinite(deltaPct)) return "—";
-  const sign = deltaPct > 0 ? "+" : deltaPct < 0 ? "-" : "";
-  return `${sign}${Math.abs(deltaPct).toFixed(1)}% Death`;
+  const rounded = Math.round(deltaPct * 10) / 10;
+  const normalized = Object.is(rounded, -0) || Math.abs(rounded) === 0 ? 0 : rounded;
+  const sign = normalized > 0 ? "+" : normalized < 0 ? "-" : "";
+  return `${sign}${Math.abs(normalized).toFixed(1)}% Death`;
 }
 
 export function hasCombatOrDamageNode(node: NodeReport): boolean {
   if (
-    node.death_probability > 0 ||
-    node.auto_eat_triggers_per_hr > 0 ||
-    node.food_per_hr > 0 ||
+    (Number.isFinite(node.death_probability) && node.death_probability > 0) ||
+    (Number.isFinite(node.auto_eat_triggers_per_hr) && node.auto_eat_triggers_per_hr > 0) ||
+    (Number.isFinite(node.food_per_hr) && node.food_per_hr > 0) ||
     node.lethal_oneshot_warning
   ) {
     return true;
@@ -77,14 +79,29 @@ export function KpiStrip({
     return null;
   }
 
+  const effectiveDenominator = report.denominator ?? denominator;
+  const deathProbability = Number.isFinite(report.death_probability)
+    ? report.death_probability
+    : 0;
+  const autoEatTriggersPerHr = Number.isFinite(report.auto_eat_triggers_per_hr)
+    ? report.auto_eat_triggers_per_hr
+    : 0;
+  const foodPerHr = Number.isFinite(report.food_per_hr) ? report.food_per_hr : 0;
+
   const showSurvivalStrip =
-    report.death_probability > 0 ||
-    report.auto_eat_triggers_per_hr > 0 ||
-    report.food_per_hr > 0 ||
+    deathProbability > 0 ||
+    autoEatTriggersPerHr > 0 ||
+    foodPerHr > 0 ||
     report.lethal_oneshot_warning ||
     hasCombatOrDamageNode(report.root);
 
-  const marginPositive = report.opportunity_cost_margin_per_hr >= 0;
+  const marginVal = report.opportunity_cost_margin_per_hr;
+  const marginToneClass =
+    !Number.isFinite(marginVal) || Math.abs(marginVal) < 0.5
+      ? "text-slate-300"
+      : marginVal > 0
+        ? "text-emerald-300"
+        : "text-rose-300";
 
   return (
     <section aria-label="Headline simulation KPIs" className="space-y-2.5">
@@ -97,7 +114,7 @@ export function KpiStrip({
               True Net GP/hr
             </span>
             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-              {denominator === "ActiveTime" ? "Active Denom" : "Wall-Clock"}
+              {effectiveDenominator === "ActiveTime" ? "Active Denom" : "Wall-Clock"}
             </span>
           </div>
           <div className="mt-1.5 text-xl font-bold tracking-tight text-amber-300 tabular-nums">
@@ -106,7 +123,7 @@ export function KpiStrip({
           <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
             <span>Step-only: {formatRate(report.step_only_gp_per_hr, "GP")}</span>
             <span
-              className={`font-medium ${marginPositive ? "text-emerald-300" : "text-rose-300"}`}
+              className={`font-medium ${marginToneClass}`}
               title="Opportunity cost margin vs selling raw farmed inputs directly"
             >
               Margin: {formatSignedDelta(report.opportunity_cost_margin_per_hr, "GP/hr")}
@@ -150,7 +167,7 @@ export function KpiStrip({
           <div className="mt-1.5 flex items-baseline gap-2.5 tabular-nums">
             <span
               className={`text-xl font-bold tracking-tight ${
-                denominator === "ActiveTime" ? "text-slate-100" : "text-slate-300"
+                effectiveDenominator === "ActiveTime" ? "text-slate-100" : "text-slate-300"
               }`}
             >
               {formatHours(report.active_hours)}
@@ -160,7 +177,9 @@ export function KpiStrip({
           <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
             <span
               className={
-                denominator === "WallClockMax" ? "font-semibold text-amber-300" : "text-slate-400"
+                effectiveDenominator === "WallClockMax"
+                  ? "font-semibold text-amber-300"
+                  : "text-slate-400"
               }
             >
               Passive wall: {formatHours(report.passive_wall_hours)}
@@ -223,7 +242,7 @@ export function KpiStrip({
           className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs tabular-nums ${
             report.lethal_oneshot_warning
               ? "border-rose-500/50 bg-rose-500/10 text-rose-100"
-              : report.death_probability > 0.01
+              : deathProbability > 0.01
                 ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
                 : "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
           }`}
@@ -249,7 +268,7 @@ export function KpiStrip({
               Death Risk:{" "}
               <strong
                 className={
-                  report.death_probability > 0.01 ? "text-rose-300" : "text-emerald-300"
+                  deathProbability > 0.01 ? "text-rose-300" : "text-emerald-300"
                 }
               >
                 {formatPercent(report.death_probability, 2)}

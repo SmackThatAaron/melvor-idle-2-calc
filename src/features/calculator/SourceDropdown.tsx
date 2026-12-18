@@ -4,10 +4,12 @@ import {
   ChevronDown,
   Lock,
   RefreshCw,
+  RotateCcw,
   Search,
   Star,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatSignedDelta } from "../../lib/format";
@@ -33,6 +35,7 @@ export interface SourceDropdownProps {
   previewLocked: boolean;
   preferredSourceId?: string | null;
   onSelectSource: (sourceId: string) => void;
+  onResetSourceOverride?: () => void;
   onSavePreferredSource: (itemId: string, sourceId: string) => void;
 }
 
@@ -44,8 +47,12 @@ const REASON_LABELS: Record<SourceSelectionReason, { text: string; tone: string 
   TargetActivity: { text: "Target", tone: "bg-emerald-500/20 text-emerald-200" },
 };
 
-function deltaPillTone(value: number, lowerIsBetter = false): string {
-  if (Math.abs(value) < 1e-6) {
+function deltaPillTone(
+  value: number,
+  lowerIsBetter = false,
+  neutralThreshold = 1e-6,
+): string {
+  if (!Number.isFinite(value) || Math.abs(value) < neutralThreshold) {
     return "border-slate-700/80 bg-slate-800/80 text-slate-400";
   }
   const good = lowerIsBetter ? value < 0 : value > 0;
@@ -56,7 +63,7 @@ function deltaPillTone(value: number, lowerIsBetter = false): string {
 
 function lockDescriptions(alt: AlternativePreview): string[] {
   if (alt.requirement_status === "Unlocked") return [];
-  return alt.requirement_status.Locked.map((u) => u.description);
+  return alt.requirement_status.Locked.map((u) => u.description).filter(Boolean);
 }
 
 export function SourceDropdown({
@@ -66,6 +73,7 @@ export function SourceDropdown({
   previewLocked,
   preferredSourceId,
   onSelectSource,
+  onResetSourceOverride,
   onSavePreferredSource,
 }: SourceDropdownProps) {
   const [open, setOpen] = useState(false);
@@ -76,6 +84,7 @@ export function SourceDropdown({
   const [fixedStyle, setFixedStyle] = useState<React.CSSProperties | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const isMountedRef = useRef(true);
   const previewSeqRef = useRef(0);
@@ -114,7 +123,7 @@ export function SourceDropdown({
     setOpen(false);
   }, [node.node_path_key, chainRequest]);
 
-  // Reset transient state cleanly when closed & keep open panel viewport-aware (escapes table overflow)
+  // Reset transient state cleanly when closed & keep portaled panel viewport-aware
   useEffect(() => {
     if (!open) {
       previewSeqRef.current += 1;
@@ -126,15 +135,47 @@ export function SourceDropdown({
       return;
     }
 
-    const updatePosition = () => {
+    const updatePosition = (evt?: Event) => {
+      if (evt && panelRef.current && evt.target instanceof Node && panelRef.current.contains(evt.target)) {
+        return;
+      }
       const btn = triggerRef.current;
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
-      // In jsdom / zero-layout environments keep relative fallback
+      // In jsdom / zero-layout environments keep fixed fallback
       if (rect.width === 0 && rect.height === 0) {
         setFixedStyle(null);
         return;
       }
+
+      // Close if the trigger scrolled completely out of the viewport
+      if (
+        rect.bottom <= 0 ||
+        rect.top >= window.innerHeight ||
+        rect.right <= 0 ||
+        rect.left >= window.innerWidth
+      ) {
+        setOpen(false);
+        return;
+      }
+
+      // Close if the trigger scrolled outside its visible scroll container
+      const scrollParent = btn.closest(".mi2-table-wrapper");
+      if (scrollParent) {
+        const pr = scrollParent.getBoundingClientRect();
+        if (
+          pr.width > 0 &&
+          pr.height > 0 &&
+          (rect.bottom <= pr.top ||
+            rect.top >= pr.bottom ||
+            rect.right <= pr.left ||
+            rect.left >= pr.right)
+        ) {
+          setOpen(false);
+          return;
+        }
+      }
+
       const panelWidth = Math.min(440, window.innerWidth - 16);
       const spaceBelow = window.innerHeight - rect.bottom - 12;
       const openAbove = spaceBelow < 280 && rect.top > spaceBelow;
@@ -147,13 +188,13 @@ export function SourceDropdown({
           ? {
               position: "fixed",
               left: clampedLeft,
-              bottom: window.innerHeight - rect.top + 6,
+              bottom: Math.max(8, window.innerHeight - rect.top + 6),
               width: panelWidth,
             }
           : {
               position: "fixed",
               left: clampedLeft,
-              top: rect.bottom + 6,
+              top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 64)),
               width: panelWidth,
             },
       );
@@ -162,13 +203,18 @@ export function SourceDropdown({
     updatePosition();
 
     const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const insideTrigger = containerRef.current?.contains(target) ?? false;
+      const insidePanel = panelRef.current?.contains(target) ?? false;
+      if (!insideTrigger && !insidePanel) {
         setOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -217,6 +263,208 @@ export function SourceDropdown({
   const reasonBadge = REASON_LABELS[node.selection_reason];
   const isCurrentPreferred = preferredSourceId === node.source_id;
 
+  const panel = open ? (
+    <div
+      ref={panelRef}
+      id={panelId}
+      data-testid={`source-dropdown-panel-${node.node_path_key}`}
+      style={fixedStyle ?? undefined}
+      className={`${
+        fixedStyle ? "z-50" : "fixed left-2 top-2 z-50 w-[440px] max-w-[92vw]"
+      } overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl`}
+    >
+      {/* Header + Filter Input */}
+      <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
+        <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+        <input
+          type="text"
+          aria-label={`Filter alternative sources for ${node.display_name}`}
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          placeholder={`Filter sources for ${node.display_name}…`}
+          className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+        />
+        {node.selection_reason === "ExplicitOverride" && onResetSourceOverride && (
+          <button
+            type="button"
+            onClick={() => {
+              onResetSourceOverride();
+              setOpen(false);
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25"
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            Reset to Auto
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => void loadAlternatives()}
+          aria-label="Refresh alternative previews"
+          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${loading ? "animate-spin text-amber-300" : ""}`}
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="max-h-80 overflow-y-auto p-1.5">
+        {loading && !alternatives && (
+          <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
+            <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
+            Evaluating Stage-1 deltas across unlocked sources…
+          </div>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="m-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+          >
+            Failed to load alternatives: {error}
+          </div>
+        )}
+
+        {!loading && !error && visibleAlternatives.length === 0 && (
+          <div className="py-5 text-center text-xs text-slate-400">
+            No matching alternative sources found.
+          </div>
+        )}
+
+        <div className="space-y-1">
+          {visibleAlternatives.map((alt) => {
+            const lockedReasons = lockDescriptions(alt);
+            const isLocked = alt.requirement_status !== "Unlocked";
+            const isPref = preferredSourceId === alt.source_id;
+            const iconUrl = resolveIconForEntity(catalog, node.item_id, alt.skill_id);
+
+            return (
+              <div
+                key={alt.source_id}
+                className={`flex items-start gap-1.5 rounded-lg border p-2 transition ${
+                  alt.is_current_selection
+                    ? "border-amber-500/45 bg-amber-500/10"
+                    : "border-slate-800 bg-slate-900/70 hover:border-slate-600 hover:bg-slate-800/80"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectSource(alt.source_id);
+                    setOpen(false);
+                  }}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <GameIcon iconUrl={iconUrl} label={alt.label} size={18} decorative />
+                    <span className="text-xs font-semibold text-slate-100">{alt.label}</span>
+                    {alt.is_current_selection && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        Current
+                      </span>
+                    )}
+                    {alt.cycle_detected && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                        Cycle
+                      </span>
+                    )}
+                    {isLocked && (
+                      <span
+                        title={lockedReasons.length > 0 ? lockedReasons.join(" · ") : "Locked"}
+                        className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                      >
+                        <Lock className="h-3 w-3" aria-hidden="true" />
+                        {lockedReasons[0] ?? "Locked"}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Inline Live Delta Pills */}
+                  {alt.is_current_selection ? (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
+                      <span>Active: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr</span>
+                      <span>·</span>
+                      <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>
+                    </div>
+                  ) : (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1 tabular-nums">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                          alt.delta.delta_time_hours,
+                          true,
+                          1 / 7200,
+                        )}`}
+                      >
+                        Δ Time {formatSignedHours(alt.delta.delta_time_hours)}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                          alt.delta.delta_target_xp_per_hr,
+                          false,
+                          0.5,
+                        )}`}
+                      >
+                        {formatSignedDelta(alt.delta.delta_target_xp_per_hr, "XP/hr")}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                          alt.delta.delta_net_gp_per_hr,
+                          false,
+                          0.5,
+                        )}`}
+                      >
+                        {formatSignedDelta(alt.delta.delta_net_gp_per_hr, "GP/hr")}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                          alt.delta.delta_death_pct,
+                          true,
+                          0.05,
+                        )}`}
+                      >
+                        {formatSignedDeathPct(alt.delta.delta_death_pct)}
+                      </span>
+                    </div>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  title={
+                    isPref
+                      ? `Remove ${alt.label} as Preferred Source for ${node.display_name}`
+                      : `Save ${alt.label} as Preferred Source in Profile`
+                  }
+                  aria-label="Save as preferred source"
+                  aria-pressed={isPref}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSavePreferredSource(node.item_id, alt.source_id);
+                  }}
+                  className={`mt-0.5 shrink-0 rounded-md border p-1 transition ${
+                    isPref
+                      ? "border-amber-500/60 bg-amber-500/20 text-amber-300"
+                      : "border-slate-700 bg-slate-950 text-slate-400 hover:border-amber-500/40 hover:text-amber-200"
+                  }`}
+                >
+                  <Star
+                    className={`h-3.5 w-3.5 ${isPref ? "fill-amber-400" : ""}`}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div ref={containerRef} className="relative inline-block max-w-full">
       <button
@@ -245,187 +493,7 @@ export function SourceDropdown({
         />
       </button>
 
-      {open && (
-        <div
-          id={panelId}
-          data-testid={`source-dropdown-panel-${node.node_path_key}`}
-          style={fixedStyle ?? undefined}
-          className={`${
-            fixedStyle ? "z-50" : "absolute left-0 top-full z-50 mt-1.5 w-[440px] max-w-[92vw]"
-          } overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl`}
-        >
-          {/* Header + Filter Input */}
-          <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
-            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-            <input
-              type="text"
-              aria-label={`Filter alternative sources for ${node.display_name}`}
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              placeholder={`Filter sources for ${node.display_name}…`}
-              className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => void loadAlternatives()}
-              aria-label="Refresh alternative previews"
-              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${loading ? "animate-spin text-amber-300" : ""}`}
-                aria-hidden="true"
-              />
-            </button>
-          </div>
-
-          {/* Body */}
-          <div className="max-h-80 overflow-y-auto p-1.5">
-            {loading && !alternatives && (
-              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
-                <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
-                Evaluating Stage-1 deltas across unlocked sources…
-              </div>
-            )}
-
-            {error && (
-              <div
-                role="alert"
-                className="m-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
-              >
-                Failed to load alternatives: {error}
-              </div>
-            )}
-
-            {!loading && !error && visibleAlternatives.length === 0 && (
-              <div className="py-5 text-center text-xs text-slate-400">
-                No matching alternative sources found.
-              </div>
-            )}
-
-            <div className="space-y-1">
-              {visibleAlternatives.map((alt) => {
-                const lockedReasons = lockDescriptions(alt);
-                const isLocked = lockedReasons.length > 0;
-                const isPref = preferredSourceId === alt.source_id;
-                const iconUrl = resolveIconForEntity(catalog, node.item_id, alt.skill_id);
-
-                return (
-                  <div
-                    key={alt.source_id}
-                    className={`flex items-start gap-1.5 rounded-lg border p-2 transition ${
-                      alt.is_current_selection
-                        ? "border-amber-500/45 bg-amber-500/10"
-                        : "border-slate-800 bg-slate-900/70 hover:border-slate-600 hover:bg-slate-800/80"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectSource(alt.source_id);
-                        setOpen(false);
-                      }}
-                      className="min-w-0 flex-1 text-left"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <GameIcon iconUrl={iconUrl} label={alt.label} size={18} decorative />
-                        <span className="text-xs font-semibold text-slate-100">{alt.label}</span>
-                        {alt.is_current_selection && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                            <Check className="h-3 w-3" aria-hidden="true" />
-                            Current
-                          </span>
-                        )}
-                        {alt.cycle_detected && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
-                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                            Cycle
-                          </span>
-                        )}
-                        {isLocked && (
-                          <span
-                            title={lockedReasons.join(" · ")}
-                            className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
-                          >
-                            <Lock className="h-3 w-3" aria-hidden="true" />
-                            {lockedReasons[0]}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Inline Live Delta Pills */}
-                      {alt.is_current_selection ? (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
-                          <span>Active: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr</span>
-                          <span>·</span>
-                          <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>
-                        </div>
-                      ) : (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1 tabular-nums">
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
-                              alt.delta.delta_time_hours,
-                              true,
-                            )}`}
-                          >
-                            Δ Time {formatSignedHours(alt.delta.delta_time_hours)}
-                          </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
-                              alt.delta.delta_target_xp_per_hr,
-                            )}`}
-                          >
-                            {formatSignedDelta(alt.delta.delta_target_xp_per_hr, "XP/hr")}
-                          </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
-                              alt.delta.delta_net_gp_per_hr,
-                            )}`}
-                          >
-                            {formatSignedDelta(alt.delta.delta_net_gp_per_hr, "GP/hr")}
-                          </span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
-                              alt.delta.delta_death_pct,
-                              true,
-                            )}`}
-                          >
-                            {formatSignedDeathPct(alt.delta.delta_death_pct)}
-                          </span>
-                        </div>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      title={
-                        isPref
-                          ? `Saved ${alt.label} as Preferred Source for ${node.display_name}`
-                          : `Save ${alt.label} as Preferred Source in Profile`
-                      }
-                      aria-label="Save as preferred source"
-                      aria-pressed={isPref}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSavePreferredSource(node.item_id, alt.source_id);
-                      }}
-                      className={`mt-0.5 shrink-0 rounded-md border p-1 transition ${
-                        isPref
-                          ? "border-amber-500/60 bg-amber-500/20 text-amber-300"
-                          : "border-slate-700 bg-slate-950 text-slate-400 hover:border-amber-500/40 hover:text-amber-200"
-                      }`}
-                    >
-                      <Star
-                        className={`h-3.5 w-3.5 ${isPref ? "fill-amber-400" : ""}`}
-                        aria-hidden="true"
-                      />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
+      {panel && typeof document !== "undefined" ? createPortal(panel, document.body) : panel}
     </div>
   );
 }

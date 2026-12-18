@@ -53,8 +53,8 @@ export function ProfileView({
           0,
         );
   const gp =
-    profile.owned_pool.currencies["MelvorBase:GP"] ??
-    profile.owned_pool.currencies["MelvorBase:GoldPieces"] ??
+    profile.owned_pool.currencies["MelvorBase:GoldPieces"] ||
+    profile.owned_pool.currencies["MelvorBase:GP"] ||
     0;
   const slayerCoins = profile.owned_pool.currencies["MelvorBase:SlayerCoins"] ?? 0;
   const schemaWarnings =

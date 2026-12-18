@@ -41,11 +41,13 @@ export interface SupplyTreeTableProps {
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
   previewLocked: boolean;
+  reportMatchesRequest?: boolean;
   nodeOverrides: Record<string, ChainNodeOverride>;
   keepByproducts: string[];
   autoEquippingPathKey: string | null;
   onSwapSource: (node: NodeReport, sourceId: string) => void;
-  onSavePreferredSource: (itemId: string, sourceId: string) => void;
+  onResetSourceOverride?: (nodePathKey: string) => void;
+  onSavePreferredSource: (itemId: string, sourceId: string, nodePathKey?: string) => void;
   onToggleBankFirst: (node: NodeReport, useBankFirst: boolean) => void;
   onChangeConsumableMode: (node: NodeReport, itemId: string, mode: DepletionMode) => void;
   onToggleKeepByproduct: (node: NodeReport, byproductItemIds: string[], keep: boolean) => void;
@@ -232,10 +234,12 @@ export function SupplyTreeTable({
   catalog,
   profile,
   previewLocked,
+  reportMatchesRequest = false,
   nodeOverrides,
   keepByproducts,
   autoEquippingPathKey,
   onSwapSource,
+  onResetSourceOverride,
   onSavePreferredSource,
   onToggleBankFirst,
   onChangeConsumableMode,
@@ -391,11 +395,17 @@ export function SupplyTreeTable({
               const byproductIds = Object.keys(node.byproducts_produced).filter(
                 (id) => (node.byproducts_produced[id] ?? 0) > 0,
               );
-              const keepingByproducts =
-                byproductIds.length > 0 && byproductIds.every((id) => keepSet.has(id));
+              const keptByproductCount = byproductIds.filter((id) => keepSet.has(id)).length;
+              const allByproductsKept =
+                byproductIds.length > 0 && keptByproductCount === byproductIds.length;
+              const partialByproductsKept =
+                keptByproductCount > 0 && keptByproductCount < byproductIds.length;
 
+              const isUseBankStock = node.source_kind === "UseBankStock";
               const bankFirstDefault = report.mode !== "SteadyState" && depth > 0;
-              const bankFirstActive = override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault);
+              const bankFirstActive = isUseBankStock
+                ? true
+                : (override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault));
 
               const totalXp = Object.values(node.xp_by_skill).reduce((a, b) => a + b, 0);
               const totalCostGp =
@@ -505,17 +515,36 @@ export function SupplyTreeTable({
                     </div>
                   </td>
 
-                  {/* Column 3: Interactive SourceDropdown */}
+                  {/* Column 3: Interactive SourceDropdown or Static TargetActivity Badge */}
                   <td className="border-b border-slate-800/70 px-3 py-2.5">
-                    <SourceDropdown
-                      node={node}
-                      chainRequest={chainRequest}
-                      catalog={catalog}
-                      previewLocked={previewLocked}
-                      preferredSourceId={profile.preferred_sources[node.item_id]}
-                      onSelectSource={(sourceId) => onSwapSource(node, sourceId)}
-                      onSavePreferredSource={onSavePreferredSource}
-                    />
+                    {node.selection_reason === "TargetActivity" ? (
+                      <div
+                        data-testid={`static-source-badge-${node.node_path_key}`}
+                        className="inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-slate-950/75 px-2.5 py-1 text-xs font-medium text-slate-100"
+                      >
+                        <span className="truncate">{node.source_label}</span>
+                        <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                          Target
+                        </span>
+                      </div>
+                    ) : (
+                      <SourceDropdown
+                        node={node}
+                        chainRequest={chainRequest}
+                        catalog={catalog}
+                        previewLocked={previewLocked}
+                        preferredSourceId={profile.preferred_sources[node.item_id]}
+                        onSelectSource={(sourceId) => onSwapSource(node, sourceId)}
+                        onResetSourceOverride={
+                          onResetSourceOverride
+                            ? () => onResetSourceOverride(node.node_path_key)
+                            : undefined
+                        }
+                        onSavePreferredSource={(itemId, sourceId) =>
+                          onSavePreferredSource(itemId, sourceId, node.node_path_key)
+                        }
+                      />
+                    )}
                   </td>
 
                   {/* Column 4: Loadout / Consumables / Depletion / Quick Controls */}
@@ -523,8 +552,20 @@ export function SupplyTreeTable({
                     <div className="space-y-2">
                       {/* Per-consumable depletion switch + burn rate & runtime */}
                       {node.consumables.map((cons) => {
-                        const effectiveMode =
-                          override?.consumable_modes?.[cons.item_id] ?? cons.depletion_mode;
+                        const effectiveMode: DepletionMode = reportMatchesRequest
+                          ? cons.depletion_mode
+                          : (override?.consumable_modes?.[cons.item_id] ?? cons.depletion_mode);
+                        const stockRuntimeLabel =
+                          effectiveMode === "SelfSustain"
+                            ? "Self-farmed"
+                            : effectiveMode === "Infinite"
+                              ? "∞ stock"
+                              : cons.stock_runtime_hours != null &&
+                                  Number.isFinite(cons.stock_runtime_hours)
+                                ? `${formatHours(cons.stock_runtime_hours)} stock`
+                                : cons.starting_stock === 0
+                                  ? "0s stock"
+                                  : "—";
                         return (
                           <div
                             key={cons.item_id}
@@ -538,14 +579,14 @@ export function SupplyTreeTable({
                                 {formatCompact(cons.burn_rate_per_hr)}/hr ·{" "}
                                 <span
                                   className={
-                                    cons.depleted_mid_run
+                                    effectiveMode === "Deplete" && cons.depleted_mid_run
                                       ? "font-semibold text-amber-300"
-                                      : "text-slate-300"
+                                      : effectiveMode === "SelfSustain"
+                                        ? "font-medium text-violet-300"
+                                        : "text-slate-300"
                                   }
                                 >
-                                  {cons.stock_runtime_hours != null
-                                    ? `${formatHours(cons.stock_runtime_hours)} stock`
-                                    : "∞ stock"}
+                                  {stockRuntimeLabel}
                                 </span>
                               </span>
                             </div>
@@ -587,9 +628,15 @@ export function SupplyTreeTable({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
+                          disabled={isUseBankStock}
+                          title={
+                            isUseBankStock
+                              ? "Already using bank stock as this node's active source"
+                              : undefined
+                          }
                           aria-pressed={bankFirstActive}
                           onClick={() => onToggleBankFirst(node, !bankFirstActive)}
-                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${
                             bankFirstActive
                               ? "border-sky-500/45 bg-sky-500/15 text-sky-200"
                               : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
@@ -602,18 +649,28 @@ export function SupplyTreeTable({
                         {byproductIds.length > 0 && (
                           <button
                             type="button"
-                            aria-pressed={keepingByproducts}
+                            aria-pressed={
+                              allByproductsKept ? true : partialByproductsKept ? "mixed" : false
+                            }
                             onClick={() =>
-                              onToggleKeepByproduct(node, byproductIds, !keepingByproducts)
+                              onToggleKeepByproduct(node, byproductIds, !allByproductsKept)
                             }
                             className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
-                              keepingByproducts
+                              allByproductsKept
                                 ? "border-violet-500/45 bg-violet-500/15 text-violet-200"
-                                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                                : partialByproductsKept
+                                  ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                                  : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
                             }`}
                           >
                             <Coins className="h-3 w-3" aria-hidden="true" />
-                            Byproducts: {keepingByproducts ? "Keep" : "Sell"} ({byproductIds.length})
+                            Byproducts:{" "}
+                            {allByproductsKept
+                              ? "Keep"
+                              : partialByproductsKept
+                                ? "Mixed"
+                                : "Sell"}{" "}
+                            ({byproductIds.length})
                           </button>
                         )}
 

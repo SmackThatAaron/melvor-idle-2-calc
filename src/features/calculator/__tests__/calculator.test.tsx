@@ -17,10 +17,13 @@ import type {
   NodeReport,
   PlayerProfile,
   SimProgressState,
+  SourceSelectionReason,
   SyncStatusDto,
 } from "../../../lib/types";
 import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
+import { AfkTimelineTab } from "../AfkTimelineTab";
 import { CalculatorView } from "../CalculatorView";
+import { HistogramDrawer } from "../HistogramDrawer";
 import { sourceKindToAutoEquipTarget } from "../SupplyTreeTable";
 
 const mockInvoke = vi.fn();
@@ -679,6 +682,8 @@ function buildMockReport(overrides?: {
   copperSourceId?: string;
   copperSourceLabel?: string;
   copperIsCombat?: boolean;
+  copperSelectionReason?: SourceSelectionReason;
+  rootSelectionReason?: SourceSelectionReason;
   includeAfk?: boolean;
   cycleDetected?: boolean;
 }): ChainSimulationReport {
@@ -703,7 +708,9 @@ function buildMockReport(overrides?: {
       : { Gathering: { skill_id: "MelvorBase:Mining", recipe_id: "MelvorBase:CopperVein" } },
     source_label: copperSourceLabel,
     skill_id: copperIsCombat ? "MelvorBase:Combat" : "MelvorBase:Mining",
-    selection_reason: copperIsCombat ? "ExplicitOverride" : "AutoOptimized",
+    selection_reason:
+      overrides?.copperSelectionReason ??
+      (copperIsCombat ? "ExplicitOverride" : "AutoOptimized"),
     cycle_detected: overrides?.cycleDetected ?? false,
     cycle_note: overrides?.cycleDetected ? "Circular dependency broken via bank fallback" : null,
     qty_demanded: 1000,
@@ -850,7 +857,7 @@ function buildMockReport(overrides?: {
     },
     source_label: "Smelt Bronze Bar",
     skill_id: "MelvorBase:Smithing",
-    selection_reason: "TargetActivity",
+    selection_reason: overrides?.rootSelectionReason ?? "TargetActivity",
     cycle_detected: false,
     cycle_note: null,
     qty_demanded: 1000,
@@ -1941,7 +1948,7 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       emitTauriEvent("sim:complete", {
         job_id: 1,
         trials_completed: 2000,
-        report: buildMockReport(),
+        report: buildMockReport({ rootSelectionReason: "AutoOptimized" }),
       });
     });
 
@@ -1949,20 +1956,27 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     await user.click(await screen.findByRole("tab", { name: /DAG Graph/i }));
     const dagPanel = await screen.findByTestId("dag-graph-panel");
 
-    // Open SourceDropdown on Node A (Bronze Bar)
+    // Open SourceDropdown on Node A (Bronze Bar) — panel portals into document.body
     await user.click(within(dagPanel).getByRole("button", { name: /Smelt Bronze Bar/i }));
-    expect(await within(dagPanel).findByText("Root Exclusive Smelter Alt")).toBeInTheDocument();
+    const rootDropdownPanel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar",
+    );
+    expect(rootDropdownPanel.parentElement).toBe(document.body);
+    expect(within(rootDropdownPanel).getByText("Root Exclusive Smelter Alt")).toBeInTheDocument();
 
     // Click Node B (Copper Ore) inside the DAG canvas — dropdown remounts closed with no Node A leak
     const copperDagCard = within(dagPanel).getByText("Copper Ore");
     fireEvent.click(copperDagCard);
 
-    expect(within(dagPanel).queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
+    expect(screen.queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
 
     // Open SourceDropdown on Node B (Copper Ore) — fetches Node B's alternatives cleanly
     await user.click(within(dagPanel).getByRole("button", { name: /Mine Copper Ore/i }));
-    expect(await within(dagPanel).findByText("Kill Copper Golem")).toBeInTheDocument();
-    expect(within(dagPanel).queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
+    const copperDropdownPanel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    expect(within(copperDropdownPanel).getByText("Kill Copper Golem")).toBeInTheDocument();
+    expect(screen.queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
 
     // Updating chainRequest (switching calculation mode) clears and closes SourceDropdown
     await user.click(screen.getByRole("button", { name: /Max From Stock/i }));
@@ -2411,5 +2425,345 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       expect(typeof last.mode === "object" && "TargetDuration" in last.mode).toBe(true);
       expect(last.progression_mode).toBe("FrozenSnapshot");
     });
+  });
+
+  it("Wave E2: SourceDropdown portals to document.body, supports Reset to Auto & Star toggle clearing overrides, and renders static badge on TargetActivity", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    const chainRequests: ChainRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        chainRequests.push(args.req as ChainRequest);
+        return { job_id: nextJobId++ };
+      }
+      if (cmd === "preview_alternatives") {
+        return buildMockAlternatives();
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBe(1);
+    });
+
+    // Root has TargetActivity; Copper Ore starts with ExplicitOverride
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({
+          rootSelectionReason: "TargetActivity",
+          copperSelectionReason: "ExplicitOverride",
+          copperSourceId: "combat:MelvorBase:CopperGolem",
+          copperSourceLabel: "Kill Copper Golem",
+          copperIsCombat: true,
+        }),
+      });
+    });
+
+    // 1. TargetActivity root renders static badge (NO interactive dropdown button)
+    const rootRow = await screen.findByTestId("tree-row-MelvorBase:BronzeBar");
+    expect(within(rootRow).getByTestId("static-source-badge-MelvorBase:BronzeBar")).toBeInTheDocument();
+    expect(within(rootRow).queryByRole("button", { name: /Smelt Bronze Bar/i })).not.toBeInTheDocument();
+
+    // 2. Open Copper Ore dropdown -> panel is portaled to document.body & has Reset to Auto
+    const copperRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre");
+    const trigger = within(copperRow).getByRole("button", { name: /Kill Copper Golem/i });
+    await user.click(trigger);
+
+    const panel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    expect(panel.parentElement).toBe(document.body);
+
+    // Click inside filter input in portaled panel -> must NOT dismiss panel
+    const filterInput = within(panel).getByRole("textbox", {
+      name: /Filter alternative sources for Copper Ore/i,
+    });
+    await user.click(filterInput);
+    expect(
+      screen.getByTestId("source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre"),
+    ).toBeInTheDocument();
+
+    // Escape closes panel and restores focus to trigger
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByTestId("source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre"),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+
+    // Reopen, swap source to create an explicit node_override, then click Reset to Auto
+    await user.click(trigger);
+    const panel2 = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(panel2).getByRole("button", { name: /Use Bank Stock/i }));
+
+    await waitFor(() => {
+      expect(
+        chainRequests[chainRequests.length - 1].node_overrides?.[
+          "MelvorBase:BronzeBar/MelvorBase:CopperOre"
+        ]?.source_id,
+      ).toBe("bank:MelvorBase:CopperOre");
+    });
+
+    // Reopen and click Reset to Auto -> clears source_id override
+    await user.click(trigger);
+    const panel3 = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(panel3).getByRole("button", { name: /Reset to Auto/i }));
+
+    await waitFor(() => {
+      expect(
+        chainRequests[chainRequests.length - 1].node_overrides?.[
+          "MelvorBase:BronzeBar/MelvorBase:CopperOre"
+        ]?.source_id,
+      ).toBeUndefined();
+    });
+
+    // Re-set an explicit override, then star Kill Copper Golem -> clears shadowing override & saves preferred_sources
+    await user.click(trigger);
+    const panel4 = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(panel4).getByRole("button", { name: /Use Bank Stock/i }));
+    await waitFor(() => {
+      expect(
+        chainRequests[chainRequests.length - 1].node_overrides?.[
+          "MelvorBase:BronzeBar/MelvorBase:CopperOre"
+        ]?.source_id,
+      ).toBe("bank:MelvorBase:CopperOre");
+    });
+
+    await user.click(trigger);
+    const panel5 = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    const starButtons = within(panel5).getAllByRole("button", { name: /Save as preferred source/i });
+    await user.click(starButtons[1]); // Kill Copper Golem
+
+    await waitFor(() => {
+      const latest = chainRequests[chainRequests.length - 1];
+      expect(latest.profile.preferred_sources["MelvorBase:CopperOre"]).toBe(
+        "combat:MelvorBase:CopperGolem",
+      );
+      expect(
+        latest.node_overrides?.["MelvorBase:BronzeBar/MelvorBase:CopperOre"]?.source_id,
+      ).toBeUndefined();
+    });
+
+    // Clicking the same Star again toggles preferred source OFF
+    await user.click(trigger);
+    const panel6 = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    const starButtonsAfter = within(panel6).getAllByRole("button", {
+      name: /Save as preferred source/i,
+    });
+    expect(starButtonsAfter[1]).toHaveAttribute("aria-pressed", "true");
+    await user.click(starButtonsAfter[1]);
+
+    await waitFor(() => {
+      const latest = chainRequests[chainRequests.length - 1];
+      expect(latest.profile.preferred_sources["MelvorBase:CopperOre"]).toBeUndefined();
+    });
+    expect(screen.getByText(/Cleared preferred source for CopperOre/i)).toBeInTheDocument();
+  });
+
+  it("Wave E2: serializes overlapping startChainSim calls and cancels leaked worker on late resolve after cancel", async () => {
+    const user = userEvent.setup();
+    const resolvers: Array<(val: { job_id: number }) => void> = [];
+    const startedModes: unknown[] = [];
+
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        startedModes.push((args?.req as ChainRequest).mode);
+        return new Promise<{ job_id: number }>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      if (cmd === "cancel_sim") {
+        return Promise.resolve({ channel: args?.channel ?? "chain", new_generation: 2 });
+      }
+      return Promise.resolve(null);
+    });
+
+    renderCalculator();
+
+    // First launch in-flight
+    await waitFor(() => {
+      expect(startedModes).toHaveLength(1);
+    });
+
+    // Rapidly click two modes BEFORE the first start_chain_sim resolves
+    await user.click(screen.getByRole("button", { name: /Max From Stock/i }));
+    await user.click(screen.getByRole("button", { name: /^AFK Schedule$/i }));
+
+    // Must NOT have started overlapping IPCs while call 1 is still pending
+    expect(startedModes).toHaveLength(1);
+
+    // Resolve call 1 -> single-slot queue flushes ONLY the latest (AfkSchedule), skipping MaxFromStock
+    await act(async () => {
+      resolvers[0]({ job_id: 1 });
+    });
+
+    await waitFor(() => {
+      expect(startedModes).toHaveLength(2);
+    });
+    expect(startedModes[1]).toBe("AfkSchedule");
+
+    // Cancel while call 2 is STILL pending -> resolving call 2 must immediately invoke cancel_sim("chain")
+    await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
+    const cancelCallsBefore = mockInvoke.mock.calls.filter(([c]) => c === "cancel_sim").length;
+
+    await act(async () => {
+      resolvers[1]({ job_id: 2 });
+    });
+
+    await waitFor(() => {
+      const cancelCallsAfter = mockInvoke.mock.calls.filter(([c]) => c === "cancel_sim").length;
+      expect(cancelCallsAfter).toBeGreaterThan(cancelCallsBefore);
+    });
+  });
+
+  it("Wave E2: AfkTimelineTab shows target-skill XP gain (not total multi-skill) and negative trade-off badges, and ignores cancelled errors", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const baseAfk = buildMockAfkScheduleReport();
+    // Simulate a trade-off where target-skill XP drops (-5,000) while total multi-skill XP rises (+34,000)
+    // and Net GP drops (-4,200)
+    const tradeoffAfk: AfkScheduleReport = {
+      ...baseAfk,
+      true_xp_per_day: 91000,
+      true_total_xp_per_day: 152000,
+      true_net_gp_per_day: 74800,
+      xp_per_day_gain: 34000, // stale/total value if baseline were ignored
+      total_xp_per_day_gain: 34000,
+      net_gp_per_day_gain: -4200,
+      baseline_evaluation: {
+        ...baseAfk.baseline_evaluation!,
+        true_target_xp_per_day: 96000,
+        true_total_xp_per_day: 118000,
+        true_net_gp_per_day: 79000,
+      },
+    };
+    const reportWithTradeoff: ChainSimulationReport = {
+      ...buildMockReport(),
+      afk_schedule_report: tradeoffAfk,
+    };
+
+    const req: ChainRequest = {
+      profile,
+      target: { Item: { item_id: "MelvorBase:BronzeBar" } },
+      mode: "SteadyState",
+    };
+
+    const { rerender } = render(
+      <AfkTimelineTab
+        chainRequest={req}
+        report={reportWithTradeoff}
+        profile={profile}
+        catalog={catalog}
+        onOpenAfkScheduleModal={vi.fn()}
+      />,
+    );
+
+    const xpBadge = screen.getByTestId("afk-xp-gain-badge");
+    expect(xpBadge).toHaveTextContent("-5,000 XP/d");
+    expect(xpBadge.className).toMatch(/rose/);
+
+    const gpBadge = screen.getByTestId("afk-gp-gain-badge");
+    expect(gpBadge).toHaveTextContent("-4,200 GP/d");
+    expect(gpBadge.className).toMatch(/rose/);
+
+    // Cancellation errors from optimize_afk_schedule must NOT surface a red error alert
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "optimize_afk_schedule") {
+        throw new Error("simulation cancelled");
+      }
+      return null;
+    });
+
+    rerender(
+      <AfkTimelineTab
+        chainRequest={{ ...req, mode: "MaxFromStock" }}
+        report={null}
+        profile={profile}
+        catalog={catalog}
+        onOpenAfkScheduleModal={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("optimize_afk_schedule", expect.anything());
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("Wave E2: HistogramDrawer renders zero-variance message, skips zero-count bins, and clamps stale startXp to level bounds", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    // Deliberately set stale high XP (500,000 = Lv 66) while level is 40 to verify clamping to [Lv40, Lv41)
+    profile.skills["MelvorBase:Smithing"] = { level: 40, xp: 500_000 };
+
+    const zeroVarianceDist: DistributionSummary = {
+      mean: 4.0,
+      p50: 4.0,
+      p10: 4.0,
+      p90: 4.0,
+      min: 4.0,
+      max: 4.0,
+      sample_count: 2000,
+      histogram: [{ min: 4.0, max: 4.0, count: 2000, fraction: 1.0 }],
+    };
+    const sparseBinsDist: DistributionSummary = {
+      mean: 18500,
+      p50: 18500,
+      p10: 18000,
+      p90: 19000,
+      min: 17500,
+      max: 19500,
+      sample_count: 2000,
+      histogram: [
+        { min: 17500, max: 18000, count: 0, fraction: 0 },
+        { min: 18000, max: 18500, count: 1000, fraction: 0.5 },
+        { min: 18500, max: 19000, count: 1000, fraction: 0.5 },
+        { min: 19000, max: 19500, count: 0, fraction: 0 },
+      ],
+    };
+
+    const report: ChainSimulationReport = {
+      ...buildMockReport(),
+      time_hours_dist: zeroVarianceDist,
+      net_gp_per_hr_dist: sparseBinsDist,
+      xp_by_skill: { "MelvorBase:Smithing": 100 }, // tiny XP gain -> must stay Lv 40 or 41, never Lv 66!
+    };
+
+    render(
+      <HistogramDrawer
+        open={true}
+        report={report}
+        profile={profile}
+        catalog={catalog}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const drawer = screen.getByTestId("histogram-drawer");
+    // Zero-variance distribution shows text instead of degenerate bar chart
+    expect(within(drawer).getByText(/Zero variance across simulated trials/i)).toBeInTheDocument();
+    // Stale 500k XP clamped below Lv 41 boundary -> +100 XP reaches at most Lv 41, NOT Lv 66!
+    expect(within(drawer).queryByText(/→ 66/)).not.toBeInTheDocument();
+
+    // Switch to Net GP/hr -> only the 2 non-empty bins render <rect> elements
+    fireEvent.click(within(drawer).getByRole("button", { name: /True Net GP\/hr/i }));
+    const svg = within(drawer).getByRole("img", {
+      name: /True Net GP\/hr Monte Carlo distribution histogram/i,
+    });
+    expect(svg.querySelectorAll("rect")).toHaveLength(2);
   });
 });

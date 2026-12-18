@@ -118,7 +118,6 @@
     overflow: auto;
     max-inline-size: 100%;
     max-block-size: min(680px, 72vh);
-    container-type: inline-size;
   }
 
   /* Tab underline indicator driven by aria-selected so color is never the sole cue (WCAG 1.4.1) */

@@ -229,40 +229,83 @@ export function StatInspectorDrawer({
   );
   const activeNode = node ?? report?.root ?? null;
   const stats = directStats ?? activeNode?.stat_breakdown ?? null;
+  const activeNodeKey = activeNode?.node_path_key ?? directContextLabel ?? "direct";
 
-  const combinedWarnings = useMemo<SchemaWarning[]>(() => {
-    const raw: SchemaWarning[] = [
-      ...(stats?.unmodeled_modifiers ?? []),
-      ...(catalog?.unmodeled_schema_warnings ?? []),
-      ...(syncStatus?.unmodeled_schema_warnings ?? []),
-    ];
-    const seen = new Set<string>();
-    const deduped: SchemaWarning[] = [];
-    for (const w of raw) {
+  const combinedWarnings = useMemo<
+    Array<{ warning: SchemaWarning; otherNodeNames: string[] }>
+  >(() => {
+    const byKey = new Map<
+      string,
+      { warning: SchemaWarning; otherNodeNames: Set<string> }
+    >();
+
+    const addWarning = (w: SchemaWarning, otherNodeName?: string | null) => {
       const key = `${w.kind}|${w.path}|${w.key}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      deduped.push(w);
-    }
-    return deduped;
-  }, [stats?.unmodeled_modifiers, catalog?.unmodeled_schema_warnings, syncStatus?.unmodeled_schema_warnings]);
+      const existing = byKey.get(key);
+      if (existing) {
+        if (otherNodeName) existing.otherNodeNames.add(otherNodeName);
+        return;
+      }
+      const names = new Set<string>();
+      if (otherNodeName) names.add(otherNodeName);
+      byKey.set(key, { warning: w, otherNodeNames: names });
+    };
 
-  const statList = useMemo<StatBreakdown[]>(() => {
+    if (allNodes.length > 0) {
+      // Active node first so its warnings appear cleanly without an "other node" tag when primary
+      for (const w of activeNode?.stat_breakdown?.unmodeled_modifiers ?? []) {
+        addWarning(w, null);
+      }
+      for (const n of allNodes) {
+        if (activeNode && n.node_path_key === activeNode.node_path_key) continue;
+        for (const w of n.stat_breakdown?.unmodeled_modifiers ?? []) {
+          addWarning(w, n.display_name);
+        }
+      }
+    } else {
+      for (const w of directStats?.unmodeled_modifiers ?? []) {
+        addWarning(w, null);
+      }
+    }
+
+    for (const w of catalog?.unmodeled_schema_warnings ?? []) {
+      addWarning(w, null);
+    }
+    for (const w of syncStatus?.unmodeled_schema_warnings ?? []) {
+      addWarning(w, null);
+    }
+
+    return Array.from(byKey.values()).map(({ warning, otherNodeNames }) => ({
+      warning,
+      otherNodeNames: Array.from(otherNodeNames),
+    }));
+  }, [
+    allNodes,
+    activeNode,
+    directStats?.unmodeled_modifiers,
+    catalog?.unmodeled_schema_warnings,
+    syncStatus?.unmodeled_schema_warnings,
+  ]);
+
+  const statList = useMemo<Array<{ group: string; breakdown: StatBreakdown }>>(() => {
     if (!stats) return [];
-    const list: StatBreakdown[] = [
-      ...Object.values(stats.global_stats),
-      ...Object.values(stats.component_stats),
-      stats.auto_eat_threshold,
-      stats.auto_eat_limit,
-      stats.auto_eat_efficiency,
+    const list: Array<{ group: string; breakdown: StatBreakdown }> = [
+      ...Object.values(stats.global_stats).map((breakdown) => ({ group: "global", breakdown })),
+      ...Object.values(stats.component_stats).map((breakdown) => ({
+        group: "component",
+        breakdown,
+      })),
+      { group: "auto_eat", breakdown: stats.auto_eat_threshold },
+      { group: "auto_eat", breakdown: stats.auto_eat_limit },
+      { group: "auto_eat", breakdown: stats.auto_eat_efficiency },
     ];
     if (stats.ranching_pack_satisfaction) {
-      list.push(stats.ranching_pack_satisfaction);
+      list.push({ group: "ranching", breakdown: stats.ranching_pack_satisfaction });
     }
     const q = filterQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
-      (b) =>
+      ({ breakdown: b }) =>
         b.stat_key.toLowerCase().includes(q) ||
         b.contributions.some(
           (c) =>
@@ -376,15 +419,20 @@ export function StatInspectorDrawer({
                 Unmodeled Patch Modifiers &amp; Schema Warnings ({combinedWarnings.length})
               </div>
               <ul className="space-y-1.5 text-[11px]">
-                {combinedWarnings.map((w, idx) => (
+                {combinedWarnings.map(({ warning: w, otherNodeNames }) => (
                   <li
-                    key={`${w.kind}-${w.path}-${w.key}-${idx}`}
+                    key={`${w.kind}|${w.path}|${w.key}`}
                     className="rounded border border-amber-500/25 bg-slate-950/60 px-2.5 py-1.5"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-200">
                         {w.kind}
                       </span>
+                      {otherNodeNames.length > 0 && (
+                        <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                          Node: {otherNodeNames.join(", ")}
+                        </span>
+                      )}
                       <code className="font-mono font-semibold text-amber-100">{w.key}</code>
                       <span className="font-mono text-[10px] text-slate-400">{w.path}</span>
                     </div>
@@ -405,9 +453,9 @@ export function StatInspectorDrawer({
             </div>
           ) : (
             <div className="space-y-2">
-              {statList.map((breakdown, idx) => (
+              {statList.map(({ group, breakdown }) => (
                 <StatBreakdownCard
-                  key={`${breakdown.stat_key}-${idx}`}
+                  key={`${activeNodeKey}::${group}::${breakdown.stat_key}`}
                   breakdown={breakdown}
                   defaultExpanded={breakdown.contributions.length > 0}
                 />

@@ -68,20 +68,27 @@ export function normalizeGameIconUrl(
   return null;
 }
 
+function normalizeSignedZero(value: number, decimals: number): number {
+  const factor = 10 ** Math.max(0, decimals);
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) || Math.abs(rounded) === 0 ? 0 : rounded;
+}
+
 export function formatNumber(value: number, decimals = 0): string {
   if (!Number.isFinite(value)) return "—";
+  const normalized = normalizeSignedZero(value, decimals);
   return new Intl.NumberFormat("en-US", {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
-  }).format(value);
+  }).format(normalized);
 }
 
 export function formatCompact(value: number): string {
   if (!Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
-  if (abs >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
+  if (abs >= 999_995_000) return `${normalizeSignedZero(value / 1_000_000_000, 2).toFixed(2)}B`;
+  if (abs >= 999_950) return `${normalizeSignedZero(value / 1_000_000, 2).toFixed(2)}M`;
+  if (abs >= 10_000) return `${normalizeSignedZero(value / 1_000, 1).toFixed(1)}K`;
   if (abs >= 1_000) return formatNumber(value, 0);
   if (abs >= 10) return formatNumber(value, 1);
   return formatNumber(value, abs === Math.trunc(abs) ? 0 : 2);
@@ -104,7 +111,8 @@ export function formatRate(value: number, unit: string): string {
 
 export function formatPercent(fraction: number, decimals = 1): string {
   if (!Number.isFinite(fraction)) return "—";
-  return `${(fraction * 100).toFixed(decimals)}%`;
+  const pct = normalizeSignedZero(fraction * 100, decimals);
+  return `${pct.toFixed(decimals)}%`;
 }
 
 export function formatHours(hours: number): string {
@@ -117,9 +125,10 @@ export function formatHours(hours: number): string {
     const remSec = totalSeconds % 60;
     return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
   }
-  if (hours < 48) {
-    const wholeH = Math.floor(hours);
-    const remM = Math.round((hours - wholeH) * 60);
+  const totalMinutes = Math.round(hours * 60);
+  if (totalMinutes < 48 * 60) {
+    const wholeH = Math.floor(totalMinutes / 60);
+    const remM = totalMinutes % 60;
     return remM > 0 ? `${wholeH}h ${remM}m` : `${wholeH}h`;
   }
   return `${hours.toFixed(1)}h`;
@@ -127,18 +136,22 @@ export function formatHours(hours: number): string {
 
 export function formatSignedDelta(value: number, unit = "", decimals = 0): string {
   if (!Number.isFinite(value)) return "—";
-  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+  const abs = Math.abs(value);
+  const rounded = abs >= 10_000 ? value : normalizeSignedZero(value, decimals);
+  const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "";
   const formatted =
-    Math.abs(value) >= 10_000
-      ? formatCompact(Math.abs(value))
-      : formatNumber(Math.abs(value), decimals);
+    abs >= 10_000
+      ? formatCompact(abs)
+      : formatNumber(Math.abs(rounded), decimals);
   return unit ? `${sign}${formatted} ${unit}` : `${sign}${formatted}`;
 }
 
 export function formatTimestamp(epochMs: number | null | undefined): string {
   if (!epochMs || !Number.isFinite(epochMs)) return "Never";
   try {
-    return new Date(epochMs).toLocaleString(undefined, {
+    const d = new Date(epochMs);
+    if (Number.isNaN(d.getTime())) return "Unknown";
+    return d.toLocaleString(undefined, {
       month: "short",
       day: "numeric",
       hour: "2-digit",

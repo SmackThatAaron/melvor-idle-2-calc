@@ -22,8 +22,9 @@ import {
   formatSignedDelta,
   shortEntityId,
 } from "../../lib/format";
-import { optimizeAfkSchedule } from "../../lib/ipc";
+import { cancelSim, optimizeAfkSchedule } from "../../lib/ipc";
 import type {
+  AfkSchedule,
   AfkScheduleReport,
   BlockStockRequirement,
   CatalogIndexDto,
@@ -38,6 +39,7 @@ export interface AfkTimelineTabProps {
   report: ChainSimulationReport | null;
   profile: PlayerProfile;
   catalog: CatalogIndexDto | null;
+  isChainRunning?: boolean;
   onOpenAfkScheduleModal: () => void;
 }
 
@@ -46,43 +48,75 @@ export function AfkTimelineTab({
   report,
   profile,
   catalog,
+  isChainRunning = false,
   onOpenAfkScheduleModal,
 }: AfkTimelineTabProps) {
-  const [fetchedReport, setFetchedReport] = useState<AfkScheduleReport | null>(null);
+  const [fetchedBundle, setFetchedBundle] = useState<{
+    request: ChainRequest;
+    schedule: AfkSchedule;
+    report: AfkScheduleReport;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [balanceView, setBalanceView] = useState<"balanced" | "baseline">("balanced");
 
   const isMountedRef = useRef(true);
+  const loadingRef = useRef(false);
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
+      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
+      loadingRef.current = false;
       reqSeqRef.current += 1;
+      if (wasLoading) {
+        void cancelSim("afk_schedule").catch(() => {});
+      }
     };
   }, []);
 
-  const activeAfkReport = fetchedReport ?? report?.afk_schedule_report ?? null;
+  const matchedFetchedReport =
+    fetchedBundle &&
+    chainRequest &&
+    fetchedBundle.request === chainRequest &&
+    fetchedBundle.schedule === profile.afk_schedule
+      ? fetchedBundle.report
+      : null;
+
+  const activeAfkReport = matchedFetchedReport ?? report?.afk_schedule_report ?? null;
 
   const runOptimize = useCallback(async () => {
     if (!chainRequest) return;
     const seq = ++reqSeqRef.current;
+    const reqSnapshot = chainRequest;
+    const schedSnapshot = profile.afk_schedule;
+    loadingRef.current = true;
     setLoading(true);
     setError(null);
     try {
       const res = await optimizeAfkSchedule({
-        chain_request: chainRequest,
-        schedule: profile.afk_schedule,
+        chain_request: reqSnapshot,
+        schedule: schedSnapshot,
       });
       if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-      setFetchedReport(res);
+      loadingRef.current = false;
+      setFetchedBundle({
+        request: reqSnapshot,
+        schedule: schedSnapshot,
+        report: res,
+      });
       setLoading(false);
     } catch (err) {
       if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+      loadingRef.current = false;
       setLoading(false);
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(msg)) {
+        return;
+      }
+      setError(msg);
     }
   }, [chainRequest, profile.afk_schedule]);
 
@@ -90,15 +124,31 @@ export function AfkTimelineTab({
   useEffect(() => {
     if (report?.afk_schedule_report) {
       reqSeqRef.current += 1;
-      setFetchedReport(null);
+      loadingRef.current = false;
+      setFetchedBundle(null);
       setError(null);
       setLoading(false);
       return;
     }
-    if (chainRequest) {
-      void runOptimize();
+    if (!chainRequest) {
+      reqSeqRef.current += 1;
+      loadingRef.current = false;
+      setFetchedBundle(null);
+      setError(null);
+      setLoading(false);
+      return;
     }
-  }, [report?.afk_schedule_report, chainRequest, runOptimize]);
+    // Skip redundant optimizeAfkSchedule while parent AfkSchedule chain sim is already running Stage 1/2
+    if (chainRequest.mode === "AfkSchedule" && isChainRunning) {
+      reqSeqRef.current += 1;
+      loadingRef.current = false;
+      setFetchedBundle(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    void runOptimize();
+  }, [report?.afk_schedule_report, chainRequest, isChainRunning, runOptimize]);
 
   const skillNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -157,6 +207,15 @@ export function AfkTimelineTab({
     }
     return list;
   }, [displaySummary]);
+
+  const targetXpPerDayGain = activeAfkReport
+    ? activeAfkReport.baseline_evaluation
+      ? activeAfkReport.true_xp_per_day -
+        activeAfkReport.baseline_evaluation.true_target_xp_per_day
+      : activeAfkReport.xp_per_day_gain
+    : 0;
+  const netGpPerDayGain = activeAfkReport?.net_gp_per_day_gain ?? 0;
+  const waitingForParentAfk = Boolean(chainRequest?.mode === "AfkSchedule" && isChainRunning);
 
   return (
     <div data-testid="afk-timeline-panel" className="space-y-3.5">
@@ -239,7 +298,7 @@ export function AfkTimelineTab({
         </div>
       )}
 
-      {loading && !displaySummary && (
+      {(loading || waitingForParentAfk) && !displaySummary && (
         <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-900/60 py-10 text-xs text-slate-400">
           <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
           Auto-balancing supply chain across your AFK check-in blocks…
@@ -256,11 +315,20 @@ export function AfkTimelineTab({
                   <Sparkles className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
                   True XP / Day
                 </span>
-                {!showingBaseline && activeAfkReport.xp_per_day_gain > 0 && (
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    {formatSignedDelta(activeAfkReport.xp_per_day_gain, "XP/d")}
-                  </span>
-                )}
+                {!showingBaseline &&
+                  Number.isFinite(targetXpPerDayGain) &&
+                  Math.abs(targetXpPerDayGain) >= 0.5 && (
+                    <span
+                      data-testid="afk-xp-gain-badge"
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        targetXpPerDayGain > 0
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "bg-rose-500/20 text-rose-200"
+                      }`}
+                    >
+                      {formatSignedDelta(targetXpPerDayGain, "XP/d")}
+                    </span>
+                  )}
               </div>
               <div className="mt-1.5 text-lg font-bold text-emerald-300">
                 {formatCompact(displaySummary.trueXpPerDay)} XP/day
@@ -276,11 +344,20 @@ export function AfkTimelineTab({
                   <Coins className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
                   True Net GP / Day
                 </span>
-                {!showingBaseline && activeAfkReport.net_gp_per_day_gain > 0 && (
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    {formatSignedDelta(activeAfkReport.net_gp_per_day_gain, "GP/d")}
-                  </span>
-                )}
+                {!showingBaseline &&
+                  Number.isFinite(netGpPerDayGain) &&
+                  Math.abs(netGpPerDayGain) >= 0.5 && (
+                    <span
+                      data-testid="afk-gp-gain-badge"
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        netGpPerDayGain > 0
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "bg-rose-500/20 text-rose-200"
+                      }`}
+                    >
+                      {formatSignedDelta(netGpPerDayGain, "GP/d")}
+                    </span>
+                  )}
               </div>
               <div className="mt-1.5 text-lg font-bold text-amber-300">
                 {formatCompact(displaySummary.trueNetGpPerDay)} GP/day
@@ -313,11 +390,20 @@ export function AfkTimelineTab({
               </div>
               <div className="mt-1 text-[11px] text-slate-400">
                 Active: {formatHours(displaySummary.totalActiveHours)}
-                {!showingBaseline && activeAfkReport.idle_waste_saved_hours > 0 && (
-                  <span className="ml-1.5 text-emerald-300">
-                    (saved {formatHours(activeAfkReport.idle_waste_saved_hours)})
-                  </span>
-                )}
+                {!showingBaseline &&
+                  Number.isFinite(activeAfkReport.idle_waste_saved_hours) &&
+                  activeAfkReport.idle_waste_saved_hours > 1 / 7200 && (
+                    <span className="ml-1.5 text-emerald-300">
+                      (saved {formatHours(activeAfkReport.idle_waste_saved_hours)})
+                    </span>
+                  )}
+                {!showingBaseline &&
+                  Number.isFinite(activeAfkReport.idle_waste_saved_hours) &&
+                  activeAfkReport.idle_waste_saved_hours < -1 / 7200 && (
+                    <span className="ml-1.5 text-rose-300">
+                      (+{formatHours(Math.abs(activeAfkReport.idle_waste_saved_hours))} idle)
+                    </span>
+                  )}
               </div>
             </div>
 

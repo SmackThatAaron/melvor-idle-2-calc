@@ -796,6 +796,57 @@ describe("AutoEatGauge", () => {
     expect(badge).toHaveAttribute("data-safety", "safe");
     expect(screen.getByTestId("autoeat-margin-badge")).toHaveTextContent("+0 HP margin");
   });
+
+  it("Wave E2: renders emerald +0 HP margin on zero-hit safe target, rose static-margin label when lethal despite positive margin, No food equipped, NaN sanitization, and partial AE config", () => {
+    const { rerender } = render(
+      <AutoEatGauge
+        enemyMaxHit={0}
+        autoEatThresholdHp={0}
+        autoEatSafeMaxHit={0}
+        playerMaxHp={Number.NaN}
+        playerMaxWard={Number.POSITIVE_INFINITY}
+        lethalOneShotWarning={false}
+        foodExhaustionDeathRate={0}
+        deathProbability={0}
+        survivalProbability={1}
+        autoEatTriggersPerHr={0}
+        foodPerHr={0}
+        foodGpCostPerHr={0}
+        autoEatLimitFraction={0.8}
+      />,
+    );
+
+    const marginZero = screen.getByTestId("autoeat-margin-badge");
+    expect(marginZero).toHaveTextContent("+0 HP margin");
+    expect(marginZero.className).toMatch(/emerald/);
+    expect(screen.getByText(/No food equipped/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Food stock sufficient/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("autoeat-config-summary")).toHaveTextContent("Limit 80%");
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
+
+    // Lethal flag true even though static safeMaxHit > enemyMaxHit -> rose "Lethal risk (+90 HP static margin)"
+    rerender(
+      <AutoEatGauge
+        enemyMaxHit={150}
+        autoEatThresholdHp={200}
+        autoEatSafeMaxHit={240}
+        playerMaxHp={600}
+        playerMaxWard={0}
+        lethalOneShotWarning={true}
+        foodExhaustionDeathRate={0}
+        deathProbability={0.12}
+        survivalProbability={0.88}
+        autoEatTriggersPerHr={20}
+        foodPerHr={20}
+        foodGpCostPerHr={1600}
+        foodName="Cooked Lobster"
+      />,
+    );
+
+    const marginLethal = screen.getByTestId("autoeat-margin-badge");
+    expect(marginLethal).toHaveTextContent("Lethal risk (+90 HP static margin)");
+    expect(marginLethal.className).toMatch(/rose/);
+  });
 });
 
 describe("CombatLabView", () => {
@@ -1462,5 +1513,177 @@ describe("CombatLabView", () => {
         screen.getByText(/Block:\s*450\s*SC\s*·\s*Reroll:\s*90\s*SC\s*·\s*Extend:\s*45\s*SC\s*·\s*Len\s*12–24/i),
       ).toBeInTheDocument();
     });
+  });
+
+  it("Wave E2: clears fighting_slayer_task for Dungeons, ignores simulation cancelled errors, cancels when target clears to null, and renders Auto-Equip warnings banner", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"]!;
+    const combatRequests: CombatLabRequest[] = [];
+    const pendingLab: { reject: ((err: Error) => void) | null } = { reject: null };
+    let mode: "normal" | "hang" | "cancel_err" = "normal";
+
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "run_combat_lab") {
+        const req = args?.req as CombatLabRequest;
+        combatRequests.push(req);
+        if (mode === "cancel_err") {
+          return Promise.reject(new Error("simulation cancelled"));
+        }
+        if (mode === "hang") {
+          return new Promise<CombatLabReport>((_resolve, reject) => {
+            pendingLab.reject = reject;
+          });
+        }
+        if ("Dungeon" in req.target) {
+          return Promise.resolve(buildDungeonReport(combatLoadout));
+        }
+        return Promise.resolve(buildEnemyReport(req.target, combatLoadout));
+      }
+      if (cmd === "run_auto_equip") {
+        const rec: AutoEquipResult = {
+          goal: "BestCombatSafeAutoEat",
+          skill_id: "MelvorBase:Combat",
+          recommended_loadout: combatLoadout,
+          active_set_bonuses: [],
+          slot_diffs: [],
+          baseline_xp_per_hr: 50000,
+          baseline_net_gp_per_hr: 40000,
+          baseline_actions_per_hr: 300,
+          baseline_death_probability: 0.4,
+          baseline_lethal_oneshot_warning: true,
+          recommended_xp_per_hr: 50000,
+          recommended_net_gp_per_hr: 40000,
+          recommended_actions_per_hr: 300,
+          recommended_death_probability: 0.25,
+          recommended_lethal_oneshot_warning: true,
+          delta_xp_per_hr: 0,
+          delta_net_gp_per_hr: 0,
+          delta_actions_per_hr: 0,
+          delta_death_probability: -0.15,
+          consumables_modified: false,
+          candidates_evaluated: 10,
+          warnings: ["No owned shield meets Auto-Eat DR threshold."],
+        };
+        return Promise.resolve(rec);
+      }
+      if (cmd === "cancel_sim") {
+        return Promise.resolve({ channel: args?.channel ?? "combat_lab", new_generation: 3 });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { rerender } = render(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{
+          EnemyInArea: { enemy_id: "MelvorBase:Goblin", area_id: "MelvorBase:GoblinVillage" },
+        }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(combatRequests).toHaveLength(1);
+    });
+
+    // Area fallback option uses "Default Area (Auto)", NOT "No Area Modifier"
+    const areaSelect = screen.getByLabelText(/Combat area/i);
+    expect(within(areaSelect).getByText("Default Area (Auto)")).toBeInTheDocument();
+    expect(within(areaSelect).queryByText("No Area Modifier")).not.toBeInTheDocument();
+
+    // Check "On Slayer Task" while on Enemy -> sends fighting_slayer_task: true
+    await user.click(screen.getByLabelText(/On Slayer Task/i));
+    await waitFor(() => {
+      expect(combatRequests[combatRequests.length - 1].fighting_slayer_task).toBe(true);
+    });
+
+    // Switch to Dungeon -> MUST force fighting_slayer_task: false!
+    rerender(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Dungeon: "MelvorBase:CryptDungeon" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      const last = combatRequests[combatRequests.length - 1];
+      expect("Dungeon" in last.target).toBe(true);
+      expect(last.fighting_slayer_task).toBe(false);
+    });
+
+    // Auto-Equip returning warnings + recommended_lethal_oneshot_warning renders amber warnings banner
+    await user.click(screen.getByRole("button", { name: /Auto-Equip Safe Combat/i }));
+    const warnBanner = await screen.findByTestId("auto-equip-warnings-banner");
+    expect(within(warnBanner).getByText(/No owned shield meets Auto-Eat DR threshold/i)).toBeInTheDocument();
+    expect(within(warnBanner).getByText(/still carries lethal one-shot risk/i)).toBeInTheDocument();
+
+    // "simulation cancelled" error is silently ignored (no red error alert)
+    mode = "cancel_err";
+    await user.click(screen.getByRole("button", { name: /^Simulate$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Simulate$/i })).toBeEnabled();
+    });
+    expect(screen.queryByText(/simulation cancelled/i)).not.toBeInTheDocument();
+
+    // Start a hanging run, then clear selectedTarget to null -> cancels combat_lab & resets isRunning
+    mode = "hang";
+    rerender(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Enemy: "MelvorBase:Goblin" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Simulating…/i })).toBeDisabled();
+    });
+
+    rerender(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={null}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "combat_lab" });
+      expect(screen.getByRole("button", { name: /^Simulate$/i })).toBeDisabled();
+    });
+    expect(screen.queryByRole("button", { name: /Simulating…/i })).not.toBeInTheDocument();
+    // Cleanly reject dangling promise (ignored via seq mismatch)
+    pendingLab.reject?.(new Error("late failure"));
   });
 });
