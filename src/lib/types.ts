@@ -829,6 +829,30 @@ export interface AlternativePreview {
   delta: MetricDelta;
 }
 
+export interface ChainStepSummary {
+  skill_id: string;
+  target_id: string;
+  display_name: string;
+  icon: string;
+  time_share: number;
+  depth: number;
+}
+
+export interface CraftUpOption {
+  target: ChainTarget;
+  skill_id: string;
+  target_id: string;
+  display_name: string;
+  icon: string;
+  true_net_gp_per_hr: number;
+  effective_target_xp_per_hr: number;
+  delta_gp_per_hr: number;
+  is_endless: boolean;
+  sustainable_hours?: number | null;
+  chain_steps?: ChainStepSummary[];
+  is_best_stop: boolean;
+}
+
 export interface SkillRankingRow {
   target: ChainTarget;
   skill_id: string;
@@ -857,6 +881,12 @@ export interface SkillRankingRow {
   active_buffs?: ActiveBuffSummary[];
   auto_selected_badge?: string | null;
   recommended_loadout?: SkillLoadout | null;
+  chain_steps?: ChainStepSummary[];
+  craft_up_options?: CraftUpOption[];
+  is_best_stop?: boolean;
+  best_stop_label?: string | null;
+  best_stop_delta_gp_per_hr?: number | null;
+  best_stop_target?: ChainTarget | null;
   rank_score: number;
 }
 
@@ -1047,9 +1077,19 @@ export interface RankingRequest {
   preview_locked?: boolean;
   use_bank_stock?: boolean;
   optimize_owned_gear?: boolean;
+  include_craft_ups?: boolean;
 }
 
-export type UpgradeKind = "ShopPurchase" | "AstrologyNode";
+export type UpgradeKind =
+  | "ShopPurchase"
+  | "AstrologyNode"
+  | "AgilityShortcut"
+  | "AgilityTechnique"
+  | "ThievingDistraction"
+  | "ThievingHeistBonus"
+  | "MasteryGuildBonus"
+  | "Pet"
+  | "EquipmentUpgrade";
 
 export interface UpgradeRoiRequest {
   profile: PlayerProfile;

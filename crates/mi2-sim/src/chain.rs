@@ -1034,12 +1034,16 @@ fn is_leaf_farm_source(kind: &SourceKind) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn effective_loadout_for_source(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     kind: &SourceKind,
     skill_id: Option<&str>,
     override_cfg: Option<&ChainNodeOverride>,
+    allow_auto_hunting_setup: bool,
+    use_bank_for_submaterials: bool,
+    preview_locked: bool,
 ) -> SkillLoadout {
     let mut loadout = if let Some(ov) = override_cfg.and_then(|o| o.loadout.clone()) {
         ov
@@ -1054,6 +1058,116 @@ fn effective_loadout_for_source(
                 .unwrap_or_default(),
         }
     };
+
+    // For Hunting sub-nodes inside crafting chains (e.g. Hunting an animal for hides/meat and
+    // crafting it up from scratch), automatically resolve a valid player-owned/craftable trap
+    // or unlocked Trapless mode when the profile's default Hunting slot doesn't match this animal.
+    if allow_auto_hunting_setup
+        && override_cfg.and_then(|o| o.loadout.as_ref()).is_none()
+        && let SourceKind::Gathering {
+            skill_id: g_skill,
+            recipe_id: animal_id,
+        } = kind
+        && g_skill == "MelvorBase:Hunting"
+        && let Some(animal) = catalog.hunting_animals.get(animal_id)
+        && let Some(req_trap_type) = animal.trap_type.as_deref()
+    {
+        let trapless_unlocked = animal.enable_trapless
+            && (preview_locked
+                || animal.trapless_requirements.is_empty()
+                || mi2_data::requirements::evaluate_requirements(
+                    &animal.trapless_requirements,
+                    profile,
+                    catalog,
+                )
+                .is_unlocked());
+
+        let current_valid = if loadout.trapless_enabled && trapless_unlocked {
+            true
+        } else if let Some(cur_trap) = loadout.trap.as_ref().filter(|t| t.enabled)
+            && let Some(it) = catalog.items.get(&cur_trap.item_id)
+            && it
+                .capabilities
+                .hunting_trap
+                .as_ref()
+                .is_some_and(|ht| ht.trap_type == req_trap_type)
+        {
+            match cur_trap.depletion_mode {
+                DepletionMode::Infinite | DepletionMode::SelfSustain => true,
+                DepletionMode::Deplete => {
+                    use_bank_for_submaterials
+                        && cur_trap.quantity_override.unwrap_or_else(|| {
+                            profile.owned_pool.consumable_quantity(&cur_trap.item_id)
+                        }) > 0
+                }
+            }
+        } else {
+            false
+        };
+
+        if !current_valid {
+            let mut compat_traps: Vec<(&mi2_data::Item, u64)> = catalog
+                .items
+                .values()
+                .filter(|it| {
+                    it.capabilities
+                        .hunting_trap
+                        .as_ref()
+                        .is_some_and(|ht| ht.trap_type == req_trap_type)
+                })
+                .map(|it| (it, profile.owned_pool.consumable_quantity(&it.id)))
+                .collect();
+            compat_traps.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.0.sells_for.quantity.cmp(&a.0.sells_for.quantity))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+
+            let find_endless_trap = || -> Option<String> {
+                compat_traps
+                    .iter()
+                    .find(|(it, _)| {
+                        catalog
+                            .acquisition_index
+                            .sources_for_item(&it.id, profile, preview_locked)
+                            .iter()
+                            .any(|s| {
+                                (preview_locked || s.status.is_unlocked())
+                                    && !matches!(s.kind, SourceKind::UseBankStock)
+                            })
+                    })
+                    .map(|(it, _)| it.id.clone())
+            };
+
+            if !use_bank_for_submaterials {
+                if trapless_unlocked {
+                    loadout.trapless_enabled = true;
+                    loadout.trap = None;
+                } else if let Some(trap_id) = find_endless_trap() {
+                    loadout.trapless_enabled = false;
+                    loadout.trap = Some(ConsumableSlotConfig::new(
+                        trap_id,
+                        DepletionMode::SelfSustain,
+                    ));
+                }
+            } else if let Some((it, _)) = compat_traps.iter().find(|(_, qty)| *qty > 0) {
+                loadout.trapless_enabled = false;
+                loadout.trap = Some(ConsumableSlotConfig::new(
+                    it.id.clone(),
+                    DepletionMode::Deplete,
+                ));
+            } else if trapless_unlocked {
+                loadout.trapless_enabled = true;
+                loadout.trap = None;
+            } else if let Some(trap_id) = find_endless_trap() {
+                loadout.trapless_enabled = false;
+                loadout.trap = Some(ConsumableSlotConfig::new(
+                    trap_id,
+                    DepletionMode::SelfSustain,
+                ));
+            }
+        }
+    }
 
     if let Some(modes) = override_cfg.map(|o| &o.consumable_modes) {
         let apply = |slot: &mut Option<ConsumableSlotConfig>| {
@@ -2421,12 +2535,19 @@ impl<'a> DagOptimizer<'a> {
             if let Some(hit) = self.standalone_cache.get(&cache_key) {
                 hit.clone()
             } else {
+                let allow_auto_hunting = !matches!(
+                    self.req.target,
+                    ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
+                );
                 let loadout = effective_loadout_for_source(
                     self.catalog,
                     &self.req.profile,
                     &cand.kind,
                     cand.skill_id.as_deref(),
                     ov,
+                    allow_auto_hunting,
+                    self.req.use_bank_for_submaterials,
+                    self.req.preview_locked,
                 );
                 let fishing_prio = match &self.req.target {
                     ChainTarget::SkillAction(SkillActionTarget::Fishing {
@@ -4066,12 +4187,20 @@ fn expand_dag_node(
         sel
     };
 
+    let allow_auto_hunting = !is_root
+        || !matches!(
+            req.target,
+            ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
+        );
     let loadout = effective_loadout_for_source(
         catalog,
         &req.profile,
         &cand.kind,
         cand.skill_id.as_deref(),
         ov.as_ref(),
+        allow_auto_hunting,
+        req.use_bank_for_submaterials,
+        req.preview_locked,
     );
     let use_bank_first = should_use_bank_first(
         &req.mode,

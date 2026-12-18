@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
-import { afterEach } from "vitest";
+import { afterEach, beforeEach } from "vitest";
+import { clearSimCache } from "../lib/simCache";
 
 // jsdom does not implement HTMLDialogElement.prototype.showModal / close natively.
 if (typeof HTMLDialogElement !== "undefined") {
@@ -38,6 +39,21 @@ if (typeof globalThis.DOMMatrixReadOnly === "undefined") {
   } as unknown as typeof DOMMatrixReadOnly;
 }
 
+beforeEach(() => {
+  clearSimCache();
+  try {
+    window.localStorage?.removeItem("mi2.rankings.excludedMobs.v1");
+  } catch {
+    // ignore
+  }
+});
+
 afterEach(() => {
   cleanup();
+  clearSimCache();
+  try {
+    window.localStorage?.removeItem("mi2.rankings.excludedMobs.v1");
+  } catch {
+    // ignore
+  }
 });

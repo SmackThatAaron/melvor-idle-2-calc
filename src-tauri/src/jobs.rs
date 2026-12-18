@@ -63,6 +63,8 @@ pub struct RankingRequest {
     pub use_bank_stock: bool,
     #[serde(default = "default_true_opt")]
     pub optimize_owned_gear: bool,
+    #[serde(default = "default_true_opt")]
+    pub include_craft_ups: bool,
 }
 
 fn default_true_opt() -> bool {
@@ -567,6 +569,7 @@ impl JobCoordinator {
                         preview_locked: req.preview_locked,
                         use_bank_stock: req.use_bank_stock,
                         optimize_owned_gear: req.optimize_owned_gear,
+                        include_craft_ups: req.include_craft_ups,
                         dynamic_leveling: true,
                         steady_state_hours: 24.0,
                         trials: 48,
@@ -660,12 +663,25 @@ fn format_panic_payload(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+fn rewrite_icon_field(catalog: &GameCatalog, icon: &mut String) {
+    if let Some(url) = resolve_icon_url(&catalog.icon_manifest, icon) {
+        *icon = url;
+    } else if !icon.starts_with("mi2icon://") {
+        icon.clear();
+    }
+}
+
 fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRankingRow]) {
     for row in rows {
-        if let Some(url) = resolve_icon_url(&catalog.icon_manifest, &row.icon) {
-            row.icon = url;
-        } else if !row.icon.starts_with("mi2icon://") {
-            row.icon.clear();
+        rewrite_icon_field(catalog, &mut row.icon);
+        for step in &mut row.chain_steps {
+            rewrite_icon_field(catalog, &mut step.icon);
+        }
+        for opt in &mut row.craft_up_options {
+            rewrite_icon_field(catalog, &mut opt.icon);
+            for step in &mut opt.chain_steps {
+                rewrite_icon_field(catalog, &mut step.icon);
+            }
         }
     }
 }

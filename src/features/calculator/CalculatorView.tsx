@@ -28,6 +28,12 @@ import {
   startChainSim,
 } from "../../lib/ipc";
 import {
+  buildChainCacheKey,
+  formatCacheAge,
+  getCachedChainReport,
+  setCachedChainReport,
+} from "../../lib/simCache";
+import {
   loadWidgetLayout,
   saveWidgetLayout,
   type CalcWidgetId,
@@ -239,6 +245,7 @@ export function CalculatorView({
   const [listenersReady, setListenersReady] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [localProgress, setLocalProgress] = useState<SimProgressState | null>(null);
+  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
 
   const report =
     reportBundle && reportBundle.targetKey === currentTargetKey ? reportBundle.report : null;
@@ -276,7 +283,9 @@ export function CalculatorView({
   const maxRetiredJobIdRef = useRef(0);
   const pendingLaunchRef = useRef(false);
   const inFlightLaunchRef = useRef(false);
-  const queuedReqRef = useRef<ChainRequest | null>(null);
+  const queuedReqRef = useRef<{ req: ChainRequest; forceRefresh: boolean } | null>(null);
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
   const cancelOrUnmountSeqRef = useRef(0);
   const isRunningRef = useRef(false);
   const eventBufferRef = useRef<Map<number, BufferedSimEvent[]>>(new Map());
@@ -334,12 +343,17 @@ export function CalculatorView({
       }
       if (ev.kind === "complete") {
         isRunningRef.current = false;
+        if (request) {
+          const cacheKey = buildChainCacheKey(request, catalogRef.current);
+          setCachedChainReport(cacheKey, request.profile.id, ev.payload.report);
+        }
         setReportBundle({
           targetKey,
           request,
           report: ev.payload.report,
           isStage1Preview: false,
         });
+        setCachedFromAtMs(null);
         setIsRunning(false);
         setSimErrorBundle(null);
         setLocalProgress(null);
@@ -487,17 +501,40 @@ export function CalculatorView({
   }, []);
 
   const launchChainSim = useCallback(
-    async (req: ChainRequest) => {
+    async (req: ChainRequest, opts?: { forceRefresh?: boolean }) => {
       const reqTargetKey = chainTargetKey(req.target);
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      if (!forceRefresh) {
+        const cacheKey = buildChainCacheKey(req, catalogRef.current);
+        const hit = getCachedChainReport(cacheKey);
+        if (hit) {
+          const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
+          stopLocalSimState();
+          setReportBundle({
+            targetKey: reqTargetKey,
+            request: req,
+            report: hit.value,
+            isStage1Preview: false,
+          });
+          setCachedFromAtMs(hit.savedAtMs);
+          setSimErrorBundle(null);
+          if (wasRunning) {
+            void cancelSim("chain").catch(() => {});
+          }
+          return;
+        }
+      }
+
       // Serialize overlapping startChainSim IPC invokes through a single-slot queue
       // so rapid edits never acquire backend begin_next_token() out-of-order.
       if (inFlightLaunchRef.current) {
         launchSeqRef.current += 1;
-        queuedReqRef.current = req;
+        queuedReqRef.current = { req, forceRefresh };
         activeLaunchTargetKeyRef.current = reqTargetKey;
         activeLaunchReqRef.current = req;
         isRunningRef.current = true;
         setIsRunning(true);
+        setCachedFromAtMs(null);
         setSimErrorBundle(null);
         setLocalProgress(null);
         onSimProgressChangeRef.current?.(null);
@@ -522,6 +559,7 @@ export function CalculatorView({
       eventBufferRef.current.clear();
       isRunningRef.current = true;
       setIsRunning(true);
+      setCachedFromAtMs(null);
       setSimErrorBundle(null);
       setLocalProgress(null);
       onSimProgressChangeRef.current?.(null);
@@ -535,7 +573,7 @@ export function CalculatorView({
           eventBufferRef.current.clear();
           const queued = queuedReqRef.current;
           queuedReqRef.current = null;
-          void launchChainSim(queued);
+          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh });
           return;
         }
 
@@ -585,7 +623,7 @@ export function CalculatorView({
         if (isMountedRef.current && queuedReqRef.current !== null) {
           const queued = queuedReqRef.current;
           queuedReqRef.current = null;
-          void launchChainSim(queued);
+          void launchChainSim(queued.req, { forceRefresh: queued.forceRefresh });
           return;
         }
         const cancelledOrUnmounted =
@@ -606,7 +644,7 @@ export function CalculatorView({
         });
       }
     },
-    [applySimEvent],
+    [applySimEvent, stopLocalSimState],
   );
 
   const catalogMd5 = catalog?.fingerprint?.melvor_base_md5 ?? null;
@@ -617,6 +655,7 @@ export function CalculatorView({
     if (!chainRequest) {
       const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
       stopLocalSimState();
+      setCachedFromAtMs(null);
       if (wasRunning) {
         onSimCancelledRef.current?.();
         void cancelSim("chain").catch(() => {});
@@ -1335,7 +1374,9 @@ export function CalculatorView({
         objective={objective}
         onChangeObjective={handleChangeObjective}
         onRunNow={() => {
-          if (listenersReady && chainRequest) void launchChainSim(chainRequest);
+          if (listenersReady && chainRequest) {
+            void launchChainSim(chainRequest, { forceRefresh: true });
+          }
         }}
         onFindBestForSkill={
           onOpenRankingsForSkill
@@ -1540,6 +1581,32 @@ export function CalculatorView({
                 .join(" · ")}
             </span>
           )}
+        </div>
+      )}
+
+      {/* Cached Result Indicator Banner */}
+      {!isRunning && cachedFromAtMs !== null && reportMatchesRequest && chainRequest && (
+        <div
+          data-testid="calculator-cache-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 text-xs text-emerald-200 tabular-nums"
+        >
+          <span>
+            Loaded from cache ·{" "}
+            <strong className="font-semibold">{formatCacheAge(cachedFromAtMs)}</strong> (auto-refreshes
+            when stats, gear, bank, or game data change)
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (listenersReady) {
+                void launchChainSim(chainRequest, { forceRefresh: true });
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/60 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-100 transition hover:bg-emerald-500/20"
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+            Recalculate
+          </button>
         </div>
       )}
 

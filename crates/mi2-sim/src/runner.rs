@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mi2_data::GameCatalog;
 use mi2_data::acquisition::SourceKind;
 use mi2_data::profile::{
-    AfkSchedule, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+    AfkSchedule, AgilityTechniqueProgress, DepletionMode, PlayerProfile, SkillLoadout,
+    TimeWeatherConfig,
 };
 use mi2_data::requirements::{
     Requirement, RequirementLookup, RequirementStatus, UnmetRequirement, evaluate_requirements,
@@ -192,6 +193,40 @@ pub struct AlternativePreview {
     pub delta: MetricDelta,
 }
 
+/// One active/passive stage inside a multi-step supply chain (ordered raw → final).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainStepSummary {
+    pub skill_id: String,
+    pub target_id: String,
+    pub display_name: String,
+    pub icon: String,
+    /// Fraction of total chain hours spent in this step (`0.0..=1.0`).
+    pub time_share: f64,
+    /// `0` = final root step, `1+` = upstream gathering/sub-crafting step.
+    pub depth: usize,
+}
+
+/// One downstream craft-up stopping point reachable from a raw or intermediate activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CraftUpOption {
+    pub target: ChainTarget,
+    pub skill_id: String,
+    pub target_id: String,
+    pub display_name: String,
+    pub icon: String,
+    pub true_net_gp_per_hr: f64,
+    pub effective_target_xp_per_hr: f64,
+    /// `option.true_net_gp_per_hr - source_row.true_net_gp_per_hr`.
+    pub delta_gp_per_hr: f64,
+    pub is_endless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sustainable_hours: Option<f64>,
+    #[serde(default)]
+    pub chain_steps: Vec<ChainStepSummary>,
+    /// `true` if this option is the single highest-scoring stopping point across the whole chain.
+    pub is_best_stop: bool,
+}
+
 /// Single sortable row produced by [`SimRunner::rank_skill_methods`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillRankingRow {
@@ -240,6 +275,26 @@ pub struct SkillRankingRow {
     /// Optional loadout used when auto-resolving a compatible owned Hunting trap or unlocked Trapless setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_loadout: Option<SkillLoadout>,
+    /// Ordered pipeline steps (`raw gathering → intermediate → final craft`), including exact
+    /// crafting & sub-material gathering time shares.
+    #[serde(default)]
+    pub chain_steps: Vec<ChainStepSummary>,
+    /// Downstream craft-up targets actively consuming this activity's outputs/drops, ordered by
+    /// rank score (highest first) so the player can compare `Sell Raw` vs every craft-up stage.
+    #[serde(default)]
+    pub craft_up_options: Vec<CraftUpOption>,
+    /// `true` when stopping at this stage beats crafting any further along its material chain.
+    #[serde(default)]
+    pub is_best_stop: bool,
+    /// When a downstream craft-up beats stopping here, names the optimal stopping target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_stop_label: Option<String>,
+    /// When a downstream craft-up beats stopping here, gives its `+GP/hr` improvement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_stop_delta_gp_per_hr: Option<f64>,
+    /// When a downstream craft-up beats stopping here, holds its `ChainTarget` for 1-click jump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_stop_target: Option<ChainTarget>,
     pub rank_score: f64,
 }
 
@@ -254,6 +309,7 @@ pub struct RankingSimOptions {
     pub preview_locked: bool,
     pub use_bank_stock: bool,
     pub optimize_owned_gear: bool,
+    pub include_craft_ups: bool,
     pub dynamic_leveling: bool,
     pub steady_state_hours: f64,
     pub trials: usize,
@@ -266,6 +322,7 @@ impl Default for RankingSimOptions {
             preview_locked: false,
             use_bank_stock: true,
             optimize_owned_gear: true,
+            include_craft_ups: true,
             dynamic_leveling: true,
             steady_state_hours: 24.0,
             trials: 48,
@@ -278,6 +335,13 @@ impl Default for RankingSimOptions {
 pub enum UpgradeKind {
     ShopPurchase,
     AstrologyNode,
+    AgilityShortcut,
+    AgilityTechnique,
+    ThievingDistraction,
+    ThievingHeistBonus,
+    MasteryGuildBonus,
+    Pet,
+    EquipmentUpgrade,
 }
 
 /// Request for [`SimRunner::evaluate_upgrade_roi`].
@@ -964,6 +1028,7 @@ impl SimRunner {
                 preview_locked,
                 use_bank_stock,
                 optimize_owned_gear: false,
+                include_craft_ups: false,
                 dynamic_leveling: true,
                 steady_state_hours: 24.0,
                 trials: 12,
@@ -988,8 +1053,12 @@ impl SimRunner {
             return Err(SimError::Cancelled);
         }
 
-        let candidates =
-            self.enumerate_ranking_candidates(profile, skill_id, options.preview_locked);
+        let candidates = self.enumerate_ranking_candidates(
+            profile,
+            skill_id,
+            options.preview_locked,
+            options.include_craft_ups,
+        );
         let mut all_rows: Vec<SkillRankingRow> = Vec::with_capacity(candidates.len());
         let use_schedule = options.schedule_aware || objective == ObjectiveMetric::BestAfkSchedule;
         let eval_schedule = if profile.afk_schedule.is_continuous() {
@@ -1045,6 +1114,8 @@ impl SimRunner {
             on_batch(batch.clone());
             all_rows.extend(batch);
         }
+
+        annotate_craft_up_chains(&mut all_rows);
 
         all_rows.sort_by(|a, b| {
             b.rank_score
@@ -1261,11 +1332,66 @@ impl SimRunner {
             cost_label: String,
             cost_gp: f64,
             affordable_now: bool,
+            craft_item_id: Option<String>,
             upgraded_profile: PlayerProfile,
         }
 
         let mut candidates: Vec<RoiCandidate> = Vec::new();
         let lookup = RequirementLookup::from_catalog(&self.catalog);
+        let mut seen_shop_ids: BTreeSet<String> = BTreeSet::new();
+        let mut seen_upgrade_ids: BTreeSet<String> = BTreeSet::new();
+
+        // Helper to evaluate CostBundle into (cost_gp, cost_label, affordable_now)
+        let eval_cost_bundle = |costs: &mi2_data::CostBundle| -> (f64, String, bool) {
+            let mut cost_gp = 0.0;
+            let mut cost_parts: Vec<String> = Vec::new();
+            let mut affordable = true;
+            for c in &costs.currencies {
+                if c.quantity <= 0 {
+                    continue;
+                }
+                let have = req.profile.owned_pool.currency(&c.currency_id);
+                if have < c.quantity {
+                    affordable = false;
+                }
+                if is_gp_currency(&c.currency_id) {
+                    cost_gp += c.quantity as f64;
+                    cost_parts.push(format!("{} GP", format_compact_int(c.quantity)));
+                } else {
+                    let cname = self
+                        .catalog
+                        .currencies
+                        .get(&c.currency_id)
+                        .map(|cc| cc.display_name_short.as_str())
+                        .unwrap_or(&c.currency_id);
+                    cost_parts.push(format!("{} {cname}", format_compact_int(c.quantity)));
+                }
+            }
+            for it in &costs.items {
+                if it.quantity <= 0 {
+                    continue;
+                }
+                let have = req.profile.owned_pool.bank_quantity(&it.item_id) as i64;
+                if have < it.quantity {
+                    affordable = false;
+                }
+                cost_gp +=
+                    it.quantity as f64 * item_opportunity_value_gp(&self.catalog, &it.item_id);
+                let iname = self
+                    .catalog
+                    .items
+                    .get(&it.item_id)
+                    .map(|i| i.display_name.as_str())
+                    .unwrap_or(&it.item_id);
+                cost_parts.push(format!("{} {iname}", format_compact_int(it.quantity)));
+            }
+            let label = if cost_parts.is_empty() {
+                "Free".to_string()
+            } else {
+                cost_parts.join(" + ")
+            };
+            (cost_gp, label, affordable)
+        };
 
         // 1. Unlockable Shop Purchases with stat bonuses not yet maxed
         for sp in self.catalog.shop_purchases.values() {
@@ -1289,48 +1415,7 @@ impl SimRunner {
                 continue;
             }
 
-            let mut cost_gp = 0.0;
-            let mut cost_parts: Vec<String> = Vec::new();
-            let mut affordable = true;
-            for c in &sp.costs.currencies {
-                if c.quantity <= 0 {
-                    continue;
-                }
-                let have = req.profile.owned_pool.currency(&c.currency_id);
-                if have < c.quantity {
-                    affordable = false;
-                }
-                if is_gp_currency(&c.currency_id) {
-                    cost_gp += c.quantity as f64;
-                    cost_parts.push(format!("{} GP", format_compact_int(c.quantity)));
-                } else {
-                    let cname = self
-                        .catalog
-                        .currencies
-                        .get(&c.currency_id)
-                        .map(|cc| cc.display_name_short.as_str())
-                        .unwrap_or(&c.currency_id);
-                    cost_parts.push(format!("{} {cname}", format_compact_int(c.quantity)));
-                }
-            }
-            for it in &sp.costs.items {
-                if it.quantity <= 0 {
-                    continue;
-                }
-                let have = req.profile.owned_pool.bank_quantity(&it.item_id) as i64;
-                if have < it.quantity {
-                    affordable = false;
-                }
-                cost_gp +=
-                    it.quantity as f64 * item_opportunity_value_gp(&self.catalog, &it.item_id);
-                let iname = self
-                    .catalog
-                    .items
-                    .get(&it.item_id)
-                    .map(|i| i.display_name.as_str())
-                    .unwrap_or(&it.item_id);
-                cost_parts.push(format!("{} {iname}", format_compact_int(it.quantity)));
-            }
+            let (cost_gp, cost_label, affordable) = eval_cost_bundle(&sp.costs);
             if !req.include_unaffordable && !affordable {
                 continue;
             }
@@ -1342,19 +1427,18 @@ impl SimRunner {
                 continue;
             }
 
+            seen_shop_ids.insert(sp.id.clone());
+            seen_upgrade_ids.insert(sp.id.clone());
             candidates.push(RoiCandidate {
                 upgrade_id: sp.id.clone(),
                 display_name: sp.display_name.clone(),
                 icon: sp.icon.clone(),
                 kind: UpgradeKind::ShopPurchase,
                 constellation_name: None,
-                cost_label: if cost_parts.is_empty() {
-                    "Free".to_string()
-                } else {
-                    cost_parts.join(" + ")
-                },
+                cost_label,
                 cost_gp,
                 affordable_now: affordable,
+                craft_item_id: None,
                 upgraded_profile: up,
             });
         }
@@ -1443,9 +1527,500 @@ impl SimRunner {
                         cost_label,
                         cost_gp: 0.0,
                         affordable_now: affordable,
+                        craft_item_id: None,
                         upgraded_profile: up,
                     });
                 }
+            }
+        }
+
+        // 3. Agility Shortcuts & Agility Techniques (for Agility courses)
+        if let ChainTarget::SkillAction(SkillActionTarget::Agility { path_id, .. }) = &req.target
+            && let Some(path) = self.catalog.agility_course_paths.get(path_id)
+        {
+            let mut seen_techs: BTreeSet<String> = BTreeSet::new();
+            for obs_id in &path.obstacles {
+                let Some(obs) = self.catalog.agility_obstacles.get(obs_id) else {
+                    continue;
+                };
+                if !req.profile.agility_shortcuts.contains(&obs.id)
+                    && let Some(sc) = &obs.shortcut_costs
+                    && evaluate_requirements_with_lookup(
+                        &obs.shortcut_requirements,
+                        &req.profile,
+                        &lookup,
+                    )
+                    .is_unlocked()
+                {
+                    let (cost_gp, cost_label, affordable) = eval_cost_bundle(sc);
+                    if req.include_unaffordable || affordable {
+                        let mut up = req.profile.clone();
+                        up.agility_shortcuts.insert(obs.id.clone());
+                        let uid = format!("shortcut:{}", obs.id);
+                        if seen_upgrade_ids.insert(uid.clone()) {
+                            candidates.push(RoiCandidate {
+                                upgrade_id: uid,
+                                display_name: format!("Shortcut: {}", obs.display_name),
+                                icon: obs.icon.clone(),
+                                kind: UpgradeKind::AgilityShortcut,
+                                constellation_name: None,
+                                cost_label: format!("Agility Shortcut · {cost_label}"),
+                                cost_gp,
+                                affordable_now: affordable,
+                                craft_item_id: None,
+                                upgraded_profile: up,
+                            });
+                        }
+                    }
+                }
+                if let Some(tech_id) = obs.technique.as_deref()
+                    && seen_techs.insert(tech_id.to_string())
+                    && let Some(tech) = self.catalog.agility_techniques.get(tech_id)
+                    && evaluate_requirements_with_lookup(
+                        &tech.unlock_requirements,
+                        &req.profile,
+                        &lookup,
+                    )
+                    .is_unlocked()
+                {
+                    let cur_lv = req.profile.agility_technique_level(&tech.id);
+                    let target_lv = (obs.difficulty.ceil().max(1.0) as u32).min(tech.level_cap);
+                    if target_lv > cur_lv && req.include_unaffordable {
+                        let mut up = req.profile.clone();
+                        up.agility_techniques.insert(
+                            tech.id.clone(),
+                            AgilityTechniqueProgress {
+                                level: target_lv,
+                                xp: 0.0,
+                            },
+                        );
+                        let uid = format!("agility_tech:{}", tech.id);
+                        if seen_upgrade_ids.insert(uid.clone()) {
+                            candidates.push(RoiCandidate {
+                                upgrade_id: uid,
+                                display_name: format!("{} Lv.{target_lv}", tech.display_name),
+                                icon: tech.icon.clone(),
+                                kind: UpgradeKind::AgilityTechnique,
+                                constellation_name: None,
+                                cost_label: format!(
+                                    "Agility Technique (Lv.{cur_lv} → Lv.{target_lv})"
+                                ),
+                                cost_gp: 0.0,
+                                affordable_now: false,
+                                craft_item_id: None,
+                                upgraded_profile: up,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Thieving Distractions & Thieving Heist Bonuses
+        if root_skill.as_deref() == Some("MelvorBase:Thieving") {
+            let mut seen_dist: BTreeSet<String> = BTreeSet::new();
+            for loc in self.catalog.thieving_locations.values() {
+                for dist_id in &loc.available_distractions {
+                    if !seen_dist.insert(dist_id.clone()) {
+                        continue;
+                    }
+                    let Some(dist) = self.catalog.thieving_distractions.get(dist_id) else {
+                        continue;
+                    };
+                    if let Some(sp_id) = dist.linked_shop_purchase.as_deref()
+                        && seen_shop_ids.contains(sp_id)
+                    {
+                        continue;
+                    }
+                    let already_owned = req.profile.thieving_distractions.contains(dist_id)
+                        || (dist
+                            .linked_shop_purchase
+                            .as_deref()
+                            .is_some_and(|p| req.profile.shop_purchase_count(p) > 0)
+                            && evaluate_requirements_with_lookup(
+                                &dist.requirements,
+                                &req.profile,
+                                &lookup,
+                            )
+                            .is_unlocked());
+                    if already_owned {
+                        continue;
+                    }
+                    if !evaluate_requirements_with_lookup(&dist.requirements, &req.profile, &lookup)
+                        .is_unlocked()
+                    {
+                        continue;
+                    }
+                    let (cost_gp, cost_label, affordable) = if let Some(sp_id) =
+                        dist.linked_shop_purchase.as_deref()
+                        && let Some(sp) = self.catalog.shop_purchases.get(sp_id)
+                    {
+                        let sp_reqs = self.catalog.effective_shop_purchase_requirements(sp);
+                        if !evaluate_requirements_with_lookup(&sp_reqs, &req.profile, &lookup)
+                            .is_unlocked()
+                        {
+                            continue;
+                        }
+                        let (gp, lbl, aff) = eval_cost_bundle(&sp.costs);
+                        (gp, format!("Thieving · {lbl}"), aff)
+                    } else {
+                        (0.0, format!("Thieving · {}", loc.display_name), true)
+                    };
+                    if !req.include_unaffordable && !affordable {
+                        continue;
+                    }
+                    let mut up = req.profile.clone();
+                    up.thieving_distractions.insert(dist.id.clone());
+                    if let Some(sp_id) = dist.linked_shop_purchase.as_deref() {
+                        *up.shop_purchases.entry(sp_id.to_string()).or_insert(0) += 1;
+                    }
+                    let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+                    if !stats_differ(&base_stats, &up_stats) {
+                        continue;
+                    }
+                    if seen_upgrade_ids.insert(dist.id.clone()) {
+                        candidates.push(RoiCandidate {
+                            upgrade_id: dist.id.clone(),
+                            display_name: dist.display_name.clone(),
+                            icon: loc.icon.clone(),
+                            kind: UpgradeKind::ThievingDistraction,
+                            constellation_name: None,
+                            cost_label,
+                            cost_gp,
+                            affordable_now: affordable,
+                            craft_item_id: None,
+                            upgraded_profile: up,
+                        });
+                    }
+                }
+            }
+            if let ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id }) = &req.target
+                && let Some(recipe) = self.catalog.thieving_recipes.get(recipe_id)
+            {
+                for heist_id in &recipe.heist_bonuses {
+                    let Some(heist) = self.catalog.thieving_heist_bonuses.get(heist_id) else {
+                        continue;
+                    };
+                    let already = req.profile.thieving_heist_bonuses.contains(heist_id)
+                        || (!heist.requirements.is_empty()
+                            && evaluate_requirements_with_lookup(
+                                &heist.requirements,
+                                &req.profile,
+                                &lookup,
+                            )
+                            .is_unlocked());
+                    if already || !req.include_unaffordable {
+                        continue;
+                    }
+                    let mut up = req.profile.clone();
+                    up.thieving_heist_bonuses.insert(heist.id.clone());
+                    let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+                    if !stats_differ(&base_stats, &up_stats) {
+                        continue;
+                    }
+                    if seen_upgrade_ids.insert(heist.id.clone()) {
+                        candidates.push(RoiCandidate {
+                            upgrade_id: heist.id.clone(),
+                            display_name: heist.display_name.clone(),
+                            icon: recipe.icon.clone(),
+                            kind: UpgradeKind::ThievingHeistBonus,
+                            constellation_name: None,
+                            cost_label: "Thieving Heist Unlock".to_string(),
+                            cost_gp: 0.0,
+                            affordable_now: false,
+                            craft_item_id: None,
+                            upgraded_profile: up,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Mastery Guild Bonuses not yet unlocked that boost this target
+        if req.include_unaffordable {
+            for bonus in self.catalog.mastery_guild_bonuses.values() {
+                if bonus.rewards.bonuses.is_none() {
+                    continue;
+                }
+                let already = req.profile.mastery_guild_bonuses.contains(&bonus.id)
+                    || (!bonus.requirements.is_empty()
+                        && evaluate_requirements_with_lookup(
+                            &bonus.requirements,
+                            &req.profile,
+                            &lookup,
+                        )
+                        .is_unlocked());
+                if already {
+                    continue;
+                }
+                let mut up = req.profile.clone();
+                up.mastery_guild_bonuses.insert(bonus.id.clone());
+                let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+                if !stats_differ(&base_stats, &up_stats) {
+                    continue;
+                }
+                let skill_label = bonus
+                    .skill_id
+                    .as_deref()
+                    .and_then(|sid| self.catalog.skills.get(sid))
+                    .map(|s| s.display_name.as_str())
+                    .unwrap_or("Global");
+                let icon = bonus
+                    .skill_id
+                    .as_deref()
+                    .and_then(|sid| self.catalog.skills.get(sid))
+                    .map(|s| s.icon.clone())
+                    .unwrap_or_default();
+                if seen_upgrade_ids.insert(bonus.id.clone()) {
+                    candidates.push(RoiCandidate {
+                        upgrade_id: bonus.id.clone(),
+                        display_name: bonus.display_name.clone(),
+                        icon,
+                        kind: UpgradeKind::MasteryGuildBonus,
+                        constellation_name: None,
+                        cost_label: format!("Mastery Guild · {skill_label}"),
+                        cost_gp: 0.0,
+                        affordable_now: false,
+                        craft_item_id: None,
+                        upgraded_profile: up,
+                    });
+                }
+            }
+
+            // 6. Unowned Pets whose passive bonuses boost this target
+            for pet in self.catalog.pets.values() {
+                if pet.bonuses.is_none() || req.profile.owned_pets.contains(&pet.id) {
+                    continue;
+                }
+                let mut up = req.profile.clone();
+                up.owned_pets.insert(pet.id.clone());
+                let up_stats = aggregate_stats(&self.catalog, &up, &root_loadout, &probe_ctx);
+                if !stats_differ(&base_stats, &up_stats) {
+                    continue;
+                }
+                let skill_label = pet
+                    .skill_id
+                    .as_deref()
+                    .and_then(|sid| self.catalog.skills.get(sid))
+                    .map(|s| s.display_name.as_str())
+                    .unwrap_or("Combat / Global");
+                if seen_upgrade_ids.insert(pet.id.clone()) {
+                    candidates.push(RoiCandidate {
+                        upgrade_id: pet.id.clone(),
+                        display_name: pet.display_name.clone(),
+                        icon: pet.icon.clone(),
+                        kind: UpgradeKind::Pet,
+                        constellation_name: None,
+                        cost_label: format!("Pet Drop · {skill_label}"),
+                        cost_gp: 0.0,
+                        affordable_now: false,
+                        craft_item_id: None,
+                        upgraded_profile: up,
+                    });
+                }
+            }
+        }
+
+        // 7. Unowned unlockable Equipment & Toolbelt upgrades obtainable from Thieving, Agility,
+        //    Shop, Crafting/Smithing, Combat, Quests, or Mastery Guild!
+        let loadout_slot_key = if matches!(req.target, ChainTarget::Combat(_)) {
+            "MelvorBase:Combat".to_string()
+        } else {
+            root_skill
+                .clone()
+                .unwrap_or_else(|| "MelvorBase:Combat".to_string())
+        };
+        let mut equip_candidates_added = 0usize;
+        for item in self.catalog.items.values() {
+            if equip_candidates_added >= 32 {
+                break;
+            }
+            if req.profile.owned_pool.owned_items.contains(&item.id)
+                || req.profile.owned_pool.bank_quantity(&item.id) > 0
+                || root_loadout.equipment.values().any(|id| id == &item.id)
+                || root_loadout.toolbelt.values().any(|id| id == &item.id)
+            {
+                continue;
+            }
+
+            // Build candidate upgraded loadout placing this item into its valid equipment/toolbelt slot
+            let mut up_loadout = root_loadout.clone();
+            let mut placed = false;
+            if let Some(tb) = &item.capabilities.toolbelt {
+                // Only permanent toolbelt gear (skip single-use consumables like potions/traps/bait)
+                if !tb.can_equip_quantity
+                    && tb.consumes_on.is_empty()
+                    && !tb.fits_in_slot.is_empty()
+                    && !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
+                        .contains(&tb.fits_in_slot.as_str())
+                    && evaluate_requirements_with_lookup(&tb.requirements, &req.profile, &lookup)
+                        .is_unlocked()
+                {
+                    up_loadout
+                        .toolbelt
+                        .insert(tb.fits_in_slot.clone(), item.id.clone());
+                    placed = true;
+                }
+            }
+            if !placed
+                && let Some(eq) = &item.capabilities.equipment
+                && !eq.can_equip_quantity
+                && eq.consumes_on.is_empty()
+                && !eq
+                    .occupies_slots
+                    .iter()
+                    .any(|s| mi2_data::availability::DISABLED_EQUIPMENT_SLOTS.contains(&s.as_str()))
+                && evaluate_requirements_with_lookup(&eq.requirements, &req.profile, &lookup)
+                    .is_unlocked()
+            {
+                let target_slot = self
+                    .catalog
+                    .equipment_slots
+                    .values()
+                    .find(|sd| {
+                        sd.fits_type == eq.equipment_type
+                            && !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
+                                .contains(&sd.id.as_str())
+                    })
+                    .map(|sd| sd.id.clone());
+                if let Some(slot_id) = target_slot {
+                    // Clear any conflicting slots occupied by this item or previously occupying `slot_id`
+                    let mut remove_slots: Vec<String> = Vec::new();
+                    for (existing_slot, existing_id) in &up_loadout.equipment {
+                        if *existing_slot == slot_id
+                            || eq.occupies_slots.iter().any(|occ| occ == existing_slot)
+                        {
+                            remove_slots.push(existing_slot.clone());
+                            continue;
+                        }
+                        if let Some(ex_eq) = self
+                            .catalog
+                            .items
+                            .get(existing_id)
+                            .and_then(|it| it.capabilities.equipment.as_ref())
+                            && ex_eq.occupies_slots.iter().any(|occ| occ == &slot_id)
+                        {
+                            remove_slots.push(existing_slot.clone());
+                        }
+                    }
+                    for s in remove_slots {
+                        up_loadout.equipment.remove(&s);
+                    }
+                    up_loadout.equipment.insert(slot_id, item.id.clone());
+                    placed = true;
+                }
+            }
+            if !placed {
+                continue;
+            }
+
+            // Fast stat-probe check before checking acquisition sources
+            let up_stats = aggregate_stats(&self.catalog, &req.profile, &up_loadout, &probe_ctx);
+            if !stats_differ(&base_stats, &up_stats) {
+                continue;
+            }
+
+            // Require at least one currently unlocked non-bank acquisition source!
+            let sources =
+                self.catalog
+                    .acquisition_index
+                    .sources_for_item(&item.id, &req.profile, false);
+            let unlocked_sources: Vec<_> = sources
+                .iter()
+                .filter(|s| s.status.is_unlocked() && !matches!(s.kind, SourceKind::UseBankStock))
+                .collect();
+            if unlocked_sources.is_empty() {
+                continue;
+            }
+
+            // Pick cleanest source label + cost + craft flag
+            let mut cost_gp = 0.0;
+            let mut cost_label = String::new();
+            let mut affordable = true;
+            let mut craft_item_id: Option<String> = None;
+
+            if let Some(shop_src) = unlocked_sources
+                .iter()
+                .find(|s| matches!(s.kind, SourceKind::ShopPurchase { .. }))
+                && let SourceKind::ShopPurchase { purchase_id } = &shop_src.kind
+                && let Some(sp) = self.catalog.shop_purchases.get(purchase_id)
+            {
+                let (gp, lbl, aff) = eval_cost_bundle(&sp.costs);
+                cost_gp = gp;
+                cost_label = format!("Shop Gear · {lbl}");
+                affordable = aff;
+            } else if let Some(thiev_src) = unlocked_sources.iter().find(|s| {
+                matches!(
+                    &s.kind,
+                    SourceKind::Gathering { skill_id, .. } if skill_id == "MelvorBase:Thieving"
+                )
+            }) {
+                cost_label = format!("Thieving Drop · {}", thiev_src.label);
+                affordable = true;
+            } else if let Some(agil_src) = unlocked_sources.iter().find(|s| {
+                matches!(&s.kind, SourceKind::AgilityReward { .. })
+                    || s.skill_id.as_deref() == Some("MelvorBase:Agility")
+            }) {
+                cost_label = format!("Agility Reward · {}", agil_src.label);
+                affordable = true;
+            } else if let Some(craft_src) = unlocked_sources
+                .iter()
+                .find(|s| matches!(s.kind, SourceKind::Recipe { .. }))
+            {
+                let sk_name = craft_src
+                    .skill_id
+                    .as_deref()
+                    .and_then(|sid| self.catalog.skills.get(sid))
+                    .map(|s| s.display_name.as_str())
+                    .unwrap_or("Craft");
+                cost_label = format!("{sk_name} · Craftable");
+                affordable = true;
+                craft_item_id = Some(item.id.clone());
+            } else if let Some(combat_src) = unlocked_sources.iter().find(|s| {
+                matches!(
+                    s.kind,
+                    SourceKind::CombatDrop { .. }
+                        | SourceKind::DungeonReward { .. }
+                        | SourceKind::CombatAreaReward { .. }
+                )
+            }) {
+                cost_label = format!("Combat Drop · {}", combat_src.label);
+                affordable = true;
+            } else if let Some(first_src) = unlocked_sources.first() {
+                cost_label = first_src.label.clone();
+                affordable = !matches!(
+                    first_src.kind,
+                    SourceKind::QuestReward { .. } | SourceKind::MasteryGuildReward { .. }
+                );
+            }
+
+            if !req.include_unaffordable && !affordable {
+                continue;
+            }
+
+            let mut up = req.profile.clone();
+            up.owned_pool.owned_items.insert(item.id.clone());
+            *up.owned_pool
+                .bank_quantities
+                .entry(item.id.clone())
+                .or_insert(0) += 1;
+            up.skill_loadouts
+                .insert(loadout_slot_key.clone(), up_loadout);
+            let uid = format!("equip:{}", item.id);
+            if seen_upgrade_ids.insert(uid.clone()) {
+                equip_candidates_added += 1;
+                candidates.push(RoiCandidate {
+                    upgrade_id: uid,
+                    display_name: item.display_name.clone(),
+                    icon: item.icon.clone(),
+                    kind: UpgradeKind::EquipmentUpgrade,
+                    constellation_name: None,
+                    cost_label,
+                    cost_gp,
+                    affordable_now: affordable,
+                    craft_item_id,
+                    upgraded_profile: up,
+                });
             }
         }
 
@@ -1463,19 +2038,86 @@ impl SimRunner {
                 if delta_gp <= 0.5 && delta_xp <= 0.5 {
                     return Ok(None);
                 }
-                let payback_hours = if delta_gp > 1e-6 && cand.cost_gp > 0.0 {
-                    Some(cand.cost_gp / delta_gp)
+
+                // For craftable gear upgrades, calculate exact recursive crafting + sub-material
+                // gathering time and material opportunity cost!
+                let mut final_cost_label = cand.cost_label.clone();
+                let mut final_cost_gp = cand.cost_gp;
+                let mut craft_hours = 0.0;
+                if let Some(ref item_id) = cand.craft_item_id {
+                    let mut craft_req = ChainRequest::new(
+                        req.profile.clone(),
+                        ChainTarget::Item {
+                            item_id: item_id.clone(),
+                        },
+                    );
+                    craft_req.mode = CalcMode::TargetQuantity(1);
+                    craft_req.denominator = RateDenominator::WallClockMax;
+                    craft_req.use_bank_for_submaterials = req.use_bank_stock;
+                    craft_req.stage1_trials = 4;
+                    craft_req.stage2_trials = 4;
+                    if let Ok(craft_plan) =
+                        resolve_dag_plan(&self.catalog, &craft_req, Some(&self.cache))
+                    {
+                        let mut c_samples = Vec::with_capacity(4);
+                        for t in 0..4 {
+                            c_samples.push(simulate_chain_trial(
+                                &self.catalog,
+                                &craft_req,
+                                &craft_plan,
+                                Some(&self.cache),
+                                req.seed.wrapping_add(t as u64 + 997),
+                                false,
+                            ));
+                        }
+                        let c_rep = aggregate_chain_trials(
+                            &self.catalog,
+                            &craft_req,
+                            &craft_plan,
+                            &c_samples,
+                            1,
+                        );
+                        if c_rep.denominator_hours.is_finite() && c_rep.denominator_hours > 0.0 {
+                            craft_hours = c_rep.denominator_hours;
+                            let mat_gp = (c_rep.direct_gp
+                                + c_rep.banked_gp
+                                + c_rep.gp_non_self_farmed_consumables)
+                                .max(0.0);
+                            final_cost_gp += mat_gp;
+                            let time_str = format_compact_hours(craft_hours);
+                            final_cost_label = if mat_gp > 10.0 {
+                                format!(
+                                    "{} · ~{time_str} ({} GP mats)",
+                                    cand.cost_label.replace(" · Craftable", ""),
+                                    format_compact_int(mat_gp.round() as i64)
+                                )
+                            } else {
+                                format!(
+                                    "{} · ~{time_str} to craft",
+                                    cand.cost_label.replace(" · Craftable", "")
+                                )
+                            };
+                        }
+                    }
+                }
+
+                let payback_hours = if delta_gp > 1e-6 && (final_cost_gp > 0.0 || craft_hours > 0.0)
+                {
+                    Some(craft_hours + (final_cost_gp / delta_gp))
+                } else if craft_hours > 0.0 {
+                    Some(craft_hours)
                 } else {
                     None
                 };
+
                 Ok(Some(UpgradeRoiEntry {
                     upgrade_id: cand.upgrade_id.clone(),
                     display_name: cand.display_name.clone(),
                     icon: cand.icon.clone(),
                     kind: cand.kind,
                     constellation_name: cand.constellation_name.clone(),
-                    cost_label: cand.cost_label.clone(),
-                    cost_gp: cand.cost_gp,
+                    cost_label: final_cost_label,
+                    cost_gp: final_cost_gp,
                     affordable_now: cand.affordable_now,
                     baseline_gp_per_hr: baseline.true_net_gp_per_hr,
                     upgraded_gp_per_hr: up_rep.true_net_gp_per_hr,
@@ -2091,6 +2733,7 @@ impl SimRunner {
         profile: &PlayerProfile,
         skill_filter: Option<&str>,
         preview_locked: bool,
+        include_craft_ups: bool,
     ) -> Vec<RankingCandidate> {
         let lookup = self.catalog.acquisition_index.lookup();
         let want = |sid: &str| skill_filter.is_none_or(|f| f == sid);
@@ -2416,7 +3059,270 @@ impl SimRunner {
             }
         }
 
+        if include_craft_ups && let Some(sf) = skill_filter {
+            self.append_downstream_craft_up_candidates(
+                profile,
+                sf,
+                preview_locked,
+                lookup,
+                &mut out,
+            );
+        }
+
         out
+    }
+
+    /// When filtering by a single material-producing skill (e.g. Hunting, Mining, Woodcutting,
+    /// Fishing, Combat, Farming, Ranching, Thieving), also appends unlocked downstream crafting
+    /// recipes that transitively consume items produced by that skill (up to 3 tiers deep), so the
+    /// player sees BOTH raw gathering AND everything they can actively craft it into from scratch!
+    fn append_downstream_craft_up_candidates(
+        &self,
+        profile: &PlayerProfile,
+        skill_filter: &str,
+        preview_locked: bool,
+        lookup: &RequirementLookup,
+        out: &mut Vec<RankingCandidate>,
+    ) {
+        let mut seed_items: BTreeSet<String> = BTreeSet::new();
+        let mut existing_targets: BTreeSet<String> =
+            out.iter().map(|c| c.target_id.clone()).collect();
+
+        // Collect all items produced by the already-enumerated activities of `skill_filter`.
+        for cand in out.iter() {
+            match &cand.target {
+                ChainTarget::SkillAction(st) => match st {
+                    SkillActionTarget::Woodcutting { recipe_id } => {
+                        if let Some(r) = self.catalog.woodcutting_recipes.get(recipe_id) {
+                            seed_items.insert(r.product.item_id.clone());
+                            for p in r
+                                .random_products_per_hit
+                                .iter()
+                                .chain(r.random_products_per_cut.iter())
+                            {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Mining { recipe_id } => {
+                        if let Some(r) = self.catalog.mining_recipes.get(recipe_id) {
+                            seed_items.insert(r.product.item_id.clone());
+                            for p in &r.random_products_per_hit {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                            if let Some(b) = &r.bar_item {
+                                seed_items.insert(b.clone());
+                            }
+                            if let Some(s) = &r.stone_item {
+                                seed_items.insert(s.clone());
+                            }
+                            if let Some(e) = &r.essence_item {
+                                seed_items.insert(e.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Fishing { recipe_id, .. } => {
+                        if let Some(r) = self.catalog.fishing_recipes.get(recipe_id) {
+                            for p in &r.random_products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                            for p in &r.special_products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Hunting { animal_id } => {
+                        if let Some(a) = self.catalog.hunting_animals.get(animal_id) {
+                            for p in a.products.iter().chain(a.surveying_products.iter()) {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Thieving { recipe_id } => {
+                        if let Some(r) = self.catalog.thieving_recipes.get(recipe_id) {
+                            for d in r
+                                .common_drop_table
+                                .iter()
+                                .chain(r.rare_drop_table.iter())
+                                .chain(r.completion_drop_table.iter())
+                            {
+                                seed_items.insert(d.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Artisan { recipe_id, .. } => {
+                        if let Some(r) = self.catalog.artisan_recipes.get(recipe_id) {
+                            for p in &r.products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Cooking { recipe_id } => {
+                        if let Some(r) = self.catalog.cooking_recipes.get(recipe_id) {
+                            for p in &r.products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    SkillActionTarget::Herblore { recipe_id } => {
+                        if let Some(r) = self.catalog.herblore_recipes.get(recipe_id) {
+                            for p in &r.products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                ChainTarget::Passive(pt) => match pt {
+                    PassiveTarget::Farming { recipe_id } => {
+                        if let Some(r) = self.catalog.farming_recipes.get(recipe_id) {
+                            seed_items.insert(r.product.item_id.clone());
+                        }
+                    }
+                    PassiveTarget::GrainMill { recipe_id } => {
+                        if let Some(r) = self.catalog.grain_mill_recipes.get(recipe_id) {
+                            seed_items.insert(r.product.item_id.clone());
+                        }
+                    }
+                    PassiveTarget::Ranching { animal_id, .. } => {
+                        if let Some(a) = self.catalog.ranching_animals.get(animal_id) {
+                            for p in &a.products {
+                                seed_items.insert(p.item_id.clone());
+                            }
+                        }
+                    }
+                },
+                ChainTarget::Combat(
+                    CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
+                ) => {
+                    if let Some(e) = self.catalog.enemies.get(eid) {
+                        for iid in e.drops.all_item_ids() {
+                            seed_items.insert(iid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if seed_items.is_empty() || skill_filter == "MelvorBase:Slayer" {
+            return;
+        }
+
+        let mut reachable_items = seed_items;
+        // Expand up to 3 downstream crafting tiers (e.g. Hide -> Leather -> Leather Body)
+        for _tier in 0..3 {
+            let mut newly_produced: Vec<String> = Vec::new();
+            let mut added_any = false;
+
+            for r in self.catalog.artisan_recipes.values() {
+                if existing_targets.contains(&r.id) {
+                    continue;
+                }
+                if !r
+                    .ingredients
+                    .items
+                    .iter()
+                    .any(|it| reachable_items.contains(&it.item_id))
+                {
+                    continue;
+                }
+                let reqs = self.catalog.effective_artisan_recipe_requirements(r);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
+                if preview_locked || status.is_unlocked() {
+                    existing_targets.insert(r.id.clone());
+                    for p in &r.products {
+                        newly_produced.push(p.item_id.clone());
+                    }
+                    out.push(RankingCandidate {
+                        target: ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                            skill_id: r.skill_id.clone(),
+                            recipe_id: r.id.clone(),
+                            alternative_reward_mode_id: None,
+                        }),
+                        skill_id: r.skill_id.clone(),
+                        target_id: r.id.clone(),
+                        display_name: r.display_name.clone(),
+                        icon: r.icon.clone(),
+                        requirement_status: status,
+                    });
+                    added_any = true;
+                }
+            }
+
+            for r in self.catalog.cooking_recipes.values() {
+                if existing_targets.contains(&r.id) {
+                    continue;
+                }
+                if !r
+                    .ingredients
+                    .items
+                    .iter()
+                    .any(|it| reachable_items.contains(&it.item_id))
+                {
+                    continue;
+                }
+                let reqs = self.catalog.effective_cooking_recipe_requirements(r);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
+                if preview_locked || status.is_unlocked() {
+                    existing_targets.insert(r.id.clone());
+                    for p in &r.products {
+                        newly_produced.push(p.item_id.clone());
+                    }
+                    out.push(RankingCandidate {
+                        target: ChainTarget::SkillAction(SkillActionTarget::Cooking {
+                            recipe_id: r.id.clone(),
+                        }),
+                        skill_id: "MelvorBase:Cooking".to_string(),
+                        target_id: r.id.clone(),
+                        display_name: r.display_name.clone(),
+                        icon: r.icon.clone(),
+                        requirement_status: status,
+                    });
+                    added_any = true;
+                }
+            }
+
+            for r in self.catalog.herblore_recipes.values() {
+                if existing_targets.contains(&r.id) {
+                    continue;
+                }
+                if !r
+                    .ingredients
+                    .items
+                    .iter()
+                    .any(|it| reachable_items.contains(&it.item_id))
+                {
+                    continue;
+                }
+                let reqs = self.catalog.effective_herblore_recipe_requirements(r);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
+                if preview_locked || status.is_unlocked() {
+                    existing_targets.insert(r.id.clone());
+                    for p in &r.products {
+                        newly_produced.push(p.item_id.clone());
+                    }
+                    out.push(RankingCandidate {
+                        target: ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                            recipe_id: r.id.clone(),
+                        }),
+                        skill_id: "MelvorBase:Herblore".to_string(),
+                        target_id: r.id.clone(),
+                        display_name: r.display_name.clone(),
+                        icon: r.icon.clone(),
+                        requirement_status: status,
+                    });
+                    added_any = true;
+                }
+            }
+
+            for id in newly_produced {
+                reachable_items.insert(id);
+            }
+            if !added_any {
+                break;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3014,6 +3920,19 @@ impl SimRunner {
             }
         };
 
+        let chain_steps = if unobtainable {
+            Vec::new()
+        } else {
+            extract_chain_steps(
+                &self.catalog,
+                &rep.root,
+                &cand.skill_id,
+                &cand.target_id,
+                &cand.display_name,
+                &cand.icon,
+            )
+        };
+
         Ok(SkillRankingRow {
             target,
             skill_id: cand.skill_id.clone(),
@@ -3046,6 +3965,12 @@ impl SimRunner {
             active_buffs: rep.active_buffs,
             auto_selected_badge,
             recommended_loadout: loadout_override,
+            chain_steps,
+            craft_up_options: Vec::new(),
+            is_best_stop: false,
+            best_stop_label: None,
+            best_stop_delta_gp_per_hr: None,
+            best_stop_target: None,
             rank_score,
         })
     }
@@ -3342,6 +4267,379 @@ fn format_compact_int(v: i64) -> String {
         format!("{sign}{:.1}K", a as f64 / 1_000.0)
     } else {
         format!("{v}")
+    }
+}
+
+fn format_compact_hours(hours: f64) -> String {
+    if !hours.is_finite() || hours <= 0.0 {
+        return "<1m".to_string();
+    }
+    let total_secs = (hours * 3600.0).round() as u64;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        format!("{}m", (total_secs as f64 / 60.0).round() as u64)
+    } else {
+        format!("{hours:.1}h")
+    }
+}
+
+fn source_kind_activity_identity(
+    catalog: &GameCatalog,
+    kind: &SourceKind,
+) -> Option<(String, String, String, String)> {
+    match kind {
+        SourceKind::Gathering {
+            skill_id,
+            recipe_id,
+        } => {
+            let (name, icon) = match skill_id.as_str() {
+                "MelvorBase:Woodcutting" => catalog
+                    .woodcutting_recipes
+                    .get(recipe_id)
+                    .map(|r| (r.display_name.clone(), r.icon.clone())),
+                "MelvorBase:Mining" => catalog
+                    .mining_recipes
+                    .get(recipe_id)
+                    .map(|r| (r.display_name.clone(), r.icon.clone())),
+                "MelvorBase:Fishing" => catalog
+                    .fishing_recipes
+                    .get(recipe_id)
+                    .map(|r| (r.display_name.clone(), r.icon.clone())),
+                "MelvorBase:Hunting" => catalog
+                    .hunting_animals
+                    .get(recipe_id)
+                    .map(|a| (a.display_name.clone(), a.icon.clone())),
+                "MelvorBase:Thieving" => catalog
+                    .thieving_recipes
+                    .get(recipe_id)
+                    .map(|r| (r.display_name.clone(), r.icon.clone())),
+                "MelvorBase:Astrology" => catalog
+                    .astrology_constellations
+                    .get(recipe_id)
+                    .map(|c| (c.display_name.clone(), c.icon.clone())),
+                "MelvorBase:Agility" => catalog
+                    .agility_courses
+                    .get(recipe_id)
+                    .map(|c| (c.display_name.clone(), c.icon.clone())),
+                _ => None,
+            }
+            .unwrap_or_else(|| (recipe_id.clone(), String::new()));
+            Some((skill_id.clone(), recipe_id.clone(), name, icon))
+        }
+        SourceKind::Recipe {
+            skill_id,
+            recipe_id,
+        } => {
+            let (name, icon) = catalog
+                .artisan_recipes
+                .get(recipe_id)
+                .map(|r| (r.display_name.clone(), r.icon.clone()))
+                .or_else(|| {
+                    catalog
+                        .cooking_recipes
+                        .get(recipe_id)
+                        .map(|r| (r.display_name.clone(), r.icon.clone()))
+                })
+                .or_else(|| {
+                    catalog
+                        .herblore_recipes
+                        .get(recipe_id)
+                        .map(|r| (r.display_name.clone(), r.icon.clone()))
+                })
+                .or_else(|| {
+                    catalog
+                        .firemaking_recipes
+                        .get(recipe_id)
+                        .map(|r| (r.display_name.clone(), r.icon.clone()))
+                })
+                .unwrap_or_else(|| (recipe_id.clone(), String::new()));
+            Some((skill_id.clone(), recipe_id.clone(), name, icon))
+        }
+        SourceKind::Passive {
+            skill_id,
+            recipe_id,
+        } => {
+            let (name, icon) = catalog
+                .farming_recipes
+                .get(recipe_id)
+                .map(|r| (r.display_name.clone(), r.icon.clone()))
+                .or_else(|| {
+                    catalog
+                        .grain_mill_recipes
+                        .get(recipe_id)
+                        .map(|r| (r.display_name.clone(), r.icon.clone()))
+                })
+                .or_else(|| {
+                    catalog
+                        .ranching_animals
+                        .get(recipe_id)
+                        .map(|a| (a.display_name.clone(), a.icon.clone()))
+                })
+                .unwrap_or_else(|| (recipe_id.clone(), String::new()));
+            Some((skill_id.clone(), recipe_id.clone(), name, icon))
+        }
+        SourceKind::CombatDrop { enemy_id, .. } => {
+            let (name, icon) = catalog
+                .enemies
+                .get(enemy_id)
+                .map(|e| (e.display_name.clone(), e.icon.clone()))
+                .unwrap_or_else(|| (enemy_id.clone(), String::new()));
+            Some((
+                "MelvorBase:Combat".to_string(),
+                enemy_id.clone(),
+                name,
+                icon,
+            ))
+        }
+        SourceKind::DungeonReward { dungeon_id } => {
+            let (name, icon) = catalog
+                .dungeons
+                .get(dungeon_id)
+                .map(|d| (d.display_name.clone(), d.icon.clone()))
+                .unwrap_or_else(|| (dungeon_id.clone(), String::new()));
+            Some((
+                "MelvorBase:Combat".to_string(),
+                dungeon_id.clone(),
+                name,
+                icon,
+            ))
+        }
+        SourceKind::AgilityReward { course_id, .. } => {
+            let (name, icon) = catalog
+                .agility_courses
+                .get(course_id)
+                .map(|c| (c.display_name.clone(), c.icon.clone()))
+                .unwrap_or_else(|| (course_id.clone(), String::new()));
+            Some((
+                "MelvorBase:Agility".to_string(),
+                course_id.clone(),
+                name,
+                icon,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn extract_chain_steps(
+    catalog: &GameCatalog,
+    root: &NodeReport,
+    root_skill_id: &str,
+    root_target_id: &str,
+    root_display_name: &str,
+    root_icon: &str,
+) -> Vec<ChainStepSummary> {
+    struct StepAccum {
+        skill_id: String,
+        target_id: String,
+        display_name: String,
+        icon: String,
+        hours: f64,
+        max_depth: usize,
+    }
+
+    fn walk(
+        catalog: &GameCatalog,
+        node: &NodeReport,
+        depth: usize,
+        root_meta: (&str, &str, &str, &str),
+        acc: &mut BTreeMap<(String, String), StepAccum>,
+    ) {
+        let step_hours = node.active_hours.max(node.passive_wall_hours).max(0.0);
+        if depth == 0 {
+            let key = (root_meta.0.to_string(), root_meta.1.to_string());
+            let entry = acc.entry(key).or_insert_with(|| StepAccum {
+                skill_id: root_meta.0.to_string(),
+                target_id: root_meta.1.to_string(),
+                display_name: root_meta.2.to_string(),
+                icon: root_meta.3.to_string(),
+                hours: 0.0,
+                max_depth: 0,
+            });
+            entry.hours += step_hours;
+        } else if (step_hours > 1e-9 || node.actions_completed > 1e-9)
+            && let Some((sid, tid, name, icon)) =
+                source_kind_activity_identity(catalog, &node.source_kind)
+        {
+            let key = (sid.clone(), tid.clone());
+            let entry = acc.entry(key).or_insert_with(|| StepAccum {
+                skill_id: sid,
+                target_id: tid,
+                display_name: name,
+                icon,
+                hours: 0.0,
+                max_depth: depth,
+            });
+            entry.hours += step_hours;
+            entry.max_depth = entry.max_depth.max(depth);
+        }
+        for child in &node.children {
+            walk(catalog, child, depth + 1, root_meta, acc);
+        }
+    }
+
+    let mut acc: BTreeMap<(String, String), StepAccum> = BTreeMap::new();
+    walk(
+        catalog,
+        root,
+        0,
+        (root_skill_id, root_target_id, root_display_name, root_icon),
+        &mut acc,
+    );
+
+    let total_hours: f64 = acc.values().map(|s| s.hours).sum::<f64>().max(1e-9);
+    let mut steps: Vec<ChainStepSummary> = acc
+        .into_values()
+        .map(|s| ChainStepSummary {
+            skill_id: s.skill_id,
+            target_id: s.target_id,
+            display_name: s.display_name,
+            icon: s.icon,
+            time_share: (s.hours / total_hours).clamp(0.0, 1.0),
+            depth: s.max_depth,
+        })
+        .collect();
+
+    // Order raw gathering (deepest) -> intermediate -> final craft (depth 0)
+    steps.sort_by(|a, b| {
+        b.depth
+            .cmp(&a.depth)
+            .then_with(|| b.time_share.total_cmp(&a.time_share))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    steps
+}
+
+/// Fast O(N) post-pass linking every raw or intermediate activity row `A` to all evaluated
+/// downstream craft-up rows `B` whose resolved supply chain (`B.chain_steps`) actively uses `A`,
+/// and annotating each row with its optimal stopping point (`is_best_stop` vs `best_stop_*`).
+fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
+    if rows.len() < 2 {
+        return;
+    }
+
+    // Map upstream `(skill_id, target_id)` -> indices of downstream rows that actively use it
+    let mut downstream_by_step: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.chain_steps.len() <= 1 || row.rank_score <= -1e11 {
+            continue;
+        }
+        for step in &row.chain_steps {
+            if step.depth == 0 {
+                continue;
+            }
+            if step.skill_id == row.skill_id && step.target_id == row.target_id {
+                continue;
+            }
+            downstream_by_step
+                .entry((step.skill_id.clone(), step.target_id.clone()))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    // Snapshot lightweight metadata to build `CraftUpOption`s without aliasing borrows
+    struct RowSnap {
+        target: ChainTarget,
+        skill_id: String,
+        target_id: String,
+        display_name: String,
+        icon: String,
+        true_net_gp_per_hr: f64,
+        effective_target_xp_per_hr: f64,
+        is_endless: bool,
+        sustainable_hours: Option<f64>,
+        chain_steps: Vec<ChainStepSummary>,
+        rank_score: f64,
+    }
+    let snaps: Vec<RowSnap> = rows
+        .iter()
+        .map(|r| RowSnap {
+            target: r.target.clone(),
+            skill_id: r.skill_id.clone(),
+            target_id: r.target_id.clone(),
+            display_name: r.display_name.clone(),
+            icon: r.icon.clone(),
+            true_net_gp_per_hr: r.true_net_gp_per_hr,
+            effective_target_xp_per_hr: r.effective_target_xp_per_hr,
+            is_endless: r.is_endless,
+            sustainable_hours: r.sustainable_hours,
+            chain_steps: r.chain_steps.clone(),
+            rank_score: r.rank_score,
+        })
+        .collect();
+
+    for (idx, row) in rows.iter_mut().enumerate() {
+        let key = (row.skill_id.clone(), row.target_id.clone());
+        let Some(down_indices) = downstream_by_step.get(&key) else {
+            // If this row is itself a multi-step craft-up with no further downstream craft-ups,
+            // it is a terminal craft-up stopping point.
+            if row.chain_steps.len() > 1 && row.rank_score > -1e11 {
+                row.is_best_stop = true;
+            }
+            continue;
+        };
+
+        let mut unique_down: Vec<usize> = down_indices.clone();
+        unique_down.sort_unstable();
+        unique_down.dedup();
+        unique_down.retain(|&di| di != idx);
+        if unique_down.is_empty() {
+            continue;
+        }
+
+        unique_down.sort_by(|&a, &b| {
+            snaps[b]
+                .rank_score
+                .total_cmp(&snaps[a].rank_score)
+                .then_with(|| {
+                    snaps[b]
+                        .true_net_gp_per_hr
+                        .total_cmp(&snaps[a].true_net_gp_per_hr)
+                })
+                .then_with(|| snaps[a].display_name.cmp(&snaps[b].display_name))
+        });
+
+        let best_down_idx = unique_down[0];
+        let best_down = &snaps[best_down_idx];
+        let downstream_beats_here = best_down.rank_score > row.rank_score + 0.5;
+
+        if downstream_beats_here {
+            row.is_best_stop = false;
+            row.best_stop_label = Some(best_down.display_name.clone());
+            row.best_stop_delta_gp_per_hr =
+                Some(best_down.true_net_gp_per_hr - row.true_net_gp_per_hr);
+            row.best_stop_target = Some(best_down.target.clone());
+        } else {
+            row.is_best_stop = true;
+            row.best_stop_label = None;
+            row.best_stop_delta_gp_per_hr = None;
+            row.best_stop_target = None;
+        }
+
+        row.craft_up_options = unique_down
+            .into_iter()
+            .take(8)
+            .enumerate()
+            .map(|(rank_i, di)| {
+                let s = &snaps[di];
+                CraftUpOption {
+                    target: s.target.clone(),
+                    skill_id: s.skill_id.clone(),
+                    target_id: s.target_id.clone(),
+                    display_name: s.display_name.clone(),
+                    icon: s.icon.clone(),
+                    true_net_gp_per_hr: s.true_net_gp_per_hr,
+                    effective_target_xp_per_hr: s.effective_target_xp_per_hr,
+                    delta_gp_per_hr: s.true_net_gp_per_hr - row.true_net_gp_per_hr,
+                    is_endless: s.is_endless,
+                    sustainable_hours: s.sustainable_hours,
+                    chain_steps: s.chain_steps.clone(),
+                    is_best_stop: downstream_beats_here && rank_i == 0,
+                }
+            })
+            .collect();
     }
 }
 

@@ -9828,3 +9828,108 @@ fn test_wave2_deep_mc_best_owned_sacrificial_anvil_and_upgrade_roi() {
         );
     }
 }
+
+#[test]
+fn live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi() {
+    let Some(catalog) = load_live_catalog() else {
+        eprintln!(
+            "skipping live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi (Steam install not found)"
+        );
+        return;
+    };
+    let mut profile = PlayerProfile::default();
+    for sk in catalog.skills.keys() {
+        profile.set_skill_level(sk, 80);
+    }
+    // Clear any Hunting trap in default loadout so we prove sub-node Hunting auto-resolution works!
+    profile.skill_loadouts.remove("MelvorBase:Hunting");
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // 1. Hunting rankings under No Bank with include_craft_ups = true must include BOTH raw
+    //    Hunting animals AND downstream unlocked craft-up recipes (Cooking/Crafting/etc.), with
+    //    multi-step `chain_steps` (accounting for gathering + crafting time) and `craft_up_options`!
+    let rows = runner
+        .rank_skill_methods_with_config(
+            &profile,
+            Some("MelvorBase:Hunting"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                use_bank_stock: false,
+                optimize_owned_gear: false,
+                include_craft_ups: true,
+                trials: 8,
+                steady_state_hours: 4.0,
+                ..mi2_sim::runner::RankingSimOptions::default()
+            },
+            &token,
+            |_| {},
+        )
+        .expect("Hunting + craft-up rankings succeed");
+
+    let raw_hunting_count = rows
+        .iter()
+        .filter(|r| r.skill_id == "MelvorBase:Hunting")
+        .count();
+    let craft_up_count = rows
+        .iter()
+        .filter(|r| r.skill_id != "MelvorBase:Hunting" && r.chain_steps.len() > 1)
+        .count();
+    let annotated_raw_count = rows
+        .iter()
+        .filter(|r| !r.craft_up_options.is_empty())
+        .count();
+
+    assert!(
+        raw_hunting_count > 0,
+        "expected unlocked Hunting animals in Hunting rankings"
+    );
+    assert!(
+        craft_up_count > 0,
+        "expected downstream multi-step craft-up chains from Hunting drops under No Bank"
+    );
+    assert!(
+        annotated_raw_count > 0,
+        "expected raw Hunting rows to be annotated with craft_up_options stopping points"
+    );
+    for row in rows.iter().filter(|r| r.chain_steps.len() > 1) {
+        let share_sum: f64 = row.chain_steps.iter().map(|s| s.time_share).sum();
+        assert!(
+            (share_sum - 1.0).abs() < 0.05,
+            "chain_steps time_share should sum to ~1.0 (got {share_sum}) for {}",
+            row.display_name
+        );
+    }
+
+    // 2. Expanded Upgrade ROI on a Thieving or Agility activity must evaluate non-Shop/Astrology
+    //    upgrades (Agility Shortcuts/Techniques, Thieving Distractions/Heists, Gear, Mastery, Pets)!
+    if let Some(course) = catalog
+        .agility_courses
+        .values()
+        .find(|c| !c.paths.is_empty())
+    {
+        let agil_target = ChainTarget::SkillAction(SkillActionTarget::Agility {
+            course_id: course.id.clone(),
+            path_id: course.paths[0].clone(),
+        });
+        let roi = runner
+            .evaluate_upgrade_roi(
+                &mi2_sim::runner::UpgradeRoiRequest {
+                    profile: profile.clone(),
+                    target: agil_target,
+                    objective: ObjectiveMetric::TrueNetGpPerHr,
+                    use_bank_stock: false,
+                    include_unaffordable: true,
+                    max_results: 20,
+                    seed: 0x51A7_E571,
+                },
+                &token,
+            )
+            .expect("Agility expanded ROI succeeds");
+        assert!(
+            roi.candidates_evaluated > 0,
+            "expected expanded ROI candidates for Agility"
+        );
+    }
+}

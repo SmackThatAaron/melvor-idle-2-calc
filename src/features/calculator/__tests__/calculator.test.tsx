@@ -2060,10 +2060,13 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     ).toBeUndefined();
 
     // Toggle Tin Ore back to Sell -> BOTH Copper Ore and Tin Ore immediately revert to Sell
+    // and reverting to the previously simulated state hits the local simulation cache cleanly.
     await user.click(within(tinRow).getByRole("button", { name: /Byproducts: Keep/i }));
     expect(within(copperRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
     expect(within(tinRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
 
+    const cacheBanner = await screen.findByTestId("calculator-cache-banner");
+    await user.click(within(cacheBanner).getByRole("button", { name: /Recalculate/i }));
     await waitFor(() => {
       expect(chainRequests.length).toBe(3);
     });
@@ -2510,13 +2513,15 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       ).toBe("bank:MelvorBase:CopperOre");
     });
 
-    // Reopen and click Reset to Auto -> clears source_id override
+    // Reopen and click Reset to Auto -> clears source_id override (serves cached baseline, then Recalculate verifies cleared payload)
     await user.click(trigger);
     const panel3 = await screen.findByTestId(
       "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
     );
     await user.click(within(panel3).getByRole("button", { name: /Reset to Auto/i }));
 
+    const resetCacheBanner = await screen.findByTestId("calculator-cache-banner");
+    await user.click(within(resetCacheBanner).getByRole("button", { name: /Recalculate/i }));
     await waitFor(() => {
       expect(
         chainRequests[chainRequests.length - 1].node_overrides?.[
@@ -2556,7 +2561,7 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       ).toBeUndefined();
     });
 
-    // Clicking the same Star again toggles preferred source OFF
+    // Clicking the same Star again toggles preferred source OFF (hits cached baseline; Recalculate verifies cleared preferred_sources)
     await user.click(trigger);
     const panel6 = await screen.findByTestId(
       "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
@@ -2567,6 +2572,8 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(starButtonsAfter[1]).toHaveAttribute("aria-pressed", "true");
     await user.click(starButtonsAfter[1]);
 
+    const clearedCacheBanner = await screen.findByTestId("calculator-cache-banner");
+    await user.click(within(clearedCacheBanner).getByRole("button", { name: /Recalculate/i }));
     await waitFor(() => {
       const latest = chainRequests[chainRequests.length - 1];
       expect(latest.profile.preferred_sources["MelvorBase:CopperOre"]).toBeUndefined();

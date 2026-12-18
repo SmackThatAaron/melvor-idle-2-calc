@@ -365,15 +365,38 @@ export function SkillMethodsWidget({
               </select>
             )}
 
-            {onOpenRankingsForSkill && (
-              <button
-                type="button"
-                onClick={() => onOpenRankingsForSkill(effectiveSkillId, objective)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f5d388] hover:brightness-110"
-              >
-                <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Rank All True Rates</span>
-              </button>
+            {onOpenRankingsForSkill && isCombatView ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenRankingsForSkill("MelvorBase:Combat", "EffectiveTargetXpPerHr")
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-sky-200 hover:brightness-110"
+                >
+                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Best Combat XP/hr</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenRankingsForSkill("MelvorBase:Combat", "TrueNetGpPerHr")}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f5d388] hover:brightness-110"
+                >
+                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Best Combat GP/hr</span>
+                </button>
+              </div>
+            ) : (
+              onOpenRankingsForSkill && (
+                <button
+                  type="button"
+                  onClick={() => onOpenRankingsForSkill(effectiveSkillId, objective)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f5d388] hover:brightness-110"
+                >
+                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Rank All True Rates</span>
+                </button>
+              )
             )}
           </div>
         </div>

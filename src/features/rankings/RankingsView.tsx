@@ -1,12 +1,14 @@
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   ArrowUpDown,
   Calculator,
   ChevronDown,
   ChevronRight,
   Clock,
+  EyeOff,
   Lock,
   Pin,
   RefreshCw,
@@ -14,6 +16,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Swords,
   Trophy,
   X,
   XCircle,
@@ -37,6 +40,12 @@ import {
   onRankingsError,
   startSkillRankings,
 } from "../../lib/ipc";
+import {
+  buildRankingsCacheKey,
+  formatCacheAge,
+  getCachedRankings,
+  setCachedRankings,
+} from "../../lib/simCache";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -92,6 +101,34 @@ type SortDirection = "ascending" | "descending";
 
 type MoneyGuideCategory = "All" | "Combat" | "Skilling" | "Processing" | "Gathering" | "Passive";
 type SustainabilityFilter = "All" | "Endless" | "Finite";
+type CombatSubtypeFilter = "All" | "Enemies" | "Dungeons" | "Slayer";
+
+const EXCLUDED_MOBS_STORAGE_KEY = "mi2.rankings.excludedMobs.v1";
+
+function loadExcludedMobs(): string[] {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(EXCLUDED_MOBS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveExcludedMobs(ids: string[]) {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (ids.length === 0) {
+      window.localStorage.removeItem(EXCLUDED_MOBS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(EXCLUDED_MOBS_STORAGE_KEY, JSON.stringify(ids));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const SUSTAINABILITY_FILTERS: Array<{ id: SustainabilityFilter; label: string }> = [
   { id: "All", label: "All Runs" },
@@ -350,6 +387,11 @@ export function RankingsView({
   const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
   const [useBankStock, setUseBankStock] = useState<boolean>(true);
   const [optimizeOwnedGear, setOptimizeOwnedGear] = useState<boolean>(true);
+  const [includeCraftUps, setIncludeCraftUps] = useState<boolean>(true);
+  const [safeCombatOnly, setSafeCombatOnly] = useState<boolean>(false);
+  const [combatSubtypeFilter, setCombatSubtypeFilter] = useState<CombatSubtypeFilter>("All");
+  const [combatAreaFilter, setCombatAreaFilter] = useState<string>("");
+  const [excludedMobIds, setExcludedMobIds] = useState<string[]>(() => loadExcludedMobs());
   const [showRoiDrawer, setShowRoiDrawer] = useState<boolean>(false);
   const [sustainabilityFilter, setSustainabilityFilter] = useState<SustainabilityFilter>("All");
   const [scheduleAware, setScheduleAware] = useState<boolean>(
@@ -384,6 +426,7 @@ export function RankingsView({
   const [batchesReceived, setBatchesReceived] = useState(0);
   const [rows, setRows] = useState<SkillRankingRow[]>([]);
   const [rankError, setRankError] = useState<string | null>(null);
+  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
   const [expandedRowKeys, setExpandedRowKeys] = useState<Set<string>>(() => new Set());
 
   const toggleExpandRow = useCallback((key: string) => {
@@ -393,6 +436,21 @@ export function RankingsView({
       else next.add(key);
       return next;
     });
+  }, []);
+
+  const toggleExcludeMob = useCallback((targetId: string) => {
+    setExcludedMobIds((prev) => {
+      const next = prev.includes(targetId)
+        ? prev.filter((id) => id !== targetId)
+        : [...prev, targetId];
+      saveExcludedMobs(next);
+      return next;
+    });
+  }, []);
+
+  const clearExcludedMobs = useCallback(() => {
+    setExcludedMobIds([]);
+    saveExcludedMobs([]);
   }, []);
 
   const captionId = useId();
@@ -410,6 +468,10 @@ export function RankingsView({
   const cancelOrUnmountSeqRef = useRef(0);
   const rowMapRef = useRef<Map<string, SkillRankingRow>>(new Map());
   const eventBufferRef = useRef<Map<number, BufferedRankingEvent[]>>(new Map());
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const activeCacheKeyRef = useRef<string | null>(null);
+  const activeProfileIdRef = useRef<string>(profile.id);
   const prevCancelGenRef = useRef(cancelGeneration);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
@@ -452,11 +514,16 @@ export function RankingsView({
           if (isTier1ForbiddenRow(r)) continue;
           finalMap.set(rankingRowKey(r), r);
         }
+        const finalRows = Array.from(finalMap.values());
         rowMapRef.current = finalMap;
         isScanningRef.current = false;
-        setRows(Array.from(finalMap.values()));
+        if (activeCacheKeyRef.current) {
+          setCachedRankings(activeCacheKeyRef.current, activeProfileIdRef.current, finalRows);
+        }
+        setRows(finalRows);
         setIsScanning(false);
         setRankError(null);
+        setCachedFromAtMs(null);
         onSimProgressChangeRef.current?.(null);
         return "terminal";
       }
@@ -553,6 +620,7 @@ export function RankingsView({
       preview_locked: previewLocked,
       use_bank_stock: useBankStock,
       optimize_owned_gear: optimizeOwnedGear,
+      include_craft_ups: includeCraftUps,
     }),
     [
       profile,
@@ -562,11 +630,50 @@ export function RankingsView({
       previewLocked,
       useBankStock,
       optimizeOwnedGear,
+      includeCraftUps,
     ],
   );
 
   const launchRankings = useCallback(
-    async (req: RankingRequest) => {
+    async (req: RankingRequest, opts?: { forceRefresh?: boolean }) => {
+      const cacheKey = buildRankingsCacheKey(req, catalogRef.current);
+      if (!opts?.forceRefresh) {
+        const hit = getCachedRankings(cacheKey);
+        if (hit) {
+          const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+          launchSeqRef.current += 1;
+          pendingLaunchRef.current = false;
+          eventBufferRef.current.clear();
+          if (activeJobIdRef.current !== null) {
+            maxRetiredJobIdRef.current = Math.max(
+              maxRetiredJobIdRef.current,
+              activeJobIdRef.current,
+            );
+          }
+          activeJobIdRef.current = null;
+          activeCacheKeyRef.current = cacheKey;
+          activeProfileIdRef.current = req.profile.id;
+          isScanningRef.current = false;
+          const nextMap = new Map<string, SkillRankingRow>();
+          for (const r of hit.value) {
+            if (isTier1ForbiddenRow(r)) continue;
+            nextMap.set(rankingRowKey(r), r);
+          }
+          rowMapRef.current = nextMap;
+          setRows(Array.from(nextMap.values()));
+          setIsScanning(false);
+          setWasCancelled(false);
+          setBatchesReceived(0);
+          setRankError(null);
+          setCachedFromAtMs(hit.savedAtMs);
+          onSimProgressChangeRef.current?.(null);
+          if (wasScanning) {
+            void cancelSim("rankings").catch(() => {});
+          }
+          return;
+        }
+      }
+
       const seq = ++launchSeqRef.current;
       const cancelSnapshot = cancelOrUnmountSeqRef.current;
       if (activeJobIdRef.current !== null) {
@@ -576,6 +683,8 @@ export function RankingsView({
         );
       }
       activeJobIdRef.current = null;
+      activeCacheKeyRef.current = cacheKey;
+      activeProfileIdRef.current = req.profile.id;
       pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       rowMapRef.current = new Map();
@@ -584,6 +693,7 @@ export function RankingsView({
       setWasCancelled(false);
       setBatchesReceived(0);
       setRankError(null);
+      setCachedFromAtMs(null);
       setRows([]);
       onSimProgressChangeRef.current?.(null);
 
@@ -729,6 +839,48 @@ export function RankingsView({
     [catalog?.skills],
   );
 
+  const excludedMobSet = useMemo(() => new Set(excludedMobIds), [excludedMobIds]);
+
+  const combatAreaOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const row of rows) {
+      if ("Combat" in row.target && "EnemyInArea" in row.target.Combat) {
+        const aid = row.target.Combat.EnemyInArea.area_id;
+        if (!seen.has(aid)) {
+          seen.set(aid, areaNameMap.get(aid) ?? shortEntityId(aid));
+        }
+      }
+    }
+    return Array.from(seen.entries())
+      .map(([id, label]) => ({ id, label }))
+      .sort((a, b) => TEXT_COLLATOR.compare(a.label, b.label));
+  }, [rows, areaNameMap]);
+
+  const showCombatFilterBar =
+    categoryFilter === "Combat" ||
+    normalizedSkillId === "MelvorBase:Combat" ||
+    normalizedSkillId === "MelvorBase:Slayer" ||
+    excludedMobIds.length > 0 ||
+    safeCombatOnly ||
+    combatSubtypeFilter !== "All" ||
+    combatAreaFilter !== "";
+
+  const excludedMobLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (excludedMobSet.has(r.target_id)) {
+        map.set(r.target_id, r.display_name);
+      }
+    }
+    for (const e of catalog?.enemies ?? []) {
+      if (excludedMobSet.has(e.id) && !map.has(e.id)) map.set(e.id, e.display_name);
+    }
+    for (const d of catalog?.dungeons ?? []) {
+      if (excludedMobSet.has(d.id) && !map.has(d.id)) map.set(d.id, d.display_name);
+    }
+    return excludedMobIds.map((id) => ({ id, label: map.get(id) ?? shortEntityId(id) }));
+  }, [excludedMobIds, excludedMobSet, rows, catalog?.enemies, catalog?.dungeons]);
+
   const visibleRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = rows.filter((row) => {
@@ -738,6 +890,34 @@ export function RankingsView({
       const isEndless = row.is_endless !== false;
       if (sustainabilityFilter === "Endless" && !isEndless) return false;
       if (sustainabilityFilter === "Finite" && isEndless) return false;
+
+      const rowIsCombat = isCombatRow(row);
+      if (rowIsCombat) {
+        if (excludedMobSet.has(row.target_id)) return false;
+        if (
+          safeCombatOnly &&
+          (row.lethal_oneshot_warning ||
+            !Number.isFinite(row.death_probability) ||
+            row.death_probability > 0.0001)
+        ) {
+          return false;
+        }
+        if (combatSubtypeFilter !== "All" && "Combat" in row.target) {
+          const isDungeon = "Dungeon" in row.target.Combat;
+          const isSlayer = "SlayerMaster" in row.target.Combat;
+          if (combatSubtypeFilter === "Dungeons" && !isDungeon) return false;
+          if (combatSubtypeFilter === "Slayer" && !isSlayer) return false;
+          if (combatSubtypeFilter === "Enemies" && (isDungeon || isSlayer)) return false;
+        }
+        if (combatAreaFilter) {
+          const aid =
+            "Combat" in row.target && "EnemyInArea" in row.target.Combat
+              ? row.target.Combat.EnemyInArea.area_id
+              : "";
+          if (aid !== combatAreaFilter) return false;
+        }
+      }
+
       if (!q) return true;
       const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
       const areaId =
@@ -751,12 +931,16 @@ export function RankingsView({
         (d) =>
           d.display_name.toLowerCase().includes(q) || d.item_id.toLowerCase().includes(q),
       );
+      const stepMatch = (row.chain_steps ?? []).some((s) =>
+        s.display_name.toLowerCase().includes(q),
+      );
       return (
         row.display_name.toLowerCase().includes(q) ||
         row.target_id.toLowerCase().includes(q) ||
         skillLabel.includes(q) ||
         (areaLabel !== "" && areaLabel.includes(q)) ||
-        dropMatch
+        dropMatch ||
+        stepMatch
       );
     });
 
@@ -769,6 +953,10 @@ export function RankingsView({
     searchQuery,
     categoryFilter,
     sustainabilityFilter,
+    excludedMobSet,
+    safeCombatOnly,
+    combatSubtypeFilter,
+    combatAreaFilter,
     combatSkillIds,
     previewLocked,
     skillNameMap,
@@ -917,6 +1105,88 @@ export function RankingsView({
         aria-label="Skill ranking filters and sort controls"
         className="mi2-card p-3.5"
       >
+        {/* One-Click Unified Guide Presets (Money Guide vs Combat Leveling vs Combat GP vs Skill XP) */}
+        <div
+          role="group"
+          aria-label="Quick ranking presets"
+          className="mb-2.5 flex flex-wrap items-center gap-1.5 border-b border-[var(--mi2-border)] pb-2.5"
+        >
+          <span className="mr-1 text-[10.5px] font-semibold tracking-wider text-slate-400 uppercase">
+            Quick View:
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSkillFilter("");
+              setCategoryFilter("All");
+              setBackendObjective("TrueNetGpPerHr");
+              setSortColumn("TrueNetGpPerHr");
+              setSortDirection("descending");
+            }}
+            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              selectedSkillFilter === "" && categoryFilter === "All" && sortColumn === "TrueNetGpPerHr"
+                ? "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-600"
+            }`}
+          >
+            Money Guide (GP/hr)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSkillFilter("MelvorBase:Combat");
+              setCategoryFilter("Combat");
+              setBackendObjective("EffectiveTargetXpPerHr");
+              setSortColumn("EffectiveTargetXpPerHr");
+              setSortDirection("descending");
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              normalizedSkillId === "MelvorBase:Combat" &&
+              (sortColumn === "EffectiveTargetXpPerHr" || sortColumn === "TotalXpPerHr")
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-sky-500/40"
+            }`}
+          >
+            <Swords className="h-3 w-3" aria-hidden="true" />
+            Combat Leveling (XP/hr)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSkillFilter("MelvorBase:Combat");
+              setCategoryFilter("Combat");
+              setBackendObjective("TrueNetGpPerHr");
+              setSortColumn("TrueNetGpPerHr");
+              setSortDirection("descending");
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              normalizedSkillId === "MelvorBase:Combat" && sortColumn === "TrueNetGpPerHr"
+                ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-emerald-500/40"
+            }`}
+          >
+            <Swords className="h-3 w-3" aria-hidden="true" />
+            Combat Money (GP/hr)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSkillFilter("");
+              setCategoryFilter("All");
+              setBackendObjective("EffectiveTargetXpPerHr");
+              setSortColumn("EffectiveTargetXpPerHr");
+              setSortDirection("descending");
+            }}
+            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              selectedSkillFilter === "" && sortColumn === "EffectiveTargetXpPerHr"
+                ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
+                : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-600"
+            }`}
+          >
+            All Skills XP/hr
+          </button>
+        </div>
+
         {/* OSRS Wiki Category Pills + Use Bank / Sustainability Controls */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] pb-2.5">
           <div
@@ -1035,6 +1305,22 @@ export function RankingsView({
                 </button>
               ))}
             </div>
+
+            {selectedSkillFilter !== "" && (
+              <button
+                type="button"
+                aria-pressed={includeCraftUps}
+                onClick={() => setIncludeCraftUps((v) => !v)}
+                title="Include downstream recipes you can craft from this skill's raw drops (accounting for all sub-material gathering and crafting times)"
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                  includeCraftUps
+                    ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                    : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {includeCraftUps ? "+ Craft-Up Chains" : "Raw Only"}
+              </button>
+            )}
 
             <button
               type="button"
@@ -1192,8 +1478,9 @@ export function RankingsView({
               disabled={!listenersReady}
               onClick={() => {
                 if (!listenersReady) return;
-                void launchRankings(rankingRequest);
+                void launchRankings(rankingRequest, { forceRefresh: true });
               }}
+              title="Recalculate rankings fresh (bypasses cache)"
               className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1201,6 +1488,94 @@ export function RankingsView({
             </button>
           )}
         </div>
+
+        {/* Combat Mob & Safety Filters */}
+        {showCombatFilterBar && (
+          <div
+            data-testid="combat-mob-filter-bar"
+            className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px]"
+          >
+            <span className="font-semibold text-slate-300">Combat Filters:</span>
+            <button
+              type="button"
+              aria-pressed={safeCombatOnly}
+              onClick={() => setSafeCombatOnly((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold transition ${
+                safeCombatOnly
+                  ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:border-emerald-500/40"
+              }`}
+            >
+              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+              Safe Only (0% Death)
+            </button>
+
+            <div
+              role="group"
+              aria-label="Combat target type filter"
+              className="inline-flex overflow-hidden rounded-md border border-slate-800 bg-slate-900 p-0.5"
+            >
+              {(["All", "Enemies", "Dungeons", "Slayer"] as CombatSubtypeFilter[]).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  aria-pressed={combatSubtypeFilter === st}
+                  onClick={() => setCombatSubtypeFilter(st)}
+                  className={`rounded px-2 py-0.5 font-medium transition ${
+                    combatSubtypeFilter === st
+                      ? "bg-amber-500/20 text-amber-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+
+            {combatAreaOptions.length > 0 && (
+              <select
+                aria-label="Filter by combat area"
+                value={combatAreaFilter}
+                onChange={(e) => setCombatAreaFilter(e.target.value)}
+                className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200"
+              >
+                <option value="">All Combat Areas</option>
+                {combatAreaOptions.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {excludedMobLabels.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 border-l border-slate-800 pl-2">
+                <span className="text-[10.5px] text-slate-400">
+                  Hidden ({excludedMobLabels.length}):
+                </span>
+                {excludedMobLabels.slice(0, 6).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => toggleExcludeMob(m.id)}
+                    title={`Restore ${m.label} to rankings`}
+                    className="inline-flex items-center gap-1 rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20"
+                  >
+                    <span>{m.label}</span>
+                    <X className="h-2.5 w-2.5" aria-hidden="true" />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={clearExcludedMobs}
+                  className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 hover:text-white"
+                >
+                  Restore All
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Status Summary Strip */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px] text-slate-400 tabular-nums">
@@ -1225,6 +1600,15 @@ export function RankingsView({
                 className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-200"
               >
                 Scan cancelled (partial results)
+              </span>
+            )}
+            {cachedFromAtMs !== null && !isScanning && !wasCancelled && (
+              <span
+                data-testid="rankings-cache-badge"
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
+                title="Loaded from local cache — click Re-Rank to run a fresh simulation"
+              >
+                Cached · {formatCacheAge(cachedFromAtMs)}
               </span>
             )}
             {effectiveScheduleAware && (
@@ -1457,7 +1841,13 @@ export function RankingsView({
 
                 const rowDrops = row.drops ?? [];
                 const rowBuffs = row.active_buffs ?? [];
-                const hasDetails = rowDrops.length > 0 || rowBuffs.length > 0;
+                const rowSteps = row.chain_steps ?? [];
+                const rowCraftUps = row.craft_up_options ?? [];
+                const hasDetails =
+                  rowDrops.length > 0 ||
+                  rowBuffs.length > 0 ||
+                  rowCraftUps.length > 0 ||
+                  rowSteps.length > 1;
                 const isExpanded = hasDetails && expandedRowKeys.has(rowKey);
                 const topInlineDrops = rowDrops.slice(0, 3);
                 const extraDropCount = Math.max(0, rowDrops.length - topInlineDrops.length);
@@ -1559,6 +1949,28 @@ export function RankingsView({
                                 AFK Stall
                               </span>
                             )}
+                            {row.is_best_stop && (rowCraftUps.length > 0 || rowSteps.length > 1) && (
+                              <span
+                                data-testid={`best-stop-badge-${row.target_id}`}
+                                title="Optimal stopping point in this material chain — crafting further yields less GP/hr"
+                                className="inline-flex items-center rounded border border-amber-400/55 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
+                              >
+                                ★ Best Stop{rowSteps.length <= 1 ? " · Sell Raw" : ""}
+                              </span>
+                            )}
+                            {!row.is_best_stop &&
+                              row.best_stop_label &&
+                              (row.best_stop_delta_gp_per_hr ?? 0) > 0.5 && (
+                                <span
+                                  data-testid={`craft-up-hint-${row.target_id}`}
+                                  title={`Crafting these raw drops up to ${row.best_stop_label} (including all sub-material & crafting time) earns +${formatCompact(row.best_stop_delta_gp_per_hr ?? 0)} GP/hr more`}
+                                  className="inline-flex items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200"
+                                >
+                                  <ArrowRight className="h-2.5 w-2.5" aria-hidden="true" />
+                                  Craft up: {row.best_stop_label} (+
+                                  {formatCompact(row.best_stop_delta_gp_per_hr ?? 0)} GP/hr)
+                                </span>
+                              )}
                             {row.is_endless === false ? (
                               <span
                                 title={
@@ -1593,6 +2005,31 @@ export function RankingsView({
                               </span>
                             )}
                           </div>
+                          {rowSteps.length > 1 && (
+                            <div
+                              data-testid={`chain-steps-${row.target_id}`}
+                              className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-sky-200/85"
+                              title="Full supply chain including gathering and crafting time share"
+                            >
+                              {rowSteps.map((step, sIdx) => (
+                                <span
+                                  key={`${step.skill_id}:${step.target_id}`}
+                                  className="inline-flex items-center gap-1"
+                                >
+                                  {sIdx > 0 && (
+                                    <ArrowRight className="h-2.5 w-2.5 text-slate-500" aria-hidden="true" />
+                                  )}
+                                  <span className="rounded bg-slate-900/90 px-1.5 py-0.5 text-slate-300">
+                                    {step.display_name}{" "}
+                                    <span className="mi2-mono text-slate-400">
+                                      {Math.round(step.time_share * 100)}%
+                                    </span>
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
                           {topInlineDrops.length > 0 ? (
                             <div className="mt-1 flex flex-wrap items-center gap-1">
                               {topInlineDrops.map((d) => (
@@ -1637,6 +2074,20 @@ export function RankingsView({
                           )}
                         </div>
                       </button>
+                      {isCombat && (
+                        <button
+                          type="button"
+                          aria-label={`Hide ${row.display_name} from combat rankings`}
+                          title={`Hide ${row.display_name} from Combat Rankings`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleExcludeMob(row.target_id);
+                          }}
+                          className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300"
+                        >
+                          <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                       </div>
                     </th>
 
@@ -1745,6 +2196,113 @@ export function RankingsView({
                     >
                       <td colSpan={7} className="px-5 py-3">
                         <div className="space-y-3">
+                          {rowCraftUps.length > 0 && (
+                            <div data-testid={`craft-up-ladder-${row.target_id}`}>
+                              <div className="mb-1.5 flex items-center justify-between">
+                                <span className="text-[10px] font-semibold tracking-wider text-amber-300 uppercase">
+                                  Craft-Up Chain · Best Point to Stop ({rowCraftUps.length + 1} stages,
+                                  all gathering &amp; crafting time included)
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                                {/* Stage 0: Stop Here / Sell Raw */}
+                                <div
+                                  className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                    row.is_best_stop
+                                      ? "border-amber-400/60 bg-amber-500/15 text-amber-100"
+                                      : "border-slate-800 bg-slate-900/75 text-slate-200"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1 font-semibold">
+                                      <span className="truncate">
+                                        Stop Here: {row.display_name}
+                                      </span>
+                                      {row.is_best_stop && (
+                                        <span className="shrink-0 rounded bg-amber-400/25 px-1 py-0 text-[9px] font-bold text-amber-200">
+                                          ★ Best Stop
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] text-slate-400">
+                                      Sell raw / current stage
+                                    </div>
+                                  </div>
+                                  <span className="mi2-mono shrink-0 font-semibold text-amber-300">
+                                    {formatCompact(row.true_net_gp_per_hr)} GP/hr
+                                  </span>
+                                </div>
+
+                                {rowCraftUps.map((opt) => (
+                                  <button
+                                    key={`${opt.skill_id}:${opt.target_id}`}
+                                    type="button"
+                                    onClick={() =>
+                                      onSelectTarget(opt.target, {
+                                        usesBankStock: useBankStock,
+                                        skillId: opt.skill_id,
+                                      })
+                                    }
+                                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition hover:brightness-110 ${
+                                      opt.is_best_stop
+                                        ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-100"
+                                        : "border-slate-800 bg-slate-900/80 text-slate-200 hover:border-slate-600"
+                                    }`}
+                                  >
+                                    <div className="flex min-w-0 items-center gap-2">
+                                      <GameIcon
+                                        iconUrl={
+                                          opt.icon ||
+                                          resolveIconForEntity(catalog, opt.target_id, opt.skill_id)
+                                        }
+                                        label={opt.display_name}
+                                        size={18}
+                                        decorative
+                                        className="mi2-sprite shrink-0"
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1 font-semibold">
+                                          <span className="truncate">{opt.display_name}</span>
+                                          {opt.is_best_stop && (
+                                            <span className="shrink-0 rounded bg-emerald-400/25 px-1 py-0 text-[9px] font-bold text-emerald-200">
+                                              ★ Best Stop
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="truncate text-[10px] text-slate-400">
+                                          {(opt.chain_steps ?? []).length > 1
+                                            ? (opt.chain_steps ?? [])
+                                                .map(
+                                                  (s) =>
+                                                    `${s.display_name} ${Math.round(s.time_share * 100)}%`,
+                                                )
+                                                .join(" → ")
+                                            : skillNameMap.get(opt.skill_id) ??
+                                              shortEntityId(opt.skill_id)}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    <div className="mi2-mono flex shrink-0 flex-col items-end">
+                                      <span className="font-semibold text-amber-300">
+                                        {formatCompact(opt.true_net_gp_per_hr)} GP/hr
+                                      </span>
+                                      <span
+                                        className={`text-[10px] font-semibold ${
+                                          opt.delta_gp_per_hr >= 0
+                                            ? "text-emerald-300"
+                                            : "text-rose-300"
+                                        }`}
+                                      >
+                                        {opt.delta_gp_per_hr >= 0 ? "+" : ""}
+                                        {formatCompact(opt.delta_gp_per_hr)} GP/hr
+                                      </span>
+                                    </div>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
                           {rowDrops.length > 0 && (
                             <div>
                               <div className="mb-1.5 flex items-center justify-between">

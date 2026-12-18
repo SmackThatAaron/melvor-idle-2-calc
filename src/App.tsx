@@ -32,6 +32,7 @@ import {
   saveProfile,
   syncSteamData,
 } from "./lib/ipc";
+import { clearSimCache, invalidateSimCacheForProfile } from "./lib/simCache";
 import {
   buildDefaultSkills,
   createDefaultProfile,
@@ -336,6 +337,7 @@ export function App() {
         if (!isMountedRef.current) return;
         setSyncStatus(status);
         if (status.synced) {
+          clearSimCache();
           await fetchCatalog();
           if (!isMountedRef.current) return;
           setSimProgress(null);
@@ -416,6 +418,7 @@ export function App() {
   const handleDeleteProfile = useCallback(
     async (profileId: string) => {
       await deleteProfile(profileId);
+      invalidateSimCacheForProfile(profileId);
       if (!isMountedRef.current) return;
       const loadSeq = ++profileLoadSeqRef.current;
 
@@ -603,6 +606,7 @@ export function App() {
 
   const handleImportedSave = useCallback(
     (result: SaveImportDto, savedToProfiles: boolean) => {
+      invalidateSimCacheForProfile(result.profile.id);
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
       setActiveProfile(result.profile);
