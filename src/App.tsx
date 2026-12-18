@@ -1,12 +1,12 @@
-import { Calculator, CopyPlus, Shield, SlidersHorizontal, Trophy, X } from "lucide-react";
+import { CopyPlus, Shield, SlidersHorizontal, Trophy, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { AfkScheduleModal } from "./components/AfkScheduleModal";
 import { GlobalHeader } from "./components/GlobalHeader";
+import { CalculatorView } from "./features/calculator/CalculatorView";
 import { ProfileView } from "./features/profile/ProfileView";
 import { SaveImportModal } from "./features/profile/SaveImportModal";
 import {
-  formatAfkScheduleSummary,
   slugifyProfileId,
   validateProfileIdClient,
 } from "./lib/format";
@@ -91,6 +91,7 @@ export function App() {
   const catalogReqSeqRef = useRef(0);
   const profileLoadSeqRef = useRef(0);
   const createSeqRef = useRef(0);
+  const latestSimJobIdRef = useRef(0);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const createPressedOutsideRef = useRef(false);
   const createTitleId = useId();
@@ -143,7 +144,8 @@ export function App() {
       unlisteners.push(unSync);
 
       const unProg = await onSimProgress((p) => {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || p.job_id < latestSimJobIdRef.current) return;
+        latestSimJobIdRef.current = p.job_id;
         setSimProgress({
           channel: "chain",
           jobId: p.job_id,
@@ -159,8 +161,8 @@ export function App() {
       }
       unlisteners.push(unProg);
 
-      const unDone = await onSimComplete(() => {
-        if (!isMountedRef.current) return;
+      const unDone = await onSimComplete((p) => {
+        if (!isMountedRef.current || p.job_id < latestSimJobIdRef.current) return;
         setSimProgress(null);
       });
       if (!active) {
@@ -170,7 +172,7 @@ export function App() {
       unlisteners.push(unDone);
 
       const unErr = await onSimError((e) => {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || e.job_id < latestSimJobIdRef.current) return;
         setSimProgress(null);
         setStatusNotice({ kind: "error", text: `Simulation error: ${e.message}` });
       });
@@ -485,11 +487,9 @@ export function App() {
     setActiveTab("combat");
   }, []);
 
-  // Expose reserved handlers cleanly for upcoming Tasks 11 & 12 without unused-var lint warnings.
-  void selectedCalculatorTarget;
+  // Expose reserved handlers cleanly for upcoming Task 12 (Rankings & Combat Lab) without unused-var warnings.
   void selectedCombatTarget;
   void handleNavigateCalculator;
-  void handleNavigateCombatLab;
 
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
@@ -574,31 +574,27 @@ export function App() {
             role="tabpanel"
             id="workspace-panel-calculator"
             aria-labelledby="workspace-tab-calculator"
-            className="mx-auto max-w-2xl rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center"
           >
-            <Calculator className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
-            <h1 className="text-lg font-bold text-slate-100">Supply-Chain Calculator</h1>
-            <p className="mt-2 text-xs text-slate-400">
-              Active profile: <strong className="text-slate-200">{activeProfile.name}</strong> ·
-              AFK Schedule:{" "}
-              <strong className="text-amber-300">
-                {formatAfkScheduleSummary(
-                  activeProfile.afk_schedule,
-                  activeProfile.offline_cap_hours,
-                )}
-              </strong>{" "}
-              · Trial depth: <strong className="text-slate-200">{trialDepth.toLocaleString()}</strong>
-            </p>
-            <div className="mt-5 flex justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setActiveTab("profile")}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                Configure Profile &amp; Loadouts
-              </button>
-            </div>
+            <CalculatorView
+              catalog={catalog}
+              profile={activeProfile}
+              syncStatus={syncStatus}
+              denominator={denominator}
+              previewLocked={previewLocked}
+              trialDepth={trialDepth}
+              selectedTarget={selectedCalculatorTarget}
+              onSelectTarget={setSelectedCalculatorTarget}
+              onChangeProfile={handleChangeProfile}
+              onSaveProfile={handleSaveProfile}
+              onOpenAfkSchedule={() => setAfkModalOpen(true)}
+              onOpenCombatLab={handleNavigateCombatLab}
+              onSimProgressChange={(prog) => {
+                if (prog) {
+                  latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, prog.jobId);
+                }
+                setSimProgress(prog);
+              }}
+            />
           </div>
         )}
 

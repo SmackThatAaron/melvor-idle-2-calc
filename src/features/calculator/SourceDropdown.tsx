@@ -1,0 +1,421 @@
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Lock,
+  RefreshCw,
+  Search,
+  Star,
+} from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+
+import { GameIcon } from "../../components/GameIcon";
+import { formatCompact, formatSignedDelta } from "../../lib/format";
+import { previewAlternatives } from "../../lib/ipc";
+import type {
+  AlternativePreview,
+  CatalogIndexDto,
+  ChainRequest,
+  NodeReport,
+  SourceSelectionReason,
+} from "../../lib/types";
+import { formatSignedDeathPct, formatSignedHours } from "./KpiStrip";
+import {
+  fuzzyScore,
+  isTier1DisabledEntity,
+  resolveIconForEntity,
+} from "./TargetPicker";
+
+export interface SourceDropdownProps {
+  node: NodeReport;
+  chainRequest: ChainRequest;
+  catalog: CatalogIndexDto | null;
+  previewLocked: boolean;
+  preferredSourceId?: string | null;
+  onSelectSource: (sourceId: string) => void;
+  onSavePreferredSource: (itemId: string, sourceId: string) => void;
+}
+
+const REASON_LABELS: Record<SourceSelectionReason, { text: string; tone: string }> = {
+  AutoOptimized: { text: "Auto", tone: "bg-slate-800 text-slate-300" },
+  ExplicitOverride: { text: "Override", tone: "bg-amber-500/20 text-amber-200" },
+  PreferredSource: { text: "Preferred", tone: "bg-sky-500/20 text-sky-200" },
+  CycleFallback: { text: "Fallback", tone: "bg-rose-500/20 text-rose-200" },
+  TargetActivity: { text: "Target", tone: "bg-emerald-500/20 text-emerald-200" },
+};
+
+function deltaPillTone(value: number, lowerIsBetter = false): string {
+  if (Math.abs(value) < 1e-6) {
+    return "border-slate-700/80 bg-slate-800/80 text-slate-400";
+  }
+  const good = lowerIsBetter ? value < 0 : value > 0;
+  return good
+    ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200"
+    : "border-rose-500/35 bg-rose-500/15 text-rose-200";
+}
+
+function lockDescriptions(alt: AlternativePreview): string[] {
+  if (alt.requirement_status === "Unlocked") return [];
+  return alt.requirement_status.Locked.map((u) => u.description);
+}
+
+export function SourceDropdown({
+  node,
+  chainRequest,
+  catalog,
+  previewLocked,
+  preferredSourceId,
+  onSelectSource,
+  onSavePreferredSource,
+}: SourceDropdownProps) {
+  const [open, setOpen] = useState(false);
+  const [filterText, setFilterText] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [alternatives, setAlternatives] = useState<AlternativePreview[] | null>(null);
+  const [fixedStyle, setFixedStyle] = useState<React.CSSProperties | null>(null);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const isMountedRef = useRef(true);
+  const previewSeqRef = useRef(0);
+  const panelId = useId();
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      previewSeqRef.current += 1;
+    };
+  }, []);
+
+  const loadAlternatives = useCallback(async () => {
+    const seq = ++previewSeqRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await previewAlternatives(chainRequest, node.node_path);
+      if (!isMountedRef.current || seq !== previewSeqRef.current) return;
+      setAlternatives(res);
+      setLoading(false);
+    } catch (err) {
+      if (!isMountedRef.current || seq !== previewSeqRef.current) return;
+      setLoading(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [chainRequest, node.node_path]);
+
+  // Reset transient state cleanly when closed & keep open panel viewport-aware (escapes table overflow)
+  useEffect(() => {
+    if (!open) {
+      previewSeqRef.current += 1;
+      setLoading(false);
+      setError(null);
+      setFilterText("");
+      setFixedStyle(null);
+      return;
+    }
+
+    const updatePosition = () => {
+      const btn = triggerRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      // In jsdom / zero-layout environments keep relative fallback
+      if (rect.width === 0 && rect.height === 0) {
+        setFixedStyle(null);
+        return;
+      }
+      const panelWidth = Math.min(440, window.innerWidth - 16);
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
+      const openAbove = spaceBelow < 280 && rect.top > spaceBelow;
+      const clampedLeft = Math.max(
+        8,
+        Math.min(rect.left, window.innerWidth - panelWidth - 8),
+      );
+      setFixedStyle(
+        openAbove
+          ? {
+              position: "fixed",
+              left: clampedLeft,
+              bottom: window.innerHeight - rect.top + 6,
+              width: panelWidth,
+            }
+          : {
+              position: "fixed",
+              left: clampedLeft,
+              top: rect.bottom + 6,
+              width: panelWidth,
+            },
+      );
+    };
+
+    updatePosition();
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open]);
+
+  const handleToggle = () => {
+    if (open) {
+      setOpen(false);
+    } else {
+      setOpen(true);
+      void loadAlternatives();
+    }
+  };
+
+  const visibleAlternatives = useMemo(() => {
+    if (!alternatives) return [];
+    const out: AlternativePreview[] = [];
+    for (const alt of alternatives) {
+      // Defensive Tier-1 guard: never render disabled/stripped content
+      if (isTier1DisabledEntity(alt.source_id, alt.label)) continue;
+      const isUnlocked = alt.requirement_status === "Unlocked";
+      if (!previewLocked && !isUnlocked && !alt.is_current_selection) continue;
+      if (
+        filterText.trim() &&
+        fuzzyScore(
+          filterText,
+          `${alt.label} ${alt.skill_id ? alt.skill_id.split(":").pop() ?? "" : ""}`,
+        ) <= 0
+      ) {
+        continue;
+      }
+      out.push(alt);
+    }
+    return out;
+  }, [alternatives, previewLocked, filterText]);
+
+  const reasonBadge = REASON_LABELS[node.selection_reason];
+  const isCurrentPreferred = preferredSourceId === node.source_id;
+
+  return (
+    <div ref={containerRef} className="relative inline-block max-w-full">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
+        onClick={handleToggle}
+        className="group inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/90 px-2.5 py-1 text-left text-xs font-medium text-slate-100 transition hover:border-amber-500/60 hover:bg-slate-900"
+      >
+        <span className="truncate">{node.source_label}</span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
+          {reasonBadge.text}
+        </span>
+        {isCurrentPreferred && (
+          <Star
+            className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
+            aria-label="Preferred source"
+          />
+        )}
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform group-hover:text-amber-300 ${
+            open ? "rotate-180" : ""
+          }`}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open && (
+        <div
+          id={panelId}
+          data-testid={`source-dropdown-panel-${node.node_path_key}`}
+          style={fixedStyle ?? undefined}
+          className={`${
+            fixedStyle ? "z-50" : "absolute left-0 top-full z-50 mt-1.5 w-[440px] max-w-[92vw]"
+          } overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl`}
+        >
+          {/* Header + Filter Input */}
+          <div className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+            <input
+              type="text"
+              aria-label={`Filter alternative sources for ${node.display_name}`}
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder={`Filter sources for ${node.display_name}…`}
+              className="min-w-0 flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void loadAlternatives()}
+              aria-label="Refresh alternative previews"
+              className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loading ? "animate-spin text-amber-300" : ""}`}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+
+          {/* Body */}
+          <div className="max-h-80 overflow-y-auto p-1.5">
+            {loading && !alternatives && (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
+                <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
+                Evaluating Stage-1 deltas across unlocked sources…
+              </div>
+            )}
+
+            {error && (
+              <div
+                role="alert"
+                className="m-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+              >
+                Failed to load alternatives: {error}
+              </div>
+            )}
+
+            {!loading && !error && visibleAlternatives.length === 0 && (
+              <div className="py-5 text-center text-xs text-slate-400">
+                No matching alternative sources found.
+              </div>
+            )}
+
+            <div className="space-y-1">
+              {visibleAlternatives.map((alt) => {
+                const lockedReasons = lockDescriptions(alt);
+                const isLocked = lockedReasons.length > 0;
+                const isPref = preferredSourceId === alt.source_id;
+                const iconUrl = resolveIconForEntity(catalog, node.item_id, alt.skill_id);
+
+                return (
+                  <div
+                    key={alt.source_id}
+                    className={`flex items-start gap-1.5 rounded-lg border p-2 transition ${
+                      alt.is_current_selection
+                        ? "border-amber-500/45 bg-amber-500/10"
+                        : "border-slate-800 bg-slate-900/70 hover:border-slate-600 hover:bg-slate-800/80"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectSource(alt.source_id);
+                        setOpen(false);
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <GameIcon iconUrl={iconUrl} label={alt.label} size={18} decorative />
+                        <span className="text-xs font-semibold text-slate-100">{alt.label}</span>
+                        {alt.is_current_selection && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                            <Check className="h-3 w-3" aria-hidden="true" />
+                            Current
+                          </span>
+                        )}
+                        {alt.cycle_detected && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
+                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                            Cycle
+                          </span>
+                        )}
+                        {isLocked && (
+                          <span
+                            title={lockedReasons.join(" · ")}
+                            className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                          >
+                            <Lock className="h-3 w-3" aria-hidden="true" />
+                            {lockedReasons[0]}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Inline Live Delta Pills */}
+                      {alt.is_current_selection ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
+                          <span>Active: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr</span>
+                          <span>·</span>
+                          <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>
+                        </div>
+                      ) : (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1 tabular-nums">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                              alt.delta.delta_time_hours,
+                              true,
+                            )}`}
+                          >
+                            Δ Time {formatSignedHours(alt.delta.delta_time_hours)}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                              alt.delta.delta_target_xp_per_hr,
+                            )}`}
+                          >
+                            {formatSignedDelta(alt.delta.delta_target_xp_per_hr, "XP/hr")}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                              alt.delta.delta_net_gp_per_hr,
+                            )}`}
+                          >
+                            {formatSignedDelta(alt.delta.delta_net_gp_per_hr, "GP/hr")}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
+                              alt.delta.delta_death_pct,
+                              true,
+                            )}`}
+                          >
+                            {formatSignedDeathPct(alt.delta.delta_death_pct)}
+                          </span>
+                        </div>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      title={
+                        isPref
+                          ? `Saved ${alt.label} as Preferred Source for ${node.display_name}`
+                          : `Save ${alt.label} as Preferred Source in Profile`
+                      }
+                      aria-label="Save as preferred source"
+                      aria-pressed={isPref}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSavePreferredSource(node.item_id, alt.source_id);
+                      }}
+                      className={`mt-0.5 shrink-0 rounded-md border p-1 transition ${
+                        isPref
+                          ? "border-amber-500/60 bg-amber-500/20 text-amber-300"
+                          : "border-slate-700 bg-slate-950 text-slate-400 hover:border-amber-500/40 hover:text-amber-200"
+                      }`}
+                    >
+                      <Star
+                        className={`h-3.5 w-3.5 ${isPref ? "fill-amber-400" : ""}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

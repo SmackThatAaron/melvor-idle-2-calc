@@ -1,0 +1,270 @@
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Clock,
+  Coins,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Utensils,
+} from "lucide-react";
+
+import {
+  formatCompact,
+  formatHours,
+  formatNumber,
+  formatPercent,
+  formatRate,
+  formatSignedDelta,
+} from "../../lib/format";
+import type { ChainSimulationReport, NodeReport, RateDenominator } from "../../lib/types";
+
+export interface KpiStripProps {
+  report: ChainSimulationReport | null;
+  denominator: RateDenominator;
+  isStage1Preview: boolean;
+  onOpenHistogram: () => void;
+  onOpenStatInspector: () => void;
+}
+
+export function formatSignedHours(deltaHours: number): string {
+  if (!Number.isFinite(deltaHours)) return "—";
+  if (Math.abs(deltaHours) < 1 / 7200) return "0s";
+  const sign = deltaHours > 0 ? "+" : "-";
+  return `${sign}${formatHours(Math.abs(deltaHours))}`;
+}
+
+export function formatSignedDeathPct(deltaPct: number): string {
+  if (!Number.isFinite(deltaPct)) return "—";
+  const sign = deltaPct > 0 ? "+" : deltaPct < 0 ? "-" : "";
+  return `${sign}${Math.abs(deltaPct).toFixed(1)}% Death`;
+}
+
+export function hasCombatOrDamageNode(node: NodeReport): boolean {
+  if (
+    node.death_probability > 0 ||
+    node.auto_eat_triggers_per_hr > 0 ||
+    node.food_per_hr > 0 ||
+    node.lethal_oneshot_warning
+  ) {
+    return true;
+  }
+  if (
+    typeof node.source_kind === "object" &&
+    ("CombatDrop" in node.source_kind ||
+      "DungeonReward" in node.source_kind ||
+      "CombatAreaReward" in node.source_kind ||
+      "SlayerMaster" in node.source_kind ||
+      "AgilityReward" in node.source_kind)
+  ) {
+    return true;
+  }
+  if (node.skill_id === "MelvorBase:Thieving" || node.skill_id === "MelvorBase:Agility") {
+    return true;
+  }
+  return node.children.some(hasCombatOrDamageNode);
+}
+
+export function KpiStrip({
+  report,
+  denominator,
+  isStage1Preview,
+  onOpenHistogram,
+  onOpenStatInspector,
+}: KpiStripProps) {
+  if (!report) {
+    return null;
+  }
+
+  const showSurvivalStrip =
+    report.death_probability > 0 ||
+    report.auto_eat_triggers_per_hr > 0 ||
+    report.food_per_hr > 0 ||
+    report.lethal_oneshot_warning ||
+    hasCombatOrDamageNode(report.root);
+
+  const marginPositive = report.opportunity_cost_margin_per_hr >= 0;
+
+  return (
+    <section aria-label="Headline simulation KPIs" className="space-y-2.5">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+        {/* Card 1: True Net GP/hr */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Coins className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              True Net GP/hr
+            </span>
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+              {denominator === "ActiveTime" ? "Active Denom" : "Wall-Clock"}
+            </span>
+          </div>
+          <div className="mt-1.5 text-xl font-bold tracking-tight text-amber-300 tabular-nums">
+            {formatRate(report.true_net_gp_per_hr, "GP")}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+            <span>Step-only: {formatRate(report.step_only_gp_per_hr, "GP")}</span>
+            <span
+              className={`font-medium ${marginPositive ? "text-emerald-300" : "text-rose-300"}`}
+              title="Opportunity cost margin vs selling raw farmed inputs directly"
+            >
+              Margin: {formatSignedDelta(report.opportunity_cost_margin_per_hr, "GP/hr")}
+            </span>
+          </div>
+        </div>
+
+        {/* Card 2: Effective Target XP/hr + Total Multi-Skill XP/hr */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              Effective Target XP/hr
+            </span>
+            <span className="text-[10px] text-slate-400">
+              {Object.keys(report.xp_by_skill).length} skill(s)
+            </span>
+          </div>
+          <div className="mt-1.5 text-xl font-bold tracking-tight text-emerald-300 tabular-nums">
+            {formatRate(report.effective_target_xp_per_hr, "XP")}
+          </div>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+            <span className="text-sky-300">
+              Total: {formatRate(report.total_combined_xp_per_hr, "XP")}
+            </span>
+            <span>Step-only: {formatRate(report.step_only_xp_per_hr, "XP")}</span>
+          </div>
+        </div>
+
+        {/* Card 3: Active & Passive Wall-Clock Time */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Clock className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+              Active &amp; Passive Time
+            </span>
+            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 tabular-nums">
+              Out: {formatCompact(report.output_quantity)}
+            </span>
+          </div>
+          <div className="mt-1.5 flex items-baseline gap-2.5 tabular-nums">
+            <span
+              className={`text-xl font-bold tracking-tight ${
+                denominator === "ActiveTime" ? "text-slate-100" : "text-slate-300"
+              }`}
+            >
+              {formatHours(report.active_hours)}
+            </span>
+            <span className="text-xs text-slate-400">active</span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+            <span
+              className={
+                denominator === "WallClockMax" ? "font-semibold text-amber-300" : "text-slate-400"
+              }
+            >
+              Passive wall: {formatHours(report.passive_wall_hours)}
+            </span>
+            <span>Denom: {formatHours(report.denominator_hours)}</span>
+          </div>
+        </div>
+
+        {/* Card 4: P10–P90 Distribution Band */}
+        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
+              <BarChart3 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+              P10–P90 Band
+            </span>
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                isStage1Preview
+                  ? "bg-amber-500/20 text-amber-200"
+                  : "bg-emerald-500/15 text-emerald-300"
+              }`}
+            >
+              {isStage1Preview
+                ? `Stage 1 (${formatNumber(report.trials_completed)})`
+                : `${formatNumber(report.trials_completed)} trials`}
+            </span>
+          </div>
+          <div className="mt-1.5 text-sm font-semibold text-slate-100 tabular-nums">
+            {formatHours(report.time_hours_dist.p10)} – {formatHours(report.time_hours_dist.p90)}
+          </div>
+          <div className="mt-2 flex items-center justify-between gap-1 text-[11px] text-slate-400 tabular-nums">
+            <span>
+              GP: {formatCompact(report.net_gp_per_hr_dist.p10)}–
+              {formatCompact(report.net_gp_per_hr_dist.p90)}/hr
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenHistogram}
+                className="font-semibold text-violet-300 hover:text-violet-200 hover:underline"
+              >
+                Histograms
+              </button>
+              <button
+                type="button"
+                onClick={onOpenStatInspector}
+                className="font-semibold text-sky-300 hover:text-sky-200 hover:underline"
+              >
+                Stats
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Conditional Combat / Auto-Eat & Survival Strip */}
+      {showSurvivalStrip && (
+        <div
+          data-testid="combat-survival-strip"
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs tabular-nums ${
+            report.lethal_oneshot_warning
+              ? "border-rose-500/50 bg-rose-500/10 text-rose-100"
+              : report.death_probability > 0.01
+                ? "border-amber-500/45 bg-amber-500/10 text-amber-100"
+                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="inline-flex items-center gap-1.5 font-semibold">
+              {report.lethal_oneshot_warning ? (
+                <ShieldAlert className="h-4 w-4 text-rose-400" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              )}
+              Survival &amp; Auto-Eat
+            </span>
+            <span className="inline-flex items-center gap-1 text-slate-200">
+              <Activity className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+              Auto-Eat: <strong>{formatCompact(report.auto_eat_triggers_per_hr)}/hr</strong>
+            </span>
+            <span className="inline-flex items-center gap-1 text-slate-200">
+              <Utensils className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+              Food: <strong>{formatCompact(report.food_per_hr)}/hr</strong>
+            </span>
+            <span className="text-slate-200">
+              Death Risk:{" "}
+              <strong
+                className={
+                  report.death_probability > 0.01 ? "text-rose-300" : "text-emerald-300"
+                }
+              >
+                {formatPercent(report.death_probability, 2)}
+              </strong>
+            </span>
+          </div>
+
+          {report.lethal_oneshot_warning && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/60 bg-rose-600/25 px-2 py-0.5 text-[11px] font-bold text-rose-200">
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              Lethal One-Shot Risk (Max hit exceeds Auto-Eat threshold)
+            </span>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

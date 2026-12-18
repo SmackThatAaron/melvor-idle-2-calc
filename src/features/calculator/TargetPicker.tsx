@@ -1,0 +1,925 @@
+import {
+  ChevronDown,
+  Lock,
+  Play,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Target,
+  X,
+} from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+
+import { GameIcon } from "../../components/GameIcon";
+import { shortEntityId } from "../../lib/format";
+import {
+  evaluateRequirementsLocal,
+  type CalcMode,
+  type CatalogIndexDto,
+  type ChainTarget,
+  type ObjectiveMetric,
+  type PlayerProfile,
+  type ProgressionMode,
+  type Requirement,
+} from "../../lib/types";
+
+export type TargetCategory =
+  | "all"
+  | "item"
+  | "recipe"
+  | "enemy"
+  | "dungeon"
+  | "slayer"
+  | "currency";
+
+export interface TargetSearchEntry {
+  key: string;
+  target: ChainTarget;
+  label: string;
+  subtitle: string;
+  iconUrl: string | null;
+  category: Exclude<TargetCategory, "all">;
+  skillId: string | null;
+  requirements: Requirement[];
+  searchHaystack: string;
+}
+
+export interface TargetPickerProps {
+  catalog: CatalogIndexDto | null;
+  profile: PlayerProfile;
+  previewLocked: boolean;
+  selectedTarget: ChainTarget | null;
+  onSelectTarget: (target: ChainTarget) => void;
+  mode: CalcMode;
+  onChangeMode: (mode: CalcMode) => void;
+  progressionMode: ProgressionMode;
+  onChangeProgressionMode: (mode: ProgressionMode) => void;
+  objective: ObjectiveMetric;
+  onChangeObjective: (objective: ObjectiveMetric) => void;
+  onRunNow: () => void;
+  isRunning: boolean;
+}
+
+const CATEGORY_TABS: Array<{ id: TargetCategory; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "item", label: "Items" },
+  { id: "recipe", label: "Recipes" },
+  { id: "enemy", label: "Enemies" },
+  { id: "dungeon", label: "Dungeons" },
+  { id: "slayer", label: "Slayer" },
+  { id: "currency", label: "Currencies" },
+];
+
+const OBJECTIVE_OPTIONS: Array<{ value: ObjectiveMetric; label: string }> = [
+  { value: "TrueNetGpPerHr", label: "True Net GP/hr" },
+  { value: "EffectiveTargetXpPerHr", label: "Effective Target XP/hr" },
+  { value: "TotalXpPerHr", label: "Total Multi-Skill XP/hr" },
+  { value: "FastestTime", label: "Fastest Time" },
+  { value: "BestAfkSchedule", label: "Best AFK Schedule" },
+];
+
+type CalcModeKind =
+  | "SteadyState"
+  | "TargetQuantity"
+  | "TargetLevel"
+  | "TargetXp"
+  | "TargetDuration"
+  | "AfkSchedule"
+  | "MaxFromStock";
+
+const MODE_OPTIONS: Array<{ id: CalcModeKind; label: string }> = [
+  { id: "SteadyState", label: "Steady-State" },
+  { id: "TargetQuantity", label: "Target Qty" },
+  { id: "TargetLevel", label: "Target Level" },
+  { id: "TargetXp", label: "Target +XP" },
+  { id: "TargetDuration", label: "Target Time" },
+  { id: "AfkSchedule", label: "AFK Schedule" },
+  { id: "MaxFromStock", label: "Max From Stock" },
+];
+
+export function isTier1DisabledEntity(
+  id: string,
+  label: string,
+  category?: string | null,
+): boolean {
+  const combined = `${id} ${label} ${category ?? ""}`.toLowerCase();
+  return (
+    combined.includes("distillery") ||
+    combined.includes("bonfire") ||
+    combined.includes("miningglobalbonus")
+  );
+}
+
+export function chainTargetKey(target: ChainTarget): string {
+  return JSON.stringify(target);
+}
+
+export function resolveIconForEntity(
+  catalog: CatalogIndexDto | null,
+  entityId: string | null | undefined,
+  skillId?: string | null,
+): string | null {
+  if (!catalog) return null;
+  if (entityId) {
+    const direct = catalog.icon_urls[entityId];
+    if (direct) return direct;
+    const item = catalog.items.find((i) => i.id === entityId);
+    if (item?.icon_url) return item.icon_url;
+    const enemy = catalog.enemies.find((e) => e.id === entityId);
+    if (enemy?.icon_url) return enemy.icon_url;
+    const dungeon = catalog.dungeons.find((d) => d.id === entityId);
+    if (dungeon?.icon_url) return dungeon.icon_url;
+    const slayer = catalog.slayer_masters.find((m) => m.id === entityId);
+    if (slayer?.icon_url) return slayer.icon_url;
+    const currency = catalog.currencies.find((c) => c.id === entityId);
+    if (currency?.icon_url) return currency.icon_url;
+    const recipe = catalog.recipes.find((r) => r.id === entityId);
+    if (recipe?.icon_url) return recipe.icon_url;
+  }
+  if (skillId) {
+    const skill = catalog.skills.find((s) => s.id === skillId);
+    if (skill?.icon_url) return skill.icon_url;
+  }
+  return null;
+}
+
+export function describeChainTarget(
+  target: ChainTarget | null,
+  catalog: CatalogIndexDto | null,
+): { label: string; subtitle: string; iconUrl: string | null } {
+  if (!target) {
+    return { label: "Select a target…", subtitle: "", iconUrl: null };
+  }
+  if ("Item" in target) {
+    const item = catalog?.items.find((i) => i.id === target.Item.item_id);
+    return {
+      label: item?.display_name ?? shortEntityId(target.Item.item_id),
+      subtitle: "Item",
+      iconUrl: item?.icon_url ?? resolveIconForEntity(catalog, target.Item.item_id),
+    };
+  }
+  if ("Currency" in target) {
+    const cur = catalog?.currencies.find((c) => c.id === target.Currency.currency_id);
+    return {
+      label: cur?.display_name ?? shortEntityId(target.Currency.currency_id),
+      subtitle: "Currency",
+      iconUrl: cur?.icon_url ?? resolveIconForEntity(catalog, target.Currency.currency_id),
+    };
+  }
+  if ("Combat" in target) {
+    const ct = target.Combat;
+    if ("Enemy" in ct) {
+      const e = catalog?.enemies.find((x) => x.id === ct.Enemy);
+      return {
+        label: e?.display_name ?? shortEntityId(ct.Enemy),
+        subtitle: "Combat Enemy",
+        iconUrl: e?.icon_url ?? resolveIconForEntity(catalog, ct.Enemy),
+      };
+    }
+    if ("EnemyInArea" in ct) {
+      const e = catalog?.enemies.find((x) => x.id === ct.EnemyInArea.enemy_id);
+      const area = catalog?.combat_areas.find((a) => a.id === ct.EnemyInArea.area_id);
+      return {
+        label: e?.display_name ?? shortEntityId(ct.EnemyInArea.enemy_id),
+        subtitle: area ? `Combat · ${area.display_name}` : "Combat Enemy",
+        iconUrl: e?.icon_url ?? resolveIconForEntity(catalog, ct.EnemyInArea.enemy_id),
+      };
+    }
+    if ("Dungeon" in ct) {
+      const d = catalog?.dungeons.find((x) => x.id === ct.Dungeon);
+      return {
+        label: d?.display_name ?? shortEntityId(ct.Dungeon),
+        subtitle: "Dungeon",
+        iconUrl: d?.icon_url ?? resolveIconForEntity(catalog, ct.Dungeon),
+      };
+    }
+    const sm = catalog?.slayer_masters.find((x) => x.id === ct.SlayerMaster);
+    return {
+      label: sm?.display_name ?? shortEntityId(ct.SlayerMaster),
+      subtitle: "Slayer Master",
+      iconUrl: sm?.icon_url ?? resolveIconForEntity(catalog, ct.SlayerMaster, "MelvorBase:Slayer"),
+    };
+  }
+  if ("SkillAction" in target || "Passive" in target) {
+    const targetJson = chainTargetKey(target);
+    const matchingRecipe = catalog?.recipes.find((r) => chainTargetKey(r.target) === targetJson);
+    if (matchingRecipe) {
+      const skillName =
+        catalog?.skills.find((s) => s.id === matchingRecipe.skill_id)?.display_name ??
+        shortEntityId(matchingRecipe.skill_id);
+      return {
+        label: matchingRecipe.display_name,
+        subtitle: skillName,
+        iconUrl:
+          matchingRecipe.icon_url ??
+          resolveIconForEntity(catalog, matchingRecipe.id, matchingRecipe.skill_id),
+      };
+    }
+  }
+  return {
+    label: shortEntityId(JSON.stringify(target)),
+    subtitle: "Activity",
+    iconUrl: null,
+  };
+}
+
+export function fuzzyScore(query: string, haystack: string): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const h = haystack.toLowerCase();
+  if (h === q) return 1000;
+  if (h.startsWith(q)) return 800;
+  const idx = h.indexOf(q);
+  if (idx >= 0) {
+    const atWord = idx === 0 || /[\s:_-]/.test(h[idx - 1]);
+    return atWord ? 650 - idx : 500 - idx;
+  }
+  // Subsequence fuzzy match
+  let qi = 0;
+  let gapPenalty = 0;
+  let lastMatch = -1;
+  for (let hi = 0; hi < h.length && qi < q.length; hi += 1) {
+    if (h[hi] === q[qi]) {
+      if (lastMatch >= 0) gapPenalty += hi - lastMatch - 1;
+      lastMatch = hi;
+      qi += 1;
+    }
+  }
+  if (qi < q.length) return 0;
+  return Math.max(1, 300 - gapPenalty);
+}
+
+function getCalcModeKind(mode: CalcMode): CalcModeKind {
+  if (typeof mode === "string") return mode;
+  if ("TargetQuantity" in mode) return "TargetQuantity";
+  if ("TargetLevel" in mode) return "TargetLevel";
+  if ("TargetXp" in mode) return "TargetXp";
+  return "TargetDuration";
+}
+
+export function TargetPicker({
+  catalog,
+  profile,
+  previewLocked,
+  selectedTarget,
+  onSelectTarget,
+  mode,
+  onChangeMode,
+  progressionMode,
+  onChangeProgressionMode,
+  objective,
+  onChangeObjective,
+  onRunNow,
+  isRunning,
+}: TargetPickerProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<TargetCategory>("all");
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const [qtyInput, setQtyInput] = useState("100");
+  const [levelInput, setLevelInput] = useState("60");
+  const [xpInput, setXpInput] = useState("50000");
+  const [durationInput, setDurationInput] = useState("4");
+  const [modeSkillId, setModeSkillId] = useState<string>("");
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const listboxId = useId();
+  const inputId = useId();
+
+  // Sync numeric controls when mode changes externally without clobbering mid-edit typing
+  useEffect(() => {
+    if (typeof mode === "object") {
+      if ("TargetQuantity" in mode) {
+        setQtyInput((prev) => (Number(prev) === mode.TargetQuantity ? prev : String(mode.TargetQuantity)));
+      } else if ("TargetLevel" in mode) {
+        setLevelInput((prev) =>
+          Number(prev) === mode.TargetLevel.target_level
+            ? prev
+            : String(mode.TargetLevel.target_level),
+        );
+        setModeSkillId(mode.TargetLevel.skill_id ?? "");
+      } else if ("TargetXp" in mode) {
+        setXpInput((prev) => (Number(prev) === mode.TargetXp.xp_gain ? prev : String(mode.TargetXp.xp_gain)));
+        setModeSkillId(mode.TargetXp.skill_id ?? "");
+      } else if ("TargetDuration" in mode) {
+        setDurationInput((prev) =>
+          Number(prev) === mode.TargetDuration ? prev : String(mode.TargetDuration),
+        );
+      }
+    }
+  }, [mode]);
+
+  // Close dropdown on click outside
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
+
+  const skillNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of catalog?.skills ?? []) {
+      map.set(s.id, s.display_name);
+    }
+    return map;
+  }, [catalog?.skills]);
+
+  const allEntries = useMemo<TargetSearchEntry[]>(() => {
+    if (!catalog) return [];
+    const list: TargetSearchEntry[] = [];
+
+    for (const item of catalog.items) {
+      if (isTier1DisabledEntity(item.id, item.display_name, item.bank_tags.join(" "))) continue;
+      list.push({
+        key: `item:${item.id}`,
+        target: { Item: { item_id: item.id } },
+        label: item.display_name,
+        subtitle: item.bank_tags[0] ? `Item · ${item.bank_tags[0]}` : "Item",
+        iconUrl: item.icon_url,
+        category: "item",
+        skillId: null,
+        requirements: [],
+        searchHaystack: `${item.display_name} ${shortEntityId(item.id)} ${item.bank_tags.join(" ")}`,
+      });
+    }
+
+    for (const r of catalog.recipes) {
+      if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
+      const skillName = skillNameMap.get(r.skill_id) ?? shortEntityId(r.skill_id);
+      list.push({
+        key: `recipe:${r.skill_id}:${r.id}`,
+        target: r.target,
+        label: r.display_name,
+        subtitle: `${skillName} · ${r.kind}`,
+        iconUrl: r.icon_url ?? resolveIconForEntity(catalog, r.product_item_ids[0], r.skill_id),
+        category: "recipe",
+        skillId: r.skill_id,
+        requirements: r.requirements,
+        searchHaystack: `${r.display_name} ${shortEntityId(r.id)} ${skillName} ${r.kind} ${r.category ?? ""}`,
+      });
+    }
+
+    for (const enemy of catalog.enemies) {
+      if (isTier1DisabledEntity(enemy.id, enemy.display_name)) continue;
+      const areaId = enemy.area_ids[0];
+      const target: ChainTarget = areaId
+        ? { Combat: { EnemyInArea: { enemy_id: enemy.id, area_id: areaId } } }
+        : { Combat: { Enemy: enemy.id } };
+      list.push({
+        key: `enemy:${enemy.id}`,
+        target,
+        label: enemy.display_name,
+        subtitle: `Enemy${enemy.damage_type ? ` · ${enemy.damage_type}` : ""}`,
+        iconUrl: enemy.icon_url,
+        category: "enemy",
+        skillId: "MelvorBase:Combat",
+        requirements: enemy.requirements,
+        searchHaystack: `${enemy.display_name} ${shortEntityId(enemy.id)} combat enemy ${enemy.element ?? ""}`,
+      });
+    }
+
+    for (const dungeon of catalog.dungeons) {
+      if (isTier1DisabledEntity(dungeon.id, dungeon.display_name, dungeon.category)) continue;
+      list.push({
+        key: `dungeon:${dungeon.id}`,
+        target: { Combat: { Dungeon: dungeon.id } },
+        label: dungeon.display_name,
+        subtitle: `Dungeon · ${dungeon.wave_count} waves`,
+        iconUrl: dungeon.icon_url,
+        category: "dungeon",
+        skillId: "MelvorBase:Combat",
+        requirements: dungeon.unlock_requirements,
+        searchHaystack: `${dungeon.display_name} ${shortEntityId(dungeon.id)} dungeon ${dungeon.category}`,
+      });
+    }
+
+    for (const master of catalog.slayer_masters) {
+      if (isTier1DisabledEntity(master.id, master.display_name)) continue;
+      list.push({
+        key: `slayer:${master.id}`,
+        target: { Combat: { SlayerMaster: master.id } },
+        label: master.display_name,
+        subtitle: `Slayer Master · ${master.enemy_ids.length} enemies`,
+        iconUrl: master.icon_url,
+        category: "slayer",
+        skillId: "MelvorBase:Slayer",
+        requirements: master.unlock_requirements,
+        searchHaystack: `${master.display_name} ${shortEntityId(master.id)} slayer master`,
+      });
+    }
+
+    for (const cur of catalog.currencies) {
+      if (isTier1DisabledEntity(cur.id, cur.display_name)) continue;
+      list.push({
+        key: `currency:${cur.id}`,
+        target: { Currency: { currency_id: cur.id } },
+        label: cur.display_name,
+        subtitle: "Currency",
+        iconUrl: cur.icon_url,
+        category: "currency",
+        skillId: null,
+        requirements: [],
+        searchHaystack: `${cur.display_name} ${cur.display_name_short} ${shortEntityId(cur.id)} currency`,
+      });
+    }
+
+    return list;
+  }, [catalog, skillNameMap]);
+
+  const filteredEntries = useMemo(() => {
+    const scored: Array<{
+      entry: TargetSearchEntry;
+      unlocked: boolean;
+      lockReasons: string[];
+      score: number;
+    }> = [];
+
+    for (const entry of allEntries) {
+      if (category !== "all" && entry.category !== category) continue;
+      const evalReq = evaluateRequirementsLocal(entry.requirements, profile, catalog);
+      if (!previewLocked && !evalReq.unlocked) continue;
+      const score = fuzzyScore(query, entry.searchHaystack);
+      if (score <= 0) continue;
+      scored.push({
+        entry,
+        unlocked: evalReq.unlocked,
+        lockReasons: evalReq.reasons,
+        score: score + (evalReq.unlocked ? 50 : 0),
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.entry.label.localeCompare(b.entry.label));
+    return scored.slice(0, 48);
+  }, [allEntries, category, profile, catalog, previewLocked, query]);
+
+  const selectedMeta = useMemo(
+    () => describeChainTarget(selectedTarget, catalog),
+    [selectedTarget, catalog],
+  );
+  const currentModeKind = getCalcModeKind(mode);
+
+  const handleSelectEntry = (entry: TargetSearchEntry) => {
+    onSelectTarget(entry.target);
+    setQuery("");
+    setOpen(false);
+  };
+
+  const handleSwitchModeKind = (kind: CalcModeKind) => {
+    if (kind === "SteadyState") {
+      onChangeMode("SteadyState");
+    } else if (kind === "TargetQuantity") {
+      const n = Math.max(1, Math.round(Number(qtyInput) || 100));
+      onChangeMode({ TargetQuantity: n });
+    } else if (kind === "TargetLevel") {
+      const lvl = Math.min(120, Math.max(2, Math.round(Number(levelInput) || 60)));
+      onChangeMode({ TargetLevel: { skill_id: modeSkillId || null, target_level: lvl } });
+    } else if (kind === "TargetXp") {
+      const xp = Math.max(1, Number(xpInput) || 50000);
+      onChangeMode({ TargetXp: { skill_id: modeSkillId || null, xp_gain: xp } });
+    } else if (kind === "TargetDuration") {
+      const hrs = Math.max(0.1, Number(durationInput) || 4);
+      onChangeMode({ TargetDuration: hrs });
+    } else if (kind === "AfkSchedule") {
+      onChangeMode("AfkSchedule");
+    } else {
+      onChangeMode("MaxFromStock");
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!open && (e.key === "ArrowDown" || e.key === "Enter")) {
+      setOpen(true);
+      return;
+    }
+    if (!open) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setOpen(false);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((prev) => Math.min(filteredEntries.length - 1, prev + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((prev) => Math.max(0, prev - 1));
+    } else if (e.key === "Enter" && filteredEntries[activeIndex]) {
+      e.preventDefault();
+      handleSelectEntry(filteredEntries[activeIndex].entry);
+    }
+  };
+
+  return (
+    <section
+      aria-label="Target and calculation controls"
+      className="rounded-xl border border-slate-800 bg-slate-900/75 p-3.5 shadow-sm"
+    >
+      {/* Row 1: Target Combobox + Objective + Progression + Run */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        {/* Selected Target Pill + Search Combobox */}
+        <div ref={containerRef} className="relative min-w-[280px] flex-1">
+          <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 focus-within:border-amber-500/70">
+            {selectedTarget ? (
+              <GameIcon
+                iconUrl={selectedMeta.iconUrl}
+                label={selectedMeta.label}
+                size={22}
+                decorative
+              />
+            ) : (
+              <Target className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+            )}
+            <label htmlFor={inputId} className="visually-hidden">
+              Search target item, recipe, enemy, dungeon, or Slayer Master
+            </label>
+            <input
+              id={inputId}
+              type="text"
+              role="combobox"
+              aria-label="Search target"
+              aria-expanded={open}
+              aria-controls={listboxId}
+              aria-autocomplete="list"
+              value={query}
+              placeholder={
+                selectedTarget
+                  ? `${selectedMeta.label} (${selectedMeta.subtitle}) — type to switch…`
+                  : "Search items, recipes, enemies, dungeons, Slayer Masters…"
+              }
+              onFocus={() => {
+                setOpen(true);
+                setActiveIndex(0);
+              }}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setOpen(true);
+                setActiveIndex(0);
+              }}
+              onKeyDown={handleKeyDown}
+              className="min-w-0 flex-1 bg-transparent text-xs font-medium text-slate-100 placeholder:text-slate-400 focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                aria-label="Clear target search"
+                onClick={() => {
+                  setQuery("");
+                  setActiveIndex(0);
+                }}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label={open ? "Close target picker" : "Open target picker"}
+              onClick={() => setOpen((v) => !v)}
+              className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <ChevronDown
+                className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+
+          {open && (
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label="Available targets"
+              className="absolute left-0 right-0 top-full z-40 mt-1.5 overflow-hidden rounded-xl border border-slate-700 bg-[#0d1424] shadow-2xl"
+            >
+              {/* Category Filter Pills */}
+              <div className="flex flex-wrap items-center gap-1 border-b border-slate-800 bg-slate-900/90 px-2.5 py-2">
+                <Search className="mr-1 h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                {CATEGORY_TABS.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    aria-pressed={category === cat.id}
+                    onClick={() => {
+                      setCategory(cat.id);
+                      setActiveIndex(0);
+                    }}
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                      category === cat.id
+                        ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/50"
+                        : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Matching Results */}
+              <div className="max-h-72 overflow-y-auto p-1.5">
+                {filteredEntries.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-xs text-slate-400">
+                    {catalog
+                      ? "No matching unlocked targets. Try clearing filters or enabling Preview Locked."
+                      : "Sync your Melvor Idle 2 Steam data to populate the target catalog."}
+                  </div>
+                ) : (
+                  filteredEntries.map(({ entry, unlocked, lockReasons }, idx) => {
+                    const isSelected =
+                      selectedTarget !== null &&
+                      chainTargetKey(selectedTarget) === chainTargetKey(entry.target);
+                    return (
+                      <button
+                        key={entry.key}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        onClick={() => handleSelectEntry(entry)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                          idx === activeIndex
+                            ? "bg-slate-800 text-slate-100"
+                            : "text-slate-200 hover:bg-slate-800/70"
+                        } ${isSelected ? "ring-1 ring-amber-500/50" : ""}`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <GameIcon
+                            iconUrl={entry.iconUrl}
+                            label={entry.label}
+                            size={20}
+                            decorative
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{entry.label}</div>
+                            <div className="truncate text-[11px] text-slate-400">
+                              {entry.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {!unlocked && (
+                            <span
+                              title={lockReasons.join(" · ")}
+                              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300"
+                            >
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                              {lockReasons[0] ?? "Locked"}
+                            </span>
+                          )}
+                          {isSelected && (
+                            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Objective Metric Selector */}
+        <div className="flex items-center gap-1.5">
+          <label htmlFor="calc-objective-select" className="text-[11px] font-medium text-slate-400">
+            Optimize
+          </label>
+          <select
+            id="calc-objective-select"
+            value={objective}
+            onChange={(e) => onChangeObjective(e.target.value as ObjectiveMetric)}
+            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
+          >
+            {OBJECTIVE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Dynamic Mid-Run Leveling vs Frozen Snapshot Toggle */}
+        <div
+          role="group"
+          aria-label="Mid-run progression mode"
+          className="inline-flex overflow-hidden rounded-md border border-slate-700 bg-slate-950"
+        >
+          <button
+            type="button"
+            aria-pressed={progressionMode === "Dynamic"}
+            onClick={() => onChangeProgressionMode("Dynamic")}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium transition ${
+              progressionMode === "Dynamic"
+                ? "bg-emerald-500/20 text-emerald-200"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Sparkles className="h-3 w-3" aria-hidden="true" />
+            Dynamic Leveling
+          </button>
+          <button
+            type="button"
+            aria-pressed={progressionMode === "FrozenSnapshot"}
+            onClick={() => onChangeProgressionMode("FrozenSnapshot")}
+            className={`px-2.5 py-1.5 text-xs font-medium transition ${
+              progressionMode === "FrozenSnapshot"
+                ? "bg-slate-700 text-slate-100"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            Frozen Snapshot
+          </button>
+        </div>
+
+        <button
+          type="button"
+          disabled={!selectedTarget || isRunning}
+          onClick={onRunNow}
+          className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {isRunning ? (
+            <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          {isRunning ? "Simulating…" : "Simulate"}
+        </button>
+      </div>
+
+      {/* Row 2: Calculation Mode Bar + Parameter Inputs */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2.5">
+        <span className="text-[11px] font-medium text-slate-400">Mode</span>
+        <div
+          role="group"
+          aria-label="Calculation mode"
+          className="inline-flex flex-wrap overflow-hidden rounded-md border border-slate-700 bg-slate-950"
+        >
+          {MODE_OPTIONS.map((opt) => {
+            const active = currentModeKind === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleSwitchModeKind(opt.id)}
+                className={`px-2.5 py-1 text-xs font-medium transition ${
+                  active
+                    ? "bg-amber-500/20 text-amber-200"
+                    : "text-slate-400 hover:bg-slate-900 hover:text-slate-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Inline Mode Parameters */}
+        {currentModeKind === "TargetQuantity" && (
+          <div className="flex items-center gap-1.5 text-xs">
+            <label htmlFor="calc-target-qty" className="text-slate-400">
+              Qty:
+            </label>
+            <input
+              id="calc-target-qty"
+              type="number"
+              min={1}
+              step={10}
+              value={qtyInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setQtyInput(raw);
+                const parsed = Math.round(Number(raw));
+                if (raw.trim() !== "" && Number.isFinite(parsed) && parsed >= 1) {
+                  onChangeMode({ TargetQuantity: parsed });
+                }
+              }}
+              className="w-24 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
+            />
+          </div>
+        )}
+
+        {currentModeKind === "TargetLevel" && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <label htmlFor="calc-target-level" className="text-slate-400">
+              Level:
+            </label>
+            <input
+              id="calc-target-level"
+              type="number"
+              min={2}
+              max={120}
+              value={levelInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setLevelInput(raw);
+                const lvl = Math.round(Number(raw));
+                if (raw.trim() !== "" && Number.isFinite(lvl) && lvl >= 2 && lvl <= 120) {
+                  onChangeMode({
+                    TargetLevel: { skill_id: modeSkillId || null, target_level: lvl },
+                  });
+                }
+              }}
+              className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
+            />
+            <label htmlFor="calc-target-level-skill" className="visually-hidden">
+              Target skill
+            </label>
+            <select
+              id="calc-target-level-skill"
+              value={modeSkillId}
+              onChange={(e) => {
+                setModeSkillId(e.target.value);
+                const lvl = Math.min(120, Math.max(2, Math.round(Number(levelInput) || 60)));
+                onChangeMode({
+                  TargetLevel: { skill_id: e.target.value || null, target_level: lvl },
+                });
+              }}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+            >
+              <option value="">Target Activity Skill</option>
+              {(catalog?.skills ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.display_name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {currentModeKind === "TargetXp" && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <label htmlFor="calc-target-xp" className="text-slate-400">
+              +XP:
+            </label>
+            <input
+              id="calc-target-xp"
+              type="number"
+              min={1}
+              step={1000}
+              value={xpInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setXpInput(raw);
+                const xp = Number(raw);
+                if (raw.trim() !== "" && Number.isFinite(xp) && xp >= 1) {
+                  onChangeMode({ TargetXp: { skill_id: modeSkillId || null, xp_gain: xp } });
+                }
+              }}
+              className="w-28 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
+            />
+            <label htmlFor="calc-target-xp-skill" className="visually-hidden">
+              Target skill
+            </label>
+            <select
+              id="calc-target-xp-skill"
+              value={modeSkillId}
+              onChange={(e) => {
+                setModeSkillId(e.target.value);
+                const xp = Math.max(1, Number(xpInput) || 50000);
+                onChangeMode({ TargetXp: { skill_id: e.target.value || null, xp_gain: xp } });
+              }}
+              className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+            >
+              <option value="">Target Activity Skill</option>
+              {(catalog?.skills ?? []).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.display_name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {currentModeKind === "TargetDuration" && (
+          <div className="flex items-center gap-1.5 text-xs">
+            <label htmlFor="calc-target-duration" className="text-slate-400">
+              Hours:
+            </label>
+            <input
+              id="calc-target-duration"
+              type="number"
+              min={0.1}
+              step={0.5}
+              value={durationInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDurationInput(raw);
+                const hrs = Number(raw);
+                if (raw.trim() !== "" && Number.isFinite(hrs) && hrs >= 0.1) {
+                  onChangeMode({ TargetDuration: hrs });
+                }
+              }}
+              className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
+            />
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

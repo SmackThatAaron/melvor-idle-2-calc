@@ -1,0 +1,675 @@
+import {
+  AlertTriangle,
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  Coins,
+  Link2,
+  Lock,
+  RefreshCw,
+  Shield,
+  Sliders,
+  Wand2,
+} from "lucide-react";
+import { useId, useMemo, useState } from "react";
+
+import { GameIcon } from "../../components/GameIcon";
+import {
+  formatCompact,
+  formatGp,
+  formatHours,
+  shortEntityId,
+} from "../../lib/format";
+import type {
+  AutoEquipTarget,
+  CatalogIndexDto,
+  ChainNodeOverride,
+  ChainRequest,
+  ChainSimulationReport,
+  CombatTarget,
+  DepletionMode,
+  NodeReport,
+  PlayerProfile,
+  SourceKind,
+} from "../../lib/types";
+import { SourceDropdown } from "./SourceDropdown";
+import { resolveIconForEntity } from "./TargetPicker";
+
+export interface SupplyTreeTableProps {
+  report: ChainSimulationReport;
+  chainRequest: ChainRequest;
+  catalog: CatalogIndexDto | null;
+  profile: PlayerProfile;
+  previewLocked: boolean;
+  nodeOverrides: Record<string, ChainNodeOverride>;
+  keepByproducts: string[];
+  autoEquippingPathKey: string | null;
+  onSwapSource: (node: NodeReport, sourceId: string) => void;
+  onSavePreferredSource: (itemId: string, sourceId: string) => void;
+  onToggleBankFirst: (node: NodeReport, useBankFirst: boolean) => void;
+  onChangeConsumableMode: (node: NodeReport, itemId: string, mode: DepletionMode) => void;
+  onToggleKeepByproduct: (node: NodeReport, byproductItemIds: string[], keep: boolean) => void;
+  onAutoEquipNode: (node: NodeReport) => void;
+  onInspectNodeStats: (node: NodeReport) => void;
+  onOpenCombatLab: (target: CombatTarget) => void;
+}
+
+const DEPLETION_MODES: Array<{ value: DepletionMode; label: string }> = [
+  { value: "Deplete", label: "Deplete" },
+  { value: "SelfSustain", label: "Self-Sustain" },
+  { value: "Infinite", label: "Infinite" },
+];
+
+export function flattenNodeTree(root: NodeReport): NodeReport[] {
+  const result: NodeReport[] = [];
+  const visit = (node: NodeReport) => {
+    result.push(node);
+    for (const child of node.children) {
+      visit(child);
+    }
+  };
+  visit(root);
+  return result;
+}
+
+export function sourceKindToCombatTarget(
+  kind: SourceKind,
+  catalog: CatalogIndexDto | null,
+): CombatTarget | null {
+  if (typeof kind !== "object") return null;
+  if ("CombatDrop" in kind) {
+    const areaId = kind.CombatDrop.area_ids[0];
+    if (areaId) {
+      return {
+        EnemyInArea: { enemy_id: kind.CombatDrop.enemy_id, area_id: areaId },
+      };
+    }
+    return { Enemy: kind.CombatDrop.enemy_id };
+  }
+  if ("DungeonReward" in kind) {
+    return { Dungeon: kind.DungeonReward.dungeon_id };
+  }
+  if ("SlayerMaster" in kind) {
+    return { SlayerMaster: kind.SlayerMaster.master_id };
+  }
+  if ("CombatAreaReward" in kind) {
+    const area = catalog?.combat_areas.find((a) => a.id === kind.CombatAreaReward.area_id);
+    const enemyId = area?.enemies[0];
+    if (enemyId) {
+      return {
+        EnemyInArea: { enemy_id: enemyId, area_id: kind.CombatAreaReward.area_id },
+      };
+    }
+  }
+  return null;
+}
+
+export function sourceKindToAutoEquipTarget(
+  node: NodeReport,
+  chainRequest: ChainRequest,
+  catalog: CatalogIndexDto | null,
+): AutoEquipTarget {
+  const kind = node.source_kind;
+  const combatTarget = sourceKindToCombatTarget(kind, catalog);
+  if (combatTarget) {
+    return { Combat: combatTarget };
+  }
+  if (typeof kind === "object") {
+    if ("Gathering" in kind) {
+      const { skill_id, recipe_id } = kind.Gathering;
+      if (skill_id === "MelvorBase:Woodcutting") {
+        return { SkillAction: { Woodcutting: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Mining") {
+        return { SkillAction: { Mining: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Fishing") {
+        return {
+          SkillAction: { Fishing: { recipe_id, priority_product_id: node.item_id } },
+        };
+      }
+      if (skill_id === "MelvorBase:Hunting") {
+        return { SkillAction: { Hunting: { animal_id: recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Thieving") {
+        return { SkillAction: { Thieving: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Astrology") {
+        return { SkillAction: { Astrology: { constellation_id: recipe_id } } };
+      }
+    }
+    if ("Recipe" in kind) {
+      const { skill_id, recipe_id } = kind.Recipe;
+      if (skill_id === "MelvorBase:Cooking") {
+        return { SkillAction: { Cooking: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Herblore") {
+        return { SkillAction: { Herblore: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Firemaking") {
+        return { SkillAction: { Firemaking: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Farming") {
+        return { Passive: { GrainMill: { recipe_id } } };
+      }
+      return {
+        SkillAction: {
+          Artisan: { skill_id, recipe_id, alternative_reward_mode_id: null },
+        },
+      };
+    }
+    if ("Passive" in kind) {
+      const { skill_id, recipe_id } = kind.Passive;
+      if (skill_id === "MelvorBase:Farming") {
+        return { Passive: { Farming: { recipe_id } } };
+      }
+      if (skill_id === "MelvorBase:Ranching") {
+        return { Passive: { Ranching: { animal_id: recipe_id, target_item_id: node.item_id } } };
+      }
+    }
+    if ("AgilityReward" in kind) {
+      const course = catalog?.agility_courses.find((c) => c.id === kind.AgilityReward.course_id);
+      const pathId = kind.AgilityReward.path_id ?? course?.paths[0]?.id;
+      if (pathId) {
+        return {
+          SkillAction: {
+            Agility: { course_id: kind.AgilityReward.course_id, path_id: pathId },
+          },
+        };
+      }
+    }
+  }
+  return { Chain: chainRequest };
+}
+
+interface FlatTreeRow {
+  node: NodeReport;
+  depth: number;
+}
+
+export function SupplyTreeTable({
+  report,
+  chainRequest,
+  catalog,
+  profile,
+  previewLocked,
+  nodeOverrides,
+  keepByproducts,
+  autoEquippingPathKey,
+  onSwapSource,
+  onSavePreferredSource,
+  onToggleBankFirst,
+  onChangeConsumableMode,
+  onToggleKeepByproduct,
+  onAutoEquipNode,
+  onInspectNodeStats,
+  onOpenCombatLab,
+}: SupplyTreeTableProps) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const captionId = useId();
+
+  const skillNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of catalog?.skills ?? []) {
+      map.set(s.id, s.display_name);
+    }
+    return map;
+  }, [catalog?.skills]);
+
+  const itemNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of catalog?.items ?? []) {
+      map.set(item.id, item.display_name);
+    }
+    return map;
+  }, [catalog?.items]);
+
+  const rows = useMemo<FlatTreeRow[]>(() => {
+    const out: FlatTreeRow[] = [];
+    const visit = (node: NodeReport, depth: number) => {
+      out.push({ node, depth });
+      if (!collapsed.has(node.node_path_key)) {
+        for (const child of node.children) {
+          visit(child, depth + 1);
+        }
+      }
+    };
+    visit(report.root, 0);
+    return out;
+  }, [report.root, collapsed]);
+
+  const allCollapsibleKeys = useMemo(() => {
+    const keys: string[] = [];
+    const walk = (node: NodeReport) => {
+      if (node.children.length > 0) {
+        keys.push(node.node_path_key);
+        for (const c of node.children) walk(c);
+      }
+    };
+    walk(report.root);
+    return keys;
+  }, [report.root]);
+
+  const toggleCollapse = (pathKey: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(pathKey)) next.delete(pathKey);
+      else next.add(pathKey);
+      return next;
+    });
+  };
+
+  const keepSet = useMemo(() => new Set(keepByproducts), [keepByproducts]);
+
+  return (
+    <div className="space-y-2.5">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-slate-400">
+          <span>
+            <strong className="text-slate-200 tabular-nums">{rows.length}</strong> visible step(s)
+          </span>
+          {report.any_cycle_detected && (
+            <span className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200">
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              Cycle Detected (broken safely via fallback)
+            </span>
+          )}
+          {report.warnings.length > 0 && (
+            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200">
+              {report.warnings[0]}
+            </span>
+          )}
+        </div>
+
+        {allCollapsibleKeys.length > 0 && (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCollapsed(new Set())}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            >
+              Expand All
+            </button>
+            <button
+              type="button"
+              onClick={() => setCollapsed(new Set(allCollapsibleKeys))}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            >
+              Collapse All
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Responsive Semantic Tree Table (Modern Web Guidance) */}
+      <div
+        tabIndex={0}
+        role="region"
+        aria-labelledby={captionId}
+        className="mi2-table-wrapper rounded-xl border border-slate-800 bg-slate-900/75"
+      >
+        <table className="w-full min-w-[980px] border-separate border-spacing-0 text-left text-xs">
+          <caption id={captionId} className="visually-hidden">
+            Supply-chain breakdown table showing recursive dependencies, acquisition sources,
+            consumable depletion controls, time, XP, and GP cost
+          </caption>
+          <thead className="sticky top-0 z-10 bg-slate-950/95 text-[11px] font-semibold tracking-wide text-slate-400 uppercase backdrop-blur">
+            <tr>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+                Item / Step
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+                Qty Needed
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+                Source (Inline Δ)
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5">
+                Loadout / Consumables / Controls
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+                Active / Passive
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+                Skill XP
+              </th>
+              <th scope="col" className="border-b border-slate-800 px-3 py-2.5 text-right">
+                GP / Input Cost
+              </th>
+            </tr>
+          </thead>
+
+          <tbody>
+            {rows.map(({ node, depth }) => {
+              const hasChildren = node.children.length > 0;
+              const isCollapsed = collapsed.has(node.node_path_key);
+              const override = nodeOverrides[node.node_path_key];
+              const iconUrl = resolveIconForEntity(catalog, node.item_id, node.skill_id);
+              const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
+
+              const byproductIds = Object.keys(node.byproducts_produced).filter(
+                (id) => (node.byproducts_produced[id] ?? 0) > 0,
+              );
+              const keepingByproducts =
+                byproductIds.length > 0 &&
+                (override?.keep_byproduct === true ||
+                  byproductIds.every((id) => keepSet.has(id)));
+
+              const bankFirstDefault = report.mode !== "SteadyState" && depth > 0;
+              const bankFirstActive = override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault);
+
+              const totalXp = Object.values(node.xp_by_skill).reduce((a, b) => a + b, 0);
+              const totalCostGp =
+                node.direct_gp_cost +
+                node.banked_gp_cost +
+                node.non_self_farmed_consumable_gp_cost;
+
+              const isLocked = node.requirement_status !== "Unlocked";
+              const isAutoEquipping = autoEquippingPathKey === node.node_path_key;
+
+              return (
+                <tr
+                  key={node.node_path_key}
+                  data-testid={`tree-row-${node.node_path_key}`}
+                  className="border-b border-slate-800/70 align-top transition hover:bg-slate-800/35"
+                >
+                  {/* Column 1: Item & Tree Indentation & Badges */}
+                  <th
+                    scope="row"
+                    className="border-b border-slate-800/70 px-3 py-2.5 font-normal"
+                  >
+                    <div
+                      className="flex items-start gap-1.5"
+                      style={{ paddingLeft: `${depth * 18}px` }}
+                    >
+                      {hasChildren ? (
+                        <button
+                          type="button"
+                          aria-expanded={!isCollapsed}
+                          aria-label={`${isCollapsed ? "Expand" : "Collapse"} ${node.display_name} ingredients`}
+                          onClick={() => toggleCollapse(node.node_path_key)}
+                          className="mt-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      ) : (
+                        <span className="mt-1 inline-block h-3.5 w-4 shrink-0 border-b border-l border-slate-700/70" aria-hidden="true" />
+                      )}
+
+                      <GameIcon iconUrl={iconUrl} label={node.display_name} size={22} decorative />
+
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-100">{node.display_name}</div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                          {node.is_self_sustain_consumable && (
+                            <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                              Self-Sustain
+                            </span>
+                          )}
+                          {node.cycle_detected && (
+                            <span
+                              title={node.cycle_note ?? "Cycle detected and broken via fallback"}
+                              className="inline-flex items-center gap-0.5 rounded border border-rose-500/45 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200"
+                            >
+                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                              Cycle Detected
+                            </span>
+                          )}
+                          {node.shared_stock_items.length > 0 && (
+                            <span
+                              title={`Shared stock across nodes: ${node.shared_stock_items
+                                .map((id) => itemNameMap.get(id) ?? shortEntityId(id))
+                                .join(", ")}`}
+                              className="inline-flex items-center gap-0.5 rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                            >
+                              <Link2 className="h-3 w-3" aria-hidden="true" />
+                              Shared Stock ({node.shared_stock_items.length})
+                            </span>
+                          )}
+                          {isLocked && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                              Locked
+                            </span>
+                          )}
+                          {node.lethal_oneshot_warning && (
+                            <span className="rounded bg-rose-600/30 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                              Lethal
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </th>
+
+                  {/* Column 2: Qty Needed */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5 text-right tabular-nums">
+                    <div className="font-semibold text-slate-100">
+                      {formatCompact(node.qty_demanded)}
+                    </div>
+                    <div className="mt-0.5 space-y-0.5 text-[10px] text-slate-400">
+                      {node.qty_from_bank > 0 && (
+                        <div className="text-sky-300">Bank: {formatCompact(node.qty_from_bank)}</div>
+                      )}
+                      {node.qty_from_side_drops > 0 && (
+                        <div className="text-emerald-300">
+                          Side: {formatCompact(node.qty_from_side_drops)}
+                        </div>
+                      )}
+                      {node.qty_farmed > 0 && (
+                        <div>Farm: {formatCompact(node.qty_farmed)}</div>
+                      )}
+                    </div>
+                  </td>
+
+                  {/* Column 3: Interactive SourceDropdown */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5">
+                    <SourceDropdown
+                      node={node}
+                      chainRequest={chainRequest}
+                      catalog={catalog}
+                      previewLocked={previewLocked}
+                      preferredSourceId={profile.preferred_sources[node.item_id]}
+                      onSelectSource={(sourceId) => onSwapSource(node, sourceId)}
+                      onSavePreferredSource={onSavePreferredSource}
+                    />
+                  </td>
+
+                  {/* Column 4: Loadout / Consumables / Depletion / Quick Controls */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5">
+                    <div className="space-y-2">
+                      {/* Per-consumable depletion switch + burn rate & runtime */}
+                      {node.consumables.map((cons) => {
+                        const effectiveMode =
+                          override?.consumable_modes?.[cons.item_id] ?? cons.depletion_mode;
+                        return (
+                          <div
+                            key={cons.item_id}
+                            className="rounded-lg border border-slate-800 bg-slate-950/75 p-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                              <span className="font-medium text-slate-200">
+                                {cons.display_name}
+                              </span>
+                              <span className="text-slate-400 tabular-nums">
+                                {formatCompact(cons.burn_rate_per_hr)}/hr ·{" "}
+                                <span
+                                  className={
+                                    cons.depleted_mid_run
+                                      ? "font-semibold text-amber-300"
+                                      : "text-slate-300"
+                                  }
+                                >
+                                  {cons.stock_runtime_hours != null
+                                    ? `${formatHours(cons.stock_runtime_hours)} stock`
+                                    : "∞ stock"}
+                                </span>
+                              </span>
+                            </div>
+                            <div
+                              role="group"
+                              aria-label={`${cons.display_name} depletion mode`}
+                              className="mt-1 inline-flex overflow-hidden rounded border border-slate-700 bg-slate-900"
+                            >
+                              {DEPLETION_MODES.map((dm) => {
+                                const active = effectiveMode === dm.value;
+                                return (
+                                  <button
+                                    key={dm.value}
+                                    type="button"
+                                    aria-pressed={active}
+                                    onClick={() =>
+                                      onChangeConsumableMode(node, cons.item_id, dm.value)
+                                    }
+                                    className={`px-2 py-0.5 text-[10px] font-semibold transition ${
+                                      active
+                                        ? dm.value === "SelfSustain"
+                                          ? "bg-violet-500/30 text-violet-100"
+                                          : dm.value === "Infinite"
+                                            ? "bg-sky-500/25 text-sky-100"
+                                            : "bg-amber-500/25 text-amber-100"
+                                        : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                                    }`}
+                                  >
+                                    {dm.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {/* Per-node inline switches & actions */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={bankFirstActive}
+                          onClick={() => onToggleBankFirst(node, !bankFirstActive)}
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                            bankFirstActive
+                              ? "border-sky-500/45 bg-sky-500/15 text-sky-200"
+                              : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          <Archive className="h-3 w-3" aria-hidden="true" />
+                          Use Bank First
+                        </button>
+
+                        {byproductIds.length > 0 && (
+                          <button
+                            type="button"
+                            aria-pressed={keepingByproducts}
+                            onClick={() =>
+                              onToggleKeepByproduct(node, byproductIds, !keepingByproducts)
+                            }
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                              keepingByproducts
+                                ? "border-violet-500/45 bg-violet-500/15 text-violet-200"
+                                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                            }`}
+                          >
+                            <Coins className="h-3 w-3" aria-hidden="true" />
+                            Byproducts: {keepingByproducts ? "Keep" : "Sell"} ({byproductIds.length})
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={isAutoEquipping}
+                          onClick={() => onAutoEquipNode(node)}
+                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                        >
+                          {isAutoEquipping ? (
+                            <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Wand2 className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          Auto-Equip
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onInspectNodeStats(node)}
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 transition hover:border-sky-500/50 hover:text-sky-200"
+                        >
+                          <Sliders className="h-3 w-3" aria-hidden="true" />
+                          Inspect Stats
+                        </button>
+
+                        {combatTarget && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenCombatLab(combatTarget)}
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-500/25"
+                          >
+                            <Shield className="h-3 w-3" aria-hidden="true" />
+                            Combat Lab
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </td>
+
+                  {/* Column 5: Active / Passive Time */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5 text-right tabular-nums">
+                    <div className="font-semibold text-slate-100">
+                      {formatHours(node.active_hours)}
+                    </div>
+                    {node.passive_wall_hours > 0 && (
+                      <div className="mt-0.5 text-[11px] text-emerald-300">
+                        Passive: {formatHours(node.passive_wall_hours)}
+                        {node.passive_slots_allocated > 0 && ` (${node.passive_slots_allocated} plots)`}
+                      </div>
+                    )}
+                  </td>
+
+                  {/* Column 6: Skill XP */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5 text-right tabular-nums">
+                    <div className="font-semibold text-emerald-300">
+                      {totalXp > 0 ? `+${formatCompact(totalXp)}` : "—"}
+                    </div>
+                    <div className="mt-0.5 space-y-0.5 text-[10px] text-slate-400">
+                      {Object.entries(node.xp_by_skill).map(([sid, xp]) => (
+                        <div key={sid}>
+                          {skillNameMap.get(sid) ?? shortEntityId(sid)}: {formatCompact(xp)}
+                        </div>
+                      ))}
+                    </div>
+                  </td>
+
+                  {/* Column 7: Net GP / Input Cost */}
+                  <td className="border-b border-slate-800/70 px-3 py-2.5 text-right tabular-nums">
+                    <div
+                      className={`font-semibold ${
+                        totalCostGp > 0 ? "text-amber-300" : "text-slate-400"
+                      }`}
+                    >
+                      {totalCostGp > 0 ? `-${formatGp(totalCostGp)}` : "0 GP"}
+                    </div>
+                    <div className="mt-0.5 space-y-0.5 text-[10px] text-slate-400">
+                      {node.direct_gp_cost > 0 && (
+                        <div>Shop: {formatGp(node.direct_gp_cost)}</div>
+                      )}
+                      {node.banked_gp_cost > 0 && (
+                        <div>Bank: {formatGp(node.banked_gp_cost)}</div>
+                      )}
+                      {node.non_self_farmed_consumable_gp_cost > 0 && (
+                        <div>Cons: {formatGp(node.non_self_farmed_consumable_gp_cost)}</div>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

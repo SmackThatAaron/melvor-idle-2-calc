@@ -1,0 +1,1691 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { StrictMode, useState } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  AfkScheduleReport,
+  AlternativePreview,
+  AutoEquipResult,
+  CatalogIndexDto,
+  ChainRequest,
+  ChainSimulationReport,
+  ChainTarget,
+  CombatTarget,
+  DistributionSummary,
+  NodeReport,
+  PlayerProfile,
+  SyncStatusDto,
+} from "../../../lib/types";
+import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
+import { CalculatorView } from "../CalculatorView";
+
+const mockInvoke = vi.fn();
+const mockListen = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => mockListen(...args),
+}));
+
+type EventHandler = (event: { payload: unknown }) => void;
+
+let eventListeners: Map<string, Set<EventHandler>>;
+
+function emitTauriEvent(eventName: string, payload: unknown) {
+  const handlers = eventListeners.get(eventName);
+  if (!handlers) return;
+  for (const handler of [...handlers]) {
+    handler({ payload });
+  }
+}
+
+function buildDist(mean: number, p10: number, p50: number, p90: number): DistributionSummary {
+  return {
+    mean,
+    p50,
+    p10,
+    p90,
+    min: p10 * 0.9,
+    max: p90 * 1.1,
+    sample_count: 2000,
+    histogram: [
+      { min: p10 * 0.9, max: p10, count: 200, fraction: 0.1 },
+      { min: p10, max: p50, count: 800, fraction: 0.4 },
+      { min: p50, max: p90, count: 800, fraction: 0.4 },
+      { min: p90, max: p90 * 1.1, count: 200, fraction: 0.1 },
+    ],
+  };
+}
+
+function buildMockCatalog(): CatalogIndexDto {
+  return {
+    namespace: "MelvorBase",
+    fingerprint: {
+      binary_size: 987654,
+      binary_mtime_secs: 1734480000,
+      melvor_base_md5: "calc123hash",
+      pck_entry_count: 1900,
+    },
+    skills: [
+      {
+        id: "MelvorBase:Smithing",
+        display_name: "Smithing",
+        icon_url: "mi2icon://localhost/smithing.webp",
+        category: "Artisan",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Mining",
+        display_name: "Mining",
+        icon_url: "mi2icon://localhost/mining.webp",
+        category: "Gathering",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Cooking",
+        display_name: "Cooking",
+        icon_url: "mi2icon://localhost/cooking.webp",
+        category: "Artisan",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Herblore",
+        display_name: "Herblore",
+        icon_url: "mi2icon://localhost/herblore.webp",
+        category: "Artisan",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Farming",
+        display_name: "Farming",
+        icon_url: "mi2icon://localhost/farming.webp",
+        category: "Passive",
+        is_combat: false,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Attack",
+        display_name: "Attack",
+        icon_url: "mi2icon://localhost/attack.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+      {
+        id: "MelvorBase:Slayer",
+        display_name: "Slayer",
+        icon_url: "mi2icon://localhost/slayer.webp",
+        category: "Combat",
+        is_combat: true,
+        requirements: [],
+      },
+    ],
+    currencies: [
+      {
+        id: "MelvorBase:GP",
+        display_name: "GP",
+        display_name_short: "GP",
+        icon_url: "mi2icon://localhost/gp.webp",
+        display_priority: 1,
+      },
+    ],
+    items: [
+      {
+        id: "MelvorBase:BronzeBar",
+        display_name: "Bronze Bar",
+        description: "Smelted bronze metal bar.",
+        icon_url: "mi2icon://localhost/bronze_bar.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 40 },
+        bank_tags: ["Smithing"],
+        is_consumable: false,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:CopperOre",
+        display_name: "Copper Ore",
+        description: "Raw copper ore.",
+        icon_url: "mi2icon://localhost/copper_ore.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 10 },
+        bank_tags: ["Mining"],
+        is_consumable: false,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:TinOre",
+        display_name: "Tin Ore",
+        description: "Raw tin ore.",
+        icon_url: "mi2icon://localhost/tin_ore.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 10 },
+        bank_tags: ["Mining"],
+        is_consumable: false,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:MiningPotion1",
+        display_name: "Mining Potion I",
+        description: "Boosts Mining double chance.",
+        icon_url: "mi2icon://localhost/mining_potion.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 65 },
+        bank_tags: ["Herblore"],
+        is_consumable: true,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:CookedShrimp",
+        display_name: "Cooked Shrimp",
+        description: "Basic healing food.",
+        icon_url: "mi2icon://localhost/shrimp.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 12 },
+        bank_tags: ["Cooking"],
+        is_consumable: true,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: true,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: 30,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+      {
+        id: "MelvorBase:Ruby",
+        display_name: "Ruby",
+        description: "Uncut gem byproduct.",
+        icon_url: "mi2icon://localhost/ruby.webp",
+        sells_for: { currency_id: "MelvorBase:GP", quantity: 180 },
+        bank_tags: ["Mining"],
+        is_consumable: false,
+        is_equipment: false,
+        is_toolbelt: false,
+        is_weapon: false,
+        is_food: false,
+        is_openable: false,
+        equipment_slot_type: null,
+        occupies_slots: [],
+        toolbelt_slot: null,
+        weapon_type: null,
+        damage_type: null,
+        elements: [],
+        ammo_type: null,
+        base_healing: null,
+        can_equip_quantity: false,
+        equipment_requirements: [],
+        toolbelt_requirements: [],
+      },
+    ],
+    equipment_slots: [],
+    equipment_set_bonuses: [],
+    toolbelt_slots: [],
+    recipes: [
+      {
+        id: "MelvorBase:BronzeBarRecipe",
+        skill_id: "MelvorBase:Smithing",
+        kind: "artisan",
+        display_name: "Smelt Bronze Bar",
+        icon_url: "mi2icon://localhost/bronze_bar.webp",
+        category: "Bars",
+        target: {
+          SkillAction: {
+            Artisan: {
+              skill_id: "MelvorBase:Smithing",
+              recipe_id: "MelvorBase:BronzeBarRecipe",
+              alternative_reward_mode_id: null,
+            },
+          },
+        },
+        product_item_ids: ["MelvorBase:BronzeBar"],
+        ingredient_item_ids: ["MelvorBase:CopperOre", "MelvorBase:TinOre"],
+        base_experience: 25,
+        base_interval: 2.0,
+        requirements: [{ is_or: false, kind: { Level: { skill_id: "MelvorBase:Smithing", level: 1 } } }],
+      },
+      {
+        id: "MelvorBase:DragonBarRecipe",
+        skill_id: "MelvorBase:Smithing",
+        kind: "artisan",
+        display_name: "Smelt Dragon Bar",
+        icon_url: "mi2icon://localhost/dragon_bar.webp",
+        category: "Bars",
+        target: {
+          SkillAction: {
+            Artisan: {
+              skill_id: "MelvorBase:Smithing",
+              recipe_id: "MelvorBase:DragonBarRecipe",
+              alternative_reward_mode_id: null,
+            },
+          },
+        },
+        product_item_ids: ["MelvorBase:DragonBar"],
+        ingredient_item_ids: [],
+        base_experience: 220,
+        base_interval: 4.0,
+        requirements: [{ is_or: false, kind: { Level: { skill_id: "MelvorBase:Smithing", level: 95 } } }],
+      },
+      {
+        id: "MelvorBase:CopperVein",
+        skill_id: "MelvorBase:Mining",
+        kind: "mining",
+        display_name: "Mine Copper Ore",
+        icon_url: "mi2icon://localhost/copper_ore.webp",
+        category: "Ores",
+        target: {
+          SkillAction: {
+            Mining: { recipe_id: "MelvorBase:CopperVein" },
+          },
+        },
+        product_item_ids: ["MelvorBase:CopperOre"],
+        ingredient_item_ids: [],
+        base_experience: 14,
+        base_interval: 2.5,
+        requirements: [],
+      },
+    ],
+    enemies: [
+      {
+        id: "MelvorBase:CopperGolem",
+        display_name: "Copper Golem",
+        icon_url: "mi2icon://localhost/golem.webp",
+        levels: { "MelvorBase:Attack": 25 },
+        damage_type: "Melee",
+        element: "Earth",
+        area_ids: ["MelvorBase:Cavern"],
+        drop_item_ids: ["MelvorBase:CopperOre"],
+        requirements: [],
+      },
+    ],
+    combat_areas: [
+      {
+        id: "MelvorBase:Cavern",
+        display_name: "Copper Cavern",
+        icon_url: null,
+        category: "Standard",
+        difficulty: "Normal",
+        darkness: 0,
+        enemies: ["MelvorBase:CopperGolem"],
+        unlock_requirements: [],
+      },
+    ],
+    dungeons: [
+      {
+        id: "MelvorBase:GolemVault",
+        display_name: "Golem Vault",
+        icon_url: "mi2icon://localhost/vault.webp",
+        category: "Dungeon",
+        difficulty: "Normal",
+        darkness: 0,
+        wave_count: 5,
+        enemy_ids: ["MelvorBase:CopperGolem"],
+        reward_item_ids: ["MelvorBase:CopperOre"],
+        unlock_requirements: [{ is_or: false, kind: { Level: { skill_id: "MelvorBase:Attack", level: 10 } } }],
+      },
+    ],
+    slayer_masters: [
+      {
+        id: "MelvorBase:Vannaka",
+        display_name: "Vannaka",
+        icon_url: "mi2icon://localhost/slayer.webp",
+        areas: ["MelvorBase:Cavern"],
+        enemy_ids: ["MelvorBase:CopperGolem"],
+        base_task_length: 40,
+        reroll_cost: { currency_id: "MelvorBase:GP", quantity: 100 },
+        block_slot_count: 3,
+        block_cost: { currency_id: "MelvorBase:GP", quantity: 500 },
+        reward_currency: "MelvorBase:GP",
+        unlock_requirements: [],
+      },
+    ],
+    shop_categories: [],
+    shop_purchases: [],
+    quests: [],
+    pets: [],
+    mastery_guild_ranks: [],
+    mastery_guild_bonuses: [],
+    hunting_animals: [],
+    agility_techniques: [],
+    agility_courses: [],
+    agility_obstacles: [],
+    astrology_constellations: [],
+    astrology_nodes: [],
+    thieving_distractions: [],
+    thieving_heist_bonuses: [],
+    farming_categories: [],
+    farming_plots: [],
+    ranching_lands: [],
+    ranching_enclosures: [],
+    ranching_enclosure_upgrades: [],
+    ranching_animals: [],
+    ranching_animal_variants: [],
+    day_segments: [],
+    weather_types: [],
+    prayers: [],
+    prayer_slots: [],
+    magic_spells: [],
+    imbuements: [],
+    attack_stances: [],
+    weapon_types: [],
+    icon_urls: {
+      "MelvorBase:BronzeBar": "mi2icon://localhost/bronze_bar.webp",
+      "MelvorBase:CopperOre": "mi2icon://localhost/copper_ore.webp",
+      "MelvorBase:TinOre": "mi2icon://localhost/tin_ore.webp",
+      "MelvorBase:MiningPotion1": "mi2icon://localhost/mining_potion.webp",
+      "MelvorBase:CookedShrimp": "mi2icon://localhost/shrimp.webp",
+      "MelvorBase:Ruby": "mi2icon://localhost/ruby.webp",
+    },
+    unmodeled_schema_warnings: [
+      {
+        kind: "UnknownModifier",
+        path: "items/MelvorBase:BronzePickaxe",
+        key: "futurePatchOreCritChance",
+        detail: "Added in EA patch 0.2.1; ignored safely by simulator.",
+      },
+    ],
+    tier1_stats: {
+      raw_items: 100,
+      live_items: 95,
+      stripped_items: ["MelvorBase:DisabledDistillerySpirit"],
+      reachability_iterations: 2,
+      raw_bonfires: 3,
+      live_bonfires: 0,
+      raw_shop_purchases: 10,
+      live_shop_purchases: 10,
+      raw_enemies: 10,
+      live_enemies: 10,
+      raw_combat_areas: 4,
+      live_combat_areas: 4,
+      raw_dungeons: 2,
+      live_dungeons: 2,
+      raw_quests: 1,
+      live_quests: 1,
+      raw_pets: 1,
+      live_pets: 1,
+      raw_imbuements: 0,
+      live_imbuements: 0,
+      raw_artisan_recipes: 10,
+      live_artisan_recipes: 10,
+      raw_equipment_slots: 12,
+      live_equipment_slots: 12,
+      raw_prayer_slots: 2,
+      live_prayer_slots: 2,
+      raw_farming_categories: 4,
+      live_farming_categories: 3,
+    },
+  };
+}
+
+function buildMockSyncStatus(catalog: CatalogIndexDto): SyncStatusDto {
+  return {
+    synced: true,
+    patch_updated: false,
+    install: null,
+    fingerprint: catalog.fingerprint,
+    cache_dir: "/tmp/mi2-cache",
+    icons_cached: 6,
+    item_count: catalog.items.length,
+    skill_count: catalog.skills.length,
+    enemy_count: catalog.enemies.length,
+    dungeon_count: catalog.dungeons.length,
+    unmodeled_schema_warnings: catalog.unmodeled_schema_warnings,
+    tier1_stats: catalog.tier1_stats,
+    synced_at_epoch_ms: 1734480000000,
+    message: "Synced cleanly",
+  };
+}
+
+function buildMockProfile(catalog: CatalogIndexDto): PlayerProfile {
+  const p = createDefaultProfile("main", "Aaron", catalog);
+  p.skills["MelvorBase:Smithing"] = { level: 40, xp: 37224 };
+  p.skills["MelvorBase:Mining"] = { level: 35, xp: 22406 };
+  p.skills["MelvorBase:Attack"] = { level: 30, xp: 13363 };
+  p.owned_pool.bank_quantities["MelvorBase:CopperOre"] = 120;
+  p.owned_pool.consumable_quantities["MelvorBase:MiningPotion1"] = 50;
+  p.owned_pool.consumable_quantities["MelvorBase:CookedShrimp"] = 180;
+  p.afk_schedule = { Repeating: [6, 6, 12] };
+  return p;
+}
+
+function buildMockAfkScheduleReport(): AfkScheduleReport {
+  return {
+    schedule: { Repeating: [6, 6, 12] },
+    offline_cap_hours: 18,
+    cycle_hours: 24,
+    blocks: [
+      {
+        block_index: 0,
+        block_hours: 6,
+        effective_cap_hours: 6,
+        node_path_key: "MelvorBase:BronzeBar/MelvorBase:CopperOre",
+        item_id: "MelvorBase:CopperOre",
+        skill_id: "MelvorBase:Mining",
+        activity_label: "Mine Copper Ore",
+        is_input_bounded: false,
+        active_hours_used: 6,
+        idle_waste_hours: 0,
+        offline_cap_waste_hours: 0,
+        stall_reason: null,
+        items_produced: { "MelvorBase:CopperOre": 1800 },
+        xp_by_skill: { "MelvorBase:Mining": 28000 },
+        net_gp: 18000,
+        death_probability: 0,
+        stock_requirements: [
+          {
+            item_id: "MelvorBase:MiningPotion1",
+            display_name: "Mining Potion I",
+            kind: "Potion",
+            mean_needed: 18,
+            p90_needed: 24,
+            available_at_block_start: 50,
+            p90_shortfall: 0,
+            has_p90_shortfall: false,
+          },
+        ],
+        warnings: [],
+      },
+      {
+        block_index: 1,
+        block_hours: 6,
+        effective_cap_hours: 6,
+        node_path_key: "MelvorBase:BronzeBar",
+        item_id: "MelvorBase:BronzeBar",
+        skill_id: "MelvorBase:Smithing",
+        activity_label: "Smelt Bronze Bar",
+        is_input_bounded: true,
+        active_hours_used: 4.5,
+        idle_waste_hours: 1.5,
+        offline_cap_waste_hours: 0,
+        stall_reason: "Copper Ore stock exhausted after 4.5h",
+        items_produced: { "MelvorBase:BronzeBar": 950 },
+        xp_by_skill: { "MelvorBase:Smithing": 42000 },
+        net_gp: 38000,
+        death_probability: 0,
+        stock_requirements: [
+          {
+            item_id: "MelvorBase:TinOre",
+            display_name: "Tin Ore",
+            kind: "Input",
+            mean_needed: 950,
+            p90_needed: 1120,
+            available_at_block_start: 700,
+            p90_shortfall: 420,
+            has_p90_shortfall: true,
+          },
+        ],
+        warnings: ["Stock Tin Ore before starting Block 2"],
+      },
+      {
+        block_index: 2,
+        block_hours: 12,
+        effective_cap_hours: 12,
+        node_path_key: "MelvorBase:BronzeBar/MelvorBase:CopperOre",
+        item_id: "MelvorBase:CopperOre",
+        skill_id: "MelvorBase:Combat",
+        activity_label: "Kill Copper Golem",
+        is_input_bounded: true,
+        active_hours_used: 11.2,
+        idle_waste_hours: 0.8,
+        offline_cap_waste_hours: 0,
+        stall_reason: null,
+        items_produced: { "MelvorBase:CopperOre": 3100 },
+        xp_by_skill: { "MelvorBase:Attack": 54000 },
+        net_gp: 44000,
+        death_probability: 0.015,
+        stock_requirements: [
+          {
+            item_id: "MelvorBase:CookedShrimp",
+            display_name: "Cooked Shrimp",
+            kind: "Food",
+            mean_needed: 210,
+            p90_needed: 265,
+            available_at_block_start: 180,
+            p90_shortfall: 85,
+            has_p90_shortfall: true,
+          },
+        ],
+        warnings: [],
+      },
+    ],
+    total_active_hours: 21.7,
+    total_idle_waste_hours: 2.3,
+    idle_waste_fraction: 2.3 / 24,
+    true_xp_per_day: 124000,
+    true_total_xp_per_day: 152000,
+    true_net_gp_per_day: 100000,
+    xp_by_skill_per_day: {
+      "MelvorBase:Smithing": 42000,
+      "MelvorBase:Mining": 28000,
+      "MelvorBase:Attack": 54000,
+    },
+    passive_wall_hours_aligned: 8.5,
+    p90_shortfall_warnings: [
+      "Block 2 needs 1,120 Tin Ore for P90 safety (shortfall: 420)",
+      "Block 3 needs 265 Cooked Shrimp for P90 food safety (shortfall: 85)",
+    ],
+    max_death_probability: 0.015,
+    baseline_evaluation: {
+      blocks: [],
+      cycle_hours: 24,
+      total_active_hours: 18.0,
+      total_idle_waste_hours: 6.0,
+      idle_waste_fraction: 0.25,
+      true_target_xp_per_day: 96000,
+      true_total_xp_per_day: 118000,
+      true_net_gp_per_day: 79000,
+      xp_by_skill_per_day: {},
+      passive_wall_hours_aligned: 6.0,
+      p90_shortfall_warnings: [],
+      max_death_probability: 0.02,
+    },
+    idle_waste_saved_hours: 3.7,
+    xp_per_day_gain: 28000,
+    net_gp_per_day_gain: 21000,
+  };
+}
+
+function buildMockReport(overrides?: {
+  activeHours?: number;
+  trueNetGpPerHr?: number;
+  effectiveTargetXpPerHr?: number;
+  totalCombinedXpPerHr?: number;
+  deathProbability?: number;
+  copperSourceId?: string;
+  copperSourceLabel?: string;
+  copperIsCombat?: boolean;
+  includeAfk?: boolean;
+  cycleDetected?: boolean;
+}): ChainSimulationReport {
+  const activeHours = overrides?.activeHours ?? 4.0;
+  const trueNetGpPerHr = overrides?.trueNetGpPerHr ?? 18500;
+  const effectiveTargetXpPerHr = overrides?.effectiveTargetXpPerHr ?? 24000;
+  const totalCombinedXpPerHr = overrides?.totalCombinedXpPerHr ?? 36500;
+  const deathProbability = overrides?.deathProbability ?? 0.02;
+  const copperSourceId = overrides?.copperSourceId ?? "gather:MelvorBase:Mining:MelvorBase:CopperVein";
+  const copperSourceLabel = overrides?.copperSourceLabel ?? "Mine Copper Ore";
+  const copperIsCombat = overrides?.copperIsCombat ?? false;
+
+  const copperNode: NodeReport = {
+    node_path: ["MelvorBase:BronzeBar", "MelvorBase:CopperOre"],
+    node_path_key: "MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    item_id: "MelvorBase:CopperOre",
+    display_name: "Copper Ore",
+    is_self_sustain_consumable: false,
+    source_id: copperSourceId,
+    source_kind: copperIsCombat
+      ? { CombatDrop: { enemy_id: "MelvorBase:CopperGolem", area_ids: ["MelvorBase:Cavern"] } }
+      : { Gathering: { skill_id: "MelvorBase:Mining", recipe_id: "MelvorBase:CopperVein" } },
+    source_label: copperSourceLabel,
+    skill_id: copperIsCombat ? "MelvorBase:Combat" : "MelvorBase:Mining",
+    selection_reason: copperIsCombat ? "ExplicitOverride" : "AutoOptimized",
+    cycle_detected: overrides?.cycleDetected ?? false,
+    cycle_note: overrides?.cycleDetected ? "Circular dependency broken via bank fallback" : null,
+    qty_demanded: 1000,
+    qty_from_side_drops: 50,
+    qty_from_bank: 120,
+    qty_farmed: 830,
+    qty_produced: 880,
+    active_hours: activeHours * 0.55,
+    passive_wall_hours: 0,
+    passive_slots_allocated: 0,
+    actions_completed: 650,
+    xp_by_skill: { "MelvorBase:Mining": 12400 },
+    direct_gp_cost: 0,
+    banked_gp_cost: 1200,
+    non_self_farmed_consumable_gp_cost: 975,
+    byproducts_produced: { "MelvorBase:Ruby": 14 },
+    consumables: [
+      {
+        item_id: "MelvorBase:MiningPotion1",
+        display_name: "Mining Potion I",
+        depletion_mode: "Deplete",
+        starting_stock: 50,
+        total_consumed: 15,
+        burn_rate_per_hr: 6.8,
+        stock_runtime_hours: 7.35,
+        depleted_mid_run: false,
+        gp_cost: 975,
+      },
+    ],
+    shared_stock_items: ["MelvorBase:MiningPotion1"],
+    auto_eat_triggers_per_hr: copperIsCombat ? 42 : 0,
+    food_per_hr: copperIsCombat ? 55 : 0,
+    death_probability: copperIsCombat ? deathProbability : 0,
+    lethal_oneshot_warning: copperIsCombat && deathProbability >= 0.05,
+    requirement_status: "Unlocked",
+    stat_breakdown: {
+      global_stats: {
+        SkillInterval: {
+          stat_key: "SkillInterval",
+          final_value: -0.25,
+          clamped_from: -0.35,
+          contributions: [
+            {
+              source_kind: "Toolbelt",
+              source_id: "MelvorBase:MithrilPickaxe",
+              source_name: "Mithril Pickaxe",
+              base_value: -0.2,
+              source_multiplier: 1,
+              scaling_factor: 1,
+              condition_weight: 1,
+              effective_value: -0.2,
+              via_stat_group: null,
+            },
+            {
+              source_kind: "Potion",
+              source_id: "MelvorBase:MiningPotion1",
+              source_name: "Mining Potion I",
+              base_value: -0.15,
+              source_multiplier: 1,
+              scaling_factor: 1,
+              condition_weight: 1,
+              effective_value: -0.15,
+              via_stat_group: "MiningEfficiency",
+            },
+          ],
+        },
+      },
+      component_stats: {
+        "MelvorBase:MiningAction::DoubleChance": {
+          stat_key: "MelvorBase:MiningAction::DoubleChance",
+          final_value: 0.18,
+          clamped_from: null,
+          contributions: [
+            {
+              source_kind: "Pet",
+              source_id: "MelvorBase:Rocky",
+              source_name: "Rocky the Golem",
+              base_value: 0.18,
+              source_multiplier: 1,
+              scaling_factor: 1,
+              condition_weight: 1,
+              effective_value: 0.18,
+              via_stat_group: null,
+            },
+          ],
+        },
+      },
+      auto_eat_threshold: {
+        stat_key: "AutoEatThreshold",
+        final_value: 0.3,
+        clamped_from: null,
+        contributions: [
+          {
+            source_kind: "Shop",
+            source_id: "MelvorBase:AutoEatTier2",
+            source_name: "Auto-Eat Tier II",
+            base_value: 0.3,
+            source_multiplier: 1,
+            scaling_factor: 1,
+            condition_weight: 1,
+            effective_value: 0.3,
+            via_stat_group: null,
+          },
+        ],
+      },
+      auto_eat_limit: {
+        stat_key: "AutoEatLimit",
+        final_value: 0.6,
+        clamped_from: null,
+        contributions: [],
+      },
+      auto_eat_efficiency: {
+        stat_key: "AutoEatEfficiency",
+        final_value: 0.8,
+        clamped_from: null,
+        contributions: [],
+      },
+      ranching_pack_satisfaction: null,
+      unmodeled_modifiers: [
+        {
+          kind: "UnknownModifier",
+          path: "items/MelvorBase:MiningPotion1",
+          key: "experimentalVeinEcho",
+          detail: "Unmodeled EA modifier key on Mining Potion I",
+        },
+      ],
+    },
+    loadout_used: createEmptySkillLoadout(),
+    children: [],
+  };
+
+  const rootNode: NodeReport = {
+    node_path: ["MelvorBase:BronzeBar"],
+    node_path_key: "MelvorBase:BronzeBar",
+    item_id: "MelvorBase:BronzeBar",
+    display_name: "Bronze Bar",
+    is_self_sustain_consumable: false,
+    source_id: "recipe:MelvorBase:Smithing:MelvorBase:BronzeBarRecipe",
+    source_kind: {
+      Recipe: {
+        skill_id: "MelvorBase:Smithing",
+        recipe_id: "MelvorBase:BronzeBarRecipe",
+      },
+    },
+    source_label: "Smelt Bronze Bar",
+    skill_id: "MelvorBase:Smithing",
+    selection_reason: "TargetActivity",
+    cycle_detected: false,
+    cycle_note: null,
+    qty_demanded: 1000,
+    qty_from_side_drops: 0,
+    qty_from_bank: 0,
+    qty_farmed: 1000,
+    qty_produced: 1000,
+    active_hours: activeHours * 0.45,
+    passive_wall_hours: 1.5,
+    passive_slots_allocated: 2,
+    actions_completed: 1000,
+    xp_by_skill: { "MelvorBase:Smithing": 25000 },
+    direct_gp_cost: 500,
+    banked_gp_cost: 0,
+    non_self_farmed_consumable_gp_cost: 0,
+    byproducts_produced: {},
+    consumables: [],
+    shared_stock_items: [],
+    auto_eat_triggers_per_hr: 0,
+    food_per_hr: 0,
+    death_probability: 0,
+    lethal_oneshot_warning: false,
+    requirement_status: "Unlocked",
+    stat_breakdown: copperNode.stat_breakdown,
+    loadout_used: createEmptySkillLoadout(),
+    children: [copperNode],
+  };
+
+  return {
+    stage: 2,
+    trials_completed: 2000,
+    target: { Item: { item_id: "MelvorBase:BronzeBar" } },
+    mode: { TargetQuantity: 1000 },
+    denominator: "ActiveTime",
+    objective: "TrueNetGpPerHr",
+    target_skill_id: "MelvorBase:Smithing",
+    any_cycle_detected: overrides?.cycleDetected ?? false,
+    output_quantity: 1000,
+    active_hours: activeHours,
+    passive_wall_hours: 1.5,
+    denominator_hours: activeHours,
+    output_gp: 40000,
+    byproduct_gp: 2520,
+    direct_gp: 500,
+    banked_gp: 1200,
+    gp_non_self_farmed_consumables: 975,
+    raw_farmed_inputs_gp: 22000,
+    opportunity_cost_margin_total: 17845,
+    true_net_gp_per_hr: trueNetGpPerHr,
+    effective_target_xp_per_hr: effectiveTargetXpPerHr,
+    total_combined_xp_per_hr: totalCombinedXpPerHr,
+    xp_by_skill: {
+      "MelvorBase:Smithing": 25000,
+      "MelvorBase:Mining": 12400,
+    },
+    xp_per_hr_by_skill: {
+      "MelvorBase:Smithing": effectiveTargetXpPerHr,
+      "MelvorBase:Mining": totalCombinedXpPerHr - effectiveTargetXpPerHr,
+    },
+    step_only_xp_per_hr: 48000,
+    step_only_gp_per_hr: 31000,
+    opportunity_cost_margin_per_hr: 4461,
+    net_surplus_byproducts: { "MelvorBase:Ruby": 14 },
+    side_drops_credited: { "MelvorBase:CopperOre": 50 },
+    auto_eat_triggers_per_hr: copperIsCombat ? 42 : 0,
+    food_per_hr: copperIsCombat ? 55 : 0,
+    death_probability: deathProbability,
+    lethal_oneshot_warning: copperIsCombat && deathProbability >= 0.05,
+    time_hours_dist: buildDist(activeHours, activeHours * 0.9, activeHours, activeHours * 1.12),
+    net_gp_per_hr_dist: buildDist(
+      trueNetGpPerHr,
+      trueNetGpPerHr * 0.88,
+      trueNetGpPerHr,
+      trueNetGpPerHr * 1.14,
+    ),
+    target_xp_per_hr_dist: buildDist(
+      effectiveTargetXpPerHr,
+      effectiveTargetXpPerHr * 0.92,
+      effectiveTargetXpPerHr,
+      effectiveTargetXpPerHr * 1.08,
+    ),
+    total_xp_per_hr_dist: buildDist(
+      totalCombinedXpPerHr,
+      totalCombinedXpPerHr * 0.92,
+      totalCombinedXpPerHr,
+      totalCombinedXpPerHr * 1.08,
+    ),
+    food_per_hr_dist: buildDist(55, 40, 54, 72),
+    root: rootNode,
+    displaced_farming_plots: [],
+    displaced_ranching_lands: [],
+    afk_schedule_report: overrides?.includeAfk ? buildMockAfkScheduleReport() : null,
+    warnings: [],
+  };
+}
+
+function buildMockAlternatives(): AlternativePreview[] {
+  return [
+    {
+      source_id: "gather:MelvorBase:Mining:MelvorBase:CopperVein",
+      source_kind: {
+        Gathering: { skill_id: "MelvorBase:Mining", recipe_id: "MelvorBase:CopperVein" },
+      },
+      label: "Mine Copper Ore",
+      skill_id: "MelvorBase:Mining",
+      requirement_status: "Unlocked",
+      is_current_selection: true,
+      cycle_detected: false,
+      active_hours: 4.0,
+      passive_wall_hours: 1.5,
+      denominator_hours: 4.0,
+      effective_target_xp_per_hr: 24000,
+      total_combined_xp_per_hr: 36500,
+      true_net_gp_per_hr: 18500,
+      death_probability: 0,
+      delta: {
+        delta_time_hours: 0,
+        delta_active_hours: 0,
+        delta_passive_hours: 0,
+        delta_target_xp_per_hr: 0,
+        delta_total_xp_per_hr: 0,
+        delta_net_gp_per_hr: 0,
+        delta_death_probability: 0,
+        delta_death_pct: 0,
+      },
+    },
+    {
+      source_id: "combat:MelvorBase:CopperGolem",
+      source_kind: {
+        CombatDrop: { enemy_id: "MelvorBase:CopperGolem", area_ids: ["MelvorBase:Cavern"] },
+      },
+      label: "Kill Copper Golem",
+      skill_id: "MelvorBase:Combat",
+      requirement_status: "Unlocked",
+      is_current_selection: false,
+      cycle_detected: false,
+      active_hours: 3.2,
+      passive_wall_hours: 1.5,
+      denominator_hours: 3.2,
+      effective_target_xp_per_hr: 29500,
+      total_combined_xp_per_hr: 44000,
+      true_net_gp_per_hr: 24750,
+      death_probability: 0.035,
+      delta: {
+        delta_time_hours: -0.8,
+        delta_active_hours: -0.8,
+        delta_passive_hours: 0,
+        delta_target_xp_per_hr: 5500,
+        delta_total_xp_per_hr: 7500,
+        delta_net_gp_per_hr: 6250,
+        delta_death_probability: 0.035,
+        delta_death_pct: 3.5,
+      },
+    },
+    {
+      source_id: "bank:MelvorBase:CopperOre",
+      source_kind: "UseBankStock",
+      label: "Use Bank Stock",
+      skill_id: null,
+      requirement_status: "Unlocked",
+      is_current_selection: false,
+      cycle_detected: false,
+      active_hours: 2.0,
+      passive_wall_hours: 1.5,
+      denominator_hours: 2.0,
+      effective_target_xp_per_hr: 40000,
+      total_combined_xp_per_hr: 40000,
+      true_net_gp_per_hr: 14000,
+      death_probability: 0,
+      delta: {
+        delta_time_hours: -2.0,
+        delta_active_hours: -2.0,
+        delta_passive_hours: 0,
+        delta_target_xp_per_hr: 16000,
+        delta_total_xp_per_hr: 3500,
+        delta_net_gp_per_hr: -4500,
+        delta_death_probability: 0,
+        delta_death_pct: 0,
+      },
+    },
+    // Tier-1 disabled/stripped defensive guard test option
+    {
+      source_id: "passive:MelvorBase:Farming:MelvorBase:DistilleryCopper",
+      source_kind: {
+        Passive: { skill_id: "MelvorBase:Farming", recipe_id: "MelvorBase:DistilleryCopper" },
+      },
+      label: "Distillery Secret Brew",
+      skill_id: "MelvorBase:Farming",
+      requirement_status: "Unlocked",
+      is_current_selection: false,
+      cycle_detected: false,
+      active_hours: 1.0,
+      passive_wall_hours: 1.0,
+      denominator_hours: 1.0,
+      effective_target_xp_per_hr: 99999,
+      total_combined_xp_per_hr: 99999,
+      true_net_gp_per_hr: 99999,
+      death_probability: 0,
+      delta: {
+        delta_time_hours: -3.0,
+        delta_active_hours: -3.0,
+        delta_passive_hours: 0,
+        delta_target_xp_per_hr: 75000,
+        delta_total_xp_per_hr: 63000,
+        delta_net_gp_per_hr: 81000,
+        delta_death_probability: 0,
+        delta_death_pct: 0,
+      },
+    },
+    // Tier-2 locked option (hidden when previewLocked=false)
+    {
+      source_id: "gather:MelvorBase:Mining:MelvorBase:LockedMasterVein",
+      source_kind: {
+        Gathering: { skill_id: "MelvorBase:Mining", recipe_id: "MelvorBase:LockedMasterVein" },
+      },
+      label: "Master Copper Vein",
+      skill_id: "MelvorBase:Mining",
+      requirement_status: {
+        Locked: [
+          {
+            kind: "Level",
+            description: "Mining Lv 99",
+            target_id: "MelvorBase:Mining",
+            required: 99,
+            current: 35,
+          },
+        ],
+      },
+      is_current_selection: false,
+      cycle_detected: false,
+      active_hours: 2.5,
+      passive_wall_hours: 1.5,
+      denominator_hours: 2.5,
+      effective_target_xp_per_hr: 31000,
+      total_combined_xp_per_hr: 42000,
+      true_net_gp_per_hr: 22000,
+      death_probability: 0,
+      delta: {
+        delta_time_hours: -1.5,
+        delta_active_hours: -1.5,
+        delta_passive_hours: 0,
+        delta_target_xp_per_hr: 7000,
+        delta_total_xp_per_hr: 5500,
+        delta_net_gp_per_hr: 3500,
+        delta_death_probability: 0,
+        delta_death_pct: 0,
+      },
+    },
+  ];
+}
+
+function renderCalculator(options?: {
+  previewLocked?: boolean;
+  initialTarget?: ChainTarget | null;
+  onOpenCombatLab?: (target: CombatTarget) => void;
+  onOpenAfkSchedule?: () => void;
+  strictMode?: boolean;
+}) {
+  const catalog = buildMockCatalog();
+  const syncStatus = buildMockSyncStatus(catalog);
+  const initialProfile = buildMockProfile(catalog);
+  const onOpenCombatLab = options?.onOpenCombatLab ?? vi.fn();
+  const onOpenAfkSchedule = options?.onOpenAfkSchedule ?? vi.fn();
+  const onSaveProfile = vi.fn().mockResolvedValue(undefined);
+
+  function Harness() {
+    const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
+    const [target, setTarget] = useState<ChainTarget | null>(
+      options?.initialTarget !== undefined
+        ? options.initialTarget
+        : { Item: { item_id: "MelvorBase:BronzeBar" } },
+    );
+    return (
+      <CalculatorView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={syncStatus}
+        denominator="ActiveTime"
+        previewLocked={options?.previewLocked ?? false}
+        trialDepth={2000}
+        selectedTarget={target}
+        onSelectTarget={setTarget}
+        onChangeProfile={setProfile}
+        onSaveProfile={onSaveProfile}
+        onOpenAfkSchedule={onOpenAfkSchedule}
+        onOpenCombatLab={onOpenCombatLab}
+      />
+    );
+  }
+
+  const ui = options?.strictMode ? (
+    <StrictMode>
+      <Harness />
+    </StrictMode>
+  ) : (
+    <Harness />
+  );
+
+  return {
+    ...render(ui),
+    catalog,
+    onOpenCombatLab,
+    onOpenAfkSchedule,
+    onSaveProfile,
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  eventListeners = new Map();
+
+  mockListen.mockImplementation(async (eventName: string, handler: EventHandler) => {
+    let set = eventListeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      eventListeners.set(eventName, set);
+    }
+    set.add(handler);
+    return () => {
+      set?.delete(handler);
+    };
+  });
+});
+
+describe("Task 11: Supply-Chain Calculator Workspace", () => {
+  it("test_source_dropdown_displays_live_inline_deltas_and_swaps_source", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    const chainRequests: ChainRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        const req = args.req as ChainRequest;
+        chainRequests.push(req);
+        const jobId = nextJobId++;
+        return { job_id: jobId };
+      }
+      if (cmd === "preview_alternatives") {
+        return buildMockAlternatives();
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport(),
+      });
+    });
+
+    expect(await screen.findByText("Copper Ore")).toBeInTheDocument();
+
+    const copperRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre");
+    const dropdownTrigger = within(copperRow).getByRole("button", {
+      name: /Mine Copper Ore/i,
+    });
+    await user.click(dropdownTrigger);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "preview_alternatives",
+        expect.objectContaining({
+          node_path: ["MelvorBase:BronzeBar", "MelvorBase:CopperOre"],
+        }),
+      );
+    });
+
+    const dropdownPanel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+
+    // Renders unlocked alternatives with inline Δ Time, Δ XP/hr, Δ GP/hr, Δ Death % pills
+    expect(within(dropdownPanel).getByText("Kill Copper Golem")).toBeInTheDocument();
+    expect(within(dropdownPanel).getByText("Use Bank Stock")).toBeInTheDocument();
+    expect(within(dropdownPanel).getByText(/-48m/i)).toBeInTheDocument();
+    expect(within(dropdownPanel).getByText(/\+5,500 XP\/hr/i)).toBeInTheDocument();
+    expect(within(dropdownPanel).getByText(/\+6,250 GP\/hr/i)).toBeInTheDocument();
+    expect(within(dropdownPanel).getByText(/\+3\.5% Death/i)).toBeInTheDocument();
+
+    // Hides Tier-1 stripped Distillery option AND hides Tier-2 locked option when previewLocked=false
+    expect(within(dropdownPanel).queryByText("Distillery Secret Brew")).not.toBeInTheDocument();
+    expect(within(dropdownPanel).queryByText("Master Copper Vein")).not.toBeInTheDocument();
+
+    // Selecting Kill Copper Golem updates node_overrides and triggers a fresh start_chain_sim
+    await user.click(within(dropdownPanel).getByRole("button", { name: /Kill Copper Golem/i }));
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBeGreaterThanOrEqual(2);
+    });
+    const lastReq = chainRequests[chainRequests.length - 1];
+    expect(
+      lastReq.node_overrides?.["MelvorBase:BronzeBar/MelvorBase:CopperOre"]?.source_id,
+    ).toBe("combat:MelvorBase:CopperGolem");
+  });
+
+  it("test_pin_baseline_renders_side_by_side_diffs", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") {
+        return { job_id: nextJobId++ };
+      }
+      if (cmd === "preview_alternatives") {
+        return buildMockAlternatives();
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({
+          activeHours: 4.0,
+          trueNetGpPerHr: 18500,
+          effectiveTargetXpPerHr: 24000,
+          totalCombinedXpPerHr: 36500,
+          deathProbability: 0.01,
+        }),
+      });
+    });
+
+    const pinButton = await screen.findByRole("button", { name: /Pin Baseline/i });
+    await user.click(pinButton);
+
+    // Swap Copper Ore source to Kill Copper Golem
+    const copperRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre");
+    await user.click(within(copperRow).getByRole("button", { name: /Mine Copper Ore/i }));
+    const panel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(panel).getByRole("button", { name: /Kill Copper Golem/i }));
+
+    await waitFor(() => {
+      expect(nextJobId).toBeGreaterThanOrEqual(3);
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: buildMockReport({
+          activeHours: 3.0,
+          trueNetGpPerHr: 24500,
+          effectiveTargetXpPerHr: 30000,
+          totalCombinedXpPerHr: 44000,
+          deathProbability: 0.04,
+          copperSourceId: "combat:MelvorBase:CopperGolem",
+          copperSourceLabel: "Kill Copper Golem",
+          copperIsCombat: true,
+        }),
+      });
+    });
+
+    const diffBar = await screen.findByTestId("baseline-diff-strip");
+    expect(within(diffBar).getByText(/-1h/i)).toBeInTheDocument();
+    expect(within(diffBar).getByText(/\+6,000 GP\/hr/i)).toBeInTheDocument();
+    expect(within(diffBar).getByText(/\+6,000 XP\/hr/i)).toBeInTheDocument();
+    expect(within(diffBar).getByText(/\+7,500 Total XP\/hr/i)).toBeInTheDocument();
+    expect(within(diffBar).getByText(/\+3\.0% Death/i)).toBeInTheDocument();
+  });
+
+  it("test_ui_ignores_out_of_order_sim_events", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") {
+        return { job_id: nextJobId++ };
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    // Job 1 started
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    // Trigger Job 2 BEFORE Job 1 finishes by switching calculation mode
+    const maxStockBtn = screen.getByRole("button", { name: /Max From Stock/i });
+    await user.click(maxStockBtn);
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(3);
+    });
+
+    // Emit stale sim:complete for Job 1 AFTER Job 2 started
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({
+          trueNetGpPerHr: 11111,
+          effectiveTargetXpPerHr: 11111,
+        }),
+      });
+    });
+
+    // Stale Job 1 payload MUST be discarded silently
+    expect(screen.queryByText(/11\.1K GP\/hr/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/11,111/)).not.toBeInTheDocument();
+
+    // Emit Job 2's valid sim:complete
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: buildMockReport({
+          trueNetGpPerHr: 77700,
+          effectiveTargetXpPerHr: 52500,
+        }),
+      });
+    });
+
+    expect(await screen.findByText(/77\.7K GP\/hr/i)).toBeInTheDocument();
+    expect(screen.getByText(/52\.5K XP\/hr/i)).toBeInTheDocument();
+
+    // A late stale error from Job 1 must also be ignored
+    act(() => {
+      emitTauriEvent("sim:error", {
+        job_id: 1,
+        message: "Stale job 1 failure",
+      });
+    });
+    expect(screen.queryByText(/Stale job 1 failure/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/77\.7K GP\/hr/i)).toBeInTheDocument();
+  });
+
+  it("test_consumable_depletion_switch_and_stat_inspector_provenance", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    const chainRequests: ChainRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        chainRequests.push(args.req as ChainRequest);
+        return { job_id: nextJobId++ };
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBe(1);
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport(),
+      });
+    });
+
+    const copperRow = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    expect(within(copperRow).getByText(/Mining Potion I/i)).toBeInTheDocument();
+    expect(within(copperRow).getByText(/6\.80?\/hr/i)).toBeInTheDocument();
+
+    // Toggle Mining Potion I from Deplete -> SelfSustain -> Infinite
+    const selfSustainBtn = within(copperRow).getByRole("button", { name: /^Self-Sustain$/i });
+    await user.click(selfSustainBtn);
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(
+      chainRequests[chainRequests.length - 1].node_overrides?.[
+        "MelvorBase:BronzeBar/MelvorBase:CopperOre"
+      ]?.consumable_modes?.["MelvorBase:MiningPotion1"],
+    ).toBe("SelfSustain");
+
+    const infiniteBtn = within(copperRow).getByRole("button", { name: /^Infinite$/i });
+    await user.click(infiniteBtn);
+
+    await waitFor(() => {
+      expect(
+        chainRequests[chainRequests.length - 1].node_overrides?.[
+          "MelvorBase:BronzeBar/MelvorBase:CopperOre"
+        ]?.consumable_modes?.["MelvorBase:MiningPotion1"],
+      ).toBe("Infinite");
+    });
+
+    // Open StatInspectorDrawer from the row's "Inspect Stats" button
+    const inspectBtn = within(copperRow).getByRole("button", { name: /Inspect Stats/i });
+    await user.click(inspectBtn);
+
+    const drawer = await screen.findByTestId("stat-inspector-drawer");
+    expect(within(drawer).getByText("Mithril Pickaxe")).toBeInTheDocument();
+    expect(within(drawer).getByText("Mining Potion I")).toBeInTheDocument();
+    expect(within(drawer).getByText("Rocky the Golem")).toBeInTheDocument();
+    expect(within(drawer).getByText(/Clamped from/i)).toBeInTheDocument();
+
+    // Both node unmodeled_modifiers and catalog unmodeled_schema_warnings must render clearly
+    expect(within(drawer).getByText(/experimentalVeinEcho/i)).toBeInTheDocument();
+    expect(within(drawer).getByText(/futurePatchOreCritChance/i)).toBeInTheDocument();
+  });
+
+  it("test_afk_timeline_tab_shows_blocks_idle_waste_and_p90_buffers", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") {
+        return { job_id: nextJobId++ };
+      }
+      if (cmd === "optimize_afk_schedule") {
+        return buildMockAfkScheduleReport();
+      }
+      return null;
+    });
+
+    const { onOpenAfkSchedule } = renderCalculator();
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({ includeAfk: true }),
+      });
+    });
+
+    const afkTab = await screen.findByRole("tab", { name: /AFK Timeline/i });
+    await user.click(afkTab);
+
+    const panel = await screen.findByTestId("afk-timeline-panel");
+    // Blocks [6h, 6h, 12h] and assignments
+    expect(within(panel).getByText(/Block 1 · 6h/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/Block 2 · 6h/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/Block 3 · 12h/i)).toBeInTheDocument();
+    expect(within(panel).getAllByText(/Mine Copper Ore/i).length).toBeGreaterThanOrEqual(1);
+    expect(within(panel).getAllByText(/Smelt Bronze Bar/i).length).toBeGreaterThanOrEqual(1);
+    expect(within(panel).getAllByText(/Kill Copper Golem/i).length).toBeGreaterThanOrEqual(1);
+
+    // Idle waste hours & percentage badge + true XP/day & GP/day
+    expect(within(panel).getByText(/2h 18m/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/9\.6%/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/124\.0K XP\/day/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/100\.0K GP\/day/i)).toBeInTheDocument();
+
+    // P90 safety buffer checklist & shortfall warnings
+    expect(within(panel).getByText("Tin Ore")).toBeInTheDocument();
+    expect(within(panel).getByText("Cooked Shrimp")).toBeInTheDocument();
+    expect(within(panel).getByText(/Shortfall 420/i)).toBeInTheDocument();
+    expect(within(panel).getByText(/Shortfall 85/i)).toBeInTheDocument();
+
+    // Balance vs Baseline toggle works cleanly
+    await user.click(within(panel).getByRole("button", { name: /Unbalanced Baseline/i }));
+    expect(within(panel).getByText(/96\.0K XP\/day/i)).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: /Auto-Balanced/i }));
+    expect(within(panel).getByText(/124\.0K XP\/day/i)).toBeInTheDocument();
+
+    // Edit AFK Schedule button triggers modal callback
+    await user.click(within(panel).getByRole("button", { name: /Edit AFK Schedule/i }));
+    expect(onOpenAfkSchedule).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Tier-2 locked targets and alternatives badged when previewLocked is enabled and supports saving preferred sources", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      if (cmd === "preview_alternatives") return buildMockAlternatives();
+      return null;
+    });
+
+    renderCalculator({ previewLocked: true });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport(),
+      });
+    });
+
+    // TargetPicker shows locked Dragon Bar badged with unmet requirement when previewLocked=true
+    const searchInput = screen.getByRole("combobox", { name: /Search target/i });
+    await user.click(searchInput);
+    await user.type(searchInput, "Dragon Bar");
+    expect(screen.getByText("Smelt Dragon Bar")).toBeInTheDocument();
+    expect(screen.getByText(/Smithing Lv 95/i)).toBeInTheDocument();
+    await user.clear(searchInput);
+    await user.keyboard("{Escape}");
+
+    // SourceDropdown shows Tier-2 locked Master Copper Vein badged, still hides Tier-1 Distillery
+    const copperRow = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(copperRow).getByRole("button", { name: /Mine Copper Ore/i }));
+    const panel = await screen.findByTestId(
+      "source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    expect(within(panel).getByText("Master Copper Vein")).toBeInTheDocument();
+    expect(within(panel).getByText(/Mining Lv 99/i)).toBeInTheDocument();
+    expect(within(panel).queryByText("Distillery Secret Brew")).not.toBeInTheDocument();
+
+    // Fuzzy filter inside SourceDropdown narrows to Copper Golem, and saving preferred source updates profile
+    const filterInput = within(panel).getByRole("textbox", {
+      name: /Filter alternative sources for Copper Ore/i,
+    });
+    await user.type(filterInput, "Golem");
+    expect(within(panel).getByText("Kill Copper Golem")).toBeInTheDocument();
+    expect(within(panel).queryByText("Use Bank Stock")).not.toBeInTheDocument();
+
+    await user.click(within(panel).getByRole("button", { name: /Save as preferred source/i }));
+    expect(await screen.findByText(/Saved preferred source for CopperOre/i)).toBeInTheDocument();
+  });
+
+  it("supports TargetPicker previewLocked gating, HistogramDrawer ledger, Auto-Equip, Combat Lab handoff, and StrictMode", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    const autoEquipResult: AutoEquipResult = {
+      goal: "MaxNetGpPerHr",
+      skill_id: "MelvorBase:Mining",
+      recommended_loadout: {
+        ...createEmptySkillLoadout(),
+        toolbelt: { "MelvorBase:PickaxeSlot": "MelvorBase:MithrilPickaxe" },
+      },
+      active_set_bonuses: [],
+      slot_diffs: [
+        {
+          category: "toolbelt",
+          slot_id: "MelvorBase:PickaxeSlot",
+          previous_item_id: null,
+          recommended_item_id: "MelvorBase:MithrilPickaxe",
+        },
+      ],
+      baseline_xp_per_hr: 12000,
+      baseline_net_gp_per_hr: 18500,
+      baseline_actions_per_hr: 1200,
+      baseline_death_probability: 0,
+      baseline_lethal_oneshot_warning: false,
+      recommended_xp_per_hr: 15000,
+      recommended_net_gp_per_hr: 21500,
+      recommended_actions_per_hr: 1450,
+      recommended_death_probability: 0,
+      recommended_lethal_oneshot_warning: false,
+      delta_xp_per_hr: 3000,
+      delta_net_gp_per_hr: 3000,
+      delta_actions_per_hr: 250,
+      delta_death_probability: 0,
+      consumables_modified: false,
+      candidates_evaluated: 12,
+      warnings: [],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      if (cmd === "run_auto_equip") return autoEquipResult;
+      return null;
+    });
+
+    const onOpenCombatLab = vi.fn();
+    renderCalculator({ strictMode: true, onOpenCombatLab });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
+    });
+
+    // TargetPicker hides Tier-2 locked "Smelt Dragon Bar" when previewLocked=false
+    const searchInput = screen.getByRole("combobox", { name: /Search target/i });
+    await user.click(searchInput);
+    await user.type(searchInput, "Dragon Bar");
+    expect(screen.queryByText(/Smelt Dragon Bar/i)).not.toBeInTheDocument();
+    await user.clear(searchInput);
+    await user.keyboard("{Escape}");
+
+    // Emit a combat report with cycle + lethal warning so Combat Lab button & Survival strip appear
+    const activeJob = nextJobId - 1;
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: activeJob,
+        trials_completed: 2000,
+        report: buildMockReport({
+          copperIsCombat: true,
+          copperSourceId: "combat:MelvorBase:CopperGolem",
+          copperSourceLabel: "Kill Copper Golem",
+          deathProbability: 0.08,
+          cycleDetected: true,
+        }),
+      });
+    });
+
+    // Cycle Detected & Shared Stock badges + Survival strip + Lethal warning
+    const copperRow = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    expect(within(copperRow).getByText(/Cycle Detected/i)).toBeInTheDocument();
+    expect(within(copperRow).getByText(/Shared Stock/i)).toBeInTheDocument();
+    expect(screen.getByText(/Lethal One-Shot Risk/i)).toBeInTheDocument();
+
+    // Open HistogramDrawer & check Mean/P50/P10/P90 + Cost Ledger
+    await user.click(screen.getByRole("button", { name: /Distributions & Ledger/i }));
+    const histDrawer = await screen.findByTestId("histogram-drawer");
+    expect(within(histDrawer).getByText(/P10 \(Lucky\)/i)).toBeInTheDocument();
+    expect(within(histDrawer).getByText(/P90 \(Unlucky\)/i)).toBeInTheDocument();
+    expect(within(histDrawer).getByText(/Opportunity Cost Margin/i)).toBeInTheDocument();
+    await user.click(within(histDrawer).getByRole("button", { name: /Close distributions drawer/i }));
+
+    // Switch to DAG Graph tab and verify React Flow canvas renders with node action bar
+    await user.click(screen.getByRole("tab", { name: /DAG Graph/i }));
+    expect(await screen.findByTestId("dag-graph-panel")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: /Supply Tree/i }));
+
+    // Toggle Use Bank First & Byproducts Keep/Sell on Copper Ore row
+    const copperRowAfter = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    await user.click(within(copperRowAfter).getByRole("button", { name: /Use Bank First/i }));
+    await user.click(within(copperRowAfter).getByRole("button", { name: /Byproducts:/i }));
+
+    // Click inline Auto-Equip on Copper Ore row
+    await user.click(within(copperRowAfter).getByRole("button", { name: /Auto-Equip/i }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_auto_equip", expect.anything());
+    });
+
+    // Click "Combat Lab" on the combat Copper Golem node
+    await user.click(within(copperRowAfter).getByRole("button", { name: /Combat Lab/i }));
+    expect(onOpenCombatLab).toHaveBeenCalledWith({
+      EnemyInArea: { enemy_id: "MelvorBase:CopperGolem", area_id: "MelvorBase:Cavern" },
+    });
+  });
+});

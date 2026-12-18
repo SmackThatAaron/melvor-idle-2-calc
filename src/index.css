@@ -109,3 +109,27 @@ dialog::backdrop {
   border: 0 !important;
   white-space: nowrap !important;
 }
+
+/* Responsive Supply-Chain Table scroll container (Modern Web Guidance) */
+.mi2-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(680px, 72vh);
+  container-type: inline-size;
+}
+
+/* Tab underline indicator driven by aria-selected so color is never the sole cue (WCAG 1.4.1) */
+.mi2-subtab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--mi2-gold);
+}
+
+/* Slide-over native <dialog> drawer styling */
+dialog.mi2-drawer-dialog:modal {
+  margin-inline-start: auto;
+  margin-inline-end: 1rem;
+  margin-block: 1rem;
+  height: calc(100vh - 2rem);
+}
