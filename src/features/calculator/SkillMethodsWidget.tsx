@@ -45,6 +45,7 @@ interface SkillMethodRow {
   baseXp: number;
   baseIntervalSec: number;
   baseSellGp: number;
+  dropCount: number;
   ingredientCount: number;
 }
 
@@ -182,6 +183,7 @@ export function SkillMethodsWidget({
           baseXp: 0,
           baseIntervalSec: 0,
           baseSellGp: 0,
+          dropCount: 0,
           ingredientCount: 0,
         });
       }
@@ -208,6 +210,7 @@ export function SkillMethodsWidget({
           baseXp: 0,
           baseIntervalSec: 0,
           baseSellGp: 0,
+          dropCount: e.drop_item_ids.length,
           ingredientCount: 0,
         });
       }
@@ -229,6 +232,7 @@ export function SkillMethodsWidget({
           baseXp: 0,
           baseIntervalSec: 0,
           baseSellGp: 0,
+          dropCount: d.reward_item_ids.length,
           ingredientCount: 0,
         });
       }
@@ -242,7 +246,13 @@ export function SkillMethodsWidget({
       if (!includeLockedRows && !evalReq.unlocked) continue;
 
       const primaryProduct = r.product_item_ids[0] ? itemById.get(r.product_item_ids[0]) : undefined;
+      const isMultiDropActivity =
+        r.product_item_ids.length > 1 ||
+        r.kind === "fishing" ||
+        r.kind === "hunting" ||
+        r.kind === "thieving";
       const baseSellGp =
+        !isMultiDropActivity &&
         primaryProduct &&
         (primaryProduct.sells_for.currency_id === "MelvorBase:GP" ||
           primaryProduct.sells_for.currency_id === "MelvorBase:GoldPieces")
@@ -262,6 +272,7 @@ export function SkillMethodsWidget({
         baseXp: r.base_experience,
         baseIntervalSec: r.base_interval > 100 ? r.base_interval / 1000 : r.base_interval,
         baseSellGp,
+        dropCount: r.product_item_ids.length,
         ingredientCount: r.ingredient_item_ids.length,
       });
     }
@@ -704,6 +715,10 @@ export function SkillMethodsWidget({
                                 />
                               )}
                               {formatGp(row.baseSellGp)}
+                            </span>
+                          ) : row.dropCount > 1 ? (
+                            <span className="text-[11px] font-medium text-amber-300/90">
+                              Drop Pool ({row.dropCount})
                             </span>
                           ) : (
                             <span className="text-[var(--mi2-text-dim)]">Click to sim</span>

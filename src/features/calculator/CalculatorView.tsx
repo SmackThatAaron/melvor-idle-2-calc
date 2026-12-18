@@ -97,6 +97,7 @@ export interface CalculatorViewProps {
   onSelectTarget: (target: ChainTarget | null) => void;
   onChangeProfile: (next: PlayerProfile) => void;
   onSaveProfile: (profile?: PlayerProfile) => Promise<void>;
+  onToggleGlobalKeepItem?: (itemId: string) => void;
   onOpenAfkSchedule: () => void;
   onOpenCombatLab: (target: CombatTarget) => void;
   onOpenRankingsForSkill?: (skillId: string, objective: ObjectiveMetric) => void;
@@ -140,6 +141,7 @@ export function CalculatorView({
   onSelectTarget,
   onChangeProfile,
   onSaveProfile,
+  onToggleGlobalKeepItem,
   onOpenAfkSchedule,
   onOpenCombatLab,
   onOpenRankingsForSkill,
@@ -798,6 +800,161 @@ export function CalculatorView({
     [currentTargetKey],
   );
 
+  const handleToggleDropKeep = useCallback(
+    (itemId: string, keep: boolean) => {
+      setOverrideBundle((prev) => {
+        const baseOverrides =
+          prev.targetKey === currentTargetKey ? { ...prev.nodeOverrides } : {};
+        const baseKeep = new Set(
+          prev.targetKey === currentTargetKey ? prev.keepByproducts : [],
+        );
+        if (keep) baseKeep.add(itemId);
+        else baseKeep.delete(itemId);
+        baseOverrides[itemId] = {
+          ...(baseOverrides[itemId] ?? {}),
+          keep_byproduct: keep,
+        };
+        return {
+          targetKey: currentTargetKey,
+          nodeOverrides: baseOverrides,
+          keepByproducts: Array.from(baseKeep),
+        };
+      });
+    },
+    [currentTargetKey],
+  );
+
+  const fishingActivityControls = useMemo(() => {
+    if (
+      !catalog ||
+      !selectedTarget ||
+      !("SkillAction" in selectedTarget) ||
+      !("Fishing" in selectedTarget.SkillAction)
+    ) {
+      return null;
+    }
+    const { recipe_id, priority_product_id } = selectedTarget.SkillAction.Fishing;
+    const recipe = catalog.recipes.find((r) => r.kind === "fishing" && r.id === recipe_id);
+    const loc = recipe?.category
+      ? catalog.fishing_locations?.find((l) => l.id === recipe.category)
+      : null;
+    const reqEval = evaluateRequirementsLocal(
+      loc?.priority_requirements ?? [],
+      profile,
+      catalog,
+    );
+    const fishIds = catalog.fishing_priority_items?.[recipe_id] ?? [];
+    const itemsById = new Map(catalog.items.map((it) => [it.id, it]));
+    return {
+      recipeId: recipe_id,
+      priorityProductId: priority_product_id ?? "",
+      priorityUnlocked: reqEval.unlocked,
+      lockReason: reqEval.reasons.join(" · "),
+      fishOptions: fishIds.map((id) => ({
+        id,
+        name: itemsById.get(id)?.display_name ?? id,
+      })),
+    };
+  }, [catalog, selectedTarget, profile]);
+
+  const huntingActivityControls = useMemo(() => {
+    if (
+      !catalog ||
+      !selectedTarget ||
+      !("SkillAction" in selectedTarget) ||
+      !("Hunting" in selectedTarget.SkillAction)
+    ) {
+      return null;
+    }
+    const { animal_id } = selectedTarget.SkillAction.Hunting;
+    const animal = catalog.hunting_animals.find((a) => a.id === animal_id);
+    if (!animal) return null;
+    const traplessEval = animal.enable_trapless
+      ? evaluateRequirementsLocal(animal.trapless_requirements ?? [], profile, catalog)
+      : { unlocked: false, reasons: [] };
+    const huntingLoadout = profile.skill_loadouts["MelvorBase:Hunting"];
+    const bankQtys = profile.owned_pool.bank_quantities;
+    const consQtys = profile.owned_pool.consumable_quantities;
+    const compatibleTraps = animal.trap_type
+      ? catalog.items
+          .filter((it) => it.is_hunting_trap && it.hunting_trap_type === animal.trap_type)
+          .map((it) => ({
+            id: it.id,
+            name: it.display_name,
+            qty: consQtys[it.id] ?? bankQtys[it.id] ?? 0,
+          }))
+          .sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name))
+      : [];
+    const preferredBaitName = animal.preferred_bait
+      ? (catalog.items.find((it) => it.id === animal.preferred_bait)?.display_name ??
+        animal.preferred_bait)
+      : null;
+    return {
+      animal,
+      traplessEnabled: Boolean(huntingLoadout?.trapless_enabled),
+      traplessUnlocked: animal.enable_trapless && traplessEval.unlocked,
+      traplessLockReason: animal.enable_trapless
+        ? traplessEval.reasons.join(" · ")
+        : "Not supported for this animal",
+      activeTrapId: huntingLoadout?.trap?.enabled ? huntingLoadout.trap.item_id : "",
+      compatibleTraps,
+      preferredBaitName,
+      preferredBaitQty: animal.preferred_bait
+        ? (consQtys[animal.preferred_bait] ?? bankQtys[animal.preferred_bait] ?? 0)
+        : 0,
+    };
+  }, [catalog, selectedTarget, profile]);
+
+  const handleUpdateHuntingSetup = useCallback(
+    (patch: { trapless?: boolean; trapItemId?: string }) => {
+      const prevLoadout = profile.skill_loadouts["MelvorBase:Hunting"] ?? {
+        equipment: {},
+        toolbelt: {},
+        food: null,
+        potion: null,
+        bait: null,
+        trap: null,
+        ammo: null,
+        extra_consumables: {},
+        attack_stance: null,
+        magic_spell: null,
+        magic_imbuement: null,
+        prayers: {},
+        rune_depletion_mode: "Deplete" as const,
+        prayer_depletion_mode: "Deplete" as const,
+        trapless_enabled: false,
+      };
+      const nextLoadout = { ...prevLoadout };
+      if (patch.trapless !== undefined) {
+        nextLoadout.trapless_enabled = patch.trapless;
+        if (patch.trapless) {
+          nextLoadout.trap = null;
+        }
+      }
+      if (patch.trapItemId !== undefined) {
+        if (!patch.trapItemId) {
+          nextLoadout.trap = null;
+        } else {
+          nextLoadout.trapless_enabled = false;
+          nextLoadout.trap = {
+            item_id: patch.trapItemId,
+            depletion_mode: prevLoadout.trap?.depletion_mode ?? "Deplete",
+            quantity_override: null,
+            enabled: true,
+          };
+        }
+      }
+      onChangeProfile({
+        ...profile,
+        skill_loadouts: {
+          ...profile.skill_loadouts,
+          "MelvorBase:Hunting": nextLoadout,
+        },
+      });
+    },
+    [profile, onChangeProfile],
+  );
+
   const handleAutoEquipNode = useCallback(
     async (node: NodeReport) => {
       if (!chainRequest) return;
@@ -1149,6 +1306,128 @@ export function CalculatorView({
         isRunning={isRunning}
       />
 
+      {/* Fishing Priority Fish / Hunting Trap & Trapless Quick Controls */}
+      {fishingActivityControls && fishingActivityControls.fishOptions.length > 0 && (
+        <div
+          data-testid="fishing-priority-bar"
+          className="mi2-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">Priority Fish:</span>
+            <select
+              aria-label="Priority Fish"
+              disabled={!fishingActivityControls.priorityUnlocked}
+              value={
+                fishingActivityControls.priorityUnlocked
+                  ? fishingActivityControls.priorityProductId
+                  : ""
+              }
+              onChange={(e) => {
+                const nextPrio = e.target.value || null;
+                onSelectTarget({
+                  SkillAction: {
+                    Fishing: {
+                      recipe_id: fishingActivityControls.recipeId,
+                      priority_product_id: nextPrio,
+                    },
+                  },
+                });
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <option value="">None (Whole Spot Drop Pool)</option>
+              {fishingActivityControls.fishOptions.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+            {!fishingActivityControls.priorityUnlocked && (
+              <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                Locked · {fishingActivityControls.lockReason || "Requires Priority Fishing unlock"}
+              </span>
+            )}
+          </div>
+          <span className="text-[10px] text-slate-400">
+            All fish, junk, and special drops are valued together in the Drop Pool below.
+          </span>
+        </div>
+      )}
+
+      {huntingActivityControls && (
+        <div
+          data-testid="hunting-setup-bar"
+          className="mi2-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">Hunting Setup:</span>
+            <button
+              type="button"
+              disabled={!huntingActivityControls.traplessUnlocked}
+              aria-pressed={
+                huntingActivityControls.traplessUnlocked &&
+                huntingActivityControls.traplessEnabled
+              }
+              title={
+                huntingActivityControls.traplessUnlocked
+                  ? "Hunt without consuming traps (unlocked)"
+                  : huntingActivityControls.traplessLockReason
+              }
+              onClick={() =>
+                handleUpdateHuntingSetup({
+                  trapless: !huntingActivityControls.traplessEnabled,
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                huntingActivityControls.traplessUnlocked &&
+                huntingActivityControls.traplessEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                  : "border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500"
+              }`}
+            >
+              Trapless
+              {!huntingActivityControls.traplessUnlocked && " (Locked)"}
+            </button>
+
+            {huntingActivityControls.compatibleTraps.length > 0 && (
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
+                <span>Trap:</span>
+                <select
+                  aria-label="Hunting Trap"
+                  value={
+                    huntingActivityControls.traplessEnabled
+                      ? ""
+                      : huntingActivityControls.activeTrapId
+                  }
+                  onChange={(e) => handleUpdateHuntingSetup({ trapItemId: e.target.value })}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
+                >
+                  <option value="">No trap selected</option>
+                  {huntingActivityControls.compatibleTraps.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.qty.toLocaleString()} in bank)
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            {huntingActivityControls.preferredBaitName && (
+              <span className="rounded border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">
+                Preferred Bait: <strong>{huntingActivityControls.preferredBaitName}</strong> (
+                {huntingActivityControls.preferredBaitQty.toLocaleString()} owned)
+              </span>
+            )}
+          </div>
+          {!huntingActivityControls.traplessUnlocked &&
+            huntingActivityControls.traplessLockReason && (
+              <span className="text-[10px] text-amber-300/90">
+                Trapless: {huntingActivityControls.traplessLockReason}
+              </span>
+            )}
+        </div>
+      )}
+
       {/* Running Progress Banner */}
       {isRunning && (
         <div
@@ -1465,6 +1744,8 @@ export function CalculatorView({
                         onToggleBankFirst={handleToggleBankFirst}
                         onChangeConsumableMode={handleChangeConsumableMode}
                         onToggleKeepByproduct={handleToggleKeepByproduct}
+                        onToggleDropKeep={handleToggleDropKeep}
+                        onToggleGlobalKeepItem={onToggleGlobalKeepItem}
                         onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
                         onInspectNodeStats={handleInspectNodeStats}
                         onOpenCombatLab={onOpenCombatLab}

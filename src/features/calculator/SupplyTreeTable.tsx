@@ -6,12 +6,14 @@ import {
   Coins,
   Link2,
   Lock,
+  Package,
+  Pin,
   RefreshCw,
   Shield,
   Sliders,
   Wand2,
 } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { Fragment, useId, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -52,6 +54,8 @@ export interface SupplyTreeTableProps {
   onToggleBankFirst: (node: NodeReport, useBankFirst: boolean) => void;
   onChangeConsumableMode: (node: NodeReport, itemId: string, mode: DepletionMode) => void;
   onToggleKeepByproduct: (node: NodeReport, byproductItemIds: string[], keep: boolean) => void;
+  onToggleDropKeep?: (itemId: string, keep: boolean) => void;
+  onToggleGlobalKeepItem?: (itemId: string) => void;
   onAutoEquipNode: (node: NodeReport) => void;
   onInspectNodeStats: (node: NodeReport) => void;
   onOpenCombatLab: (target: CombatTarget) => void;
@@ -245,11 +249,14 @@ export function SupplyTreeTable({
   onToggleBankFirst,
   onChangeConsumableMode,
   onToggleKeepByproduct,
+  onToggleDropKeep,
+  onToggleGlobalKeepItem,
   onAutoEquipNode,
   onInspectNodeStats,
   onOpenCombatLab,
 }: SupplyTreeTableProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [dropPoolToggles, setDropPoolToggles] = useState<Record<string, boolean>>({});
   const captionId = useId();
 
   const skillNameMap = useMemo(() => {
@@ -348,6 +355,28 @@ export function SupplyTreeTable({
         )}
       </div>
 
+      {/* Active Player Buffs Strip (strictly what the player actually has equipped/unlocked) */}
+      {(report.active_buffs?.length ?? 0) > 0 && (
+        <div
+          data-testid="active-player-buffs-strip"
+          className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-1.5 text-[11px]"
+        >
+          <span className="text-[10px] font-semibold tracking-wider text-emerald-300/90 uppercase">
+            Your Active Buffs:
+          </span>
+          {report.active_buffs!.map((b) => (
+            <span
+              key={b.category}
+              title={`${b.category}: ${b.sources.join(", ")}`}
+              className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-slate-900/80 px-2 py-0.5 text-[10px] text-emerald-200"
+            >
+              <span className="font-semibold">{b.category}</span>
+              <span className="text-emerald-300/75">({b.sources.length})</span>
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Responsive Semantic Tree Table (Modern Web Guidance) */}
       <div
         tabIndex={0}
@@ -419,9 +448,15 @@ export function SupplyTreeTable({
               const isLocked = node.requirement_status !== "Unlocked";
               const isAutoEquipping = autoEquippingPathKey === node.node_path_key;
 
+              const nodeDrops = node.drops ?? [];
+              const hasDropPool = nodeDrops.length > 0;
+              const defaultDropsOpen = depth === 0 && nodeDrops.length > 1;
+              const isDropPoolOpen =
+                hasDropPool && (dropPoolToggles[node.node_path_key] ?? defaultDropsOpen);
+
               return (
+                <Fragment key={node.node_path_key}>
                 <tr
-                  key={node.node_path_key}
                   data-testid={`tree-row-${node.node_path_key}`}
                   className="border-b border-slate-800/70 align-top transition hover:bg-slate-800/35"
                 >
@@ -665,6 +700,27 @@ export function SupplyTreeTable({
                           Use Bank First
                         </button>
 
+                        {hasDropPool && (
+                          <button
+                            type="button"
+                            aria-expanded={isDropPoolOpen}
+                            onClick={() =>
+                              setDropPoolToggles((prev) => ({
+                                ...prev,
+                                [node.node_path_key]: !isDropPoolOpen,
+                              }))
+                            }
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                              isDropPoolOpen
+                                ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                                : "border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-500/40 hover:text-amber-200"
+                            }`}
+                          >
+                            <Package className="h-3 w-3" aria-hidden="true" />
+                            Drop Pool ({nodeDrops.length})
+                          </button>
+                        )}
+
                         {byproductIds.length > 0 && (
                           <button
                             type="button"
@@ -791,6 +847,137 @@ export function SupplyTreeTable({
                     </div>
                   </td>
                 </tr>
+                {isDropPoolOpen && (
+                  <tr
+                    data-testid={`drop-pool-row-${node.node_path_key}`}
+                    className="bg-slate-950/75"
+                  >
+                    <td
+                      colSpan={7}
+                      className="border-b border-slate-800/80 px-4 py-2.5"
+                    >
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                          {node.display_name} — Drop Pool ({nodeDrops.length} drops)
+                        </span>
+                        <span className="mi2-mono text-[10px] text-amber-300">
+                          Gross Loot Value:{" "}
+                          {formatCompact(
+                            nodeDrops.reduce((acc, d) => acc + (d.kept ? 0 : d.gp_per_hr), 0),
+                          )}{" "}
+                          GP/hr
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {nodeDrops.map((d) => {
+                          const globalKept = (profile.keep_items ?? []).includes(d.item_id);
+                          const itemOverride = nodeOverrides[d.item_id]?.keep_byproduct;
+                          const effectiveKept =
+                            itemOverride !== undefined && itemOverride !== null
+                              ? itemOverride
+                              : keepSet.has(d.item_id) || d.kept;
+                          return (
+                            <div
+                              key={d.item_id}
+                              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                effectiveKept
+                                  ? "border-slate-800 bg-slate-900/40 text-slate-500"
+                                  : "border-slate-800/90 bg-slate-900/85 text-slate-200"
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                <GameIcon
+                                  iconUrl={resolveIconForEntity(catalog, d.item_id, node.skill_id)}
+                                  label={d.display_name}
+                                  size={18}
+                                  decorative
+                                  className="mi2-sprite shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1">
+                                    <span className="truncate font-medium">{d.display_name}</span>
+                                    {d.is_openable_ev && (
+                                      <span
+                                        title="Expected opened loot value (EV) including drop table weights & nested openables"
+                                        className="rounded border border-amber-500/40 bg-amber-500/15 px-1 text-[9px] font-semibold text-amber-300"
+                                      >
+                                        EV
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mi2-mono text-[10px] text-slate-400">
+                                    {formatCompact(d.qty_per_hr)}/hr · {formatCompact(d.unit_gp)}{" "}
+                                    GP ea
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <span
+                                  className={`mi2-mono font-semibold ${
+                                    effectiveKept
+                                      ? "text-slate-500 line-through"
+                                      : d.gp_per_hr > 0
+                                        ? "text-amber-300"
+                                        : "text-slate-500"
+                                  }`}
+                                >
+                                  {formatCompact(d.gp_per_hr)} GP/hr
+                                </span>
+                                {!d.is_currency && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      aria-pressed={effectiveKept}
+                                      title={
+                                        effectiveKept
+                                          ? "Kept for this simulation run (click to sell)"
+                                          : "Sold in this simulation run (click to keep)"
+                                      }
+                                      onClick={() => {
+                                        if (onToggleDropKeep) {
+                                          onToggleDropKeep(d.item_id, !effectiveKept);
+                                        } else {
+                                          onToggleKeepByproduct(node, [d.item_id], !effectiveKept);
+                                        }
+                                      }}
+                                      className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                                        effectiveKept
+                                          ? "border-violet-500/45 bg-violet-500/15 text-violet-200"
+                                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                                      }`}
+                                    >
+                                      {effectiveKept ? "Keep" : "Sell"}
+                                    </button>
+                                    {onToggleGlobalKeepItem && (
+                                      <button
+                                        type="button"
+                                        aria-pressed={globalKept}
+                                        title={
+                                          globalKept
+                                            ? "Pinned globally on your Profile (excluded from Money Making Guide too)"
+                                            : "Pin globally to your Profile Keep List"
+                                        }
+                                        onClick={() => onToggleGlobalKeepItem(d.item_id)}
+                                        className={`rounded border p-1 transition ${
+                                          globalKept
+                                            ? "border-amber-500/50 bg-amber-500/20 text-amber-200"
+                                            : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
+                                        }`}
+                                      >
+                                        <Pin className="h-2.5 w-2.5" aria-hidden="true" />
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               );
             })}
           </tbody>

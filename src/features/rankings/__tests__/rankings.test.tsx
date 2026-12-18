@@ -1205,4 +1205,95 @@ describe("RankingsView", () => {
     await user.click(screen.getByRole("button", { name: /Cancel Scan/i }));
     expect(screen.getByText(/Scan cancelled \(partial results\)/i)).toBeInTheDocument();
   });
+
+  it("renders inline drop-pool chips, auto-selected badges, expandable Drop Pool & Active Buffs drawer with EV badge, and Keep Globally toggle", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const onToggleGlobalKeepItem = vi.fn();
+
+    const richRow: SkillRankingRow = {
+      ...buildSampleRankingRows()[0],
+      target_id: "MelvorBase:GustyCliffside",
+      display_name: "Gusty Cliffside",
+      skill_id: "MelvorBase:Fishing",
+      auto_selected_badge: "Trapless",
+      drops: [
+        {
+          item_id: "MelvorBase:CopperOre",
+          display_name: "Raw Swordfish",
+          is_currency: false,
+          qty_per_hr: 120,
+          total_qty: 120,
+          unit_gp: 400,
+          is_openable_ev: false,
+          gp_per_hr: 48000,
+          total_gp: 48000,
+          kept: false,
+          kept_globally: false,
+          is_primary: true,
+        },
+        {
+          item_id: "MelvorBase:CopperBar",
+          display_name: "Small Survey Findings",
+          is_currency: false,
+          qty_per_hr: 5,
+          total_qty: 5,
+          unit_gp: 2400,
+          is_openable_ev: true,
+          gp_per_hr: 12000,
+          total_gp: 12000,
+          kept: false,
+          kept_globally: false,
+          is_primary: false,
+        },
+      ],
+      active_buffs: [
+        { category: "Mastery Guild", sources: ["Fishing Rank 3"] },
+        { category: "Astrology", sources: ["Syllia A1", "Iridan B2"] },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_skill_rankings") {
+        emitTauriEvent("rankings:complete", {
+          job_id: 201,
+          total_rows: 1,
+          rows: [richRow],
+        } satisfies RankingsCompletePayload);
+        return { job_id: 201 };
+      }
+      return null;
+    });
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={vi.fn()}
+        onToggleGlobalKeepItem={onToggleGlobalKeepItem}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    const rowEl = await screen.findByTestId("ranking-row-MelvorBase:GustyCliffside");
+    expect(within(rowEl).getByText("Trapless")).toBeInTheDocument();
+    expect(within(rowEl).getByText("Raw Swordfish")).toBeInTheDocument();
+    expect(within(rowEl).getByText("EV")).toBeInTheDocument();
+
+    const expandBtn = within(rowEl).getByRole("button", {
+      name: /Show drop pool & active buffs for Gusty Cliffside/i,
+    });
+    await user.click(expandBtn);
+
+    const drawer = screen.getByTestId("ranking-drops-drawer-MelvorBase:GustyCliffside");
+    expect(within(drawer).getByText(/Full Activity Drop Pool \(2\)/i)).toBeInTheDocument();
+    expect(within(drawer).getByText("Mastery Guild")).toBeInTheDocument();
+    expect(within(drawer).getByText("Astrology")).toBeInTheDocument();
+
+    const sellButtons = within(drawer).getAllByRole("button", { name: /^Sell$/i });
+    await user.click(sellButtons[0]);
+    expect(onToggleGlobalKeepItem).toHaveBeenCalledWith("MelvorBase:CopperOre");
+  });
 });

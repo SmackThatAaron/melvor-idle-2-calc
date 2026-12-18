@@ -8,7 +8,7 @@ use mi2_data::profile::{
     AfkSchedule, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
 };
 use mi2_data::requirements::{
-    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement,
+    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement, evaluate_requirements,
     evaluate_requirements_with_lookup,
 };
 use rand_core::SeedableRng;
@@ -18,11 +18,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::chain::{
-    CalcMode, ChainRequest, ChainSimulationReport, ChainTarget, ChainTrialSample,
-    DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric, RateDenominator,
-    aggregate_chain_trials, compute_distribution_summary, estimate_direct_bank_craft_limit,
-    find_plan_node_by_path, is_gp_currency, item_opportunity_value_gp, item_sell_price_gp,
-    resolve_dag_plan, simulate_chain_trial, source_can_produce_item,
+    ActiveBuffSummary, ActivityDropSummary, CalcMode, ChainRequest, ChainSimulationReport,
+    ChainTarget, ChainTrialSample, DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric,
+    RateDenominator, aggregate_chain_trials, compute_distribution_summary,
+    estimate_direct_bank_craft_limit, find_plan_node_by_path, is_gp_currency,
+    item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan, simulate_chain_trial,
+    source_can_produce_item,
 };
 use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
@@ -227,6 +228,18 @@ pub struct SkillRankingRow {
     /// `true` when the evaluated rate draws sub-materials from existing bank stock.
     #[serde(default)]
     pub uses_bank_stock: bool,
+    /// Structured whole-activity drop pool (all drops + GP + openable containers at EV, respecting `profile.keep_items`).
+    #[serde(default)]
+    pub drops: Vec<ActivityDropSummary>,
+    /// Active player-owned buffs (Mastery Guild, Astrology, Gear, Potions, Shop, Pets, etc.) contributing to this activity.
+    #[serde(default)]
+    pub active_buffs: Vec<ActiveBuffSummary>,
+    /// Optional auto-selected player-valid mode badge (e.g. `"Priority: Raw Swordfish"`, `"Trapless"`, `"Reinforced Snare"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_selected_badge: Option<String>,
+    /// Optional loadout used when auto-resolving a compatible owned Hunting trap or unlocked Trapless setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_loadout: Option<SkillLoadout>,
     pub rank_score: f64,
 }
 
@@ -1823,7 +1836,6 @@ impl SimRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn evaluate_ranking_candidate(
         &self,
         profile: &PlayerProfile,
@@ -1835,7 +1847,245 @@ impl SimRunner {
         use_bank_stock: bool,
         token: &SimJobToken,
     ) -> Result<SkillRankingRow, SimError> {
-        let mut req = ChainRequest::new(profile.clone(), cand.target.clone());
+        // 1. Fishing: strictly check whether the player has unlocked Priority Fishing for this
+        // location (`FishingLocation.priority_requirements`). If unlocked, evaluate None + each
+        // fish in `random_products` and keep the single highest-scoring option for this spot.
+        if let ChainTarget::SkillAction(SkillActionTarget::Fishing {
+            recipe_id,
+            priority_product_id: None,
+        }) = &cand.target
+            && let Some(recipe) = self.catalog.fishing_recipes.get(recipe_id)
+        {
+            let priority_unlocked = self
+                .catalog
+                .fishing_locations
+                .get(&recipe.location)
+                .is_none_or(|loc| {
+                    loc.priority_requirements.is_empty()
+                        || evaluate_requirements(&loc.priority_requirements, profile, &self.catalog)
+                            .is_unlocked()
+                });
+            if priority_unlocked && !recipe.random_products.is_empty() {
+                let mut best = self.evaluate_ranking_variant(
+                    profile,
+                    cand,
+                    cand.target.clone(),
+                    None,
+                    None,
+                    objective,
+                    use_schedule,
+                    eval_schedule,
+                    preview_locked,
+                    use_bank_stock,
+                    token,
+                )?;
+                let mut seen_fish: BTreeSet<&str> = BTreeSet::new();
+                for prod in &recipe.random_products {
+                    if !seen_fish.insert(prod.item_id.as_str()) {
+                        continue;
+                    }
+                    let target_variant = ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                        recipe_id: recipe_id.clone(),
+                        priority_product_id: Some(prod.item_id.clone()),
+                    });
+                    let fish_name = self
+                        .catalog
+                        .items
+                        .get(&prod.item_id)
+                        .map(|it| it.display_name.as_str())
+                        .unwrap_or(&prod.item_id);
+                    let row = self.evaluate_ranking_variant(
+                        profile,
+                        cand,
+                        target_variant,
+                        None,
+                        Some(format!("Priority: {fish_name}")),
+                        objective,
+                        use_schedule,
+                        eval_schedule,
+                        preview_locked,
+                        use_bank_stock,
+                        token,
+                    )?;
+                    if row.rank_score > best.rank_score {
+                        best = row;
+                    }
+                }
+                return Ok(best);
+            }
+        }
+
+        // 2. Hunting: strictly resolve valid player-owned traps & unlocked Trapless mode per animal
+        // so animals aren't falsely stuck at 0 GP/hr when the player owns compatible traps in bank
+        // or has unlocked Trapless (and NEVER assume traps the player doesn't own or locked Trapless!).
+        if let ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id }) = &cand.target
+            && let Some(animal) = self.catalog.hunting_animals.get(animal_id)
+        {
+            let base_loadout = profile.loadout_for_skill("MelvorBase:Hunting");
+            let trapless_unlocked = animal.enable_trapless
+                && (animal.trapless_requirements.is_empty()
+                    || evaluate_requirements(
+                        &animal.trapless_requirements,
+                        profile,
+                        &self.catalog,
+                    )
+                    .is_unlocked());
+
+            let mut variants: Vec<(Option<SkillLoadout>, Option<String>)> = Vec::new();
+            let mut seen_traps: BTreeSet<String> = BTreeSet::new();
+
+            if trapless_unlocked {
+                let mut tl = base_loadout.clone();
+                tl.trapless_enabled = true;
+                tl.trap = None;
+                variants.push((Some(tl), Some("Trapless".to_string())));
+            }
+
+            if let Some(req_trap_type) = animal.trap_type.as_deref() {
+                // Keep currently configured compatible trap if enabled and valid
+                if let Some(cur_trap) = base_loadout.trap.as_ref().filter(|t| t.enabled)
+                    && let Some(it) = self.catalog.items.get(&cur_trap.item_id)
+                    && it
+                        .capabilities
+                        .hunting_trap
+                        .as_ref()
+                        .is_some_and(|ht| ht.trap_type == req_trap_type)
+                {
+                    let has_stock = cur_trap.depletion_mode != DepletionMode::Deplete
+                        || (use_bank_stock
+                            && cur_trap.quantity_override.unwrap_or_else(|| {
+                                profile.owned_pool.consumable_quantity(&cur_trap.item_id)
+                            }) > 0);
+                    if has_stock {
+                        seen_traps.insert(cur_trap.item_id.clone());
+                        let mut tl = base_loadout.clone();
+                        tl.trapless_enabled = false;
+                        variants.push((Some(tl), Some(it.display_name.clone())));
+                    }
+                }
+
+                // Check compatible traps actually owned in bank (when Use Bank is enabled)
+                // or self-sustainable/buyable (when No Bank is enabled)
+                let mut compat_traps: Vec<(&mi2_data::Item, u64)> = self
+                    .catalog
+                    .items
+                    .values()
+                    .filter(|it| {
+                        it.capabilities
+                            .hunting_trap
+                            .as_ref()
+                            .is_some_and(|ht| ht.trap_type == req_trap_type)
+                    })
+                    .map(|it| (it, profile.owned_pool.consumable_quantity(&it.id)))
+                    .collect();
+                compat_traps.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.0.sells_for.quantity.cmp(&a.0.sells_for.quantity))
+                        .then_with(|| a.0.id.cmp(&b.0.id))
+                });
+
+                for (it, qty) in compat_traps {
+                    if seen_traps.contains(&it.id) {
+                        continue;
+                    }
+                    if use_bank_stock && qty > 0 {
+                        seen_traps.insert(it.id.clone());
+                        let mut tl = base_loadout.clone();
+                        tl.trapless_enabled = false;
+                        tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                            it.id.clone(),
+                            DepletionMode::Deplete,
+                        ));
+                        variants.push((Some(tl), Some(it.display_name.clone())));
+                    } else if !use_bank_stock {
+                        let has_endless_src = self
+                            .catalog
+                            .acquisition_index
+                            .sources_for_item(&it.id, profile, preview_locked)
+                            .iter()
+                            .any(|s| {
+                                (preview_locked || s.status.is_unlocked())
+                                    && !matches!(s.kind, SourceKind::UseBankStock)
+                            });
+                        if has_endless_src {
+                            seen_traps.insert(it.id.clone());
+                            let mut tl = base_loadout.clone();
+                            tl.trapless_enabled = false;
+                            tl.trap = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                                it.id.clone(),
+                                DepletionMode::SelfSustain,
+                            ));
+                            variants.push((Some(tl), Some(format!("{} (Craft)", it.display_name))));
+                        }
+                    }
+                }
+            } else {
+                variants.push((None, None));
+            }
+
+            if !variants.is_empty() {
+                let mut best: Option<SkillRankingRow> = None;
+                for (loadout_ov, badge) in variants {
+                    let row = self.evaluate_ranking_variant(
+                        profile,
+                        cand,
+                        cand.target.clone(),
+                        loadout_ov,
+                        badge,
+                        objective,
+                        use_schedule,
+                        eval_schedule,
+                        preview_locked,
+                        use_bank_stock,
+                        token,
+                    )?;
+                    if best.as_ref().is_none_or(|b| row.rank_score > b.rank_score) {
+                        best = Some(row);
+                    }
+                }
+                if let Some(row) = best {
+                    return Ok(row);
+                }
+            }
+        }
+
+        self.evaluate_ranking_variant(
+            profile,
+            cand,
+            cand.target.clone(),
+            None,
+            None,
+            objective,
+            use_schedule,
+            eval_schedule,
+            preview_locked,
+            use_bank_stock,
+            token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_ranking_variant(
+        &self,
+        profile: &PlayerProfile,
+        cand: &RankingCandidate,
+        target: ChainTarget,
+        loadout_override: Option<SkillLoadout>,
+        auto_selected_badge: Option<String>,
+        objective: ObjectiveMetric,
+        use_schedule: bool,
+        eval_schedule: &AfkSchedule,
+        preview_locked: bool,
+        use_bank_stock: bool,
+        token: &SimJobToken,
+    ) -> Result<SkillRankingRow, SimError> {
+        let mut eval_profile = profile.clone();
+        if let Some(ref lo) = loadout_override {
+            eval_profile
+                .skill_loadouts
+                .insert(cand.skill_id.clone(), lo.clone());
+        }
+        let mut req = ChainRequest::new(eval_profile.clone(), target.clone());
         req.mode = CalcMode::SteadyState;
         req.objective = objective;
         req.preview_locked = preview_locked;
@@ -1861,8 +2111,12 @@ impl SimRunner {
         // actual bank stock (and record exact bank-limited duration).
         let mut direct_bank_max_outputs: Option<u64> = None;
         if use_bank_stock
-            && let Some((max_outputs, _max_crafts)) =
-                estimate_direct_bank_craft_limit(&self.catalog, profile, &plan, preview_locked)
+            && let Some((max_outputs, _max_crafts)) = estimate_direct_bank_craft_limit(
+                &self.catalog,
+                &eval_profile,
+                &plan,
+                preview_locked,
+            )
         {
             direct_bank_max_outputs = Some(max_outputs);
             req.use_bank_for_submaterials = true;
@@ -1883,18 +2137,28 @@ impl SimRunner {
                 Some(&self.cache),
                 req.seed
                     .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                false,
+                t == 0,
             ));
         }
         let rep = aggregate_chain_trials(&self.catalog, &req, &plan, &samples, 1);
 
-        let sustain = analyze_chain_sustainability(
+        let mut sustain = analyze_chain_sustainability(
             &self.catalog,
-            profile,
+            &eval_profile,
             &rep,
             direct_bank_max_outputs,
             use_bank_stock,
         );
+        // If root itself performed 0 actions (e.g. Hunting animal with neither Trapless unlocked
+        // nor any compatible trap), mark unobtainable cleanly.
+        if rep.root.actions_completed <= 1e-9
+            && rep.output_quantity <= 1e-9
+            && rep.activity_drops.is_empty()
+        {
+            sustain.unobtainable = true;
+            sustain.is_endless = false;
+            sustain.sustainable_hours = Some(0.0);
+        }
         let unobtainable = sustain.unobtainable;
         let is_endless = sustain.is_endless;
         let sustainable_hours = sustain.sustainable_hours;
@@ -2015,7 +2279,7 @@ impl SimRunner {
         };
 
         Ok(SkillRankingRow {
-            target: cand.target.clone(),
+            target,
             skill_id: cand.skill_id.clone(),
             target_id: cand.target_id.clone(),
             display_name: cand.display_name.clone(),
@@ -2038,6 +2302,14 @@ impl SimRunner {
             is_endless,
             sustainable_hours,
             uses_bank_stock,
+            drops: if unobtainable {
+                Vec::new()
+            } else {
+                rep.activity_drops
+            },
+            active_buffs: rep.active_buffs,
+            auto_selected_badge,
+            recommended_loadout: loadout_override,
             rank_score,
         })
     }
@@ -2143,6 +2415,7 @@ fn analyze_chain_sustainability(
                 && h > 0.0
             {
                 *is_endless = false;
+                *uses_bank_stock = true;
                 cap_hours(h);
             }
         }

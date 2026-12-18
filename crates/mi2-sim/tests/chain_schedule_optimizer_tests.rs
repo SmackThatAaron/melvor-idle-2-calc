@@ -9465,3 +9465,245 @@ fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
         smelt_nobank.true_net_gp_per_hr
     );
 }
+
+#[test]
+fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
+    let cache_path =
+        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
+    let save_path = std::path::PathBuf::from(
+        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
+    );
+    if !cache_path.exists() || !save_path.exists() {
+        eprintln!("Skipping live-save whole-activity test (cache or profile not present)");
+        return;
+    }
+
+    let raw_json = std::fs::read_to_string(&cache_path).expect("read cached MelvorBase.json");
+    let catalog = Arc::new(
+        mi2_data::load_catalog_from_str(&raw_json, "MelvorBase", std::collections::HashMap::new())
+            .expect("load live catalog from cache"),
+    );
+    let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
+    let profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // 1. Fishing: Eclipse has Rank 3 (JourneymanAngler) — NOT SkilledAngler (Rank 4).
+    //    So Priority Fishing MUST NOT be applied, Gusty Cliffside must show its whole spot name
+    //    and multiple drops, and rankings must emit 1 row per spot with auto_selected_badge = None!
+    let fish_rows = runner
+        .rank_skill_methods_for_profile_with_options(
+            &profile,
+            Some("MelvorBase:Fishing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            false,
+            false,
+            true,
+            &token,
+            |_| {},
+        )
+        .expect("fishing rankings succeed");
+    assert!(!fish_rows.is_empty(), "expected unlocked fishing spots");
+    let gusty = fish_rows
+        .iter()
+        .find(|r| r.display_name == "Gusty Cliffside")
+        .expect("Gusty Cliffside present in fishing rankings");
+    assert!(
+        gusty.auto_selected_badge.is_none(),
+        "Priority Fishing must NOT be auto-selected when SkilledAngler is not unlocked: {:?}",
+        gusty.auto_selected_badge
+    );
+    assert!(
+        gusty.drops.len() >= 2,
+        "Gusty Cliffside must evaluate its full drop pool (>= 2 drops), got {:?}",
+        gusty.drops
+    );
+    assert!(
+        !gusty.active_buffs.is_empty(),
+        "Gusty Cliffside must report player's actual active buffs (Mastery/Astrology/Gear), got empty"
+    );
+
+    // Unlock SkilledAngler (Rank 4) on a cloned profile -> Priority Fishing MUST now auto-select!
+    let mut prio_profile = profile.clone();
+    prio_profile
+        .mastery_guild_ranks
+        .entry("MelvorBase:Fishing".to_string())
+        .or_default()
+        .insert("MelvorBase:SkilledAngler".to_string());
+    let prio_fish_rows = runner
+        .rank_skill_methods_for_profile_with_options(
+            &prio_profile,
+            Some("MelvorBase:Fishing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            false,
+            false,
+            true,
+            &token,
+            |_| {},
+        )
+        .expect("priority-unlocked fishing rankings succeed");
+    let gusty_prio = prio_fish_rows
+        .iter()
+        .find(|r| r.display_name == "Gusty Cliffside")
+        .expect("Gusty Cliffside present with Priority Fishing unlocked");
+    assert!(
+        gusty_prio
+            .auto_selected_badge
+            .as_deref()
+            .is_some_and(|b| b.starts_with("Priority: ")),
+        "With SkilledAngler unlocked, Gusty Cliffside should auto-pick best Priority Fish, got {:?}",
+        gusty_prio.auto_selected_badge
+    );
+
+    // 2. Hunting: Eclipse has Lv 70 Hunting, Lv 59 Strength, and owned traps in bank (loadout.trap = None).
+    //    Hunting rankings MUST resolve unlocked Trapless / owned traps from bank, value Survey Findings
+    //    at EV, and never return all 0s!
+    let hunt_rows = runner
+        .rank_skill_methods_for_profile_with_options(
+            &profile,
+            Some("MelvorBase:Hunting"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            false,
+            false,
+            true,
+            &token,
+            |_| {},
+        )
+        .expect("hunting rankings succeed");
+    let positive_hunt: Vec<_> = hunt_rows
+        .iter()
+        .filter(|r| r.true_net_gp_per_hr > 0.0)
+        .collect();
+    assert!(
+        !positive_hunt.is_empty(),
+        "Hunting rankings should produce positive GP/hr using player's unlocked Trapless & owned traps"
+    );
+    let top_hunt = positive_hunt[0];
+    assert!(
+        top_hunt.drops.len() >= 2,
+        "Top Hunting animal `{}` should expose full drop pool, got {:?}",
+        top_hunt.display_name,
+        top_hunt.drops
+    );
+    assert!(
+        top_hunt.auto_selected_badge.is_some(),
+        "Hunting animal `{}` should badge chosen Trapless or owned Trap",
+        top_hunt.display_name
+    );
+
+    // Verify openable container EV (SmallSurveyFindings, Geode, BirdNest) > raw sell price
+    for cid in [
+        "MelvorBase:SmallSurveyFindings",
+        "MelvorBase:Geode",
+        "MelvorBase:BirdNest",
+    ] {
+        if catalog.items.contains_key(cid) {
+            let raw = mi2_sim::chain::item_sell_price_gp(&catalog, cid);
+            let (ev, is_ev) = mi2_sim::chain::item_drop_value_gp(&catalog, cid);
+            assert!(
+                is_ev && ev > raw,
+                "{cid} must be valued at opened EV ({ev} > raw {raw})"
+            );
+        }
+    }
+
+    // 3. Combat: Red Slime must display as "Red Slime", include full drop pool + active player buffs
+    let mut combat_req = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:RedSlime".to_string())),
+    );
+    combat_req.stage1_trials = 8;
+    combat_req.stage2_trials = 16;
+    let combat_rep = runner
+        .run_chain_two_stage(&combat_req, &token, |_| {})
+        .expect("Red Slime sim succeeds");
+    assert_eq!(combat_rep.root.display_name, "Red Slime");
+    assert!(
+        !combat_rep.activity_drops.is_empty(),
+        "Red Slime must populate activity_drops"
+    );
+
+    // 4. Profile global Keep List (`profile.keep_items`) + per-run override:
+    let top_fish_drop = gusty
+        .drops
+        .iter()
+        .find(|d| !d.is_currency && d.gp_per_hr > 0.0)
+        .expect("Gusty Cliffside has at least one valuable non-currency drop");
+    let mut keep_profile = profile.clone();
+    keep_profile
+        .keep_items
+        .insert(top_fish_drop.item_id.clone());
+
+    let mut base_req = ChainRequest::new(profile.clone(), gusty.target.clone());
+    base_req.stage1_trials = 12;
+    base_req.stage2_trials = 24;
+    let base_rep = runner
+        .run_chain_two_stage(&base_req, &token, |_| {})
+        .expect("base Gusty Cliffside sim");
+    assert_eq!(base_rep.root.display_name, "Gusty Cliffside");
+
+    let mut kept_req = ChainRequest::new(keep_profile.clone(), gusty.target.clone());
+    kept_req.stage1_trials = 12;
+    kept_req.stage2_trials = 24;
+    let kept_rep = runner
+        .run_chain_two_stage(&kept_req, &token, |_| {})
+        .expect("kept Gusty Cliffside sim");
+    assert!(
+        kept_rep.true_net_gp_per_hr < base_rep.true_net_gp_per_hr,
+        "Global keep_items should reduce GP/hr: kept={} vs base={}",
+        kept_rep.true_net_gp_per_hr,
+        base_rep.true_net_gp_per_hr
+    );
+    let kept_entry = kept_rep
+        .activity_drops
+        .iter()
+        .find(|d| d.item_id == top_fish_drop.item_id)
+        .expect("kept drop still visible in activity_drops");
+    assert!(kept_entry.kept && kept_entry.kept_globally && kept_entry.gp_per_hr == 0.0);
+
+    // Per-run override (`keep_byproduct: Some(false)`) sells that drop even though it's kept globally!
+    let mut sell_override_req = kept_req.clone();
+    sell_override_req.node_overrides.insert(
+        top_fish_drop.item_id.clone(),
+        ChainNodeOverride {
+            keep_byproduct: Some(false),
+            ..ChainNodeOverride::default()
+        },
+    );
+    let sell_ov_rep = runner
+        .run_chain_two_stage(&sell_override_req, &token, |_| {})
+        .expect("sell-override Gusty Cliffside sim");
+    assert!(
+        sell_ov_rep.true_net_gp_per_hr > kept_rep.true_net_gp_per_hr,
+        "Per-run Sell override must restore GP/hr over global keep_items: {} vs {}",
+        sell_ov_rep.true_net_gp_per_hr,
+        kept_rep.true_net_gp_per_hr
+    );
+
+    // Print concise live-save audit summary for verification
+    println!("\n=== LIVE ECLIPSE SAVE AUDIT ===");
+    println!(
+        "Gusty Cliffside (Rank 3, no Priority): {:.0} GP/hr | {} drops | buffs: {:?}",
+        gusty.true_net_gp_per_hr,
+        gusty.drops.len(),
+        gusty
+            .active_buffs
+            .iter()
+            .map(|b| format!("{}({})", b.category, b.sources.len()))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "Top Hunting (Use Bank): {} [{:?}] {:.0} GP/hr ({} drops, endless={})",
+        top_hunt.display_name,
+        top_hunt.auto_selected_badge,
+        top_hunt.true_net_gp_per_hr,
+        top_hunt.drops.len(),
+        top_hunt.is_endless
+    );
+    println!(
+        "Red Slime Combat: {:.0} GP/hr | {} drops",
+        combat_rep.true_net_gp_per_hr,
+        combat_rep.activity_drops.len()
+    );
+}

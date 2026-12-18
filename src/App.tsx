@@ -637,15 +637,58 @@ export function App() {
     void cancelSim("all").catch(() => {});
   }, [simProgress]);
 
+  const handleToggleGlobalKeepItem = useCallback(
+    (itemId: string) => {
+      const prev = activeProfileRef.current;
+      const cur = new Set(prev.keep_items ?? []);
+      if (cur.has(itemId)) {
+        cur.delete(itemId);
+      } else {
+        cur.add(itemId);
+      }
+      const next: PlayerProfile = {
+        ...prev,
+        keep_items: Array.from(cur).sort(),
+      };
+      handleChangeProfile(next);
+      void handleSaveProfile(next);
+    },
+    [handleChangeProfile, handleSaveProfile],
+  );
+
   const handleNavigateCalculator = useCallback(
-    (target: ChainTarget, opts?: { usesBankStock?: boolean }) => {
+    (
+      target: ChainTarget,
+      opts?: {
+        usesBankStock?: boolean;
+        recommendedLoadout?: PlayerProfile["skill_loadouts"][string] | null;
+        skillId?: string;
+      },
+    ) => {
+      if (opts?.recommendedLoadout && opts?.skillId) {
+        const prev = activeProfileRef.current;
+        handleChangeProfile({
+          ...prev,
+          skill_loadouts: {
+            ...prev.skill_loadouts,
+            [opts.skillId]: opts.recommendedLoadout,
+          },
+        });
+      }
       setSelectedCalculatorTarget(target);
       if (opts?.usesBankStock !== undefined) {
-        setCalculatorMode(opts.usesBankStock ? "MaxFromStock" : "SteadyState");
+        const isCraftLike =
+          "Item" in target ||
+          ("SkillAction" in target &&
+            ("Artisan" in target.SkillAction ||
+              "Cooking" in target.SkillAction ||
+              "Herblore" in target.SkillAction ||
+              "Firemaking" in target.SkillAction));
+        setCalculatorMode(opts.usesBankStock && isCraftLike ? "MaxFromStock" : "SteadyState");
       }
       setActiveTab("calculator");
     },
-    [],
+    [handleChangeProfile],
   );
 
   const handleNavigateCombatLab = useCallback((target: CombatTarget) => {
@@ -827,6 +870,7 @@ export function App() {
               onSelectTarget={setSelectedCalculatorTarget}
               onChangeProfile={handleChangeProfile}
               onSaveProfile={handleSaveProfile}
+              onToggleGlobalKeepItem={handleToggleGlobalKeepItem}
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onOpenCombatLab={handleNavigateCombatLab}
               onOpenRankingsForSkill={(skillId, objective) => {
@@ -876,6 +920,7 @@ export function App() {
               initialObjective={rankingsPreset?.objective}
               navigationNonce={rankingsPreset?.nonce ?? 0}
               onSelectTarget={handleNavigateCalculator}
+              onToggleGlobalKeepItem={handleToggleGlobalKeepItem}
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onSimProgressChange={(prog) => {
                 if (prog) {

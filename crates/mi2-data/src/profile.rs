@@ -651,6 +651,10 @@ pub struct PlayerProfile {
     /// Optional user-pinned preferred source key per item ID.
     #[serde(default)]
     pub preferred_sources: HashMap<String, String>,
+    /// Global Keep List: item IDs the player prefers to keep rather than sell (excluded from GP/hr
+    /// in Money Making Guide and used as the default Keep state in Calculator).
+    #[serde(default)]
+    pub keep_items: BTreeSet<String>,
     /// Whether this profile is restricted to demo mode (`DemoLocked` requirements).
     #[serde(default)]
     pub is_demo: bool,
@@ -730,6 +734,7 @@ impl Default for PlayerProfile {
             thieving_distractions: BTreeSet::new(),
             thieving_heist_bonuses: BTreeSet::new(),
             preferred_sources: HashMap::new(),
+            keep_items: BTreeSet::new(),
             is_demo: false,
             owned_pool: OwnedPool::default(),
             skill_loadouts: BTreeMap::new(),

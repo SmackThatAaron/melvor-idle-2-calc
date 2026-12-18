@@ -4,8 +4,11 @@ import {
   ArrowUp,
   ArrowUpDown,
   Calculator,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Lock,
+  Pin,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -15,7 +18,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -44,6 +47,7 @@ import type {
   RankingsCompletePayload,
   SimErrorPayload,
   SimProgressState,
+  SkillLoadout,
   SkillRankingRow,
 } from "../../lib/types";
 import {
@@ -60,7 +64,15 @@ export interface RankingsViewProps {
   initialSkillFilter?: string;
   initialObjective?: ObjectiveMetric;
   navigationNonce?: number;
-  onSelectTarget: (target: ChainTarget, opts?: { usesBankStock?: boolean }) => void;
+  onSelectTarget: (
+    target: ChainTarget,
+    opts?: {
+      usesBankStock?: boolean;
+      recommendedLoadout?: SkillLoadout | null;
+      skillId?: string;
+    },
+  ) => void;
+  onToggleGlobalKeepItem?: (itemId: string) => void;
   onOpenAfkSchedule: () => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
   onSimCancelled?: () => void;
@@ -311,6 +323,7 @@ export function RankingsView({
   initialObjective,
   navigationNonce = 0,
   onSelectTarget,
+  onToggleGlobalKeepItem,
   onOpenAfkSchedule,
   onSimProgressChange,
   onSimCancelled,
@@ -368,6 +381,16 @@ export function RankingsView({
   const [batchesReceived, setBatchesReceived] = useState(0);
   const [rows, setRows] = useState<SkillRankingRow[]>([]);
   const [rankError, setRankError] = useState<string | null>(null);
+  const [expandedRowKeys, setExpandedRowKeys] = useState<Set<string>>(() => new Set());
+
+  const toggleExpandRow = useCallback((key: string) => {
+    setExpandedRowKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
 
   const captionId = useId();
   const skillSelectId = useId();
@@ -712,11 +735,16 @@ export function RankingsView({
       const areaLabel = areaId
         ? (areaNameMap.get(areaId) ?? shortEntityId(areaId)).toLowerCase()
         : "";
+      const dropMatch = (row.drops ?? []).some(
+        (d) =>
+          d.display_name.toLowerCase().includes(q) || d.item_id.toLowerCase().includes(q),
+      );
       return (
         row.display_name.toLowerCase().includes(q) ||
         row.target_id.toLowerCase().includes(q) ||
         skillLabel.includes(q) ||
-        (areaLabel !== "" && areaLabel.includes(q))
+        (areaLabel !== "" && areaLabel.includes(q)) ||
+        dropMatch
       );
     });
 
@@ -794,8 +822,12 @@ export function RankingsView({
   };
 
   const handlePickRow = (row: SkillRankingRow) => {
-    if (row.uses_bank_stock !== undefined) {
-      onSelectTarget(row.target, { usesBankStock: row.uses_bank_stock });
+    if (row.uses_bank_stock !== undefined || row.recommended_loadout != null) {
+      onSelectTarget(row.target, {
+        usesBankStock: row.uses_bank_stock,
+        recommendedLoadout: row.recommended_loadout,
+        skillId: row.skill_id,
+      });
     } else {
       onSelectTarget(row.target);
     }
@@ -1349,9 +1381,16 @@ export function RankingsView({
                   Number.isFinite(row.death_probability) &&
                   row.death_probability <= 0.0001;
 
+                const rowDrops = row.drops ?? [];
+                const rowBuffs = row.active_buffs ?? [];
+                const hasDetails = rowDrops.length > 0 || rowBuffs.length > 0;
+                const isExpanded = hasDetails && expandedRowKeys.has(rowKey);
+                const topInlineDrops = rowDrops.slice(0, 3);
+                const extraDropCount = Math.max(0, rowDrops.length - topInlineDrops.length);
+
                 return (
+                  <Fragment key={rowKey}>
                   <tr
-                    key={rowKey}
                     data-target-name={row.display_name}
                     data-testid={rowTestId}
                     onClick={(e) => {
@@ -1365,10 +1404,31 @@ export function RankingsView({
                       scope="row"
                       className="border-b border-slate-800/70 px-3 py-2.5 text-left font-normal"
                     >
+                      <div className="flex items-start gap-1.5">
+                        {hasDetails ? (
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            aria-label={`${isExpanded ? "Hide" : "Show"} drop pool & active buffs for ${row.display_name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleExpandRow(rowKey);
+                            }}
+                            className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          <span className="mt-1 inline-block h-5 w-5 shrink-0" />
+                        )}
                       <button
                         type="button"
                         onClick={() => handlePickRow(row)}
-                        className="group flex w-full items-center gap-2.5 text-left"
+                        className="group flex min-w-0 flex-1 items-start gap-2.5 text-left"
                       >
                         <GameIcon
                           iconUrl={iconUrl}
@@ -1391,6 +1451,14 @@ export function RankingsView({
                               />
                               {skillLabel}
                             </span>
+                            {row.auto_selected_badge && (
+                              <span
+                                title="Auto-selected from your unlocked/owned setup"
+                                className="inline-flex items-center rounded border border-sky-500/35 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                              >
+                                {row.auto_selected_badge}
+                              </span>
+                            )}
                             {areaLabel && (
                               <span className="rounded bg-slate-800/70 px-1.5 py-0.5 text-[10px] text-slate-400">
                                 {areaLabel}
@@ -1451,12 +1519,51 @@ export function RankingsView({
                               </span>
                             )}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-slate-500">
-                            <Calculator className="h-2.5 w-2.5 opacity-60" aria-hidden="true" />
-                            <span>Inspect full chain</span>
-                          </div>
+                          {topInlineDrops.length > 0 ? (
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              {topInlineDrops.map((d) => (
+                                <span
+                                  key={d.item_id}
+                                  title={`${d.display_name}: ${formatCompact(d.qty_per_hr)}/hr (${d.kept ? "Kept" : `${formatCompact(d.gp_per_hr)} GP/hr`}${d.is_openable_ev ? " · Opened EV" : ""})`}
+                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${
+                                    d.kept
+                                      ? "border-slate-700/80 bg-slate-900/70 text-slate-500 line-through"
+                                      : "border-slate-800 bg-slate-900/85 text-slate-300"
+                                  }`}
+                                >
+                                  <GameIcon
+                                    iconUrl={resolveIconForEntity(catalog, d.item_id, row.skill_id)}
+                                    label={d.display_name}
+                                    size={12}
+                                    decorative
+                                    className="mi2-sprite"
+                                  />
+                                  <span className="max-w-[90px] truncate">{d.display_name}</span>
+                                  {d.is_openable_ev && (
+                                    <span className="rounded bg-amber-500/20 px-1 text-[9px] font-semibold text-amber-300">
+                                      EV
+                                    </span>
+                                  )}
+                                  <span className="mi2-mono text-[9px] text-amber-300/90">
+                                    {d.kept ? "Kept" : formatCompact(d.gp_per_hr)}
+                                  </span>
+                                </span>
+                              ))}
+                              {extraDropCount > 0 && (
+                                <span className="rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+                                  +{extraDropCount} more
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="mt-0.5 flex items-center gap-1 text-[10px] text-slate-500">
+                              <Calculator className="h-2.5 w-2.5 opacity-60" aria-hidden="true" />
+                              <span>Inspect full chain</span>
+                            </div>
+                          )}
                         </div>
                       </button>
+                      </div>
                     </th>
 
                     {/* True Net GP/hr */}
@@ -1557,6 +1664,131 @@ export function RankingsView({
                       )}
                     </td>
                   </tr>
+                  {isExpanded && (
+                    <tr
+                      data-testid={`ranking-drops-drawer-${row.target_id}`}
+                      className="border-b border-slate-800/80 bg-slate-950/75"
+                    >
+                      <td colSpan={7} className="px-5 py-3">
+                        <div className="space-y-3">
+                          {rowDrops.length > 0 && (
+                            <div>
+                              <div className="mb-1.5 flex items-center justify-between">
+                                <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                                  Full Activity Drop Pool ({rowDrops.length})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePickRow(row)}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-amber-300 hover:border-amber-500/50 hover:bg-amber-500/10"
+                                >
+                                  <Calculator className="h-3 w-3" aria-hidden="true" />
+                                  Open in Calculator
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                                {rowDrops.map((d) => {
+                                  const isGloballyKept =
+                                    d.kept_globally ||
+                                    (profile.keep_items ?? []).includes(d.item_id);
+                                  return (
+                                    <div
+                                      key={d.item_id}
+                                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                        d.kept
+                                          ? "border-slate-800 bg-slate-900/40 text-slate-500"
+                                          : "border-slate-800/90 bg-slate-900/85 text-slate-200"
+                                      }`}
+                                    >
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        <GameIcon
+                                          iconUrl={resolveIconForEntity(catalog, d.item_id, row.skill_id)}
+                                          label={d.display_name}
+                                          size={18}
+                                          decorative
+                                          className="mi2-sprite shrink-0"
+                                        />
+                                        <div className="min-w-0">
+                                          <div className="flex items-center gap-1">
+                                            <span className="truncate font-medium">
+                                              {d.display_name}
+                                            </span>
+                                            {d.is_openable_ev && (
+                                              <span
+                                                title="Valued at expected opened loot value (EV) including drop table weights and nested containers"
+                                                className="rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0 text-[9px] font-semibold text-amber-300"
+                                              >
+                                                EV
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="mi2-mono text-[10px] text-slate-400">
+                                            {formatCompact(d.qty_per_hr)}/hr ·{" "}
+                                            {formatCompact(d.unit_gp)} GP ea
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-2">
+                                        <span
+                                          className={`mi2-mono font-semibold ${
+                                            d.kept
+                                              ? "text-slate-500 line-through"
+                                              : d.gp_per_hr > 0
+                                                ? "text-amber-300"
+                                                : "text-slate-500"
+                                          }`}
+                                        >
+                                          {formatCompact(d.gp_per_hr)} GP/hr
+                                        </span>
+                                        {onToggleGlobalKeepItem && !d.is_currency && (
+                                          <button
+                                            type="button"
+                                            title={
+                                              isGloballyKept
+                                                ? "Pinned to Profile Keep List (click to sell globally)"
+                                                : "Pin to Profile Keep List (excludes from Money Guide GP/hr)"
+                                            }
+                                            onClick={() => onToggleGlobalKeepItem(d.item_id)}
+                                            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                                              isGloballyKept
+                                                ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                                                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-500"
+                                            }`}
+                                          >
+                                            <Pin className="h-2.5 w-2.5" aria-hidden="true" />
+                                            {isGloballyKept ? "Kept" : "Sell"}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {rowBuffs.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-2">
+                              <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                                Your Active Buffs:
+                              </span>
+                              {rowBuffs.map((b) => (
+                                <span
+                                  key={b.category}
+                                  title={`${b.category}: ${b.sources.join(", ")}`}
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200"
+                                >
+                                  <span className="font-semibold">{b.category}</span>
+                                  <span className="text-emerald-300/75">({b.sources.length})</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })
             )}

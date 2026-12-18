@@ -364,6 +364,7 @@ export interface PlayerProfile {
   thieving_distractions: string[];
   thieving_heist_bonuses: string[];
   preferred_sources: Record<string, string>;
+  keep_items?: string[];
   is_demo: boolean;
   owned_pool: OwnedPool;
   skill_loadouts: Record<string, SkillLoadout>;
@@ -632,6 +633,26 @@ export interface AggregatedStats {
   unmodeled_modifiers: SchemaWarning[];
 }
 
+export interface ActivityDropSummary {
+  item_id: string;
+  display_name: string;
+  is_currency: boolean;
+  qty_per_hr: number;
+  total_qty: number;
+  unit_gp: number;
+  is_openable_ev: boolean;
+  gp_per_hr: number;
+  total_gp: number;
+  kept: boolean;
+  kept_globally: boolean;
+  is_primary: boolean;
+}
+
+export interface ActiveBuffSummary {
+  category: string;
+  sources: string[];
+}
+
 export interface NodeReport {
   node_path: string[];
   node_path_key: string;
@@ -659,6 +680,8 @@ export interface NodeReport {
   banked_gp_cost: number;
   non_self_farmed_consumable_gp_cost: number;
   byproducts_produced: Record<string, number>;
+  drops?: ActivityDropSummary[];
+  active_buffs?: ActiveBuffSummary[];
   consumables: ConsumableUsageSummary[];
   shared_stock_items: string[];
   auto_eat_triggers_per_hr: number;
@@ -770,6 +793,8 @@ export interface ChainSimulationReport {
   opportunity_cost_margin_per_hr: number;
   net_surplus_byproducts: Record<string, number>;
   side_drops_credited: Record<string, number>;
+  activity_drops?: ActivityDropSummary[];
+  active_buffs?: ActiveBuffSummary[];
   auto_eat_triggers_per_hr: number;
   food_per_hr: number;
   death_probability: number;
@@ -828,6 +853,10 @@ export interface SkillRankingRow {
   is_endless?: boolean;
   sustainable_hours?: number | null;
   uses_bank_stock?: boolean;
+  drops?: ActivityDropSummary[];
+  active_buffs?: ActiveBuffSummary[];
+  auto_selected_badge?: string | null;
+  recommended_loadout?: SkillLoadout | null;
   rank_score: number;
 }
 
@@ -1114,6 +1143,7 @@ export interface ItemSummaryDto {
   is_compost: boolean;
   is_openable: boolean;
   is_hunting_trap?: boolean;
+  hunting_trap_type?: string | null;
   is_fishing_bait?: boolean;
   equipment_slot_type: string | null;
   occupies_slots: string[];
@@ -1267,6 +1297,12 @@ export interface MasteryGuildBonusSummaryDto {
   requirements: Requirement[];
 }
 
+export interface FishingLocationSummaryDto {
+  id: string;
+  display_name: string;
+  priority_requirements: Requirement[];
+}
+
 export interface HuntingAnimalSummaryDto {
   id: string;
   display_name: string;
@@ -1276,6 +1312,7 @@ export interface HuntingAnimalSummaryDto {
   preferred_bait: string | null;
   trap_type: string | null;
   enable_trapless: boolean;
+  trapless_requirements?: Requirement[];
   requirements: Requirement[];
 }
 
@@ -1498,6 +1535,8 @@ export interface CatalogIndexDto {
   pets: PetSummaryDto[];
   mastery_guild_ranks: MasteryGuildRankSummaryDto[];
   mastery_guild_bonuses: MasteryGuildBonusSummaryDto[];
+  fishing_locations?: FishingLocationSummaryDto[];
+  fishing_priority_items?: Record<string, string[]>;
   hunting_animals: HuntingAnimalSummaryDto[];
   agility_techniques: AgilityTechniqueSummaryDto[];
   agility_courses: AgilityCourseSummaryDto[];
@@ -1730,6 +1769,7 @@ export function createDefaultProfile(
     thieving_distractions: [],
     thieving_heist_bonuses: [],
     preferred_sources: {},
+    keep_items: [],
     is_demo: false,
     owned_pool: {
       owned_items: [],

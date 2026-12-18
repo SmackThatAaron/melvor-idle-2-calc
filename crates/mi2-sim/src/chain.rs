@@ -366,6 +366,32 @@ pub struct ConsumableUsageSummary {
     pub gp_cost: f64,
 }
 
+/// Structured breakdown of one item or currency produced by an activity or supply-chain node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityDropSummary {
+    pub item_id: String,
+    pub display_name: String,
+    pub is_currency: bool,
+    pub qty_per_hr: f64,
+    pub total_qty: f64,
+    pub unit_gp: f64,
+    /// True when `unit_gp` reflects expected opened loot value (EV) of an openable container
+    /// (e.g. Geode, Bird Nest, Survey Findings, Dungeon Chest) rather than raw unopened sell price.
+    pub is_openable_ev: bool,
+    pub gp_per_hr: f64,
+    pub total_gp: f64,
+    pub kept: bool,
+    pub kept_globally: bool,
+    pub is_primary: bool,
+}
+
+/// Compact summary of one active player-owned buff category contributing to an activity's stats.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveBuffSummary {
+    pub category: String,
+    pub sources: Vec<String>,
+}
+
 /// Per-node report inside the resolved supply-chain DAG tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeReport {
@@ -397,6 +423,10 @@ pub struct NodeReport {
     pub banked_gp_cost: f64,
     pub non_self_farmed_consumable_gp_cost: f64,
     pub byproducts_produced: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub drops: Vec<ActivityDropSummary>,
+    #[serde(default)]
+    pub active_buffs: Vec<ActiveBuffSummary>,
     pub consumables: Vec<ConsumableUsageSummary>,
     pub shared_stock_items: Vec<String>,
     pub auto_eat_triggers_per_hr: f64,
@@ -440,6 +470,8 @@ impl Default for NodeReport {
             banked_gp_cost: 0.0,
             non_self_farmed_consumable_gp_cost: 0.0,
             byproducts_produced: BTreeMap::new(),
+            drops: Vec::new(),
+            active_buffs: Vec::new(),
             consumables: Vec::new(),
             shared_stock_items: Vec::new(),
             auto_eat_triggers_per_hr: 0.0,
@@ -496,6 +528,12 @@ pub struct ChainSimulationReport {
     // Side-Drop / Byproduct Summary
     pub net_surplus_byproducts: BTreeMap<String, f64>,
     pub side_drops_credited: BTreeMap<String, f64>,
+    /// Unified whole-activity drop pool for the root task (primary + byproducts + GP + openables at EV).
+    #[serde(default)]
+    pub activity_drops: Vec<ActivityDropSummary>,
+    /// Active player-owned buff categories (Mastery, Astrology, Gear, Potions, Shop, etc.) applied to the root task.
+    #[serde(default)]
+    pub active_buffs: Vec<ActiveBuffSummary>,
 
     // Combat / Damage Safety Summary across chain
     pub auto_eat_triggers_per_hr: f64,
@@ -617,6 +655,119 @@ fn item_opportunity_value_gp_rec(
         }
     }
     cheapest.unwrap_or(0.0)
+}
+
+/// Returns `(unit_gp, is_openable_ev)` for valuing a dropped item.
+/// Openable containers (Geodes, Bird Nests, Survey Findings, Dungeon Chests, etc.) are valued at
+/// the max of their raw sell price and recursive expected opened loot value (EV).
+pub fn item_drop_value_gp(catalog: &GameCatalog, item_id: &str) -> (f64, bool) {
+    let sell = item_sell_price_gp(catalog, item_id);
+    let mut visiting = BTreeSet::new();
+    let openable_ev = expected_openable_value_gp_rec(catalog, item_id, 0, &mut visiting);
+    if openable_ev > sell && openable_ev > 0.0 {
+        (openable_ev, true)
+    } else {
+        (sell, false)
+    }
+}
+
+/// Groups active non-zero player-owned modifier contributions from `stats` into concise categories
+/// (Mastery Guild, Astrology, Gear & Toolbelt, Potions & Consumables, Shop, Pets, Farming/Ranching, etc.).
+pub fn summarize_active_buffs(stats: &AggregatedStats) -> Vec<ActiveBuffSummary> {
+    use crate::stats::ModifierSourceKind;
+
+    let mut by_cat: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let mut visit = |breakdown: &crate::stats::StatBreakdown| {
+        for c in &breakdown.contributions {
+            if c.effective_value.abs() <= 1e-12 {
+                continue;
+            }
+            let cat = match c.source_kind {
+                ModifierSourceKind::MasteryGuild => "Mastery Guild",
+                ModifierSourceKind::AstrologyNode
+                | ModifierSourceKind::AstrologyPerMinorNode
+                | ModifierSourceKind::AstrologyBonusesEvent => "Astrology",
+                ModifierSourceKind::Equipment | ModifierSourceKind::Toolbelt => "Gear & Toolbelt",
+                ModifierSourceKind::SetBonus => "Set Bonuses",
+                ModifierSourceKind::Potion
+                | ModifierSourceKind::Food
+                | ModifierSourceKind::FishingBait
+                | ModifierSourceKind::HuntingBait
+                | ModifierSourceKind::HuntingTrap
+                | ModifierSourceKind::HuntingTrapFail
+                | ModifierSourceKind::HuntingTrapless => "Consumables & Traps",
+                ModifierSourceKind::Shop => "Shop Upgrades",
+                ModifierSourceKind::Quest => "Quests",
+                ModifierSourceKind::Pet => "Pets",
+                ModifierSourceKind::AgilityDifficultyMet => "Agility Proficiency",
+                ModifierSourceKind::FarmingGrown
+                | ModifierSourceKind::FarmingWatering
+                | ModifierSourceKind::FarmingCompost
+                | ModifierSourceKind::RanchingGlobal
+                | ModifierSourceKind::RanchingSelf
+                | ModifierSourceKind::RanchingEnclosureUpgrade
+                | ModifierSourceKind::RanchingPackSatisfaction => "Farming & Ranching",
+                ModifierSourceKind::HuntingJournal => "Hunting Journal",
+                ModifierSourceKind::ThievingDistraction | ModifierSourceKind::ThievingHeist => {
+                    "Thieving Unlocks"
+                }
+                ModifierSourceKind::Prayer
+                | ModifierSourceKind::AttackStance
+                | ModifierSourceKind::Imbuement
+                | ModifierSourceKind::CombatTriangle
+                | ModifierSourceKind::ElementalBonus
+                | ModifierSourceKind::CombatAreaCategory
+                | ModifierSourceKind::CombatAreaEffect
+                | ModifierSourceKind::CombatPassive => "Combat & Prayers",
+                ModifierSourceKind::OvergrowthEffect
+                | ModifierSourceKind::RareBonusesEvent
+                | ModifierSourceKind::Custom => "World & Events",
+            };
+            by_cat.entry(cat).or_default().insert(c.source_name.clone());
+        }
+    };
+
+    for b in stats.global_stats.values() {
+        visit(b);
+    }
+    for b in stats.component_stats.values() {
+        visit(b);
+    }
+
+    const ORDER: &[&str] = &[
+        "Mastery Guild",
+        "Astrology",
+        "Gear & Toolbelt",
+        "Set Bonuses",
+        "Consumables & Traps",
+        "Shop Upgrades",
+        "Pets",
+        "Hunting Journal",
+        "Thieving Unlocks",
+        "Farming & Ranching",
+        "Combat & Prayers",
+        "World & Events",
+    ];
+    let mut out = Vec::new();
+    for &cat in ORDER {
+        if let Some(names) = by_cat.remove(cat)
+            && !names.is_empty()
+        {
+            out.push(ActiveBuffSummary {
+                category: cat.to_string(),
+                sources: names.into_iter().collect(),
+            });
+        }
+    }
+    for (cat, names) in by_cat {
+        if !names.is_empty() {
+            out.push(ActiveBuffSummary {
+                category: cat.to_string(),
+                sources: names.into_iter().collect(),
+            });
+        }
+    }
+    out
 }
 
 /// Vendor sell value (or expected openable loot value for containers), falling back to cheapest
@@ -751,6 +902,9 @@ pub(crate) struct ResolvedDagNode {
     /// False if a conditional bonus source (e.g. Mining `bar_item`/`stone_item`/`essence_item`)
     /// currently has `0.0` active proc chance for this profile/loadout.
     pub can_produce_target: bool,
+    /// Explicit Fishing priority product ID (always `None` for whole-activity Fishing spots unless
+    /// a priority fish was explicitly selected).
+    pub fishing_priority_product_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1712,6 +1866,8 @@ fn estimate_source_unit_standalone(
     cache: Option<&MicroBracketCache>,
     override_cfg: Option<&ChainNodeOverride>,
     displace_global_buffs: bool,
+    preview_locked: bool,
+    fishing_priority: Option<&str>,
 ) -> StandaloneProbeResult {
     let mut est = UnitEstimate::default();
     let mut item_deps: Vec<(String, f64)> = Vec::new();
@@ -1823,7 +1979,7 @@ fn estimate_source_unit_standalone(
     }
 
     // Active skill quick deterministic probe
-    if let Some(skill_target) = source_kind_to_skill_target(catalog, kind, Some(item_id)) {
+    if let Some(skill_target) = source_kind_to_skill_target(catalog, kind, fishing_priority) {
         let cfg = SkillSimConfig {
             stop_condition: StopCondition::Actions(25),
             progression_mode: ProgressionMode::FrozenSnapshot,
@@ -1831,7 +1987,7 @@ fn estimate_source_unit_standalone(
             enforce_ingredient_stock: false,
             stop_on_death: false,
             time_weather: Some(profile.time_weather.clone()),
-            ignore_unlock_requirements: true,
+            ignore_unlock_requirements: preview_locked,
             ..SkillSimConfig::default()
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E571);
@@ -1979,7 +2135,7 @@ fn estimate_source_unit_standalone(
             progression_mode: ProgressionMode::FrozenSnapshot,
             stop_on_death: true,
             max_duration_hours: 4.0,
-            ignore_unlock_requirements: true,
+            ignore_unlock_requirements: preview_locked,
             populate_bracket_cache: false,
             ..CombatSimConfig::default()
         };
@@ -2264,6 +2420,22 @@ impl<'a> DagOptimizer<'a> {
                     cand.skill_id.as_deref(),
                     ov,
                 );
+                let fishing_prio = match &self.req.target {
+                    ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                        recipe_id,
+                        priority_product_id,
+                    }) if matches!(
+                        &cand.kind,
+                        SourceKind::Gathering {
+                            skill_id,
+                            recipe_id: rid
+                        } if skill_id == "MelvorBase:Fishing" && rid == recipe_id
+                    ) =>
+                    {
+                        priority_product_id.as_deref()
+                    }
+                    _ => Some(item_id),
+                };
                 let computed = estimate_source_unit_standalone(
                     self.catalog,
                     &self.req.profile,
@@ -2276,6 +2448,8 @@ impl<'a> DagOptimizer<'a> {
                     self.cache,
                     ov,
                     self.req.effective_displace_global_buffs(),
+                    self.req.preview_locked,
+                    fishing_prio,
                 );
                 self.standalone_cache.insert(cache_key, computed.clone());
                 computed
@@ -2723,6 +2897,8 @@ impl<'a> DagOptimizer<'a> {
                     self.cache,
                     node.override_cfg.as_ref(),
                     self.req.effective_displace_global_buffs(),
+                    self.req.preview_locked,
+                    node.fishing_priority_product_id.as_deref(),
                 );
                 self.standalone_cache.insert(cache_key, computed.clone());
                 computed
@@ -2786,6 +2962,82 @@ fn should_use_bank_first(
         return false;
     }
     use_bank_for_submaterials || !matches!(mode, CalcMode::SteadyState)
+}
+
+fn activity_display_name_for_target(catalog: &GameCatalog, target: &ChainTarget) -> Option<String> {
+    match target {
+        ChainTarget::Item { .. } | ChainTarget::Currency { .. } => None,
+        ChainTarget::SkillAction(st) => match st {
+            SkillActionTarget::Woodcutting { recipe_id } => catalog
+                .woodcutting_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Mining { recipe_id } => catalog
+                .mining_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Fishing { recipe_id, .. } => catalog
+                .fishing_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Artisan { recipe_id, .. } => catalog
+                .artisan_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Cooking { recipe_id } => catalog
+                .cooking_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Herblore { recipe_id } => catalog
+                .herblore_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Firemaking { recipe_id } => catalog
+                .firemaking_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Hunting { animal_id } => catalog
+                .hunting_animals
+                .get(animal_id)
+                .map(|a| a.display_name.clone()),
+            SkillActionTarget::Agility { course_id, .. } => catalog
+                .agility_courses
+                .get(course_id)
+                .map(|c| c.display_name.clone()),
+            SkillActionTarget::Thieving { recipe_id } => catalog
+                .thieving_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            SkillActionTarget::Astrology { constellation_id } => catalog
+                .astrology_constellations
+                .get(constellation_id)
+                .map(|c| c.display_name.clone()),
+        },
+        ChainTarget::Passive(pt) => match pt {
+            PassiveTarget::Farming { recipe_id } => catalog
+                .farming_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            PassiveTarget::GrainMill { recipe_id } => catalog
+                .grain_mill_recipes
+                .get(recipe_id)
+                .map(|r| r.display_name.clone()),
+            PassiveTarget::Ranching { animal_id, .. } => catalog
+                .ranching_animals
+                .get(animal_id)
+                .map(|a| a.display_name.clone()),
+        },
+        ChainTarget::Combat(ct) => match ct {
+            CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
+                catalog.enemies.get(eid).map(|e| e.display_name.clone())
+            }
+            CombatTarget::Dungeon(did) => catalog.dungeons.get(did).map(|d| d.display_name.clone()),
+            CombatTarget::SlayerMaster(mid) => catalog
+                .slayer_masters
+                .get(mid)
+                .map(|m| m.display_name.clone()),
+        },
+    }
 }
 
 fn display_name_for_item_or_currency(catalog: &GameCatalog, id: &str, is_currency: bool) -> String {
@@ -3812,7 +4064,36 @@ fn expand_dag_node(
     let is_leaf_farm_node = is_leaf_farm_source(&cand.kind);
     let can_produce_target = is_currency
         || source_can_produce_item(catalog, &req.profile, &loadout, &cand.kind, &item_id);
-    let display_name = display_name_for_item_or_currency(catalog, &item_id, is_currency);
+    let fishing_priority_product_id = if is_root {
+        match &req.target {
+            ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                priority_product_id,
+                ..
+            }) => priority_product_id.clone(),
+            ChainTarget::Item { item_id: tid }
+                if matches!(
+                    &cand.kind,
+                    SourceKind::Gathering { skill_id, .. } if skill_id == "MelvorBase:Fishing"
+                ) =>
+            {
+                Some(tid.clone())
+            }
+            _ => None,
+        }
+    } else if matches!(
+        &cand.kind,
+        SourceKind::Gathering { skill_id, .. } if skill_id == "MelvorBase:Fishing"
+    ) {
+        Some(item_id.clone())
+    } else {
+        None
+    };
+    let display_name = if is_root {
+        activity_display_name_for_target(catalog, &req.target)
+            .unwrap_or_else(|| display_name_for_item_or_currency(catalog, &item_id, is_currency))
+    } else {
+        display_name_for_item_or_currency(catalog, &item_id, is_currency)
+    };
 
     let idx = nodes.len();
     nodes.push(ResolvedDagNode {
@@ -3844,6 +4125,7 @@ fn expand_dag_node(
         is_leaf_farm_node,
         shares_finite_stock_with_descendant: false,
         can_produce_target,
+        fishing_priority_product_id,
     });
 
     if matches!(cand.kind, SourceKind::UseBankStock) {
@@ -4283,7 +4565,12 @@ fn supports_fixed_duration_leaf(
     profile: &PlayerProfile,
     node: &ResolvedDagNode,
 ) -> bool {
-    source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id)).is_some()
+    source_kind_to_skill_target(
+        catalog,
+        &node.source_kind,
+        node.fishing_priority_product_id.as_deref(),
+    )
+    .is_some()
         || source_kind_to_passive_target(&node.source_kind, Some(&node.item_id)).is_some()
         || source_kind_to_combat_target(catalog, profile, &node.source_kind).is_some()
 }
@@ -4450,7 +4737,11 @@ fn execute_leaf_duration_node(
     let sim_loadout = prepare_sim_loadout(node, ledger);
     let trial_profile = ledger.apply_to_profile(&plan.active_working_profile);
 
-    if let Some(st) = source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id)) {
+    if let Some(st) = source_kind_to_skill_target(
+        catalog,
+        &node.source_kind,
+        node.fishing_priority_product_id.as_deref(),
+    ) {
         let cfg = SkillSimConfig {
             stop_condition: StopCondition::DurationHours(hours),
             progression_mode: prog,
@@ -4921,9 +5212,11 @@ fn execute_dag_node_demand(
                 _ => 1_000.0,
             };
 
-            if let Some(st) =
-                source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id))
-            {
+            if let Some(st) = source_kind_to_skill_target(
+                catalog,
+                &node.source_kind,
+                node.fishing_priority_product_id.as_deref(),
+            ) {
                 let is_activity_root =
                     !node.is_currency && !catalog.items.contains_key(&node.item_id);
                 let record_skill_batch =
@@ -6507,9 +6800,30 @@ fn subtree_costs(
     (direct, banked, cons)
 }
 
+/// Evaluates whether the primary item of a whole-activity root should be kept (excluded from
+/// `output_gp`). Checks explicit per-item `node_overrides[item_id].keep_byproduct` first so a user
+/// can override a globally kept item for a single run, then `req.keep_byproducts`, then the
+/// profile-level global `req.profile.keep_items`.
+fn should_keep_root_item(req: &ChainRequest, item_id: &str) -> bool {
+    if matches!(
+        req.target,
+        ChainTarget::Item { .. } | ChainTarget::Currency { .. }
+    ) {
+        return false;
+    }
+    if let Some(ov_keep) = req
+        .node_overrides
+        .get(item_id)
+        .and_then(|o| o.keep_byproduct)
+    {
+        return ov_keep;
+    }
+    req.keep_byproducts.contains(item_id) || req.profile.keep_items.contains(item_id)
+}
+
 /// Evaluates whether surplus byproduct `bid` should be kept (excluded from `byproduct_gp`),
 /// honoring `ChainNodeOverride.keep_byproduct` (`Some(true)` / `Some(false)`) before falling back
-/// to `req.keep_byproducts`.
+/// to `req.keep_byproducts` and the profile-level `req.profile.keep_items`.
 fn should_keep_byproduct(
     req: &ChainRequest,
     plan: &ResolvedDagPlan,
@@ -6548,7 +6862,7 @@ fn should_keep_byproduct(
             return k;
         }
     }
-    req.keep_byproducts.contains(bid)
+    req.keep_byproducts.contains(bid) || req.profile.keep_items.contains(bid)
 }
 
 fn finalize_trial_sample(
@@ -6611,8 +6925,9 @@ fn finalize_trial_sample(
     let root_is_gp_currency = root_node.is_currency && is_gp_currency(&root_node.item_id);
     let output_gp = if root_is_gp_currency {
         output_quantity
-    } else if !root_node.is_currency {
-        output_quantity * item_sell_price_gp(catalog, &root_node.item_id)
+    } else if !root_node.is_currency && !should_keep_root_item(req, &root_node.item_id) {
+        let (unit_gp, _) = item_drop_value_gp(catalog, &root_node.item_id);
+        output_quantity * unit_gp
     } else {
         0.0
     };
@@ -6630,7 +6945,8 @@ fn finalize_trial_sample(
         }
         net_surplus_byproducts.insert(bid.clone(), q as f64);
         if !should_keep_byproduct(req, plan, Some(&node_samples), bid, None) {
-            byproduct_gp += q as f64 * item_sell_price_gp(catalog, bid);
+            let (unit_gp, _) = item_drop_value_gp(catalog, bid);
+            byproduct_gp += q as f64 * unit_gp;
         }
     }
 
@@ -7261,9 +7577,11 @@ fn run_max_from_stock_trial(
             _ => {}
         }
 
-        if let Some(st) =
-            source_kind_to_skill_target(catalog, &node.source_kind, Some(&node.item_id))
-        {
+        if let Some(st) = source_kind_to_skill_target(
+            catalog,
+            &node.source_kind,
+            node.fishing_priority_product_id.as_deref(),
+        ) {
             let cfg = SkillSimConfig {
                 stop_condition: StopCondition::UntilRequiredDepleted,
                 progression_mode: prog,
@@ -7699,6 +8017,123 @@ pub(crate) fn aggregate_chain_trials(
             ));
         }
 
+        // Populate structured ActivityDropSummary (whole drop pool: primary + byproducts + GP + EV openables)
+        let node_direct_gp = samples
+            .iter()
+            .map(|s| s.node_samples[idx].direct_gp_gained)
+            .sum::<f64>()
+            / n;
+        let is_root_node = idx == plan.root_idx;
+        let rate_h = if is_root_node { denom_h } else { node_h };
+        let mut drops: Vec<ActivityDropSummary> = Vec::new();
+        let mut seen_drop_ids: BTreeSet<String> = BTreeSet::new();
+
+        if !node.is_currency && catalog.items.contains_key(&node.item_id) && nr.qty_produced > 1e-9
+        {
+            let (unit_gp, is_openable_ev) = item_drop_value_gp(catalog, &node.item_id);
+            let kept = if is_root_node {
+                should_keep_root_item(req, &node.item_id)
+            } else {
+                false
+            };
+            let kept_globally = req.profile.keep_items.contains(&node.item_id);
+            let total_gp = if kept { 0.0 } else { nr.qty_produced * unit_gp };
+            seen_drop_ids.insert(node.item_id.clone());
+            drops.push(ActivityDropSummary {
+                item_id: node.item_id.clone(),
+                display_name: display_name_for_item_or_currency(catalog, &node.item_id, false),
+                is_currency: false,
+                qty_per_hr: safe_div(nr.qty_produced, rate_h),
+                total_qty: nr.qty_produced,
+                unit_gp,
+                is_openable_ev,
+                gp_per_hr: safe_div(total_gp, rate_h),
+                total_gp,
+                kept,
+                kept_globally,
+                is_primary: true,
+            });
+        } else if node.is_currency && nr.qty_produced > 1e-9 {
+            let is_gp = is_gp_currency(&node.item_id);
+            let unit_gp = if is_gp { 1.0 } else { 0.0 };
+            let total_gp = nr.qty_produced * unit_gp;
+            seen_drop_ids.insert(node.item_id.clone());
+            drops.push(ActivityDropSummary {
+                item_id: node.item_id.clone(),
+                display_name: display_name_for_item_or_currency(catalog, &node.item_id, true),
+                is_currency: true,
+                qty_per_hr: safe_div(nr.qty_produced, rate_h),
+                total_qty: nr.qty_produced,
+                unit_gp,
+                is_openable_ev: false,
+                gp_per_hr: safe_div(total_gp, rate_h),
+                total_gp,
+                kept: false,
+                kept_globally: false,
+                is_primary: true,
+            });
+        }
+
+        for (bid, &q) in &nr.byproducts_produced {
+            if q <= 1e-9 || seen_drop_ids.contains(bid) {
+                continue;
+            }
+            let (unit_gp, is_openable_ev) = item_drop_value_gp(catalog, bid);
+            let kept = should_keep_byproduct(req, plan, None, bid, Some(node));
+            let kept_globally = req.profile.keep_items.contains(bid);
+            let total_gp = if kept { 0.0 } else { q * unit_gp };
+            seen_drop_ids.insert(bid.clone());
+            drops.push(ActivityDropSummary {
+                item_id: bid.clone(),
+                display_name: display_name_for_item_or_currency(catalog, bid, false),
+                is_currency: false,
+                qty_per_hr: safe_div(q, rate_h),
+                total_qty: q,
+                unit_gp,
+                is_openable_ev,
+                gp_per_hr: safe_div(total_gp, rate_h),
+                total_gp,
+                kept,
+                kept_globally,
+                is_primary: false,
+            });
+        }
+
+        if node_direct_gp > 1e-9 && !seen_drop_ids.contains("MelvorBase:GoldPieces") {
+            drops.push(ActivityDropSummary {
+                item_id: "MelvorBase:GoldPieces".to_string(),
+                display_name: display_name_for_item_or_currency(
+                    catalog,
+                    "MelvorBase:GoldPieces",
+                    true,
+                ),
+                is_currency: true,
+                qty_per_hr: safe_div(node_direct_gp, rate_h),
+                total_qty: node_direct_gp,
+                unit_gp: 1.0,
+                is_openable_ev: false,
+                gp_per_hr: safe_div(node_direct_gp, rate_h),
+                total_gp: node_direct_gp,
+                kept: false,
+                kept_globally: false,
+                is_primary: false,
+            });
+        }
+
+        drops.sort_by(|a, b| {
+            b.gp_per_hr
+                .total_cmp(&a.gp_per_hr)
+                .then_with(|| (b.qty_per_hr * b.unit_gp).total_cmp(&(a.qty_per_hr * a.unit_gp)))
+                .then_with(|| b.qty_per_hr.total_cmp(&a.qty_per_hr))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        nr.drops = drops;
+        nr.active_buffs = nr
+            .stat_breakdown
+            .as_ref()
+            .map(summarize_active_buffs)
+            .unwrap_or_default();
+
         flat_reports.push(nr);
     }
 
@@ -7731,7 +8166,7 @@ pub(crate) fn aggregate_chain_trials(
         .byproducts_produced
         .iter()
         .filter(|(k, _)| !should_keep_byproduct(req, plan, None, k, Some(root_node)))
-        .map(|(k, &q)| q * item_sell_price_gp(catalog, k))
+        .map(|(k, &q)| q * item_drop_value_gp(catalog, k).0)
         .sum();
     let step_only_gp_per_hr = safe_div(
         mean_output_gp + root_byproduct_gp + mean_root_direct_gp_gained
@@ -7740,6 +8175,9 @@ pub(crate) fn aggregate_chain_trials(
             - root_nr.non_self_farmed_consumable_gp_cost,
         root_step_h,
     );
+
+    let activity_drops = flat_reports[plan.root_idx].drops.clone();
+    let active_buffs = flat_reports[plan.root_idx].active_buffs.clone();
 
     // Reconstruct recursive NodeReport tree bottom-up
     let root = build_node_tree(plan, &flat_reports, plan.root_idx);
@@ -7783,6 +8221,8 @@ pub(crate) fn aggregate_chain_trials(
         opportunity_cost_margin_per_hr,
         net_surplus_byproducts,
         side_drops_credited,
+        activity_drops,
+        active_buffs,
         auto_eat_triggers_per_hr: safe_div(mean_ae_triggers, denom_h),
         food_per_hr: safe_div(mean_food, denom_h),
         death_probability,

@@ -50,6 +50,8 @@ pub struct ItemSummaryDto {
     pub is_openable: bool,
     #[serde(default)]
     pub is_hunting_trap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunting_trap_type: Option<String>,
     #[serde(default)]
     pub is_fishing_bait: bool,
     pub equipment_slot_type: Option<String>,
@@ -221,6 +223,13 @@ pub struct MasteryGuildBonusSummaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FishingLocationSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub priority_requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HuntingAnimalSummaryDto {
     pub id: String,
     pub display_name: String,
@@ -230,6 +239,8 @@ pub struct HuntingAnimalSummaryDto {
     pub preferred_bait: Option<String>,
     pub trap_type: Option<String>,
     pub enable_trapless: bool,
+    #[serde(default)]
+    pub trapless_requirements: Vec<Requirement>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -477,6 +488,10 @@ pub struct CatalogIndexDto {
     pub pets: Vec<PetSummaryDto>,
     pub mastery_guild_ranks: Vec<MasteryGuildRankSummaryDto>,
     pub mastery_guild_bonuses: Vec<MasteryGuildBonusSummaryDto>,
+    #[serde(default)]
+    pub fishing_locations: Vec<FishingLocationSummaryDto>,
+    #[serde(default)]
+    pub fishing_priority_items: BTreeMap<String, Vec<String>>,
     pub hunting_animals: Vec<HuntingAnimalSummaryDto>,
     pub agility_techniques: Vec<AgilityTechniqueSummaryDto>,
     pub agility_courses: Vec<AgilityCourseSummaryDto>,
@@ -632,6 +647,11 @@ pub fn build_catalog_index(
                 is_compost: it.capabilities.compost.is_some(),
                 is_openable: it.capabilities.openable.is_some(),
                 is_hunting_trap: it.capabilities.hunting_trap.is_some(),
+                hunting_trap_type: it
+                    .capabilities
+                    .hunting_trap
+                    .as_ref()
+                    .map(|t| t.trap_type.clone()),
                 is_fishing_bait: it.capabilities.fishing_bait.is_some(),
                 equipment_slot_type: eq.map(|e| e.equipment_type.clone()),
                 occupies_slots: eq
@@ -1242,6 +1262,30 @@ pub fn build_catalog_index(
         })
         .collect();
 
+    let fishing_locations = catalog
+        .fishing_locations
+        .values()
+        .map(|loc| FishingLocationSummaryDto {
+            id: loc.id.clone(),
+            display_name: loc.display_name.clone(),
+            priority_requirements: loc.priority_requirements.clone(),
+        })
+        .collect();
+
+    let fishing_priority_items: BTreeMap<String, Vec<String>> = catalog
+        .fishing_recipes
+        .values()
+        .map(|r| {
+            let mut ids: Vec<String> = Vec::new();
+            for p in &r.random_products {
+                if !ids.contains(&p.item_id) {
+                    ids.push(p.item_id.clone());
+                }
+            }
+            (r.id.clone(), ids)
+        })
+        .collect();
+
     let hunting_animals = catalog
         .hunting_animals
         .values()
@@ -1254,6 +1298,7 @@ pub fn build_catalog_index(
             preferred_bait: a.preferred_bait.clone(),
             trap_type: a.trap_type.clone(),
             enable_trapless: a.enable_trapless,
+            trapless_requirements: a.trapless_requirements.clone(),
             requirements: catalog.effective_hunting_animal_requirements(a),
         })
         .collect();
@@ -1594,6 +1639,8 @@ pub fn build_catalog_index(
         pets,
         mastery_guild_ranks,
         mastery_guild_bonuses,
+        fishing_locations,
+        fishing_priority_items,
         hunting_animals,
         agility_techniques,
         agility_courses,
