@@ -2616,6 +2616,19 @@ pub struct RawAttackStance {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct RawWeaponType {
+    pub id: String,
+    pub display_name: RawDisplayName,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stances: Vec<String>,
+    #[serde(default)]
+    pub attack_audio: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct RawCombatStat {
     pub id: String,
     pub display_name: RawDisplayName,
@@ -3249,6 +3262,8 @@ pub struct RawObjects {
     pub combat_style: Vec<RawCombatStyle>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub attack_stance: Vec<RawAttackStance>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub weapon_type: Vec<RawWeaponType>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub combat_stat: Vec<RawCombatStat>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

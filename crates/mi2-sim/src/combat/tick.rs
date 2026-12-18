@@ -1,0 +1,5173 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout};
+use mi2_data::requirements::evaluate_requirements;
+use mi2_data::{
+    Attack, AttackChance, CombatStatsBlock, DropPool, Enemy, GameCatalog, ItemQty, LevelRatio,
+    TypedData,
+};
+use rand_xoshiro::Xoshiro256PlusPlus;
+use serde::{Deserialize, Serialize};
+
+use crate::combat::effects::{
+    AttackEffectSpec, CombatEffectModifierBinding, CombatEffectTriggerKind, CombatEffectsStore,
+    CombatSide, ConfiguredEffectSpec, DynamicCharMods, EffectTickEvent, FormulaRollInput,
+    ParsedDamageEntry, RelativeTarget, collect_combat_effect_modifiers, compute_dynamic_char_mods,
+    lookup_combat_effect, matches_on_attack_trigger, matches_when_attacked_trigger,
+    max_damage_entry, roll_damage_entry,
+};
+use crate::combat::{
+    CombatCharacterSnapshot, CombatEncounterSummary, CombatSimConfig, CombatStopCondition,
+    CombatStopReason, CombatTarget, CombatTrialOutcome,
+};
+use crate::skills::{
+    LevelMilestone, MilestoneKind, ProgressionMode, next_double, next_inclusive_i64, roll_chance,
+    standard_level_from_xp, standard_xp_for_level,
+};
+use crate::stats::{
+    AggregatedStats, AutoEatConfig, AutoEatState, COMBAT_MIN_INTERVAL_MS, ModifierContext,
+    TICKS_PER_SECOND, aggregate_stats, ms_to_ticks,
+};
+
+pub const BASE_SPAWN_INTERVAL_MS: f64 = 3000.0;
+pub const DEFAULT_WEAPON_ATTACK_INTERVAL_MS: f64 = 4000.0;
+pub const DEFAULT_DAMAGE_TYPE: &str = "MelvorBase:Normal";
+pub const DEFAULT_ELEMENT: &str = "MelvorBase:Neutral";
+pub const DEFAULT_ATTACK_ID: &str = "MelvorBase:Normal";
+const DISABLED_SLOT_IDS: &[&str] = &["MelvorBase:RingSlot2", "MelvorBase:UniqueCombatSlot"];
+const MAX_STALLED_TURNS: u32 = 4;
+
+// ==================== Calibrated Melvor Idle 2 Combat Math (§7.1–§7.6) ====================
+
+/// Computes Combat Level for `style_id` (`max(1, floor(Σ level[r.Level] * r.Ratio))`).
+pub fn compute_combat_level(
+    catalog: &GameCatalog,
+    levels: &BTreeMap<String, u32>,
+    style_id: &str,
+) -> u32 {
+    let ratios: Vec<(&str, f64)> = if let Some(style) = catalog.combat_styles.get(style_id)
+        && !style.combat_level_ratios.is_empty()
+    {
+        style
+            .combat_level_ratios
+            .iter()
+            .map(|r| (r.level_id.as_str(), r.ratio))
+            .collect()
+    } else {
+        match style_id {
+            "MelvorBase:Ranged" => {
+                vec![("MelvorBase:Ranged", 0.4875), ("MelvorBase:Defence", 0.25)]
+            }
+            "MelvorBase:Magic" => vec![("MelvorBase:Magic", 0.4875), ("MelvorBase:Defence", 0.25)],
+            _ => vec![
+                ("MelvorBase:Attack", 0.325),
+                ("MelvorBase:Strength", 0.325),
+                ("MelvorBase:Defence", 0.25),
+            ],
+        }
+    };
+    let sum: f64 = ratios
+        .iter()
+        .map(|&(lvl_id, ratio)| f64::from(levels.get(lvl_id).copied().unwrap_or(1)) * ratio)
+        .sum();
+    (sum.floor() as i64).max(1) as u32
+}
+
+/// Computes an enemy's Combat Level (maximum across all styles in `catalog.combat_styles`).
+pub fn compute_enemy_combat_level(catalog: &GameCatalog, enemy: &Enemy) -> u32 {
+    if catalog.combat_styles.is_empty() {
+        return ["MelvorBase:Melee", "MelvorBase:Ranged", "MelvorBase:Magic"]
+            .into_iter()
+            .map(|s| compute_combat_level(catalog, &enemy.levels, s))
+            .max()
+            .unwrap_or(1);
+    }
+    catalog
+        .combat_styles
+        .keys()
+        .map(|s| compute_combat_level(catalog, &enemy.levels, s))
+        .max()
+        .unwrap_or(1)
+}
+
+/// Computes `CharacterStats.AccuracyRating` (`docs/formula-spec.md` §7.2):
+/// ```text
+/// baseAcc = floor((effAccLevel + 9) * (accStat + 64))
+/// Acc     = max((int)(floor(baseAcc * (1 + pctAcc)) * (1 - 0.05 * clamp(darkness, 0, 20))), 1)
+/// ```
+pub fn compute_accuracy_rating(
+    eff_level: f64,
+    acc_stat: f64,
+    pct_acc: f64,
+    darkness_penalty: i64,
+) -> i64 {
+    let base_acc = ((eff_level + 9.0) * (acc_stat + 64.0)).floor() as i64;
+    let dark_mult = 1.0 - 0.05 * (darkness_penalty.clamp(0, 20) as f64);
+    ((((base_acc as f64) * (1.0 + pct_acc)).floor() * dark_mult) as i64).max(1)
+}
+
+/// Computes `CharacterStats.EvasionRating` (`docs/formula-spec.md` §7.2):
+/// ```text
+/// baseEva = floor((effEvaLevel + 9) * (evaStat + 64))
+/// Eva     = max((int)(floor(baseEva * (1 + pctEva) + flatEva) * (1 - 0.05 * clamp(darkness, 0, 20))), 1)
+/// ```
+pub fn compute_evasion_rating(
+    eff_level: f64,
+    eva_stat: f64,
+    flat_eva: f64,
+    pct_eva: f64,
+    darkness_penalty: i64,
+) -> i64 {
+    let base_eva = ((eff_level + 9.0) * (eva_stat + 64.0)).floor() as i64;
+    let dark_mult = 1.0 - 0.05 * (darkness_penalty.clamp(0, 20) as f64);
+    ((((base_eva as f64) * (1.0 + pct_eva) + flat_eva).floor() * dark_mult) as i64).max(1)
+}
+
+/// Computes `TargetCharacterStats.ComputeHitChance` (`docs/formula-spec.md` §7.2).
+pub fn compute_hit_chance(acc: i64, eva: i64, flat_hit_chance: f64) -> f64 {
+    let acc_f = acc.max(1) as f64;
+    let eva_f = eva.max(1) as f64;
+    let raw = if acc >= eva {
+        1.0 - (eva_f / 2.0) / acc_f
+    } else {
+        (acc_f / 2.0) / eva_f
+    };
+    (raw + flat_hit_chance).clamp(0.0, 1.0)
+}
+
+/// Computes `StrengthBonusMaxHitFormula` (`docs/formula-spec.md` §7.3).
+pub fn compute_strength_base_max_hit(eff_level: f64, strength_bonus: f64) -> i64 {
+    (22.0 + eff_level + (eff_level + 17.0) * strength_bonus / 64.0).floor() as i64
+}
+
+/// Computes `DamageBonusMaxHitFormula` (`docs/formula-spec.md` §7.3).
+pub fn compute_magic_base_max_hit(
+    spell_max_hit: f64,
+    magic_damage_bonus: f64,
+    magic_level: f64,
+) -> i64 {
+    (spell_max_hit * (1.0 + magic_damage_bonus) * (1.0 + (magic_level + 1.0) / 200.0)).floor()
+        as i64
+}
+
+/// Computes `CharacterStats.ModifyMaxHit` (`docs/formula-spec.md` §7.3).
+pub fn compute_final_max_hit(
+    base_max_hit: i64,
+    flat_max_hit: f64,
+    pct_max_hit: f64,
+    triangle_mult: f64,
+) -> i64 {
+    ((((base_max_hit as f64) * (1.0 + pct_max_hit) + flat_max_hit) * (1.0 + triangle_mult)).floor()
+        as i64)
+        .max(1)
+}
+
+/// Computes `CharacterStats.ComputeMinHit` (`docs/formula-spec.md` §7.3).
+pub fn compute_min_hit(max_hit: i64, flat_min_hit: f64, min_hit_based_on_max_hit: f64) -> i64 {
+    let mh = max_hit.max(1);
+    ((1.0 + flat_min_hit + (mh as f64) * min_hit_based_on_max_hit).floor() as i64).clamp(1, mh)
+}
+
+/// Computes `TargetCharacterStats.ComputeResistance` (`docs/formula-spec.md` §7.4):
+/// ```text
+/// baseRes   = prot / (power + prot)
+/// cappedRes = clamp((baseRes + flatRes) * (1 + pctRes), 0.0, 0.70)
+/// Res       = clamp(cappedRes * (1 + triangleRes), 0.0, 1.0)
+/// ```
+pub fn compute_resistance(
+    attacker_power: i64,
+    defender_protection: i64,
+    flat_res: f64,
+    pct_res: f64,
+    triangle_res: f64,
+) -> f64 {
+    let denom = (attacker_power + defender_protection).max(1) as f64;
+    let base_res = (defender_protection.max(0) as f64) / denom;
+    let capped = ((base_res + flat_res) * (1.0 + pct_res)).clamp(0.0, 0.70);
+    (capped * (1.0 + triangle_res)).clamp(0.0, 1.0)
+}
+
+/// Computes `CharacterStats.ModifyAttackInterval` with the 250 ms hard floor (`docs/formula-spec.md` §1.1).
+pub fn compute_attack_interval_ms(base_ms: i64, flat_ms: f64, pct_ms: f64) -> f64 {
+    ((base_ms as f64) * (1.0 + pct_ms) + flat_ms)
+        .floor()
+        .max(COMBAT_MIN_INTERVAL_MS)
+}
+
+/// Computes `CombatActionStats.ModifySpawnInterval` (base 3000 ms, 250 ms hard floor).
+pub fn compute_spawn_interval_ms(flat_ms: f64, pct_ms: f64) -> f64 {
+    (((BASE_SPAWN_INTERVAL_MS * (1.0 + pct_ms) + flat_ms) as i64) as f64)
+        .max(COMBAT_MIN_INTERVAL_MS)
+}
+
+/// Computes `PrayerExperienceStats.ComputeBaseExperience` (`sqrt(3 + 0.2 * dmg * sumBaseCost)`).
+pub fn compute_prayer_base_xp(health_damage: i64, sum_active_base_prayer_cost: i64) -> f64 {
+    let inner =
+        3.0 + 0.2 * (health_damage.max(0) as f64) * (sum_active_base_prayer_cost.max(0) as f64);
+    let val = inner.sqrt();
+    if val.is_nan() { 0.0 } else { val }
+}
+
+// ==================== TickTimer ====================
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CombatTickTimer {
+    wait_ticks: u64,
+    ticks_left: u64,
+    running: bool,
+}
+
+impl CombatTickTimer {
+    pub fn start_with_interval(&mut self, interval_ms: f64) {
+        self.wait_ticks = ms_to_ticks(interval_ms);
+        self.ticks_left = self.wait_ticks;
+        self.running = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.ticks_left = 0;
+        self.running = false;
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if !self.running {
+            return false;
+        }
+        self.ticks_left = self.ticks_left.saturating_sub(1);
+        if self.ticks_left == 0 {
+            self.running = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// ==================== Parsed Attacks & Consumables ====================
+
+#[derive(Debug, Clone)]
+pub struct ParsedAttackHit {
+    pub count: u32,
+    pub interval_ms: f64,
+    pub damage: Vec<ParsedDamageEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedAttack {
+    pub id: String,
+    pub damage_type: Option<String>,
+    pub hits: Vec<ParsedAttackHit>,
+    pub is_avoidable: bool,
+    pub pre_hit_effects: Vec<AttackEffectSpec>,
+    pub on_hit_effects: Vec<AttackEffectSpec>,
+}
+
+impl ParsedAttack {
+    pub fn from_catalog(catalog: &GameCatalog, attack_id: &str) -> Self {
+        if let Some(atk) = catalog.attacks.get(attack_id) {
+            Self::from_def(catalog, atk)
+        } else {
+            Self::default_normal()
+        }
+    }
+
+    pub fn from_def(catalog: &GameCatalog, atk: &Attack) -> Self {
+        let mut hits = Vec::new();
+        for h in &atk.hits {
+            let count = h
+                .get("Count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .max(1) as u32;
+            let interval_ms = h
+                .get("Interval")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            let mut damage = Vec::new();
+            if let Some(arr) = h.get("Damage").and_then(serde_json::Value::as_array) {
+                for d in arr {
+                    if let Some(parsed) = ParsedDamageEntry::from_json(d) {
+                        damage.push(parsed);
+                    }
+                }
+            }
+            hits.push(ParsedAttackHit {
+                count,
+                interval_ms,
+                damage,
+            });
+        }
+        if hits.is_empty() {
+            hits.push(ParsedAttackHit {
+                count: 1,
+                interval_ms: 1.0,
+                damage: vec![ParsedDamageEntry {
+                    subject: crate::combat::effects::FormulaSubject::Source,
+                    formula: crate::combat::effects::ParsedDamageFormula::NormalDamage {
+                        percent: 1.0,
+                    },
+                }],
+            });
+        }
+        let pre_hit_effects = atk
+            .pre_hit_effects
+            .iter()
+            .filter_map(|v| AttackEffectSpec::from_json(v, catalog))
+            .collect();
+        let on_hit_effects = atk
+            .on_hit_effects
+            .iter()
+            .filter_map(|v| AttackEffectSpec::from_json(v, catalog))
+            .collect();
+        Self {
+            id: atk.id.clone(),
+            damage_type: atk.damage_type.clone(),
+            hits,
+            is_avoidable: atk.is_avoidable,
+            pre_hit_effects,
+            on_hit_effects,
+        }
+    }
+
+    pub fn default_normal() -> Self {
+        Self {
+            id: DEFAULT_ATTACK_ID.to_string(),
+            damage_type: None,
+            hits: vec![ParsedAttackHit {
+                count: 1,
+                interval_ms: 1.0,
+                damage: vec![ParsedDamageEntry {
+                    subject: crate::combat::effects::FormulaSubject::Source,
+                    formula: crate::combat::effects::ParsedDamageFormula::NormalDamage {
+                        percent: 1.0,
+                    },
+                }],
+            }],
+            is_avoidable: true,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedAttackEntry {
+    pub attack: ParsedAttack,
+    pub chance: f64,
+}
+
+fn normalize_attacks(catalog: &GameCatalog, raw: &[AttackChance]) -> Vec<NormalizedAttackEntry> {
+    let mut grouped: BTreeMap<String, f64> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut total = 0.0;
+    for ac in raw {
+        if ac.chance <= 0.0 {
+            continue;
+        }
+        total += ac.chance;
+        if !grouped.contains_key(&ac.attack_id) {
+            order.push(ac.attack_id.clone());
+        }
+        *grouped.entry(ac.attack_id.clone()).or_insert(0.0) += ac.chance;
+    }
+
+    let mut out = Vec::new();
+    if total < 1.0 {
+        out.push(NormalizedAttackEntry {
+            attack: ParsedAttack::from_catalog(catalog, DEFAULT_ATTACK_ID),
+            chance: (1.0 - total).max(0.0),
+        });
+        for id in order {
+            let ch = grouped[&id];
+            out.push(NormalizedAttackEntry {
+                attack: ParsedAttack::from_catalog(catalog, &id),
+                chance: ch,
+            });
+        }
+    } else {
+        for id in order {
+            let ch = grouped[&id] / total;
+            out.push(NormalizedAttackEntry {
+                attack: ParsedAttack::from_catalog(catalog, &id),
+                chance: ch,
+            });
+        }
+    }
+    if out.is_empty() {
+        out.push(NormalizedAttackEntry {
+            attack: ParsedAttack::from_catalog(catalog, DEFAULT_ATTACK_ID),
+            chance: 1.0,
+        });
+    }
+    out
+}
+
+fn roll_next_attack<'a>(
+    attacks: &'a [NormalizedAttackEntry],
+    rng: &mut Xoshiro256PlusPlus,
+) -> &'a ParsedAttack {
+    let roll = next_double(rng);
+    let mut acc = 0.0;
+    for entry in attacks {
+        acc += entry.chance;
+        if roll < acc {
+            return &entry.attack;
+        }
+    }
+    &attacks[0].attack
+}
+
+// ==================== Static Character Modifier Block & Snapshots ====================
+
+#[derive(Debug, Clone, Default)]
+pub struct StaticCharMods {
+    pub flat_max_hit: f64,
+    pub percent_max_hit: f64,
+    pub max_hit_combat_triangle: f64,
+    pub flat_min_hit: f64,
+    pub min_hit_based_on_max_hit: f64,
+    pub flat_darkness: f64,
+    pub percent_darkness: f64,
+    pub flat_light: f64,
+    pub percent_accuracy_rating: f64,
+    pub flat_evasion_rating: f64,
+    pub percent_evasion_rating: f64,
+    pub flat_attack_interval: f64,
+    pub percent_attack_interval: f64,
+    pub flat_max_hitpoints: f64,
+    pub percent_max_hitpoints: f64,
+    pub disable_lifesteal: f64,
+    pub percent_damage_taken: f64,
+    pub percent_damage_dealt: f64,
+    pub attack_damage_negation_chance: f64,
+    pub double_ward_damage_chance: f64,
+    pub flat_crit_chance: f64,
+    pub flat_crit_multiplier: f64,
+    pub percent_attack_reflect: f64,
+    pub flat_power_rating: f64,
+    pub percent_power_rating: f64,
+    pub flat_protection_rating: f64,
+    pub percent_protection_rating: f64,
+    pub flat_hit_chance: f64,
+    pub flat_resistance: f64,
+    pub percent_resistance: f64,
+    pub resistance_combat_triangle: f64,
+    pub percent_damage_taken_from: f64,
+    pub percent_damage_taken_from_attacks: f64,
+    pub immunity_from: f64,
+    pub effect_avoidance_base: f64,
+    pub effect_damage_taken_base: f64,
+    pub effect_lifesteal_base: f64,
+    pub flat_combat_stats: BTreeMap<String, f64>,
+    pub percent_combat_stats: BTreeMap<String, f64>,
+    pub flat_combat_levels: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivePrayerRuntime {
+    pub prayer_id: String,
+    pub base_cost: i64,
+    pub modified_cost: u64,
+    pub preservation_chance: f64,
+    pub consumes_on_enemy: bool,
+    pub active: bool,
+    pub buffered: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsumableTriggerItem {
+    pub item_id: String,
+    pub is_equipment: bool,
+    pub depletion_mode: DepletionMode,
+    pub consumes_on: Vec<TypedData>,
+}
+
+/// Resolved static combat snapshot for one stationary `(player_loadout, levels, enemy, enemy_stance, area)`
+/// configuration. Rebuilt only on enemy/stance change, level-up, or consumable/prayer/imbuement depletion.
+#[derive(Debug, Clone)]
+pub struct FightStaticSnapshot {
+    pub enemy_id: String,
+    pub area_id: Option<String>,
+    pub is_dungeon: bool,
+    pub area_darkness: i64,
+    pub area_effect_magnitude: i32,
+    pub active_passives: Vec<String>,
+
+    pub player_style: String,
+    pub player_stance: String,
+    pub player_element: String,
+    pub player_damage_type: String,
+    pub player_uses_spells: bool,
+    pub player_required_ammo_type: Option<String>,
+    pub player_ammo_item_id: Option<String>,
+    pub player_ammo_depletion_mode: DepletionMode,
+    pub player_spell_id: Option<String>,
+    pub player_spell_rune_costs: Vec<ItemQty>,
+    pub player_spell_rune_preservation: f64,
+    pub player_imbuement_id: Option<String>,
+    pub player_imbuement_rune_costs: Vec<ItemQty>,
+    pub player_imbuement_rune_preservation: f64,
+    pub player_ammo_preservation: f64,
+    pub player_toolbelt_preservation: f64,
+    pub player_base_levels: BTreeMap<String, u32>,
+    pub player_base_stats: CombatStatsBlock,
+    pub player_static_mods: StaticCharMods,
+    pub player_attacks: Vec<NormalizedAttackEntry>,
+    pub player_prayers: Vec<ActivePrayerRuntime>,
+    pub player_damage_xp_rates: Vec<(String, f64, f64)>, // (skill_id, base_per_dmg, modified_per_dmg)
+    pub player_prayer_xp_flat: f64,
+    pub player_prayer_xp_pct: f64,
+    pub player_slayer_xp_flat: f64,
+    pub player_slayer_xp_pct: f64,
+    pub player_loot_item_double: f64,
+    pub player_loot_buriable_double: f64,
+    pub player_loot_currency_double: f64,
+    pub player_consumable_triggers: Vec<ConsumableTriggerItem>,
+
+    pub enemy_style: String,
+    pub enemy_stance: String,
+    pub enemy_element: String,
+    pub enemy_damage_type: String,
+    pub enemy_base_levels: BTreeMap<String, u32>,
+    pub enemy_base_stats: CombatStatsBlock,
+    pub enemy_static_mods: StaticCharMods,
+    pub enemy_attacks: Vec<NormalizedAttackEntry>,
+
+    pub spawn_interval_ms: f64,
+    pub auto_eat_cfg: AutoEatConfig,
+    pub combat_effect_triggers: Vec<CombatEffectModifierBinding>,
+    pub combat_triangle_active: bool,
+    pub elemental_bonus_active: bool,
+    pub player_aggregated_stats: AggregatedStats,
+}
+
+/// Live derived stats for one combatant combining `StaticCharMods` + active `DynamicCharMods`.
+#[derive(Debug, Clone)]
+pub struct LiveCombatantStats {
+    pub combat_level: u32,
+    pub base_max_hitpoints: i64,
+    pub max_hitpoints: i64,
+    pub base_max_ward: i64,
+    pub max_ward: i64,
+    pub base_armour: i64,
+    pub armour: i64,
+    pub attack_interval_ms: f64,
+    pub base_max_hit: i64,
+    pub max_hit: i64,
+    pub min_hit: i64,
+    pub accuracy_rating: i64,
+    pub evasion_against_opp: i64,
+    pub power_rating: i64,
+    pub protection_rating: i64,
+    pub lifesteal: f64,
+    pub crit_chance: f64,
+    pub crit_multiplier: f64,
+    pub percent_damage_dealt: f64,
+    pub percent_damage_taken: f64,
+    pub attack_damage_negation_chance: f64,
+    pub double_ward_damage_chance: f64,
+    pub percent_attack_reflect: f64,
+    pub flat_hit_chance: f64,
+    pub flat_resistance: f64,
+    pub percent_resistance: f64,
+    pub resistance_combat_triangle: f64,
+    pub percent_damage_taken_from: f64,
+    pub percent_damage_taken_from_attacks: f64,
+    pub immunity_from: f64,
+    pub darkness_penalty: i64,
+}
+
+fn effective_level_from_ratios(
+    ratios: &[LevelRatio],
+    mod_levels: &BTreeMap<String, i64>,
+    fallback: &[(&str, f64)],
+) -> f64 {
+    if !ratios.is_empty() {
+        ratios
+            .iter()
+            .map(|r| (mod_levels.get(&r.level_id).copied().unwrap_or(1) as f64) * r.ratio)
+            .sum()
+    } else {
+        fallback
+            .iter()
+            .map(|&(id, ratio)| (mod_levels.get(id).copied().unwrap_or(1) as f64) * ratio)
+            .sum()
+    }
+}
+
+fn modified_combat_stat(
+    catalog: &GameCatalog,
+    base_stats: &CombatStatsBlock,
+    s_mods: &StaticCharMods,
+    d_mods: &DynamicCharMods,
+    stat_id: &str,
+) -> f64 {
+    let base = base_stats.stats.get(stat_id).copied().unwrap_or(0.0);
+    let flat = s_mods
+        .flat_combat_stats
+        .get(stat_id)
+        .copied()
+        .unwrap_or(0.0)
+        + d_mods
+            .flat_combat_stats
+            .get(stat_id)
+            .copied()
+            .unwrap_or(0.0);
+    let pct = s_mods
+        .percent_combat_stats
+        .get(stat_id)
+        .copied()
+        .unwrap_or(0.0)
+        + d_mods
+            .percent_combat_stats
+            .get(stat_id)
+            .copied()
+            .unwrap_or(0.0);
+    let mut val = (base + flat) * (1.0 + pct);
+    let (is_percent, allow_negative) = catalog.combat_stats.get(stat_id).map_or(
+        (
+            stat_id.contains("Lifesteal") || stat_id.contains("MagicDamageBonus"),
+            false,
+        ),
+        |d| (d.is_percent, d.allow_negative),
+    );
+    if !is_percent {
+        val = val.round_ties_even();
+    }
+    if !allow_negative {
+        val = val.max(0.0);
+    }
+    val
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_live_stats(
+    catalog: &GameCatalog,
+    base_levels: &BTreeMap<String, u32>,
+    base_stats: &CombatStatsBlock,
+    s_mods: &StaticCharMods,
+    d_mods: &DynamicCharMods,
+    style_id: &str,
+    stance_id: &str,
+    opp_stance_id: &str,
+    damage_type: &str,
+    area_darkness: i64,
+    is_enemy: bool,
+) -> LiveCombatantStats {
+    let mut mod_levels: BTreeMap<String, i64> = BTreeMap::new();
+    for lvl_id in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+        "MelvorBase:Ranged",
+        "MelvorBase:Magic",
+    ] {
+        let base_l = i64::from(base_levels.get(lvl_id).copied().unwrap_or(1));
+        let flat_l = s_mods
+            .flat_combat_levels
+            .get(lvl_id)
+            .copied()
+            .unwrap_or(0.0)
+            + d_mods
+                .flat_combat_levels
+                .get(lvl_id)
+                .copied()
+                .unwrap_or(0.0);
+        mod_levels.insert(lvl_id.to_string(), ((base_l as f64) + flat_l) as i64);
+    }
+
+    let style_def = catalog.combat_styles.get(style_id);
+    let stance_def = catalog.attack_stances.get(stance_id);
+    let opp_stance_def = catalog.attack_stances.get(opp_stance_id);
+    let opp_style_id = opp_stance_def
+        .map(|s| s.combat_style.as_str())
+        .unwrap_or("MelvorBase:Melee");
+    let opp_style_def = catalog.combat_styles.get(opp_style_id);
+
+    // Darkness penalty only affects Player (`PlayerComponent.UpdateAreaDarkness`; Enemy has AreaDarkness = 0)
+    let darkness_penalty = if is_enemy {
+        0
+    } else {
+        ((area_darkness as f64) * (1.0 + s_mods.percent_darkness) + s_mods.flat_darkness
+            - s_mods.flat_light) as i64
+    };
+
+    // Hitpoints
+    let hp_level_id = style_def
+        .map(|s| s.max_hitpoints_level.as_str())
+        .unwrap_or("MelvorBase:Hitpoints");
+    let base_max_hp = mod_levels.get(hp_level_id).copied().unwrap_or(10) * 10;
+    let max_hp = (((base_max_hp as f64)
+        * (1.0 + s_mods.percent_max_hitpoints + d_mods.percent_max_hitpoints)
+        + s_mods.flat_max_hitpoints
+        + d_mods.flat_max_hitpoints)
+        .floor() as i64)
+        .max(1);
+
+    // Ward & Armour
+    let ward_stat_id = style_def
+        .map(|s| s.max_ward_stat.as_str())
+        .unwrap_or("MelvorBase:MaximumWard");
+    let armour_stat_id = style_def
+        .map(|s| s.armour_stat.as_str())
+        .unwrap_or("MelvorBase:Armour");
+    let lifesteal_stat_id = style_def
+        .map(|s| s.lifesteal_stat.as_str())
+        .unwrap_or("MelvorBase:Lifesteal");
+    let atk_int_stat_id = style_def
+        .map(|s| s.attack_interval_stat.as_str())
+        .unwrap_or("MelvorBase:AttackInterval");
+
+    let base_max_ward = (base_stats.stats.get(ward_stat_id).copied().unwrap_or(0.0) as i64).max(0);
+    let max_ward =
+        (modified_combat_stat(catalog, base_stats, s_mods, d_mods, ward_stat_id) as i64).max(0);
+
+    let base_armour = (base_stats.stats.get(armour_stat_id).copied().unwrap_or(0.0) as i64).max(0);
+    let armour =
+        (modified_combat_stat(catalog, base_stats, s_mods, d_mods, armour_stat_id) as i64).max(0);
+
+    let disable_ls = s_mods.disable_lifesteal + d_mods.disable_lifesteal;
+    let lifesteal = if disable_ls > 0.0 {
+        0.0
+    } else {
+        modified_combat_stat(catalog, base_stats, s_mods, d_mods, lifesteal_stat_id).max(0.0)
+    };
+
+    // Attack Interval (250 ms hard floor)
+    let raw_atk_int =
+        modified_combat_stat(catalog, base_stats, s_mods, d_mods, atk_int_stat_id) as i64;
+    let base_atk_int = if raw_atk_int > 0 {
+        raw_atk_int
+    } else {
+        DEFAULT_WEAPON_ATTACK_INTERVAL_MS as i64
+    };
+    let attack_interval_ms = compute_attack_interval_ms(
+        base_atk_int,
+        s_mods.flat_attack_interval + d_mods.flat_attack_interval,
+        s_mods.percent_attack_interval + d_mods.percent_attack_interval,
+    );
+
+    // Accuracy Rating
+    let acc_stat_id = stance_def
+        .map(|s| s.accuracy_stat.as_str())
+        .unwrap_or("MelvorBase:StabAttackBonus");
+    let acc_fallback: &[(&str, f64)] = match style_id {
+        "MelvorBase:Ranged" => &[("MelvorBase:Ranged", 1.0)],
+        "MelvorBase:Magic" => &[("MelvorBase:Magic", 1.0)],
+        _ => &[("MelvorBase:Attack", 1.0)],
+    };
+    let eff_acc_lvl = effective_level_from_ratios(
+        style_def.map_or(&[], |s| s.accuracy_rating_levels.as_slice()),
+        &mod_levels,
+        acc_fallback,
+    );
+    let acc_stat_val = modified_combat_stat(catalog, base_stats, s_mods, d_mods, acc_stat_id);
+    let accuracy_rating = compute_accuracy_rating(
+        eff_acc_lvl,
+        acc_stat_val,
+        s_mods.percent_accuracy_rating + d_mods.percent_accuracy_rating,
+        darkness_penalty,
+    );
+
+    // Evasion Rating against opponent's active stance
+    let eva_stat_id = opp_stance_def
+        .map(|s| s.evasion_stat.as_str())
+        .unwrap_or("MelvorBase:StabDefenceBonus");
+    let eva_fallback: &[(&str, f64)] = match opp_style_id {
+        "MelvorBase:Magic" => &[("MelvorBase:Defence", 0.3), ("MelvorBase:Magic", 0.7)],
+        _ => &[("MelvorBase:Defence", 1.0)],
+    };
+    let eff_eva_lvl = effective_level_from_ratios(
+        opp_style_def.map_or(&[], |s| s.evasion_levels.as_slice()),
+        &mod_levels,
+        eva_fallback,
+    );
+    let eva_stat_val = modified_combat_stat(catalog, base_stats, s_mods, d_mods, eva_stat_id);
+    let evasion_against_opp = compute_evasion_rating(
+        eff_eva_lvl,
+        eva_stat_val,
+        s_mods.flat_evasion_rating + d_mods.flat_evasion_rating,
+        s_mods.percent_evasion_rating + d_mods.percent_evasion_rating,
+        darkness_penalty,
+    );
+
+    // Base Max Hit (StrengthBonus vs DamageBonus)
+    let base_max_hit = compute_style_base_max_hit(
+        catalog,
+        style_id,
+        style_def.and_then(|s| s.max_hit_formula.as_ref()),
+        base_stats,
+        s_mods,
+        d_mods,
+        &mod_levels,
+    );
+    let max_hit = compute_final_max_hit(
+        base_max_hit,
+        s_mods.flat_max_hit + d_mods.flat_max_hit,
+        s_mods.percent_max_hit + d_mods.percent_max_hit,
+        s_mods.max_hit_combat_triangle,
+    );
+    let min_hit = compute_min_hit(
+        max_hit,
+        s_mods.flat_min_hit + d_mods.flat_min_hit,
+        s_mods.min_hit_based_on_max_hit + d_mods.min_hit_based_on_max_hit,
+    );
+
+    // Power & Protection Ratings
+    let base_power = base_stats
+        .power_ratings
+        .get(damage_type)
+        .copied()
+        .unwrap_or(0.0);
+    let power_rating = (((base_power + s_mods.flat_power_rating + d_mods.flat_power_rating)
+        * (1.0 + s_mods.percent_power_rating + d_mods.percent_power_rating))
+        as i64)
+        .max(1);
+
+    let base_prot = base_stats
+        .protection_ratings
+        .get(damage_type)
+        .copied()
+        .unwrap_or(0.0);
+    let protection_rating =
+        (((base_prot + s_mods.flat_protection_rating + d_mods.flat_protection_rating)
+            * (1.0 + s_mods.percent_protection_rating + d_mods.percent_protection_rating))
+            as i64)
+            .max(0);
+
+    let crit_chance = (s_mods.flat_crit_chance + d_mods.flat_crit_chance).clamp(0.0, 1.0);
+    let crit_multiplier =
+        (1.5 + s_mods.flat_crit_multiplier + d_mods.flat_crit_multiplier).max(1.0);
+    let combat_level = compute_combat_level(catalog, base_levels, style_id);
+
+    LiveCombatantStats {
+        combat_level,
+        base_max_hitpoints: base_max_hp,
+        max_hitpoints: max_hp,
+        base_max_ward,
+        max_ward,
+        base_armour,
+        armour,
+        attack_interval_ms,
+        base_max_hit,
+        max_hit,
+        min_hit,
+        accuracy_rating,
+        evasion_against_opp,
+        power_rating,
+        protection_rating,
+        lifesteal,
+        crit_chance,
+        crit_multiplier,
+        percent_damage_dealt: s_mods.percent_damage_dealt + d_mods.percent_damage_dealt,
+        percent_damage_taken: s_mods.percent_damage_taken + d_mods.percent_damage_taken,
+        attack_damage_negation_chance: (s_mods.attack_damage_negation_chance
+            + d_mods.attack_damage_negation_chance)
+            .clamp(0.0, 1.0),
+        double_ward_damage_chance: (s_mods.double_ward_damage_chance
+            + d_mods.double_ward_damage_chance)
+            .clamp(0.0, 1.0),
+        percent_attack_reflect: (s_mods.percent_attack_reflect + d_mods.percent_attack_reflect)
+            .max(0.0),
+        flat_hit_chance: s_mods.flat_hit_chance + d_mods.flat_hit_chance,
+        flat_resistance: s_mods.flat_resistance + d_mods.flat_resistance,
+        percent_resistance: s_mods.percent_resistance + d_mods.percent_resistance,
+        resistance_combat_triangle: s_mods.resistance_combat_triangle,
+        percent_damage_taken_from: s_mods.percent_damage_taken_from
+            + d_mods.percent_damage_taken_from,
+        percent_damage_taken_from_attacks: s_mods.percent_damage_taken_from_attacks
+            + d_mods.percent_damage_taken_from_attacks,
+        immunity_from: s_mods.immunity_from + d_mods.immunity_from,
+        darkness_penalty,
+    }
+}
+
+fn compute_style_base_max_hit(
+    catalog: &GameCatalog,
+    style_id: &str,
+    formula: Option<&TypedData>,
+    base_stats: &CombatStatsBlock,
+    s_mods: &StaticCharMods,
+    d_mods: &DynamicCharMods,
+    mod_levels: &BTreeMap<String, i64>,
+) -> i64 {
+    if let Some(f) = formula {
+        match f.kind.as_str() {
+            "MelvorBase:StrengthBonus" => {
+                let stat_id = f
+                    .data
+                    .get("StrengthBonusStat")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("MelvorBase:MeleeStrengthBonus");
+                let mut eff = 0.0;
+                if let Some(arr) = f.data.get("Levels").and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        if let (Some(lid), Some(ratio)) = (
+                            item.get("Level").and_then(serde_json::Value::as_str),
+                            item.get("Ratio").and_then(serde_json::Value::as_f64),
+                        ) {
+                            eff += (mod_levels.get(lid).copied().unwrap_or(1) as f64) * ratio;
+                        }
+                    }
+                } else {
+                    eff = mod_levels.get("MelvorBase:Strength").copied().unwrap_or(1) as f64;
+                }
+                let str_bonus = modified_combat_stat(catalog, base_stats, s_mods, d_mods, stat_id);
+                return compute_strength_base_max_hit(eff, str_bonus);
+            }
+            "MelvorBase:DamageBonus" => {
+                let mh_stat = f
+                    .data
+                    .get("MaxHitStat")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("MelvorBase:SpellMaxHit");
+                let dmg_stat = f
+                    .data
+                    .get("DamageBonusStat")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("MelvorBase:MagicDamageBonus");
+                let mut eff = 0.0;
+                if let Some(arr) = f.data.get("Levels").and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        if let (Some(lid), Some(ratio)) = (
+                            item.get("Level").and_then(serde_json::Value::as_str),
+                            item.get("Ratio").and_then(serde_json::Value::as_f64),
+                        ) {
+                            eff += (mod_levels.get(lid).copied().unwrap_or(1) as f64) * ratio;
+                        }
+                    }
+                } else {
+                    eff = mod_levels.get("MelvorBase:Magic").copied().unwrap_or(1) as f64;
+                }
+                let spell_mh = modified_combat_stat(catalog, base_stats, s_mods, d_mods, mh_stat);
+                let dmg_bonus = modified_combat_stat(catalog, base_stats, s_mods, d_mods, dmg_stat);
+                return compute_magic_base_max_hit(spell_mh, dmg_bonus, eff);
+            }
+            _ => {}
+        }
+    }
+
+    match style_id {
+        "MelvorBase:Ranged" => {
+            let eff = mod_levels.get("MelvorBase:Ranged").copied().unwrap_or(1) as f64;
+            let sb = modified_combat_stat(
+                catalog,
+                base_stats,
+                s_mods,
+                d_mods,
+                "MelvorBase:RangedStrengthBonus",
+            );
+            compute_strength_base_max_hit(eff, sb)
+        }
+        "MelvorBase:Magic" => {
+            let eff = mod_levels.get("MelvorBase:Magic").copied().unwrap_or(1) as f64;
+            let sm = modified_combat_stat(
+                catalog,
+                base_stats,
+                s_mods,
+                d_mods,
+                "MelvorBase:SpellMaxHit",
+            );
+            let db = modified_combat_stat(
+                catalog,
+                base_stats,
+                s_mods,
+                d_mods,
+                "MelvorBase:MagicDamageBonus",
+            );
+            compute_magic_base_max_hit(sm, db, eff)
+        }
+        _ => {
+            let eff = mod_levels.get("MelvorBase:Strength").copied().unwrap_or(1) as f64;
+            let sb = modified_combat_stat(
+                catalog,
+                base_stats,
+                s_mods,
+                d_mods,
+                "MelvorBase:MeleeStrengthBonus",
+            );
+            compute_strength_base_max_hit(eff, sb)
+        }
+    }
+}
+
+// ==================== Snapshot Builder ====================
+
+/// Tracks which optional consumables/prayers/imbuements are currently active during a fight.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ActiveConsumableMask {
+    pub food_active: bool,
+    pub ammo_active: bool,
+    pub potion_active: bool,
+    pub imbuement_active: bool,
+    pub active_prayer_slots: BTreeSet<String>,
+    pub depleted_items: BTreeSet<String>,
+}
+
+impl ActiveConsumableMask {
+    pub fn initial(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        cfg: &CombatSimConfig,
+    ) -> Self {
+        let check_stock = |c: &ConsumableSlotConfig| -> bool {
+            if !c.enabled || c.quantity_override == Some(0) {
+                return false;
+            }
+            if c.depletion_mode == DepletionMode::Deplete {
+                let qty = c
+                    .quantity_override
+                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&c.item_id));
+                qty > 0
+            } else {
+                true
+            }
+        };
+
+        let food_active = loadout.food.as_ref().is_some_and(check_stock);
+        let ammo_active = loadout.ammo.as_ref().is_none_or(check_stock);
+        let potion_active = loadout.potion.as_ref().is_some_and(check_stock);
+
+        // Prayers active if unlocked and affordable
+        let mut active_prayer_slots = BTreeSet::new();
+        let prayer_pts = profile
+            .owned_pool
+            .currency("MelvorBase:PrayerPoints")
+            .max(0) as u64;
+        for (slot_id, prayer_id) in &loadout.prayers {
+            if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+                continue;
+            }
+            if let Some(slot_def) = catalog.prayer_slots.get(slot_id)
+                && !cfg.ignore_unlock_requirements
+                && !slot_def.unlock_requirements.is_empty()
+                && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                    .is_unlocked()
+            {
+                continue;
+            }
+            if let Some(prayer) = catalog.prayers.get(prayer_id) {
+                let affordable = loadout.prayer_depletion_mode != DepletionMode::Deplete
+                    || prayer_pts >= prayer.cost.quantity.max(1) as u64;
+                if affordable {
+                    active_prayer_slots.insert(slot_id.clone());
+                }
+            }
+        }
+
+        // Imbuement active if present and affordable
+        let imbuement_active = loadout
+            .magic_imbuement
+            .as_ref()
+            .and_then(|id| catalog.imbuements.get(id))
+            .is_some_and(|imb| {
+                loadout.rune_depletion_mode != DepletionMode::Deplete
+                    || imb.rune_costs.iter().all(|rc| {
+                        profile.owned_pool.consumable_quantity(&rc.item_id)
+                            >= rc.quantity.max(1) as u64
+                    })
+            });
+
+        // Check toolbelt/extra consumables with Deplete mode
+        let mut depleted_items = BTreeSet::new();
+        for c in loadout.extra_consumables.values() {
+            if !check_stock(c) {
+                depleted_items.insert(c.item_id.clone());
+            }
+        }
+
+        Self {
+            food_active,
+            ammo_active,
+            potion_active,
+            imbuement_active,
+            active_prayer_slots,
+            depleted_items,
+        }
+    }
+
+    pub fn effective_loadout(&self, base: &SkillLoadout) -> SkillLoadout {
+        let mut out = base.clone();
+        if !self.food_active {
+            out.food = None;
+        }
+        if !self.ammo_active
+            && let Some(ammo_cfg) = &out.ammo
+        {
+            let ammo_id = ammo_cfg.item_id.clone();
+            out.equipment.retain(|_, v| v != &ammo_id);
+            out.ammo = None;
+        }
+        if !self.potion_active {
+            if let Some(pot) = &out.potion {
+                let pot_id = pot.item_id.clone();
+                out.toolbelt.retain(|_, v| v != &pot_id);
+            }
+            out.potion = None;
+        }
+        if !self.imbuement_active {
+            out.magic_imbuement = None;
+        }
+        out.prayers
+            .retain(|slot, _| self.active_prayer_slots.contains(slot));
+        if !self.depleted_items.is_empty() {
+            out.equipment
+                .retain(|_, v| !self.depleted_items.contains(v));
+            out.toolbelt.retain(|_, v| !self.depleted_items.contains(v));
+            out.extra_consumables
+                .retain(|_, c| !self.depleted_items.contains(&c.item_id));
+        }
+        out
+    }
+}
+
+pub fn find_enemy_area<'a>(catalog: &'a GameCatalog, enemy_id: &str) -> Option<&'a str> {
+    catalog
+        .combat_areas
+        .values()
+        .find(|area| area.enemies.iter().any(|e| e == enemy_id))
+        .map(|area| area.id.as_str())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_fight_snapshot(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    base_loadout: &SkillLoadout,
+    mask: &ActiveConsumableMask,
+    enemy: &Enemy,
+    enemy_stance_id: &str,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    cfg: &CombatSimConfig,
+) -> FightStaticSnapshot {
+    let loadout = mask.effective_loadout(base_loadout);
+    let tw = cfg
+        .time_weather
+        .clone()
+        .unwrap_or_else(|| profile.time_weather.clone());
+
+    // 1. Collect active unique equipped items (respecting Tier-1 disabled slots & 2H multi-slot)
+    let mut active_equip_items: Vec<String> = Vec::new();
+    let mut seen_equip: BTreeSet<String> = BTreeSet::new();
+    let mut weapon_item_id: Option<String> = None;
+
+    for (slot_id, item_id) in &loadout.equipment {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            continue;
+        }
+        if let Some(slot_def) = catalog.equipment_slots.get(slot_id)
+            && !cfg.ignore_unlock_requirements
+            && !slot_def.unlock_requirements.is_empty()
+            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
+        {
+            continue;
+        }
+        if seen_equip.insert(item_id.clone()) {
+            active_equip_items.push(item_id.clone());
+            if let Some(item) = catalog.items.get(item_id)
+                && item.capabilities.weapon.is_some()
+                && (slot_id == "MelvorBase:Weapon" || weapon_item_id.is_none())
+            {
+                weapon_item_id = Some(item_id.clone());
+            }
+        }
+    }
+
+    // 2. Resolve weapon capability (fallback to DefaultWeapon: 4000ms Melee Neutral Normal)
+    let (weapon_type_id, player_damage_type, weapon_elements, player_required_ammo_type) =
+        if let Some(wid) = weapon_item_id.as_deref()
+            && let Some(wcap) = catalog
+                .items
+                .get(wid)
+                .and_then(|i| i.capabilities.weapon.as_ref())
+        {
+            (
+                wcap.weapon_type.clone(),
+                wcap.damage_type.clone(),
+                wcap.elements.clone(),
+                wcap.required_ammo_type.clone(),
+            )
+        } else {
+            (
+                "MelvorBase:Melee".to_string(),
+                DEFAULT_DAMAGE_TYPE.to_string(),
+                vec![DEFAULT_ELEMENT.to_string()],
+                None,
+            )
+        };
+
+    // 3. Resolve Player AttackStance & CombatStyle using promoted `GameCatalog.weapon_types`
+    let allowed_stances: Option<&[String]> = catalog
+        .weapon_types
+        .get(&weapon_type_id)
+        .map(|wt| wt.stances.as_slice())
+        .filter(|s| !s.is_empty());
+    let player_stance = match (loadout.attack_stance.as_deref(), allowed_stances) {
+        (Some(req), Some(allowed)) if allowed.iter().any(|a| a == req) => req.to_string(),
+        (Some(req), None) if catalog.attack_stances.contains_key(req) => req.to_string(),
+        (_, Some(allowed)) => allowed[0].clone(),
+        _ => "MelvorBase:Stab".to_string(),
+    };
+    let player_style = catalog
+        .attack_stances
+        .get(&player_stance)
+        .map(|s| s.combat_style.clone())
+        .unwrap_or_else(|| "MelvorBase:Melee".to_string());
+    let player_uses_spells = catalog
+        .combat_styles
+        .get(&player_style)
+        .map(|s| s.uses_spells)
+        .unwrap_or(player_style == "MelvorBase:Magic");
+
+    // 4. Resolve active MagicSpell & Element
+    let player_spell_id = if player_uses_spells {
+        loadout
+            .magic_spell
+            .as_ref()
+            .filter(|sid| catalog.magic_spells.contains_key(*sid))
+            .cloned()
+            .or_else(|| {
+                let first_el = weapon_elements
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(DEFAULT_ELEMENT);
+                catalog
+                    .magic_spells
+                    .values()
+                    .find(|sp| {
+                        sp.element == first_el
+                            && (cfg.ignore_unlock_requirements
+                                || evaluate_requirements(&sp.unlock_requirements, profile, catalog)
+                                    .is_unlocked())
+                    })
+                    .map(|sp| sp.id.clone())
+            })
+    } else {
+        None
+    };
+
+    let player_element = if player_uses_spells {
+        player_spell_id
+            .as_deref()
+            .and_then(|sid| catalog.magic_spells.get(sid))
+            .map(|sp| sp.element.clone())
+            .unwrap_or_else(|| DEFAULT_ELEMENT.to_string())
+    } else {
+        weapon_elements
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_ELEMENT.to_string())
+    };
+
+    // Resolve Imbuement (element must be available on weapon unless weapon has no elements)
+    let player_imbuement_id = loadout
+        .magic_imbuement
+        .as_ref()
+        .and_then(|id| catalog.imbuements.get(id))
+        .filter(|imb| {
+            weapon_elements.is_empty() || weapon_elements.iter().any(|el| el == &imb.element)
+        })
+        .map(|imb| imb.id.clone());
+
+    // Resolve Ammo item matching `required_ammo_type`
+    let (player_ammo_item_id, player_ammo_depletion_mode) =
+        if let Some(req_ammo) = player_required_ammo_type.as_deref() {
+            let equipped_ammo = active_equip_items.iter().find(|id| {
+                catalog
+                    .items
+                    .get(*id)
+                    .and_then(|it| it.capabilities.equipment.as_ref())
+                    .and_then(|eq| eq.ammo_type.as_deref())
+                    == Some(req_ammo)
+            });
+            let mode = loadout
+                .ammo
+                .as_ref()
+                .map(|a| a.depletion_mode)
+                .unwrap_or(DepletionMode::Deplete);
+            (equipped_ammo.cloned(), mode)
+        } else {
+            (None, DepletionMode::Infinite)
+        };
+
+    // 5. Sum base CombatStatsBlock from all active equipment (+ DefaultWeapon if unarmed) + Spell
+    let mut player_base_stats = CombatStatsBlock::default();
+    let mut raw_player_attacks: Vec<AttackChance> = Vec::new();
+    for item_id in &active_equip_items {
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(eq) = &item.capabilities.equipment
+        {
+            add_combat_stats_block(&mut player_base_stats, &eq.stats);
+            raw_player_attacks.extend(eq.attacks.iter().cloned());
+        }
+    }
+    if weapon_item_id.is_none() {
+        *player_base_stats
+            .stats
+            .entry("MelvorBase:AttackInterval".to_string())
+            .or_insert(0.0) += DEFAULT_WEAPON_ATTACK_INTERVAL_MS;
+    }
+    if let Some(sid) = player_spell_id.as_deref()
+        && let Some(spell) = catalog.magic_spells.get(sid)
+    {
+        add_combat_stats_block(&mut player_base_stats, &spell.stats);
+        if let Some(atk_ov) = &spell.attack_override {
+            raw_player_attacks = vec![AttackChance {
+                attack_id: atk_ov.clone(),
+                chance: 1.0,
+            }];
+        }
+    }
+    let player_attacks = normalize_attacks(catalog, &raw_player_attacks);
+
+    // 6. Enemy style, element, damage type, passives, area darkness
+    let enemy_stance = enemy_stance_id.to_string();
+    let enemy_style = catalog
+        .attack_stances
+        .get(&enemy_stance)
+        .map(|s| s.combat_style.clone())
+        .unwrap_or_else(|| "MelvorBase:Melee".to_string());
+    let enemy_element = enemy
+        .element
+        .clone()
+        .unwrap_or_else(|| DEFAULT_ELEMENT.to_string());
+    let enemy_damage_type = enemy
+        .damage_type
+        .clone()
+        .unwrap_or_else(|| DEFAULT_DAMAGE_TYPE.to_string());
+
+    let (area_darkness, area_passives, area_eff_base_mag) = if let Some(aid) = area_id {
+        if let Some(d) = catalog.dungeons.get(aid) {
+            (
+                d.darkness,
+                d.passives.clone(),
+                d.effect.as_ref().map_or(0, |e| e.magnitude),
+            )
+        } else if let Some(a) = catalog.combat_areas.get(aid) {
+            (
+                a.darkness,
+                a.passives.clone(),
+                a.effect.as_ref().map_or(0, |e| e.magnitude),
+            )
+        } else {
+            (0, Vec::new(), 0)
+        }
+    } else {
+        (0, Vec::new(), 0)
+    };
+
+    let mut active_passives: Vec<String> = enemy.passives.clone();
+    for p in area_passives {
+        if !active_passives.contains(&p) {
+            active_passives.push(p);
+        }
+    }
+
+    // 7. Query `aggregate_stats` for Player & Enemy
+    let mut player_ctx = ModifierContext::for_combat();
+    player_ctx.combat_style = Some(player_style.clone());
+    player_ctx.attack_stance = Some(player_stance.clone());
+    player_ctx.element = Some(player_element.clone());
+    player_ctx.damage_type = Some(player_damage_type.clone());
+    player_ctx.ammo_type = player_required_ammo_type.clone();
+    player_ctx.spell_id = player_spell_id.clone();
+    player_ctx.combat_area_id = area_id.map(String::from);
+    player_ctx.enemy_id = Some(enemy.id.clone());
+    player_ctx.enemy_style = Some(enemy_style.clone());
+    player_ctx.enemy_element = Some(enemy_element.clone());
+    player_ctx.fighting_slayer_task = cfg.fighting_slayer_task;
+    player_ctx.slayer_master_id = cfg.slayer_master_id.clone();
+    player_ctx.active_combat_passives = active_passives.clone();
+    player_ctx.time_weather = Some(tw.clone());
+    player_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+
+    let player_agg = aggregate_stats(catalog, profile, &loadout, &player_ctx);
+
+    let area_effect_magnitude = if area_eff_base_mag > 0
+        && player_agg.component_value("MelvorBase:CombatAreas", "DisableAreaEffect") <= 0.0
+    {
+        let flat_mag =
+            player_agg.component_value("MelvorBase:CombatAreas", "FlatAreaEffectMagnitude");
+        ((flat_mag * 100.0).trunc() as i32 + area_eff_base_mag).max(0)
+    } else {
+        0
+    };
+
+    // Player Target-defending context (incoming from Enemy style/stance/element)
+    let mut player_def_ctx = player_ctx.clone();
+    player_def_ctx.combat_style = Some(enemy_style.clone());
+    player_def_ctx.attack_stance = Some(enemy_stance.clone());
+    player_def_ctx.element = Some(enemy_element.clone());
+    let player_def_agg = aggregate_stats(catalog, profile, &loadout, &player_def_ctx);
+
+    // Player Evasion context (for incoming opponent stance, with Player's own element)
+    let mut player_eva_ctx = player_ctx.clone();
+    player_eva_ctx.combat_style = Some(enemy_style.clone());
+    player_eva_ctx.attack_stance = Some(enemy_stance.clone());
+    let player_eva_agg = aggregate_stats(catalog, profile, &loadout, &player_eva_ctx);
+
+    let mut player_static_mods =
+        extract_static_char_mods(&player_agg, &player_def_agg, &player_eva_agg);
+
+    // Enemy base context
+    let mut enemy_ctx = ModifierContext::for_enemy();
+    enemy_ctx.combat_style = Some(enemy_style.clone());
+    enemy_ctx.attack_stance = Some(enemy_stance.clone());
+    enemy_ctx.element = Some(enemy_element.clone());
+    enemy_ctx.damage_type = Some(enemy_damage_type.clone());
+    enemy_ctx.combat_area_id = area_id.map(String::from);
+    enemy_ctx.enemy_id = Some(enemy.id.clone());
+    enemy_ctx.enemy_style = Some(enemy_style.clone());
+    enemy_ctx.enemy_element = Some(enemy_element.clone());
+    enemy_ctx.fighting_slayer_task = cfg.fighting_slayer_task;
+    enemy_ctx.slayer_master_id = cfg.slayer_master_id.clone();
+    enemy_ctx.active_combat_passives = active_passives.clone();
+    enemy_ctx.time_weather = Some(tw.clone());
+    enemy_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+
+    let enemy_agg = aggregate_stats(catalog, profile, &loadout, &enemy_ctx);
+
+    // Enemy defending against Player (`ImmunityFrom`, `PercentDamageTakenFrom`, `PercentDamageTakenFromAttacks`)
+    let mut enemy_def_ctx = enemy_ctx.clone();
+    enemy_def_ctx.combat_style = Some(player_style.clone());
+    enemy_def_ctx.attack_stance = Some(player_stance.clone());
+    enemy_def_ctx.element = Some(player_element.clone());
+    let enemy_def_agg = aggregate_stats(catalog, profile, &loadout, &enemy_def_ctx);
+
+    // Enemy evasion against Player's stance
+    let mut enemy_eva_ctx = enemy_ctx.clone();
+    enemy_eva_ctx.combat_style = Some(player_style.clone());
+    enemy_eva_ctx.attack_stance = Some(player_stance.clone());
+    let enemy_eva_agg = aggregate_stats(catalog, profile, &loadout, &enemy_eva_ctx);
+
+    let mut enemy_static_mods =
+        extract_static_char_mods(&enemy_agg, &enemy_def_agg, &enemy_eva_agg);
+
+    // Populate targeted `CombatStat` & `CombatLevel` modifiers for active combat stats/levels
+    let player_relevant_stats =
+        relevant_combat_stats(catalog, &player_style, &player_stance, &enemy_stance);
+    for stat_id in &player_relevant_stats {
+        let mut sc = player_ctx.clone();
+        sc.combat_stat = Some(stat_id.clone());
+        let st_agg = aggregate_stats(catalog, profile, &loadout, &sc);
+        let flat = st_agg.component_value("MelvorBase:Character", "FlatCombatStatValue");
+        let pct = st_agg.component_value("MelvorBase:Character", "PercentCombatStatValue");
+        if flat != 0.0 {
+            player_static_mods
+                .flat_combat_stats
+                .insert(stat_id.clone(), flat);
+        }
+        if pct != 0.0 {
+            player_static_mods
+                .percent_combat_stats
+                .insert(stat_id.clone(), pct);
+        }
+    }
+    let enemy_relevant_stats =
+        relevant_combat_stats(catalog, &enemy_style, &enemy_stance, &player_stance);
+    for stat_id in &enemy_relevant_stats {
+        let mut sc = enemy_ctx.clone();
+        sc.combat_stat = Some(stat_id.clone());
+        let st_agg = aggregate_stats(catalog, profile, &loadout, &sc);
+        let flat = st_agg.component_value("MelvorBase:Character", "FlatCombatStatValue");
+        let pct = st_agg.component_value("MelvorBase:Character", "PercentCombatStatValue");
+        if flat != 0.0 {
+            enemy_static_mods
+                .flat_combat_stats
+                .insert(stat_id.clone(), flat);
+        }
+        if pct != 0.0 {
+            enemy_static_mods
+                .percent_combat_stats
+                .insert(stat_id.clone(), pct);
+        }
+    }
+    for lvl_id in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+        "MelvorBase:Ranged",
+        "MelvorBase:Magic",
+    ] {
+        let mut lc_p = player_ctx.clone();
+        lc_p.combat_level = Some(lvl_id.to_string());
+        let fp = aggregate_stats(catalog, profile, &loadout, &lc_p)
+            .component_value("MelvorBase:Character", "FlatCombatLevel");
+        if fp != 0.0 {
+            player_static_mods
+                .flat_combat_levels
+                .insert(lvl_id.to_string(), fp);
+        }
+        let mut lc_e = enemy_ctx.clone();
+        lc_e.combat_level = Some(lvl_id.to_string());
+        let fe = aggregate_stats(catalog, profile, &loadout, &lc_e)
+            .component_value("MelvorBase:Character", "FlatCombatLevel");
+        if fe != 0.0 {
+            enemy_static_mods
+                .flat_combat_levels
+                .insert(lvl_id.to_string(), fe);
+        }
+    }
+
+    // 8. Spell & Imbuement rune costs + preservation
+    let (player_spell_rune_costs, player_spell_rune_preservation) = if let Some(sid) =
+        player_spell_id.as_deref()
+        && let Some(spell) = catalog.magic_spells.get(sid)
+    {
+        let mut sp_ctx = player_ctx.clone();
+        sp_ctx.spell_id = Some(sid.to_string());
+        sp_ctx.element = Some(spell.element.clone());
+        let sp_agg = aggregate_stats(catalog, profile, &loadout, &sp_ctx);
+        let pres = sp_agg.component_value("MelvorBase:MagicSpell", "RunePreservationChance");
+        let costs = spell
+            .rune_costs
+            .iter()
+            .map(|rc| {
+                let mut rc_ctx = sp_ctx.clone();
+                rc_ctx.rune_id = Some(rc.item_id.clone());
+                let flat = aggregate_stats(catalog, profile, &loadout, &rc_ctx)
+                    .component_value("MelvorBase:MagicSpell", "FlatRuneCost");
+                let qty = (rc.quantity + (flat as i64)).max(1);
+                ItemQty {
+                    item_id: rc.item_id.clone(),
+                    quantity: qty,
+                }
+            })
+            .collect();
+        (costs, pres)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    let (player_imbuement_rune_costs, player_imbuement_rune_preservation) = if let Some(iid) =
+        player_imbuement_id.as_deref()
+        && let Some(imb) = catalog.imbuements.get(iid)
+    {
+        let mut im_ctx = player_ctx.clone();
+        im_ctx.spell_id = Some(iid.to_string());
+        im_ctx.element = Some(imb.element.clone());
+        let im_agg = aggregate_stats(catalog, profile, &loadout, &im_ctx);
+        let pres = im_agg.component_value("MelvorBase:MagicSpell", "RunePreservationChance");
+        let costs = imb
+            .rune_costs
+            .iter()
+            .map(|rc| {
+                let mut rc_ctx = im_ctx.clone();
+                rc_ctx.rune_id = Some(rc.item_id.clone());
+                let flat = aggregate_stats(catalog, profile, &loadout, &rc_ctx)
+                    .component_value("MelvorBase:MagicSpell", "FlatRuneCost");
+                let qty = (rc.quantity + (flat as i64)).max(1);
+                ItemQty {
+                    item_id: rc.item_id.clone(),
+                    quantity: qty,
+                }
+            })
+            .collect();
+        (costs, pres)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    // 9. Active Prayers with modified cost & ConsumesOn character
+    let mut player_prayers = Vec::new();
+    let mut active_prayer_ids = Vec::new();
+    for (slot_id, prayer_id) in &loadout.prayers {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            continue;
+        }
+        let Some(prayer) = catalog.prayers.get(prayer_id) else {
+            continue;
+        };
+        let mut pr_ctx = player_ctx.clone();
+        pr_ctx.prayer_id = Some(prayer_id.clone());
+        pr_ctx.currency_id = Some(prayer.cost.currency_id.clone());
+        let pr_agg = aggregate_stats(catalog, profile, &loadout, &pr_ctx);
+        let pct_cost = pr_agg.component_value("MelvorBase:Prayer", "PercentPrayerCost");
+        let flat_cost = pr_agg.component_value("MelvorBase:Prayer", "FlatPrayerCost");
+        let pres = pr_agg.component_value("MelvorBase:Prayer", "CostPreservationChance");
+        let mod_cost =
+            (((prayer.cost.quantity as f64) * (1.0 + pct_cost) + flat_cost) as i64).max(1) as u64;
+        let consumes_on_enemy = prayer
+            .consumes_on
+            .as_ref()
+            .and_then(|co| co.data.get("Character"))
+            .and_then(|c| c.get("Component"))
+            .and_then(serde_json::Value::as_str)
+            == Some("Enemy");
+        active_prayer_ids.push(prayer_id.clone());
+        player_prayers.push(ActivePrayerRuntime {
+            prayer_id: prayer_id.clone(),
+            base_cost: prayer.cost.quantity,
+            modified_cost: mod_cost,
+            preservation_chance: pres,
+            consumes_on_enemy,
+            active: true,
+            buffered: false,
+        });
+    }
+
+    // 10. Per-skill Experience modifiers (Combat stance skills + Prayer + Slayer)
+    let mut player_damage_xp_rates = Vec::new();
+    if let Some(stance_def) = catalog.attack_stances.get(&player_stance) {
+        for gain in &stance_def.experience_gain {
+            let mut xp_ctx = player_ctx.clone();
+            xp_ctx.experience_skill_id = Some(gain.skill_id.clone());
+            let xp_agg = aggregate_stats(catalog, profile, &loadout, &xp_ctx);
+            let mod_per_dmg = xp_agg
+                .compute_xp_to_add(gain.experience_per_damage)
+                .final_value;
+            player_damage_xp_rates.push((
+                gain.skill_id.clone(),
+                gain.experience_per_damage,
+                mod_per_dmg,
+            ));
+        }
+    }
+    let mut pr_xp_ctx = player_ctx.clone();
+    pr_xp_ctx.experience_skill_id = Some("MelvorBase:Prayer".to_string());
+    let pr_xp_agg = aggregate_stats(catalog, profile, &loadout, &pr_xp_ctx);
+    let player_prayer_xp_flat = pr_xp_agg.component_value("MelvorBase:Experience", "FlatXPGained");
+    let player_prayer_xp_pct =
+        pr_xp_agg.component_value("MelvorBase:Experience", "PercentXPGained");
+
+    let mut sl_xp_ctx = player_ctx.clone();
+    sl_xp_ctx.experience_skill_id = Some("MelvorBase:Slayer".to_string());
+    let sl_xp_agg = aggregate_stats(catalog, profile, &loadout, &sl_xp_ctx);
+    let player_slayer_xp_flat = sl_xp_agg.component_value("MelvorBase:Experience", "FlatXPGained");
+    let player_slayer_xp_pct =
+        sl_xp_agg.component_value("MelvorBase:Experience", "PercentXPGained");
+
+    // 11. Active toolbelt & consumable trigger items
+    let mut active_toolbelt_items = Vec::new();
+    let mut player_consumable_triggers = Vec::new();
+    let mut seen_tb: BTreeSet<String> = BTreeSet::new();
+    for (slot_id, item_id) in &loadout.toolbelt {
+        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
+            && !cfg.ignore_unlock_requirements
+            && !slot_def.unlock_requirements.is_empty()
+            && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
+        {
+            continue;
+        }
+        if seen_tb.insert(item_id.clone()) {
+            active_toolbelt_items.push(item_id.clone());
+            if let Some(item) = catalog.items.get(item_id)
+                && let Some(tb) = &item.capabilities.toolbelt
+                && !tb.consumes_on.is_empty()
+            {
+                let mode = loadout
+                    .extra_consumables
+                    .get(slot_id)
+                    .or_else(|| {
+                        loadout
+                            .extra_consumables
+                            .values()
+                            .find(|c| c.item_id == *item_id)
+                    })
+                    .map(|c| c.depletion_mode)
+                    .unwrap_or(DepletionMode::Deplete);
+                player_consumable_triggers.push(ConsumableTriggerItem {
+                    item_id: item_id.clone(),
+                    is_equipment: false,
+                    depletion_mode: mode,
+                    consumes_on: tb.consumes_on.clone(),
+                });
+            }
+        }
+    }
+    if let Some(pot) = &loadout.potion
+        && seen_tb.insert(pot.item_id.clone())
+    {
+        active_toolbelt_items.push(pot.item_id.clone());
+        if let Some(item) = catalog.items.get(&pot.item_id)
+            && let Some(tb) = &item.capabilities.toolbelt
+            && !tb.consumes_on.is_empty()
+        {
+            player_consumable_triggers.push(ConsumableTriggerItem {
+                item_id: pot.item_id.clone(),
+                is_equipment: false,
+                depletion_mode: pot.depletion_mode,
+                consumes_on: tb.consumes_on.clone(),
+            });
+        }
+    }
+    for item_id in &active_equip_items {
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(eq) = &item.capabilities.equipment
+            && !eq.consumes_on.is_empty()
+        {
+            let mode = loadout
+                .extra_consumables
+                .values()
+                .find(|c| c.item_id == *item_id)
+                .map(|c| c.depletion_mode)
+                .unwrap_or(DepletionMode::Deplete);
+            player_consumable_triggers.push(ConsumableTriggerItem {
+                item_id: item_id.clone(),
+                is_equipment: true,
+                depletion_mode: mode,
+                consumes_on: eq.consumes_on.clone(),
+            });
+        }
+    }
+
+    // 12. Player base levels map
+    let mut player_base_levels = BTreeMap::new();
+    for lvl_id in [
+        "MelvorBase:Attack",
+        "MelvorBase:Strength",
+        "MelvorBase:Defence",
+        "MelvorBase:Hitpoints",
+        "MelvorBase:Ranged",
+        "MelvorBase:Magic",
+    ] {
+        player_base_levels.insert(lvl_id.to_string(), profile.skill_level(lvl_id));
+    }
+
+    // 13. AutoEatConfig built from Player's computed MaxHitpoints
+    let zero_dyn = DynamicCharMods::default();
+    let initial_player_live = compute_live_stats(
+        catalog,
+        &player_base_levels,
+        &player_base_stats,
+        &player_static_mods,
+        &zero_dyn,
+        &player_style,
+        &player_stance,
+        &enemy_stance,
+        &player_damage_type,
+        area_darkness,
+        false,
+    );
+    let auto_eat_cfg = player_agg.build_auto_eat_config(
+        catalog,
+        &loadout,
+        initial_player_live.max_hitpoints as f64,
+    );
+
+    // 14. Spawn Interval (base 3000 ms, floor 250 ms)
+    let spawn_interval_ms = compute_spawn_interval_ms(
+        player_agg.component_value("MelvorBase:CombatAction", "FlatSpawnInterval"),
+        player_agg.component_value("MelvorBase:CombatAction", "PercentSpawnInterval"),
+    );
+
+    // 15. Collect all active CombatEffectModifier triggers
+    let combat_effect_triggers = collect_combat_effect_modifiers(
+        catalog,
+        &loadout,
+        &active_equip_items,
+        &active_toolbelt_items,
+        loadout.food.as_ref().map(|f| f.item_id.as_str()),
+        &active_prayer_ids,
+        player_imbuement_id.as_deref(),
+        &player_stance,
+        &active_passives,
+        area_id,
+    );
+
+    let combat_triangle_active = catalog
+        .combat_triangle_bonuses
+        .values()
+        .any(|t| t.player_style == player_style && t.enemy_style == enemy_style);
+    let elemental_bonus_active = catalog
+        .elemental_bonuses
+        .values()
+        .any(|e| e.player_element == player_element && e.enemy_element == enemy_element);
+
+    let enemy_attacks = normalize_attacks(catalog, &enemy.attacks);
+
+    FightStaticSnapshot {
+        enemy_id: enemy.id.clone(),
+        area_id: area_id.map(String::from),
+        is_dungeon,
+        area_darkness,
+        area_effect_magnitude,
+        active_passives,
+        player_style,
+        player_stance,
+        player_element,
+        player_damage_type,
+        player_uses_spells,
+        player_required_ammo_type,
+        player_ammo_item_id,
+        player_ammo_depletion_mode,
+        player_spell_id,
+        player_spell_rune_costs,
+        player_spell_rune_preservation,
+        player_imbuement_id,
+        player_imbuement_rune_costs,
+        player_imbuement_rune_preservation,
+        player_ammo_preservation: player_agg
+            .component_value("MelvorBase:AmmoConsumption", "AmmoPreservationChance"),
+        player_toolbelt_preservation: player_agg
+            .component_value("MelvorBase:Toolbelt", "PreservationChance"),
+        player_base_levels,
+        player_base_stats,
+        player_static_mods,
+        player_attacks,
+        player_prayers,
+        player_damage_xp_rates,
+        player_prayer_xp_flat,
+        player_prayer_xp_pct,
+        player_slayer_xp_flat,
+        player_slayer_xp_pct,
+        player_loot_item_double: player_agg
+            .component_value("MelvorBase:CombatLoot", "ItemDoublingChance"),
+        player_loot_buriable_double: player_agg
+            .component_value("MelvorBase:CombatLoot", "BuriableDoublingChance"),
+        player_loot_currency_double: player_agg
+            .component_value("MelvorBase:CombatLoot", "CurrencyDoublingChance"),
+        player_consumable_triggers,
+        enemy_style,
+        enemy_stance,
+        enemy_element,
+        enemy_damage_type,
+        enemy_base_levels: enemy.levels.clone(),
+        enemy_base_stats: enemy.stats.clone(),
+        enemy_static_mods,
+        enemy_attacks,
+        spawn_interval_ms,
+        auto_eat_cfg,
+        combat_effect_triggers,
+        combat_triangle_active,
+        elemental_bonus_active,
+        player_aggregated_stats: player_agg,
+    }
+}
+
+fn add_combat_stats_block(dst: &mut CombatStatsBlock, src: &CombatStatsBlock) {
+    for (k, v) in &src.stats {
+        *dst.stats.entry(k.clone()).or_insert(0.0) += v;
+    }
+    for (k, v) in &src.power_ratings {
+        *dst.power_ratings.entry(k.clone()).or_insert(0.0) += v;
+    }
+    for (k, v) in &src.protection_ratings {
+        *dst.protection_ratings.entry(k.clone()).or_insert(0.0) += v;
+    }
+}
+
+fn relevant_combat_stats(
+    catalog: &GameCatalog,
+    self_style: &str,
+    self_stance: &str,
+    opp_stance: &str,
+) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    set.insert("MelvorBase:AttackInterval".to_string());
+    set.insert("MelvorBase:MaximumWard".to_string());
+    set.insert("MelvorBase:Armour".to_string());
+    set.insert("MelvorBase:Lifesteal".to_string());
+    if let Some(st) = catalog.attack_stances.get(self_stance) {
+        set.insert(st.accuracy_stat.clone());
+    }
+    if let Some(ost) = catalog.attack_stances.get(opp_stance) {
+        set.insert(ost.evasion_stat.clone());
+    }
+    match self_style {
+        "MelvorBase:Ranged" => {
+            set.insert("MelvorBase:RangedStrengthBonus".to_string());
+        }
+        "MelvorBase:Magic" => {
+            set.insert("MelvorBase:SpellMaxHit".to_string());
+            set.insert("MelvorBase:MagicDamageBonus".to_string());
+        }
+        _ => {
+            set.insert("MelvorBase:MeleeStrengthBonus".to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn extract_static_char_mods(
+    base_agg: &AggregatedStats,
+    def_agg: &AggregatedStats,
+    eva_agg: &AggregatedStats,
+) -> StaticCharMods {
+    StaticCharMods {
+        flat_max_hit: base_agg.component_value("MelvorBase:Character", "FlatMaxHit"),
+        percent_max_hit: base_agg.component_value("MelvorBase:Character", "PercentMaxHit"),
+        max_hit_combat_triangle: base_agg
+            .component_value("MelvorBase:Character", "MaxHitCombatTriangle"),
+        flat_min_hit: base_agg.component_value("MelvorBase:Character", "FlatMinHit"),
+        min_hit_based_on_max_hit: base_agg
+            .component_value("MelvorBase:Character", "MinHitBasedOnMaxHit"),
+        flat_darkness: base_agg.component_value("MelvorBase:Character", "FlatDarkness"),
+        percent_darkness: base_agg.component_value("MelvorBase:Character", "PercentDarkness"),
+        flat_light: base_agg.component_value("MelvorBase:Character", "FlatLight"),
+        percent_accuracy_rating: base_agg
+            .component_value("MelvorBase:Character", "PercentAccuracyRating"),
+        flat_evasion_rating: eva_agg.component_value("MelvorBase:Character", "FlatEvasionRating"),
+        percent_evasion_rating: eva_agg
+            .component_value("MelvorBase:Character", "PercentEvasionRating"),
+        flat_attack_interval: base_agg
+            .component_value("MelvorBase:Character", "FlatAttackInterval"),
+        percent_attack_interval: base_agg
+            .component_value("MelvorBase:Character", "PercentAttackInterval"),
+        flat_max_hitpoints: base_agg.component_value("MelvorBase:Character", "FlatMaxHitpoints"),
+        percent_max_hitpoints: base_agg
+            .component_value("MelvorBase:Character", "PercentMaxHitpoints"),
+        disable_lifesteal: base_agg.component_value("MelvorBase:Character", "DisableLifesteal"),
+        percent_damage_taken: base_agg
+            .component_value("MelvorBase:Character", "PercentDamageTaken"),
+        percent_damage_dealt: base_agg
+            .component_value("MelvorBase:Character", "PercentDamageDealt"),
+        attack_damage_negation_chance: base_agg
+            .component_value("MelvorBase:Character", "AttackDamageNegationChance"),
+        double_ward_damage_chance: base_agg
+            .component_value("MelvorBase:Character", "DoubleWardDamageChance"),
+        flat_crit_chance: base_agg.component_value("MelvorBase:Character", "FlatCriticalHitChance"),
+        flat_crit_multiplier: base_agg
+            .component_value("MelvorBase:Character", "FlatCriticalHitMultiplier"),
+        percent_attack_reflect: base_agg
+            .component_value("MelvorBase:Character", "PercentAttackReflect"),
+        flat_power_rating: base_agg.component_value("MelvorBase:Character", "FlatPowerRating"),
+        percent_power_rating: base_agg
+            .component_value("MelvorBase:Character", "PercentPowerRating"),
+        flat_protection_rating: base_agg
+            .component_value("MelvorBase:Character", "FlatProtectionRating"),
+        percent_protection_rating: base_agg
+            .component_value("MelvorBase:Character", "PercentProtectionRating"),
+        flat_hit_chance: base_agg.component_value("MelvorBase:Target", "FlatHitChance"),
+        flat_resistance: base_agg.component_value("MelvorBase:Target", "FlatResistance"),
+        percent_resistance: base_agg.component_value("MelvorBase:Target", "PercentResistance"),
+        resistance_combat_triangle: base_agg
+            .component_value("MelvorBase:Target", "ResistanceCombatTriangle"),
+        percent_damage_taken_from: def_agg
+            .component_value("MelvorBase:Target", "PercentDamageTakenFrom"),
+        percent_damage_taken_from_attacks: def_agg
+            .component_value("MelvorBase:Target", "PercentDamageTakenFromAttacks"),
+        immunity_from: def_agg.component_value("MelvorBase:Target", "ImmunityFrom"),
+        effect_avoidance_base: base_agg
+            .component_value("MelvorBase:CombatEffect", "AvoidanceChance"),
+        effect_damage_taken_base: base_agg
+            .component_value("MelvorBase:CombatEffect", "PercentDamageTaken"),
+        effect_lifesteal_base: base_agg
+            .component_value("MelvorBase:CombatEffect", "EffectLifesteal"),
+        flat_combat_stats: BTreeMap::new(),
+        percent_combat_stats: BTreeMap::new(),
+        flat_combat_levels: BTreeMap::new(),
+    }
+}
+
+/// Computes worst-case single damage instance the enemy can deal to the player (assuming Ward
+/// broken & Armour broken, checking all enemy attack hit formulas + crit if enemy crit > 0 +
+/// Stun/Freeze `+PercentDamageTaken` if enemy can apply Stun).
+pub fn compute_enemy_worst_case_hit(
+    catalog: &GameCatalog,
+    snap: &FightStaticSnapshot,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    player_res: f64,
+) -> i64 {
+    let e_roll = FormulaRollInput {
+        min_hit: e_stats.min_hit,
+        max_hit: e_stats.max_hit,
+        current_hp: e_stats.max_hitpoints,
+        max_hp: e_stats.max_hitpoints,
+        last_attack_damage_dealt: e_stats.max_hit,
+    };
+    let p_roll = FormulaRollInput {
+        min_hit: p_stats.min_hit,
+        max_hit: p_stats.max_hit,
+        current_hp: p_stats.max_hitpoints,
+        max_hp: p_stats.max_hitpoints,
+        last_attack_damage_dealt: p_stats.max_hit,
+    };
+
+    // Check whether enemy attacks can apply Stun/Freeze that raises Player PercentDamageTaken
+    let mut stun_extra_taken = 0.0_f64;
+    for atk_entry in &snap.enemy_attacks {
+        for eff in atk_entry
+            .attack
+            .pre_hit_effects
+            .iter()
+            .chain(atk_entry.attack.on_hit_effects.iter())
+        {
+            if eff.applies_to == RelativeTarget::TargetChar
+                && eff.chance > 0.0
+                && let Some(def) =
+                    lookup_combat_effect(catalog, eff.effect.kind, &eff.effect.effect_id)
+            {
+                let taken_delta: f64 = def
+                    .modifiers
+                    .iter()
+                    .filter(|m| {
+                        m.stat.stats_type == "MelvorBase:Character"
+                            && m.stat.name == "PercentDamageTaken"
+                    })
+                    .map(|m| m.value)
+                    .sum();
+                if taken_delta > stun_extra_taken {
+                    stun_extra_taken = taken_delta;
+                }
+            }
+        }
+    }
+
+    let mut worst = 0i64;
+    for atk_entry in &snap.enemy_attacks {
+        for hit in &atk_entry.attack.hits {
+            let mut raw = 0i64;
+            for dmg in &hit.damage {
+                raw += max_damage_entry(dmg, e_roll, p_roll);
+            }
+            if e_stats.crit_chance > 0.0 {
+                raw = ((raw as f64) * e_stats.crit_multiplier) as i64;
+            }
+            if raw > 0 {
+                let mut d = (raw as f64) * (1.0 + e_stats.percent_damage_dealt);
+                d *= 1.0
+                    + p_stats.percent_damage_taken
+                    + stun_extra_taken
+                    + p_stats.percent_damage_taken_from
+                    + p_stats.percent_damage_taken_from_attacks;
+                d *= 1.0 - player_res;
+                let final_dmg = (d.max(1.0)) as i64;
+                if final_dmg > worst {
+                    worst = final_dmg;
+                }
+            }
+        }
+    }
+    worst
+}
+
+pub fn summarize_snapshot(
+    catalog: &GameCatalog,
+    snap: &FightStaticSnapshot,
+) -> CombatEncounterSummary {
+    let zero_dyn = DynamicCharMods::default();
+    let p_live = compute_live_stats(
+        catalog,
+        &snap.player_base_levels,
+        &snap.player_base_stats,
+        &snap.player_static_mods,
+        &zero_dyn,
+        &snap.player_style,
+        &snap.player_stance,
+        &snap.enemy_stance,
+        &snap.player_damage_type,
+        snap.area_darkness,
+        false,
+    );
+    let e_live = compute_live_stats(
+        catalog,
+        &snap.enemy_base_levels,
+        &snap.enemy_base_stats,
+        &snap.enemy_static_mods,
+        &zero_dyn,
+        &snap.enemy_style,
+        &snap.enemy_stance,
+        &snap.player_stance,
+        &snap.enemy_damage_type,
+        0,
+        true,
+    );
+
+    let player_hit_chance = if e_live.immunity_from > 0.0 {
+        0.0
+    } else {
+        compute_hit_chance(
+            p_live.accuracy_rating,
+            e_live.evasion_against_opp,
+            p_live.flat_hit_chance,
+        )
+    };
+    let enemy_hit_chance = if p_live.immunity_from > 0.0 {
+        0.0
+    } else {
+        compute_hit_chance(
+            e_live.accuracy_rating,
+            p_live.evasion_against_opp,
+            e_live.flat_hit_chance,
+        )
+    };
+
+    let player_res = compute_resistance(
+        e_live.power_rating,
+        p_live.protection_rating,
+        p_live.flat_resistance,
+        p_live.percent_resistance,
+        p_live.resistance_combat_triangle,
+    );
+    let enemy_res = compute_resistance(
+        p_live.power_rating,
+        e_live.protection_rating,
+        e_live.flat_resistance,
+        e_live.percent_resistance,
+        e_live.resistance_combat_triangle,
+    );
+
+    let player_eff_max = (((p_live.max_hit as f64)
+        * (1.0 + p_live.percent_damage_dealt)
+        * (1.0
+            + e_live.percent_damage_taken
+            + e_live.percent_damage_taken_from
+            + e_live.percent_damage_taken_from_attacks)
+        * (1.0 - enemy_res))
+        .max(1.0)) as i64;
+    let enemy_eff_max = (((e_live.max_hit as f64)
+        * (1.0 + e_live.percent_damage_dealt)
+        * (1.0
+            + p_live.percent_damage_taken
+            + p_live.percent_damage_taken_from
+            + p_live.percent_damage_taken_from_attacks)
+        * (1.0 - player_res))
+        .max(1.0)) as i64;
+
+    let enemy_worst_case_hit =
+        compute_enemy_worst_case_hit(catalog, snap, &p_live, &e_live, player_res);
+    let safe_max = snap.auto_eat_cfg.safe_max_hit();
+    let lethal_oneshot_warning = (enemy_worst_case_hit as f64) > safe_max;
+
+    CombatEncounterSummary {
+        target_id: snap.enemy_id.clone(),
+        area_id: snap.area_id.clone(),
+        player_snapshot: to_char_snapshot(
+            &snap.player_style,
+            &snap.player_stance,
+            &snap.player_element,
+            &snap.player_damage_type,
+            &snap.enemy_stance,
+            &p_live,
+        ),
+        enemy_snapshot: to_char_snapshot(
+            &snap.enemy_style,
+            &snap.enemy_stance,
+            &snap.enemy_element,
+            &snap.enemy_damage_type,
+            &snap.player_stance,
+            &e_live,
+        ),
+        player_hit_chance,
+        enemy_hit_chance,
+        player_resistance: player_res,
+        enemy_resistance: enemy_res,
+        player_effective_max_hit: player_eff_max,
+        enemy_effective_max_hit: enemy_eff_max,
+        enemy_worst_case_hit,
+        auto_eat_threshold_hp: snap.auto_eat_cfg.threshold_hp(),
+        auto_eat_safe_max_hit: safe_max,
+        lethal_oneshot_warning,
+        spawn_interval_ms: snap.spawn_interval_ms,
+        spawn_interval_ticks: ms_to_ticks(snap.spawn_interval_ms),
+        combat_triangle_bonus_active: snap.combat_triangle_active,
+        elemental_bonus_active: snap.elemental_bonus_active,
+        active_passives: snap.active_passives.clone(),
+        active_area_effect_magnitude: snap.area_effect_magnitude,
+    }
+}
+
+fn to_char_snapshot(
+    style: &str,
+    stance: &str,
+    element: &str,
+    damage_type: &str,
+    opp_stance: &str,
+    live: &LiveCombatantStats,
+) -> CombatCharacterSnapshot {
+    CombatCharacterSnapshot {
+        combat_style: style.to_string(),
+        attack_stance: stance.to_string(),
+        element: element.to_string(),
+        damage_type: damage_type.to_string(),
+        combat_level: live.combat_level,
+        max_hitpoints: live.max_hitpoints,
+        max_ward: live.max_ward,
+        base_max_ward: live.base_max_ward,
+        armour: live.armour,
+        base_armour: live.base_armour,
+        attack_interval_ms: live.attack_interval_ms,
+        attack_interval_ticks: ms_to_ticks(live.attack_interval_ms),
+        base_max_hit: live.base_max_hit,
+        max_hit: live.max_hit,
+        min_hit: live.min_hit,
+        accuracy_rating: live.accuracy_rating,
+        evasion_ratings: BTreeMap::from([(opp_stance.to_string(), live.evasion_against_opp)]),
+        power_ratings: BTreeMap::from([(damage_type.to_string(), live.power_rating)]),
+        protection_ratings: BTreeMap::from([(damage_type.to_string(), live.protection_rating)]),
+        lifesteal: live.lifesteal,
+        crit_chance: live.crit_chance,
+        crit_multiplier: live.crit_multiplier,
+        percent_damage_dealt: live.percent_damage_dealt,
+        percent_damage_taken: live.percent_damage_taken,
+        attack_damage_negation_chance: live.attack_damage_negation_chance,
+        double_ward_damage_chance: live.double_ward_damage_chance,
+        percent_attack_reflect: live.percent_attack_reflect,
+        darkness_penalty: live.darkness_penalty,
+    }
+}
+
+/// Builds an analytical [`CombatEncounterSummary`] for `(profile, loadout, enemy_id, area_id)`.
+pub fn build_encounter_summary(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+    fighting_slayer_task: bool,
+) -> Option<CombatEncounterSummary> {
+    let enemy = catalog.enemies.get(enemy_id)?;
+    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
+    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
+    let stance_id = enemy
+        .stances
+        .first()
+        .map(|s| s.stance_id.as_str())
+        .unwrap_or("MelvorBase:Stab");
+    let cfg = CombatSimConfig {
+        fighting_slayer_task,
+        ..CombatSimConfig::default()
+    };
+    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, &cfg);
+    let snap = build_fight_snapshot(
+        catalog,
+        profile,
+        loadout,
+        &mask,
+        enemy,
+        stance_id,
+        resolved_area,
+        is_dungeon,
+        &cfg,
+    );
+    Some(summarize_snapshot(catalog, &snap))
+}
+
+// ==================== Turn Action State Machine (`CharacterComponent`) ====================
+
+#[derive(Debug, Clone)]
+enum TurnActionState {
+    Attack {
+        attack: ParsedAttack,
+        is_executing: bool,
+        is_started: bool,
+        hit_timer: CombatTickTimer,
+        current_hit_index: usize,
+        current_hit_count: u32,
+        total_attack_count: u32,
+        total_hit_count: u32,
+    },
+    Stunned {
+        turns_left: i64,
+        is_executing: bool,
+    },
+}
+
+impl TurnActionState {
+    fn is_executing(&self) -> bool {
+        match self {
+            Self::Attack { is_executing, .. } | Self::Stunned { is_executing, .. } => *is_executing,
+        }
+    }
+}
+
+// ==================== Encounter Sample (Shared with MicroBracketCache) ====================
+
+/// Complete literal-tick outcome of a single encounter (1 enemy kill/death or 1 dungeon clear/death).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncounterSample {
+    pub elapsed_ticks: u64,
+    pub survived: bool,
+    pub kills: u64,
+    pub dungeon_clears: u64,
+    pub lethal_oneshot_death: bool,
+    pub food_exhaustion_death: bool,
+    pub stalled_cannot_attack: bool,
+    pub auto_eat_triggers: u64,
+    pub food_eaten: u64,
+    pub food_consumed: u64,
+    pub prayer_points_consumed: u64,
+    pub runes_consumed: BTreeMap<String, u64>,
+    pub ammo_consumed: u64,
+    pub consumables_consumed: BTreeMap<String, u64>,
+    pub items_looted: BTreeMap<String, u64>,
+    pub currency_looted: BTreeMap<String, u64>,
+    pub xp_gained: BTreeMap<String, f64>,
+    pub player_attacks_performed: u64,
+    pub player_hits_landed: u64,
+    pub player_crits: u64,
+    pub enemy_attacks_performed: u64,
+    pub enemy_hits_landed: u64,
+    pub total_damage_dealt_to_enemy: u64,
+    pub total_damage_taken_by_player: u64,
+    pub total_lifesteal_healed: u64,
+    pub total_effect_healing: u64,
+    pub total_reflect_damage: u64,
+    pub effects_applied: BTreeMap<String, u64>,
+}
+
+// ==================== Mutable Combat Session State ====================
+
+/// Persistent player combat inventory, health, XP, and consumable state carried across fights
+/// in a single trial (single enemy, Dungeon waves, or Slayer Master task loop).
+pub struct CombatSessionState {
+    pub profile: PlayerProfile,
+    pub base_loadout: SkillLoadout,
+    pub mask: ActiveConsumableMask,
+    pub auto_eat: AutoEatState,
+    pub hp_initialized: bool,
+    pub prayer_points_remaining: u64,
+    pub item_stocks: BTreeMap<String, u64>,
+    pub player_effects: CombatEffectsStore,
+    pub milestones: Vec<LevelMilestone>,
+    pub elapsed_ticks: u64,
+    pub kills_so_far: u64,
+    pub snapshot_cache: BTreeMap<(String, String), FightStaticSnapshot>,
+}
+
+impl CombatSessionState {
+    pub fn new(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        initial_max_hp: i64,
+        cfg: &CombatSimConfig,
+    ) -> Self {
+        let mut working_profile = profile.clone();
+        // Ensure skill XP is initialized cleanly for all combat skills so dynamic level-ups track accurately
+        for sid in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+            "MelvorBase:Ranged",
+            "MelvorBase:Magic",
+            "MelvorBase:Prayer",
+            "MelvorBase:Slayer",
+        ] {
+            let entry = working_profile.skills.entry(sid.to_string()).or_default();
+            if entry.level == 0 {
+                entry.level = 1;
+            }
+            let min_xp = standard_xp_for_level(entry.level);
+            if entry.xp < min_xp {
+                entry.xp = min_xp;
+            }
+        }
+
+        let mask = ActiveConsumableMask::initial(catalog, &working_profile, loadout, cfg);
+        let food_stock = loadout.food.as_ref().map_or(0, |f| {
+            f.quantity_override
+                .unwrap_or_else(|| working_profile.owned_pool.consumable_quantity(&f.item_id))
+        });
+        let prayer_pts = working_profile
+            .owned_pool
+            .currency("MelvorBase:PrayerPoints")
+            .max(0) as u64;
+
+        // Snapshot mutable consumable stocks (runes, ammo, potions, toolbelt, extra consumables)
+        let mut item_stocks = BTreeMap::new();
+        for (k, &v) in &working_profile.owned_pool.bank_quantities {
+            item_stocks.insert(k.clone(), v);
+        }
+        for (k, &v) in &working_profile.owned_pool.consumable_quantities {
+            item_stocks.insert(k.clone(), v);
+        }
+        if let Some(ammo) = &loadout.ammo
+            && let Some(ov) = ammo.quantity_override
+        {
+            item_stocks.insert(ammo.item_id.clone(), ov);
+        }
+        if let Some(pot) = &loadout.potion
+            && let Some(ov) = pot.quantity_override
+        {
+            item_stocks.insert(pot.item_id.clone(), ov);
+        }
+        for c in loadout.extra_consumables.values() {
+            if let Some(ov) = c.quantity_override {
+                item_stocks.insert(c.item_id.clone(), ov);
+            }
+        }
+
+        Self {
+            profile: working_profile,
+            base_loadout: loadout.clone(),
+            mask,
+            auto_eat: AutoEatState::new(initial_max_hp.max(1) as f64, food_stock),
+            hp_initialized: false,
+            prayer_points_remaining: prayer_pts,
+            item_stocks,
+            player_effects: CombatEffectsStore::default(),
+            milestones: Vec::new(),
+            elapsed_ticks: 0,
+            kills_so_far: 0,
+            snapshot_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn invalidate_snapshots(&mut self) {
+        self.snapshot_cache.clear();
+    }
+
+    pub fn stock_of(&self, item_id: &str) -> u64 {
+        self.item_stocks.get(item_id).copied().unwrap_or(0)
+    }
+
+    pub fn consume_stock(&mut self, item_id: &str, qty: u64, mode: DepletionMode) -> bool {
+        if mode != DepletionMode::Deplete {
+            return true;
+        }
+        let cur = self.stock_of(item_id);
+        if cur < qty {
+            return false;
+        }
+        let rem = cur - qty;
+        self.item_stocks.insert(item_id.to_string(), rem);
+        self.profile
+            .owned_pool
+            .set_consumable_quantity(item_id, rem);
+        true
+    }
+
+    pub fn award_skill_xp(&mut self, skill_id: &str, amount: f64, cfg: &CombatSimConfig) -> bool {
+        if amount <= 0.0 || !amount.is_finite() {
+            return false;
+        }
+        let entry = self.profile.skills.entry(skill_id.to_string()).or_default();
+        if entry.level == 0 {
+            entry.level = 1;
+        }
+        entry.xp += amount;
+        if cfg.progression_mode == ProgressionMode::Dynamic {
+            let new_lvl = standard_level_from_xp(entry.xp, cfg.skill_level_cap);
+            if new_lvl > entry.level {
+                let old_lvl = entry.level;
+                entry.level = new_lvl;
+                self.milestones.push(LevelMilestone {
+                    kind: MilestoneKind::SkillLevel,
+                    target_id: skill_id.to_string(),
+                    label: format!("{skill_id} reached level {new_lvl}"),
+                    old_value: old_lvl,
+                    new_value: new_lvl,
+                    elapsed_hours: (self.elapsed_ticks as f64) / (TICKS_PER_SECOND * 3600.0),
+                    at_action: self.kills_so_far,
+                });
+                self.invalidate_snapshots();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn get_or_build_snapshot(
+        &mut self,
+        catalog: &GameCatalog,
+        enemy: &Enemy,
+        enemy_stance_id: &str,
+        area_id: Option<&str>,
+        is_dungeon: bool,
+        cfg: &CombatSimConfig,
+    ) -> FightStaticSnapshot {
+        let key = (enemy.id.clone(), enemy_stance_id.to_string());
+        if let Some(snap) = self.snapshot_cache.get(&key) {
+            return snap.clone();
+        }
+        let snap = build_fight_snapshot(
+            catalog,
+            &self.profile,
+            &self.base_loadout,
+            &self.mask,
+            enemy,
+            enemy_stance_id,
+            area_id,
+            is_dungeon,
+            cfg,
+        );
+        self.snapshot_cache.insert(key, snap.clone());
+        snap
+    }
+}
+
+pub fn roll_enemy_stance<'a>(enemy: &'a Enemy, rng: &mut Xoshiro256PlusPlus) -> &'a str {
+    if enemy.stances.is_empty() {
+        return "MelvorBase:Stab";
+    }
+    if enemy.stances.len() == 1 {
+        return enemy.stances[0].stance_id.as_str();
+    }
+    let total: f64 = enemy.stances.iter().map(|s| s.weight.max(0.0)).sum();
+    if total <= 0.0 {
+        return enemy.stances[0].stance_id.as_str();
+    }
+    let mut r = next_double(rng) * total;
+    for st in &enemy.stances {
+        r -= st.weight.max(0.0);
+        if r <= 0.0 {
+            return st.stance_id.as_str();
+        }
+    }
+    enemy.stances[0].stance_id.as_str()
+}
+
+// ==================== Loot Rolling (`CombatLootComponent.ProvideDrops`) ====================
+
+#[allow(clippy::too_many_arguments)]
+pub fn roll_drop_pool(
+    catalog: &GameCatalog,
+    pool: &DropPool,
+    item_double_chance: f64,
+    buriable_double_chance: f64,
+    currency_double_chance: f64,
+    items_out: &mut BTreeMap<String, u64>,
+    currency_out: &mut BTreeMap<String, u64>,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let double_items = roll_chance(rng, item_double_chance);
+
+    for fi in &pool.fixed_items {
+        let mut qty = next_inclusive_i64(rng, fi.min_quantity, fi.max_quantity).max(0);
+        if double_items {
+            qty *= 2;
+        }
+        if catalog
+            .items
+            .get(&fi.item_id)
+            .is_some_and(|i| i.capabilities.bury.is_some())
+            && roll_chance(rng, buriable_double_chance)
+        {
+            qty *= 2;
+        }
+        if qty > 0 {
+            *items_out.entry(fi.item_id.clone()).or_insert(0) += qty as u64;
+        }
+    }
+
+    for table in &pool.item_tables {
+        if table.table.is_empty() || !roll_chance(rng, table.chance) {
+            continue;
+        }
+        let total_w: f64 = table.table.iter().map(|w| w.weight.max(0.0)).sum();
+        if total_w <= 0.0 {
+            continue;
+        }
+        let mut r = next_double(rng) * total_w;
+        let mut chosen = &table.table[0];
+        for row in &table.table {
+            r -= row.weight.max(0.0);
+            if r <= 0.0 {
+                chosen = row;
+                break;
+            }
+        }
+        let mut qty = next_inclusive_i64(rng, chosen.min_quantity, chosen.max_quantity).max(0);
+        if double_items {
+            qty *= 2;
+        }
+        if catalog
+            .items
+            .get(&chosen.item_id)
+            .is_some_and(|i| i.capabilities.bury.is_some())
+            && roll_chance(rng, buriable_double_chance)
+        {
+            qty *= 2;
+        }
+        if qty > 0 {
+            *items_out.entry(chosen.item_id.clone()).or_insert(0) += qty as u64;
+        }
+    }
+
+    for fc in &pool.fixed_currencies {
+        let mut qty = next_inclusive_i64(rng, fc.min_quantity, fc.max_quantity).max(0);
+        if roll_chance(rng, currency_double_chance) {
+            qty *= 2;
+        }
+        if qty > 0 {
+            *currency_out.entry(fc.currency_id.clone()).or_insert(0) += qty as u64;
+        }
+    }
+}
+
+// ==================== Exact 60 Hz Single-Enemy Encounter Tick Loop ====================
+
+/// Runs one complete enemy encounter: `SpawnTimer` (`SpawnInterval`) followed by the exact
+/// 60 Hz `CombatEntity.Tick()` loop (`CombatEffects -> Player -> Enemy -> Player.DeathTick -> Enemy.DeathTick`)
+/// until Enemy dies, Player dies, `max_ticks_remaining` is exhausted, or Player is permanently unable to attack.
+#[allow(clippy::too_many_arguments)]
+pub fn run_enemy_encounter(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    enemy: &Enemy,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    enemies_drop_loot: bool,
+    cfg: &CombatSimConfig,
+    max_ticks_budget: Option<u64>,
+    rng: &mut Xoshiro256PlusPlus,
+) -> (EncounterSample, FightStaticSnapshot) {
+    let enemy_stance = roll_enemy_stance(enemy, rng).to_string();
+    let mut snap =
+        session.get_or_build_snapshot(catalog, enemy, &enemy_stance, area_id, is_dungeon, cfg);
+
+    let mut sample = EncounterSample::default();
+    let mut ticks_spent: u64 = 0;
+
+    // 1. SpawnTimer phase (during spawning, existing Player DoTs still tick per CombatEntity.Tick!)
+    let mut spawn_timer = CombatTickTimer::default();
+    spawn_timer.start_with_interval(snap.spawn_interval_ms);
+
+    let mut player_is_dying = false;
+    let mut lethal_oneshot_death = false;
+    let mut food_exhaustion_death = false;
+
+    let mut p_dyn = compute_dynamic_char_mods(
+        &session.player_effects,
+        CombatSide::Player,
+        &snap.player_style,
+        &snap.player_stance,
+        &snap.player_element,
+        &snap.player_damage_type,
+        &snap.enemy_style,
+        &snap.enemy_stance,
+        &snap.enemy_element,
+    );
+    let mut e_dyn = DynamicCharMods::default();
+    let mut p_stats = compute_live_stats(
+        catalog,
+        &snap.player_base_levels,
+        &snap.player_base_stats,
+        &snap.player_static_mods,
+        &p_dyn,
+        &snap.player_style,
+        &snap.player_stance,
+        &snap.enemy_stance,
+        &snap.player_damage_type,
+        snap.area_darkness,
+        false,
+    );
+    let mut e_stats = compute_live_stats(
+        catalog,
+        &snap.enemy_base_levels,
+        &snap.enemy_base_stats,
+        &snap.enemy_static_mods,
+        &e_dyn,
+        &snap.enemy_style,
+        &snap.enemy_stance,
+        &snap.player_stance,
+        &snap.enemy_damage_type,
+        0,
+        true,
+    );
+    let mut last_effects_gen: u64 = session.player_effects.generation;
+
+    // Ensure initial HP reflects true modified MaxHitpoints (+Flat/+PercentMaxHitpoints)
+    // and never exceeds current MaxHitpoints.
+    if !session.hp_initialized || session.auto_eat.current_hp <= 0.0 {
+        session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+        session.hp_initialized = true;
+    } else if session.auto_eat.current_hp > p_stats.max_hitpoints as f64 {
+        session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+    }
+
+    // Spawn wait loop
+    while !spawn_timer.tick() {
+        ticks_spent += 1;
+        session.elapsed_ticks += 1;
+        if let Some(budget) = max_ticks_budget
+            && ticks_spent >= budget
+        {
+            sample.elapsed_ticks = ticks_spent;
+            sample.survived = true;
+            return (sample, snap);
+        }
+        // CombatEffects.Tick() still runs during spawning for lingering player DoTs
+        if !session.player_effects.player.is_empty() {
+            let eff_events = session.player_effects.tick_all();
+            for ev in eff_events {
+                if let EffectTickEvent::DealEffectDamage {
+                    target: CombatSide::Player,
+                    raw_damage,
+                    ..
+                } = ev
+                {
+                    let res = compute_resistance(
+                        e_stats.power_rating,
+                        p_stats.protection_rating,
+                        p_stats.flat_resistance,
+                        p_stats.percent_resistance,
+                        p_stats.resistance_combat_triangle,
+                    );
+                    let final_dmg =
+                        (((raw_damage as f64) * (1.0 + p_stats.percent_damage_taken) * (1.0 - res))
+                            .max(1.0)) as i64;
+                    let ae_out = apply_player_damage(session, &snap, final_dmg, &mut sample, rng);
+                    if !ae_out.survived {
+                        player_is_dying = true;
+                        lethal_oneshot_death = ae_out.lethal_oneshot;
+                        food_exhaustion_death = ae_out.food_exhausted;
+                    }
+                }
+            }
+            if player_is_dying {
+                session.player_effects.clear_all();
+                session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+                sample.elapsed_ticks = ticks_spent;
+                sample.survived = false;
+                sample.lethal_oneshot_death = lethal_oneshot_death;
+                sample.food_exhaustion_death = food_exhaustion_death;
+                return (sample, snap);
+            }
+        }
+    }
+    ticks_spent += 1;
+    session.elapsed_ticks += 1;
+
+    // 2. StartFighting(): reset Ward & ArmourBroken for both Player & Enemy, initialize Enemy HP
+    let mut player_ward = p_stats.max_ward;
+    let mut player_armour_broken = false;
+    let mut player_last_dmg_dealt: i64 = 0;
+
+    let mut enemy_hp = e_stats.max_hitpoints;
+    let mut enemy_ward = e_stats.max_ward;
+    let mut enemy_armour_broken = false;
+    let mut enemy_last_dmg_dealt: i64 = 0;
+    let mut enemy_is_dying = false;
+
+    let mut player_turn_timer = CombatTickTimer::default();
+    let mut player_turn = TurnActionState::Attack {
+        attack: roll_next_attack(&snap.player_attacks, rng).clone(),
+        is_executing: false,
+        is_started: false,
+        hit_timer: CombatTickTimer::default(),
+        current_hit_index: 0,
+        current_hit_count: 0,
+        total_attack_count: 0,
+        total_hit_count: 0,
+    };
+    player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
+
+    let mut enemy_turn_timer = CombatTickTimer::default();
+    let mut enemy_turn = TurnActionState::Attack {
+        attack: roll_next_attack(&snap.enemy_attacks, rng).clone(),
+        is_executing: false,
+        is_started: false,
+        hit_timer: CombatTickTimer::default(),
+        current_hit_index: 0,
+        current_hit_count: 0,
+        total_attack_count: 0,
+        total_hit_count: 0,
+    };
+    enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
+
+    // Fire `AtStartOfFight` CombatEffect triggers & `CharacterFightStarted` consumables
+    let mut snapshot_dirty = false;
+    snapshot_dirty |= consume_triggers_for_event(
+        session,
+        &snap,
+        "MelvorBase:CharacterFightStarted",
+        &mut sample,
+        rng,
+    );
+    fire_effect_triggers(
+        catalog,
+        session,
+        &snap,
+        CombatSide::Player,
+        CombatEffectTriggerKind::AtStartOfFight,
+        &p_stats,
+        &e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        false,
+        false,
+        false,
+        false,
+        &mut player_turn,
+        &mut player_turn_timer,
+        &mut enemy_turn,
+        &mut enemy_turn_timer,
+        &mut sample,
+        rng,
+    );
+    fire_effect_triggers(
+        catalog,
+        session,
+        &snap,
+        CombatSide::Enemy,
+        CombatEffectTriggerKind::AtStartOfFight,
+        &p_stats,
+        &e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        false,
+        false,
+        false,
+        false,
+        &mut player_turn,
+        &mut player_turn_timer,
+        &mut enemy_turn,
+        &mut enemy_turn_timer,
+        &mut sample,
+        rng,
+    );
+
+    let mut stalled_turns: u32 = 0;
+
+    // 3. Exact 60 Hz CombatEntity.Tick() Loop
+    loop {
+        if let Some(budget) = max_ticks_budget
+            && ticks_spent >= budget
+        {
+            session.player_effects.on_fight_ended(CombatSide::Player);
+            session.player_effects.clear_side(CombatSide::Enemy);
+            sample.elapsed_ticks = ticks_spent;
+            sample.survived = true;
+            return (sample, snap);
+        }
+
+        if snapshot_dirty || session.player_effects.generation != last_effects_gen {
+            if snapshot_dirty {
+                snap = session.get_or_build_snapshot(
+                    catalog,
+                    enemy,
+                    &enemy_stance,
+                    area_id,
+                    is_dungeon,
+                    cfg,
+                );
+                snapshot_dirty = false;
+            }
+            p_dyn = compute_dynamic_char_mods(
+                &session.player_effects,
+                CombatSide::Player,
+                &snap.player_style,
+                &snap.player_stance,
+                &snap.player_element,
+                &snap.player_damage_type,
+                &snap.enemy_style,
+                &snap.enemy_stance,
+                &snap.enemy_element,
+            );
+            e_dyn = compute_dynamic_char_mods(
+                &session.player_effects,
+                CombatSide::Enemy,
+                &snap.enemy_style,
+                &snap.enemy_stance,
+                &snap.enemy_element,
+                &snap.enemy_damage_type,
+                &snap.player_style,
+                &snap.player_stance,
+                &snap.player_element,
+            );
+            p_stats = compute_live_stats(
+                catalog,
+                &snap.player_base_levels,
+                &snap.player_base_stats,
+                &snap.player_static_mods,
+                &p_dyn,
+                &snap.player_style,
+                &snap.player_stance,
+                &snap.enemy_stance,
+                &snap.player_damage_type,
+                snap.area_darkness,
+                false,
+            );
+            e_stats = compute_live_stats(
+                catalog,
+                &snap.enemy_base_levels,
+                &snap.enemy_base_stats,
+                &snap.enemy_static_mods,
+                &e_dyn,
+                &snap.enemy_style,
+                &snap.enemy_stance,
+                &snap.player_stance,
+                &snap.enemy_damage_type,
+                0,
+                true,
+            );
+            last_effects_gen = session.player_effects.generation;
+        }
+
+        ticks_spent += 1;
+        session.elapsed_ticks += 1;
+
+        // ---- Step 1: CombatEffects.Tick() ----
+        if session.player_effects.has_any_effects() {
+            let eff_events = session.player_effects.tick_all();
+            if !eff_events.is_empty() {
+                process_effect_events(
+                    catalog,
+                    session,
+                    &snap,
+                    eff_events,
+                    &p_stats,
+                    &e_stats,
+                    &mut enemy_hp,
+                    player_ward,
+                    enemy_ward,
+                    player_armour_broken,
+                    enemy_armour_broken,
+                    player_last_dmg_dealt,
+                    enemy_last_dmg_dealt,
+                    &mut player_is_dying,
+                    &mut enemy_is_dying,
+                    &mut lethal_oneshot_death,
+                    &mut food_exhaustion_death,
+                    &mut player_turn,
+                    &mut player_turn_timer,
+                    &mut enemy_turn,
+                    &mut enemy_turn_timer,
+                    &mut sample,
+                    &mut snapshot_dirty,
+                    rng,
+                );
+            }
+        }
+
+        // ---- Step 2: Player.Tick() ----
+        let p_turn_fired = player_turn_timer.tick();
+        let p_hit_fired = if player_turn.is_executing() {
+            match &mut player_turn {
+                TurnActionState::Attack { hit_timer, .. } => hit_timer.tick(),
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if p_turn_fired || p_hit_fired {
+            if snapshot_dirty || session.player_effects.generation != last_effects_gen {
+                if snapshot_dirty {
+                    snap = session.get_or_build_snapshot(
+                        catalog,
+                        enemy,
+                        &enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                    );
+                    snapshot_dirty = false;
+                }
+                p_dyn = compute_dynamic_char_mods(
+                    &session.player_effects,
+                    CombatSide::Player,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.player_element,
+                    &snap.player_damage_type,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.enemy_element,
+                );
+                e_dyn = compute_dynamic_char_mods(
+                    &session.player_effects,
+                    CombatSide::Enemy,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.enemy_element,
+                    &snap.enemy_damage_type,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.player_element,
+                );
+                p_stats = compute_live_stats(
+                    catalog,
+                    &snap.player_base_levels,
+                    &snap.player_base_stats,
+                    &snap.player_static_mods,
+                    &p_dyn,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.enemy_stance,
+                    &snap.player_damage_type,
+                    snap.area_darkness,
+                    false,
+                );
+                e_stats = compute_live_stats(
+                    catalog,
+                    &snap.enemy_base_levels,
+                    &snap.enemy_base_stats,
+                    &snap.enemy_static_mods,
+                    &e_dyn,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.player_stance,
+                    &snap.enemy_damage_type,
+                    0,
+                    true,
+                );
+                last_effects_gen = session.player_effects.generation;
+            }
+            let turn_result = step_character_turn(
+                catalog,
+                session,
+                &mut snap,
+                CombatSide::Player,
+                p_turn_fired,
+                &p_stats,
+                &e_stats,
+                &mut enemy_hp,
+                &mut player_ward,
+                &mut enemy_ward,
+                &mut player_armour_broken,
+                &mut enemy_armour_broken,
+                &mut player_last_dmg_dealt,
+                &mut enemy_last_dmg_dealt,
+                &mut player_is_dying,
+                &mut enemy_is_dying,
+                &mut lethal_oneshot_death,
+                &mut food_exhaustion_death,
+                &mut player_turn,
+                &mut player_turn_timer,
+                &mut enemy_turn,
+                &mut enemy_turn_timer,
+                &mut sample,
+                &mut snapshot_dirty,
+                cfg,
+                rng,
+            );
+            if turn_result == TurnStepStatus::CannotAttack {
+                stalled_turns += 1;
+                if stalled_turns >= MAX_STALLED_TURNS && session.player_effects.enemy.is_empty() {
+                    session.player_effects.on_fight_ended(CombatSide::Player);
+                    session.player_effects.clear_side(CombatSide::Enemy);
+                    sample.elapsed_ticks = ticks_spent;
+                    sample.survived = true;
+                    sample.stalled_cannot_attack = true;
+                    return (sample, snap);
+                }
+            } else if turn_result == TurnStepStatus::Attacked {
+                stalled_turns = 0;
+            }
+        }
+
+        // ---- Step 3: Enemy.Tick() ----
+        let e_turn_fired = enemy_turn_timer.tick();
+        let e_hit_fired = if enemy_turn.is_executing() {
+            match &mut enemy_turn {
+                TurnActionState::Attack { hit_timer, .. } => hit_timer.tick(),
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if e_turn_fired || e_hit_fired {
+            if snapshot_dirty || session.player_effects.generation != last_effects_gen {
+                if snapshot_dirty {
+                    snap = session.get_or_build_snapshot(
+                        catalog,
+                        enemy,
+                        &enemy_stance,
+                        area_id,
+                        is_dungeon,
+                        cfg,
+                    );
+                    snapshot_dirty = false;
+                }
+                p_dyn = compute_dynamic_char_mods(
+                    &session.player_effects,
+                    CombatSide::Player,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.player_element,
+                    &snap.player_damage_type,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.enemy_element,
+                );
+                e_dyn = compute_dynamic_char_mods(
+                    &session.player_effects,
+                    CombatSide::Enemy,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.enemy_element,
+                    &snap.enemy_damage_type,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.player_element,
+                );
+                p_stats = compute_live_stats(
+                    catalog,
+                    &snap.player_base_levels,
+                    &snap.player_base_stats,
+                    &snap.player_static_mods,
+                    &p_dyn,
+                    &snap.player_style,
+                    &snap.player_stance,
+                    &snap.enemy_stance,
+                    &snap.player_damage_type,
+                    snap.area_darkness,
+                    false,
+                );
+                e_stats = compute_live_stats(
+                    catalog,
+                    &snap.enemy_base_levels,
+                    &snap.enemy_base_stats,
+                    &snap.enemy_static_mods,
+                    &e_dyn,
+                    &snap.enemy_style,
+                    &snap.enemy_stance,
+                    &snap.player_stance,
+                    &snap.enemy_damage_type,
+                    0,
+                    true,
+                );
+                last_effects_gen = session.player_effects.generation;
+            }
+            step_character_turn(
+                catalog,
+                session,
+                &mut snap,
+                CombatSide::Enemy,
+                e_turn_fired,
+                &p_stats,
+                &e_stats,
+                &mut enemy_hp,
+                &mut player_ward,
+                &mut enemy_ward,
+                &mut player_armour_broken,
+                &mut enemy_armour_broken,
+                &mut player_last_dmg_dealt,
+                &mut enemy_last_dmg_dealt,
+                &mut player_is_dying,
+                &mut enemy_is_dying,
+                &mut lethal_oneshot_death,
+                &mut food_exhaustion_death,
+                &mut player_turn,
+                &mut player_turn_timer,
+                &mut enemy_turn,
+                &mut enemy_turn_timer,
+                &mut sample,
+                &mut snapshot_dirty,
+                cfg,
+                rng,
+            );
+        }
+
+        // ---- Step 4: Player.DeathTick() ----
+        if player_is_dying {
+            fire_effect_triggers(
+                catalog,
+                session,
+                &snap,
+                CombatSide::Player,
+                CombatEffectTriggerKind::OnDeath,
+                &p_stats,
+                &e_stats,
+                enemy_hp,
+                player_ward,
+                enemy_ward,
+                player_last_dmg_dealt,
+                enemy_last_dmg_dealt,
+                false,
+                false,
+                false,
+                false,
+                &mut player_turn,
+                &mut player_turn_timer,
+                &mut enemy_turn,
+                &mut enemy_turn_timer,
+                &mut sample,
+                rng,
+            );
+            session.player_effects.clear_all();
+            session.auto_eat.current_hp = p_stats.max_hitpoints as f64;
+            sample.elapsed_ticks = ticks_spent;
+            sample.survived = false;
+            sample.lethal_oneshot_death = lethal_oneshot_death;
+            sample.food_exhaustion_death = food_exhaustion_death;
+            return (sample, snap);
+        }
+
+        // ---- Step 5: Enemy.DeathTick() ----
+        if enemy_is_dying {
+            fire_effect_triggers(
+                catalog,
+                session,
+                &snap,
+                CombatSide::Enemy,
+                CombatEffectTriggerKind::OnDeath,
+                &p_stats,
+                &e_stats,
+                enemy_hp,
+                player_ward,
+                enemy_ward,
+                player_last_dmg_dealt,
+                enemy_last_dmg_dealt,
+                false,
+                false,
+                false,
+                false,
+                &mut player_turn,
+                &mut player_turn_timer,
+                &mut enemy_turn,
+                &mut enemy_turn_timer,
+                &mut sample,
+                rng,
+            );
+            session.player_effects.on_fight_ended(CombatSide::Player);
+            session.player_effects.clear_side(CombatSide::Enemy);
+
+            // Kill bonus XP: `ExperiencePerDamage * (4 * EnemyBaseArmour + 50 * EnemyBaseWard)`
+            let bonus_equiv =
+                4.0 * (e_stats.base_armour as f64) + 50.0 * (e_stats.base_max_ward as f64);
+            if bonus_equiv > 0.0 {
+                for (skill_id, _base_rate, mod_rate) in &snap.player_damage_xp_rates {
+                    let xp = mod_rate * bonus_equiv;
+                    if xp > 0.0 {
+                        *sample.xp_gained.entry(skill_id.clone()).or_insert(0.0) += xp;
+                        session.award_skill_xp(skill_id, xp, cfg);
+                    }
+                }
+            }
+
+            // Enemy loot (skipped in Dungeons per `Dungeon.EnemiesDropLoot == false`)
+            if enemies_drop_loot {
+                roll_drop_pool(
+                    catalog,
+                    &enemy.drops,
+                    snap.player_loot_item_double,
+                    snap.player_loot_buriable_double,
+                    snap.player_loot_currency_double,
+                    &mut sample.items_looted,
+                    &mut sample.currency_looted,
+                    rng,
+                );
+            }
+
+            // EnemyKilled consumable trigger
+            consume_triggers_for_event(session, &snap, "MelvorBase:EnemyKilled", &mut sample, rng);
+
+            session.kills_so_far += 1;
+            sample.elapsed_ticks = ticks_spent;
+            sample.survived = true;
+            sample.kills = 1;
+            return (sample, snap);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStepStatus {
+    Attacked,
+    StunTicked,
+    CannotAttack,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_character_turn(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    side: CombatSide,
+    turn_timer_fired: bool,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: &mut i64,
+    enemy_ward: &mut i64,
+    player_armour_broken: &mut bool,
+    enemy_armour_broken: &mut bool,
+    player_last_dmg_dealt: &mut i64,
+    enemy_last_dmg_dealt: &mut i64,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    cfg: &CombatSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> TurnStepStatus {
+    // Handle StunnedAction execution first
+    let is_stunned = match side {
+        CombatSide::Player => matches!(player_turn, TurnActionState::Stunned { .. }),
+        CombatSide::Enemy => matches!(enemy_turn, TurnActionState::Stunned { .. }),
+    };
+    if is_stunned {
+        if !turn_timer_fired {
+            return TurnStepStatus::StunTicked;
+        }
+        let next_turns = {
+            let t = match side {
+                CombatSide::Player => &mut *player_turn,
+                CombatSide::Enemy => &mut *enemy_turn,
+            };
+            match t {
+                TurnActionState::Stunned {
+                    turns_left,
+                    is_executing,
+                } => {
+                    *is_executing = true;
+                    *turns_left - 1
+                }
+                _ => 0,
+            }
+        };
+        finish_turn_and_transition(
+            catalog,
+            session,
+            snap,
+            side,
+            if next_turns > 0 {
+                Some(next_turns)
+            } else {
+                None
+            },
+            p_stats,
+            e_stats,
+            enemy_hp,
+            *player_ward,
+            *enemy_ward,
+            *player_armour_broken,
+            *enemy_armour_broken,
+            *player_last_dmg_dealt,
+            *enemy_last_dmg_dealt,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            snapshot_dirty,
+            rng,
+        );
+        return TurnStepStatus::StunTicked;
+    }
+
+    // AttackAction: extract attack metadata & counters
+    let (attack, hit_index, total_attack_count, total_hit_count, started_already) = {
+        let t = match side {
+            CombatSide::Player => &mut *player_turn,
+            CombatSide::Enemy => &mut *enemy_turn,
+        };
+        match t {
+            TurnActionState::Attack {
+                attack,
+                is_executing,
+                is_started,
+                current_hit_index,
+                total_attack_count,
+                total_hit_count,
+                ..
+            } => {
+                *is_executing = true;
+                (
+                    attack.clone(),
+                    *current_hit_index,
+                    *total_attack_count,
+                    *total_hit_count,
+                    *is_started,
+                )
+            }
+            _ => return TurnStepStatus::StunTicked,
+        }
+    };
+
+    // CanAttack check (Player only: ammo equipped & attack spell runes on total_attack_count == 0)
+    if side == CombatSide::Player {
+        let mut can_attack = true;
+        if snap.player_required_ammo_type.is_some() {
+            if let Some(ammo_id) = snap.player_ammo_item_id.as_deref() {
+                if snap.player_ammo_depletion_mode == DepletionMode::Deplete
+                    && session.stock_of(ammo_id) == 0
+                {
+                    can_attack = false;
+                }
+            } else {
+                can_attack = false;
+            }
+        }
+        if can_attack && total_attack_count == 0 && snap.player_uses_spells {
+            if snap.player_spell_id.is_none() {
+                can_attack = false;
+            } else {
+                let rune_mode = session.base_loadout.rune_depletion_mode;
+                let affordable = rune_mode != DepletionMode::Deplete
+                    || snap
+                        .player_spell_rune_costs
+                        .iter()
+                        .all(|rc| session.stock_of(&rc.item_id) >= rc.quantity as u64);
+                if !affordable {
+                    can_attack = false;
+                } else if !roll_chance(rng, snap.player_spell_rune_preservation) {
+                    for rc in &snap.player_spell_rune_costs {
+                        let q = rc.quantity.max(1) as u64;
+                        session.consume_stock(&rc.item_id, q, rune_mode);
+                        *sample.runes_consumed.entry(rc.item_id.clone()).or_insert(0) += q;
+                    }
+                }
+            }
+        }
+        if !can_attack {
+            finish_turn_and_transition(
+                catalog,
+                session,
+                snap,
+                CombatSide::Player,
+                None,
+                p_stats,
+                e_stats,
+                enemy_hp,
+                *player_ward,
+                *enemy_ward,
+                *player_armour_broken,
+                *enemy_armour_broken,
+                *player_last_dmg_dealt,
+                *enemy_last_dmg_dealt,
+                player_is_dying,
+                enemy_is_dying,
+                lethal_oneshot_death,
+                food_exhaustion_death,
+                player_turn,
+                player_turn_timer,
+                enemy_turn,
+                enemy_turn_timer,
+                sample,
+                snapshot_dirty,
+                rng,
+            );
+            return TurnStepStatus::CannotAttack;
+        }
+    }
+
+    // OnAttackTurnStarted (total_attack_count == 0): Prayer drain + Imbuement rune burn!
+    if total_attack_count == 0 && !started_already {
+        match side {
+            CombatSide::Player => {
+                if let TurnActionState::Attack { is_started, .. } = player_turn {
+                    *is_started = true;
+                }
+                // Consume offensive (Player-triggered) prayers
+                consume_prayers_for_turn_start(session, snap, false, sample, rng);
+                // Consume Imbuement runes
+                if snap.player_imbuement_id.is_some() {
+                    let rune_mode = session.base_loadout.rune_depletion_mode;
+                    let affordable = rune_mode != DepletionMode::Deplete
+                        || snap
+                            .player_imbuement_rune_costs
+                            .iter()
+                            .all(|rc| session.stock_of(&rc.item_id) >= rc.quantity as u64);
+                    if affordable && !roll_chance(rng, snap.player_imbuement_rune_preservation) {
+                        for rc in &snap.player_imbuement_rune_costs {
+                            let q = rc.quantity.max(1) as u64;
+                            session.consume_stock(&rc.item_id, q, rune_mode);
+                            *sample.runes_consumed.entry(rc.item_id.clone()).or_insert(0) += q;
+                        }
+                    }
+                }
+            }
+            CombatSide::Enemy => {
+                if let TurnActionState::Attack { is_started, .. } = enemy_turn {
+                    *is_started = true;
+                }
+                // Consume defensive (Enemy-triggered) prayers!
+                consume_prayers_for_turn_start(session, snap, true, sample, rng);
+            }
+        }
+    }
+
+    // PerformAttack()
+    let was_hit = perform_single_attack_hit(
+        catalog,
+        session,
+        snap,
+        side,
+        &attack,
+        hit_index,
+        total_attack_count,
+        total_hit_count,
+        p_stats,
+        e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        player_is_dying,
+        enemy_is_dying,
+        lethal_oneshot_death,
+        food_exhaustion_death,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        snapshot_dirty,
+        cfg,
+        rng,
+    );
+
+    // Advance AttackAction hit counters (unless an effect already stunned/interrupted this character!)
+    let mut turn_finished = false;
+    {
+        let t = match side {
+            CombatSide::Player => &mut *player_turn,
+            CombatSide::Enemy => &mut *enemy_turn,
+        };
+        if let TurnActionState::Attack {
+            attack: cur_atk,
+            hit_timer,
+            current_hit_index,
+            current_hit_count,
+            total_attack_count: tac,
+            total_hit_count: thc,
+            ..
+        } = t
+        {
+            *current_hit_count += 1;
+            *tac += 1;
+            if was_hit {
+                *thc += 1;
+            }
+            if *current_hit_count >= cur_atk.hits[*current_hit_index].count {
+                *current_hit_index += 1;
+                *current_hit_count = 0;
+            }
+            if *current_hit_index >= cur_atk.hits.len() {
+                turn_finished = true;
+            } else {
+                hit_timer.start_with_interval(cur_atk.hits[*current_hit_index].interval_ms);
+            }
+        }
+    }
+
+    if turn_finished {
+        // OnAttackTurnExited: unbuffer prayers + unbuffer imbuement
+        unbuffer_after_attack_turn(session, snap, side, snapshot_dirty);
+        finish_turn_and_transition(
+            catalog,
+            session,
+            snap,
+            side,
+            None,
+            p_stats,
+            e_stats,
+            enemy_hp,
+            *player_ward,
+            *enemy_ward,
+            *player_armour_broken,
+            *enemy_armour_broken,
+            *player_last_dmg_dealt,
+            *enemy_last_dmg_dealt,
+            player_is_dying,
+            enemy_is_dying,
+            lethal_oneshot_death,
+            food_exhaustion_death,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            snapshot_dirty,
+            rng,
+        );
+    }
+
+    TurnStepStatus::Attacked
+}
+
+fn consume_prayers_for_turn_start(
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    enemy_turn: bool,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let mode = session.base_loadout.prayer_depletion_mode;
+    for pr in &mut snap.player_prayers {
+        if !pr.active || pr.buffered || pr.consumes_on_enemy != enemy_turn {
+            continue;
+        }
+        let affordable =
+            mode != DepletionMode::Deplete || session.prayer_points_remaining >= pr.modified_cost;
+        if !affordable {
+            continue;
+        }
+        if !roll_chance(rng, pr.preservation_chance) {
+            if mode == DepletionMode::Deplete {
+                session.prayer_points_remaining = session
+                    .prayer_points_remaining
+                    .saturating_sub(pr.modified_cost);
+                session.profile.owned_pool.set_currency(
+                    "MelvorBase:PrayerPoints",
+                    session.prayer_points_remaining as i64,
+                );
+            }
+            sample.prayer_points_consumed += pr.modified_cost;
+        }
+        pr.buffered = true;
+    }
+}
+
+fn unbuffer_after_attack_turn(
+    session: &mut CombatSessionState,
+    snap: &mut FightStaticSnapshot,
+    side: CombatSide,
+    snapshot_dirty: &mut bool,
+) {
+    let enemy_turn = side == CombatSide::Enemy;
+    let p_mode = session.base_loadout.prayer_depletion_mode;
+    for pr in &mut snap.player_prayers {
+        if pr.consumes_on_enemy == enemy_turn && pr.buffered {
+            pr.buffered = false;
+            if p_mode == DepletionMode::Deplete
+                && session.prayer_points_remaining < pr.modified_cost
+            {
+                pr.active = false;
+                let prayer_id = pr.prayer_id.clone();
+                let to_remove: Vec<String> = session
+                    .base_loadout
+                    .prayers
+                    .iter()
+                    .filter(|(_, pid)| **pid == prayer_id)
+                    .map(|(slot, _)| slot.clone())
+                    .collect();
+                for slot in to_remove {
+                    session.mask.active_prayer_slots.remove(&slot);
+                }
+                session.invalidate_snapshots();
+                *snapshot_dirty = true;
+            }
+        }
+    }
+
+    if side == CombatSide::Player && snap.player_imbuement_id.is_some() {
+        let r_mode = session.base_loadout.rune_depletion_mode;
+        if r_mode == DepletionMode::Deplete {
+            let still_ok = snap
+                .player_imbuement_rune_costs
+                .iter()
+                .all(|rc| session.stock_of(&rc.item_id) >= rc.quantity as u64);
+            if !still_ok {
+                session.mask.imbuement_active = false;
+                session.invalidate_snapshots();
+                *snapshot_dirty = true;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perform_single_attack_hit(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    attacker: CombatSide,
+    attack: &ParsedAttack,
+    hit_index: usize,
+    prev_total_attack_count: u32,
+    prev_total_hit_count: u32,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: &mut i64,
+    enemy_ward: &mut i64,
+    player_armour_broken: &mut bool,
+    enemy_armour_broken: &mut bool,
+    player_last_dmg_dealt: &mut i64,
+    enemy_last_dmg_dealt: &mut i64,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    cfg: &CombatSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+) -> bool {
+    let defender = attacker.opposite();
+    let (atk_stats, def_stats) = match attacker {
+        CombatSide::Player => (p_stats, e_stats),
+        CombatSide::Enemy => (e_stats, p_stats),
+    };
+
+    // 1. PreHitEffects
+    for pre in &attack.pre_hit_effects {
+        if roll_chance(rng, pre.chance) {
+            let eff_target = match pre.applies_to {
+                RelativeTarget::SelfChar => attacker,
+                RelativeTarget::TargetChar => defender,
+            };
+            apply_single_effect(
+                catalog,
+                session,
+                snap,
+                &pre.effect,
+                attacker,
+                eff_target,
+                p_stats,
+                e_stats,
+                *enemy_hp,
+                *player_ward,
+                *enemy_ward,
+                *player_last_dmg_dealt,
+                *enemy_last_dmg_dealt,
+                player_turn.is_executing(),
+                enemy_turn.is_executing(),
+                attacker == CombatSide::Player,
+                attacker == CombatSide::Enemy,
+                player_turn,
+                player_turn_timer,
+                enemy_turn,
+                enemy_turn_timer,
+                sample,
+                rng,
+            );
+        }
+    }
+
+    // 2. Hit Roll (unless immune or unavoidable)
+    let hit_chance = compute_hit_chance(
+        atk_stats.accuracy_rating,
+        def_stats.evasion_against_opp,
+        atk_stats.flat_hit_chance,
+    );
+    let was_hit =
+        def_stats.immunity_from <= 0.0 && (!attack.is_avoidable || roll_chance(rng, hit_chance));
+
+    let mut health_damage: i64 = 0;
+
+    if was_hit {
+        let p_roll = FormulaRollInput {
+            min_hit: p_stats.min_hit,
+            max_hit: p_stats.max_hit,
+            current_hp: session.auto_eat.current_hp as i64,
+            max_hp: p_stats.max_hitpoints,
+            last_attack_damage_dealt: *player_last_dmg_dealt,
+        };
+        let e_roll = FormulaRollInput {
+            min_hit: e_stats.min_hit,
+            max_hit: e_stats.max_hit,
+            current_hp: *enemy_hp,
+            max_hp: e_stats.max_hitpoints,
+            last_attack_damage_dealt: *enemy_last_dmg_dealt,
+        };
+        let (src_roll, tgt_roll) = match attacker {
+            CombatSide::Player => (p_roll, e_roll),
+            CombatSide::Enemy => (e_roll, p_roll),
+        };
+
+        // 3. Sum rolled AttackDamage formulas
+        let mut raw: i64 = 0;
+        for dmg_entry in &attack.hits[hit_index].damage {
+            raw += roll_damage_entry(dmg_entry, src_roll, tgt_roll, rng);
+        }
+
+        // 4. Critical Hit
+        if roll_chance(rng, atk_stats.crit_chance) {
+            raw = ((raw as f64) * atk_stats.crit_multiplier) as i64;
+            if attacker == CombatSide::Player {
+                sample.player_crits += 1;
+            }
+        }
+
+        // 5. Negation
+        if roll_chance(rng, def_stats.attack_damage_negation_chance) {
+            raw = 0;
+        }
+
+        // 6. ModifyAttackDamage + Apply Damage + Reflect + Ward + Armour Break
+        if raw > 0 {
+            let defender_res = compute_resistance(
+                atk_stats.power_rating,
+                def_stats.protection_rating,
+                def_stats.flat_resistance,
+                def_stats.percent_resistance,
+                def_stats.resistance_combat_triangle,
+            );
+            let mut d = (raw as f64) * (1.0 + atk_stats.percent_damage_dealt);
+            d *= 1.0
+                + def_stats.percent_damage_taken
+                + def_stats.percent_damage_taken_from
+                + def_stats.percent_damage_taken_from_attacks;
+            d *= 1.0 - defender_res;
+
+            let (def_ward_cur, def_armour_broken) = match defender {
+                CombatSide::Player => (*player_ward, *player_armour_broken),
+                CombatSide::Enemy => (*enemy_ward, *enemy_armour_broken),
+            };
+            if def_stats.max_ward > 0 && def_ward_cur > 0 {
+                let ward_pct = (def_ward_cur as f64) / (def_stats.max_ward as f64);
+                d *= 1.0 - ward_pct;
+            }
+            if !def_armour_broken {
+                d -= def_stats.armour as f64;
+            }
+            let final_dmg = (d.max(1.0)) as i64;
+
+            // Deal damage to defender health
+            match defender {
+                CombatSide::Enemy => {
+                    let actual = final_dmg.min((*enemy_hp).max(0));
+                    *enemy_hp -= actual;
+                    health_damage = actual;
+                    sample.total_damage_dealt_to_enemy += actual as u64;
+                    if *enemy_hp <= 0 {
+                        *enemy_is_dying = true;
+                    }
+                    // Lifesteal to Player
+                    if actual > 0 && atk_stats.lifesteal > 0.0 && session.auto_eat.current_hp > 0.0
+                    {
+                        let heal = (((actual as f64) * atk_stats.lifesteal) as i64).max(1);
+                        let new_hp = (session.auto_eat.current_hp + heal as f64)
+                            .min(p_stats.max_hitpoints as f64);
+                        let gained = (new_hp - session.auto_eat.current_hp).max(0.0) as u64;
+                        session.auto_eat.current_hp = new_hp;
+                        sample.total_lifesteal_healed += gained;
+                    }
+                    // Enemy Reflect back to Player (`ModifyReflectDamage` clamps to `HP - 1`, never kills!)
+                    if actual > 0 && def_stats.percent_attack_reflect > 0.0 {
+                        let raw_ref = ((actual as f64) * def_stats.percent_attack_reflect) as i64;
+                        if raw_ref > 0 {
+                            let player_res = compute_resistance(
+                                e_stats.power_rating,
+                                p_stats.protection_rating,
+                                p_stats.flat_resistance,
+                                p_stats.percent_resistance,
+                                p_stats.resistance_combat_triangle,
+                            );
+                            let mut rd = (raw_ref as f64)
+                                * (1.0 + e_stats.percent_damage_dealt)
+                                * (1.0
+                                    + p_stats.percent_damage_taken
+                                    + p_stats.percent_damage_taken_from)
+                                * (1.0 - player_res);
+                            if !*player_armour_broken {
+                                rd -= p_stats.armour as f64;
+                            }
+                            let cur_hp = session.auto_eat.current_hp as i64;
+                            let capped_ref = ((rd as i64).max(1)).min((cur_hp - 1).max(0));
+                            if capped_ref > 0 {
+                                sample.total_reflect_damage += capped_ref as u64;
+                                let ae_out =
+                                    apply_player_damage(session, snap, capped_ref, sample, rng);
+                                if !ae_out.survived {
+                                    *player_is_dying = true;
+                                    *lethal_oneshot_death = ae_out.lethal_oneshot;
+                                    *food_exhaustion_death = ae_out.food_exhausted;
+                                }
+                            }
+                        }
+                    }
+                }
+                CombatSide::Player => {
+                    let old_hp = session.auto_eat.current_hp as i64;
+                    let actual = final_dmg.min(old_hp.max(0));
+                    health_damage = actual;
+                    let ae_out = apply_player_damage(session, snap, final_dmg, sample, rng);
+                    if !ae_out.survived {
+                        *player_is_dying = true;
+                        *lethal_oneshot_death = ae_out.lethal_oneshot;
+                        *food_exhaustion_death = ae_out.food_exhausted;
+                    } else if ae_out.triggers > 0 {
+                        // Fire FoodEaten CombatEffect triggers (`IsAutoEat = true`) & FoodEaten consumables
+                        fire_effect_triggers(
+                            catalog,
+                            session,
+                            snap,
+                            CombatSide::Player,
+                            CombatEffectTriggerKind::FoodEaten {
+                                is_auto_eat: Some(true),
+                            },
+                            p_stats,
+                            e_stats,
+                            *enemy_hp,
+                            *player_ward,
+                            *enemy_ward,
+                            *player_last_dmg_dealt,
+                            *enemy_last_dmg_dealt,
+                            player_turn.is_executing(),
+                            enemy_turn.is_executing(),
+                            false,
+                            true,
+                            player_turn,
+                            player_turn_timer,
+                            enemy_turn,
+                            enemy_turn_timer,
+                            sample,
+                            rng,
+                        );
+                        *snapshot_dirty |= consume_triggers_for_event(
+                            session,
+                            snap,
+                            "MelvorBase:FoodEaten",
+                            sample,
+                            rng,
+                        );
+                    }
+                    if ae_out.food_exhausted && session.mask.food_active {
+                        session.mask.food_active = false;
+                        session.invalidate_snapshots();
+                        *snapshot_dirty = true;
+                    }
+                    // Lifesteal to Enemy
+                    if actual > 0 && atk_stats.lifesteal > 0.0 && *enemy_hp > 0 {
+                        let heal = (((actual as f64) * atk_stats.lifesteal) as i64).max(1);
+                        *enemy_hp = (*enemy_hp + heal).min(e_stats.max_hitpoints);
+                    }
+                    // Player Reflect back to Enemy (`clamps to Enemy HP - 1`)
+                    if actual > 0 && def_stats.percent_attack_reflect > 0.0 {
+                        let raw_ref = ((actual as f64) * def_stats.percent_attack_reflect) as i64;
+                        if raw_ref > 0 {
+                            let enemy_res = compute_resistance(
+                                p_stats.power_rating,
+                                e_stats.protection_rating,
+                                e_stats.flat_resistance,
+                                e_stats.percent_resistance,
+                                e_stats.resistance_combat_triangle,
+                            );
+                            let mut rd = (raw_ref as f64)
+                                * (1.0 + p_stats.percent_damage_dealt)
+                                * (1.0
+                                    + e_stats.percent_damage_taken
+                                    + e_stats.percent_damage_taken_from)
+                                * (1.0 - enemy_res);
+                            if !*enemy_armour_broken {
+                                rd -= e_stats.armour as f64;
+                            }
+                            let capped_ref = ((rd as i64).max(1)).min((*enemy_hp - 1).max(0));
+                            if capped_ref > 0 {
+                                *enemy_hp -= capped_ref;
+                                sample.total_reflect_damage += capped_ref as u64;
+                                sample.total_damage_dealt_to_enemy += capped_ref as u64;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Ward Damage
+            match defender {
+                CombatSide::Enemy => {
+                    if *enemy_ward > 0 {
+                        let wd = if roll_chance(rng, atk_stats.double_ward_damage_chance) {
+                            2
+                        } else {
+                            1
+                        };
+                        *enemy_ward = (*enemy_ward - wd).max(0);
+                    }
+                    if (e_stats.base_armour > 0 || e_stats.armour > 0)
+                        && final_dmg >= e_stats.armour
+                    {
+                        *enemy_armour_broken = true;
+                    }
+                }
+                CombatSide::Player => {
+                    if *player_ward > 0 {
+                        let wd = if roll_chance(rng, atk_stats.double_ward_damage_chance) {
+                            2
+                        } else {
+                            1
+                        };
+                        *player_ward = (*player_ward - wd).max(0);
+                    }
+                    if (p_stats.base_armour > 0 || p_stats.armour > 0)
+                        && final_dmg >= p_stats.armour
+                    {
+                        *player_armour_broken = true;
+                    }
+                }
+            }
+        }
+
+        // Update LastAttackDamageDealt BEFORE OnHitEffects (BleedEffect reads LastAttackDamageDealt!)
+        match attacker {
+            CombatSide::Player => *player_last_dmg_dealt = health_damage,
+            CombatSide::Enemy => *enemy_last_dmg_dealt = health_damage,
+        }
+
+        // OnHitEffects
+        for on_hit in &attack.on_hit_effects {
+            if roll_chance(rng, on_hit.chance) {
+                let eff_target = match on_hit.applies_to {
+                    RelativeTarget::SelfChar => attacker,
+                    RelativeTarget::TargetChar => defender,
+                };
+                apply_single_effect(
+                    catalog,
+                    session,
+                    snap,
+                    &on_hit.effect,
+                    attacker,
+                    eff_target,
+                    p_stats,
+                    e_stats,
+                    *enemy_hp,
+                    *player_ward,
+                    *enemy_ward,
+                    *player_last_dmg_dealt,
+                    *enemy_last_dmg_dealt,
+                    player_turn.is_executing(),
+                    enemy_turn.is_executing(),
+                    attacker == CombatSide::Player,
+                    attacker == CombatSide::Enemy,
+                    player_turn,
+                    player_turn_timer,
+                    enemy_turn,
+                    enemy_turn_timer,
+                    sample,
+                    rng,
+                );
+            }
+        }
+    } else {
+        match attacker {
+            CombatSide::Player => *player_last_dmg_dealt = 0,
+            CombatSide::Enemy => *enemy_last_dmg_dealt = 0,
+        }
+    }
+
+    let total_attack_count = prev_total_attack_count + 1;
+    let total_hit_count = prev_total_hit_count + u32::from(was_hit);
+    let total_miss_count = total_attack_count - total_hit_count;
+
+    // Track attack/hit counters
+    match attacker {
+        CombatSide::Player => {
+            sample.player_attacks_performed += 1;
+            if was_hit {
+                sample.player_hits_landed += 1;
+            }
+        }
+        CombatSide::Enemy => {
+            sample.enemy_attacks_performed += 1;
+            if was_hit {
+                sample.enemy_hits_landed += 1;
+            }
+        }
+    }
+
+    // ActiveAttackChargingEffect (`Attacked`) & ActiveAttackCountingEffect (`Defended`)
+    session.player_effects.on_attacked(attacker, was_hit);
+    session.player_effects.on_defended(defender);
+
+    // Fire `OnAttack` triggers on attacker and `WhenAttacked` triggers on defender
+    fire_attack_and_defend_triggers(
+        catalog,
+        session,
+        snap,
+        attacker,
+        defender,
+        total_attack_count,
+        total_hit_count,
+        total_miss_count,
+        was_hit,
+        p_stats,
+        e_stats,
+        *enemy_hp,
+        *player_ward,
+        *enemy_ward,
+        *player_last_dmg_dealt,
+        *enemy_last_dmg_dealt,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        rng,
+    );
+
+    // Player-specific OnAttack hooks: Ammo consumption, Combat XP, Prayer XP, CharacterAttacked consumables
+    if attacker == CombatSide::Player {
+        if let Some(ammo_id) = snap.player_ammo_item_id.as_deref()
+            && !roll_chance(rng, snap.player_ammo_preservation)
+        {
+            session.consume_stock(ammo_id, 1, snap.player_ammo_depletion_mode);
+            sample.ammo_consumed += 1;
+            if snap.player_ammo_depletion_mode == DepletionMode::Deplete
+                && session.stock_of(ammo_id) == 0
+            {
+                session.mask.ammo_active = false;
+                session.invalidate_snapshots();
+                *snapshot_dirty = true;
+            }
+        }
+
+        if was_hit && health_damage > 0 {
+            let mut gained_any_xp = false;
+            for (skill_id, _base_rate, mod_rate) in &snap.player_damage_xp_rates {
+                let xp = mod_rate * (health_damage as f64);
+                if xp > 0.0 {
+                    *sample.xp_gained.entry(skill_id.clone()).or_insert(0.0) += xp;
+                    if session.award_skill_xp(skill_id, xp, cfg) {
+                        *snapshot_dirty = true;
+                    }
+                    gained_any_xp = true;
+                }
+            }
+
+            // Prayer XP: `sqrt(3 + 0.2 * HealthDamage * Σ(activePrayer.Data.Cost.Quantity))`
+            let sum_base_prayer_cost: i64 = snap
+                .player_prayers
+                .iter()
+                .filter(|p| p.active)
+                .map(|p| p.base_cost)
+                .sum();
+            if sum_base_prayer_cost > 0 {
+                let base_pr_xp = compute_prayer_base_xp(health_damage, sum_base_prayer_cost);
+                let mod_pr_xp = ((base_pr_xp + snap.player_prayer_xp_flat)
+                    * (1.0 + snap.player_prayer_xp_pct))
+                    .max(0.0);
+                if mod_pr_xp > 0.0 {
+                    *sample
+                        .xp_gained
+                        .entry("MelvorBase:Prayer".to_string())
+                        .or_insert(0.0) += mod_pr_xp;
+                    if session.award_skill_xp("MelvorBase:Prayer", mod_pr_xp, cfg) {
+                        *snapshot_dirty = true;
+                    }
+                    gained_any_xp = true;
+                }
+            }
+            if gained_any_xp {
+                *snapshot_dirty |= consume_triggers_for_event(
+                    session,
+                    snap,
+                    "MelvorBase:GainExperience",
+                    sample,
+                    rng,
+                );
+            }
+        }
+
+        *snapshot_dirty |= consume_triggers_for_event_attack(
+            session,
+            snap,
+            "MelvorBase:CharacterAttacked",
+            was_hit,
+            total_attack_count,
+            total_hit_count,
+            total_miss_count,
+            sample,
+            rng,
+        );
+    } else {
+        // Player defended against Enemy (`CharacterDefended` lanterns/utility charges)
+        *snapshot_dirty |= consume_triggers_for_event_attack(
+            session,
+            snap,
+            "MelvorBase:CharacterDefended",
+            was_hit,
+            total_attack_count,
+            total_hit_count,
+            total_miss_count,
+            sample,
+            rng,
+        );
+    }
+
+    was_hit
+}
+
+fn apply_player_damage(
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    raw_damage: i64,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) -> crate::stats::AutoEatOutcome {
+    let old_hp = session.auto_eat.current_hp;
+    let prev_consumed = session.auto_eat.total_food_consumed;
+    let ae_out =
+        session
+            .auto_eat
+            .apply_damage_with_roll(raw_damage as f64, &snap.auto_eat_cfg, |p| {
+                roll_chance(rng, p)
+            });
+    let actual_dmg = (raw_damage as f64).min(old_hp.max(0.0)) as u64;
+    sample.total_damage_taken_by_player += actual_dmg;
+    sample.auto_eat_triggers += u64::from(ae_out.triggers);
+    sample.food_eaten += u64::from(ae_out.food_eaten);
+    let newly_consumed = session.auto_eat.total_food_consumed - prev_consumed;
+    sample.food_consumed += newly_consumed;
+    if newly_consumed > 0
+        && let Some(food_cfg) = &session.base_loadout.food
+        && food_cfg.depletion_mode == DepletionMode::Deplete
+    {
+        session
+            .profile
+            .owned_pool
+            .set_consumable_quantity(&food_cfg.item_id, session.auto_eat.food_remaining);
+    }
+    ae_out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_turn_and_transition(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    side: CombatSide,
+    continue_stun_turns: Option<i64>,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    // 1. Fire TurnEnded handlers (EndOfTurnDamage, EndOfTurnHealing, Stun/TurnCounting/RandomMagnitude)
+    let p_roll = FormulaRollInput {
+        min_hit: p_stats.min_hit,
+        max_hit: p_stats.max_hit,
+        current_hp: session.auto_eat.current_hp as i64,
+        max_hp: p_stats.max_hitpoints,
+        last_attack_damage_dealt: player_last_dmg_dealt,
+    };
+    let e_roll = FormulaRollInput {
+        min_hit: e_stats.min_hit,
+        max_hit: e_stats.max_hit,
+        current_hp: *enemy_hp,
+        max_hp: e_stats.max_hitpoints,
+        last_attack_damage_dealt: enemy_last_dmg_dealt,
+    };
+    let turn_events = session
+        .player_effects
+        .on_turn_ended(side, p_roll, e_roll, rng);
+    process_effect_events(
+        catalog,
+        session,
+        snap,
+        turn_events,
+        p_stats,
+        e_stats,
+        enemy_hp,
+        player_ward,
+        enemy_ward,
+        player_armour_broken,
+        enemy_armour_broken,
+        player_last_dmg_dealt,
+        enemy_last_dmg_dealt,
+        player_is_dying,
+        enemy_is_dying,
+        lethal_oneshot_death,
+        food_exhaustion_death,
+        player_turn,
+        player_turn_timer,
+        enemy_turn,
+        enemy_turn_timer,
+        sample,
+        snapshot_dirty,
+        rng,
+    );
+    if side == CombatSide::Player {
+        *snapshot_dirty |=
+            consume_triggers_for_event(session, snap, "MelvorBase:CharacterTurnEnded", sample, rng);
+    }
+
+    // 2. Enter next TurnAction (Stunned if continuing stun, else fresh AttackAction)
+    let (turn_slot, timer, attacks, interval_ms) = match side {
+        CombatSide::Player => (
+            player_turn,
+            player_turn_timer,
+            &snap.player_attacks,
+            p_stats.attack_interval_ms,
+        ),
+        CombatSide::Enemy => (
+            enemy_turn,
+            enemy_turn_timer,
+            &snap.enemy_attacks,
+            e_stats.attack_interval_ms,
+        ),
+    };
+    if let Some(turns_left) = continue_stun_turns {
+        *turn_slot = TurnActionState::Stunned {
+            turns_left,
+            is_executing: false,
+        };
+    } else {
+        *turn_slot = TurnActionState::Attack {
+            attack: roll_next_attack(attacks, rng).clone(),
+            is_executing: false,
+            is_started: false,
+            hit_timer: CombatTickTimer::default(),
+            current_hit_index: 0,
+            current_hit_count: 0,
+            total_attack_count: 0,
+            total_hit_count: 0,
+        };
+    }
+    timer.start_with_interval(interval_ms);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_effect_events(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    events: Vec<EffectTickEvent>,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: &mut i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_armour_broken: bool,
+    enemy_armour_broken: bool,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_is_dying: &mut bool,
+    enemy_is_dying: &mut bool,
+    lethal_oneshot_death: &mut bool,
+    food_exhaustion_death: &mut bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    snapshot_dirty: &mut bool,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    for ev in events {
+        match ev {
+            EffectTickEvent::DealEffectDamage {
+                source,
+                target,
+                effect_id,
+                raw_damage,
+                ..
+            } => {
+                // `ActiveCombatEffect.Damage`: `if (Target.Ward.Current <= 0)`
+                let tgt_ward = match target {
+                    CombatSide::Player => player_ward,
+                    CombatSide::Enemy => enemy_ward,
+                };
+                if tgt_ward > 0 || raw_damage <= 0 {
+                    continue;
+                }
+                let (
+                    src_stats,
+                    tgt_stats,
+                    tgt_armour_broken,
+                    tgt_static_eff_taken,
+                    src_static_eff_ls,
+                ) = match (source, target) {
+                    (CombatSide::Player, CombatSide::Enemy) => (
+                        p_stats,
+                        e_stats,
+                        enemy_armour_broken,
+                        snap.enemy_static_mods.effect_damage_taken_base,
+                        snap.player_static_mods.effect_lifesteal_base,
+                    ),
+                    (CombatSide::Enemy, CombatSide::Player) => (
+                        e_stats,
+                        p_stats,
+                        player_armour_broken,
+                        snap.player_static_mods.effect_damage_taken_base,
+                        snap.enemy_static_mods.effect_lifesteal_base,
+                    ),
+                    (CombatSide::Player, CombatSide::Player) => (
+                        p_stats,
+                        p_stats,
+                        player_armour_broken,
+                        snap.player_static_mods.effect_damage_taken_base,
+                        snap.player_static_mods.effect_lifesteal_base,
+                    ),
+                    (CombatSide::Enemy, CombatSide::Enemy) => (
+                        e_stats,
+                        e_stats,
+                        enemy_armour_broken,
+                        snap.enemy_static_mods.effect_damage_taken_base,
+                        snap.enemy_static_mods.effect_lifesteal_base,
+                    ),
+                };
+
+                // `ModifyEffectDamage`: PercentDamageDealt, PercentDamageTaken + EffectStats.PercentDamageTaken + PercentDamageTakenFrom, Resistance, Armour (bypasses Ward since Ward == 0)
+                let eff_taken = tgt_static_eff_taken
+                    + session
+                        .player_effects
+                        .dynamic_effect_damage_taken(target, &effect_id);
+                let tgt_res = compute_resistance(
+                    src_stats.power_rating,
+                    tgt_stats.protection_rating,
+                    tgt_stats.flat_resistance,
+                    tgt_stats.percent_resistance,
+                    tgt_stats.resistance_combat_triangle,
+                );
+                let mut d = (raw_damage as f64) * (1.0 + src_stats.percent_damage_dealt);
+                d *= 1.0
+                    + tgt_stats.percent_damage_taken
+                    + eff_taken
+                    + tgt_stats.percent_damage_taken_from;
+                d *= 1.0 - tgt_res;
+                if !tgt_armour_broken {
+                    d -= tgt_stats.armour as f64;
+                }
+                let final_dmg = (d.max(1.0)) as i64;
+
+                let actual = match target {
+                    CombatSide::Enemy => {
+                        let a = final_dmg.min((*enemy_hp).max(0));
+                        *enemy_hp -= a;
+                        sample.total_damage_dealt_to_enemy += a as u64;
+                        if *enemy_hp <= 0 {
+                            *enemy_is_dying = true;
+                        }
+                        a
+                    }
+                    CombatSide::Player => {
+                        let old_hp = session.auto_eat.current_hp as i64;
+                        let a = final_dmg.min(old_hp.max(0));
+                        let ae_out = apply_player_damage(session, snap, final_dmg, sample, rng);
+                        if !ae_out.survived {
+                            *player_is_dying = true;
+                            *lethal_oneshot_death = ae_out.lethal_oneshot;
+                            *food_exhaustion_death = ae_out.food_exhausted;
+                        } else if ae_out.triggers > 0 {
+                            fire_effect_triggers(
+                                catalog,
+                                session,
+                                snap,
+                                CombatSide::Player,
+                                CombatEffectTriggerKind::FoodEaten {
+                                    is_auto_eat: Some(true),
+                                },
+                                p_stats,
+                                e_stats,
+                                *enemy_hp,
+                                player_ward,
+                                enemy_ward,
+                                player_last_dmg_dealt,
+                                enemy_last_dmg_dealt,
+                                player_turn.is_executing(),
+                                enemy_turn.is_executing(),
+                                false,
+                                false,
+                                player_turn,
+                                player_turn_timer,
+                                enemy_turn,
+                                enemy_turn_timer,
+                                sample,
+                                rng,
+                            );
+                            *snapshot_dirty |= consume_triggers_for_event(
+                                session,
+                                snap,
+                                "MelvorBase:FoodEaten",
+                                sample,
+                                rng,
+                            );
+                        }
+                        if ae_out.food_exhausted && session.mask.food_active {
+                            session.mask.food_active = false;
+                            session.invalidate_snapshots();
+                            *snapshot_dirty = true;
+                        }
+                        a
+                    }
+                };
+
+                // Effect Lifesteal (`Stats.EffectLifesteal`)
+                let eff_ls = src_static_eff_ls
+                    + session
+                        .player_effects
+                        .dynamic_effect_lifesteal(source, &effect_id);
+                if actual > 0 && eff_ls > 0.0 {
+                    let heal = (((actual as f64) * eff_ls) as i64).max(1);
+                    match source {
+                        CombatSide::Player => {
+                            if session.auto_eat.current_hp > 0.0 {
+                                let nhp = (session.auto_eat.current_hp + heal as f64)
+                                    .min(p_stats.max_hitpoints as f64);
+                                sample.total_lifesteal_healed +=
+                                    (nhp - session.auto_eat.current_hp).max(0.0) as u64;
+                                session.auto_eat.current_hp = nhp;
+                            }
+                        }
+                        CombatSide::Enemy => {
+                            if *enemy_hp > 0 {
+                                *enemy_hp = (*enemy_hp + heal).min(e_stats.max_hitpoints);
+                            }
+                        }
+                    }
+                }
+            }
+            EffectTickEvent::HealTarget { target, amount } => {
+                if amount <= 0 {
+                    continue;
+                }
+                match target {
+                    CombatSide::Player => {
+                        if session.auto_eat.current_hp > 0.0 {
+                            let nhp = (session.auto_eat.current_hp + amount as f64)
+                                .min(p_stats.max_hitpoints as f64);
+                            sample.total_effect_healing +=
+                                (nhp - session.auto_eat.current_hp).max(0.0) as u64;
+                            session.auto_eat.current_hp = nhp;
+                        }
+                    }
+                    CombatSide::Enemy => {
+                        if *enemy_hp > 0 {
+                            *enemy_hp = (*enemy_hp + amount).min(e_stats.max_hitpoints);
+                        }
+                    }
+                }
+            }
+            EffectTickEvent::ApplyChainedEffect {
+                source,
+                target,
+                spec,
+            } => {
+                apply_single_effect(
+                    catalog,
+                    session,
+                    snap,
+                    &spec,
+                    source,
+                    target,
+                    p_stats,
+                    e_stats,
+                    *enemy_hp,
+                    player_ward,
+                    enemy_ward,
+                    player_last_dmg_dealt,
+                    enemy_last_dmg_dealt,
+                    player_turn.is_executing(),
+                    enemy_turn.is_executing(),
+                    false,
+                    false,
+                    player_turn,
+                    player_turn_timer,
+                    enemy_turn,
+                    enemy_turn_timer,
+                    sample,
+                    rng,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_single_effect(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    spec: &ConfiguredEffectSpec,
+    source: CombatSide,
+    target: CombatSide,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_turn_exec: bool,
+    enemy_turn_exec: bool,
+    player_is_attacking: bool,
+    enemy_is_attacking: bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let p_roll = FormulaRollInput {
+        min_hit: p_stats.min_hit,
+        max_hit: p_stats.max_hit,
+        current_hp: session.auto_eat.current_hp as i64,
+        max_hp: p_stats.max_hitpoints,
+        last_attack_damage_dealt: player_last_dmg_dealt,
+    };
+    let e_roll = FormulaRollInput {
+        min_hit: e_stats.min_hit,
+        max_hit: e_stats.max_hit,
+        current_hp: enemy_hp,
+        max_hp: e_stats.max_hitpoints,
+        last_attack_damage_dealt: enemy_last_dmg_dealt,
+    };
+    let (src_roll, tgt_roll, src_dt) = match (source, target) {
+        (CombatSide::Player, CombatSide::Enemy) => {
+            (p_roll, e_roll, snap.player_damage_type.as_str())
+        }
+        (CombatSide::Enemy, CombatSide::Player) => {
+            (e_roll, p_roll, snap.enemy_damage_type.as_str())
+        }
+        (CombatSide::Player, CombatSide::Player) => {
+            (p_roll, p_roll, snap.player_damage_type.as_str())
+        }
+        (CombatSide::Enemy, CombatSide::Enemy) => (e_roll, e_roll, snap.enemy_damage_type.as_str()),
+    };
+    let (tgt_ward, tgt_immune, static_avoid, tgt_exec, tgt_atk, opp_atk) = match target {
+        CombatSide::Player => (
+            player_ward,
+            p_stats.immunity_from > 0.0,
+            snap.player_static_mods.effect_avoidance_base,
+            player_turn_exec,
+            player_is_attacking,
+            enemy_is_attacking,
+        ),
+        CombatSide::Enemy => (
+            enemy_ward,
+            e_stats.immunity_from > 0.0,
+            snap.enemy_static_mods.effect_avoidance_base,
+            enemy_turn_exec,
+            enemy_is_attacking,
+            player_is_attacking,
+        ),
+    };
+
+    let outcome = session.player_effects.apply_effect(
+        catalog,
+        spec,
+        source,
+        target,
+        tgt_ward,
+        tgt_immune,
+        static_avoid,
+        src_roll,
+        tgt_roll,
+        src_dt,
+        tgt_exec,
+        tgt_atk,
+        opp_atk,
+        rng,
+    );
+    if outcome.applied_or_reapplied {
+        *sample
+            .effects_applied
+            .entry(spec.effect_id.clone())
+            .or_insert(0) += 1;
+    }
+
+    if let Some(turns) = outcome.stun_turns {
+        match target {
+            CombatSide::Player => {
+                *player_turn = TurnActionState::Stunned {
+                    turns_left: turns,
+                    is_executing: false,
+                };
+                player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
+            }
+            CombatSide::Enemy => {
+                *enemy_turn = TurnActionState::Stunned {
+                    turns_left: turns,
+                    is_executing: false,
+                };
+                enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
+            }
+        }
+    } else if outcome.interrupt_turn {
+        match target {
+            CombatSide::Player => {
+                *player_turn = TurnActionState::Attack {
+                    attack: roll_next_attack(&snap.player_attacks, rng).clone(),
+                    is_executing: false,
+                    is_started: false,
+                    hit_timer: CombatTickTimer::default(),
+                    current_hit_index: 0,
+                    current_hit_count: 0,
+                    total_attack_count: 0,
+                    total_hit_count: 0,
+                };
+                player_turn_timer.start_with_interval(p_stats.attack_interval_ms);
+            }
+            CombatSide::Enemy => {
+                *enemy_turn = TurnActionState::Attack {
+                    attack: roll_next_attack(&snap.enemy_attacks, rng).clone(),
+                    is_executing: false,
+                    is_started: false,
+                    hit_timer: CombatTickTimer::default(),
+                    current_hit_index: 0,
+                    current_hit_count: 0,
+                    total_attack_count: 0,
+                    total_hit_count: 0,
+                };
+                enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_effect_triggers(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    owner: CombatSide,
+    kind: CombatEffectTriggerKind,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_turn_exec: bool,
+    enemy_turn_exec: bool,
+    player_is_attacking: bool,
+    enemy_is_attacking: bool,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    for b in &snap.combat_effect_triggers {
+        if b.owner != owner {
+            continue;
+        }
+        let matched = match (b.trigger, kind) {
+            (CombatEffectTriggerKind::AtStartOfFight, CombatEffectTriggerKind::AtStartOfFight) => {
+                true
+            }
+            (CombatEffectTriggerKind::OnDeath, CombatEffectTriggerKind::OnDeath) => true,
+            (
+                CombatEffectTriggerKind::FoodEaten { is_auto_eat: req },
+                CombatEffectTriggerKind::FoodEaten { is_auto_eat: got },
+            ) => req.is_none() || req == got,
+            _ => false,
+        };
+        if !matched || !roll_chance(rng, b.chance) {
+            continue;
+        }
+        let target = match b.applies_to {
+            RelativeTarget::SelfChar => owner,
+            RelativeTarget::TargetChar => owner.opposite(),
+        };
+        apply_single_effect(
+            catalog,
+            session,
+            snap,
+            &b.effect,
+            owner,
+            target,
+            p_stats,
+            e_stats,
+            enemy_hp,
+            player_ward,
+            enemy_ward,
+            player_last_dmg_dealt,
+            enemy_last_dmg_dealt,
+            player_turn_exec,
+            enemy_turn_exec,
+            player_is_attacking,
+            enemy_is_attacking,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            rng,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_attack_and_defend_triggers(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    attacker: CombatSide,
+    defender: CombatSide,
+    total_attack_count: u32,
+    total_hit_count: u32,
+    total_miss_count: u32,
+    was_hit: bool,
+    p_stats: &LiveCombatantStats,
+    e_stats: &LiveCombatantStats,
+    enemy_hp: i64,
+    player_ward: i64,
+    enemy_ward: i64,
+    player_last_dmg_dealt: i64,
+    enemy_last_dmg_dealt: i64,
+    player_turn: &mut TurnActionState,
+    player_turn_timer: &mut CombatTickTimer,
+    enemy_turn: &mut TurnActionState,
+    enemy_turn_timer: &mut CombatTickTimer,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) {
+    let p_exec = player_turn.is_executing();
+    let e_exec = enemy_turn.is_executing();
+    let p_atk = attacker == CombatSide::Player;
+    let e_atk = attacker == CombatSide::Enemy;
+
+    for b in &snap.combat_effect_triggers {
+        let should_fire = match b.trigger {
+            CombatEffectTriggerKind::OnAttack(sub) if b.owner == attacker => {
+                matches_on_attack_trigger(
+                    sub,
+                    total_attack_count,
+                    total_hit_count,
+                    total_miss_count,
+                    was_hit,
+                )
+            }
+            CombatEffectTriggerKind::WhenAttacked(sub) if b.owner == defender => {
+                matches_when_attacked_trigger(sub, total_hit_count, was_hit)
+            }
+            _ => false,
+        };
+        if !should_fire || !roll_chance(rng, b.chance) {
+            continue;
+        }
+        let target = match b.applies_to {
+            RelativeTarget::SelfChar => b.owner,
+            RelativeTarget::TargetChar => b.owner.opposite(),
+        };
+        apply_single_effect(
+            catalog,
+            session,
+            snap,
+            &b.effect,
+            b.owner,
+            target,
+            p_stats,
+            e_stats,
+            enemy_hp,
+            player_ward,
+            enemy_ward,
+            player_last_dmg_dealt,
+            enemy_last_dmg_dealt,
+            p_exec,
+            e_exec,
+            p_atk,
+            e_atk,
+            player_turn,
+            player_turn_timer,
+            enemy_turn,
+            enemy_turn_timer,
+            sample,
+            rng,
+        );
+    }
+}
+
+fn consume_triggers_for_event(
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    event_type: &str,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) -> bool {
+    let mut dirty = false;
+    for item in &snap.player_consumable_triggers {
+        if session.mask.depleted_items.contains(&item.item_id) {
+            continue;
+        }
+        for co in &item.consumes_on {
+            if co.kind != event_type {
+                continue;
+            }
+            let chance = co
+                .data
+                .get("Chance")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            if !roll_chance(rng, chance) {
+                continue;
+            }
+            if !item.is_equipment && roll_chance(rng, snap.player_toolbelt_preservation) {
+                continue;
+            }
+            if session.consume_stock(&item.item_id, 1, item.depletion_mode) {
+                *sample
+                    .consumables_consumed
+                    .entry(item.item_id.clone())
+                    .or_insert(0) += 1;
+                if item.depletion_mode == DepletionMode::Deplete
+                    && session.stock_of(&item.item_id) == 0
+                {
+                    if session
+                        .base_loadout
+                        .potion
+                        .as_ref()
+                        .is_some_and(|p| p.item_id == item.item_id)
+                    {
+                        session.mask.potion_active = false;
+                    }
+                    session.mask.depleted_items.insert(item.item_id.clone());
+                    session.invalidate_snapshots();
+                    dirty = true;
+                }
+            }
+        }
+    }
+    dirty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_triggers_for_event_attack(
+    session: &mut CombatSessionState,
+    snap: &FightStaticSnapshot,
+    event_type: &str,
+    was_hit: bool,
+    total_attack_count: u32,
+    total_hit_count: u32,
+    total_miss_count: u32,
+    sample: &mut EncounterSample,
+    rng: &mut Xoshiro256PlusPlus,
+) -> bool {
+    let mut dirty = false;
+    for item in &snap.player_consumable_triggers {
+        if session.mask.depleted_items.contains(&item.item_id) {
+            continue;
+        }
+        for co in &item.consumes_on {
+            if co.kind != event_type {
+                continue;
+            }
+            if let Some(req_hit) = co.data.get("WasHit").and_then(serde_json::Value::as_bool)
+                && req_hit != was_hit
+            {
+                continue;
+            }
+            if let Some(req_tac) = co
+                .data
+                .get("TotalAttackCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_tac as u32 != total_attack_count
+            {
+                continue;
+            }
+            if let Some(req_thc) = co
+                .data
+                .get("TotalHitCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_thc as u32 != total_hit_count
+            {
+                continue;
+            }
+            if let Some(req_tmc) = co
+                .data
+                .get("TotalMissCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_tmc as u32 != total_miss_count
+            {
+                continue;
+            }
+            let chance = co
+                .data
+                .get("Chance")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            if !roll_chance(rng, chance) {
+                continue;
+            }
+            if !item.is_equipment && roll_chance(rng, snap.player_toolbelt_preservation) {
+                continue;
+            }
+            if session.consume_stock(&item.item_id, 1, item.depletion_mode) {
+                *sample
+                    .consumables_consumed
+                    .entry(item.item_id.clone())
+                    .or_insert(0) += 1;
+                if item.depletion_mode == DepletionMode::Deplete
+                    && session.stock_of(&item.item_id) == 0
+                {
+                    if session
+                        .base_loadout
+                        .potion
+                        .as_ref()
+                        .is_some_and(|p| p.item_id == item.item_id)
+                    {
+                        session.mask.potion_active = false;
+                    }
+                    session.mask.depleted_items.insert(item.item_id.clone());
+                    session.invalidate_snapshots();
+                    dirty = true;
+                }
+            }
+        }
+    }
+    dirty
+}
+
+// ==================== Accumulator Helper (Merges EncounterSample -> CombatTrialOutcome) ====================
+
+pub fn merge_sample_into_outcome(out: &mut CombatTrialOutcome, s: &EncounterSample) {
+    out.elapsed_ticks += s.elapsed_ticks;
+    if s.survived {
+        out.kills += s.kills;
+        out.dungeon_clears += s.dungeon_clears;
+    } else {
+        out.deaths += 1;
+        if s.lethal_oneshot_death {
+            out.lethal_oneshot_deaths += 1;
+            out.lethal_oneshot_warning = true;
+        }
+        if s.food_exhaustion_death {
+            out.food_exhaustion_deaths += 1;
+            out.food_exhausted = true;
+        }
+    }
+    out.encounters_attempted += 1;
+    out.auto_eat_triggers += s.auto_eat_triggers;
+    out.food_eaten += s.food_eaten;
+    out.food_consumed += s.food_consumed;
+    out.prayer_points_consumed += s.prayer_points_consumed;
+    for (k, &v) in &s.runes_consumed {
+        *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    out.ammo_consumed += s.ammo_consumed;
+    for (k, &v) in &s.consumables_consumed {
+        *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &s.items_looted {
+        *out.items_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &s.currency_looted {
+        *out.currency_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &s.xp_gained {
+        *out.xp_gained.entry(k.clone()).or_insert(0.0) += v;
+    }
+    out.player_attacks_performed += s.player_attacks_performed;
+    out.player_hits_landed += s.player_hits_landed;
+    out.player_crits += s.player_crits;
+    out.enemy_attacks_performed += s.enemy_attacks_performed;
+    out.enemy_hits_landed += s.enemy_hits_landed;
+    out.total_damage_dealt_to_enemy += s.total_damage_dealt_to_enemy;
+    out.total_damage_taken_by_player += s.total_damage_taken_by_player;
+    out.total_lifesteal_healed += s.total_lifesteal_healed;
+    out.total_effect_healing += s.total_effect_healing;
+    out.total_reflect_damage += s.total_reflect_damage;
+    for (k, &v) in &s.effects_applied {
+        *out.effects_applied.entry(k.clone()).or_insert(0) += v;
+    }
+}
+
+pub fn finalize_combat_outcome(
+    out: &mut CombatTrialOutcome,
+    session: &CombatSessionState,
+    last_snap: Option<&FightStaticSnapshot>,
+    catalog: &GameCatalog,
+) {
+    out.elapsed_hours = (out.elapsed_ticks as f64) / (TICKS_PER_SECOND * 3600.0);
+    let hrs = out.elapsed_hours;
+    if hrs > 0.0 {
+        out.kills_per_hr = (out.kills as f64) / hrs;
+        out.dungeon_clears_per_hr = (out.dungeon_clears as f64) / hrs;
+        out.auto_eat_triggers_per_hr = (out.auto_eat_triggers as f64) / hrs;
+        out.food_per_hr = (out.food_consumed as f64) / hrs;
+        out.prayer_points_per_hr = (out.prayer_points_consumed as f64) / hrs;
+        out.ammo_per_hr = (out.ammo_consumed as f64) / hrs;
+        let mut total_runes = 0u64;
+        for (rid, &qty) in &out.runes_consumed {
+            out.runes_per_hr.insert(rid.clone(), (qty as f64) / hrs);
+            total_runes += qty;
+        }
+        out.total_runes_per_hr = (total_runes as f64) / hrs;
+        for (sid, &xp) in &out.xp_gained {
+            out.xp_per_hr.insert(sid.clone(), xp / hrs);
+        }
+    }
+    if out.encounters_attempted > 0 {
+        out.death_probability = (out.deaths as f64) / (out.encounters_attempted as f64);
+    }
+    for (sid, prog) in &session.profile.skills {
+        out.final_skill_levels.insert(sid.clone(), prog.level);
+    }
+    out.milestones = session.milestones.clone();
+    if let Some(snap) = last_snap {
+        let summary = summarize_snapshot(catalog, snap);
+        if summary.lethal_oneshot_warning {
+            out.lethal_oneshot_warning = true;
+        }
+        out.final_stats = snap.player_aggregated_stats.clone();
+        out.encounter_summary = Some(summary);
+    }
+    if session.base_loadout.food.as_ref().is_some_and(|f| {
+        f.enabled
+            && f.depletion_mode == DepletionMode::Deplete
+            && session.auto_eat.food_remaining == 0
+    }) {
+        out.food_exhausted = true;
+    }
+}
+
+/// Checks whether a stop condition has been satisfied; returns `Some(reason)` when done.
+pub fn check_stop_condition(
+    stop: &CombatStopCondition,
+    out: &CombatTrialOutcome,
+    session: &CombatSessionState,
+    max_ticks_cap: u64,
+) -> Option<CombatStopReason> {
+    if out.elapsed_ticks >= max_ticks_cap {
+        return Some(CombatStopReason::MaxDurationSafetyCap);
+    }
+    match stop {
+        CombatStopCondition::DurationHours(h) => {
+            let target_ticks = ((*h).max(0.0) * TICKS_PER_SECOND * 3600.0).round() as u64;
+            if out.elapsed_ticks >= target_ticks {
+                Some(CombatStopReason::DurationReached)
+            } else {
+                None
+            }
+        }
+        CombatStopCondition::Kills(k) => {
+            if out.kills >= *k {
+                Some(CombatStopReason::KillsReached)
+            } else {
+                None
+            }
+        }
+        CombatStopCondition::DungeonClears(c) => {
+            if out.dungeon_clears >= *c {
+                Some(CombatStopReason::DungeonClearsReached)
+            } else {
+                None
+            }
+        }
+        CombatStopCondition::TargetItemQty { item_id, quantity } => {
+            if out.items_looted.get(item_id).copied().unwrap_or(0) >= *quantity {
+                Some(CombatStopReason::TargetItemReached)
+            } else {
+                None
+            }
+        }
+        CombatStopCondition::TargetLevel {
+            skill_id,
+            target_level,
+        } => {
+            if session.profile.skill_level(skill_id) >= *target_level {
+                Some(CombatStopReason::TargetLevelReached)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Helper to build a default empty `CombatTrialOutcome` for an invalid target.
+pub fn invalid_outcome(target: &CombatTarget) -> CombatTrialOutcome {
+    CombatTrialOutcome {
+        target: target.clone(),
+        stop_reason: CombatStopReason::InvalidTarget,
+        ..CombatTrialOutcome::default()
+    }
+}

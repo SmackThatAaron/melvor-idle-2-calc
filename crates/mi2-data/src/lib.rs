@@ -1237,6 +1237,13 @@ pub struct AttackStance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponType {
+    pub id: String,
+    pub display_name: String,
+    pub stances: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombatStatDef {
     pub id: String,
     pub display_name: String,
@@ -1600,6 +1607,8 @@ pub struct GameCatalog {
     pub combat_levels: BTreeMap<String, CombatLevelDef>,
     pub combat_styles: BTreeMap<String, CombatStyle>,
     pub attack_stances: BTreeMap<String, AttackStance>,
+    #[serde(default)]
+    pub weapon_types: BTreeMap<String, WeaponType>,
     pub combat_stats: BTreeMap<String, CombatStatDef>,
     pub combat_triangle_bonuses: BTreeMap<String, CombatTriangleBonus>,
     pub elements: BTreeMap<String, NamedIconEntry>,
@@ -4418,6 +4427,18 @@ pub fn load_catalog_from_str(
                     .bonuses
                     .as_ref()
                     .map(|b| normalize_modifier_bundle(b, &format!("{p}.Bonuses"), &mut warnings)),
+            },
+        );
+    }
+    for wt in &raw.objects.weapon_type {
+        let id = qualify(&ns, &wt.id);
+        record_extra_fields(&wt.extra, &format!("WeaponType.{id}"), &mut warnings);
+        catalog.weapon_types.insert(
+            id.clone(),
+            WeaponType {
+                id,
+                display_name: resolve_dn(&catalog.localization, &wt.display_name),
+                stances: wt.stances.clone(),
             },
         );
     }

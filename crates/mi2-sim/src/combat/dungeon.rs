@@ -1,0 +1,172 @@
+use mi2_data::{Dungeon, DungeonWave, GameCatalog};
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+use crate::combat::CombatSimConfig;
+use crate::combat::tick::{
+    CombatSessionState, EncounterSample, FightStaticSnapshot, roll_drop_pool, run_enemy_encounter,
+};
+use crate::skills::next_double;
+
+/// Rolls one enemy ID from a weighted [`DungeonWave`].
+pub fn roll_wave_enemy<'a>(wave: &'a DungeonWave, rng: &mut Xoshiro256PlusPlus) -> Option<&'a str> {
+    if wave.enemies.is_empty() {
+        return None;
+    }
+    if wave.enemies.len() == 1 {
+        return Some(wave.enemies[0].enemy_id.as_str());
+    }
+    let total: f64 = wave.enemies.iter().map(|e| e.weight.max(0.0)).sum();
+    if total <= 0.0 {
+        return Some(wave.enemies[0].enemy_id.as_str());
+    }
+    let mut r = next_double(rng) * total;
+    for we in &wave.enemies {
+        r -= we.weight.max(0.0);
+        if r <= 0.0 {
+            return Some(we.enemy_id.as_str());
+        }
+    }
+    Some(wave.enemies[0].enemy_id.as_str())
+}
+
+/// Runs a complete sequential Dungeon clear (`dungeon.waves` in fight order), enforcing
+/// `Dungeon.EnemiesDropLoot == false`, applying `dungeon.darkness` / `dungeon.passives` /
+/// `dungeon.effect`, and rolling `dungeon.rewards` completion chests upon defeating the
+/// final wave enemy.
+///
+/// If `max_kills_remaining` is `Some(k)` (e.g. `CombatStopCondition::Kills`), stops once
+/// `k` dungeon enemies have been killed (awarding completion chest only if the final wave
+/// was completed).
+#[allow(clippy::too_many_arguments)]
+pub fn run_dungeon_clear(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    dungeon: &Dungeon,
+    cfg: &CombatSimConfig,
+    max_ticks_budget: Option<u64>,
+    max_kills_remaining: Option<u64>,
+    rng: &mut Xoshiro256PlusPlus,
+) -> (EncounterSample, Option<FightStaticSnapshot>) {
+    let mut agg = EncounterSample {
+        survived: true,
+        ..EncounterSample::default()
+    };
+    let mut last_snap: Option<FightStaticSnapshot> = None;
+    let mut ticks_used: u64 = 0;
+    let mut kills_done: u64 = 0;
+
+    let total_wave_enemies: u64 = dungeon.waves.iter().map(|w| u64::from(w.count)).sum();
+    if total_wave_enemies == 0 {
+        return (agg, None);
+    }
+
+    for wave in &dungeon.waves {
+        for _ in 0..wave.count {
+            if let Some(k_cap) = max_kills_remaining
+                && kills_done >= k_cap
+            {
+                return (agg, last_snap);
+            }
+            let remaining_ticks = max_ticks_budget.map(|b| b.saturating_sub(ticks_used));
+            if remaining_ticks == Some(0) {
+                return (agg, last_snap);
+            }
+
+            let Some(enemy_id) = roll_wave_enemy(wave, rng) else {
+                continue;
+            };
+            let Some(enemy) = catalog.enemies.get(enemy_id) else {
+                continue;
+            };
+
+            // Dungeon enemies NEVER drop individual loot (`Dungeon.EnemiesDropLoot == false`).
+            let (wave_sample, snap) = run_enemy_encounter(
+                catalog,
+                session,
+                enemy,
+                Some(&dungeon.id),
+                true,
+                false,
+                cfg,
+                remaining_ticks,
+                rng,
+            );
+            ticks_used += wave_sample.elapsed_ticks;
+            merge_wave_sample(&mut agg, &wave_sample);
+            last_snap = Some(snap);
+
+            if !wave_sample.survived {
+                agg.survived = false;
+                agg.lethal_oneshot_death = wave_sample.lethal_oneshot_death;
+                agg.food_exhaustion_death = wave_sample.food_exhaustion_death;
+                return (agg, last_snap);
+            }
+            if wave_sample.stalled_cannot_attack {
+                agg.stalled_cannot_attack = true;
+                return (agg, last_snap);
+            }
+            if wave_sample.kills == 0 {
+                // Hit tick budget mid-fight
+                return (agg, last_snap);
+            }
+            kills_done += wave_sample.kills;
+        }
+    }
+
+    // All waves defeated -> DungeonCompleted! Roll completion chest (`dungeon.rewards`).
+    if kills_done == total_wave_enemies {
+        agg.dungeon_clears = 1;
+        if let Some(snap) = &last_snap {
+            roll_drop_pool(
+                catalog,
+                &dungeon.rewards,
+                snap.player_loot_item_double,
+                snap.player_loot_buriable_double,
+                snap.player_loot_currency_double,
+                &mut agg.items_looted,
+                &mut agg.currency_looted,
+                rng,
+            );
+        }
+    }
+
+    (agg, last_snap)
+}
+
+fn merge_wave_sample(dst: &mut EncounterSample, src: &EncounterSample) {
+    dst.elapsed_ticks += src.elapsed_ticks;
+    dst.kills += src.kills;
+    dst.auto_eat_triggers += src.auto_eat_triggers;
+    dst.food_eaten += src.food_eaten;
+    dst.food_consumed += src.food_consumed;
+    dst.prayer_points_consumed += src.prayer_points_consumed;
+    for (k, &v) in &src.runes_consumed {
+        *dst.runes_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    dst.ammo_consumed += src.ammo_consumed;
+    for (k, &v) in &src.consumables_consumed {
+        *dst.consumables_consumed.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &src.items_looted {
+        *dst.items_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &src.currency_looted {
+        *dst.currency_looted.entry(k.clone()).or_insert(0) += v;
+    }
+    for (k, &v) in &src.xp_gained {
+        *dst.xp_gained.entry(k.clone()).or_insert(0.0) += v;
+    }
+    dst.player_attacks_performed += src.player_attacks_performed;
+    dst.player_hits_landed += src.player_hits_landed;
+    dst.player_crits += src.player_crits;
+    dst.enemy_attacks_performed += src.enemy_attacks_performed;
+    dst.enemy_hits_landed += src.enemy_hits_landed;
+    dst.total_damage_dealt_to_enemy += src.total_damage_dealt_to_enemy;
+    dst.total_damage_taken_by_player += src.total_damage_taken_by_player;
+    dst.total_lifesteal_healed += src.total_lifesteal_healed;
+    dst.total_effect_healing += src.total_effect_healing;
+    dst.total_reflect_damage += src.total_reflect_damage;
+    for (k, &v) in &src.effects_applied {
+        *dst.effects_applied.entry(k.clone()).or_insert(0) += v;
+    }
+}
