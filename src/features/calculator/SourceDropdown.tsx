@@ -105,10 +105,20 @@ export function SourceDropdown({
     }
   }, [chainRequest, node.node_path]);
 
+  // Clear cached/in-flight alternatives whenever node path or chainRequest changes
+  useEffect(() => {
+    previewSeqRef.current += 1;
+    setAlternatives(null);
+    setLoading(false);
+    setError(null);
+    setOpen(false);
+  }, [node.node_path_key, chainRequest]);
+
   // Reset transient state cleanly when closed & keep open panel viewport-aware (escapes table overflow)
   useEffect(() => {
     if (!open) {
       previewSeqRef.current += 1;
+      setAlternatives(null);
       setLoading(false);
       setError(null);
       setFilterText("");

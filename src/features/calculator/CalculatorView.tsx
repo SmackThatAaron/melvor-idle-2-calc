@@ -41,7 +41,11 @@ import {
   type PlayerProfile,
   type ProgressionMode,
   type RateDenominator,
+  type SimCompletePayload,
+  type SimErrorPayload,
+  type SimProgressPayload,
   type SimProgressState,
+  type SimStage1Payload,
   type SyncStatusDto,
   type TrialDepth,
 } from "../../lib/types";
@@ -72,15 +76,23 @@ export interface CalculatorViewProps {
   previewLocked: boolean;
   trialDepth: TrialDepth;
   selectedTarget: ChainTarget | null;
+  cancelGeneration?: number;
   onSelectTarget: (target: ChainTarget | null) => void;
   onChangeProfile: (next: PlayerProfile) => void;
   onSaveProfile: (profile?: PlayerProfile) => Promise<void>;
   onOpenAfkSchedule: () => void;
   onOpenCombatLab: (target: CombatTarget) => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
+  onSimCancelled?: () => void;
 }
 
 type CalculatorSubTab = "tree" | "dag" | "afk";
+
+type BufferedSimEvent =
+  | { kind: "stage1"; payload: SimStage1Payload }
+  | { kind: "progress"; payload: SimProgressPayload }
+  | { kind: "complete"; payload: SimCompletePayload }
+  | { kind: "error"; payload: SimErrorPayload };
 
 const SUB_TABS: Array<{ id: CalculatorSubTab; label: string; icon: typeof ListTree }> = [
   { id: "tree", label: "Supply Tree", icon: ListTree },
@@ -96,12 +108,14 @@ export function CalculatorView({
   previewLocked,
   trialDepth,
   selectedTarget,
+  cancelGeneration = 0,
   onSelectTarget,
   onChangeProfile,
   onSaveProfile,
   onOpenAfkSchedule,
   onOpenCombatLab,
   onSimProgressChange,
+  onSimCancelled,
 }: CalculatorViewProps) {
   const [subTab, setSubTab] = useState<CalculatorSubTab>("tree");
   const [mode, setMode] = useState<CalcMode>("SteadyState");
@@ -131,11 +145,29 @@ export function CalculatorView({
     [overrideBundle, currentTargetKey],
   );
 
-  const [report, setReport] = useState<ChainSimulationReport | null>(null);
-  const [isStage1Preview, setIsStage1Preview] = useState(false);
+  const [reportBundle, setReportBundle] = useState<{
+    targetKey: string | null;
+    report: ChainSimulationReport;
+    isStage1Preview: boolean;
+  } | null>(null);
+  const [simErrorBundle, setSimErrorBundle] = useState<{
+    targetKey: string | null;
+    message: string;
+  } | null>(null);
+  const [listenersReady, setListenersReady] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [localProgress, setLocalProgress] = useState<SimProgressState | null>(null);
-  const [simError, setSimError] = useState<string | null>(null);
+
+  const report =
+    reportBundle && reportBundle.targetKey === currentTargetKey ? reportBundle.report : null;
+  const isStage1Preview =
+    reportBundle && reportBundle.targetKey === currentTargetKey
+      ? reportBundle.isStage1Preview
+      : false;
+  const simError =
+    simErrorBundle && simErrorBundle.targetKey === currentTargetKey
+      ? simErrorBundle.message
+      : null;
 
   const [pinnedBaseline, setPinnedBaseline] = useState<PinnedBaseline | null>(null);
   const [histogramOpen, setHistogramOpen] = useState(false);
@@ -149,100 +181,144 @@ export function CalculatorView({
   } | null>(null);
   const [preferredNotice, setPreferredNotice] = useState<string | null>(null);
 
-  // StrictMode & Review Focus #5 out-of-order job refs
+  // StrictMode, fast-job buffering, and Review Focus #5 out-of-order job refs
   const isMountedRef = useRef(true);
   const activeJobIdRef = useRef<number | null>(null);
+  const activeLaunchTargetKeyRef = useRef<string | null>(currentTargetKey);
+  const maxRetiredJobIdRef = useRef(0);
+  const pendingLaunchRef = useRef(false);
+  const isRunningRef = useRef(false);
+  const eventBufferRef = useRef<Map<number, BufferedSimEvent[]>>(new Map());
   const launchSeqRef = useRef(0);
   const autoEquipSeqRef = useRef(0);
+  const prevCancelGenRef = useRef(cancelGeneration);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
+  const onSimCancelledRef = useRef(onSimCancelled);
 
   useEffect(() => {
     onSimProgressChangeRef.current = onSimProgressChange;
   }, [onSimProgressChange]);
 
-  // Subscribe to streaming simulation events with strict `activeJobIdRef` filtering (Review Focus #5)
   useEffect(() => {
-    isMountedRef.current = true;
-    let active = true;
-    const unlisteners: Array<() => void> = [];
+    onSimCancelledRef.current = onSimCancelled;
+  }, [onSimCancelled]);
 
-    const isCurrentJob = (jobId: number): boolean =>
-      activeJobIdRef.current !== null && jobId === activeJobIdRef.current;
-
-    const bind = async () => {
-      const unStage1 = await onSimStage1((payload) => {
-        if (!isMountedRef.current || !isCurrentJob(payload.job_id)) return;
-        setReport(payload.report);
-        setIsStage1Preview(true);
-        setSimError(null);
-      });
-      if (!active) {
-        unStage1();
-        return;
+  const applySimEvent = useCallback(
+    (ev: BufferedSimEvent, targetKey: string | null): "terminal" | "progress" | "stage1" => {
+      if (ev.kind === "stage1") {
+        setReportBundle({
+          targetKey,
+          report: ev.payload.report,
+          isStage1Preview: true,
+        });
+        setSimErrorBundle(null);
+        return "stage1";
       }
-      unlisteners.push(unStage1);
-
-      const unProg = await onSimProgress((payload) => {
-        if (!isMountedRef.current || !isCurrentJob(payload.job_id)) return;
+      if (ev.kind === "progress") {
         const nextProg: SimProgressState = {
           channel: "chain",
-          jobId: payload.job_id,
-          trialsCompleted: payload.trials_completed,
-          trialsTotal: payload.trials_total,
-          fraction: payload.fraction,
+          jobId: ev.payload.job_id,
+          trialsCompleted: ev.payload.trials_completed,
+          trialsTotal: ev.payload.trials_total,
+          fraction: ev.payload.fraction,
           label: "Chain Sim",
         };
         setLocalProgress(nextProg);
         onSimProgressChangeRef.current?.(nextProg);
-      });
-      if (!active) {
-        unProg();
-        return;
+        return "progress";
       }
-      unlisteners.push(unProg);
-
-      const unComplete = await onSimComplete((payload) => {
-        if (!isMountedRef.current || !isCurrentJob(payload.job_id)) return;
-        setReport(payload.report);
-        setIsStage1Preview(false);
+      if (ev.kind === "complete") {
+        isRunningRef.current = false;
+        setReportBundle({
+          targetKey,
+          report: ev.payload.report,
+          isStage1Preview: false,
+        });
         setIsRunning(false);
-        setSimError(null);
+        setSimErrorBundle(null);
         setLocalProgress(null);
         onSimProgressChangeRef.current?.(null);
-      });
-      if (!active) {
-        unComplete();
-        return;
+        return "terminal";
       }
-      unlisteners.push(unComplete);
+      isRunningRef.current = false;
+      setIsRunning(false);
+      setSimErrorBundle({ targetKey, message: ev.payload.message });
+      setLocalProgress(null);
+      onSimProgressChangeRef.current?.(null);
+      return "terminal";
+    },
+    [],
+  );
 
-      const unError = await onSimError((payload) => {
-        if (!isMountedRef.current || !isCurrentJob(payload.job_id)) return;
-        setIsRunning(false);
-        setSimError(payload.message);
-        setLocalProgress(null);
-        onSimProgressChangeRef.current?.(null);
-      });
-      if (!active) {
-        unError();
+  // Subscribe to all 4 streaming simulation events concurrently before launching any job,
+  // buffering fast events that arrive while startChainSim(req) is still awaiting its job_id.
+  useEffect(() => {
+    isMountedRef.current = true;
+    let active = true;
+    let unlisteners: Array<() => void> = [];
+
+    const handleIncoming = (ev: BufferedSimEvent) => {
+      if (!isMountedRef.current) return;
+      const jobId = ev.payload.job_id;
+      const activeId = activeJobIdRef.current;
+      if (activeId !== null) {
+        if (jobId !== activeId) return;
+        applySimEvent(ev, activeLaunchTargetKeyRef.current);
         return;
       }
-      unlisteners.push(unError);
+      if (pendingLaunchRef.current && jobId > maxRetiredJobIdRef.current) {
+        let bucket = eventBufferRef.current.get(jobId);
+        if (!bucket) {
+          bucket = [];
+          eventBufferRef.current.set(jobId, bucket);
+        }
+        bucket.push(ev);
+      }
+    };
+
+    const bind = async () => {
+      const bound = await Promise.all([
+        onSimStage1((payload) => handleIncoming({ kind: "stage1", payload })),
+        onSimProgress((payload) => handleIncoming({ kind: "progress", payload })),
+        onSimComplete((payload) => handleIncoming({ kind: "complete", payload })),
+        onSimError((payload) => handleIncoming({ kind: "error", payload })),
+      ]);
+      if (!active) {
+        for (const unlisten of bound) unlisten();
+        return;
+      }
+      unlisteners = bound;
+      setListenersReady(true);
     };
 
     void bind();
 
     return () => {
       active = false;
+      const wasRunning = isRunningRef.current;
       isMountedRef.current = false;
+      isRunningRef.current = false;
+      pendingLaunchRef.current = false;
+      if (activeJobIdRef.current !== null) {
+        maxRetiredJobIdRef.current = Math.max(
+          maxRetiredJobIdRef.current,
+          activeJobIdRef.current,
+        );
+      }
       activeJobIdRef.current = null;
+      eventBufferRef.current.clear();
       launchSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
       for (const unlisten of unlisteners) {
         unlisten();
       }
+      if (wasRunning) {
+        onSimProgressChangeRef.current?.(null);
+        onSimCancelledRef.current?.();
+        void cancelSim("chain").catch(() => {});
+      }
     };
-  }, []);
+  }, [applySimEvent]);
 
   const chainRequest = useMemo<ChainRequest | null>(() => {
     if (!selectedTarget) return null;
@@ -274,49 +350,105 @@ export function CalculatorView({
     trialDepth,
   ]);
 
-  const launchChainSim = useCallback(async (req: ChainRequest) => {
-    const seq = ++launchSeqRef.current;
-    // Invalidate previous job ID immediately so stale events from superseded jobs are rejected
-    activeJobIdRef.current = null;
-    setIsRunning(true);
-    setSimError(null);
-    setLocalProgress(null);
-    onSimProgressChangeRef.current?.(null);
-    try {
-      const started = await startChainSim(req);
-      if (!isMountedRef.current || seq !== launchSeqRef.current) return;
-      activeJobIdRef.current = started.job_id;
-      onSimProgressChangeRef.current?.({
-        channel: "chain",
-        jobId: started.job_id,
-        trialsCompleted: 0,
-        trialsTotal: req.stage2_trials ?? 2000,
-        fraction: 0,
-        label: "Chain Sim",
-      });
-    } catch (err) {
-      if (!isMountedRef.current || seq !== launchSeqRef.current) return;
-      setIsRunning(false);
+  const launchChainSim = useCallback(
+    async (req: ChainRequest) => {
+      const seq = ++launchSeqRef.current;
+      const reqTargetKey = chainTargetKey(req.target);
+      // Retire previous active job ID and buffer events for the incoming job while awaiting IPC
+      if (activeJobIdRef.current !== null) {
+        maxRetiredJobIdRef.current = Math.max(
+          maxRetiredJobIdRef.current,
+          activeJobIdRef.current,
+        );
+      }
+      activeJobIdRef.current = null;
+      activeLaunchTargetKeyRef.current = reqTargetKey;
+      pendingLaunchRef.current = true;
+      eventBufferRef.current.clear();
+      isRunningRef.current = true;
+      setIsRunning(true);
+      setSimErrorBundle(null);
       setLocalProgress(null);
       onSimProgressChangeRef.current?.(null);
-      setSimError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
+      try {
+        const started = await startChainSim(req);
+        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        pendingLaunchRef.current = false;
+        activeJobIdRef.current = started.job_id;
 
-  // Automatically simulate whenever chainRequest changes
+        const buffered = eventBufferRef.current.get(started.job_id) ?? [];
+        eventBufferRef.current.clear();
+
+        let reachedTerminal = false;
+        let sawProgress = false;
+        for (const ev of buffered) {
+          const outcome = applySimEvent(ev, reqTargetKey);
+          if (outcome === "terminal") reachedTerminal = true;
+          if (outcome === "progress") sawProgress = true;
+        }
+
+        if (!reachedTerminal && !sawProgress) {
+          onSimProgressChangeRef.current?.({
+            channel: "chain",
+            jobId: started.job_id,
+            trialsCompleted: 0,
+            trialsTotal: req.stage2_trials ?? 2000,
+            fraction: 0,
+            label: "Chain Sim",
+          });
+        }
+      } catch (err) {
+        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        pendingLaunchRef.current = false;
+        eventBufferRef.current.clear();
+        isRunningRef.current = false;
+        setIsRunning(false);
+        setLocalProgress(null);
+        onSimProgressChangeRef.current?.(null);
+        setSimErrorBundle({
+          targetKey: reqTargetKey,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [applySimEvent],
+  );
+
+  // Automatically simulate once Tauri listeners are bound and whenever chainRequest changes
   useEffect(() => {
-    if (!chainRequest) return;
+    if (!listenersReady || !chainRequest) return;
     void launchChainSim(chainRequest);
-  }, [chainRequest, launchChainSim]);
+  }, [listenersReady, chainRequest, launchChainSim]);
 
-  const handleCancelActiveSim = useCallback(() => {
+  const stopLocalSimState = useCallback(() => {
     launchSeqRef.current += 1;
+    pendingLaunchRef.current = false;
+    eventBufferRef.current.clear();
+    if (activeJobIdRef.current !== null) {
+      maxRetiredJobIdRef.current = Math.max(
+        maxRetiredJobIdRef.current,
+        activeJobIdRef.current,
+      );
+    }
     activeJobIdRef.current = null;
+    isRunningRef.current = false;
     setIsRunning(false);
     setLocalProgress(null);
     onSimProgressChangeRef.current?.(null);
-    void cancelSim("chain").catch(() => {});
   }, []);
+
+  // Respond immediately when GlobalHeader's Cancel button is clicked
+  useEffect(() => {
+    if (cancelGeneration === prevCancelGenRef.current) return;
+    prevCancelGenRef.current = cancelGeneration;
+    stopLocalSimState();
+  }, [cancelGeneration, stopLocalSimState]);
+
+  const handleCancelActiveSim = useCallback(() => {
+    stopLocalSimState();
+    onSimCancelledRef.current?.();
+    void cancelSim("chain").catch(() => {});
+  }, [stopLocalSimState]);
 
   const updateNodeOverride = useCallback(
     (pathKey: string, updater: (prev: ChainNodeOverride) => ChainNodeOverride) => {
@@ -388,7 +520,7 @@ export function CalculatorView({
   );
 
   const handleToggleKeepByproduct = useCallback(
-    (node: NodeReport, byproductItemIds: string[], keep: boolean) => {
+    (_node: NodeReport, byproductItemIds: string[], keep: boolean) => {
       setOverrideBundle((prev) => {
         const baseOverrides =
           prev.targetKey === currentTargetKey ? prev.nodeOverrides : {};
@@ -399,16 +531,9 @@ export function CalculatorView({
           if (keep) baseKeep.add(bid);
           else baseKeep.delete(bid);
         }
-        const existing = baseOverrides[node.node_path_key] ?? {};
         return {
           targetKey: currentTargetKey,
-          nodeOverrides: {
-            ...baseOverrides,
-            [node.node_path_key]: {
-              ...existing,
-              keep_byproduct: keep,
-            },
-          },
+          nodeOverrides: baseOverrides,
           keepByproducts: Array.from(baseKeep),
         };
       });
@@ -419,9 +544,12 @@ export function CalculatorView({
   const handleAutoEquipNode = useCallback(
     async (node: NodeReport) => {
       if (!chainRequest) return;
+      const target = sourceKindToAutoEquipTarget(node, catalog);
+      if (!target) return;
       const seq = ++autoEquipSeqRef.current;
+      const reqTargetKey = chainTargetKey(chainRequest.target);
       setAutoEquippingPathKey(node.node_path_key);
-      setSimError(null);
+      setSimErrorBundle(null);
       try {
         const isCombat = sourceKindToCombatTarget(node.source_kind, catalog) !== null;
         let goal: AutoEquipGoal = "MaxXpPerHr";
@@ -432,7 +560,6 @@ export function CalculatorView({
         } else if (objective === "FastestTime") {
           goal = "FastestActionSpeed";
         }
-        const target = sourceKindToAutoEquipTarget(node, chainRequest, catalog);
         const result = await runAutoEquip({
           profile,
           target,
@@ -449,7 +576,10 @@ export function CalculatorView({
       } catch (err) {
         if (!isMountedRef.current || seq !== autoEquipSeqRef.current) return;
         setAutoEquippingPathKey(null);
-        setSimError(err instanceof Error ? err.message : String(err));
+        setSimErrorBundle({
+          targetKey: reqTargetKey,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
     },
     [chainRequest, catalog, objective, profile, updateNodeOverride],
@@ -568,7 +698,7 @@ export function CalculatorView({
         objective={objective}
         onChangeObjective={setObjective}
         onRunNow={() => {
-          if (chainRequest) void launchChainSim(chainRequest);
+          if (listenersReady && chainRequest) void launchChainSim(chainRequest);
         }}
         isRunning={isRunning}
       />
@@ -611,7 +741,7 @@ export function CalculatorView({
           <button
             type="button"
             aria-label="Dismiss simulation error"
-            onClick={() => setSimError(null)}
+            onClick={() => setSimErrorBundle(null)}
             className="rounded p-0.5 hover:bg-rose-500/20"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />

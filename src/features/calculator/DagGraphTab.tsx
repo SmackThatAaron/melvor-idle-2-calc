@@ -270,6 +270,7 @@ export function DagGraphTab({
           </div>
 
           <SourceDropdown
+            key={selectedNode.node_path_key}
             node={selectedNode}
             chainRequest={chainRequest}
             catalog={catalog}

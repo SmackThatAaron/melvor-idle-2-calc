@@ -1,8 +1,9 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { App } from "../../../App";
 import type {
   AfkScheduleReport,
   AlternativePreview,
@@ -15,13 +16,16 @@ import type {
   DistributionSummary,
   NodeReport,
   PlayerProfile,
+  SimProgressState,
   SyncStatusDto,
 } from "../../../lib/types";
 import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
 import { CalculatorView } from "../CalculatorView";
+import { sourceKindToAutoEquipTarget } from "../SupplyTreeTable";
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
+const mockDialogOpen = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
@@ -29,6 +33,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (...args: unknown[]) => mockListen(...args),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => mockDialogOpen(...args),
 }));
 
 type EventHandler = (event: { payload: unknown }) => void;
@@ -1687,5 +1695,652 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(onOpenCombatLab).toHaveBeenCalledWith({
       EnemyInArea: { enemy_id: "MelvorBase:CopperGolem", area_id: "MelvorBase:Cavern" },
     });
+  });
+
+  it("Finding #1: gates startChainSim on listener binding, replays fast sim:complete arriving before startChainSim resolves, and rejects stale older jobs", async () => {
+    const user = userEvent.setup();
+    const pendingListeners: Array<() => void> = [];
+
+    mockListen.mockImplementation((eventName: string, handler: EventHandler) => {
+      return new Promise<() => void>((resolve) => {
+        pendingListeners.push(() => {
+          let set = eventListeners.get(eventName);
+          if (!set) {
+            set = new Set();
+            eventListeners.set(eventName, set);
+          }
+          set.add(handler);
+          resolve(() => {
+            set?.delete(handler);
+          });
+        });
+      });
+    });
+
+    let resolveJob2Start: ((val: { job_id: number }) => void) | null = null;
+    let callCount = 0;
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "start_chain_sim") {
+        callCount += 1;
+        if (callCount === 1) {
+          return Promise.resolve({ job_id: 1 });
+        }
+        return new Promise<{ job_id: number }>((resolve) => {
+          resolveJob2Start = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const progressUpdates: Array<SimProgressState | null> = [];
+    const catalog = buildMockCatalog();
+    const syncStatus = buildMockSyncStatus(catalog);
+    const profile = buildMockProfile(catalog);
+
+    render(
+      <CalculatorView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={syncStatus}
+        denominator="ActiveTime"
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Item: { item_id: "MelvorBase:BronzeBar" } }}
+        onSelectTarget={() => {}}
+        onChangeProfile={() => {}}
+        onSaveProfile={async () => {}}
+        onOpenAfkSchedule={() => {}}
+        onOpenCombatLab={() => {}}
+        onSimProgressChange={(p) => progressUpdates.push(p)}
+      />,
+    );
+
+    // Before all 4 Tauri listeners resolve, start_chain_sim MUST NOT have been invoked yet
+    expect(pendingListeners.length).toBe(4);
+    expect(mockInvoke).not.toHaveBeenCalledWith("start_chain_sim", expect.anything());
+
+    // Resolve all 4 listeners concurrently
+    await act(async () => {
+      for (const finish of pendingListeners) finish();
+    });
+
+    await waitFor(() => {
+      expect(callCount).toBe(1);
+    });
+
+    // Launch Job 2 (whose start_chain_sim IPC promise stays pending)
+    await user.click(screen.getByRole("button", { name: /Max From Stock/i }));
+    await waitFor(() => {
+      expect(callCount).toBe(2);
+      expect(resolveJob2Start).not.toBeNull();
+    });
+
+    // Emit stale Job 1 completion AND fast Job 2 completion BEFORE start_chain_sim resolves!
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({ trueNetGpPerHr: 11100 }),
+      });
+      emitTauriEvent("sim:stage1", {
+        job_id: 2,
+        trials_completed: 150,
+        report: buildMockReport({ trueNetGpPerHr: 66600 }),
+      });
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: buildMockReport({ trueNetGpPerHr: 88800 }),
+      });
+    });
+
+    // Resolve Job 2's start_chain_sim IPC response
+    await act(async () => {
+      resolveJob2Start?.({ job_id: 2 });
+    });
+
+    // Fast Job 2 completed cleanly, UI is NOT stuck in Simulating..., stale Job 1 discarded
+    expect(await screen.findByText(/88\.8K GP\/hr/i)).toBeInTheDocument();
+    expect(screen.queryByText(/11\.1K GP\/hr/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Simulate$/i })).toBeEnabled();
+    // Must not have emitted a stale fraction: 0 progress AFTER replaying sim:complete
+    expect(progressUpdates[progressUpdates.length - 1]).toBeNull();
+  });
+
+  it("Finding #2: GlobalHeader Cancel stops CalculatorView, ignores late cancelled-job events, and tab-switch unmount clears header progress", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const syncStatus = buildMockSyncStatus(catalog);
+    const profile = buildMockProfile(catalog);
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return syncStatus;
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: profile.id,
+            name: profile.name,
+            schema_version: 1,
+            total_level: 105,
+            is_demo: false,
+            updated_at_epoch_ms: Date.now(),
+          },
+        ];
+      }
+      if (cmd === "load_profile") return profile;
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      if (cmd === "cancel_sim") return { channel: "all", new_generation: 1 };
+      return null;
+    });
+
+    render(<App />);
+
+    // Navigate to Calculator tab and pick a quick-start target to start Job 1
+    await user.click(await screen.findByRole("tab", { name: /^Calculator$/i }));
+    await user.click(await screen.findByRole("button", { name: /Smelt Bronze Bar/i }));
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    // Header cancel button appears because CalculatorView started Job 1
+    const headerCancel = await screen.findByRole("button", {
+      name: /Cancel active simulation/i,
+    });
+    expect(screen.getByRole("button", { name: /Simulating…/i })).toBeDisabled();
+
+    // Click GlobalHeader Cancel
+    await user.click(headerCancel);
+
+    // CalculatorView immediately exits Simulating... and header progress clears
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Simulate$/i })).toBeEnabled();
+    });
+    expect(
+      screen.queryByRole("button", { name: /Cancel active simulation/i }),
+    ).not.toBeInTheDocument();
+
+    // Late queued events from cancelled Job 1 MUST NOT resurrect header spinner or show error
+    act(() => {
+      emitTauriEvent("sim:progress", {
+        job_id: 1,
+        trials_completed: 500,
+        trials_total: 2000,
+        fraction: 0.25,
+      });
+      emitTauriEvent("sim:error", {
+        job_id: 1,
+        message: "Cancelled job 1 late error",
+      });
+    });
+    expect(
+      screen.queryByRole("button", { name: /Cancel active simulation/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Cancelled job 1 late error/i)).not.toBeInTheDocument();
+
+    // Start Job 2, verify header shows progress, then switch tabs away mid-simulation
+    await user.click(screen.getByRole("button", { name: /^Simulate$/i }));
+    await waitFor(() => {
+      expect(nextJobId).toBe(3);
+    });
+    expect(
+      await screen.findByRole("button", { name: /Cancel active simulation/i }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: /Profile & Loadouts/i }));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "chain" });
+    });
+    expect(
+      screen.queryByRole("button", { name: /Cancel active simulation/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("Finding #3: SourceDropdown clears stale alternatives across DagGraphTab node switches and chainRequest updates", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    let previewCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      if (cmd === "preview_alternatives") {
+        previewCalls += 1;
+        const path = args.node_path as string[];
+        if (path.length === 1) {
+          return [
+            {
+              ...buildMockAlternatives()[0],
+              source_id: "root:altA",
+              label: "Root Exclusive Smelter Alt",
+              is_current_selection: false,
+            },
+          ];
+        }
+        return buildMockAlternatives();
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport(),
+      });
+    });
+
+    // Switch to DAG Graph tab (root node "Bronze Bar" is initially selected)
+    await user.click(await screen.findByRole("tab", { name: /DAG Graph/i }));
+    const dagPanel = await screen.findByTestId("dag-graph-panel");
+
+    // Open SourceDropdown on Node A (Bronze Bar)
+    await user.click(within(dagPanel).getByRole("button", { name: /Smelt Bronze Bar/i }));
+    expect(await within(dagPanel).findByText("Root Exclusive Smelter Alt")).toBeInTheDocument();
+
+    // Click Node B (Copper Ore) inside the DAG canvas — dropdown remounts closed with no Node A leak
+    const copperDagCard = within(dagPanel).getByText("Copper Ore");
+    fireEvent.click(copperDagCard);
+
+    expect(within(dagPanel).queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
+
+    // Open SourceDropdown on Node B (Copper Ore) — fetches Node B's alternatives cleanly
+    await user.click(within(dagPanel).getByRole("button", { name: /Mine Copper Ore/i }));
+    expect(await within(dagPanel).findByText("Kill Copper Golem")).toBeInTheDocument();
+    expect(within(dagPanel).queryByText("Root Exclusive Smelter Alt")).not.toBeInTheDocument();
+
+    // Updating chainRequest (switching calculation mode) clears and closes SourceDropdown
+    await user.click(screen.getByRole("button", { name: /Max From Stock/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("source-dropdown-panel-MelvorBase:BronzeBar/MelvorBase:CopperOre"),
+      ).not.toBeInTheDocument();
+    });
+    expect(previewCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("Finding #4: shared byproduct Keep/Sell stays strictly synced with ChainRequest.keep_byproducts across two nodes", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    const chainRequests: ChainRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        chainRequests.push(args.req as ChainRequest);
+        return { job_id: nextJobId++ };
+      }
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBe(1);
+    });
+
+    const baseReport = buildMockReport();
+    const tinNode: NodeReport = {
+      ...baseReport.root.children[0],
+      node_path: ["MelvorBase:BronzeBar", "MelvorBase:TinOre"],
+      node_path_key: "MelvorBase:BronzeBar/MelvorBase:TinOre",
+      item_id: "MelvorBase:TinOre",
+      display_name: "Tin Ore",
+      source_id: "gather:MelvorBase:Mining:MelvorBase:TinVein",
+      source_label: "Mine Tin Ore",
+      byproducts_produced: { "MelvorBase:Ruby": 9 },
+      consumables: [],
+      shared_stock_items: [],
+    };
+    const twoNodeReport: ChainSimulationReport = {
+      ...baseReport,
+      root: {
+        ...baseReport.root,
+        children: [baseReport.root.children[0], tinNode],
+      },
+    };
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: twoNodeReport,
+      });
+    });
+
+    const copperRow = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    const tinRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:TinOre");
+
+    // Initially both show Sell
+    expect(within(copperRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
+    expect(within(tinRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
+
+    // Toggle Copper Ore to Keep -> Tin Ore ALSO shows Keep immediately & keep_byproducts has Ruby
+    await user.click(within(copperRow).getByRole("button", { name: /Byproducts: Sell/i }));
+    expect(within(copperRow).getByRole("button", { name: /Byproducts: Keep/i })).toBeInTheDocument();
+    expect(within(tinRow).getByRole("button", { name: /Byproducts: Keep/i })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBe(2);
+    });
+    expect(chainRequests[1].keep_byproducts).toEqual(["MelvorBase:Ruby"]);
+    expect(
+      chainRequests[1].node_overrides?.["MelvorBase:BronzeBar/MelvorBase:CopperOre"]
+        ?.keep_byproduct,
+    ).toBeUndefined();
+
+    // Toggle Tin Ore back to Sell -> BOTH Copper Ore and Tin Ore immediately revert to Sell
+    await user.click(within(tinRow).getByRole("button", { name: /Byproducts: Keep/i }));
+    expect(within(copperRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
+    expect(within(tinRow).getByRole("button", { name: /Byproducts: Sell/i })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(chainRequests.length).toBe(3);
+    });
+    expect(chainRequests[2].keep_byproducts).toEqual([]);
+  });
+
+  it("Finding #5: AfkTimelineTab invalidates in-flight optimizeAfkSchedule when report.afk_schedule_report arrives", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+    let resolveStaleOptimize: ((val: AfkScheduleReport) => void) | null = null;
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "start_chain_sim") return Promise.resolve({ job_id: nextJobId++ });
+      if (cmd === "optimize_afk_schedule") {
+        return new Promise<AfkScheduleReport>((resolve) => {
+          resolveStaleOptimize = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    // Complete Job 1 WITHOUT afk_schedule_report
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({ includeAfk: false }),
+      });
+    });
+
+    // Switch to AFK Timeline tab -> launches in-flight optimize_afk_schedule
+    await user.click(await screen.findByRole("tab", { name: /AFK Timeline/i }));
+    await waitFor(() => {
+      expect(resolveStaleOptimize).not.toBeNull();
+    });
+
+    // Switch mode to AFK Schedule -> Job 2 completes WITH fresh report.afk_schedule_report (124.0K XP/day)
+    await user.click(screen.getByRole("button", { name: /^AFK Schedule$/i }));
+    await waitFor(() => {
+      expect(nextJobId).toBe(3);
+    });
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: buildMockReport({ includeAfk: true }),
+      });
+    });
+
+    const panel = await screen.findByTestId("afk-timeline-panel");
+    expect(within(panel).getByText(/124\.0K XP\/day/i)).toBeInTheDocument();
+
+    // Now resolve the stale earlier optimize_afk_schedule with 11.1K XP/day -> MUST be discarded!
+    const staleAfk: AfkScheduleReport = {
+      ...buildMockAfkScheduleReport(),
+      true_xp_per_day: 11100,
+    };
+    await act(async () => {
+      resolveStaleOptimize?.(staleAfk);
+    });
+
+    expect(within(panel).getByText(/124\.0K XP\/day/i)).toBeInTheDocument();
+    expect(within(panel).queryByText(/11\.1K XP\/day/i)).not.toBeInTheDocument();
+  });
+
+  it("Finding #6: sourceKindToAutoEquipTarget returns null for non-loadout sources, handles Astrology events & RewardMode, and hides Auto-Equip on non-loadout rows", async () => {
+    const catalog = buildMockCatalog();
+    catalog.astrology_constellations.push({
+      id: "MelvorBase:AriesConstellation",
+      display_name: "Aries",
+      icon_url: null,
+      minor_nodes: [],
+      major_nodes: [],
+      minor_node_unlock_knowledge: [],
+      requirements: [],
+    });
+
+    const sampleNode = buildMockReport().root.children[0];
+
+    // Non-loadout sources MUST return null
+    expect(
+      sourceKindToAutoEquipTarget({ ...sampleNode, source_kind: "UseBankStock" }, catalog),
+    ).toBeNull();
+    expect(
+      sourceKindToAutoEquipTarget(
+        { ...sampleNode, source_kind: { ShopPurchase: { purchase_id: "MelvorBase:BuyCopper" } } },
+        catalog,
+      ),
+    ).toBeNull();
+    expect(
+      sourceKindToAutoEquipTarget(
+        { ...sampleNode, source_kind: { Openable: { container_item_id: "MelvorBase:Chest" } } },
+        catalog,
+      ),
+    ).toBeNull();
+    expect(
+      sourceKindToAutoEquipTarget(
+        { ...sampleNode, source_kind: { BuryItem: { item_id: "MelvorBase:Bones" } } },
+        catalog,
+      ),
+    ).toBeNull();
+    expect(
+      sourceKindToAutoEquipTarget(
+        {
+          ...sampleNode,
+          source_kind: {
+            Recipe: { skill_id: "MelvorBase:ItemUpgrade", recipe_id: "MelvorBase:Upgrade1" },
+          },
+        },
+        catalog,
+      ),
+    ).toBeNull();
+
+    // Astrology valid constellation vs event ID
+    expect(
+      sourceKindToAutoEquipTarget(
+        {
+          ...sampleNode,
+          source_kind: {
+            Gathering: {
+              skill_id: "MelvorBase:Astrology",
+              recipe_id: "MelvorBase:AriesConstellation",
+            },
+          },
+        },
+        catalog,
+      ),
+    ).toEqual({
+      SkillAction: { Astrology: { constellation_id: "MelvorBase:AriesConstellation" } },
+    });
+    expect(
+      sourceKindToAutoEquipTarget(
+        {
+          ...sampleNode,
+          source_kind: {
+            Gathering: {
+              skill_id: "MelvorBase:Astrology",
+              recipe_id: "MelvorBase:UnmappedAstroEvent",
+            },
+          },
+        },
+        catalog,
+      ),
+    ).toBeNull();
+
+    // RewardMode resolves to Artisan with alternative_reward_mode_id
+    expect(
+      sourceKindToAutoEquipTarget(
+        {
+          ...sampleNode,
+          source_kind: {
+            RewardMode: {
+              skill_id: "MelvorBase:Smithing",
+              reward_mode_id: "MelvorBase:MasterworkMode",
+            },
+          },
+        },
+        catalog,
+      ),
+    ).toEqual({
+      SkillAction: {
+        Artisan: {
+          skill_id: "MelvorBase:Smithing",
+          recipe_id: "MelvorBase:BronzeBarRecipe",
+          alternative_reward_mode_id: "MelvorBase:MasterworkMode",
+        },
+      },
+    });
+
+    // UI verification: UseBankStock & ShopPurchase rows hide Auto-Equip while Mining shows it
+    let nextJobId = 1;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      return null;
+    });
+
+    renderCalculator();
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    const baseReport = buildMockReport();
+    const bankNode: NodeReport = {
+      ...baseReport.root.children[0],
+      node_path: ["MelvorBase:BronzeBar", "MelvorBase:TinOre"],
+      node_path_key: "MelvorBase:BronzeBar/MelvorBase:TinOre",
+      item_id: "MelvorBase:TinOre",
+      display_name: "Tin Ore",
+      source_id: "bank:MelvorBase:TinOre",
+      source_kind: "UseBankStock",
+      source_label: "Use Bank Stock",
+      consumables: [],
+    };
+    const shopNode: NodeReport = {
+      ...baseReport.root.children[0],
+      node_path: ["MelvorBase:BronzeBar", "MelvorBase:Ruby"],
+      node_path_key: "MelvorBase:BronzeBar/MelvorBase:Ruby",
+      item_id: "MelvorBase:Ruby",
+      display_name: "Ruby",
+      source_id: "shop:MelvorBase:RubyShop",
+      source_kind: { ShopPurchase: { purchase_id: "MelvorBase:RubyShop" } },
+      source_label: "Buy Ruby",
+      consumables: [],
+    };
+
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: {
+          ...baseReport,
+          root: {
+            ...baseReport.root,
+            children: [baseReport.root.children[0], bankNode, shopNode],
+          },
+        },
+      });
+    });
+
+    const miningRow = await screen.findByTestId(
+      "tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre",
+    );
+    const bankRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:TinOre");
+    const shopRow = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:Ruby");
+
+    expect(within(miningRow).getByRole("button", { name: /Auto-Equip/i })).toBeInTheDocument();
+    expect(within(bankRow).queryByRole("button", { name: /Auto-Equip/i })).not.toBeInTheDocument();
+    expect(within(shopRow).queryByRole("button", { name: /Auto-Equip/i })).not.toBeInTheDocument();
+  });
+
+  it("Finding #7: target switch immediately clears stale Target A report and error before Target B finishes", async () => {
+    const user = userEvent.setup();
+    let nextJobId = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") return { job_id: nextJobId++ };
+      return null;
+    });
+
+    renderCalculator();
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(2);
+    });
+
+    // Complete Target A (Bronze Bar) with distinctive 42.0K GP/hr
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 1,
+        trials_completed: 2000,
+        report: buildMockReport({ trueNetGpPerHr: 42000 }),
+      });
+    });
+
+    expect(await screen.findByText(/42\.0K GP\/hr/i)).toBeInTheDocument();
+    expect(screen.getByTestId("tree-row-MelvorBase:BronzeBar")).toBeInTheDocument();
+
+    // Switch target to Target B (Mine Copper Ore) while Job 2 has NOT completed yet
+    const searchInput = screen.getByRole("combobox", { name: /Search target/i });
+    await user.click(searchInput);
+    await user.type(searchInput, "Mine Copper Ore");
+    await user.click(screen.getByRole("option", { name: /Mine Copper Ore/i }));
+
+    await waitFor(() => {
+      expect(nextJobId).toBe(3);
+    });
+
+    // Target A's KPIs & tree rows MUST NOT remain rendered alongside Target B's chainRequest
+    expect(screen.queryByText(/42\.0K GP\/hr/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("tree-row-MelvorBase:BronzeBar")).not.toBeInTheDocument();
+
+    // Once Target B completes, Target B's report renders cleanly
+    const targetBReport: ChainSimulationReport = {
+      ...buildMockReport({ trueNetGpPerHr: 91500 }),
+      target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperVein" } } },
+      root: {
+        ...buildMockReport().root.children[0],
+        node_path: ["MelvorBase:CopperOre"],
+        node_path_key: "MelvorBase:CopperOre",
+      },
+    };
+    act(() => {
+      emitTauriEvent("sim:complete", {
+        job_id: 2,
+        trials_completed: 2000,
+        report: targetBReport,
+      });
+    });
+
+    expect(await screen.findByText(/91\.5K GP\/hr/i)).toBeInTheDocument();
+    expect(screen.getByTestId("tree-row-MelvorBase:CopperOre")).toBeInTheDocument();
   });
 });

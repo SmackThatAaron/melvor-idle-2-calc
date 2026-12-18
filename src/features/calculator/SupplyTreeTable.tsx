@@ -106,80 +106,119 @@ export function sourceKindToCombatTarget(
 
 export function sourceKindToAutoEquipTarget(
   node: NodeReport,
-  chainRequest: ChainRequest,
   catalog: CatalogIndexDto | null,
-): AutoEquipTarget {
+): AutoEquipTarget | null {
   const kind = node.source_kind;
   const combatTarget = sourceKindToCombatTarget(kind, catalog);
   if (combatTarget) {
     return { Combat: combatTarget };
   }
-  if (typeof kind === "object") {
-    if ("Gathering" in kind) {
-      const { skill_id, recipe_id } = kind.Gathering;
-      if (skill_id === "MelvorBase:Woodcutting") {
-        return { SkillAction: { Woodcutting: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Mining") {
-        return { SkillAction: { Mining: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Fishing") {
-        return {
-          SkillAction: { Fishing: { recipe_id, priority_product_id: node.item_id } },
-        };
-      }
-      if (skill_id === "MelvorBase:Hunting") {
-        return { SkillAction: { Hunting: { animal_id: recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Thieving") {
-        return { SkillAction: { Thieving: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Astrology") {
+  if (typeof kind !== "object") {
+    return null;
+  }
+  if ("Gathering" in kind) {
+    const { skill_id, recipe_id } = kind.Gathering;
+    if (skill_id === "MelvorBase:Woodcutting") {
+      return { SkillAction: { Woodcutting: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Mining") {
+      return { SkillAction: { Mining: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Fishing") {
+      return {
+        SkillAction: { Fishing: { recipe_id, priority_product_id: node.item_id } },
+      };
+    }
+    if (skill_id === "MelvorBase:Hunting") {
+      return { SkillAction: { Hunting: { animal_id: recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Thieving") {
+      return { SkillAction: { Thieving: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Astrology") {
+      if (catalog?.astrology_constellations.some((c) => c.id === recipe_id)) {
         return { SkillAction: { Astrology: { constellation_id: recipe_id } } };
       }
+      const matchingRecipe = catalog?.recipes.find(
+        (r) =>
+          r.skill_id === "MelvorBase:Astrology" &&
+          (r.id === recipe_id || r.product_item_ids.includes(node.item_id)),
+      );
+      if (
+        matchingRecipe &&
+        "SkillAction" in matchingRecipe.target &&
+        "Astrology" in matchingRecipe.target.SkillAction
+      ) {
+        return { SkillAction: matchingRecipe.target.SkillAction };
+      }
+      return null;
     }
-    if ("Recipe" in kind) {
-      const { skill_id, recipe_id } = kind.Recipe;
-      if (skill_id === "MelvorBase:Cooking") {
-        return { SkillAction: { Cooking: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Herblore") {
-        return { SkillAction: { Herblore: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Firemaking") {
-        return { SkillAction: { Firemaking: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Farming") {
-        return { Passive: { GrainMill: { recipe_id } } };
-      }
+    return null;
+  }
+  if ("Recipe" in kind) {
+    const { skill_id, recipe_id } = kind.Recipe;
+    if (skill_id === "MelvorBase:Cooking") {
+      return { SkillAction: { Cooking: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Herblore") {
+      return { SkillAction: { Herblore: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Firemaking") {
+      return { SkillAction: { Firemaking: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Farming") {
+      return { Passive: { GrainMill: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:ItemUpgrade") {
+      return null;
+    }
+    return {
+      SkillAction: {
+        Artisan: { skill_id, recipe_id, alternative_reward_mode_id: null },
+      },
+    };
+  }
+  if ("Passive" in kind) {
+    const { skill_id, recipe_id } = kind.Passive;
+    if (skill_id === "MelvorBase:Farming") {
+      return { Passive: { Farming: { recipe_id } } };
+    }
+    if (skill_id === "MelvorBase:Ranching") {
+      return { Passive: { Ranching: { animal_id: recipe_id, target_item_id: node.item_id } } };
+    }
+    return null;
+  }
+  if ("AgilityReward" in kind) {
+    const course = catalog?.agility_courses.find((c) => c.id === kind.AgilityReward.course_id);
+    const pathId = kind.AgilityReward.path_id ?? course?.paths[0]?.id;
+    if (pathId) {
       return {
         SkillAction: {
-          Artisan: { skill_id, recipe_id, alternative_reward_mode_id: null },
+          Agility: { course_id: kind.AgilityReward.course_id, path_id: pathId },
         },
       };
     }
-    if ("Passive" in kind) {
-      const { skill_id, recipe_id } = kind.Passive;
-      if (skill_id === "MelvorBase:Farming") {
-        return { Passive: { Farming: { recipe_id } } };
-      }
-      if (skill_id === "MelvorBase:Ranching") {
-        return { Passive: { Ranching: { animal_id: recipe_id, target_item_id: node.item_id } } };
-      }
-    }
-    if ("AgilityReward" in kind) {
-      const course = catalog?.agility_courses.find((c) => c.id === kind.AgilityReward.course_id);
-      const pathId = kind.AgilityReward.path_id ?? course?.paths[0]?.id;
-      if (pathId) {
-        return {
-          SkillAction: {
-            Agility: { course_id: kind.AgilityReward.course_id, path_id: pathId },
-          },
-        };
-      }
-    }
+    return null;
   }
-  return { Chain: chainRequest };
+  if ("RewardMode" in kind) {
+    const { skill_id, reward_mode_id } = kind.RewardMode;
+    const artisanRec = catalog?.recipes.find(
+      (r) => r.skill_id === skill_id && r.kind === "artisan",
+    );
+    if (artisanRec) {
+      return {
+        SkillAction: {
+          Artisan: {
+            skill_id,
+            recipe_id: artisanRec.id,
+            alternative_reward_mode_id: reward_mode_id,
+          },
+        },
+      };
+    }
+    return null;
+  }
+  return null;
 }
 
 interface FlatTreeRow {
@@ -347,14 +386,13 @@ export function SupplyTreeTable({
               const override = nodeOverrides[node.node_path_key];
               const iconUrl = resolveIconForEntity(catalog, node.item_id, node.skill_id);
               const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
+              const autoEquipTarget = sourceKindToAutoEquipTarget(node, catalog);
 
               const byproductIds = Object.keys(node.byproducts_produced).filter(
                 (id) => (node.byproducts_produced[id] ?? 0) > 0,
               );
               const keepingByproducts =
-                byproductIds.length > 0 &&
-                (override?.keep_byproduct === true ||
-                  byproductIds.every((id) => keepSet.has(id)));
+                byproductIds.length > 0 && byproductIds.every((id) => keepSet.has(id));
 
               const bankFirstDefault = report.mode !== "SteadyState" && depth > 0;
               const bankFirstActive = override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault);
@@ -579,19 +617,21 @@ export function SupplyTreeTable({
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          disabled={isAutoEquipping}
-                          onClick={() => onAutoEquipNode(node)}
-                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
-                        >
-                          {isAutoEquipping ? (
-                            <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                          ) : (
-                            <Wand2 className="h-3 w-3" aria-hidden="true" />
-                          )}
-                          Auto-Equip
-                        </button>
+                        {autoEquipTarget && (
+                          <button
+                            type="button"
+                            disabled={isAutoEquipping}
+                            onClick={() => onAutoEquipNode(node)}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+                          >
+                            {isAutoEquipping ? (
+                              <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Wand2 className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            Auto-Equip
+                          </button>
+                        )}
 
                         <button
                           type="button"

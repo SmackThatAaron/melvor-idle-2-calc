@@ -66,6 +66,7 @@ export function App() {
   const [previewLocked, setPreviewLocked] = useState(false);
   const [trialDepth, setTrialDepth] = useState<TrialDepth>(2000);
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
+  const [simCancelGeneration, setSimCancelGeneration] = useState(0);
 
   // Shared cross-tab navigation state reserved for Task 11 (Calculator) & Task 12 (Rankings/Combat Lab).
   const [selectedCalculatorTarget, setSelectedCalculatorTarget] = useState<ChainTarget | null>(
@@ -163,6 +164,7 @@ export function App() {
 
       const unDone = await onSimComplete((p) => {
         if (!isMountedRef.current || p.job_id < latestSimJobIdRef.current) return;
+        latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, p.job_id);
         setSimProgress(null);
       });
       if (!active) {
@@ -173,6 +175,7 @@ export function App() {
 
       const unErr = await onSimError((e) => {
         if (!isMountedRef.current || e.job_id < latestSimJobIdRef.current) return;
+        latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, e.job_id);
         setSimProgress(null);
         setStatusNotice({ kind: "error", text: `Simulation error: ${e.message}` });
       });
@@ -473,9 +476,14 @@ export function App() {
   );
 
   const handleCancelSim = useCallback(() => {
+    latestSimJobIdRef.current = Math.max(
+      latestSimJobIdRef.current,
+      simProgress?.jobId ?? 0,
+    ) + 1;
     setSimProgress(null);
+    setSimCancelGeneration((g) => g + 1);
     void cancelSim("all").catch(() => {});
-  }, []);
+  }, [simProgress?.jobId]);
 
   const handleNavigateCalculator = useCallback((target: ChainTarget) => {
     setSelectedCalculatorTarget(target);
@@ -583,6 +591,7 @@ export function App() {
               previewLocked={previewLocked}
               trialDepth={trialDepth}
               selectedTarget={selectedCalculatorTarget}
+              cancelGeneration={simCancelGeneration}
               onSelectTarget={setSelectedCalculatorTarget}
               onChangeProfile={handleChangeProfile}
               onSaveProfile={handleSaveProfile}
@@ -593,6 +602,13 @@ export function App() {
                   latestSimJobIdRef.current = Math.max(latestSimJobIdRef.current, prog.jobId);
                 }
                 setSimProgress(prog);
+              }}
+              onSimCancelled={() => {
+                latestSimJobIdRef.current = Math.max(
+                  latestSimJobIdRef.current,
+                  simProgress?.jobId ?? 0,
+                ) + 1;
+                setSimProgress(null);
               }}
             />
           </div>

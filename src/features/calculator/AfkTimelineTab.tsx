@@ -89,6 +89,7 @@ export function AfkTimelineTab({
   // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it
   useEffect(() => {
     if (report?.afk_schedule_report) {
+      reqSeqRef.current += 1;
       setFetchedReport(null);
       setError(null);
       setLoading(false);
