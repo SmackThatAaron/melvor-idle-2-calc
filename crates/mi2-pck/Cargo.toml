@@ -1,0 +1,19 @@
+[package]
+name = "mi2-pck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform Steam locator, Godot PCK v4 reader, GST2 .ctex decoder, and gettext .po parser for Melvor Idle 2"
+
+[dependencies]
+dirs.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

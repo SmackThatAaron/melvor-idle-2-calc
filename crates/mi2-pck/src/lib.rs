@@ -1,0 +1,262 @@
+pub mod ctex;
+pub mod pck;
+pub mod po;
+pub mod steam;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::ctex::decode_ctex_payload;
+use crate::pck::{
+    EN_GB_PO_ENTRY_PATH, GameFingerprint, MELVOR_BASE_ENTRY_PATH, PckArchive, bytes_to_lower_hex,
+};
+use crate::steam::MelvorInstall;
+
+const MANIFEST_FILE_NAME: &str = "bundle_manifest.json";
+const MELVOR_BASE_FILE_NAME: &str = "MelvorBase.json";
+const EN_GB_PO_FILE_NAME: &str = "en_GB.po";
+const ICONS_DIR_NAME: &str = "icons";
+
+#[derive(Debug, Error)]
+pub enum PckError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Melvor Idle 2 installation not found: {0}")]
+    InstallNotFound(String),
+    #[error("invalid or missing Godot PCK magic (GDPC)")]
+    InvalidMagic,
+    #[error("unsupported Godot PCK format version: {0} (expected 4)")]
+    UnsupportedFormat(u32),
+    #[error("Godot PCK archive or entry is encrypted")]
+    EncryptedArchive,
+    #[error("PCK entry not found: {0}")]
+    EntryNotFound(String),
+    #[error("corrupt PCK archive: {0}")]
+    CorruptArchive(String),
+    #[error("invalid GST2 .ctex texture: {0}")]
+    InvalidCtex(String),
+    #[error("unsupported GST2 .ctex data format: {0}")]
+    UnsupportedCtexFormat(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedBundle {
+    pub fingerprint: GameFingerprint,
+    pub melvor_base_json: PathBuf,
+    pub en_gb_po: PathBuf,
+    pub icon_manifest: HashMap<String, PathBuf>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedBundleManifest {
+    fingerprint: GameFingerprint,
+    icons: HashMap<String, String>,
+}
+
+/// Extracts `MelvorBase.json`, `Locale/en_GB.po`, and all referenced `.ctex` game icons
+/// (losslessly unwrapped to `.webp`/`.png`) from a local Melvor Idle 2 Steam install into
+/// `cache_dir`, indexed by `res://` asset path.
+///
+/// Caches by [`GameFingerprint`] so repeated calls against an unchanged binary skip extraction.
+pub fn extract_game_bundle(
+    install: &MelvorInstall,
+    cache_dir: &Path,
+) -> Result<ExtractedBundle, PckError> {
+    let archive = PckArchive::open(&install.binary_path)?;
+    let fingerprint = archive.fingerprint()?;
+
+    let melvor_base_path = cache_dir.join(MELVOR_BASE_FILE_NAME);
+    let en_gb_po_path = cache_dir.join(EN_GB_PO_FILE_NAME);
+    let icons_dir = cache_dir.join(ICONS_DIR_NAME);
+    let manifest_path = cache_dir.join(MANIFEST_FILE_NAME);
+
+    // Fast path: reuse cached bundle if fingerprint matches and expected files exist.
+    if let Some(cached) = try_load_cached_bundle(
+        &manifest_path,
+        &fingerprint,
+        &melvor_base_path,
+        &en_gb_po_path,
+        &icons_dir,
+    ) {
+        return Ok(cached);
+    }
+
+    fs::create_dir_all(&icons_dir)?;
+
+    let melvor_base_bytes = archive.read_entry(MELVOR_BASE_ENTRY_PATH)?;
+    write_atomic(&melvor_base_path, &melvor_base_bytes)?;
+
+    let en_gb_po_bytes = archive.read_entry(EN_GB_PO_ENTRY_PATH)?;
+    write_atomic(&en_gb_po_path, &en_gb_po_bytes)?;
+
+    // Gather all icon `res://` paths referenced in MelvorBase.json + C#-referenced `Assets/Icons/`.
+    let melvor_base_text = std::str::from_utf8(&melvor_base_bytes).map_err(|e| {
+        PckError::CorruptArchive(format!("MelvorBase.json is not valid UTF-8: {e}"))
+    })?;
+    let mut res_paths = collect_referenced_icon_paths(melvor_base_text);
+    for entry in archive.list_entries() {
+        if let Some(base) = entry.path.strip_suffix(".import")
+            && base.starts_with("Assets/Icons/")
+            && is_icon_extension(base)
+        {
+            res_paths.insert(format!("res://{base}"));
+        }
+    }
+
+    let mut icon_manifest = HashMap::with_capacity(res_paths.len());
+    let mut cached_icons = HashMap::with_capacity(res_paths.len());
+
+    for res_path in res_paths {
+        let Some(rel_asset) = res_path.strip_prefix("res://") else {
+            continue;
+        };
+        let import_entry_path = format!("{rel_asset}.import");
+        let Ok(import_bytes) = archive.read_entry(&import_entry_path) else {
+            continue;
+        };
+        let Ok(import_text) = std::str::from_utf8(&import_bytes) else {
+            continue;
+        };
+        let Some(ctex_rel_path) = parse_godot_import_ctex_path(import_text) else {
+            continue;
+        };
+        let Ok(ctex_bytes) = archive.read_entry(&ctex_rel_path) else {
+            continue;
+        };
+
+        let decoded = match decode_ctex_payload(&ctex_bytes) {
+            Ok(icon) => icon,
+            // Cleanly skip non-WebP/PNG textures (e.g., raw uncompressed `.ctex` or non-image assets).
+            Err(PckError::UnsupportedCtexFormat(_) | PckError::InvalidCtex(_)) => continue,
+            Err(err) => return Err(err),
+        };
+
+        let digest = Md5::digest(res_path.as_bytes());
+        let filename = format!("{}.{}", bytes_to_lower_hex(&digest), decoded.ext);
+        let disk_path = icons_dir.join(&filename);
+        fs::write(&disk_path, &decoded.bytes)?;
+
+        cached_icons.insert(res_path.clone(), filename);
+        icon_manifest.insert(res_path, disk_path);
+    }
+
+    let cached_manifest = CachedBundleManifest {
+        fingerprint: fingerprint.clone(),
+        icons: cached_icons,
+    };
+    let manifest_bytes = serde_json::to_vec(&cached_manifest)?;
+    write_atomic(&manifest_path, &manifest_bytes)?;
+
+    Ok(ExtractedBundle {
+        fingerprint,
+        melvor_base_json: melvor_base_path,
+        en_gb_po: en_gb_po_path,
+        icon_manifest,
+    })
+}
+
+fn try_load_cached_bundle(
+    manifest_path: &Path,
+    expected_fp: &GameFingerprint,
+    melvor_base_path: &Path,
+    en_gb_po_path: &Path,
+    icons_dir: &Path,
+) -> Option<ExtractedBundle> {
+    if !melvor_base_path.is_file() || !en_gb_po_path.is_file() {
+        return None;
+    }
+    let manifest_bytes = fs::read(manifest_path).ok()?;
+    let cached: CachedBundleManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+    if &cached.fingerprint != expected_fp {
+        return None;
+    }
+
+    let mut icon_manifest = HashMap::with_capacity(cached.icons.len());
+    for (res_path, filename) in cached.icons {
+        let disk_path = icons_dir.join(&filename);
+        if !disk_path.is_file() {
+            return None;
+        }
+        icon_manifest.insert(res_path, disk_path);
+    }
+
+    Some(ExtractedBundle {
+        fingerprint: cached.fingerprint,
+        melvor_base_json: melvor_base_path.to_path_buf(),
+        en_gb_po: en_gb_po_path.to_path_buf(),
+        icon_manifest,
+    })
+}
+
+fn collect_referenced_icon_paths(melvor_base_text: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let bytes = melvor_base_text.as_bytes();
+    let needle = b"res://";
+    let mut pos = 0;
+
+    while let Some(rel) = find_subslice(&bytes[pos..], needle) {
+        let start = pos + rel;
+        let mut end = start + needle.len();
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'"' || b == b'[' || b == b']' || b == b'\\' || b < 0x20 {
+                break;
+            }
+            end += 1;
+        }
+        let candidate = &melvor_base_text[start..end];
+        if !candidate.starts_with("res://Assets/Backgrounds/") && is_icon_extension(candidate) {
+            found.insert(candidate.to_string());
+        }
+        pos = end;
+    }
+
+    found
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn is_icon_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".jpg")
+}
+
+fn parse_godot_import_ctex_path(import_text: &str) -> Option<String> {
+    for line in import_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("path=\"")
+            && let Some(val) = rest.strip_suffix('"')
+        {
+            let rel = val.strip_prefix("res://").unwrap_or(val);
+            if rel.ends_with(".ctex") {
+                return Some(rel.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PckError> {
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
