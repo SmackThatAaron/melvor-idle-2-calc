@@ -19,6 +19,7 @@ dirs = "6"
 md-5 = "0.10"
 rand_core = "0.10"
 rand_xoshiro = "0.8"
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
