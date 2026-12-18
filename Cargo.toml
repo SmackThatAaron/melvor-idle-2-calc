@@ -4,6 +4,7 @@ members = [
     "crates/mi2-pck",
     "crates/mi2-data",
     "crates/mi2-save",
+    "crates/mi2-sim",
 ]
 
 [workspace.package]

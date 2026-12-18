@@ -1,0 +1,16 @@
+[package]
+name = "mi2-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Melvor Idle 2 simulation engine: stat/modifier aggregator with provenance, Auto-Eat, skill & combat simulators"
+
+[dependencies]
+mi2-data = { path = "../mi2-data" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mi2-pck = { path = "../mi2-pck" }
+tempfile.workspace = true

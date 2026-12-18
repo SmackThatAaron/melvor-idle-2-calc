@@ -1,0 +1,3282 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use mi2_data::profile::{
+    ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+};
+use mi2_data::raw::{is_known_component_stat, is_known_global_stat_group};
+use mi2_data::requirements::evaluate_requirements;
+use mi2_data::{
+    ComponentModifier, ComponentRef, GameCatalog, GlobalModifier, ModifierBundle, SchemaWarning,
+    SchemaWarningKind, TypedData,
+};
+use serde::{Deserialize, Serialize};
+
+/// Base Auto-Eat threshold fraction (`FoodComponent.BaseAutoEatThreshold = 0.25`).
+pub const BASE_AUTO_EAT_THRESHOLD: f64 = 0.25;
+/// Base Auto-Eat heal-to limit fraction (`FoodComponent.BaseAutoEatLimit = 1.0`).
+pub const BASE_AUTO_EAT_LIMIT: f64 = 1.0;
+/// Base Auto-Eat efficiency multiplier (`FoodComponent.BaseAutoEatEfficiency = 1.0`).
+pub const BASE_AUTO_EAT_EFFICIENCY: f64 = 1.0;
+
+/// Simulation tick rate (`60` physics ticks/second).
+pub const TICKS_PER_SECOND: f64 = 60.0;
+/// Duration of one simulation tick in milliseconds (`1000 / 60`).
+pub const TICK_INTERVAL_MS: f64 = 1000.0 / 60.0;
+/// Hard floor for combat `AttackInterval` and `SpawnInterval` in milliseconds.
+pub const COMBAT_MIN_INTERVAL_MS: f64 = 250.0;
+
+const SECONDS_PER_DAY: f64 = 86_400.0;
+const PLACEHOLDER_ID: &str = "Placeholder:Placeholder";
+
+/// Tier-1 permanently disabled IDs that must never contribute modifiers even on synthetic catalogs.
+const DISABLED_SLOT_IDS: &[&str] = &["MelvorBase:RingSlot2", "MelvorBase:UniqueCombatSlot"];
+const DISABLED_SHOP_IDS: &[&str] = &["MelvorBase:UnlockBonfire"];
+
+/// Exact DLL-verified `Global StatGroup -> Component (StatsType, Name)` attachments
+/// extracted from `GamesByMalcs.Melvor2.dll`.
+const GLOBAL_STAT_GROUP_ATTACHMENTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "GlobalFlatXpGained",
+        &[("MelvorBase:Experience", "FlatXPGained")],
+    ),
+    (
+        "GlobalPercentXpGained",
+        &[("MelvorBase:Experience", "PercentXPGained")],
+    ),
+    (
+        "GlobalFlatActionInterval",
+        &[
+            ("MelvorBase:ArtisanAction", "FlatInterval"),
+            ("MelvorBase:Agility", "FlatInterval"),
+            ("MelvorBase:AstrologyAction", "FlatInterval"),
+            ("MelvorBase:CookingAction", "FlatInterval"),
+            ("MelvorBase:FarmingAction", "FlatInterval"),
+            ("MelvorBase:GrainMill", "FlatInterval"),
+            ("MelvorBase:FiremakingAction", "FlatInterval"),
+            ("MelvorBase:FishingAction", "FlatMinInterval"),
+            ("MelvorBase:FishingAction", "FlatMaxInterval"),
+            ("MelvorBase:HerbloreAction", "FlatPreparingInterval"),
+            ("MelvorBase:HerbloreAction", "FlatHeatingInterval"),
+            ("MelvorBase:HerbloreAction", "FlatStirringInterval"),
+            ("MelvorBase:HerbloreAction", "FlatBottlingInterval"),
+            ("MelvorBase:HuntingAction", "FlatTrackingInterval"),
+            ("MelvorBase:HuntingAction", "FlatTrappingInterval"),
+            ("MelvorBase:MiningAction", "FlatInterval"),
+            ("MelvorBase:ThievingAction", "FlatInterval"),
+            ("MelvorBase:WoodcuttingAction", "FlatInterval"),
+        ],
+    ),
+    (
+        "GlobalPercentActionInterval",
+        &[
+            ("MelvorBase:ArtisanAction", "PercentInterval"),
+            ("MelvorBase:Agility", "PercentInterval"),
+            ("MelvorBase:AstrologyAction", "PercentInterval"),
+            ("MelvorBase:CookingAction", "PercentInterval"),
+            ("MelvorBase:FarmingAction", "PercentInterval"),
+            ("MelvorBase:GrainMill", "PercentInterval"),
+            ("MelvorBase:FiremakingAction", "PercentInterval"),
+            ("MelvorBase:FishingAction", "PercentMinInterval"),
+            ("MelvorBase:FishingAction", "PercentMaxInterval"),
+            ("MelvorBase:HerbloreAction", "PercentPreparingInterval"),
+            ("MelvorBase:HerbloreAction", "PercentHeatingInterval"),
+            ("MelvorBase:HerbloreAction", "PercentStirringInterval"),
+            ("MelvorBase:HerbloreAction", "PercentBottlingInterval"),
+            ("MelvorBase:HuntingAction", "PercentTrackingInterval"),
+            ("MelvorBase:HuntingAction", "PercentTrappingInterval"),
+            ("MelvorBase:MiningAction", "PercentInterval"),
+            ("MelvorBase:ThievingAction", "PercentInterval"),
+            ("MelvorBase:WoodcuttingAction", "PercentInterval"),
+        ],
+    ),
+    (
+        "GlobalFlatAutoEatThreshold",
+        &[("MelvorBase:CombatFood", "FlatAutoEatThreshold")],
+    ),
+    (
+        "GlobalFlatAutoEatLimit",
+        &[("MelvorBase:CombatFood", "FlatAutoEatLimit")],
+    ),
+    (
+        "GlobalFlatAutoEatEfficiency",
+        &[("MelvorBase:CombatFood", "FlatAutoEatEfficiency")],
+    ),
+];
+
+/// Returns `true` if `(stats_type, name)` is a standalone 0-base probability stat fed directly
+/// into `RNG.RollChance` and therefore clamped to `[0.0, 1.0]` after summing all contributions.
+fn is_standalone_probability_stat(stats_type: &str, name: &str) -> bool {
+    matches!(
+        (stats_type, name),
+        ("MelvorBase:Agility", "AvoidDamageChance")
+            | ("MelvorBase:Agility", "DoublingChance")
+            | ("MelvorBase:Agility", "EntryCostPreservationChance")
+            | ("MelvorBase:Agility", "RepeatFailedObstacleChance")
+            | ("MelvorBase:Agility", "SkipObstacleChance")
+            | ("MelvorBase:AmmoConsumption", "AmmoPreservationChance")
+            | ("MelvorBase:ArtisanAction", "DoublingChance")
+            | ("MelvorBase:ArtisanAction", "PreservationChance")
+            | ("MelvorBase:ArtisanAction", "SkipStepChance")
+            | ("MelvorBase:AstrologyAction", "ItemDoublingChance")
+            | ("MelvorBase:Character", "AttackDamageNegationChance")
+            | ("MelvorBase:Character", "DoubleWardDamageChance")
+            | ("MelvorBase:Character", "FlatCriticalHitChance")
+            | ("MelvorBase:CombatEffect", "AvoidanceChance")
+            | ("MelvorBase:CombatFood", "FoodPreservationChance")
+            | ("MelvorBase:CombatLoot", "BuriableDoublingChance")
+            | ("MelvorBase:CombatLoot", "CurrencyDoublingChance")
+            | ("MelvorBase:CombatLoot", "ItemDoublingChance")
+            | ("MelvorBase:CookingAction", "DoublingChance")
+            | ("MelvorBase:CookingAction", "PreservationChance")
+            | ("MelvorBase:CookingAction", "PreservationChanceOnFail")
+            | ("MelvorBase:FarmingAction", "CompostPreservationChance")
+            | ("MelvorBase:FarmingAction", "DoublingChance")
+            | ("MelvorBase:FarmingAction", "PreservationChance")
+            | ("MelvorBase:FiremakingAction", "DoublingChance")
+            | ("MelvorBase:FiremakingAction", "PreservationChance")
+            | ("MelvorBase:FishingAction", "DoublingChance")
+            | ("MelvorBase:FishingAction", "JunkRerollChance")
+            | ("MelvorBase:FishingAction", "SecondSpecialItemChance")
+            | ("MelvorBase:FishingBait", "PreservationChance")
+            | ("MelvorBase:GrainMill", "DoublingChance")
+            | ("MelvorBase:GrainMill", "PreservationChance")
+            | ("MelvorBase:HerbloreAction", "DoublingChance")
+            | ("MelvorBase:HerbloreAction", "PreservationChance")
+            | ("MelvorBase:HuntingAction", "DoublingChance")
+            | ("MelvorBase:HuntingAction", "PreservationChance")
+            | ("MelvorBase:HuntingAction", "SkipTrackingStepChance")
+            | ("MelvorBase:HuntingAction", "TrappingReattemptChance")
+            | ("MelvorBase:MagicSpell", "RunePreservationChance")
+            | ("MelvorBase:MiningAction", "AdditionalProductQuantityChance")
+            | ("MelvorBase:MiningAction", "BarItemChance")
+            | ("MelvorBase:MiningAction", "DoublingChance")
+            | ("MelvorBase:MiningAction", "EssenceItemChance")
+            | ("MelvorBase:MiningAction", "ShatterChance")
+            | ("MelvorBase:MiningAction", "StoneItemChance")
+            | ("MelvorBase:Prayer", "CostPreservationChance")
+            | ("MelvorBase:RanchingAction", "DoublingChance")
+            | (
+                "MelvorBase:RanchingAction",
+                "EnclosureMaintenanceSkipChance"
+            )
+            | ("MelvorBase:RanchingAction", "FoodPreservationChance")
+            | ("MelvorBase:SlayerTasks", "TaskDoublingChance")
+            | ("MelvorBase:ThievingAction", "DamageAvoidanceChance")
+            | ("MelvorBase:ThievingAction", "DoublingChance")
+            | ("MelvorBase:ThievingAction", "SameAreaPickpocketChance")
+            | ("MelvorBase:ThievingAction", "StunAvoidanceChance")
+            | ("MelvorBase:Toolbelt", "PreservationChance")
+            | ("MelvorBase:WoodcuttingAction", "ApplicationChance")
+            | ("MelvorBase:WoodcuttingAction", "DoubleDamageChance")
+            | ("MelvorBase:WoodcuttingAction", "DoublingChance")
+            | ("MelvorBase:WoodcuttingAction", "InstantCutChance")
+            | ("MelvorBase:WoodcuttingAction", "WeakSpotChance")
+    )
+}
+
+/// Converts milliseconds to simulation ticks using C# banker's rounding (`MidpointRounding.ToEven`),
+/// enforcing the minimum 1-tick (`TickTimer.WaitTicks >= 1`) invariant.
+pub fn ms_to_ticks(interval_ms: f64) -> u64 {
+    let ticks = (interval_ms / TICK_INTERVAL_MS).round_ties_even();
+    ticks.max(1.0) as u64
+}
+
+/// Converts simulation ticks back to milliseconds (`ticks * 1000.0 / 60.0`).
+pub fn ticks_to_ms(ticks: u64) -> f64 {
+    (ticks as f64) * TICK_INTERVAL_MS
+}
+
+/// Group A — Flat BEFORE Percent (`docs/formula-spec.md` §2.2): `(base + flat) * (1.0 + percent)`.
+pub fn combine_group_a(base: f64, flat: f64, percent: f64) -> f64 {
+    (base + flat) * (1.0 + percent)
+}
+
+/// Group B — Percent BEFORE Flat (`docs/formula-spec.md` §2.2): `base * (1.0 + percent) + flat`.
+pub fn combine_group_b(base: f64, flat: f64, percent: f64) -> f64 {
+    base * (1.0 + percent) + flat
+}
+
+/// Group C — Additive-Base-Scaled Chance (`docs/formula-spec.md` §2.2):
+/// `clamp(base + flat + base * increased, 0.0, 1.0)`.
+pub fn combine_group_c(base: f64, flat: f64, increased: f64) -> f64 {
+    (base + flat + base * increased).clamp(0.0, 1.0)
+}
+
+/// Formats canonical component stat key `"<StatsType>::<Name>"`.
+pub fn component_stat_key(stats_type: &str, name: &str) -> String {
+    format!("{stats_type}::{name}")
+}
+
+/// Melvor Idle 2 `Xoshiro256StarStarRandom` PRNG (`docs/formula-spec.md` §1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Xoshiro256StarStar {
+    state: [u64; 4],
+}
+
+impl Xoshiro256StarStar {
+    pub fn from_seed(mut seed: u64) -> Self {
+        let mut next = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let state = [next(), next(), next(), next()];
+        Self { state }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let result = self.state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let t = self.state[1] << 17;
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+        self.state[2] ^= t;
+        self.state[3] = self.state[3].rotate_left(45);
+        result
+    }
+
+    /// Returns a uniform double in `[0.0, 1.0)` matching `(NextUInt64() >> 11) * 2^-53`.
+    pub fn next_double(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * f64::from_bits(0x3CA0_0000_0000_0000)
+    }
+
+    /// Matches `Xoshiro256StarStarRandom.RollChance(double chance)` (`<=` inclusive).
+    pub fn roll_chance(&mut self, chance: f64) -> bool {
+        if chance <= 0.0 {
+            false
+        } else if chance >= 1.0 {
+            true
+        } else {
+            self.next_double() <= chance
+        }
+    }
+}
+
+impl Default for Xoshiro256StarStar {
+    fn default() -> Self {
+        Self::from_seed(0x4D49_325F_5349_4D01)
+    }
+}
+
+/// Source classification for modifier provenance tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ModifierSourceKind {
+    Equipment,
+    SetBonus,
+    Toolbelt,
+    Potion,
+    Prayer,
+    Food,
+    Shop,
+    MasteryGuild,
+    Quest,
+    Pet,
+    AstrologyNode,
+    AstrologyPerMinorNode,
+    AgilityDifficultyMet,
+    FarmingGrown,
+    FarmingWatering,
+    FarmingCompost,
+    RanchingGlobal,
+    RanchingSelf,
+    RanchingEnclosureUpgrade,
+    RanchingPackSatisfaction,
+    HuntingJournal,
+    HuntingTrap,
+    HuntingTrapFail,
+    HuntingTrapless,
+    HuntingBait,
+    FishingBait,
+    ThievingDistraction,
+    ThievingHeist,
+    AttackStance,
+    Imbuement,
+    CombatTriangle,
+    ElementalBonus,
+    CombatPassive,
+    CombatAreaCategory,
+    OvergrowthEffect,
+    AstrologyBonusesEvent,
+    RareBonusesEvent,
+    Custom,
+}
+
+/// Runtime query context matching Melvor Idle 2's `ModifierContext` (`LocalContext ∪ FromContext`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModifierContext {
+    pub skill_id: Option<String>,
+    pub experience_skill_id: Option<String>,
+    pub component_ref: Option<ComponentRef>,
+    pub is_enemy: bool,
+
+    pub recipe_id: Option<String>,
+    pub category_id: Option<String>,
+    pub subcategory_id: Option<String>,
+    pub recipe_type: Option<String>,
+    pub location_id: Option<String>,
+    pub item_id: Option<String>,
+    pub currency_id: Option<String>,
+    pub slot_type: Option<String>,
+    pub slot_category: Option<String>,
+
+    // Combat context
+    pub combat_style: Option<String>,
+    pub attack_stance: Option<String>,
+    pub combat_level: Option<String>,
+    pub combat_stat: Option<String>,
+    pub damage_type: Option<String>,
+    pub element: Option<String>,
+    pub effect: Option<String>,
+    pub ammo_type: Option<String>,
+    pub spell_id: Option<String>,
+    pub rune_id: Option<String>,
+    pub prayer_id: Option<String>,
+    pub combat_area_id: Option<String>,
+    pub combat_area_category_id: Option<String>,
+    pub enemy_id: Option<String>,
+    pub enemy_style: Option<String>,
+    pub enemy_element: Option<String>,
+    pub fighting_slayer_task: bool,
+    pub slayer_master_id: Option<String>,
+    pub active_combat_passives: Vec<String>,
+
+    // Skill-specific context
+    pub hunting_animal_id: Option<String>,
+    pub hunting_tool_id: Option<String>,
+    pub hunting_trap_type: Option<String>,
+    pub hunting_trap_fail_count: u32,
+    pub hunting_bait_active: bool,
+
+    pub agility_course_id: Option<String>,
+    pub agility_path_id: Option<String>,
+    pub agility_obstacle_id: Option<String>,
+    pub agility_technique_id: Option<String>,
+
+    pub astrology_constellation_id: Option<String>,
+    pub astrology_event_id: Option<String>,
+
+    pub farming_plot_id: Option<String>,
+    pub farming_watered: bool,
+    pub farming_compost_item_id: Option<String>,
+
+    pub ranching_land_id: Option<String>,
+    pub ranching_animal_id: Option<String>,
+    pub ranching_variant_id: Option<String>,
+    pub ranching_same_species_count: Option<u32>,
+
+    pub active_overgrowth_effects: Vec<String>,
+    pub active_astrology_bonus_events: Vec<String>,
+    pub active_rare_bonus_events: Vec<String>,
+
+    // Environment & displacement overrides
+    pub time_weather: Option<TimeWeatherConfig>,
+    pub displace_global_buffs: Option<bool>,
+    pub displaced_farming_plots: BTreeSet<String>,
+    pub displaced_ranching_lands: BTreeSet<String>,
+
+    // Validation controls
+    pub ignore_unlock_requirements: bool,
+    pub require_consumable_stock: bool,
+
+    // Extensible extra context objects
+    pub extra_context: BTreeMap<String, String>,
+}
+
+impl ModifierContext {
+    pub fn for_skill(skill_id: impl Into<String>) -> Self {
+        Self {
+            skill_id: Some(skill_id.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_combat() -> Self {
+        Self::for_skill("MelvorBase:Combat")
+    }
+
+    pub fn for_enemy() -> Self {
+        Self {
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            is_enemy: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_recipe(mut self, recipe_id: impl Into<String>) -> Self {
+        self.recipe_id = Some(recipe_id.into());
+        self
+    }
+
+    pub fn with_category(mut self, category_id: impl Into<String>) -> Self {
+        self.category_id = Some(category_id.into());
+        self
+    }
+
+    pub fn with_item(mut self, item_id: impl Into<String>) -> Self {
+        self.item_id = Some(item_id.into());
+        self
+    }
+
+    pub fn with_location(mut self, location_id: impl Into<String>) -> Self {
+        self.location_id = Some(location_id.into());
+        self
+    }
+
+    pub fn with_time_weather(mut self, cfg: TimeWeatherConfig) -> Self {
+        self.time_weather = Some(cfg);
+        self
+    }
+
+    pub fn with_displace_global_buffs(mut self, displace: bool) -> Self {
+        self.displace_global_buffs = Some(displace);
+        self
+    }
+
+    pub fn with_combat_style(mut self, style: impl Into<String>) -> Self {
+        self.combat_style = Some(style.into());
+        self
+    }
+
+    pub fn with_attack_stance(mut self, stance: impl Into<String>) -> Self {
+        self.attack_stance = Some(stance.into());
+        self
+    }
+
+    pub fn with_spell(mut self, spell: impl Into<String>) -> Self {
+        self.spell_id = Some(spell.into());
+        self
+    }
+
+    pub fn with_rune(mut self, rune: impl Into<String>) -> Self {
+        self.rune_id = Some(rune.into());
+        self
+    }
+
+    pub fn with_element(mut self, element: impl Into<String>) -> Self {
+        self.element = Some(element.into());
+        self
+    }
+
+    pub fn with_combat_area(mut self, area_id: impl Into<String>) -> Self {
+        self.combat_area_id = Some(area_id.into());
+        self
+    }
+
+    pub fn with_fighting_slayer_task(mut self, fighting: bool) -> Self {
+        self.fighting_slayer_task = fighting;
+        self
+    }
+
+    pub fn with_hunting_animal(mut self, animal_id: impl Into<String>) -> Self {
+        self.hunting_animal_id = Some(animal_id.into());
+        self
+    }
+
+    pub fn with_agility_obstacle(mut self, obstacle_id: impl Into<String>) -> Self {
+        self.agility_obstacle_id = Some(obstacle_id.into());
+        self
+    }
+
+    pub fn with_farming_plot(mut self, plot_id: impl Into<String>) -> Self {
+        self.farming_plot_id = Some(plot_id.into());
+        self
+    }
+
+    pub fn with_ranching_animal(
+        mut self,
+        land_id: impl Into<String>,
+        animal_id: impl Into<String>,
+    ) -> Self {
+        self.ranching_land_id = Some(land_id.into());
+        self.ranching_animal_id = Some(animal_id.into());
+        self
+    }
+}
+
+/// Single active modifier contribution recorded for full stat provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModifierContribution {
+    pub source_kind: ModifierSourceKind,
+    pub source_id: String,
+    pub source_name: String,
+    pub base_value: f64,
+    pub source_multiplier: f64,
+    pub scaling_factor: f64,
+    pub condition_weight: f64,
+    pub effective_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_stat_group: Option<String>,
+}
+
+/// Complete stat breakdown with final value, optional pre-clamp value, and provenance list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatBreakdown {
+    pub stat_key: String,
+    pub final_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamped_from: Option<f64>,
+    pub contributions: Vec<ModifierContribution>,
+}
+
+impl StatBreakdown {
+    pub fn empty(stat_key: impl Into<String>) -> Self {
+        Self {
+            stat_key: stat_key.into(),
+            final_value: 0.0,
+            clamped_from: None,
+            contributions: Vec::new(),
+        }
+    }
+
+    fn apply_clamp(raw: f64, min: Option<f64>, max: Option<f64>) -> (f64, Option<f64>) {
+        let mut clamped = raw;
+        if let Some(lo) = min
+            && clamped < lo
+        {
+            clamped = lo;
+        }
+        if let Some(hi) = max
+            && clamped > hi
+        {
+            clamped = hi;
+        }
+        let clamped_from = if (clamped - raw).abs() > 0.0 {
+            Some(raw)
+        } else {
+            None
+        };
+        (clamped, clamped_from)
+    }
+
+    fn from_contributions(
+        stat_key: impl Into<String>,
+        contributions: Vec<ModifierContribution>,
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> Self {
+        let raw: f64 = contributions.iter().map(|c| c.effective_value).sum();
+        let (final_value, clamped_from) = Self::apply_clamp(raw, min, max);
+        Self {
+            stat_key: stat_key.into(),
+            final_value,
+            clamped_from,
+            contributions,
+        }
+    }
+}
+
+/// Aggregated Global and Component stat breakdowns with full provenance and unmodeled warnings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AggregatedStats {
+    pub global_stats: BTreeMap<String, StatBreakdown>,
+    pub component_stats: BTreeMap<String, StatBreakdown>,
+    pub auto_eat_threshold: StatBreakdown,
+    pub auto_eat_limit: StatBreakdown,
+    pub auto_eat_efficiency: StatBreakdown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranching_pack_satisfaction: Option<StatBreakdown>,
+    pub unmodeled_modifiers: Vec<SchemaWarning>,
+}
+
+impl AggregatedStats {
+    /// Returns the aggregated [`StatBreakdown`] for a Global `StatGroup` (or a zero breakdown if absent).
+    pub fn global(&self, stat_group: &str) -> StatBreakdown {
+        self.global_stats
+            .get(stat_group)
+            .cloned()
+            .unwrap_or_else(|| StatBreakdown::empty(stat_group))
+    }
+
+    /// Returns the aggregated [`StatBreakdown`] for a Component `(stats_type, name)` pair,
+    /// including any attached Global `StatGroup` contributions.
+    pub fn component(&self, stats_type: &str, name: &str) -> StatBreakdown {
+        let key = component_stat_key(stats_type, name);
+        self.component_stats
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| StatBreakdown::empty(key))
+    }
+
+    /// Convenience accessor returning the final numeric value for a Component stat.
+    pub fn component_value(&self, stats_type: &str, name: &str) -> f64 {
+        self.component(stats_type, name).final_value
+    }
+
+    /// Computes a Group A combined stat (`(base + flat) * (1.0 + percent)`) with merged provenance.
+    pub fn compute_group_a(
+        &self,
+        stat_key: impl Into<String>,
+        base: f64,
+        flat_stat: (&str, &str),
+        percent_stat: (&str, &str),
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> StatBreakdown {
+        let flat = self.component(flat_stat.0, flat_stat.1);
+        let pct = self.component(percent_stat.0, percent_stat.1);
+        let raw = combine_group_a(base, flat.final_value, pct.final_value);
+        let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, min, max);
+        let mut contributions = flat.contributions;
+        contributions.extend(pct.contributions);
+        StatBreakdown {
+            stat_key: stat_key.into(),
+            final_value,
+            clamped_from,
+            contributions,
+        }
+    }
+
+    /// Computes a Group B combined stat (`base * (1.0 + percent) + flat`) with merged provenance.
+    pub fn compute_group_b(
+        &self,
+        stat_key: impl Into<String>,
+        base: f64,
+        flat_stat: (&str, &str),
+        percent_stat: (&str, &str),
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> StatBreakdown {
+        let flat = self.component(flat_stat.0, flat_stat.1);
+        let pct = self.component(percent_stat.0, percent_stat.1);
+        let raw = combine_group_b(base, flat.final_value, pct.final_value);
+        let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, min, max);
+        let mut contributions = flat.contributions;
+        contributions.extend(pct.contributions);
+        StatBreakdown {
+            stat_key: stat_key.into(),
+            final_value,
+            clamped_from,
+            contributions,
+        }
+    }
+
+    /// Computes a Group C additive-base-scaled chance (`clamp(base + flat + base * increased, 0, 1)`).
+    pub fn compute_group_c(
+        &self,
+        stat_key: impl Into<String>,
+        base: f64,
+        flat_stat: (&str, &str),
+        increased_stat: (&str, &str),
+    ) -> StatBreakdown {
+        let flat = self.component(flat_stat.0, flat_stat.1);
+        let inc = self.component(increased_stat.0, increased_stat.1);
+        let raw = base + flat.final_value + base * inc.final_value;
+        let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, Some(0.0), Some(1.0));
+        let mut contributions = flat.contributions;
+        contributions.extend(inc.contributions);
+        StatBreakdown {
+            stat_key: stat_key.into(),
+            final_value,
+            clamped_from,
+            contributions,
+        }
+    }
+
+    /// Computes `ExperienceStats.XpToAdd = (base_xp + FlatXPGained) * (1.0 + PercentXPGained)`
+    /// (Group A, automatically including `GlobalFlatXpGained` and `GlobalPercentXpGained`).
+    pub fn compute_xp_to_add(&self, base_xp: f64) -> StatBreakdown {
+        self.compute_group_a(
+            "MelvorBase:Experience::XpToAdd",
+            base_xp,
+            ("MelvorBase:Experience", "FlatXPGained"),
+            ("MelvorBase:Experience", "PercentXPGained"),
+            Some(0.0),
+            None,
+        )
+    }
+
+    /// Computes `CombatFoodStats.Healing = max((int)(base_healing * (1 + PercentHealing) + FlatHealing), 1)`.
+    pub fn compute_food_healing(&self, base_healing: i64) -> StatBreakdown {
+        let flat = self.component("MelvorBase:CombatFood", "FlatHealing");
+        let pct = self.component("MelvorBase:CombatFood", "PercentHealing");
+        let raw = ((base_healing as f64) * (1.0 + pct.final_value) + flat.final_value).trunc();
+        let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, Some(1.0), None);
+        let mut contributions = flat.contributions;
+        contributions.extend(pct.contributions);
+        StatBreakdown {
+            stat_key: "MelvorBase:CombatFood::Healing".to_string(),
+            final_value,
+            clamped_from,
+            contributions,
+        }
+    }
+
+    /// Builds a calibrated [`AutoEatConfig`] from aggregated `CombatFood` stats and `loadout.food`.
+    pub fn build_auto_eat_config(
+        &self,
+        catalog: &GameCatalog,
+        loadout: &SkillLoadout,
+        max_hp: f64,
+    ) -> AutoEatConfig {
+        let (food_healing, infinite_food) = match loadout.food.as_ref().filter(|f| f.enabled) {
+            Some(food_cfg) => {
+                let base_heal = catalog
+                    .items
+                    .get(&food_cfg.item_id)
+                    .and_then(|item| item.capabilities.food.as_ref())
+                    .map_or(0, |f| f.base_healing);
+                let healing = if base_heal > 0 {
+                    self.compute_food_healing(base_heal).final_value
+                } else {
+                    0.0
+                };
+                let infinite = matches!(
+                    food_cfg.depletion_mode,
+                    DepletionMode::Infinite | DepletionMode::SelfSustain
+                );
+                (healing, infinite)
+            }
+            None => (0.0, false),
+        };
+
+        AutoEatConfig {
+            max_hp: max_hp.max(1.0),
+            threshold_fraction: self.auto_eat_threshold.final_value,
+            limit_fraction: self.auto_eat_limit.final_value,
+            efficiency: self.auto_eat_efficiency.final_value,
+            food_healing,
+            food_preservation_chance: self
+                .component_value("MelvorBase:CombatFood", "FoodPreservationChance"),
+            infinite_food,
+        }
+    }
+}
+
+// ==================== Internal Context Resolution & Matching ====================
+
+struct ResolvedContext<'a> {
+    raw: &'a ModifierContext,
+    active_components: BTreeSet<(String, String)>,
+    recipe_id: Option<String>,
+    category_id: Option<String>,
+    subcategory_id: Option<String>,
+    recipe_type: Option<String>,
+    location_id: Option<String>,
+    item_id: Option<String>,
+    food_item_id: Option<String>,
+    bait_item_id: Option<String>,
+    currency_id: Option<String>,
+    slot_type: Option<String>,
+    slot_category: Option<String>,
+
+    combat_style: Option<String>,
+    attack_stance: Option<String>,
+    combat_level: Option<String>,
+    combat_stat: Option<String>,
+    damage_type: Option<String>,
+    elements: BTreeSet<String>,
+    effect: Option<String>,
+    ammo_type: Option<String>,
+    spell_id: Option<String>,
+    rune_id: Option<String>,
+    prayer_id: Option<String>,
+    combat_area_id: Option<String>,
+    combat_area_category_id: Option<String>,
+    enemy_style: Option<String>,
+    enemy_element: Option<String>,
+    slayer_master_id: Option<String>,
+
+    hunting_animal_id: Option<String>,
+    hunting_tool_id: Option<String>,
+    hunting_trap_type: Option<String>,
+
+    agility_course_id: Option<String>,
+    agility_path_id: Option<String>,
+    agility_obstacle_id: Option<String>,
+    agility_technique_id: Option<String>,
+
+    astrology_constellation_id: Option<String>,
+    astrology_event_id: Option<String>,
+
+    farming_plot_id: Option<String>,
+    ranching_land_id: Option<String>,
+    ranching_animal_id: Option<String>,
+    ranching_variant_id: Option<String>,
+
+    active_equipment_slots: BTreeSet<String>,
+    occupied_only_equipment_slots: BTreeSet<String>,
+    active_prayers: BTreeSet<String>,
+
+    time_weather: TimeWeatherConfig,
+    day_segment_weights: BTreeMap<String, f64>,
+    weather_weights: BTreeMap<String, f64>,
+}
+
+#[derive(Default)]
+struct TemplateBinding<'a> {
+    plot_id: Option<&'a str>,
+    category_id: Option<&'a str>,
+    recipe_id: Option<&'a str>,
+    component_override: Option<(&'a str, &'a str)>,
+}
+
+fn is_combat_skill(skill_id: &str) -> bool {
+    matches!(
+        skill_id,
+        "MelvorBase:Combat"
+            | "MelvorBase:Attack"
+            | "MelvorBase:Strength"
+            | "MelvorBase:Defence"
+            | "MelvorBase:Hitpoints"
+            | "MelvorBase:Ranged"
+            | "MelvorBase:Magic"
+            | "MelvorBase:Prayer"
+            | "MelvorBase:Slayer"
+    )
+}
+
+fn compute_day_segment_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
+    let mut segments: Vec<(&str, i64)> = catalog
+        .day_segments
+        .values()
+        .map(|s| (s.id.as_str(), s.start_time))
+        .collect();
+    if segments.is_empty() {
+        return BTreeMap::from([
+            ("MelvorBase:Day".to_string(), 28_800.0 / SECONDS_PER_DAY),
+            ("MelvorBase:Sunset".to_string(), 14_400.0 / SECONDS_PER_DAY),
+            ("MelvorBase:Night".to_string(), 43_200.0 / SECONDS_PER_DAY),
+        ]);
+    }
+    segments.sort_by_key(|&(_, start)| start);
+    let mut weights = BTreeMap::new();
+    let n = segments.len();
+    for i in 0..n {
+        let (id, start) = segments[i];
+        let duration = if i + 1 < n {
+            (segments[i + 1].1 - start).max(0) as f64
+        } else {
+            ((SECONDS_PER_DAY as i64 - start) + segments[0].1).max(0) as f64
+        };
+        weights.insert(id.to_string(), duration / SECONDS_PER_DAY);
+    }
+    weights
+}
+
+fn compute_weather_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
+    if catalog.weather_types.is_empty() {
+        return BTreeMap::from([
+            ("MelvorBase:Clear".to_string(), 0.9),
+            ("MelvorBase:Rain".to_string(), 0.1),
+        ]);
+    }
+    let total: f64 = catalog
+        .weather_types
+        .values()
+        .map(|w| w.weight.max(0.0))
+        .sum();
+    let mut weights = BTreeMap::new();
+    if total > 0.0 {
+        for w in catalog.weather_types.values() {
+            weights.insert(w.id.clone(), w.weight.max(0.0) / total);
+        }
+    }
+    weights
+}
+
+fn is_consumable_active(
+    cfg: &ConsumableSlotConfig,
+    profile: &PlayerProfile,
+    require_stock: bool,
+) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    if cfg.quantity_override == Some(0) {
+        return false;
+    }
+    if require_stock && cfg.depletion_mode == DepletionMode::Deplete {
+        let stock = cfg
+            .quantity_override
+            .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&cfg.item_id));
+        return stock > 0;
+    }
+    true
+}
+
+fn is_slot_unlocked(
+    reqs: &[mi2_data::requirements::Requirement],
+    profile: &PlayerProfile,
+    catalog: &GameCatalog,
+    ignore_unlocks: bool,
+) -> bool {
+    ignore_unlocks || reqs.is_empty() || evaluate_requirements(reqs, profile, catalog).is_unlocked()
+}
+
+fn build_resolved_context<'a>(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &'a ModifierContext,
+    active_equipment_slots: BTreeSet<String>,
+    occupied_only_equipment_slots: BTreeSet<String>,
+    active_prayers: BTreeSet<String>,
+) -> ResolvedContext<'a> {
+    let mut active_components: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if let Some(cref) = &ctx.component_ref {
+        active_components.insert((cref.entity.clone(), cref.component.clone()));
+    }
+
+    if let Some(skill) = &ctx.skill_id {
+        active_components.insert((skill.clone(), "Action".to_string()));
+        active_components.insert((skill.clone(), "Passive".to_string()));
+        active_components.insert((skill.clone(), "Toolbelt".to_string()));
+
+        let exp_skill = ctx.experience_skill_id.as_ref().unwrap_or(skill);
+        active_components.insert((exp_skill.clone(), "Experience".to_string()));
+
+        if skill == "MelvorBase:Fishing" {
+            active_components.insert((
+                "MelvorBase:Fishing".to_string(),
+                "BaitComponent".to_string(),
+            ));
+        } else if skill == "MelvorBase:Farming" {
+            active_components.insert(("MelvorBase:Farming".to_string(), "GrainMill".to_string()));
+            active_components.insert((
+                "MelvorBase:Farming".to_string(),
+                "GrainMillInventory".to_string(),
+            ));
+        } else if is_combat_skill(skill) {
+            add_combat_components(&mut active_components, ctx.is_enemy);
+        }
+    } else if ctx.component_ref.is_none() {
+        add_combat_components(&mut active_components, ctx.is_enemy);
+        if let Some(exp_skill) = &ctx.experience_skill_id {
+            active_components.insert((exp_skill.clone(), "Experience".to_string()));
+        }
+    } else if let Some(exp_skill) = &ctx.experience_skill_id {
+        active_components.insert((exp_skill.clone(), "Experience".to_string()));
+    }
+
+    if !ctx.is_enemy {
+        active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+        active_components.insert(("MelvorBase:Bank".to_string(), "Inventory".to_string()));
+        active_components.insert(("MelvorBase:Bank".to_string(), "ItemBurying".to_string()));
+        active_components.insert(("MelvorBase:Bank".to_string(), "ItemSale".to_string()));
+    }
+
+    let mut recipe_id = ctx.recipe_id.clone();
+    let mut category_id = ctx.category_id.clone();
+    let mut subcategory_id = ctx.subcategory_id.clone();
+    let mut recipe_type = ctx.recipe_type.clone();
+    let mut location_id = ctx.location_id.clone();
+
+    let mut hunting_animal_id = ctx.hunting_animal_id.clone();
+    let mut hunting_tool_id = ctx.hunting_tool_id.clone();
+    let mut hunting_trap_type = ctx.hunting_trap_type.clone();
+
+    let mut astrology_constellation_id = ctx.astrology_constellation_id.clone();
+    let mut ranching_animal_id = ctx.ranching_animal_id.clone();
+
+    // Sync skill-specific target IDs <-> recipe_id
+    if ctx.skill_id.as_deref() == Some("MelvorBase:Hunting") {
+        if hunting_animal_id.is_none() {
+            hunting_animal_id.clone_from(&recipe_id);
+        } else if recipe_id.is_none() {
+            recipe_id.clone_from(&hunting_animal_id);
+        }
+    }
+    if ctx.skill_id.as_deref() == Some("MelvorBase:Astrology") {
+        if astrology_constellation_id.is_none() {
+            astrology_constellation_id.clone_from(&recipe_id);
+        } else if recipe_id.is_none() {
+            recipe_id.clone_from(&astrology_constellation_id);
+        }
+    }
+    if ctx.skill_id.as_deref() == Some("MelvorBase:Ranching") && ranching_animal_id.is_none() {
+        ranching_animal_id.clone_from(&recipe_id);
+    }
+
+    // Auto-enrich category/subcategory/location from recipe registries
+    if let Some(rid) = recipe_id.as_deref() {
+        if let Some(r) = catalog.woodcutting_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.mining_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.fishing_recipes.get(rid) {
+            if location_id.is_none() {
+                location_id = Some(r.location.clone());
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.artisan_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.cooking_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.herblore_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.firemaking_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id.clone_from(&r.category);
+            }
+            if subcategory_id.is_none() {
+                subcategory_id.clone_from(&r.subcategory);
+            }
+        } else if let Some(r) = catalog.thieving_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id = Some(r.category.clone());
+            }
+            if location_id.is_none() {
+                location_id = Some(r.category.clone());
+            }
+            if recipe_type.is_none() {
+                recipe_type.clone_from(&r.recipe_type);
+            }
+        } else if let Some(r) = catalog.farming_recipes.get(rid) {
+            if category_id.is_none() {
+                category_id = Some(r.category.clone());
+            }
+        } else if let Some(r) = catalog.grain_mill_recipes.get(rid)
+            && category_id.is_none()
+        {
+            category_id.clone_from(&r.category);
+        }
+    }
+
+    if let Some(aid) = hunting_animal_id.as_deref()
+        && let Some(animal) = catalog.hunting_animals.get(aid)
+    {
+        if location_id.is_none() {
+            location_id = Some(animal.location.clone());
+        }
+        if hunting_tool_id.is_none() {
+            hunting_tool_id.clone_from(&animal.tool);
+        }
+        if hunting_trap_type.is_none() {
+            hunting_trap_type.clone_from(&animal.trap_type);
+        }
+    }
+
+    let mut agility_technique_id = ctx.agility_technique_id.clone();
+    if let Some(obs_id) = ctx.agility_obstacle_id.as_deref()
+        && let Some(obs) = catalog.agility_obstacles.get(obs_id)
+        && agility_technique_id.is_none()
+    {
+        agility_technique_id.clone_from(&obs.technique);
+    }
+    if let Some(course_id) = ctx.agility_course_id.as_deref()
+        && let Some(course) = catalog.agility_courses.get(course_id)
+        && location_id.is_none()
+    {
+        location_id = Some(course.location.clone());
+    }
+
+    if let Some(plot_id) = ctx.farming_plot_id.as_deref()
+        && let Some(plot) = catalog.farming_plots.get(plot_id)
+        && category_id.is_none()
+    {
+        category_id = Some(plot.category.clone());
+    }
+
+    let attack_stance = ctx
+        .attack_stance
+        .clone()
+        .or_else(|| loadout.attack_stance.clone());
+    let mut combat_style = ctx.combat_style.clone();
+    if combat_style.is_none()
+        && let Some(stance_id) = attack_stance.as_deref()
+        && let Some(stance) = catalog.attack_stances.get(stance_id)
+    {
+        combat_style = Some(stance.combat_style.clone());
+    }
+
+    let spell_id = ctx.spell_id.clone().or_else(|| loadout.magic_spell.clone());
+    let mut elements = BTreeSet::new();
+    if let Some(el) = &ctx.element {
+        elements.insert(el.clone());
+    }
+    if elements.is_empty()
+        && let Some(sid) = spell_id.as_deref()
+        && let Some(spell) = catalog.magic_spells.get(sid)
+    {
+        elements.insert(spell.element.clone());
+    }
+    let mut damage_type = ctx.damage_type.clone();
+    let mut ammo_type = ctx.ammo_type.clone();
+    for item_id in loadout.equipment.values() {
+        if let Some(item) = catalog.items.get(item_id) {
+            if let Some(w) = &item.capabilities.weapon {
+                if damage_type.is_none() {
+                    damage_type = Some(w.damage_type.clone());
+                }
+                if elements.is_empty() {
+                    for el in &w.elements {
+                        elements.insert(el.clone());
+                    }
+                }
+            }
+            if ammo_type.is_none()
+                && let Some(eq) = &item.capabilities.equipment
+                && eq.ammo_type.is_some()
+            {
+                ammo_type.clone_from(&eq.ammo_type);
+            }
+        }
+    }
+
+    let mut combat_area_category_id = ctx.combat_area_category_id.clone();
+    if combat_area_category_id.is_none()
+        && let Some(area_id) = ctx.combat_area_id.as_deref()
+    {
+        if let Some(area) = catalog.combat_areas.get(area_id) {
+            combat_area_category_id = Some(area.category.clone());
+        } else if let Some(dungeon) = catalog.dungeons.get(area_id) {
+            combat_area_category_id = Some(dungeon.category.clone());
+        }
+    }
+
+    let mut enemy_element = ctx.enemy_element.clone();
+    if enemy_element.is_none()
+        && let Some(eid) = ctx.enemy_id.as_deref()
+        && let Some(enemy) = catalog.enemies.get(eid)
+    {
+        enemy_element.clone_from(&enemy.element);
+    }
+
+    let food_item_id = loadout
+        .food
+        .as_ref()
+        .filter(|f| is_consumable_active(f, profile, ctx.require_consumable_stock))
+        .map(|f| f.item_id.clone());
+    let bait_item_id = loadout
+        .bait
+        .as_ref()
+        .filter(|b| is_consumable_active(b, profile, ctx.require_consumable_stock))
+        .map(|b| b.item_id.clone());
+
+    let time_weather = ctx
+        .time_weather
+        .clone()
+        .unwrap_or_else(|| profile.time_weather.clone());
+
+    ResolvedContext {
+        raw: ctx,
+        active_components,
+        recipe_id,
+        category_id,
+        subcategory_id,
+        recipe_type,
+        location_id,
+        item_id: ctx.item_id.clone(),
+        food_item_id,
+        bait_item_id,
+        currency_id: ctx.currency_id.clone(),
+        slot_type: ctx.slot_type.clone(),
+        slot_category: ctx.slot_category.clone(),
+        combat_style,
+        attack_stance,
+        combat_level: ctx.combat_level.clone(),
+        combat_stat: ctx.combat_stat.clone(),
+        damage_type,
+        elements,
+        effect: ctx.effect.clone(),
+        ammo_type,
+        spell_id,
+        rune_id: ctx.rune_id.clone(),
+        prayer_id: ctx.prayer_id.clone(),
+        combat_area_id: ctx.combat_area_id.clone(),
+        combat_area_category_id,
+        enemy_style: ctx.enemy_style.clone(),
+        enemy_element,
+        slayer_master_id: ctx.slayer_master_id.clone(),
+        hunting_animal_id,
+        hunting_tool_id,
+        hunting_trap_type,
+        agility_course_id: ctx.agility_course_id.clone(),
+        agility_path_id: ctx.agility_path_id.clone(),
+        agility_obstacle_id: ctx.agility_obstacle_id.clone(),
+        agility_technique_id,
+        astrology_constellation_id,
+        astrology_event_id: ctx.astrology_event_id.clone(),
+        farming_plot_id: ctx.farming_plot_id.clone(),
+        ranching_land_id: ctx.ranching_land_id.clone(),
+        ranching_animal_id,
+        ranching_variant_id: ctx.ranching_variant_id.clone(),
+        active_equipment_slots,
+        occupied_only_equipment_slots,
+        active_prayers,
+        time_weather,
+        day_segment_weights: compute_day_segment_weights(catalog),
+        weather_weights: compute_weather_weights(catalog),
+    }
+}
+
+fn add_combat_components(active: &mut BTreeSet<(String, String)>, is_enemy: bool) {
+    active.insert((
+        "MelvorBase:Combat".to_string(),
+        if is_enemy { "Enemy" } else { "Player" }.to_string(),
+    ));
+    active.insert(("MelvorBase:Combat".to_string(), "Action".to_string()));
+    active.insert(("MelvorBase:Combat".to_string(), "Loot".to_string()));
+    active.insert(("MelvorBase:Combat".to_string(), "Areas".to_string()));
+    active.insert(("MelvorBase:Combat".to_string(), "MagicSpells".to_string()));
+    active.insert(("MelvorBase:Combat".to_string(), "Prayer".to_string()));
+    active.insert((
+        "MelvorBase:Combat".to_string(),
+        "ExperienceGain".to_string(),
+    ));
+    active.insert(("MelvorBase:Combat".to_string(), "Toolbelt".to_string()));
+    active.insert(("MelvorBase:Slayer".to_string(), "Tasks".to_string()));
+}
+
+impl ResolvedContext<'_> {
+    fn matches_context_object(
+        &self,
+        stats_type: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        binding: &TemplateBinding<'_>,
+    ) -> bool {
+        for (key, val) in obj {
+            if val.is_null() {
+                continue;
+            }
+            match key.as_str() {
+                "Component" => {
+                    let Some(cobj) = val.as_object() else {
+                        return false;
+                    };
+                    let entity = cobj
+                        .get("Entity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let comp = cobj
+                        .get("Component")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let (eff_e, eff_c) = if entity == PLACEHOLDER_ID || comp == "Placeholder" {
+                        if let Some((be, bc)) = binding.component_override {
+                            (be, bc)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (entity, comp)
+                    };
+                    if !self
+                        .active_components
+                        .contains(&(eff_e.to_string(), eff_c.to_string()))
+                    {
+                        return false;
+                    }
+                }
+                "Recipe" => {
+                    let Some(raw_s) = val.as_str() else {
+                        return false;
+                    };
+                    let target = if raw_s == PLACEHOLDER_ID {
+                        match binding.recipe_id {
+                            Some(b) => b,
+                            None => return false,
+                        }
+                    } else {
+                        raw_s
+                    };
+                    if self.recipe_id.as_deref() != Some(target) {
+                        return false;
+                    }
+                }
+                "Category" => {
+                    let Some(raw_s) = val.as_str() else {
+                        return false;
+                    };
+                    let target = if raw_s == PLACEHOLDER_ID {
+                        match binding.category_id {
+                            Some(b) => b,
+                            None => return false,
+                        }
+                    } else {
+                        raw_s
+                    };
+                    let matched = if stats_type == "MelvorBase:CombatAreas" {
+                        self.combat_area_category_id.as_deref() == Some(target)
+                            || self.category_id.as_deref() == Some(target)
+                    } else if stats_type == "MelvorBase:ThievingAction" {
+                        self.category_id.as_deref() == Some(target)
+                            || self.location_id.as_deref() == Some(target)
+                    } else {
+                        self.category_id.as_deref() == Some(target)
+                    };
+                    if !matched {
+                        return false;
+                    }
+                }
+                "Subcategory" => {
+                    if !matches_opt(val, self.subcategory_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "RecipeType" => {
+                    if !matches_opt(val, self.recipe_type.as_deref()) {
+                        return false;
+                    }
+                }
+                "Location" => {
+                    if !matches_opt(val, self.location_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Item" => {
+                    let effective_item = self.item_id.as_deref().or(match stats_type {
+                        "MelvorBase:CombatFood" => self.food_item_id.as_deref(),
+                        "MelvorBase:FishingBait" => self.bait_item_id.as_deref(),
+                        _ => None,
+                    });
+                    if !matches_opt(val, effective_item) {
+                        return false;
+                    }
+                }
+                "Currency" => {
+                    if !matches_opt(val, self.currency_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Animal" => {
+                    let active = if stats_type == "MelvorBase:RanchingAction" {
+                        self.ranching_animal_id
+                            .as_deref()
+                            .or(self.recipe_id.as_deref())
+                    } else {
+                        self.hunting_animal_id
+                            .as_deref()
+                            .or(self.ranching_animal_id.as_deref())
+                            .or(self.recipe_id.as_deref())
+                    };
+                    if !matches_opt(val, active) {
+                        return false;
+                    }
+                }
+                "Tool" => {
+                    if !matches_opt(val, self.hunting_tool_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "TrapType" => {
+                    if !matches_opt(val, self.hunting_trap_type.as_deref()) {
+                        return false;
+                    }
+                }
+                "Area" => {
+                    if !matches_opt(val, self.combat_area_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "CombatStyle" => {
+                    if !matches_opt(val, self.combat_style.as_deref()) {
+                        return false;
+                    }
+                }
+                "AttackStance" => {
+                    if !matches_opt(val, self.attack_stance.as_deref()) {
+                        return false;
+                    }
+                }
+                "CombatLevel" => {
+                    if !matches_opt(val, self.combat_level.as_deref()) {
+                        return false;
+                    }
+                }
+                "CombatStat" => {
+                    if !matches_opt(val, self.combat_stat.as_deref()) {
+                        return false;
+                    }
+                }
+                "DamageType" => {
+                    if !matches_opt(val, self.damage_type.as_deref()) {
+                        return false;
+                    }
+                }
+                "Element" => {
+                    let Some(s) = val.as_str() else {
+                        return false;
+                    };
+                    if !self.elements.contains(s) {
+                        return false;
+                    }
+                }
+                "Effect" => {
+                    if !matches_opt(val, self.effect.as_deref()) {
+                        return false;
+                    }
+                }
+                "AmmoType" => {
+                    if !matches_opt(val, self.ammo_type.as_deref()) {
+                        return false;
+                    }
+                }
+                "Plot" => {
+                    let Some(raw_s) = val.as_str() else {
+                        return false;
+                    };
+                    let target = if raw_s == PLACEHOLDER_ID {
+                        match binding.plot_id {
+                            Some(b) => b,
+                            None => return false,
+                        }
+                    } else {
+                        raw_s
+                    };
+                    if self.farming_plot_id.as_deref() != Some(target) {
+                        return false;
+                    }
+                }
+                "Constellation" => {
+                    let active = self
+                        .astrology_constellation_id
+                        .as_deref()
+                        .or(self.recipe_id.as_deref());
+                    if !matches_opt(val, active) {
+                        return false;
+                    }
+                }
+                "Event" => {
+                    if !matches_opt(val, self.astrology_event_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Course" => {
+                    if !matches_opt(val, self.agility_course_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Path" => {
+                    if !matches_opt(val, self.agility_path_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Obstacle" => {
+                    if !matches_opt(val, self.agility_obstacle_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Technique" => {
+                    if !matches_opt(val, self.agility_technique_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Master" => {
+                    if !matches_opt(val, self.slayer_master_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Prayer" => {
+                    let Some(s) = val.as_str() else {
+                        return false;
+                    };
+                    if self.prayer_id.as_deref() != Some(s) && !self.active_prayers.contains(s) {
+                        return false;
+                    }
+                }
+                "SlotType" => {
+                    if !matches_opt(val, self.slot_type.as_deref()) {
+                        return false;
+                    }
+                }
+                "SlotCategory" => {
+                    if !matches_opt(val, self.slot_category.as_deref()) {
+                        return false;
+                    }
+                }
+                "Rune" => {
+                    let active = self.rune_id.as_deref().or(self.item_id.as_deref());
+                    if !matches_opt(val, active) {
+                        return false;
+                    }
+                }
+                "Spell" => {
+                    if !matches_opt(val, self.spell_id.as_deref()) {
+                        return false;
+                    }
+                }
+                "Type" | "Data" => {
+                    // Handled at FromContext wrapper level.
+                }
+                other => {
+                    let Some(s) = val.as_str() else {
+                        return false;
+                    };
+                    if self.raw.extra_context.get(other).map(String::as_str) != Some(s) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn matches_component_modifier(
+        &self,
+        modifier: &ComponentModifier,
+        binding: &TemplateBinding<'_>,
+    ) -> bool {
+        if let Some(lc) = &modifier.local_context
+            && let Some(obj) = lc.as_object()
+            && !self.matches_context_object(&modifier.stat.stats_type, obj, binding)
+        {
+            return false;
+        }
+        if let Some(fc) = &modifier.from_context
+            && let Some(fc_obj) = fc.as_object()
+        {
+            if let Some(data_obj) = fc_obj.get("Data").and_then(serde_json::Value::as_object)
+                && !self.matches_context_object(&modifier.stat.stats_type, data_obj, binding)
+            {
+                return false;
+            }
+            if !self.matches_context_object(&modifier.stat.stats_type, fc_obj, binding) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn evaluate_condition(
+        &self,
+        cond: Option<&TypedData>,
+        unmodeled: &mut Vec<SchemaWarning>,
+        source_path: &str,
+    ) -> f64 {
+        let Some(cond) = cond else {
+            return 1.0;
+        };
+        let data = &cond.data;
+        match cond.kind.as_str() {
+            "MelvorBase:CharacterUsingCombatStyle" => {
+                let target = data.get("Style").and_then(serde_json::Value::as_str);
+                if target.is_some() && self.combat_style.as_deref() == target {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "MelvorBase:CharacterUsingStance" => {
+                let target = data.get("Stance").and_then(serde_json::Value::as_str);
+                if target.is_some() && self.attack_stance.as_deref() == target {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "MelvorBase:CombatInArea" => {
+                if self.combat_area_id.is_none() && self.combat_area_category_id.is_none() {
+                    return 0.0;
+                }
+                let area = data.get("Area").and_then(serde_json::Value::as_str);
+                let cat = data.get("Category").and_then(serde_json::Value::as_str);
+                let area_ok = area.is_none_or(|a| self.combat_area_id.as_deref() == Some(a));
+                let cat_ok = cat.is_none_or(|c| self.combat_area_category_id.as_deref() == Some(c));
+                if area_ok && cat_ok { 1.0 } else { 0.0 }
+            }
+            "MelvorBase:EquipmentSlotEquipped" => {
+                let Some(slot) = data.get("Slot").and_then(serde_json::Value::as_str) else {
+                    return 0.0;
+                };
+                if self.active_equipment_slots.contains(slot)
+                    && !self.occupied_only_equipment_slots.contains(slot)
+                {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "MelvorBase:FightingSlayerTask" => {
+                if !self.raw.fighting_slayer_task {
+                    return 0.0;
+                }
+                let style = data.get("PlayerStyle").and_then(serde_json::Value::as_str);
+                if style.is_none_or(|s| self.combat_style.as_deref() == Some(s)) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "MelvorBase:PrayerActive" => {
+                let prayer = data.get("Prayer").and_then(serde_json::Value::as_str);
+                match prayer {
+                    None => {
+                        if self.active_prayers.is_empty() {
+                            0.0
+                        } else {
+                            1.0
+                        }
+                    }
+                    Some(p) => {
+                        if self.active_prayers.contains(p) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                }
+            }
+            "MelvorBase:UsingSpell" => {
+                let target = data.get("Spell").and_then(serde_json::Value::as_str);
+                if target.is_some() && self.spell_id.as_deref() == target {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "MelvorBase:DaySegment" => {
+                let target = data
+                    .get("DaySegment")
+                    .or_else(|| data.get("Segment"))
+                    .and_then(serde_json::Value::as_str);
+                let Some(seg_id) = target else {
+                    return 0.0;
+                };
+                match &self.time_weather {
+                    TimeWeatherConfig::Pinned {
+                        day_segment: Some(pinned),
+                        ..
+                    } => {
+                        if pinned == seg_id {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    TimeWeatherConfig::AverageFullCycle
+                    | TimeWeatherConfig::Pinned {
+                        day_segment: None, ..
+                    } => self.day_segment_weights.get(seg_id).copied().unwrap_or(0.0),
+                }
+            }
+            "MelvorBase:Weather" => {
+                let target = data
+                    .get("Weather")
+                    .or_else(|| data.get("WeatherType"))
+                    .and_then(serde_json::Value::as_str);
+                let Some(weather_id) = target else {
+                    return 0.0;
+                };
+                match &self.time_weather {
+                    TimeWeatherConfig::Pinned {
+                        weather_type: Some(pinned),
+                        ..
+                    } => {
+                        if pinned == weather_id {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    TimeWeatherConfig::AverageFullCycle
+                    | TimeWeatherConfig::Pinned {
+                        weather_type: None, ..
+                    } => self.weather_weights.get(weather_id).copied().unwrap_or(0.0),
+                }
+            }
+            other => {
+                unmodeled.push(SchemaWarning {
+                    kind: SchemaWarningKind::UnknownCondition,
+                    path: source_path.to_string(),
+                    key: other.to_string(),
+                    detail: format!(
+                        "Unmodeled runtime modifier condition `{other}` evaluated conservatively as inactive"
+                    ),
+                });
+                0.0
+            }
+        }
+    }
+}
+
+fn matches_opt(val: &serde_json::Value, active: Option<&str>) -> bool {
+    let Some(target) = val.as_str() else {
+        return false;
+    };
+    active == Some(target)
+}
+
+fn evaluate_scaling(
+    scaling: Option<&TypedData>,
+    profile: &PlayerProfile,
+    unmodeled: &mut Vec<SchemaWarning>,
+    source_path: &str,
+) -> f64 {
+    let Some(scaling) = scaling else {
+        return 1.0;
+    };
+    match scaling.kind.as_str() {
+        "MelvorBase:Level" => {
+            let entity = scaling
+                .data
+                .get("Experience")
+                .and_then(|e| e.get("Entity"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    scaling
+                        .data
+                        .get("Skill")
+                        .and_then(serde_json::Value::as_str)
+                });
+            match entity {
+                Some(skill_id) => f64::from(profile.skill_level(skill_id)),
+                None => 0.0,
+            }
+        }
+        other => {
+            unmodeled.push(SchemaWarning {
+                kind: SchemaWarningKind::UnknownScaling,
+                path: source_path.to_string(),
+                key: other.to_string(),
+                detail: format!(
+                    "Unmodeled runtime modifier scaling `{other}` defaulted to factor 1.0"
+                ),
+            });
+            1.0
+        }
+    }
+}
+
+// ==================== Modifier Collector ====================
+
+struct Collector<'a> {
+    profile: &'a PlayerProfile,
+    resolved: &'a ResolvedContext<'a>,
+    global_contribs: BTreeMap<String, Vec<ModifierContribution>>,
+    component_contribs: BTreeMap<String, Vec<ModifierContribution>>,
+    unmodeled: Vec<SchemaWarning>,
+}
+
+impl<'a> Collector<'a> {
+    fn new(
+        catalog: &GameCatalog,
+        profile: &'a PlayerProfile,
+        resolved: &'a ResolvedContext<'a>,
+    ) -> Self {
+        let unmodeled: Vec<SchemaWarning> = catalog
+            .unmodeled_schema_warnings
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.kind,
+                    SchemaWarningKind::UnknownModifier
+                        | SchemaWarningKind::UnknownCondition
+                        | SchemaWarningKind::UnknownScaling
+                )
+            })
+            .cloned()
+            .collect();
+
+        Self {
+            profile,
+            resolved,
+            global_contribs: BTreeMap::new(),
+            component_contribs: BTreeMap::new(),
+            unmodeled,
+        }
+    }
+
+    fn apply_bundle(
+        &mut self,
+        source_kind: ModifierSourceKind,
+        source_id: &str,
+        source_name: &str,
+        bundle: &ModifierBundle,
+        source_multiplier: f64,
+        binding: &TemplateBinding<'_>,
+    ) {
+        if source_multiplier == 0.0 {
+            return;
+        }
+        for g in &bundle.global {
+            self.apply_global(source_kind, source_id, source_name, g, source_multiplier);
+        }
+        for c in &bundle.component {
+            self.apply_component(
+                source_kind,
+                source_id,
+                source_name,
+                c,
+                source_multiplier,
+                binding,
+            );
+        }
+    }
+
+    fn apply_components(
+        &mut self,
+        source_kind: ModifierSourceKind,
+        source_id: &str,
+        source_name: &str,
+        mods: &[ComponentModifier],
+        source_multiplier: f64,
+        binding: &TemplateBinding<'_>,
+    ) {
+        if source_multiplier == 0.0 {
+            return;
+        }
+        for c in mods {
+            self.apply_component(
+                source_kind,
+                source_id,
+                source_name,
+                c,
+                source_multiplier,
+                binding,
+            );
+        }
+    }
+
+    fn apply_global(
+        &mut self,
+        source_kind: ModifierSourceKind,
+        source_id: &str,
+        source_name: &str,
+        modifier: &GlobalModifier,
+        source_multiplier: f64,
+    ) {
+        if !is_known_global_stat_group(&modifier.stat_group) {
+            self.unmodeled.push(SchemaWarning {
+                kind: SchemaWarningKind::UnknownModifier,
+                path: format!("{source_kind:?}:{source_id}"),
+                key: modifier.stat_group.clone(),
+                detail: format!("Unmodeled global stat group `{}`", modifier.stat_group),
+            });
+        }
+        let cond_weight = self.resolved.evaluate_condition(
+            modifier.condition.as_ref(),
+            &mut self.unmodeled,
+            source_id,
+        );
+        if cond_weight == 0.0 {
+            return;
+        }
+        let scaling = evaluate_scaling(
+            modifier.scaling.as_ref(),
+            self.profile,
+            &mut self.unmodeled,
+            source_id,
+        );
+        let effective = modifier.value * source_multiplier * scaling * cond_weight;
+        if effective == 0.0 {
+            return;
+        }
+        self.global_contribs
+            .entry(modifier.stat_group.clone())
+            .or_default()
+            .push(ModifierContribution {
+                source_kind,
+                source_id: source_id.to_string(),
+                source_name: source_name.to_string(),
+                base_value: modifier.value,
+                source_multiplier,
+                scaling_factor: scaling,
+                condition_weight: cond_weight,
+                effective_value: effective,
+                via_stat_group: None,
+            });
+    }
+
+    fn apply_component(
+        &mut self,
+        source_kind: ModifierSourceKind,
+        source_id: &str,
+        source_name: &str,
+        modifier: &ComponentModifier,
+        source_multiplier: f64,
+        binding: &TemplateBinding<'_>,
+    ) {
+        if !is_known_component_stat(&modifier.stat.stats_type, &modifier.stat.name) {
+            let full = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
+            self.unmodeled.push(SchemaWarning {
+                kind: SchemaWarningKind::UnknownModifier,
+                path: format!("{source_kind:?}:{source_id}"),
+                key: full.clone(),
+                detail: format!("Unmodeled component stat `{full}`"),
+            });
+        }
+        if !self.resolved.matches_component_modifier(modifier, binding) {
+            return;
+        }
+        let cond_weight = self.resolved.evaluate_condition(
+            modifier.condition.as_ref(),
+            &mut self.unmodeled,
+            source_id,
+        );
+        if cond_weight == 0.0 {
+            return;
+        }
+        let scaling = evaluate_scaling(
+            modifier.scaling.as_ref(),
+            self.profile,
+            &mut self.unmodeled,
+            source_id,
+        );
+        let effective = modifier.value * source_multiplier * scaling * cond_weight;
+        if effective == 0.0 {
+            return;
+        }
+        let key = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
+        self.component_contribs
+            .entry(key)
+            .or_default()
+            .push(ModifierContribution {
+                source_kind,
+                source_id: source_id.to_string(),
+                source_name: source_name.to_string(),
+                base_value: modifier.value,
+                source_multiplier,
+                scaling_factor: scaling,
+                condition_weight: cond_weight,
+                effective_value: effective,
+                via_stat_group: None,
+            });
+    }
+
+    fn current_component_sum(&self, stats_type: &str, name: &str) -> f64 {
+        let key = component_stat_key(stats_type, name);
+        self.component_contribs
+            .get(&key)
+            .map_or(0.0, |v| v.iter().map(|c| c.effective_value).sum())
+    }
+}
+
+/// Aggregates all active Global and Component modifiers across every live Melvor Idle 2 source
+/// for `(catalog, profile, loadout, ctx)`, recording full provenance, clamps, and unmodeled warnings.
+pub fn aggregate_stats(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+) -> AggregatedStats {
+    // 1. Validate active equipment slots (12 live slots; strip Tier-1 disabled RingSlot2; handle 2H occupies_slots)
+    let mut active_equipment_slots: BTreeSet<String> = BTreeSet::new();
+    let mut occupied_only_equipment_slots: BTreeSet<String> = BTreeSet::new();
+    let mut active_equipment_items: BTreeMap<String, String> = BTreeMap::new(); // slot -> item_id
+
+    for (slot_id, item_id) in &loadout.equipment {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            continue;
+        }
+        if !catalog.equipment_slots.is_empty() {
+            let Some(slot_def) = catalog.equipment_slots.get(slot_id) else {
+                continue;
+            };
+            if !is_slot_unlocked(
+                &slot_def.unlock_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            ) {
+                continue;
+            }
+        }
+        // Respect ammo consumable config if this slot holds ammo governed by `loadout.ammo`
+        if let Some(ammo_cfg) = &loadout.ammo
+            && ammo_cfg.item_id == *item_id
+            && !is_consumable_active(ammo_cfg, profile, ctx.require_consumable_stock)
+        {
+            continue;
+        }
+        active_equipment_slots.insert(slot_id.clone());
+        active_equipment_items.insert(slot_id.clone(), item_id.clone());
+    }
+
+    // Identify secondary slots occupied by multi-slot (2H) weapons (e.g., `StoneMallet` with
+    // `Type = MelvorBase:Weapon`, `OccupiesSlots = ["MelvorBase:Offhand"]`) so we neither
+    // double-count nor falsely satisfy `EquipmentSlotEquipped(Offhand)`.
+    let mut skip_duplicate_equip_slots: BTreeSet<String> = BTreeSet::new();
+    for (slot_id, item_id) in &active_equipment_items {
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(eq) = &item.capabilities.equipment
+            && !eq.occupies_slots.is_empty()
+        {
+            let is_secondary = eq.occupies_slots.iter().any(|occ| occ == slot_id)
+                && catalog
+                    .equipment_slots
+                    .get(slot_id)
+                    .is_none_or(|s| s.fits_type != eq.equipment_type);
+            if is_secondary {
+                occupied_only_equipment_slots.insert(slot_id.clone());
+                skip_duplicate_equip_slots.insert(slot_id.clone());
+                continue;
+            }
+            for occ in &eq.occupies_slots {
+                if occ != slot_id {
+                    occupied_only_equipment_slots.insert(occ.clone());
+                    if active_equipment_items.get(occ) == Some(item_id) {
+                        skip_duplicate_equip_slots.insert(occ.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Validate active prayers (strip Tier-1 disabled UniqueCombatSlot; check slot unlock)
+    let mut active_prayers: BTreeSet<String> = BTreeSet::new();
+    let mut active_prayer_entries: Vec<(String, String)> = Vec::new();
+    for (slot_id, prayer_id) in &loadout.prayers {
+        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
+            continue;
+        }
+        if !catalog.prayer_slots.is_empty() {
+            let Some(slot_def) = catalog.prayer_slots.get(slot_id) else {
+                continue;
+            };
+            if !is_slot_unlocked(
+                &slot_def.unlock_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            ) {
+                continue;
+            }
+        }
+        if catalog.prayers.contains_key(prayer_id) {
+            active_prayers.insert(prayer_id.clone());
+            active_prayer_entries.push((slot_id.clone(), prayer_id.clone()));
+        }
+    }
+
+    let resolved = build_resolved_context(
+        catalog,
+        profile,
+        loadout,
+        ctx,
+        active_equipment_slots,
+        occupied_only_equipment_slots,
+        active_prayers,
+    );
+
+    let mut collector = Collector::new(catalog, profile, &resolved);
+    let default_binding = TemplateBinding::default();
+
+    // ==================== Source 1: Equipment ====================
+    let mut unique_equipped_item_ids: BTreeSet<String> = BTreeSet::new();
+    for (slot_id, item_id) in &active_equipment_items {
+        if skip_duplicate_equip_slots.contains(slot_id) {
+            continue;
+        }
+        unique_equipped_item_ids.insert(item_id.clone());
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(eq) = &item.capabilities.equipment
+            && let Some(bonuses) = &eq.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::Equipment,
+                &item.id,
+                &item.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 2: Toolbelt Slots (175) & Potions ====================
+    let potion_item_id = loadout.potion.as_ref().map(|p| p.item_id.as_str());
+    let mut unique_toolbelt_item_ids: BTreeSet<String> = BTreeSet::new();
+    let mut applied_extra_slots: BTreeSet<String> = BTreeSet::new();
+
+    for (slot_id, item_id) in &loadout.toolbelt {
+        if !catalog.toolbelt_slots.is_empty() {
+            let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) else {
+                continue;
+            };
+            if !is_slot_unlocked(
+                &slot_def.unlock_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            ) {
+                continue;
+            }
+        }
+
+        // If this item is governed by `loadout.potion`, apply it once under the Potion step below
+        // (prevents double-counting saves that populate both `toolbelt` and `potion`).
+        if potion_item_id == Some(item_id.as_str()) {
+            continue;
+        }
+
+        // Respect `extra_consumables` config if this slot or item is governed there.
+        if let Some(extra_cfg) = loadout.extra_consumables.get(slot_id).or_else(|| {
+            loadout
+                .extra_consumables
+                .values()
+                .find(|c| c.item_id == *item_id)
+        }) && !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock)
+        {
+            applied_extra_slots.insert(slot_id.clone());
+            continue;
+        }
+        applied_extra_slots.insert(slot_id.clone());
+        unique_toolbelt_item_ids.insert(item_id.clone());
+
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(tb) = &item.capabilities.toolbelt
+            && let Some(bonuses) = &tb.bonuses
+        {
+            let kind = if slot_id.contains("Potion") || tb.fits_in_slot.contains("Potion") {
+                ModifierSourceKind::Potion
+            } else {
+                ModifierSourceKind::Toolbelt
+            };
+            collector.apply_bundle(
+                kind,
+                &item.id,
+                &item.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // Active Potion (from `loadout.potion`)
+    if let Some(potion_cfg) = &loadout.potion
+        && is_consumable_active(potion_cfg, profile, ctx.require_consumable_stock)
+        && let Some(item) = catalog.items.get(&potion_cfg.item_id)
+        && let Some(tb) = &item.capabilities.toolbelt
+    {
+        let slot_ok = catalog
+            .toolbelt_slots
+            .get(&tb.fits_in_slot)
+            .is_none_or(|slot_def| {
+                is_slot_unlocked(
+                    &slot_def.unlock_requirements,
+                    profile,
+                    catalog,
+                    ctx.ignore_unlock_requirements,
+                )
+            });
+        if slot_ok {
+            unique_toolbelt_item_ids.insert(item.id.clone());
+            if let Some(bonuses) = &tb.bonuses {
+                collector.apply_bundle(
+                    ModifierSourceKind::Potion,
+                    &item.id,
+                    &item.display_name,
+                    bonuses,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // Extra consumables configured outside `loadout.toolbelt`
+    for (slot_id, extra_cfg) in &loadout.extra_consumables {
+        if applied_extra_slots.contains(slot_id) {
+            continue;
+        }
+        if !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock) {
+            continue;
+        }
+        if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
+            && !is_slot_unlocked(
+                &slot_def.unlock_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            )
+        {
+            continue;
+        }
+        if let Some(item) = catalog.items.get(&extra_cfg.item_id)
+            && let Some(tb) = &item.capabilities.toolbelt
+            && let Some(bonuses) = &tb.bonuses
+        {
+            unique_toolbelt_item_ids.insert(item.id.clone());
+            collector.apply_bundle(
+                ModifierSourceKind::Toolbelt,
+                &item.id,
+                &item.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 3: Equipment & Toolbelt Set Bonuses (42 sets) ====================
+    for set_bonus in catalog.equipment_set_bonuses.values() {
+        let eq_count = set_bonus
+            .items
+            .iter()
+            .filter(|id| unique_equipped_item_ids.contains(*id))
+            .count() as u32;
+        let tb_count = set_bonus
+            .items
+            .iter()
+            .filter(|id| unique_toolbelt_item_ids.contains(*id))
+            .count() as u32;
+        for tier in &set_bonus.bonuses {
+            if eq_count >= tier.item_count || tb_count >= tier.item_count {
+                let label = format!("{} ({}-piece)", set_bonus.display_name, tier.item_count);
+                collector.apply_bundle(
+                    ModifierSourceKind::SetBonus,
+                    &set_bonus.id,
+                    &label,
+                    &tier.modifiers,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // ==================== Source 4: Prayers ====================
+    for (_slot_id, prayer_id) in &active_prayer_entries {
+        if let Some(prayer) = catalog.prayers.get(prayer_id)
+            && let Some(bonuses) = &prayer.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::Prayer,
+                &prayer.id,
+                &prayer.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 5: Food Passive Bonuses ====================
+    if let Some(food_cfg) = &loadout.food
+        && is_consumable_active(food_cfg, profile, ctx.require_consumable_stock)
+        && let Some(item) = catalog.items.get(&food_cfg.item_id)
+        && let Some(food_cap) = &item.capabilities.food
+        && let Some(bonuses) = &food_cap.bonuses
+    {
+        collector.apply_bundle(
+            ModifierSourceKind::Food,
+            &item.id,
+            &item.display_name,
+            bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+
+    // ==================== Source 6: Shop Purchases (multiplier = purchase count) ====================
+    let mut shop_ids: Vec<&String> = profile.shop_purchases.keys().collect();
+    shop_ids.sort();
+    for purchase_id in shop_ids {
+        if DISABLED_SHOP_IDS.contains(&purchase_id.as_str()) {
+            continue;
+        }
+        let count = profile.shop_purchase_count(purchase_id);
+        if count == 0 {
+            continue;
+        }
+        if let Some(sp) = catalog.shop_purchases.get(purchase_id)
+            && let Some(bonuses) = &sp.provides.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::Shop,
+                &sp.id,
+                &sp.display_name,
+                bonuses,
+                f64::from(count),
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 7: Mastery Guild Ranks & Bonuses ====================
+    for bonus in catalog.mastery_guild_bonuses.values() {
+        let active = profile.mastery_guild_bonuses.contains(&bonus.id)
+            || (!bonus.requirements.is_empty()
+                && evaluate_requirements(&bonus.requirements, profile, catalog).is_unlocked());
+        if active && let Some(bonuses) = &bonus.rewards.bonuses {
+            collector.apply_bundle(
+                ModifierSourceKind::MasteryGuild,
+                &bonus.id,
+                &bonus.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 8: Pets ====================
+    for pet_id in &profile.owned_pets {
+        if let Some(pet) = catalog.pets.get(pet_id)
+            && let Some(bonuses) = &pet.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::Pet,
+                &pet.id,
+                &pet.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 9: Astrology Nodes & PerMinorNodeBonuses ====================
+    let mut const_ids: Vec<&String> = profile.astrology_constellations.keys().collect();
+    const_ids.sort();
+    for const_id in const_ids {
+        let Some(state) = profile.astrology_constellations.get(const_id) else {
+            continue;
+        };
+        for minor_id in &state.unlocked_minor_nodes {
+            if let Some(node) = catalog.astrology_nodes.get(minor_id)
+                && let Some(bonuses) = &node.bonuses
+            {
+                collector.apply_bundle(
+                    ModifierSourceKind::AstrologyNode,
+                    &node.id,
+                    &node.display_name,
+                    bonuses,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+        for major_id in &state.unlocked_major_nodes {
+            if let Some(node) = catalog.astrology_nodes.get(major_id)
+                && let Some(bonuses) = &node.bonuses
+            {
+                collector.apply_bundle(
+                    ModifierSourceKind::AstrologyNode,
+                    &node.id,
+                    &node.display_name,
+                    bonuses,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+        if let Some(constellation) = catalog.astrology_constellations.get(const_id)
+            && let Some(per_minor) = &constellation.per_minor_node_bonuses
+        {
+            let minor_count = if constellation.minor_nodes.is_empty() {
+                state.unlocked_minor_nodes.len()
+            } else {
+                state
+                    .unlocked_minor_nodes
+                    .iter()
+                    .filter(|id| constellation.minor_nodes.contains(*id))
+                    .count()
+            };
+            if minor_count > 0 {
+                collector.apply_bundle(
+                    ModifierSourceKind::AstrologyPerMinorNode,
+                    &constellation.id,
+                    &format!("{} (Per Minor Node)", constellation.display_name),
+                    per_minor,
+                    minor_count as f64,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // ==================== Source 10: Fishing Bait ====================
+    if ctx.skill_id.as_deref() == Some("MelvorBase:Fishing")
+        && let Some(bait_cfg) = &loadout.bait
+        && is_consumable_active(bait_cfg, profile, ctx.require_consumable_stock)
+        && let Some(item) = catalog.items.get(&bait_cfg.item_id)
+        && let Some(fb) = &item.capabilities.fishing_bait
+        && let Some(bonuses) = &fb.bonuses
+    {
+        collector.apply_bundle(
+            ModifierSourceKind::FishingBait,
+            &item.id,
+            &item.display_name,
+            bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+
+    // ==================== Source 11: Hunting Journal, Trapless, Bait, Trap & Fail Bonuses ====================
+    if let Some(animal_id) = resolved.hunting_animal_id.as_deref()
+        && let Some(animal) = catalog.hunting_animals.get(animal_id)
+    {
+        // Hunting Journal Bonuses (UnlockLevel <= journal_level when log_to_journal)
+        if animal.log_to_journal {
+            let journal_level = profile
+                .hunting_journal
+                .get(&animal.id)
+                .map_or(1, |j| j.journal_level);
+            for jbonus in catalog.hunting_journal_bonuses.values() {
+                if jbonus.unlock_level <= journal_level {
+                    collector.apply_components(
+                        ModifierSourceKind::HuntingJournal,
+                        &jbonus.id,
+                        &format!("{} Journal Lv.{}", animal.display_name, jbonus.unlock_level),
+                        &jbonus.journal_modifier_template,
+                        1.0,
+                        &default_binding,
+                    );
+                }
+            }
+        }
+
+        // Trapless vs Trap + TrapFailCount
+        let trapless_active = loadout.trapless_enabled
+            && animal.enable_trapless
+            && is_slot_unlocked(
+                &animal.trapless_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            );
+        if trapless_active {
+            collector.apply_components(
+                ModifierSourceKind::HuntingTrapless,
+                &animal.id,
+                &format!("{} (Trapless)", animal.display_name),
+                &animal.trapless_bonuses,
+                1.0,
+                &default_binding,
+            );
+        } else if let Some(trap_cfg) = &loadout.trap
+            && is_consumable_active(trap_cfg, profile, ctx.require_consumable_stock)
+            && let Some(trap_item) = catalog.items.get(&trap_cfg.item_id)
+            && let Some(ht) = &trap_item.capabilities.hunting_trap
+        {
+            collector.apply_components(
+                ModifierSourceKind::HuntingTrap,
+                &trap_item.id,
+                &trap_item.display_name,
+                &ht.trap_bonuses,
+                1.0,
+                &default_binding,
+            );
+            if ctx.hunting_trap_fail_count > 0 {
+                collector.apply_components(
+                    ModifierSourceKind::HuntingTrapFail,
+                    &trap_item.id,
+                    &format!("{} (Trap Fail Bonus)", trap_item.display_name),
+                    &ht.fail_bonuses,
+                    f64::from(ctx.hunting_trap_fail_count),
+                    &default_binding,
+                );
+            }
+        }
+
+        // Preferred Bait Modifier Template
+        let bait_active = ctx.hunting_bait_active
+            || loadout.bait.as_ref().is_some_and(|bait_cfg| {
+                is_consumable_active(bait_cfg, profile, ctx.require_consumable_stock)
+                    && animal.preferred_bait.as_deref() == Some(bait_cfg.item_id.as_str())
+            });
+        if bait_active && !animal.bait_modifier_template.is_empty() {
+            collector.apply_components(
+                ModifierSourceKind::HuntingBait,
+                &animal.id,
+                &format!("{} (Preferred Bait)", animal.display_name),
+                &animal.bait_modifier_template,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Source 12: Thieving Distractions & Heist Bonuses ====================
+    if ctx.skill_id.as_deref() == Some("MelvorBase:Thieving") {
+        for loc in catalog.thieving_locations.values() {
+            for dist_id in &loc.available_distractions {
+                let Some(dist) = catalog.thieving_distractions.get(dist_id) else {
+                    continue;
+                };
+                let derived_ok = (!dist.requirements.is_empty()
+                    || dist.linked_shop_purchase.is_some())
+                    && dist
+                        .linked_shop_purchase
+                        .as_deref()
+                        .is_none_or(|p| profile.shop_purchase_count(p) > 0)
+                    && evaluate_requirements(&dist.requirements, profile, catalog).is_unlocked();
+                if !profile.thieving_distractions.contains(dist_id) && !derived_ok {
+                    continue;
+                }
+                let binding = TemplateBinding {
+                    category_id: Some(&loc.id),
+                    ..Default::default()
+                };
+                collector.apply_components(
+                    ModifierSourceKind::ThievingDistraction,
+                    &dist.id,
+                    &dist.display_name,
+                    &dist.bonuses,
+                    1.0,
+                    &binding,
+                );
+            }
+        }
+        for recipe in catalog.thieving_recipes.values() {
+            for heist_id in &recipe.heist_bonuses {
+                let Some(heist) = catalog.thieving_heist_bonuses.get(heist_id) else {
+                    continue;
+                };
+                let derived_ok = !heist.requirements.is_empty()
+                    && evaluate_requirements(&heist.requirements, profile, catalog).is_unlocked();
+                if !profile.thieving_heist_bonuses.contains(heist_id) && !derived_ok {
+                    continue;
+                }
+                let binding = TemplateBinding {
+                    recipe_id: Some(&recipe.id),
+                    ..Default::default()
+                };
+                collector.apply_components(
+                    ModifierSourceKind::ThievingHeist,
+                    &heist.id,
+                    &heist.display_name,
+                    &heist.bonuses,
+                    1.0,
+                    &binding,
+                );
+            }
+        }
+    }
+
+    // ==================== Source 13: Farming Watering & Compost (plot-scoped) ====================
+    if let Some(plot_id) = resolved.farming_plot_id.as_deref() {
+        let plot_binding = TemplateBinding {
+            plot_id: Some(plot_id),
+            ..Default::default()
+        };
+        if ctx.farming_watered
+            && let Some(plot) = catalog.farming_plots.get(plot_id)
+            && let Some(cat) = catalog.farming_categories.get(&plot.category)
+        {
+            collector.apply_components(
+                ModifierSourceKind::FarmingWatering,
+                &cat.id,
+                &format!("{} (Watering)", cat.display_name),
+                &cat.watering_modifier_template,
+                1.0,
+                &plot_binding,
+            );
+        }
+        let compost_id = ctx.farming_compost_item_id.as_deref().or_else(|| {
+            profile
+                .farming
+                .plot_assignments
+                .get(plot_id)
+                .and_then(|a| a.compost_item_id.as_deref())
+        });
+        if let Some(cid) = compost_id
+            && let Some(item) = catalog.items.get(cid)
+            && let Some(compost) = &item.capabilities.compost
+        {
+            collector.apply_components(
+                ModifierSourceKind::FarmingCompost,
+                &item.id,
+                &item.display_name,
+                &compost.compost_modifier_template,
+                1.0,
+                &plot_binding,
+            );
+        }
+    }
+
+    // ==================== Source 14: Ranching GlobalBonuses, SelfBonuses, Upgrades & PackSatisfaction ====================
+    let ranching_displaced = ctx
+        .displace_global_buffs
+        .unwrap_or(profile.ranching.displace_global_buffs);
+    let check_ranching_unlocks =
+        !profile.ranching.unlocked_lands.is_empty() || !profile.unlocked_ranching_lands.is_empty();
+
+    if !ranching_displaced {
+        // Deduplicate by (animal_id, variant_id) matching `ActiveRanchingAnimal`:
+        // `Component.Modifiers.AddOrUpdate(Recipe, variant.Variant.GlobalBonuses)`.
+        let mut applied_ranch_globals: BTreeSet<(String, String)> = BTreeSet::new();
+        for (land_id, enc) in &profile.ranching.enclosures {
+            if ctx.displaced_ranching_lands.contains(land_id) {
+                continue;
+            }
+            if check_ranching_unlocks && !profile.is_ranching_land_unlocked(land_id) {
+                continue;
+            }
+            for slot in &enc.animals {
+                if slot.count == 0 {
+                    continue;
+                }
+                let variant_id = slot.variant_id.as_deref().or_else(|| {
+                    catalog
+                        .ranching_animals
+                        .get(&slot.animal_id)
+                        .and_then(|a| a.base_variant.as_deref())
+                });
+                let Some(vid) = variant_id else {
+                    continue;
+                };
+                let dedup_key = (slot.animal_id.clone(), vid.to_string());
+                if !applied_ranch_globals.insert(dedup_key) {
+                    continue;
+                }
+                if let Some(variant) = catalog.ranching_animal_variants.get(vid)
+                    && let Some(global_bonuses) = &variant.global_bonuses
+                {
+                    collector.apply_bundle(
+                        ModifierSourceKind::RanchingGlobal,
+                        &variant.id,
+                        &variant.display_name,
+                        global_bonuses,
+                        1.0,
+                        &default_binding,
+                    );
+                }
+            }
+        }
+    }
+
+    // Local Ranching variant SelfBonuses & EnclosureUpgrades
+    if let Some(vid) = resolved.ranching_variant_id.as_deref()
+        && let Some(variant) = catalog.ranching_animal_variants.get(vid)
+    {
+        collector.apply_components(
+            ModifierSourceKind::RanchingSelf,
+            &variant.id,
+            &variant.display_name,
+            &variant.self_bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+    if let Some(land_id) = resolved.ranching_land_id.as_deref()
+        && let Some(enc) = profile.ranching.enclosures.get(land_id)
+    {
+        for upg_id in &enc.active_upgrades {
+            if let Some(upg) = catalog.ranching_enclosure_upgrades.get(upg_id) {
+                collector.apply_components(
+                    ModifierSourceKind::RanchingEnclosureUpgrade,
+                    &upg.id,
+                    &upg.display_name,
+                    &upg.bonuses,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // Ranching PackSatisfactionBonuses (`docs/formula-spec.md` §6.6)
+    let ranching_pack_satisfaction = resolved.ranching_animal_id.as_deref().and_then(|aid| {
+        let animal = catalog.ranching_animals.get(aid)?;
+        let same_species_count = ctx.ranching_same_species_count.unwrap_or_else(|| {
+            resolved
+                .ranching_land_id
+                .as_deref()
+                .and_then(|lid| profile.ranching.enclosures.get(lid))
+                .map_or(0, |enc| {
+                    enc.animals
+                        .iter()
+                        .filter(|s| s.animal_id == aid)
+                        .map(|s| s.count)
+                        .sum()
+                })
+        });
+        let mut contribs = Vec::new();
+        for bonus in &animal.pack_satisfaction_bonuses {
+            if same_species_count >= bonus.animal_count {
+                contribs.push(ModifierContribution {
+                    source_kind: ModifierSourceKind::RanchingPackSatisfaction,
+                    source_id: bonus.id.clone(),
+                    source_name: format!(
+                        "{} Pack ({}+ animals)",
+                        animal.display_name, bonus.animal_count
+                    ),
+                    base_value: bonus.satisfaction,
+                    source_multiplier: 1.0,
+                    scaling_factor: 1.0,
+                    condition_weight: 1.0,
+                    effective_value: bonus.satisfaction,
+                    via_stat_group: None,
+                });
+            }
+        }
+        Some(StatBreakdown::from_contributions(
+            "MelvorBase:RanchingAction::PackSatisfaction",
+            contribs,
+            None,
+            None,
+        ))
+    });
+
+    // ==================== Source 15: Combat Contextual Sources ====================
+    if let Some(stance_id) = resolved.attack_stance.as_deref()
+        && let Some(stance) = catalog.attack_stances.get(stance_id)
+        && let Some(bonuses) = &stance.bonuses
+    {
+        collector.apply_bundle(
+            ModifierSourceKind::AttackStance,
+            &stance.id,
+            &stance.display_name,
+            bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+    if let Some(imb_id) = loadout.magic_imbuement.as_deref()
+        && let Some(imb) = catalog.imbuements.get(imb_id)
+        && let Some(bonuses) = &imb.bonuses
+    {
+        collector.apply_bundle(
+            ModifierSourceKind::Imbuement,
+            &imb.id,
+            &imb.display_name,
+            bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+    if !ctx.is_enemy {
+        if let (Some(p_style), Some(e_style)) = (
+            resolved.combat_style.as_deref(),
+            resolved.enemy_style.as_deref(),
+        ) {
+            for tri in catalog.combat_triangle_bonuses.values() {
+                if tri.player_style == p_style
+                    && tri.enemy_style == e_style
+                    && let Some(bonuses) = &tri.bonuses
+                {
+                    collector.apply_bundle(
+                        ModifierSourceKind::CombatTriangle,
+                        &tri.id,
+                        &tri.display_name,
+                        bonuses,
+                        1.0,
+                        &default_binding,
+                    );
+                }
+            }
+        }
+        if let Some(e_el) = resolved.enemy_element.as_deref() {
+            for p_el in &resolved.elements {
+                for eb in catalog.elemental_bonuses.values() {
+                    if eb.player_element == *p_el
+                        && eb.enemy_element == e_el
+                        && let Some(bonuses) = &eb.bonuses
+                    {
+                        collector.apply_bundle(
+                            ModifierSourceKind::ElementalBonus,
+                            &eb.id,
+                            &eb.display_name,
+                            bonuses,
+                            1.0,
+                            &default_binding,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cat_id) = resolved.combat_area_category_id.as_deref()
+        && let Some(cat) = catalog.combat_area_categories.get(cat_id)
+        && let Some(bonuses) = &cat.bonuses
+    {
+        collector.apply_bundle(
+            ModifierSourceKind::CombatAreaCategory,
+            &cat.id,
+            &cat.display_name,
+            bonuses,
+            1.0,
+            &default_binding,
+        );
+    }
+
+    let mut passive_ids: BTreeSet<&str> = ctx
+        .active_combat_passives
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(area_id) = resolved.combat_area_id.as_deref() {
+        if let Some(area) = catalog.combat_areas.get(area_id) {
+            for pid in &area.passives {
+                passive_ids.insert(pid.as_str());
+            }
+        } else if let Some(dungeon) = catalog.dungeons.get(area_id) {
+            for pid in &dungeon.passives {
+                passive_ids.insert(pid.as_str());
+            }
+        }
+    }
+    for pid in passive_ids {
+        if let Some(passive) = catalog.combat_passives.get(pid) {
+            collector.apply_bundle(
+                ModifierSourceKind::CombatPassive,
+                &passive.id,
+                &passive.display_name,
+                &passive.modifiers,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    for eff_id in &ctx.active_overgrowth_effects {
+        if let Some(eff) = catalog.overgrowth_effects.get(eff_id)
+            && resolved
+                .category_id
+                .as_deref()
+                .is_none_or(|c| c == eff.applies_to_category)
+        {
+            collector.apply_components(
+                ModifierSourceKind::OvergrowthEffect,
+                &eff.id,
+                &eff.display_name,
+                &eff.bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+    for ev_id in &ctx.active_astrology_bonus_events {
+        if let Some(ev) = catalog.astrology_bonuses_events.get(ev_id)
+            && let Some(bonuses) = &ev.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::AstrologyBonusesEvent,
+                &ev.id,
+                &ev.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+    for ev_id in &ctx.active_rare_bonus_events {
+        if let Some(ev) = catalog.rare_bonuses_events.get(ev_id)
+            && let Some(bonuses) = &ev.bonuses
+        {
+            collector.apply_bundle(
+                ModifierSourceKind::RareBonusesEvent,
+                &ev.id,
+                &ev.display_name,
+                bonuses,
+                1.0,
+                &default_binding,
+            );
+        }
+    }
+
+    // ==================== Pass 2a: Farming `BonusesWhenGrown` (honoring displacement & `PercentBonusesWhileGrowing`) ====================
+    let farming_displaced = ctx
+        .displace_global_buffs
+        .unwrap_or(profile.farming.displace_global_buffs);
+    if !farming_displaced {
+        let check_farming_unlocks = !profile.farming.unlocked_plots.is_empty()
+            || !profile.unlocked_farming_plots.is_empty();
+        let pct_while_growing = collector
+            .current_component_sum("MelvorBase:FarmingAction", "PercentBonusesWhileGrowing")
+            .max(0.0);
+
+        for (plot_id, assignment) in &profile.farming.plot_assignments {
+            if ctx.displaced_farming_plots.contains(plot_id) {
+                continue;
+            }
+            if check_farming_unlocks && !profile.is_farming_plot_unlocked(plot_id) {
+                continue;
+            }
+            let Some(recipe_id) = assignment.recipe_id.as_deref() else {
+                continue;
+            };
+            let Some(recipe) = catalog.farming_recipes.get(recipe_id) else {
+                continue;
+            };
+            let Some(bonuses) = &recipe.bonuses_when_grown else {
+                continue;
+            };
+            let mult = if assignment.providing_bonuses {
+                1.0
+            } else {
+                pct_while_growing
+            };
+            if mult > 0.0 {
+                collector.apply_bundle(
+                    ModifierSourceKind::FarmingGrown,
+                    &format!("{plot_id}:{recipe_id}"),
+                    &format!("{} ({plot_id})", recipe.display_name),
+                    bonuses,
+                    mult,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // ==================== Pass 2b: Agility `DifficultyMetBonuses` ====================
+    if let Some(obs_id) = resolved.agility_obstacle_id.as_deref()
+        && let Some(obstacle) = catalog.agility_obstacles.get(obs_id)
+    {
+        let flat_diff =
+            collector.current_component_sum("MelvorBase:Agility", "FlatObstacleDifficulty");
+        let effective_difficulty = (obstacle.difficulty + flat_diff).max(0.0);
+        for tech in catalog.agility_techniques.values() {
+            if f64::from(profile.agility_technique_level(&tech.id)) >= effective_difficulty {
+                collector.apply_components(
+                    ModifierSourceKind::AgilityDifficultyMet,
+                    &tech.id,
+                    &format!("{} (Difficulty Met)", tech.display_name),
+                    &tech.difficulty_met_bonuses,
+                    1.0,
+                    &default_binding,
+                );
+            }
+        }
+    }
+
+    // Note: `catalog.firemaking_bonfires` is permanently disabled in Tier-1 and is intentionally
+    // never queried or applied here.
+
+    // ==================== Finalize Global & Attached Component StatBreakdowns ====================
+    let mut global_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
+    for (group, contribs) in &collector.global_contribs {
+        global_stats.insert(
+            group.clone(),
+            StatBreakdown::from_contributions(group.clone(), contribs.clone(), None, None),
+        );
+    }
+
+    // Merge attached Global StatGroup contributions into corresponding Component stats
+    // (mirroring `ModifierQuery` attaching `ModifiableStatTables[stat]` + `StatGroupTables[group]`).
+    let mut merged_component = collector.component_contribs;
+    for &(group_name, targets) in GLOBAL_STAT_GROUP_ATTACHMENTS {
+        if let Some(group_contribs) = collector.global_contribs.get(group_name) {
+            for &(stats_type, stat_name) in targets {
+                let key = component_stat_key(stats_type, stat_name);
+                let dst = merged_component.entry(key).or_default();
+                for c in group_contribs {
+                    let mut cloned = c.clone();
+                    cloned.via_stat_group = Some(group_name.to_string());
+                    dst.push(cloned);
+                }
+            }
+        }
+    }
+
+    let mut component_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
+    for (key, contribs) in merged_component {
+        let (min, max) = match key.split_once("::") {
+            Some((st, nm)) if is_standalone_probability_stat(st, nm) => (Some(0.0), Some(1.0)),
+            _ => (None, None),
+        };
+        component_stats.insert(
+            key.clone(),
+            StatBreakdown::from_contributions(key, contribs, min, max),
+        );
+    }
+
+    // Derived Auto-Eat StatBreakdowns (`docs/formula-spec.md` §4.1)
+    let flat_ae_threshold = component_stats
+        .get("MelvorBase:CombatFood::FlatAutoEatThreshold")
+        .cloned()
+        .unwrap_or_else(|| StatBreakdown::empty("MelvorBase:CombatFood::FlatAutoEatThreshold"));
+    let (ae_thresh_val, ae_thresh_clamped) = StatBreakdown::apply_clamp(
+        BASE_AUTO_EAT_THRESHOLD + flat_ae_threshold.final_value,
+        Some(0.0),
+        Some(1.0),
+    );
+    let auto_eat_threshold = StatBreakdown {
+        stat_key: "MelvorBase:CombatFood::AutoEatThreshold".to_string(),
+        final_value: ae_thresh_val,
+        clamped_from: ae_thresh_clamped,
+        contributions: flat_ae_threshold.contributions,
+    };
+
+    let flat_ae_limit = component_stats
+        .get("MelvorBase:CombatFood::FlatAutoEatLimit")
+        .cloned()
+        .unwrap_or_else(|| StatBreakdown::empty("MelvorBase:CombatFood::FlatAutoEatLimit"));
+    let (ae_limit_val, ae_limit_clamped) = StatBreakdown::apply_clamp(
+        BASE_AUTO_EAT_LIMIT + flat_ae_limit.final_value,
+        Some(0.0),
+        Some(1.0),
+    );
+    let auto_eat_limit = StatBreakdown {
+        stat_key: "MelvorBase:CombatFood::AutoEatLimit".to_string(),
+        final_value: ae_limit_val,
+        clamped_from: ae_limit_clamped,
+        contributions: flat_ae_limit.contributions,
+    };
+
+    let flat_ae_eff = component_stats
+        .get("MelvorBase:CombatFood::FlatAutoEatEfficiency")
+        .cloned()
+        .unwrap_or_else(|| StatBreakdown::empty("MelvorBase:CombatFood::FlatAutoEatEfficiency"));
+    let (ae_eff_val, ae_eff_clamped) = StatBreakdown::apply_clamp(
+        BASE_AUTO_EAT_EFFICIENCY + flat_ae_eff.final_value,
+        Some(0.01),
+        None,
+    );
+    let auto_eat_efficiency = StatBreakdown {
+        stat_key: "MelvorBase:CombatFood::AutoEatEfficiency".to_string(),
+        final_value: ae_eff_val,
+        clamped_from: ae_eff_clamped,
+        contributions: flat_ae_eff.contributions,
+    };
+
+    AggregatedStats {
+        global_stats,
+        component_stats,
+        auto_eat_threshold,
+        auto_eat_limit,
+        auto_eat_efficiency,
+        ranching_pack_satisfaction,
+        unmodeled_modifiers: collector.unmodeled,
+    }
+}
+
+// ==================== Shared Auto-Eat Engine (`docs/formula-spec.md` §4) ====================
+
+/// Shared Auto-Eat configuration matching `FoodComponent` & `CombatFoodStats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoEatConfig {
+    pub max_hp: f64,
+    /// Clamped Auto-Eat threshold fraction in `[0.0, 1.0]` (`clamp(0.25 + FlatAutoEatThreshold, 0, 1)`).
+    pub threshold_fraction: f64,
+    /// Clamped Auto-Eat heal-to limit fraction in `[0.0, 1.0]` (`clamp(1.0 + FlatAutoEatLimit, 0, 1)`).
+    pub limit_fraction: f64,
+    /// Clamped Auto-Eat efficiency multiplier `>= 0.01` (`max(1.0 + FlatAutoEatEfficiency, 0.01)`).
+    pub efficiency: f64,
+    /// Per-food healing after `CombatFoodStats.Healing` (`max((int)(base * (1 + pct) + flat), 1)`).
+    /// Set to `0.0` if no food is equipped.
+    pub food_healing: f64,
+    /// Single-batch food preservation chance in `[0.0, 1.0]`.
+    pub food_preservation_chance: f64,
+    /// If `true`, food stock never decrements (e.g. `DepletionMode::Infinite` / `SelfSustain`).
+    pub infinite_food: bool,
+}
+
+impl AutoEatConfig {
+    /// Exact trigger threshold in HP: `Math.Round(AutoEatThreshold * Health.Max)` (banker's rounding `ToEven`).
+    pub fn threshold_hp(&self) -> f64 {
+        (self.threshold_fraction.clamp(0.0, 1.0) * self.max_hp.max(1.0)).round_ties_even()
+    }
+
+    /// Exact Auto-Eat heal target in HP (`AutoEatLimit * Health.Max`).
+    pub fn limit_hp(&self) -> f64 {
+        self.limit_fraction.clamp(0.0, 1.0) * self.max_hp.max(1.0)
+    }
+
+    /// Exact HP healed per food consumed by Auto-Eat: `max((int)(Healing * AutoEatEfficiency), 1)`
+    /// (returns `0.0` when `food_healing <= 0.0`, i.e., no food selected).
+    pub fn auto_eat_healing(&self) -> f64 {
+        if self.food_healing <= 0.0 {
+            return 0.0;
+        }
+        (self.food_healing.max(1.0) * self.efficiency.max(0.01))
+            .trunc()
+            .max(1.0)
+    }
+
+    /// Largest single integer damage instance guaranteed not to one-shot a player standing at the
+    /// lowest reachable steady-state HP (accounting for both `threshold_hp + 1` and worst-case
+    /// post-Auto-Eat HP if `AutoEatLimit` is below `AutoEatThreshold`), assuming food is available.
+    pub fn safe_max_hit(&self) -> f64 {
+        let heal = self.auto_eat_healing();
+        if heal <= 0.0 {
+            return 0.0;
+        }
+        let max_hp = self.max_hp.max(1.0);
+        let threshold_hp = self.threshold_hp();
+        if threshold_hp <= 0.0 {
+            return 0.0;
+        }
+        let needed_from_one = self.limit_hp() - 1.0;
+        let qty_from_one = (needed_from_one / heal).floor().max(1.0);
+        let min_post_eat_hp = (1.0 + qty_from_one * heal).min(max_hp);
+        let min_standing_hp = (threshold_hp + 1.0).min(min_post_eat_hp).min(max_hp);
+        (min_standing_hp - 1.0).max(0.0)
+    }
+}
+
+/// Shared mutable Auto-Eat & health pool state across Combat, Thieving, and Agility.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoEatState {
+    pub current_hp: f64,
+    pub food_remaining: u64,
+    pub total_triggers: u64,
+    pub total_food_eaten: u64,
+    pub total_food_consumed: u64,
+    pub total_food_preserved: u64,
+    pub total_healing: f64,
+    pub deaths: u64,
+    rng: Xoshiro256StarStar,
+}
+
+impl AutoEatState {
+    pub fn new(current_hp: f64, food_remaining: u64) -> Self {
+        Self::with_seed(current_hp, food_remaining, 0x4D49_325F_5349_4D01)
+    }
+
+    pub fn with_seed(current_hp: f64, food_remaining: u64, seed: u64) -> Self {
+        Self {
+            current_hp,
+            food_remaining,
+            total_triggers: 0,
+            total_food_eaten: 0,
+            total_food_consumed: 0,
+            total_food_preserved: 0,
+            total_healing: 0.0,
+            deaths: 0,
+            rng: Xoshiro256StarStar::from_seed(seed),
+        }
+    }
+
+    /// Applies `raw_damage` to `current_hp` and synchronously executes Melvor Idle 2's Auto-Eat
+    /// check (`NewValue < OldValue && NewValue != 0`), using this state's deterministic
+    /// [`Xoshiro256StarStar`] PRNG for `FoodPreservationChance`.
+    pub fn apply_damage(&mut self, raw_damage: f64, cfg: &AutoEatConfig) -> AutoEatOutcome {
+        let mut rng = self.rng.clone();
+        let outcome = self.apply_damage_with_roll(raw_damage, cfg, |p| rng.roll_chance(p));
+        self.rng = rng;
+        outcome
+    }
+
+    /// Applies `raw_damage` with an explicit preservation roll closure (`|chance| -> bool`),
+    /// enabling Monte Carlo simulators to drive preservation from their trial PRNG.
+    pub fn apply_damage_with_roll(
+        &mut self,
+        raw_damage: f64,
+        cfg: &AutoEatConfig,
+        mut roll_preserve: impl FnMut(f64) -> bool,
+    ) -> AutoEatOutcome {
+        let max_hp = cfg.max_hp.max(1.0);
+        let damage = if raw_damage.is_finite() {
+            raw_damage.max(0.0)
+        } else {
+            0.0
+        };
+        let threshold_hp = cfg.threshold_hp();
+
+        if self.current_hp <= 0.0 {
+            return AutoEatOutcome {
+                survived: false,
+                triggers: 0,
+                food_eaten: 0,
+                hp_after: 0.0,
+                lethal_oneshot: false,
+                food_exhausted: !cfg.infinite_food && self.food_remaining == 0,
+            };
+        }
+
+        // `CharacterHealth.Damage`: clamp actual damage to `Current` and update `Current` synchronously.
+        let old_hp = self.current_hp;
+        let actual = damage.min(old_hp);
+        let new_hp = (old_hp - actual).max(0.0);
+        self.current_hp = new_hp;
+
+        // `FoodComponent.HealthSelfCurrentChangedHandler`:
+        // fires AutoEat ONLY when `e.NewValue < e.OldValue && e.NewValue != 0`.
+        // Lethal hits reducing HP to 0 bypass Auto-Eat completely!
+        if new_hp <= 0.0 {
+            self.deaths += 1;
+            let food_exhausted = !cfg.infinite_food && self.food_remaining == 0;
+            let lethal_oneshot = old_hp > threshold_hp || !food_exhausted;
+            return AutoEatOutcome {
+                survived: false,
+                triggers: 0,
+                food_eaten: 0,
+                hp_after: 0.0,
+                lethal_oneshot,
+                food_exhausted,
+            };
+        }
+
+        // Zero damage or still strictly above threshold -> no Auto-Eat trigger.
+        if new_hp >= old_hp || new_hp > threshold_hp {
+            return AutoEatOutcome {
+                survived: true,
+                triggers: 0,
+                food_eaten: 0,
+                hp_after: new_hp,
+                lethal_oneshot: false,
+                food_exhausted: false,
+            };
+        }
+
+        // `FoodComponent.AutoEat()`: `Health.Current <= thresholdHp && Health.Current > 0`
+        let auto_eat_heal = cfg.auto_eat_healing();
+        if auto_eat_heal <= 0.0 || (!cfg.infinite_food && self.food_remaining == 0) {
+            return AutoEatOutcome {
+                survived: true,
+                triggers: 0,
+                food_eaten: 0,
+                hp_after: new_hp,
+                lethal_oneshot: false,
+                food_exhausted: true,
+            };
+        }
+
+        let needed_hp = cfg.limit_hp() - new_hp;
+        let desired_qty = (needed_hp / auto_eat_heal).floor().max(1.0) as u64;
+        let qty = if cfg.infinite_food {
+            desired_qty
+        } else {
+            desired_qty.min(self.food_remaining)
+        };
+
+        // `Health.Heal(qty * AutoEatHealing)` clamped to `Health.Max`
+        let healed_hp = (new_hp + (qty as f64) * auto_eat_heal).min(max_hp);
+        let actual_heal = (healed_hp - new_hp).max(0.0);
+        self.current_hp = healed_hp;
+
+        // Single preservation roll for the entire batch `qty`!
+        let preserved = roll_preserve(cfg.food_preservation_chance.clamp(0.0, 1.0));
+        if preserved {
+            self.total_food_preserved += qty;
+        } else {
+            if !cfg.infinite_food {
+                self.food_remaining = self.food_remaining.saturating_sub(qty);
+            }
+            self.total_food_consumed += qty;
+        }
+
+        self.total_triggers += 1;
+        self.total_food_eaten += qty;
+        self.total_healing += actual_heal;
+
+        let food_exhausted = !cfg.infinite_food && self.food_remaining == 0;
+        AutoEatOutcome {
+            survived: true,
+            triggers: 1,
+            food_eaten: u32::try_from(qty).unwrap_or(u32::MAX),
+            hp_after: self.current_hp,
+            lethal_oneshot: false,
+            food_exhausted,
+        }
+    }
+}
+
+/// Result of applying a single damage event through [`AutoEatState::apply_damage`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AutoEatOutcome {
+    pub survived: bool,
+    pub triggers: u32,
+    pub food_eaten: u32,
+    pub hp_after: f64,
+    pub lethal_oneshot: bool,
+    pub food_exhausted: bool,
+}
