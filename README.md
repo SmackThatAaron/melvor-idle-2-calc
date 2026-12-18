@@ -77,7 +77,7 @@ npx tauri build
 npx tauri build --debug
 
 # Standalone binary without bundler dependencies
-npx tauri build --bundles none
+npx tauri build --no-bundle
 ```
 
 ### Cross-Platform CI Release Builds
