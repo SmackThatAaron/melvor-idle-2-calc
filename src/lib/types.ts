@@ -518,6 +518,7 @@ export interface ChainRequest {
   seed?: number;
   steady_state_hours?: number;
   target_skill_id?: string | null;
+  use_bank_for_submaterials?: boolean;
 }
 
 export interface HistogramBin {
@@ -824,6 +825,9 @@ export interface SkillRankingRow {
   afk_net_gp_per_day?: number | null;
   afk_idle_waste_fraction?: number | null;
   afk_stall_warning: boolean;
+  is_endless?: boolean;
+  sustainable_hours?: number | null;
+  uses_bank_stock?: boolean;
   rank_score: number;
 }
 
@@ -1012,6 +1016,7 @@ export interface RankingRequest {
   objective?: ObjectiveMetric;
   schedule_aware?: boolean;
   preview_locked?: boolean;
+  use_bank_stock?: boolean;
 }
 
 export interface AfkScheduleOptimizeRequest {

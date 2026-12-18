@@ -21,6 +21,7 @@ import { GameIcon } from "../../components/GameIcon";
 import {
   formatAfkScheduleSummary,
   formatCompact,
+  formatHours,
   formatNumber,
   formatPercent,
   shortEntityId,
@@ -59,7 +60,7 @@ export interface RankingsViewProps {
   initialSkillFilter?: string;
   initialObjective?: ObjectiveMetric;
   navigationNonce?: number;
-  onSelectTarget: (target: ChainTarget) => void;
+  onSelectTarget: (target: ChainTarget, opts?: { usesBankStock?: boolean }) => void;
   onOpenAfkSchedule: () => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
   onSimCancelled?: () => void;
@@ -77,6 +78,13 @@ export type RankingSortColumn =
 type SortDirection = "ascending" | "descending";
 
 type MoneyGuideCategory = "All" | "Combat" | "Skilling" | "Processing" | "Gathering" | "Passive";
+type SustainabilityFilter = "All" | "Endless" | "Finite";
+
+const SUSTAINABILITY_FILTERS: Array<{ id: SustainabilityFilter; label: string }> = [
+  { id: "All", label: "All Runs" },
+  { id: "Endless", label: "∞ Endless" },
+  { id: "Finite", label: "Bank-Limited" },
+];
 
 const MONEY_GUIDE_CATEGORIES: MoneyGuideCategory[] = [
   "All",
@@ -326,6 +334,8 @@ export function RankingsView({
   );
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
+  const [useBankStock, setUseBankStock] = useState<boolean>(true);
+  const [sustainabilityFilter, setSustainabilityFilter] = useState<SustainabilityFilter>("All");
   const [scheduleAware, setScheduleAware] = useState<boolean>(
     initialObjective === "BestAfkSchedule",
   );
@@ -515,8 +525,9 @@ export function RankingsView({
       objective: backendObjective,
       schedule_aware: effectiveScheduleAware,
       preview_locked: previewLocked,
+      use_bank_stock: useBankStock,
     }),
-    [profile, normalizedSkillId, backendObjective, effectiveScheduleAware, previewLocked],
+    [profile, normalizedSkillId, backendObjective, effectiveScheduleAware, previewLocked, useBankStock],
   );
 
   const launchRankings = useCallback(
@@ -689,6 +700,9 @@ export function RankingsView({
       if (isTier1ForbiddenRow(row)) return false;
       if (!previewLocked && row.requirement_status !== "Unlocked") return false;
       if (!matchesMoneyGuideCategory(row, categoryFilter, combatSkillIds)) return false;
+      const isEndless = row.is_endless !== false;
+      if (sustainabilityFilter === "Endless" && !isEndless) return false;
+      if (sustainabilityFilter === "Finite" && isEndless) return false;
       if (!q) return true;
       const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
       const areaId =
@@ -714,6 +728,7 @@ export function RankingsView({
     rows,
     searchQuery,
     categoryFilter,
+    sustainabilityFilter,
     combatSkillIds,
     previewLocked,
     skillNameMap,
@@ -733,6 +748,7 @@ export function RankingsView({
   }, [visibleRows]);
 
   const gpIconUrl = getGameUiIcon(catalog, "gp");
+  const bankIconUrl = getGameUiIcon(catalog, "bank");
 
   const targetIdCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -775,6 +791,14 @@ export function RankingsView({
       }
     }
     setSortAnnouncement(`Sorted by ${label}, ${nextDir}, ${visibleRows.length} rows`);
+  };
+
+  const handlePickRow = (row: SkillRankingRow) => {
+    if (row.uses_bank_stock !== undefined) {
+      onSelectTarget(row.target, { usesBankStock: row.uses_bank_stock });
+    } else {
+      onSelectTarget(row.target);
+    }
   };
 
   if (!catalog) {
@@ -834,7 +858,7 @@ export function RankingsView({
             </div>
             <button
               type="button"
-              onClick={() => onSelectTarget(topGpRow.target)}
+              onClick={() => handlePickRow(topGpRow)}
               aria-label="Inspect top ranked method"
               className="ml-1 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
             >
@@ -849,27 +873,93 @@ export function RankingsView({
         aria-label="Skill ranking filters and sort controls"
         className="mi2-card p-3.5"
       >
-        {/* OSRS Wiki Category Pills */}
-        <div
-          role="group"
-          aria-label="Money guide categories"
-          className="mb-3 flex flex-wrap items-center gap-1.5 border-b border-[var(--mi2-border)] pb-2.5"
-        >
-          {MONEY_GUIDE_CATEGORIES.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              aria-pressed={categoryFilter === cat}
-              onClick={() => setCategoryFilter(cat)}
-              className={`rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
-                categoryFilter === cat
-                  ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
-                  : "border border-transparent bg-[var(--mi2-bg)]/70 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
-              }`}
+        {/* OSRS Wiki Category Pills + Use Bank / Sustainability Controls */}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] pb-2.5">
+          <div
+            role="group"
+            aria-label="Money guide categories"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {MONEY_GUIDE_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                aria-pressed={categoryFilter === cat}
+                onClick={() => setCategoryFilter(cat)}
+                className={`rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition ${
+                  categoryFilter === cat
+                    ? "border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                    : "border border-transparent bg-[var(--mi2-bg)]/70 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Use Bank (Default) vs No Bank (Farm All) */}
+            <div
+              role="group"
+              aria-label="Bank stock sourcing mode"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] p-0.5"
             >
-              {cat}
-            </button>
-          ))}
+              <button
+                type="button"
+                aria-pressed={useBankStock}
+                onClick={() => setUseBankStock(true)}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  useBankStock
+                    ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                {bankIconUrl && (
+                  <GameIcon iconUrl={bankIconUrl} label="Bank" size={12} decorative className="mi2-sprite" />
+                )}
+                <span>Use Bank</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={!useBankStock}
+                onClick={() => setUseBankStock(false)}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                  !useBankStock
+                    ? "bg-[var(--mi2-emerald-soft)] text-[var(--mi2-emerald)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                No Bank
+              </button>
+            </div>
+
+            {/* Endless vs Bank-Limited Filter */}
+            <div
+              role="group"
+              aria-label="Sustainability filter"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] p-0.5"
+            >
+              {SUSTAINABILITY_FILTERS.map((sf) => (
+                <button
+                  key={sf.id}
+                  type="button"
+                  aria-pressed={sustainabilityFilter === sf.id}
+                  onClick={() => setSustainabilityFilter(sf.id)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    sustainabilityFilter === sf.id
+                      ? sf.id === "Endless"
+                        ? "bg-[var(--mi2-emerald-soft)] text-[var(--mi2-emerald)]"
+                        : sf.id === "Finite"
+                          ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                          : "bg-[var(--mi2-surface-hover)] text-[var(--mi2-text)]"
+                      : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                  }`}
+                >
+                  {sf.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1266,7 +1356,7 @@ export function RankingsView({
                     data-testid={rowTestId}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).closest("button")) return;
-                      onSelectTarget(row.target);
+                      handlePickRow(row);
                     }}
                     className="cursor-pointer border-b border-slate-800/70 transition hover:bg-slate-800/45"
                   >
@@ -1277,7 +1367,7 @@ export function RankingsView({
                     >
                       <button
                         type="button"
-                        onClick={() => onSelectTarget(row.target)}
+                        onClick={() => handlePickRow(row)}
                         className="group flex w-full items-center gap-2.5 text-left"
                       >
                         <GameIcon
@@ -1325,6 +1415,39 @@ export function RankingsView({
                               <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
                                 <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
                                 AFK Stall
+                              </span>
+                            )}
+                            {row.is_endless === false ? (
+                              <span
+                                title={
+                                  row.uses_bank_stock
+                                    ? "Uses existing bank stock — limited by current bank quantity"
+                                    : "Limited by finite consumable or input stock"
+                                }
+                                className="mi2-mono inline-flex items-center gap-1 rounded border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[#f5d388]"
+                              >
+                                {row.uses_bank_stock && bankIconUrl && (
+                                  <GameIcon
+                                    iconUrl={bankIconUrl}
+                                    label="Bank"
+                                    size={11}
+                                    decorative
+                                    className="mi2-sprite"
+                                  />
+                                )}
+                                <span>
+                                  {row.uses_bank_stock ? "Bank-Limited" : "Finite"}
+                                  {row.sustainable_hours != null && Number.isFinite(row.sustainable_hours)
+                                    ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
+                                    : ""}
+                                </span>
+                              </span>
+                            ) : (
+                              <span
+                                title="Self-sustaining method — can run indefinitely without draining bank stock"
+                                className="inline-flex items-center rounded border border-[var(--mi2-emerald)]/30 bg-[var(--mi2-emerald-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--mi2-emerald)]"
+                              >
+                                ∞ Endless
                               </span>
                             )}
                           </div>

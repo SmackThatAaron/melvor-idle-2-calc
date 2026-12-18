@@ -1028,6 +1028,7 @@ fn test_profiles_and_all_sim_commands_roundtrip() {
                 objective: ObjectiveMetric::TrueNetGpPerHr,
                 schedule_aware: false,
                 preview_locked: false,
+                use_bank_stock: false,
             },
             Arc::clone(&sink) as Arc<dyn SimEventSink>,
         )
@@ -1587,6 +1588,7 @@ fn test_live_steam_end_to_end_ipc_and_dto_export() {
                 objective: ObjectiveMetric::TrueNetGpPerHr,
                 schedule_aware: true,
                 preview_locked: true,
+                use_bank_stock: false,
             },
             Arc::clone(&rank_sink) as Arc<dyn SimEventSink>,
         )

@@ -484,4 +484,122 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(screen.getByTestId("ranking-row-MelvorBase:Potato")).toBeInTheDocument();
     expect(screen.queryByTestId("ranking-row-MelvorBase:Goblin")).not.toBeInTheDocument();
   });
+
+  it("defaults Money Making Guide to Use Bank, toggles No Bank, and filters Endless vs Bank-Limited methods", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const profile = createDefaultProfile("hero", "Eclipse", catalog);
+    const seenReqs: Array<{ use_bank_stock?: boolean }> = [];
+    let jobId = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_skill_rankings") {
+        seenReqs.push(args.req as { use_bank_stock?: boolean });
+        return { job_id: ++jobId };
+      }
+      return null;
+    });
+
+    const rows: SkillRankingRow[] = [
+      {
+        target: {
+          SkillAction: {
+            Artisan: {
+              skill_id: "MelvorBase:Smithing",
+              recipe_id: "MelvorBase:SmeltBronzeBar",
+              alternative_reward_mode_id: null,
+            },
+          },
+        },
+        skill_id: "MelvorBase:Smithing",
+        target_id: "MelvorBase:SmeltBronzeBar",
+        display_name: "Smelt Bronze Bar",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 85000,
+        effective_target_xp_per_hr: 20000,
+        total_combined_xp_per_hr: 20000,
+        step_only_xp_per_hr: 20000,
+        step_only_gp_per_hr: 85000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 0.75,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        is_endless: false,
+        sustainable_hours: 0.75,
+        uses_bank_stock: true,
+        rank_score: 85000,
+      },
+      {
+        target: { SkillAction: { Mining: { recipe_id: "MelvorBase:MineCopperOre" } } },
+        skill_id: "MelvorBase:Mining",
+        target_id: "MelvorBase:MineCopperOre",
+        display_name: "Mine Copper Ore",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 40000,
+        effective_target_xp_per_hr: 15000,
+        total_combined_xp_per_hr: 15000,
+        step_only_xp_per_hr: 15000,
+        step_only_gp_per_hr: 40000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        is_endless: true,
+        sustainable_hours: null,
+        uses_bank_stock: false,
+        rank_score: 40000,
+      },
+    ];
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={() => {}}
+        onOpenAfkSchedule={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(seenReqs.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(seenReqs[0].use_bank_stock).toBe(true);
+
+    act(() => {
+      emitEvent("rankings:complete", {
+        job_id: 1,
+        total_rows: rows.length,
+        rows,
+      });
+    });
+
+    // Badges show Bank-Limited + runtime and ∞ Endless
+    expect(screen.getByText(/Bank-Limited · 45m/i)).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("ranking-row-MelvorBase:MineCopperOre")).getByText(/∞ Endless/i),
+    ).toBeInTheDocument();
+
+    // Filter to Endless only -> hides bank-limited Smelt Bronze Bar
+    const susGroup = screen.getByRole("group", { name: /Sustainability filter/i });
+    await user.click(within(susGroup).getByRole("button", { name: /∞ Endless/i }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:MineCopperOre")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:SmeltBronzeBar")).not.toBeInTheDocument();
+
+    // Filter to Bank-Limited only -> shows Smelt Bronze Bar only
+    await user.click(within(susGroup).getByRole("button", { name: /Bank-Limited/i }));
+    expect(screen.getByTestId("ranking-row-MelvorBase:SmeltBronzeBar")).toBeInTheDocument();
+    expect(screen.queryByTestId("ranking-row-MelvorBase:MineCopperOre")).not.toBeInTheDocument();
+
+    // Toggle No Bank -> triggers fresh ranking scan with use_bank_stock: false
+    const bankGroup = screen.getByRole("group", { name: /Bank stock sourcing mode/i });
+    await user.click(within(bankGroup).getByRole("button", { name: /^No Bank$/i }));
+    await waitFor(() => {
+      expect(seenReqs[seenReqs.length - 1].use_bank_stock).toBe(false);
+    });
+  });
 });

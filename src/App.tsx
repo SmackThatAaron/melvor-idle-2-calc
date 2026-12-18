@@ -637,10 +637,16 @@ export function App() {
     void cancelSim("all").catch(() => {});
   }, [simProgress]);
 
-  const handleNavigateCalculator = useCallback((target: ChainTarget) => {
-    setSelectedCalculatorTarget(target);
-    setActiveTab("calculator");
-  }, []);
+  const handleNavigateCalculator = useCallback(
+    (target: ChainTarget, opts?: { usesBankStock?: boolean }) => {
+      setSelectedCalculatorTarget(target);
+      if (opts?.usesBankStock !== undefined) {
+        setCalculatorMode(opts.usesBankStock ? "MaxFromStock" : "SteadyState");
+      }
+      setActiveTab("calculator");
+    },
+    [],
+  );
 
   const handleNavigateCombatLab = useCallback((target: CombatTarget) => {
     setSelectedCombatTarget(target);

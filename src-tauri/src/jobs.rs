@@ -57,6 +57,8 @@ pub struct RankingRequest {
     pub schedule_aware: bool,
     #[serde(default)]
     pub preview_locked: bool,
+    #[serde(default)]
+    pub use_bank_stock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -548,12 +550,13 @@ impl JobCoordinator {
                 let cb_token = token.clone();
                 let cb_sink = Arc::clone(&sink);
 
-                let result = runner.rank_skill_methods_for_profile(
+                let result = runner.rank_skill_methods_for_profile_with_options(
                     &req.profile,
                     req.skill_id.as_deref(),
                     req.objective,
                     req.schedule_aware,
                     req.preview_locked,
+                    req.use_bank_stock,
                     &token,
                     move |mut batch| {
                         if cb_token.is_cancelled() {

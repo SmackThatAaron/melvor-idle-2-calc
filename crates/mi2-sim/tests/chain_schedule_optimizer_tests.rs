@@ -9349,3 +9349,119 @@ fn test_continuous_and_single_window_multistep_schedule_never_reports_zero_targe
         single_report.true_xp_per_day
     );
 }
+
+#[test]
+fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
+    let mut catalog = build_supply_chain_catalog();
+    // Add an unobtainable 1-GP openable container that drops a 5,000-GP gem AND CopperOre.
+    // Previously, DagOptimizer picked Open(Geode) -> phantom UseBankStock at 1 GP and reported
+    // millions of GP/hr in byproducts!
+    catalog.items.insert(
+        "MelvorBase:DiamondGem".to_string(),
+        make_item("MelvorBase:DiamondGem", "Diamond Gem", 5_000),
+    );
+    let mut geode = make_item("MelvorBase:PhantomGeode", "Phantom Geode", 1);
+    geode.capabilities.openable = Some(mi2_data::OpenableCapability {
+        always_drops: vec![ItemQty {
+            item_id: "MelvorBase:DiamondGem".to_string(),
+            quantity: 1,
+        }],
+        drop_table: vec![mi2_data::WeightedItemDrop {
+            item_id: "MelvorBase:CopperOre".to_string(),
+            min_quantity: 1,
+            max_quantity: 1,
+            weight: 100.0,
+        }],
+        requirements: Vec::new(),
+    });
+    catalog
+        .items
+        .insert("MelvorBase:PhantomGeode".to_string(), geode);
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+    // 1. Openable container opportunity value must reflect expected loot (~5,010 GP), never 1 GP!
+    let opp = mi2_sim::chain::item_opportunity_value_gp(&catalog, "MelvorBase:PhantomGeode");
+    assert!(
+        opp >= 5_000.0,
+        "Openable opportunity value must include expected loot (>= 5000 GP), got {opp}"
+    );
+
+    let catalog = Arc::new(catalog);
+    let mut profile = default_test_profile();
+    // Put 200 CopperOre in bank, 0 PhantomGeode
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:CopperOre", 200);
+    let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
+    let token = SimJobToken::new();
+
+    // 2. Use Bank = true: SmeltCopperBar uses banked CopperOre (finite, bank-limited) and NEVER
+    //    conjures PhantomGeode byproducts!
+    let bank_rows = runner
+        .rank_skill_methods_for_profile_with_options(
+            &profile,
+            Some("MelvorBase:Smithing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            false,
+            false,
+            true,
+            &token,
+            |_| {},
+        )
+        .expect("bank-first rankings succeed");
+    let smelt_bank = bank_rows
+        .iter()
+        .find(|r| r.target_id == "MelvorBase:SmeltCopperBar")
+        .expect("SmeltCopperBar present in bank-first rankings");
+    assert!(
+        smelt_bank.uses_bank_stock && !smelt_bank.is_endless,
+        "SmeltCopperBar with banked CopperOre should be bank-limited (not endless), got {:?}",
+        smelt_bank
+    );
+    assert!(
+        smelt_bank
+            .sustainable_hours
+            .is_some_and(|h| h > 0.0 && h < 10.0),
+        "SmeltCopperBar should report realistic finite bank-stock hours, got {:?}",
+        smelt_bank.sustainable_hours
+    );
+    assert!(
+        smelt_bank.true_net_gp_per_hr < 500_000.0,
+        "SmeltCopperBar must NOT be inflated by phantom openable byproducts, got {}",
+        smelt_bank.true_net_gp_per_hr
+    );
+
+    // 3. Use Bank = false (No Bank / Farm All): SmeltCopperBar mines CopperOre endlessly
+    //    and NEVER picks PhantomGeode -> bank_stock!
+    let nobank_rows = runner
+        .rank_skill_methods_for_profile_with_options(
+            &profile,
+            Some("MelvorBase:Smithing"),
+            ObjectiveMetric::TrueNetGpPerHr,
+            false,
+            false,
+            false,
+            &token,
+            |_| {},
+        )
+        .expect("no-bank rankings succeed");
+    let smelt_nobank = nobank_rows
+        .iter()
+        .find(|r| r.target_id == "MelvorBase:SmeltCopperBar")
+        .expect("SmeltCopperBar present in no-bank rankings");
+    assert!(
+        !smelt_nobank.uses_bank_stock && smelt_nobank.is_endless,
+        "SmeltCopperBar in No Bank mode should be self-sustaining endless, got {:?}",
+        smelt_nobank
+    );
+    assert!(
+        smelt_nobank.sustainable_hours.is_none(),
+        "Endless method should have sustainable_hours = None, got {:?}",
+        smelt_nobank.sustainable_hours
+    );
+    assert!(
+        smelt_nobank.true_net_gp_per_hr < 500_000.0,
+        "No-bank SmeltCopperBar must NOT be inflated by phantom openables, got {}",
+        smelt_nobank.true_net_gp_per_hr
+    );
+}

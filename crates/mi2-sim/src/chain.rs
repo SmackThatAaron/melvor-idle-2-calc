@@ -236,6 +236,9 @@ pub struct ChainRequest {
     pub steady_state_hours: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_skill_id: Option<String>,
+    /// When `true`, sub-material nodes draw from existing bank stock first even in `SteadyState`.
+    #[serde(default)]
+    pub use_bank_for_submaterials: bool,
 }
 
 impl ChainRequest {
@@ -258,6 +261,7 @@ impl ChainRequest {
             seed: DEFAULT_SEED,
             steady_state_hours: DEFAULT_STEADY_STATE_HOURS,
             target_skill_id: None,
+            use_bank_for_submaterials: false,
         }
     }
 
@@ -535,11 +539,58 @@ pub fn item_sell_price_gp(catalog: &GameCatalog, item_id: &str) -> f64 {
     })
 }
 
-/// Vendor sell value, falling back to cheapest GP shop buy price if the item is non-sellable.
-pub fn item_opportunity_value_gp(catalog: &GameCatalog, item_id: &str) -> f64 {
+/// Expected GP value of opening an openable container (recursively valuing nested containers),
+/// returning `0.0` if the item is not openable.
+fn expected_openable_value_gp_rec(
+    catalog: &GameCatalog,
+    item_id: &str,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+) -> f64 {
+    if depth >= 4 || !visiting.insert(item_id.to_string()) {
+        return 0.0;
+    }
+    let val = catalog
+        .items
+        .get(item_id)
+        .and_then(|it| it.capabilities.openable.as_ref())
+        .map_or(0.0, |op| {
+            let mut total = 0.0;
+            for a in &op.always_drops {
+                if a.quantity > 0 {
+                    total += a.quantity as f64
+                        * item_opportunity_value_gp_rec(catalog, &a.item_id, depth + 1, visiting);
+                }
+            }
+            let total_w: f64 = op.drop_table.iter().map(|d| d.weight.max(0.0)).sum();
+            if total_w > 0.0 {
+                for row in &op.drop_table {
+                    if row.weight <= 0.0 {
+                        continue;
+                    }
+                    let avg_qty = 0.5 * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
+                    total += (row.weight / total_w)
+                        * avg_qty
+                        * item_opportunity_value_gp_rec(catalog, &row.item_id, depth + 1, visiting);
+                }
+            }
+            total
+        });
+    visiting.remove(item_id);
+    val
+}
+
+fn item_opportunity_value_gp_rec(
+    catalog: &GameCatalog,
+    item_id: &str,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+) -> f64 {
     let sell = item_sell_price_gp(catalog, item_id);
-    if sell > 0.0 {
-        return sell;
+    let openable_val = expected_openable_value_gp_rec(catalog, item_id, depth, visiting);
+    let best = sell.max(openable_val);
+    if best > 0.0 {
+        return best;
     }
     let mut cheapest: Option<f64> = None;
     for shop in catalog.shop_purchases.values() {
@@ -566,6 +617,13 @@ pub fn item_opportunity_value_gp(catalog: &GameCatalog, item_id: &str) -> f64 {
         }
     }
     cheapest.unwrap_or(0.0)
+}
+
+/// Vendor sell value (or expected openable loot value for containers), falling back to cheapest
+/// GP shop buy price if the item is non-sellable.
+pub fn item_opportunity_value_gp(catalog: &GameCatalog, item_id: &str) -> f64 {
+    let mut visiting = BTreeSet::new();
+    item_opportunity_value_gp_rec(catalog, item_id, 0, &mut visiting)
 }
 
 pub fn compute_distribution_summary(values: &[f64]) -> DistributionSummary {
@@ -717,6 +775,7 @@ struct UnitEstimate {
     net_gp: f64,
     target_xp: f64,
     total_xp: f64,
+    uses_bank_fallback: bool,
 }
 
 fn find_override<'a>(
@@ -1669,6 +1728,7 @@ fn estimate_source_unit_standalone(
 
     match kind {
         SourceKind::UseBankStock => {
+            est.uses_bank_fallback = true;
             est.net_gp = if is_currency {
                 0.0
             } else {
@@ -2256,6 +2316,7 @@ impl<'a> DagOptimizer<'a> {
             est.net_gp += dep_est.net_gp * qty;
             est.target_xp += dep_est.target_xp * qty;
             est.total_xp += dep_est.total_xp * qty;
+            est.uses_bank_fallback |= dep_est.uses_bank_fallback;
         }
         for (cid, qty) in curr_deps {
             if qty <= 0.0 {
@@ -2287,6 +2348,7 @@ impl<'a> DagOptimizer<'a> {
             est.net_gp += dep_est.net_gp * qty;
             est.target_xp += dep_est.target_xp * qty;
             est.total_xp += dep_est.total_xp * qty;
+            est.uses_bank_fallback |= dep_est.uses_bank_fallback;
         }
         ancestor_sources.pop();
         (est, used_items, used_sources, hit_external_cycle)
@@ -2516,6 +2578,7 @@ impl<'a> DagOptimizer<'a> {
         if repeatable.is_empty() {
             let est = UnitEstimate {
                 net_gp: -item_opportunity_value_gp(self.catalog, item_id),
+                uses_bank_fallback: true,
                 ..UnitEstimate::default()
             };
             let used_items = vec![item_id.to_string()];
@@ -2555,16 +2618,27 @@ impl<'a> DagOptimizer<'a> {
             if sub_hit_ext {
                 hit_external_cycle = true;
             }
-            if !est.active_hours.is_finite() || !est.passive_hours.is_finite() {
+            if !est.active_hours.is_finite()
+                || !est.passive_hours.is_finite()
+                || !est.net_gp.is_finite()
+                || (!is_root
+                    && (est.active_hours >= 1e8 || est.passive_hours >= 1e8 || est.net_gp <= -1e11))
+            {
                 continue;
             }
             let score = self.score_unit(item_id, &est, is_root);
             let replace = match &best {
                 None => true,
                 Some((best_entry, best_score)) => {
-                    score > *best_score + 1e-9
-                        || ((score - *best_score).abs() <= 1e-9
-                            && cand.source_id < best_entry.source_id)
+                    let cand_fallback = est.uses_bank_fallback;
+                    let best_fallback = best_entry.estimate.uses_bank_fallback;
+                    if cand_fallback != best_fallback {
+                        !cand_fallback
+                    } else {
+                        score > *best_score + 1e-9
+                            || ((score - *best_score).abs() <= 1e-9
+                                && cand.source_id < best_entry.source_id)
+                    }
                 }
             };
             if replace {
@@ -2589,7 +2663,10 @@ impl<'a> DagOptimizer<'a> {
             ),
             None => (
                 "bank_stock".to_string(),
-                UnitEstimate::default(),
+                UnitEstimate {
+                    uses_bank_fallback: true,
+                    ..UnitEstimate::default()
+                },
                 vec![item_id.to_string()],
                 vec!["bank_stock".to_string()],
             ),
@@ -2697,6 +2774,7 @@ fn should_use_bank_first(
     is_root: bool,
     override_cfg: Option<&ChainNodeOverride>,
     source_kind: &SourceKind,
+    use_bank_for_submaterials: bool,
 ) -> bool {
     if matches!(source_kind, SourceKind::UseBankStock) {
         return true;
@@ -2707,7 +2785,7 @@ fn should_use_bank_first(
     if is_root {
         return false;
     }
-    !matches!(mode, CalcMode::SteadyState)
+    use_bank_for_submaterials || !matches!(mode, CalcMode::SteadyState)
 }
 
 fn display_name_for_item_or_currency(catalog: &GameCatalog, id: &str, is_currency: bool) -> String {
@@ -3712,7 +3790,13 @@ fn expand_dag_node(
         cand.skill_id.as_deref(),
         ov.as_ref(),
     );
-    let use_bank_first = should_use_bank_first(&req.mode, is_root, ov.as_ref(), &cand.kind);
+    let use_bank_first = should_use_bank_first(
+        &req.mode,
+        is_root,
+        ov.as_ref(),
+        &cand.kind,
+        req.use_bank_for_submaterials,
+    );
     let (ss_items, ss_currencies) = collect_self_sustain_consumables(catalog, &loadout, &cand.kind);
     let mut self_sustain_set: BTreeSet<String> = ss_items.iter().cloned().collect();
     self_sustain_set.extend(ss_currencies.iter().cloned());
@@ -5267,6 +5351,91 @@ fn execute_dag_node_demand(
             }
         }
     }
+}
+
+/// Returns `true` if `item_id` can be purchased directly with GP from an unlocked shop entry
+/// (requiring no item or non-GP currency costs).
+fn is_gp_shop_buyable(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    item_id: &str,
+    preview_locked: bool,
+) -> bool {
+    let sources = catalog
+        .acquisition_index
+        .sources_for_item(item_id, profile, preview_locked);
+    sources.iter().any(|src| {
+        if !preview_locked && !src.status.is_unlocked() {
+            return false;
+        }
+        if let SourceKind::ShopPurchase { purchase_id } = &src.kind
+            && let Some(sp) = catalog.shop_purchases.get(purchase_id)
+        {
+            return sp.costs.items.is_empty()
+                && sp
+                    .costs
+                    .currencies
+                    .iter()
+                    .all(|c| is_gp_currency(&c.currency_id));
+        }
+        false
+    })
+}
+
+/// Estimates `(max_outputs_from_bank, max_crafts_from_bank)` for a recipe target using only
+/// existing banked stock of non-GP-shop direct ingredients. Returns `None` if the root is not a
+/// recipe with non-shop direct item ingredients or if bank stock cannot cover at least 1 craft.
+pub(crate) fn estimate_direct_bank_craft_limit(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    plan: &ResolvedDagPlan,
+    preview_locked: bool,
+) -> Option<(u64, f64)> {
+    let root = plan.nodes.get(plan.root_idx)?;
+    if !matches!(root.source_kind, SourceKind::Recipe { .. }) {
+        return None;
+    }
+    let costs = source_direct_costs(catalog, &root.source_kind);
+    if costs.items.is_empty() {
+        return None;
+    }
+
+    let (yield_per_action, preservation, pct_ing_cost) = expected_yield_and_preservation(
+        catalog,
+        profile,
+        &root.loadout,
+        &root.source_kind,
+        &root.item_id,
+    );
+    let pres_mult = (1.0 - preservation).clamp(0.05, 1.0);
+    let mut min_crafts: Option<f64> = None;
+
+    for ing in &costs.items {
+        if ing.quantity <= 0 {
+            continue;
+        }
+        if is_gp_shop_buyable(catalog, profile, &ing.item_id, preview_locked) {
+            continue;
+        }
+        let bank_qty = profile.owned_pool.bank_quantity(&ing.item_id);
+        let per_action_raw = ((ing.quantity as f64) * (1.0 + pct_ing_cost))
+            .round()
+            .max(1.0);
+        // Must have at least 1 raw craft's worth in bank to even start an action!
+        let crafts = if (bank_qty as f64) < per_action_raw {
+            0.0
+        } else {
+            (bank_qty as f64) / (per_action_raw * pres_mult)
+        };
+        min_crafts = Some(min_crafts.map_or(crafts, |cur| cur.min(crafts)));
+    }
+
+    let crafts = min_crafts?;
+    if crafts < 1.0 {
+        return None;
+    }
+    let max_outputs = (crafts * yield_per_action.max(1e-6)).floor().max(1.0) as u64;
+    Some((max_outputs, crafts))
 }
 
 /// Estimates `(expected_primary_output_per_action, effective_preservation_chance, percent_ingredient_cost)`

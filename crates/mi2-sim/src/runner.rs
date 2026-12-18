@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mi2_data::GameCatalog;
 use mi2_data::acquisition::SourceKind;
-use mi2_data::profile::{AfkSchedule, PlayerProfile, SkillLoadout, TimeWeatherConfig};
+use mi2_data::profile::{
+    AfkSchedule, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+};
 use mi2_data::requirements::{
     Requirement, RequirementLookup, RequirementStatus, UnmetRequirement,
     evaluate_requirements_with_lookup,
@@ -18,9 +20,9 @@ use thiserror::Error;
 use crate::chain::{
     CalcMode, ChainRequest, ChainSimulationReport, ChainTarget, ChainTrialSample,
     DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric, RateDenominator,
-    aggregate_chain_trials, compute_distribution_summary, find_plan_node_by_path, is_gp_currency,
-    item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan, simulate_chain_trial,
-    source_can_produce_item,
+    aggregate_chain_trials, compute_distribution_summary, estimate_direct_bank_craft_limit,
+    find_plan_node_by_path, is_gp_currency, item_opportunity_value_gp, item_sell_price_gp,
+    resolve_dag_plan, simulate_chain_trial, source_can_produce_item,
 };
 use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
@@ -216,7 +218,20 @@ pub struct SkillRankingRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub afk_idle_waste_fraction: Option<f64>,
     pub afk_stall_warning: bool,
+    /// `true` when this method can run indefinitely without exhausting bank stock or consumables.
+    #[serde(default = "default_true")]
+    pub is_endless: bool,
+    /// Estimated hours before bank stock or finite consumables run out (`None` when endless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sustainable_hours: Option<f64>,
+    /// `true` when the evaluated rate draws sub-materials from existing bank stock.
+    #[serde(default)]
+    pub uses_bank_stock: bool,
     pub rank_score: f64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Request for [`SimRunner::run_combat_lab`].
@@ -815,6 +830,33 @@ impl SimRunner {
         token: &SimJobToken,
         on_batch: impl Fn(Vec<SkillRankingRow>),
     ) -> Result<Vec<SkillRankingRow>, SimError> {
+        self.rank_skill_methods_for_profile_with_options(
+            profile,
+            skill_id,
+            objective,
+            schedule_aware,
+            preview_locked,
+            false,
+            token,
+            on_batch,
+        )
+    }
+
+    /// Profile-parameterized ranking with explicit `use_bank_stock` mode (`true` = use existing
+    /// bank stock first for direct craft ingredients and report exact bank-limited runtime;
+    /// `false` = farm/gather/buy all sub-materials from scratch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rank_skill_methods_for_profile_with_options(
+        &self,
+        profile: &PlayerProfile,
+        skill_id: Option<&str>,
+        objective: ObjectiveMetric,
+        schedule_aware: bool,
+        preview_locked: bool,
+        use_bank_stock: bool,
+        token: &SimJobToken,
+        on_batch: impl Fn(Vec<SkillRankingRow>),
+    ) -> Result<Vec<SkillRankingRow>, SimError> {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
@@ -848,6 +890,7 @@ impl SimRunner {
                         use_schedule,
                         &eval_schedule,
                         preview_locked,
+                        use_bank_stock,
                         token,
                     )
                 })
@@ -1780,6 +1823,7 @@ impl SimRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_ranking_candidate(
         &self,
         profile: &PlayerProfile,
@@ -1788,6 +1832,7 @@ impl SimRunner {
         use_schedule: bool,
         eval_schedule: &AfkSchedule,
         preview_locked: bool,
+        use_bank_stock: bool,
         token: &SimJobToken,
     ) -> Result<SkillRankingRow, SimError> {
         let mut req = ChainRequest::new(profile.clone(), cand.target.clone());
@@ -1795,9 +1840,11 @@ impl SimRunner {
         req.objective = objective;
         req.preview_locked = preview_locked;
         req.target_skill_id = Some(cand.skill_id.clone());
-        if matches!(cand.target, ChainTarget::Passive(_)) {
-            req.denominator = RateDenominator::WallClockMax;
-        }
+        // Always include both active and passive sub-material wall-clock hours in ranking
+        // denominators so harvest-to-craft chains (e.g. Farming/Ranching -> Herblore/Cooking)
+        // never overstate GP/hr or XP/hr by ignoring grow/ranch times.
+        req.denominator = RateDenominator::WallClockMax;
+        req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
         if use_schedule {
             req.afk_schedule = Some(eval_schedule.clone());
         } else {
@@ -1806,8 +1853,24 @@ impl SimRunner {
         req.stage1_trials = 12;
         req.stage2_trials = 12;
 
-        let plan = resolve_dag_plan(&self.catalog, &req, Some(&self.cache))
+        let mut plan = resolve_dag_plan(&self.catalog, &req, Some(&self.cache))
             .map_err(SimError::InvalidTarget)?;
+
+        // When `use_bank_stock` is enabled and the player has banked stock of this recipe's
+        // non-shop direct ingredients, evaluate bank-processing throughput capped strictly within
+        // actual bank stock (and record exact bank-limited duration).
+        let mut direct_bank_max_outputs: Option<u64> = None;
+        if use_bank_stock
+            && let Some((max_outputs, _max_crafts)) =
+                estimate_direct_bank_craft_limit(&self.catalog, profile, &plan, preview_locked)
+        {
+            direct_bank_max_outputs = Some(max_outputs);
+            req.use_bank_for_submaterials = true;
+            req.mode = CalcMode::TargetQuantity(max_outputs.clamp(1, 500));
+            plan = resolve_dag_plan(&self.catalog, &req, Some(&self.cache))
+                .map_err(SimError::InvalidTarget)?;
+        }
+
         let mut samples = Vec::with_capacity(req.stage1_trials);
         for t in 0..req.stage1_trials {
             if token.is_cancelled() {
@@ -1825,12 +1888,52 @@ impl SimRunner {
         }
         let rep = aggregate_chain_trials(&self.catalog, &req, &plan, &samples, 1);
 
-        let kills_per_hr =
-            if matches!(cand.target, ChainTarget::Combat(_)) && rep.active_hours > 1e-9 {
-                Some(rep.root.actions_completed / rep.active_hours)
-            } else {
-                None
-            };
+        let sustain = analyze_chain_sustainability(
+            &self.catalog,
+            profile,
+            &rep,
+            direct_bank_max_outputs,
+            use_bank_stock,
+        );
+        let unobtainable = sustain.unobtainable;
+        let is_endless = sustain.is_endless;
+        let sustainable_hours = sustain.sustainable_hours;
+        let uses_bank_stock = sustain.uses_bank_stock;
+
+        let true_net_gp_per_hr = if unobtainable {
+            0.0
+        } else {
+            rep.true_net_gp_per_hr
+        };
+        let effective_target_xp_per_hr = if unobtainable {
+            0.0
+        } else {
+            rep.effective_target_xp_per_hr
+        };
+        let total_combined_xp_per_hr = if unobtainable {
+            0.0
+        } else {
+            rep.total_combined_xp_per_hr
+        };
+        let step_only_xp_per_hr = if unobtainable {
+            0.0
+        } else {
+            rep.step_only_xp_per_hr
+        };
+        let step_only_gp_per_hr = if unobtainable {
+            0.0
+        } else {
+            rep.step_only_gp_per_hr
+        };
+
+        let kills_per_hr = if !unobtainable
+            && matches!(cand.target, ChainTarget::Combat(_))
+            && rep.active_hours > 1e-9
+        {
+            Some(rep.root.actions_completed / rep.active_hours)
+        } else {
+            None
+        };
 
         let mut afk_xp_per_day = None;
         let mut afk_net_gp_per_day = None;
@@ -1838,10 +1941,8 @@ impl SimRunner {
         let mut afk_stall_warning = false;
         let mut afk_max_death_prob = 0.0_f64;
 
-        if use_schedule {
+        if use_schedule && !unobtainable {
             if matches!(cand.target, ChainTarget::Passive(_)) {
-                // Purely passive target already aligned to `eval_schedule` above; derive daily
-                // projections strictly from wall-clock hours `max(active_hours, passive_wall_hours)`.
                 let wall_h = rep.active_hours.max(rep.passive_wall_hours);
                 if wall_h > 1e-9 {
                     let target_xp = rep
@@ -1888,24 +1989,28 @@ impl SimRunner {
 
         let eff_death_prob = rep.death_probability.max(afk_max_death_prob);
 
-        let rank_score = match objective {
-            ObjectiveMetric::TrueNetGpPerHr => rep.true_net_gp_per_hr,
-            ObjectiveMetric::EffectiveTargetXpPerHr => rep.effective_target_xp_per_hr,
-            ObjectiveMetric::TotalXpPerHr => rep.total_combined_xp_per_hr,
-            ObjectiveMetric::FastestTime => {
-                if rep.output_quantity <= 1e-9 || eff_death_prob >= 0.999 {
-                    -1e12 - rep.denominator_hours - eff_death_prob * 1e9
-                } else {
-                    -rep.denominator_hours - eff_death_prob * 1e9
+        let rank_score = if unobtainable {
+            -1e12
+        } else {
+            match objective {
+                ObjectiveMetric::TrueNetGpPerHr => true_net_gp_per_hr,
+                ObjectiveMetric::EffectiveTargetXpPerHr => effective_target_xp_per_hr,
+                ObjectiveMetric::TotalXpPerHr => total_combined_xp_per_hr,
+                ObjectiveMetric::FastestTime => {
+                    if rep.output_quantity <= 1e-9 || eff_death_prob >= 0.999 {
+                        -1e12 - rep.denominator_hours - eff_death_prob * 1e9
+                    } else {
+                        -rep.denominator_hours - eff_death_prob * 1e9
+                    }
                 }
-            }
-            ObjectiveMetric::BestAfkSchedule => {
-                let day_xp = afk_xp_per_day.unwrap_or(rep.effective_target_xp_per_hr * 24.0);
-                let day_gp = afk_net_gp_per_day.unwrap_or(rep.true_net_gp_per_hr * 24.0);
-                let waste_pen = afk_idle_waste_fraction.unwrap_or(0.0) * 1e6;
-                let lethal_pen = if rep.lethal_oneshot_warning { 1e9 } else { 0.0 };
-                let death_pen = eff_death_prob * 1e9;
-                day_xp + day_gp - waste_pen - lethal_pen - death_pen
+                ObjectiveMetric::BestAfkSchedule => {
+                    let day_xp = afk_xp_per_day.unwrap_or(effective_target_xp_per_hr * 24.0);
+                    let day_gp = afk_net_gp_per_day.unwrap_or(true_net_gp_per_hr * 24.0);
+                    let waste_pen = afk_idle_waste_fraction.unwrap_or(0.0) * 1e6;
+                    let lethal_pen = if rep.lethal_oneshot_warning { 1e9 } else { 0.0 };
+                    let death_pen = eff_death_prob * 1e9;
+                    day_xp + day_gp - waste_pen - lethal_pen - death_pen
+                }
             }
         };
 
@@ -1916,11 +2021,11 @@ impl SimRunner {
             display_name: cand.display_name.clone(),
             icon: cand.icon.clone(),
             requirement_status: cand.requirement_status.clone(),
-            true_net_gp_per_hr: rep.true_net_gp_per_hr,
-            effective_target_xp_per_hr: rep.effective_target_xp_per_hr,
-            total_combined_xp_per_hr: rep.total_combined_xp_per_hr,
-            step_only_xp_per_hr: rep.step_only_xp_per_hr,
-            step_only_gp_per_hr: rep.step_only_gp_per_hr,
+            true_net_gp_per_hr,
+            effective_target_xp_per_hr,
+            total_combined_xp_per_hr,
+            step_only_xp_per_hr,
+            step_only_gp_per_hr,
             kills_per_hr,
             death_probability: eff_death_prob,
             lethal_oneshot_warning: rep.lethal_oneshot_warning,
@@ -1930,8 +2035,157 @@ impl SimRunner {
             afk_net_gp_per_day,
             afk_idle_waste_fraction,
             afk_stall_warning,
+            is_endless,
+            sustainable_hours,
+            uses_bank_stock,
             rank_score,
         })
+    }
+}
+
+struct ChainSustainability {
+    is_endless: bool,
+    sustainable_hours: Option<f64>,
+    uses_bank_stock: bool,
+    unobtainable: bool,
+}
+
+fn analyze_chain_sustainability(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    rep: &ChainSimulationReport,
+    direct_bank_max_outputs: Option<u64>,
+    allow_bank_stock: bool,
+) -> ChainSustainability {
+    let mut is_endless = true;
+    let mut sustainable_hours: Option<f64> = None;
+    let mut uses_bank_stock = false;
+    let mut unobtainable = false;
+
+    let mut cap_hours = |h: f64| {
+        if h.is_finite() && h >= 0.0 {
+            sustainable_hours = Some(sustainable_hours.map_or(h, |cur| cur.min(h)));
+        }
+    };
+
+    if let Some(max_out) = direct_bank_max_outputs {
+        uses_bank_stock = true;
+        is_endless = false;
+        if rep.output_quantity > 1e-9 && rep.denominator_hours > 1e-9 {
+            let bank_h = (max_out as f64 / rep.output_quantity) * rep.denominator_hours;
+            cap_hours(bank_h);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        node: &NodeReport,
+        is_root: bool,
+        denom_hours: f64,
+        allow_bank_stock: bool,
+        is_endless: &mut bool,
+        uses_bank_stock: &mut bool,
+        unobtainable: &mut bool,
+        cap_hours: &mut impl FnMut(f64),
+    ) {
+        if !is_root {
+            let is_currency = catalog.currencies.contains_key(&node.item_id);
+            let actual_avail = if is_currency {
+                profile
+                    .owned_pool
+                    .currencies
+                    .get(&node.item_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0) as u64
+            } else {
+                profile.owned_pool.bank_quantity(&node.item_id)
+            };
+
+            if matches!(node.source_kind, SourceKind::UseBankStock) {
+                if node.qty_demanded > 0.0 {
+                    *is_endless = false;
+                    if !allow_bank_stock || actual_avail == 0 {
+                        *unobtainable = true;
+                        cap_hours(0.0);
+                    } else {
+                        *uses_bank_stock = true;
+                        if node.qty_from_bank > 1e-9 && denom_hours > 1e-9 {
+                            cap_hours((actual_avail as f64 / node.qty_from_bank) * denom_hours);
+                        }
+                    }
+                }
+            } else if node.qty_from_bank > 1e-6 {
+                *is_endless = false;
+                *uses_bank_stock = true;
+                if denom_hours > 1e-9 {
+                    cap_hours((actual_avail as f64 / node.qty_from_bank) * denom_hours);
+                }
+            } else if node.qty_demanded > 0.5
+                && node.qty_produced < node.qty_demanded * 0.5
+                && !matches!(node.source_kind, SourceKind::ShopPurchase { .. })
+            {
+                // Upstream activity stalled at 0/insufficient output (e.g. Hunting without a trap)
+                *is_endless = false;
+                *unobtainable = true;
+                cap_hours(0.0);
+            }
+        }
+
+        for cons in &node.consumables {
+            if cons.depletion_mode == DepletionMode::Deplete
+                && cons.starting_stock > 0
+                && cons.burn_rate_per_hr > 1e-9
+                && let Some(h) = cons.stock_runtime_hours
+                && h.is_finite()
+                && h > 0.0
+            {
+                *is_endless = false;
+                cap_hours(h);
+            }
+        }
+
+        for child in &node.children {
+            walk(
+                catalog,
+                profile,
+                child,
+                false,
+                denom_hours,
+                allow_bank_stock,
+                is_endless,
+                uses_bank_stock,
+                unobtainable,
+                cap_hours,
+            );
+        }
+    }
+
+    walk(
+        catalog,
+        profile,
+        &rep.root,
+        true,
+        rep.denominator_hours,
+        allow_bank_stock,
+        &mut is_endless,
+        &mut uses_bank_stock,
+        &mut unobtainable,
+        &mut cap_hours,
+    );
+
+    if unobtainable {
+        is_endless = false;
+        sustainable_hours = Some(0.0);
+    }
+
+    ChainSustainability {
+        is_endless,
+        sustainable_hours,
+        uses_bank_stock,
+        unobtainable,
     }
 }
 
