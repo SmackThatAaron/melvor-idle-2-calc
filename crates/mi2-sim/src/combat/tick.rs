@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout};
+use mi2_data::profile::{
+    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, ConsumableSlotConfig, DepletionMode,
+    PlayerProfile, SkillLoadout,
+};
 use mi2_data::requirements::evaluate_requirements;
 use mi2_data::{
     Attack, AttackChance, CombatStatsBlock, DropPool, Enemy, GameCatalog, ItemQty, LevelRatio,
@@ -10,11 +13,11 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
 
 use crate::combat::effects::{
-    AttackEffectSpec, CombatEffectModifierBinding, CombatEffectTriggerKind, CombatEffectsStore,
-    CombatSide, ConfiguredEffectSpec, DynamicCharMods, EffectTickEvent, FormulaRollInput,
-    ParsedDamageEntry, RelativeTarget, collect_combat_effect_modifiers, compute_dynamic_char_mods,
-    lookup_combat_effect, matches_on_attack_trigger, matches_when_attacked_trigger,
-    max_damage_entry, roll_damage_entry,
+    AttackEffectSpec, CombatEffectConditionContext, CombatEffectModifierBinding,
+    CombatEffectTriggerKind, CombatEffectsStore, CombatSide, ConfiguredEffectSpec, DynamicCharMods,
+    EffectTickEvent, FormulaRollInput, ParsedDamageEntry, RelativeTarget,
+    collect_combat_effect_modifiers, compute_dynamic_char_mods, lookup_combat_effect,
+    matches_on_attack_trigger, matches_when_attacked_trigger, max_damage_entry, roll_damage_entry,
 };
 use crate::combat::{
     CombatCharacterSnapshot, CombatEncounterSummary, CombatSimConfig, CombatStopCondition,
@@ -26,7 +29,8 @@ use crate::skills::{
 };
 use crate::stats::{
     AggregatedStats, AutoEatConfig, AutoEatState, COMBAT_MIN_INTERVAL_MS, ModifierContext,
-    TICKS_PER_SECOND, aggregate_stats, ms_to_ticks,
+    RARE_EVENT_TIMER_TICKS, TICKS_PER_SECOND, aggregate_stats, ms_to_ticks,
+    populate_profile_bonus_events,
 };
 
 pub const BASE_SPAWN_INTERVAL_MS: f64 = 3000.0;
@@ -505,6 +509,9 @@ pub struct ConsumableTriggerItem {
     pub item_id: String,
     pub is_equipment: bool,
     pub depletion_mode: DepletionMode,
+    /// Per-item `ToolbeltStats.PreservationChance` (evaluated with `item_id` + `SlotCategory`,
+    /// e.g. `+8%` from `QimicanMajor2` for `MelvorBase:Potion`).
+    pub toolbelt_preservation_chance: f64,
     pub consumes_on: Vec<TypedData>,
 }
 
@@ -514,10 +521,14 @@ pub struct ConsumableTriggerItem {
 pub struct FightStaticSnapshot {
     pub enemy_id: String,
     pub area_id: Option<String>,
+    pub area_category_id: Option<String>,
     pub is_dungeon: bool,
+    pub fighting_slayer_task: bool,
     pub area_darkness: i64,
     pub area_effect_magnitude: i32,
     pub active_passives: Vec<String>,
+    pub active_equip_slots: Vec<String>,
+    pub no_death_penalty: bool,
 
     pub player_style: String,
     pub player_stance: String,
@@ -1315,6 +1326,7 @@ pub fn build_fight_snapshot(
 
     // 1. Collect active unique equipped items (respecting Tier-1 disabled slots & 2H multi-slot)
     let mut active_equip_items: Vec<String> = Vec::new();
+    let mut active_equip_slots: Vec<String> = Vec::new();
     let mut seen_equip: BTreeSet<String> = BTreeSet::new();
     let mut weapon_item_id: Option<String> = None;
 
@@ -1328,6 +1340,9 @@ pub fn build_fight_snapshot(
             && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog).is_unlocked()
         {
             continue;
+        }
+        if !active_equip_slots.contains(slot_id) {
+            active_equip_slots.push(slot_id.clone());
         }
         if seen_equip.insert(item_id.clone()) {
             active_equip_items.push(item_id.clone());
@@ -1357,8 +1372,28 @@ pub fn build_fight_snapshot(
                 });
         if ammo_slot_unlocked && seen_equip.insert(ammo_cfg.item_id.clone()) {
             active_equip_items.push(ammo_cfg.item_id.clone());
+            if !active_equip_slots.iter().any(|s| s == "MelvorBase:Ammo") {
+                active_equip_slots.push("MelvorBase:Ammo".to_string());
+            }
         }
     }
+
+    // Remove secondary slots occupied only by a 2H weapon so `EquipmentSlotEquipped(Offhand)`
+    // matches `stats.rs` (`occupied_only_equipment_slots`).
+    let mut occupied_only_slots: BTreeSet<String> = BTreeSet::new();
+    for (slot_id, item_id) in &loadout.equipment {
+        if let Some(item) = catalog.items.get(item_id)
+            && let Some(eq) = &item.capabilities.equipment
+            && !eq.occupies_slots.is_empty()
+        {
+            for occ in &eq.occupies_slots {
+                if occ != slot_id {
+                    occupied_only_slots.insert(occ.clone());
+                }
+            }
+        }
+    }
+    active_equip_slots.retain(|s| !occupied_only_slots.contains(s));
 
     // 2. Resolve weapon capability (fallback to DefaultWeapon: 4000ms Melee Neutral Normal)
     let (weapon_type_id, player_damage_type, weapon_elements, player_required_ammo_type) =
@@ -1529,25 +1564,28 @@ pub fn build_fight_snapshot(
         .clone()
         .unwrap_or_else(|| DEFAULT_DAMAGE_TYPE.to_string());
 
-    let (area_darkness, area_passives, area_eff_base_mag) = if let Some(aid) = area_id {
-        if let Some(d) = catalog.dungeons.get(aid) {
-            (
-                d.darkness,
-                d.passives.clone(),
-                d.effect.as_ref().map_or(0, |e| e.magnitude),
-            )
-        } else if let Some(a) = catalog.combat_areas.get(aid) {
-            (
-                a.darkness,
-                a.passives.clone(),
-                a.effect.as_ref().map_or(0, |e| e.magnitude),
-            )
+    let (area_darkness, area_passives, area_eff_base_mag, area_category_id) =
+        if let Some(aid) = area_id {
+            if let Some(d) = catalog.dungeons.get(aid) {
+                (
+                    d.darkness,
+                    d.passives.clone(),
+                    d.effect.as_ref().map_or(0, |e| e.magnitude),
+                    Some(d.category.clone()),
+                )
+            } else if let Some(a) = catalog.combat_areas.get(aid) {
+                (
+                    a.darkness,
+                    a.passives.clone(),
+                    a.effect.as_ref().map_or(0, |e| e.magnitude),
+                    Some(a.category.clone()),
+                )
+            } else {
+                (0, Vec::new(), 0, None)
+            }
         } else {
-            (0, Vec::new(), 0)
-        }
-    } else {
-        (0, Vec::new(), 0)
-    };
+            (0, Vec::new(), 0, None)
+        };
 
     let mut active_passives: Vec<String> = enemy.passives.clone();
     for p in area_passives {
@@ -1601,8 +1639,11 @@ pub fn build_fight_snapshot(
     player_ctx.active_combat_passives = active_passives.clone();
     player_ctx.time_weather = Some(tw.clone());
     player_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+    populate_profile_bonus_events(&mut player_ctx, profile, Some("MelvorBase:Combat"));
 
     let player_agg = aggregate_stats(catalog, profile, &loadout, &player_ctx);
+    let no_death_penalty =
+        player_agg.component_value("MelvorBase:CombatAction", "NoDeathPenalty") > 0.0;
 
     let area_effect_magnitude = if area_eff_base_mag > 0
         && player_agg.component_value("MelvorBase:CombatAreas", "DisableAreaEffect") <= 0.0
@@ -1887,6 +1928,12 @@ pub fn build_fight_snapshot(
     let mut player_consumable_triggers = Vec::new();
     let mut seen_tb: BTreeSet<String> = BTreeSet::new();
     let active_potion_id = loadout.potion.as_ref().map(|p| p.item_id.as_str());
+    let query_tb_preservation = |item_id: &str| -> f64 {
+        let mut tb_ctx = player_ctx.clone();
+        tb_ctx.item_id = Some(item_id.to_string());
+        aggregate_stats(catalog, profile, &loadout, &tb_ctx)
+            .component_value("MelvorBase:Toolbelt", "PreservationChance")
+    };
     for (slot_id, item_id) in &loadout.toolbelt {
         if active_potion_id == Some(item_id.as_str()) {
             continue;
@@ -1919,6 +1966,7 @@ pub fn build_fight_snapshot(
                     item_id: item_id.clone(),
                     is_equipment: false,
                     depletion_mode: mode,
+                    toolbelt_preservation_chance: query_tb_preservation(item_id),
                     consumes_on: tb.consumes_on.clone(),
                 });
             }
@@ -1936,6 +1984,7 @@ pub fn build_fight_snapshot(
                 item_id: pot.item_id.clone(),
                 is_equipment: false,
                 depletion_mode: pot.depletion_mode,
+                toolbelt_preservation_chance: query_tb_preservation(&pot.item_id),
                 consumes_on: tb.consumes_on.clone(),
             });
         }
@@ -1955,6 +2004,7 @@ pub fn build_fight_snapshot(
                 item_id: item_id.clone(),
                 is_equipment: true,
                 depletion_mode: mode,
+                toolbelt_preservation_chance: 0.0,
                 consumes_on: eq.consumes_on.clone(),
             });
         }
@@ -2000,7 +2050,22 @@ pub fn build_fight_snapshot(
         player_agg.component_value("MelvorBase:CombatAction", "PercentSpawnInterval"),
     );
 
-    // 15. Collect all active CombatEffectModifier triggers & effect-scoped static CombatEffect mods
+    // 15. Collect all active CombatEffectModifier triggers (all 7 live sources, Condition/Scaling,
+    //     AreaEffectMagnitude, and CombatEffectModifierTable.TotalChance summation)
+    let ce_cond_ctx = CombatEffectConditionContext {
+        profile: Some(profile),
+        player_style: &player_style,
+        player_stance: &player_stance,
+        enemy_style: &enemy_style,
+        enemy_stance: &enemy_stance,
+        player_spell_id: player_spell_id.as_deref(),
+        combat_area_id: area_id,
+        combat_area_category_id: area_category_id.as_deref(),
+        fighting_slayer_task: cfg.fighting_slayer_task,
+        active_equipment_slots: &active_equip_slots,
+        active_prayers: &active_prayer_ids,
+        area_effect_magnitude,
+    };
     let combat_effect_triggers = collect_combat_effect_modifiers(
         catalog,
         &loadout,
@@ -2012,6 +2077,7 @@ pub fn build_fight_snapshot(
         &player_stance,
         &active_passives,
         area_id,
+        &ce_cond_ctx,
     );
     let fight_effect_ids = collect_fight_effect_ids(
         catalog,
@@ -2065,10 +2131,14 @@ pub fn build_fight_snapshot(
     FightStaticSnapshot {
         enemy_id: enemy.id.clone(),
         area_id: area_id.map(String::from),
+        area_category_id,
         is_dungeon,
+        fighting_slayer_task: cfg.fighting_slayer_task,
         area_darkness,
         area_effect_magnitude,
         active_passives,
+        active_equip_slots,
+        no_death_penalty,
         player_style,
         player_stance,
         player_element,
@@ -2508,6 +2578,7 @@ pub fn summarize_snapshot(
         elemental_bonus_active: snap.elemental_bonus_active,
         active_passives: snap.active_passives.clone(),
         active_area_effect_magnitude: snap.area_effect_magnitude,
+        no_death_penalty: snap.no_death_penalty,
     }
 }
 
@@ -2689,6 +2760,9 @@ pub struct CombatSessionState {
     pub milestones: Vec<LevelMilestone>,
     pub elapsed_ticks: u64,
     pub kills_so_far: u64,
+    pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
+    pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
+    pub rare_event_timer_ticks: u64,
     pub snapshot_cache: BTreeMap<(String, String), FightStaticSnapshot>,
 }
 
@@ -2777,6 +2851,16 @@ impl CombatSessionState {
             cfg,
         );
 
+        let active_astrology_bonus_event = working_profile
+            .active_astrology_bonus_event
+            .clone()
+            .filter(|e| e.is_activated && e.charges_left > 0);
+        let active_rare_bonus_event = working_profile
+            .active_rare_bonus_events
+            .get("MelvorBase:Combat")
+            .cloned()
+            .filter(|e| e.is_activated && e.charges_left > 0);
+
         Self {
             profile: working_profile,
             base_loadout: loadout.clone(),
@@ -2790,7 +2874,46 @@ impl CombatSessionState {
             milestones: Vec::new(),
             elapsed_ticks: 0,
             kills_so_far: 0,
+            active_astrology_bonus_event,
+            active_rare_bonus_event,
+            rare_event_timer_ticks: 0,
             snapshot_cache: BTreeMap::new(),
+        }
+    }
+
+    /// Advances the `RareEventsComponent` 60-second (`3,600` ticks) timer while active in combat,
+    /// draining `CombatAurora` charges and invalidating snapshots cleanly on exhaustion.
+    pub fn advance_rare_event_timer(&mut self, ticks: u64) -> bool {
+        if self.active_rare_bonus_event.is_none() || ticks == 0 {
+            return false;
+        }
+        self.rare_event_timer_ticks += ticks;
+        let fires = self.rare_event_timer_ticks / RARE_EVENT_TIMER_TICKS;
+        if fires == 0 {
+            return false;
+        }
+        self.rare_event_timer_ticks %= RARE_EVENT_TIMER_TICKS;
+        let mut depleted = false;
+        if let Some(active) = self.active_rare_bonus_event.as_mut() {
+            active.charges_left = (active.charges_left - fires as i64).max(0);
+            if active.charges_left == 0 {
+                depleted = true;
+            }
+        }
+        if depleted {
+            self.active_rare_bonus_event = None;
+            self.profile
+                .active_rare_bonus_events
+                .remove("MelvorBase:Combat");
+            self.invalidate_snapshots();
+            true
+        } else {
+            if let Some(active) = &self.active_rare_bonus_event {
+                self.profile
+                    .active_rare_bonus_events
+                    .insert("MelvorBase:Combat".to_string(), active.clone());
+            }
+            false
         }
     }
 
@@ -3137,9 +3260,11 @@ pub fn run_enemy_encounter(
     }
 
     // Spawn wait loop
+    let mut snapshot_dirty = false;
     while !spawn_timer.tick() {
         ticks_spent += 1;
         session.elapsed_ticks += 1;
+        snapshot_dirty |= session.advance_rare_event_timer(1);
         if let Some(budget) = max_ticks_budget
             && ticks_spent >= budget
         {
@@ -3191,6 +3316,7 @@ pub fn run_enemy_encounter(
     }
     ticks_spent += 1;
     session.elapsed_ticks += 1;
+    snapshot_dirty |= session.advance_rare_event_timer(1);
 
     // 2. StartFighting(): reset Ward & ArmourBroken for both Player & Enemy, initialize Enemy HP
     let mut player_ward = p_stats.max_ward;
@@ -3230,11 +3356,13 @@ pub fn run_enemy_encounter(
     enemy_turn_timer.start_with_interval(e_stats.attack_interval_ms);
 
     // Fire `AtStartOfFight` CombatEffect triggers & `CharacterFightStarted` consumables
-    let mut snapshot_dirty = false;
     snapshot_dirty |= consume_triggers_for_event(
+        catalog,
         session,
         &snap,
         "MelvorBase:CharacterFightStarted",
+        player_ward,
+        enemy_ward,
         &mut sample,
         rng,
     );
@@ -3325,6 +3453,7 @@ pub fn run_enemy_encounter(
 
         ticks_spent += 1;
         session.elapsed_ticks += 1;
+        snapshot_dirty |= session.advance_rare_event_timer(1);
 
         // ---- Step 1: CombatEffects.Tick() ----
         if session.player_effects.has_any_effects() {
@@ -3597,7 +3726,16 @@ pub fn run_enemy_encounter(
             }
 
             // EnemyKilled consumable trigger
-            consume_triggers_for_event(session, &snap, "MelvorBase:EnemyKilled", &mut sample, rng);
+            consume_triggers_for_event(
+                catalog,
+                session,
+                &snap,
+                "MelvorBase:EnemyKilled",
+                player_ward,
+                enemy_ward,
+                &mut sample,
+                rng,
+            );
 
             session.kills_so_far += 1;
             sample.elapsed_ticks = ticks_spent;
@@ -4274,9 +4412,12 @@ fn perform_single_attack_hit(
                             rng,
                         );
                         *snapshot_dirty |= consume_triggers_for_event(
+                            catalog,
                             session,
                             snap,
                             "MelvorBase:FoodEaten",
+                            *player_ward,
+                            *enemy_ward,
                             sample,
                             rng,
                         );
@@ -4524,9 +4665,12 @@ fn perform_single_attack_hit(
             }
             if gained_any_xp {
                 *snapshot_dirty |= consume_triggers_for_event(
+                    catalog,
                     session,
                     snap,
                     "MelvorBase:GainExperience",
+                    *player_ward,
+                    *enemy_ward,
                     sample,
                     rng,
                 );
@@ -4534,6 +4678,7 @@ fn perform_single_attack_hit(
         }
 
         *snapshot_dirty |= consume_triggers_for_event_attack(
+            catalog,
             session,
             snap,
             "MelvorBase:CharacterAttacked",
@@ -4541,12 +4686,15 @@ fn perform_single_attack_hit(
             total_attack_count,
             total_hit_count,
             total_miss_count,
+            *player_ward,
+            *enemy_ward,
             sample,
             rng,
         );
     } else {
         // Player defended against Enemy (`CharacterDefended` lanterns/utility charges)
         *snapshot_dirty |= consume_triggers_for_event_attack(
+            catalog,
             session,
             snap,
             "MelvorBase:CharacterDefended",
@@ -4554,6 +4702,8 @@ fn perform_single_attack_hit(
             total_attack_count,
             total_hit_count,
             total_miss_count,
+            *player_ward,
+            *enemy_ward,
             sample,
             rng,
         );
@@ -4677,8 +4827,16 @@ fn finish_turn_and_transition(
         rng,
     );
     if side == CombatSide::Player {
-        *snapshot_dirty |=
-            consume_triggers_for_event(session, snap, "MelvorBase:CharacterTurnEnded", sample, rng);
+        *snapshot_dirty |= consume_triggers_for_event(
+            catalog,
+            session,
+            snap,
+            "MelvorBase:CharacterTurnEnded",
+            player_ward,
+            enemy_ward,
+            sample,
+            rng,
+        );
     }
 
     // 2. Enter next TurnAction (Stunned if continuing stun, else fresh AttackAction)
@@ -4864,9 +5022,12 @@ fn process_effect_events(
                                 rng,
                             );
                             *snapshot_dirty |= consume_triggers_for_event(
+                                catalog,
                                 session,
                                 snap,
                                 "MelvorBase:FoodEaten",
+                                player_ward,
+                                enemy_ward,
                                 sample,
                                 rng,
                             );
@@ -5251,9 +5412,12 @@ fn apply_single_effect_with_interrupt(
         );
         if ended_side == CombatSide::Player {
             *snapshot_dirty |= consume_triggers_for_event(
+                catalog,
                 session,
                 snap,
                 "MelvorBase:CharacterTurnEnded",
+                player_ward,
+                enemy_ward,
                 sample,
                 rng,
             );
@@ -5431,10 +5595,167 @@ fn fire_attack_and_defend_triggers(
     }
 }
 
+/// Evaluates a Melvor Idle 2 `ConditionGroup` (`Conditions` array with `IsOr` semantics) attached
+/// to a combat `ConsumesOn` trigger (`SteelLanternLit`, `WardBreakerPotion`, `SlayerPotion`,
+/// `PrayerPotion`, `*AccuracyCharm`, `*EvasionCharm`, `FirefliesinaJarCombat`, `SlayerChallengeContract`).
+fn combat_trigger_conditions_met(
+    conds_val: Option<&serde_json::Value>,
+    snap: &FightStaticSnapshot,
+    player_ward: i64,
+    enemy_ward: i64,
+) -> bool {
+    let Some(arr) = conds_val.and_then(serde_json::Value::as_array) else {
+        return true;
+    };
+    if arr.is_empty() {
+        return true;
+    }
+    let eval_one = |cond: &serde_json::Value| -> bool {
+        let Some(kind) = cond.get("Type").and_then(serde_json::Value::as_str) else {
+            return true;
+        };
+        let data = cond.get("Data").unwrap_or(&serde_json::Value::Null);
+        let comp_name = data
+            .get("Component")
+            .and_then(|c| c.get("Component"))
+            .and_then(serde_json::Value::as_str);
+        match kind {
+            "MelvorBase:CombatInArea" => {
+                if snap.area_id.is_none() && snap.area_category_id.is_none() {
+                    return false;
+                }
+                let area = data.get("Area").and_then(serde_json::Value::as_str);
+                let cat = data.get("Category").and_then(serde_json::Value::as_str);
+                area.is_none_or(|a| snap.area_id.as_deref() == Some(a))
+                    && cat.is_none_or(|c| snap.area_category_id.as_deref() == Some(c))
+            }
+            "MelvorBase:FightingSlayerTask" => {
+                if !snap.fighting_slayer_task {
+                    return false;
+                }
+                let style = data.get("PlayerStyle").and_then(serde_json::Value::as_str);
+                style.is_none_or(|s| s == snap.player_style)
+            }
+            "MelvorBase:PrayerActive" => {
+                let target = data.get("Prayer").and_then(serde_json::Value::as_str);
+                match target {
+                    None => snap.player_prayers.iter().any(|p| p.active),
+                    Some(pid) => snap
+                        .player_prayers
+                        .iter()
+                        .any(|p| p.active && p.prayer_id == pid),
+                }
+            }
+            "MelvorBase:CharacterUsingCombatStyle" => {
+                let target = data.get("Style").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    snap.enemy_style.as_str()
+                } else {
+                    snap.player_style.as_str()
+                };
+                target.is_some_and(|s| s == active)
+            }
+            "MelvorBase:CharacterUsingStance" => {
+                let target = data.get("Stance").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    snap.enemy_stance.as_str()
+                } else {
+                    snap.player_stance.as_str()
+                };
+                target.is_some_and(|s| s == active)
+            }
+            "MelvorBase:UsingSpell" => {
+                let target = data.get("Spell").and_then(serde_json::Value::as_str);
+                target.is_some() && snap.player_spell_id.as_deref() == target
+            }
+            "MelvorBase:EquipmentSlotEquipped" => {
+                let Some(slot) = data.get("Slot").and_then(serde_json::Value::as_str) else {
+                    return false;
+                };
+                snap.active_equip_slots.iter().any(|s| s == slot)
+            }
+            "MelvorBase:CharacterHasWard" => {
+                let ward = if comp_name == Some("Player") {
+                    player_ward
+                } else {
+                    enemy_ward
+                };
+                let min_w = data.get("MinWard").and_then(serde_json::Value::as_i64);
+                let max_w = data.get("MaxWard").and_then(serde_json::Value::as_i64);
+                if let Some(lo) = min_w
+                    && ward < lo
+                {
+                    return false;
+                }
+                if let Some(hi) = max_w
+                    && ward > hi
+                {
+                    return false;
+                }
+                if min_w.is_none() && max_w.is_none() {
+                    ward > 0
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    };
+
+    // Exact Melvor Idle 2 `ConditionGroup` evaluation: split into OR clauses where each item
+    // with `IsOr: true` starts a new OR alternative; all items within an OR clause are ANDed.
+    let mut clause_ok = true;
+    let mut any_clause_met = false;
+    for (idx, cond) in arr.iter().enumerate() {
+        let is_or = cond
+            .get("Data")
+            .and_then(|d| d.get("IsOr"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if idx > 0 && is_or {
+            if clause_ok {
+                any_clause_met = true;
+                break;
+            }
+            clause_ok = true;
+        }
+        if clause_ok && !eval_one(cond) {
+            clause_ok = false;
+        }
+    }
+    any_clause_met || clause_ok
+}
+
+fn combat_trigger_component_matches_xp(co_data: &serde_json::Value) -> bool {
+    let Some(entity) = co_data
+        .get("Component")
+        .and_then(|c| c.get("Entity"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return true;
+    };
+    matches!(
+        entity,
+        "MelvorBase:Combat"
+            | "MelvorBase:Attack"
+            | "MelvorBase:Strength"
+            | "MelvorBase:Defence"
+            | "MelvorBase:Hitpoints"
+            | "MelvorBase:Ranged"
+            | "MelvorBase:Magic"
+            | "MelvorBase:Prayer"
+            | "MelvorBase:Slayer"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn consume_triggers_for_event(
+    _catalog: &GameCatalog,
     session: &mut CombatSessionState,
     snap: &FightStaticSnapshot,
     event_type: &str,
+    player_ward: i64,
+    enemy_ward: i64,
     sample: &mut EncounterSample,
     rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
@@ -5447,6 +5768,25 @@ fn consume_triggers_for_event(
             if co.kind != event_type {
                 continue;
             }
+            if event_type == "MelvorBase:EnemyKilled"
+                && let Some(req_enemy) = co.data.get("Enemy").and_then(serde_json::Value::as_str)
+                && req_enemy != snap.enemy_id
+            {
+                continue;
+            }
+            if event_type == "MelvorBase:GainExperience"
+                && !combat_trigger_component_matches_xp(&co.data)
+            {
+                continue;
+            }
+            if !combat_trigger_conditions_met(
+                co.data.get("Conditions"),
+                snap,
+                player_ward,
+                enemy_ward,
+            ) {
+                continue;
+            }
             let chance = co
                 .data
                 .get("Chance")
@@ -5455,7 +5795,7 @@ fn consume_triggers_for_event(
             if !roll_chance(rng, chance) {
                 continue;
             }
-            if !item.is_equipment && roll_chance(rng, snap.player_toolbelt_preservation) {
+            if !item.is_equipment && roll_chance(rng, item.toolbelt_preservation_chance) {
                 continue;
             }
             if session.consume_stock(&item.item_id, 1, item.depletion_mode) {
@@ -5486,6 +5826,7 @@ fn consume_triggers_for_event(
 
 #[allow(clippy::too_many_arguments)]
 fn consume_triggers_for_event_attack(
+    catalog: &GameCatalog,
     session: &mut CombatSessionState,
     snap: &FightStaticSnapshot,
     event_type: &str,
@@ -5493,6 +5834,8 @@ fn consume_triggers_for_event_attack(
     total_attack_count: u32,
     total_hit_count: u32,
     total_miss_count: u32,
+    player_ward: i64,
+    enemy_ward: i64,
     sample: &mut EncounterSample,
     rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
@@ -5534,6 +5877,14 @@ fn consume_triggers_for_event_attack(
             {
                 continue;
             }
+            if !combat_trigger_conditions_met(
+                co.data.get("Conditions"),
+                snap,
+                player_ward,
+                enemy_ward,
+            ) {
+                continue;
+            }
             let chance = co
                 .data
                 .get("Chance")
@@ -5542,7 +5893,7 @@ fn consume_triggers_for_event_attack(
             if !roll_chance(rng, chance) {
                 continue;
             }
-            if !item.is_equipment && roll_chance(rng, snap.player_toolbelt_preservation) {
+            if !item.is_equipment && roll_chance(rng, item.toolbelt_preservation_chance) {
                 continue;
             }
             if session.consume_stock(&item.item_id, 1, item.depletion_mode) {
@@ -5568,6 +5919,87 @@ fn consume_triggers_for_event_attack(
             }
         }
     }
+
+    // Drain active AstrologyBonusesEvent (`BlueMoon`, `BloodMoon`) on `CharacterAttacked`
+    // matching `ActiveBonusesEvent.EventConsumesOnActivatedHandler` (`ConsumesOn: CharacterAttacked`).
+    if let Some(active_id) = session
+        .active_astrology_bonus_event
+        .as_ref()
+        .filter(|a| a.is_activated && a.charges_left > 0)
+        .map(|a| a.event_id.clone())
+        && let Some(ev_def) = catalog.astrology_bonuses_events.get(&active_id)
+    {
+        let mut hits = 0i64;
+        for co in &ev_def.consumes_on {
+            if co.kind != event_type {
+                continue;
+            }
+            if let Some(req_hit) = co.data.get("WasHit").and_then(serde_json::Value::as_bool)
+                && req_hit != was_hit
+            {
+                continue;
+            }
+            if let Some(req_tac) = co
+                .data
+                .get("TotalAttackCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_tac as u32 != total_attack_count
+            {
+                continue;
+            }
+            if let Some(req_thc) = co
+                .data
+                .get("TotalHitCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_thc as u32 != total_hit_count
+            {
+                continue;
+            }
+            if let Some(req_tmc) = co
+                .data
+                .get("TotalMissCount")
+                .and_then(serde_json::Value::as_u64)
+                && req_tmc as u32 != total_miss_count
+            {
+                continue;
+            }
+            if !combat_trigger_conditions_met(
+                co.data.get("Conditions"),
+                snap,
+                player_ward,
+                enemy_ward,
+            ) {
+                continue;
+            }
+            let chance = co
+                .data
+                .get("Chance")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            if roll_chance(rng, chance) {
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            let mut depleted = false;
+            if let Some(active) = session.active_astrology_bonus_event.as_mut() {
+                active.charges_left = (active.charges_left - hits).max(0);
+                if active.charges_left == 0 {
+                    depleted = true;
+                }
+            }
+            if depleted {
+                session.active_astrology_bonus_event = None;
+                session.profile.active_astrology_bonus_event = None;
+                session.invalidate_snapshots();
+                dirty = true;
+            } else {
+                session.profile.active_astrology_bonus_event =
+                    session.active_astrology_bonus_event.clone();
+            }
+        }
+    }
+
     dirty
 }
 

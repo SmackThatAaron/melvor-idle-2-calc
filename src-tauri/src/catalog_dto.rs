@@ -286,6 +286,25 @@ pub struct AstrologyNodeSummaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstrologyBonusEventSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub charges: i64,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RareBonusEventSummaryDto {
+    pub id: String,
+    pub display_name: String,
+    pub icon_url: Option<String>,
+    pub skill_id: Option<String>,
+    pub charges: i64,
+    pub requirements: Vec<Requirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThievingUnlockSummaryDto {
     pub id: String,
     pub display_name: String,
@@ -456,6 +475,10 @@ pub struct CatalogIndexDto {
     pub agility_obstacles: Vec<AgilityObstacleSummaryDto>,
     pub astrology_constellations: Vec<AstrologyConstellationSummaryDto>,
     pub astrology_nodes: Vec<AstrologyNodeSummaryDto>,
+    #[serde(default)]
+    pub astrology_bonuses_events: Vec<AstrologyBonusEventSummaryDto>,
+    #[serde(default)]
+    pub rare_bonuses_events: Vec<RareBonusEventSummaryDto>,
     pub thieving_distractions: Vec<ThievingUnlockSummaryDto>,
     pub thieving_heist_bonuses: Vec<ThievingUnlockSummaryDto>,
     pub farming_categories: Vec<FarmingCategorySummaryDto>,
@@ -1283,6 +1306,31 @@ pub fn build_catalog_index(
         })
         .collect();
 
+    let astrology_bonuses_events = catalog
+        .astrology_bonuses_events
+        .values()
+        .map(|ev| AstrologyBonusEventSummaryDto {
+            id: ev.id.clone(),
+            display_name: ev.display_name.clone(),
+            icon_url: icon(&ev.icon),
+            charges: ev.charges,
+            requirements: ev.requirements.clone(),
+        })
+        .collect();
+
+    let rare_bonuses_events = catalog
+        .rare_bonuses_events
+        .values()
+        .map(|ev| RareBonusEventSummaryDto {
+            id: ev.id.clone(),
+            display_name: ev.display_name.clone(),
+            icon_url: icon(&ev.icon),
+            skill_id: ev.skill_id.clone(),
+            charges: ev.charges,
+            requirements: ev.requirements.clone(),
+        })
+        .collect();
+
     let thieving_distractions = catalog
         .thieving_distractions
         .values()
@@ -1520,6 +1568,8 @@ pub fn build_catalog_index(
         agility_obstacles,
         astrology_constellations,
         astrology_nodes,
+        astrology_bonuses_events,
+        rare_bonuses_events,
         thieving_distractions,
         thieving_heist_bonuses,
         farming_categories,

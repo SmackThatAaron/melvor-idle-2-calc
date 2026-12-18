@@ -123,6 +123,16 @@ pub struct ActiveAstrologyBonusEvent {
     pub is_activated: bool,
 }
 
+/// Optional pre-activated (or pending) Rare skill Aurora bonus event (`ActiveRareBonusesEvent`),
+/// keyed by skill entity ID (e.g. `"MelvorBase:Combat"`, `"MelvorBase:Mining"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRareBonusEvent {
+    pub event_id: String,
+    pub charges_left: i64,
+    #[serde(default)]
+    pub is_activated: bool,
+}
+
 /// Player's owned equipment/toolbelt pool, bank & consumable quantities, and currency balances.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedPool {
@@ -596,6 +606,10 @@ pub struct PlayerProfile {
     /// Optional active/pending Astrology bonus event (`ActiveBonusesEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
+    /// Optional active/pending Rare skill Aurora bonus events keyed by skill entity ID
+    /// (e.g. `"MelvorBase:Combat"` -> `MelvorBase:CombatAurora`, `"MelvorBase:Mining"` -> `MelvorBase:MiningAurora`).
+    #[serde(default)]
+    pub active_rare_bonus_events: BTreeMap<String, ActiveRareBonusEvent>,
     /// Unlocked Farming plot IDs (mirrored with `farming.unlocked_plots`).
     #[serde(default)]
     pub unlocked_farming_plots: BTreeSet<String>,
@@ -682,6 +696,7 @@ impl Default for PlayerProfile {
             active_agility_path: None,
             astrology_constellations: HashMap::new(),
             active_astrology_bonus_event: None,
+            active_rare_bonus_events: BTreeMap::new(),
             unlocked_farming_plots: BTreeSet::new(),
             unlocked_ranching_lands: BTreeSet::new(),
             unlocked_ranching_enclosures: HashMap::new(),

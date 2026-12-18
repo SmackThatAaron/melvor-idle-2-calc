@@ -198,6 +198,12 @@ export interface ActiveAstrologyBonusEvent {
   is_activated: boolean;
 }
 
+export interface ActiveRareBonusEvent {
+  event_id: string;
+  charges_left: number;
+  is_activated: boolean;
+}
+
 export interface OwnedPool {
   owned_items: string[];
   bank_quantities: Record<string, number>;
@@ -333,6 +339,7 @@ export interface PlayerProfile {
   active_agility_path?: string | null;
   astrology_constellations: Record<string, AstrologyConstellationState>;
   active_astrology_bonus_event?: ActiveAstrologyBonusEvent | null;
+  active_rare_bonus_events?: Record<string, ActiveRareBonusEvent>;
   unlocked_farming_plots: string[];
   unlocked_ranching_lands: string[];
   unlocked_ranching_enclosures: Record<string, string>;
@@ -904,6 +911,7 @@ export interface CombatEncounterSummary {
   elemental_bonus_active: boolean;
   active_passives: string[];
   active_area_effect_magnitude: number;
+  no_death_penalty?: boolean;
 }
 
 export interface DungeonWaveSummary {
@@ -972,6 +980,11 @@ export interface CombatLabReport {
   net_gp_per_hr_dist: DistributionSummary;
   final_stats: AggregatedStats;
   slayer_per_enemy: Record<string, SlayerEnemyBreakdown>;
+  slayer_effective_block_cost?: number | null;
+  slayer_effective_reroll_cost?: number | null;
+  slayer_effective_extension_cost?: number | null;
+  slayer_min_task_length?: number | null;
+  slayer_max_task_length?: number | null;
 }
 
 export interface RankingRequest {
@@ -1291,6 +1304,23 @@ export interface AstrologyNodeSummaryDto {
   unlock_requirements: Requirement[];
 }
 
+export interface AstrologyBonusEventSummaryDto {
+  id: string;
+  display_name: string;
+  icon_url: string | null;
+  charges: number;
+  requirements: Requirement[];
+}
+
+export interface RareBonusEventSummaryDto {
+  id: string;
+  display_name: string;
+  icon_url: string | null;
+  skill_id: string | null;
+  charges: number;
+  requirements: Requirement[];
+}
+
 export interface ThievingUnlockSummaryDto {
   id: string;
   display_name: string;
@@ -1445,6 +1475,8 @@ export interface CatalogIndexDto {
   agility_obstacles: AgilityObstacleSummaryDto[];
   astrology_constellations: AstrologyConstellationSummaryDto[];
   astrology_nodes: AstrologyNodeSummaryDto[];
+  astrology_bonuses_events?: AstrologyBonusEventSummaryDto[];
+  rare_bonuses_events?: RareBonusEventSummaryDto[];
   thieving_distractions: ThievingUnlockSummaryDto[];
   thieving_heist_bonuses: ThievingUnlockSummaryDto[];
   farming_categories: FarmingCategorySummaryDto[];
@@ -1573,6 +1605,7 @@ export function createDefaultProfile(
     active_agility_path: null,
     astrology_constellations: {},
     active_astrology_bonus_event: null,
+    active_rare_bonus_events: {},
     unlocked_farming_plots: [],
     unlocked_ranching_lands: [],
     unlocked_ranching_enclosures: {},

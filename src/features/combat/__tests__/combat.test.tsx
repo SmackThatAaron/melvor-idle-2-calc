@@ -1321,7 +1321,7 @@ describe("CombatLabView", () => {
     );
 
     const areaSelect = await screen.findByLabelText(/Combat area/i);
-    expect(within(areaSelect).getByText(/Darkness 15 \(-75%\)/)).toBeInTheDocument();
+    expect(within(areaSelect).getByText(/Darkness 15 \(-75% w\/o Light\)/)).toBeInTheDocument();
     expect(within(areaSelect).queryByText(/Darkness 15%/)).not.toBeInTheDocument();
 
     // 2. Dungeon worst-wave comparator preserves Wave 1 (lethal) over Wave 2 (non-lethal),
@@ -1348,5 +1348,119 @@ describe("CombatLabView", () => {
     const waveTable = screen.getByTestId("dungeon-waves-table");
     const boundaryRow = within(waveTable).getByText("Boundary Guard").closest("tr")!;
     expect(within(boundaryRow).getByText(/SAFE \(\+0\)/i)).toBeInTheDocument();
+  });
+
+  it("caps high Darkness display at -100% w/o Light and renders post-Light Darkness Penalty, Protect Item, and Slayer effective costs", async () => {
+    const baseCatalog = buildMockCatalog();
+    const catalog: CatalogIndexDto = {
+      ...baseCatalog,
+      combat_areas: [
+        ...baseCatalog.combat_areas,
+        {
+          id: "MelvorBase:DracolithCaverns",
+          display_name: "Dracolith Caverns",
+          icon_url: null,
+          category: "DarkAreas",
+          difficulty: "Hard",
+          darkness: 83,
+          enemies: ["MelvorBase:SkeletonKing"],
+          unlock_requirements: [],
+        },
+      ],
+      enemies: baseCatalog.enemies.map((e) =>
+        e.id === "MelvorBase:SkeletonKing"
+          ? { ...e, area_ids: ["MelvorBase:Crypt", "MelvorBase:DracolithCaverns"] }
+          : e,
+      ),
+    };
+    const profile = buildMockProfile(catalog);
+    const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"]!;
+
+    const darkReport: CombatLabReport = {
+      ...buildEnemyReport(
+        {
+          EnemyInArea: {
+            enemy_id: "MelvorBase:SkeletonKing",
+            area_id: "MelvorBase:DracolithCaverns",
+          },
+        },
+        combatLoadout,
+      ),
+      encounter_summary: {
+        ...buildEncounter("MelvorBase:SkeletonKing", 110, 240, 290, false),
+        area_id: "MelvorBase:DracolithCaverns",
+        player_snapshot: buildSnapshot({ darkness_penalty: 12 }),
+        no_death_penalty: true,
+      },
+    };
+    const slayerReport: CombatLabReport = {
+      ...buildSlayerReport(combatLoadout),
+      slayer_effective_block_cost: 450,
+      slayer_effective_reroll_cost: 90,
+      slayer_effective_extension_cost: 45,
+      slayer_min_task_length: 12,
+      slayer_max_task_length: 24,
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "run_combat_lab") {
+        const req = args.req as CombatLabRequest;
+        if ("SlayerMaster" in req.target) {
+          return slayerReport;
+        }
+        return darkReport;
+      }
+      return null;
+    });
+
+    const { rerender } = render(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{
+          EnemyInArea: {
+            enemy_id: "MelvorBase:SkeletonKing",
+            area_id: "MelvorBase:DracolithCaverns",
+          },
+        }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    const areaSelect = await screen.findByLabelText(/Combat area/i);
+    expect(within(areaSelect).getByText(/Darkness 83 \(-100% w\/o Light\)/)).toBeInTheDocument();
+    expect(within(areaSelect).queryByText(/-415%/)).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Darkness Penalty:\s*-60%\s*Acc\/Eva/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Protect Item \(No Death Penalty\)/i)).toBeInTheDocument();
+
+    rerender(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ SlayerMaster: "MelvorBase:BeginnerSlayerMaster" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Block:\s*450\s*SC\s*·\s*Reroll:\s*90\s*SC\s*·\s*Extend:\s*45\s*SC\s*·\s*Len\s*12–24/i),
+      ).toBeInTheDocument();
+    });
   });
 });

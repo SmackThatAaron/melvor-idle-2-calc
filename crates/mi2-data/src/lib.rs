@@ -362,6 +362,12 @@ pub struct EquipmentSetBonus {
     pub bonuses: Vec<EquipmentSetBonusTier>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolbeltSlotType {
+    pub id: String,
+    pub category: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolbeltSlot {
     pub id: String,
@@ -1505,6 +1511,10 @@ pub struct RareBonusesEvent {
     pub chance: f64,
     pub bonuses: Option<ModifierBundle>,
     pub charges: i64,
+    #[serde(default)]
+    pub skill_id: Option<String>,
+    #[serde(default)]
+    pub consumes_on: Vec<TypedData>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -1524,6 +1534,8 @@ pub struct GameCatalog {
     pub equipment_slots: BTreeMap<String, EquipmentSlot>,
     pub equipment_set_bonuses: BTreeMap<String, EquipmentSetBonus>,
     pub toolbelt_slots: BTreeMap<String, ToolbeltSlot>,
+    #[serde(default)]
+    pub toolbelt_slot_types: BTreeMap<String, ToolbeltSlotType>,
     pub loadout_slots: BTreeMap<String, LoadoutSlot>,
     pub item_upgrades: BTreeMap<String, ItemUpgrade>,
 
@@ -1979,6 +1991,7 @@ pub fn load_catalog_from_str(
         "Recipes",
     );
     let toolbelt_skill_map = build_all_entity_owner_map(&raw.entity_config, "ToolbeltSlots");
+    let rare_event_skill_map = build_all_entity_owner_map(&raw.entity_config, "GlobalTimedEvents");
     let pet_skill_map = build_all_entity_owner_map(&raw.entity_config, "Pets");
     let mg_rank_skill_map = build_all_entity_owner_map(&raw.entity_config, "MasteryGuildRanks");
     let mg_bonus_skill_map = build_all_entity_owner_map(&raw.entity_config, "MasteryGuildBonuses");
@@ -2491,6 +2504,16 @@ pub fn load_catalog_from_str(
                 display_name: resolve_dn(&catalog.localization, &sb.display_name),
                 items: sb.items.clone(),
                 bonuses: tiers,
+            },
+        );
+    }
+    for st in &raw.objects.toolbelt_slot_type {
+        let id = qualify(&ns, &st.id);
+        catalog.toolbelt_slot_types.insert(
+            id.clone(),
+            ToolbeltSlotType {
+                id,
+                category: st.category.clone(),
             },
         );
     }
@@ -4998,6 +5021,23 @@ pub fn load_catalog_from_str(
         let id = qualify(&ns, &re.id);
         let p = format!("RareBonusesEvent.{id}");
         record_extra_fields(&re.extra, &p, &mut warnings);
+        let consumes_on: Vec<TypedData> = re
+            .consumes_on
+            .iter()
+            .map(|c| TypedData {
+                kind: c.kind.clone(),
+                data: c.data.clone(),
+            })
+            .collect();
+        let skill_id = rare_event_skill_map.get(&id).cloned().or_else(|| {
+            consumes_on.iter().find_map(|c| {
+                c.data
+                    .get("Component")
+                    .and_then(|comp| comp.get("Entity"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+        });
         catalog.rare_bonuses_events.insert(
             id.clone(),
             RareBonusesEvent {
@@ -5011,6 +5051,8 @@ pub fn load_catalog_from_str(
                     .as_ref()
                     .map(|b| normalize_modifier_bundle(b, &format!("{p}.Bonuses"), &mut warnings)),
                 charges: re.charges,
+                skill_id,
+                consumes_on,
                 requirements: parse_requirements(
                     &re.requirements,
                     &format!("{p}.Requirements"),

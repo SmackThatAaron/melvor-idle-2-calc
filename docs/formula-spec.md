@@ -689,7 +689,24 @@ Verified by cross-checking `GamesByMalcs.Melvor2.dll` against `MelvorBase.json` 
   - `int32 count`; repeat: `string techniqueId`, `Region(ActiveAgilityTechnique)`: `BaseExperience (f64 xp)`.
 - **`MelvorBase:Astrology::Action` (`AstrologyActionComponent`):**
   - `ActionComponent base`, `TickTimer`, `bool showImage`, `bool showLines`, `int32 constellationCount`; repeat: `string constellationId`, `Region(ActiveAstrologyConstellation)`: `float64 knowledge`, `int32 minorCount`, `string minorNodeId*`, `int32 majorCount`, `string majorNodeId*`.
-- **`MelvorBase:Slayer::Tasks` (`SlayerTasksComponent` -> `ActiveSlayerMaster`):**
+  - Followed by `bool hasSelected`, `bool hasStudied`, `bool hasActiveBonuses` (`string eventId`, `Region(ActiveBonusesEvent)`: `bool isActivated`, `int32 chargesLeft`), `bool showMiniMap`.
+- **`<Entity>::RareEvents` (`RareEventsComponent`):**
+  - `_timedEventTimerInterval = 60,000 ms` (`3,600` ticks per `RareEventTimerFired` charge; ticks only while `TrackedAction.IsStarted`).
+  - `TickTimer timedEventTimer`, `bool hasActiveBonuses` (`string eventId`, `Region(ActiveRareBonusesEvent)`: `bool isActivated`, `int32 chargesLeft`).
+  - `RareBonusesEventStats.Charges = max((int)(event.Charges * (1.0 + PercentBonusesEventCharges) + FlatBonusesEventCharges), 1)` (16 live Skill Auroras, 180 base charges = 3h).
+- **`MelvorBase:Bank::ItemBurying` (`ItemBuryingStats`):**
+  - `LocalContext = (Component: (MelvorBase:Bank, ItemBurying), Item)`.
+  - `RewardPerBury = max(0L, (long)(CurrencyGain.Quantity * (1.0 + PercentReward) + FlatReward))`.
+- **`MelvorBase:Slayer::Tasks` (`SlayerTasksComponent` -> `ActiveSlayerMaster` / `SlayerTasksStats`):**
+  - `BlockCost = max(1L, (long)(Master.BlockCost.Quantity * (1.0 + PercentBlockCost)))` using `BlockCurrencyContext = (Component, Master, Master.BlockCost.Currency)`.
+  - `RerollCost = max(1L, (long)(Master.RerollCost.Quantity * (1.0 + PercentRerollCost)))` & `ExtensionCost = max(1L, (long)((Master.RerollCost.Quantity / 2) * (1.0 + PercentExtensionCost)))` using `RerollCurrencyContext`.
   - Per master region: `bool hasCurrentTask`, `(if true: string enemyId)`, `int32 taskLength`, `int32 taskProgress`, `bool isExtended`, `bool autoSlayer`, `int32 blockSlotCount`, `(string blockSlotId, Region(blockSlot))*`.
+- **`MelvorBase:Combat::CombatEffectModifierTable` & `CombatAreasComponent.AddCurrentArea`:**
+  - `CombatEffectModifierEntry.Chance = Condition.IsMet ? BaseValue.Chance * Multiplier * ScalingFactor : 0.0`.
+  - `CombatEffectModifierTable.TotalChance` sums `Chance` across identical `(Character, Modifier)` entries and rolls once via `Character.RNG.RollChance(TotalChance)`.
+  - `CombatAreasComponent.AddCurrentArea` applies `CurrentArea.Effect.Modifiers` (including `CombatEffect` entries) with `multiplier = AreaEffectMagnitude` (`0` when `DisableAreaEffect > 0.0`).
+- **`<Entity>::Toolbelt` (`ToolbeltStats` & `ActiveToolbeltSlot`):**
+  - `LocalContext = (Component, SlotType, SlotType.Category, Item)` — enables `SlotCategory`-scoped preservation bonuses such as `QimicanMajor2` (`+8%` for `MelvorBase:Potion`).
+  - Applies uniformly across active skills, Combat, and passive Farming (`FarmingRecipePlanted`, `FarmingRecipeGrown`, `FarmingRecipeHarvested`) / Ranching (`RanchingAnimalFed`) `ConsumesOn` triggers.
 - **`<Entity>::MasteryGuild` (`MasteryGuildComponent`):**
   - `bool hasSelectedCategory`, `(if true: string catId)`, `int32 taskCount`, `(string taskId, Region(ActiveMasteryGuildTask))*`.

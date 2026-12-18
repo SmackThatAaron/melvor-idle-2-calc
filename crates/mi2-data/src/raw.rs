@@ -966,6 +966,16 @@ pub struct RawEquipmentSetBonus {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct RawToolbeltSlotType {
+    pub id: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct RawToolbeltSlot {
     pub id: String,
     pub display_name: RawDisplayName,
@@ -3120,6 +3130,8 @@ pub struct RawObjects {
     pub equipment_set_bonus: Vec<RawEquipmentSetBonus>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub toolbelt_slot: Vec<RawToolbeltSlot>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub toolbelt_slot_type: Vec<RawToolbeltSlotType>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub loadout_slot: Vec<RawLoadoutSlot>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

@@ -24,6 +24,9 @@ pub const TICKS_PER_SECOND: f64 = 60.0;
 pub const TICK_INTERVAL_MS: f64 = 1000.0 / 60.0;
 /// Hard floor for combat `AttackInterval` and `SpawnInterval` in milliseconds.
 pub const COMBAT_MIN_INTERVAL_MS: f64 = 250.0;
+/// `RareEventsComponent._timedEventTimerInterval = 60,000 ms` (60 s = 3,600 ticks per Skill Aurora charge).
+pub const RARE_EVENT_TIMER_INTERVAL_MS: f64 = 60_000.0;
+pub const RARE_EVENT_TIMER_TICKS: u64 = 3_600;
 
 const SECONDS_PER_DAY: f64 = 86_400.0;
 const PLACEHOLDER_ID: &str = "Placeholder:Placeholder";
@@ -1150,6 +1153,31 @@ fn build_resolved_context<'a>(
         .filter(|b| is_consumable_active(b, profile, ctx.require_consumable_stock))
         .map(|b| b.item_id.clone());
 
+    let mut slot_type = ctx.slot_type.clone();
+    let mut slot_category = ctx.slot_category.clone();
+    if slot_type.is_none()
+        && let Some(iid) = ctx.item_id.as_deref()
+        && let Some(item) = catalog.items.get(iid)
+        && let Some(tb) = &item.capabilities.toolbelt
+    {
+        slot_type = Some(tb.fits_in_slot.clone());
+    }
+    if slot_category.is_none()
+        && let Some(st) = slot_type.as_deref()
+    {
+        slot_category = catalog
+            .toolbelt_slot_types
+            .get(st)
+            .and_then(|def| def.category.clone())
+            .or_else(|| {
+                if st.contains("Potion") {
+                    Some("MelvorBase:Potion".to_string())
+                } else {
+                    None
+                }
+            });
+    }
+
     let time_weather = ctx
         .time_weather
         .clone()
@@ -1167,8 +1195,8 @@ fn build_resolved_context<'a>(
         food_item_id,
         bait_item_id,
         currency_id: ctx.currency_id.clone(),
-        slot_type: ctx.slot_type.clone(),
-        slot_category: ctx.slot_category.clone(),
+        slot_type,
+        slot_category,
         combat_style,
         attack_stance,
         local_combat_style: ctx.local_combat_style.clone(),
@@ -2106,6 +2134,50 @@ impl<'a> Collector<'a> {
         self.component_contribs
             .get(&key)
             .map_or(0.0, |v| v.iter().map(|c| c.effective_value).sum())
+    }
+}
+
+/// Populates `ctx.active_astrology_bonus_events` and `ctx.active_rare_bonus_events` from `profile`
+/// for standalone `aggregate_stats` queries (matching `ActiveBonusesEvent.IsActivated && ChargesLeft > 0`
+/// and `ActiveRareBonusesEvent.IsActivated && ChargesLeft > 0`).
+pub fn populate_profile_bonus_events(
+    ctx: &mut ModifierContext,
+    profile: &PlayerProfile,
+    skill_id: Option<&str>,
+) {
+    if ctx.active_astrology_bonus_events.is_empty()
+        && let Some(active) = &profile.active_astrology_bonus_event
+        && active.is_activated
+        && active.charges_left > 0
+    {
+        ctx.active_astrology_bonus_events
+            .push(active.event_id.clone());
+    }
+    if ctx.active_rare_bonus_events.is_empty() {
+        let lookup_key = skill_id
+            .map(|s| {
+                if is_combat_skill(s) {
+                    "MelvorBase:Combat"
+                } else {
+                    s
+                }
+            })
+            .or_else(|| {
+                ctx.skill_id.as_deref().map(|s| {
+                    if is_combat_skill(s) {
+                        "MelvorBase:Combat"
+                    } else {
+                        s
+                    }
+                })
+            });
+        if let Some(key) = lookup_key
+            && let Some(active) = profile.active_rare_bonus_events.get(key)
+            && active.is_activated
+            && active.charges_left > 0
+        {
+            ctx.active_rare_bonus_events.push(active.event_id.clone());
+        }
     }
 }
 

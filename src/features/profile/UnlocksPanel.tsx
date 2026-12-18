@@ -786,7 +786,195 @@ export function UnlocksPanel({
 
       {/* 4. Astrology */}
       {section === "astrology" && (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div className="space-y-4">
+          {/* Active Astrology Bonus Event (Aurora, Blue Moon, Blood Moon) */}
+          {(catalog.astrology_bonuses_events?.length ?? 0) > 0 && (
+            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-900/70 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-100">
+                    Active Astrology Bonus Event
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Simulate an activated Aurora (non-combat interval), Blue Moon (darkness &amp;
+                    combat XP), or Blood Moon (spawn speed) with remaining charges.
+                  </p>
+                </div>
+                {profile.active_astrology_bonus_event && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeProfile({
+                        ...profile,
+                        active_astrology_bonus_event: null,
+                      })
+                    }
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700"
+                  >
+                    Clear Event
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <select
+                  aria-label="Active Astrology bonus event"
+                  value={profile.active_astrology_bonus_event?.event_id ?? ""}
+                  onChange={(e) => {
+                    const eventId = e.target.value;
+                    if (!eventId) {
+                      onChangeProfile({ ...profile, active_astrology_bonus_event: null });
+                      return;
+                    }
+                    const def = catalog.astrology_bonuses_events?.find((x) => x.id === eventId);
+                    onChangeProfile({
+                      ...profile,
+                      active_astrology_bonus_event: {
+                        event_id: eventId,
+                        charges_left: def?.charges ?? 100,
+                        is_activated: true,
+                      },
+                    });
+                  }}
+                  className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="">None</option>
+                  {(catalog.astrology_bonuses_events ?? []).map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      {ev.display_name} ({ev.charges} base charges)
+                    </option>
+                  ))}
+                </select>
+
+                {profile.active_astrology_bonus_event && (
+                  <>
+                    <label className="flex items-center gap-1.5 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={profile.active_astrology_bonus_event.is_activated}
+                        onChange={(e) =>
+                          onChangeProfile({
+                            ...profile,
+                            active_astrology_bonus_event: {
+                              ...profile.active_astrology_bonus_event!,
+                              is_activated: e.target.checked,
+                            },
+                          })
+                        }
+                      />
+                      Activated
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor="astro-bonus-charges" className="text-[11px] text-slate-400">
+                        Charges Left
+                      </label>
+                      <DraftNumberInput
+                        id="astro-bonus-charges"
+                        aria-label="Active Astrology bonus event charges left"
+                        min={1}
+                        max={10000}
+                        value={profile.active_astrology_bonus_event.charges_left}
+                        onCommit={(charges_left) =>
+                          onChangeProfile({
+                            ...profile,
+                            active_astrology_bonus_event: {
+                              ...profile.active_astrology_bonus_event!,
+                              charges_left,
+                            },
+                          })
+                        }
+                        className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Active Rare Skill Auroras (16 Skills) */}
+          {(catalog.rare_bonuses_events?.length ?? 0) > 0 && (
+            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-900/70 p-3.5">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-100">
+                  Active Skill Auroras (Rare Bonus Events)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Each active Skill Aurora drains 1 charge per minute (60s) of active skill/combat
+                  time.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {(catalog.rare_bonuses_events ?? []).map((ev) => {
+                  const skillKey = ev.skill_id ?? ev.id;
+                  const reqEval = evaluateRequirementsLocal(ev.requirements, profile, catalog);
+                  if (!reqEval.unlocked && !previewLocked) return null;
+                  const active = profile.active_rare_bonus_events?.[skillKey];
+                  const isChecked = Boolean(
+                    active && active.event_id === ev.id && active.is_activated && active.charges_left > 0,
+                  );
+                  return (
+                    <div
+                      key={ev.id}
+                      className={`flex items-center justify-between gap-2 rounded border px-2.5 py-2 text-xs ${
+                        isChecked
+                          ? "border-sky-500/50 bg-sky-500/10"
+                          : reqEval.unlocked
+                            ? "border-slate-800 bg-slate-950/60"
+                            : "border-amber-500/35 bg-amber-500/5"
+                      }`}
+                    >
+                      <label className="flex min-w-0 flex-1 items-center gap-2 text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) => {
+                            const nextMap = { ...(profile.active_rare_bonus_events ?? {}) };
+                            if (e.target.checked) {
+                              nextMap[skillKey] = {
+                                event_id: ev.id,
+                                charges_left: active?.charges_left ?? ev.charges,
+                                is_activated: true,
+                              };
+                            } else {
+                              delete nextMap[skillKey];
+                            }
+                            onChangeProfile({
+                              ...profile,
+                              active_rare_bonus_events: nextMap,
+                            });
+                          }}
+                        />
+                        <GameIcon iconUrl={ev.icon_url} label={ev.display_name} size={18} decorative />
+                        <span className="truncate font-medium">{ev.display_name}</span>
+                      </label>
+                      {isChecked && active && (
+                        <DraftNumberInput
+                          aria-label={`${ev.display_name} charges left`}
+                          min={1}
+                          max={10000}
+                          value={active.charges_left}
+                          onCommit={(charges_left) => {
+                            const nextMap = { ...(profile.active_rare_bonus_events ?? {}) };
+                            nextMap[skillKey] = {
+                              ...active,
+                              charges_left,
+                            };
+                            onChangeProfile({
+                              ...profile,
+                              active_rare_bonus_events: nextMap,
+                            });
+                          }}
+                          className="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-[11px] text-slate-100 tabular-nums"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
           {catalog.astrology_constellations.map((c) => {
             const reqEval = evaluateRequirementsLocal(c.requirements, profile, catalog);
             if (!reqEval.unlocked && !previewLocked) return null;
@@ -921,6 +1109,7 @@ export function UnlocksPanel({
               </div>
             );
           })}
+          </div>
         </div>
       )}
 

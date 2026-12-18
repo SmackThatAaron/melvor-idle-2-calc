@@ -234,6 +234,12 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
         return false;
     }
 
+    // Active timed or charge-draining bonus events (`BlueMoon`, `BloodMoon`, `CombatAurora`)
+    // drain mid-trial and trigger snapshot invalidation -> run exact 60 Hz ticks!
+    if session.active_astrology_bonus_event.is_some() || session.active_rare_bonus_event.is_some() {
+        return false;
+    }
+
     // Without enabled food, Player HP monotonically drains with no Auto-Eat equilibrium -> drop to direct tick!
     let Some(food) = session.base_loadout.food.as_ref().filter(|f| f.enabled) else {
         return false;

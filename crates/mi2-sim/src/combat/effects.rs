@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mi2_data::profile::SkillLoadout;
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
 use mi2_data::{CombatEffectDef, ComponentModifier, GameCatalog, ModifierBundle, OvergrowthEffect};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -458,9 +458,120 @@ pub fn resolve_overgrowth_effect<'a>(
     catalog.overgrowth_effects.get(effect_id)
 }
 
-/// Collects all active `CombatEffectModifierBinding`s from equipment, set bonuses, toolbelt,
-/// potions, food, active prayers, active imbuement, attack stance, active combat passives,
-/// and area/dungeon effects.
+/// Runtime context used to evaluate `Condition` and `Scaling` on `CombatEffectModifier` entries
+/// matching `CombatEffectModifierEntry` in `GamesByMalcs.Melvor2.dll`.
+#[derive(Debug, Clone, Default)]
+pub struct CombatEffectConditionContext<'a> {
+    pub profile: Option<&'a PlayerProfile>,
+    pub player_style: &'a str,
+    pub player_stance: &'a str,
+    pub enemy_style: &'a str,
+    pub enemy_stance: &'a str,
+    pub player_spell_id: Option<&'a str>,
+    pub combat_area_id: Option<&'a str>,
+    pub combat_area_category_id: Option<&'a str>,
+    pub fighting_slayer_task: bool,
+    pub active_equipment_slots: &'a [String],
+    pub active_prayers: &'a [String],
+    pub area_effect_magnitude: i32,
+}
+
+impl CombatEffectConditionContext<'_> {
+    fn evaluate_condition(&self, cond: Option<&serde_json::Value>) -> bool {
+        let Some(cond) = cond.and_then(serde_json::Value::as_object) else {
+            return true;
+        };
+        let Some(kind) = cond.get("Type").and_then(serde_json::Value::as_str) else {
+            return true;
+        };
+        let data = cond.get("Data").unwrap_or(&serde_json::Value::Null);
+        let comp_name = data
+            .get("Component")
+            .and_then(|c| c.get("Component"))
+            .and_then(serde_json::Value::as_str);
+        match kind {
+            "MelvorBase:CharacterUsingCombatStyle" => {
+                let target = data.get("Style").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    self.enemy_style
+                } else {
+                    self.player_style
+                };
+                target.is_some_and(|t| t == active)
+            }
+            "MelvorBase:CharacterUsingStance" => {
+                let target = data.get("Stance").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    self.enemy_stance
+                } else {
+                    self.player_stance
+                };
+                target.is_some_and(|t| t == active)
+            }
+            "MelvorBase:CombatInArea" => {
+                if self.combat_area_id.is_none() && self.combat_area_category_id.is_none() {
+                    return false;
+                }
+                let area = data.get("Area").and_then(serde_json::Value::as_str);
+                let cat = data.get("Category").and_then(serde_json::Value::as_str);
+                area.is_none_or(|a| self.combat_area_id == Some(a))
+                    && cat.is_none_or(|c| self.combat_area_category_id == Some(c))
+            }
+            "MelvorBase:EquipmentSlotEquipped" => {
+                let Some(slot) = data.get("Slot").and_then(serde_json::Value::as_str) else {
+                    return false;
+                };
+                self.active_equipment_slots.iter().any(|s| s == slot)
+            }
+            "MelvorBase:FightingSlayerTask" => {
+                if !self.fighting_slayer_task {
+                    return false;
+                }
+                let style = data.get("PlayerStyle").and_then(serde_json::Value::as_str);
+                style.is_none_or(|s| s == self.player_style)
+            }
+            "MelvorBase:PrayerActive" => {
+                let prayer = data.get("Prayer").and_then(serde_json::Value::as_str);
+                match prayer {
+                    None => !self.active_prayers.is_empty(),
+                    Some(p) => self.active_prayers.iter().any(|ap| ap == p),
+                }
+            }
+            "MelvorBase:UsingSpell" => {
+                let target = data.get("Spell").and_then(serde_json::Value::as_str);
+                target.is_some() && self.player_spell_id == target
+            }
+            _ => false,
+        }
+    }
+
+    fn evaluate_scaling(&self, scaling: Option<&serde_json::Value>) -> f64 {
+        let Some(sc) = scaling.and_then(serde_json::Value::as_object) else {
+            return 1.0;
+        };
+        let Some(kind) = sc.get("Type").and_then(serde_json::Value::as_str) else {
+            return 1.0;
+        };
+        if kind == "MelvorBase:Level" {
+            let entity = sc
+                .get("Data")
+                .and_then(|d| d.get("Experience"))
+                .and_then(|e| e.get("Entity"))
+                .and_then(serde_json::Value::as_str);
+            if let (Some(profile), Some(skill_id)) = (self.profile, entity) {
+                return f64::from(profile.skill_level(skill_id));
+            }
+            return 0.0;
+        }
+        1.0
+    }
+}
+
+/// Collects all active `CombatEffectModifierBinding`s from all 7 live Melvor Idle 2 sources:
+/// equipment, equipment/toolbelt set bonuses, toolbelt/potions, food, active prayers,
+/// active imbuement, attack stance, unlocked Astrology nodes, active combat passives,
+/// and area/dungeon effects (honoring `Condition`, `Scaling`, `AreaEffectMagnitude`,
+/// and `CombatEffectModifierTable.TotalChance` summation).
 #[allow(clippy::too_many_arguments)]
 pub fn collect_combat_effect_modifiers(
     catalog: &GameCatalog,
@@ -473,116 +584,175 @@ pub fn collect_combat_effect_modifiers(
     player_stance_id: &str,
     active_passives: &[String],
     area_id: Option<&str>,
+    cond_ctx: &CombatEffectConditionContext<'_>,
 ) -> Vec<CombatEffectModifierBinding> {
-    let mut out = Vec::new();
-    let mut push_bundle = |bundle: &ModifierBundle| {
+    let mut raw_bindings: Vec<CombatEffectModifierBinding> = Vec::new();
+    let mut push_bundle = |bundle: &ModifierBundle, multiplier: f64| {
+        if multiplier <= 0.0 {
+            return;
+        }
         for v in &bundle.combat_effect {
-            if let Some(binding) = CombatEffectModifierBinding::from_json(v, catalog) {
-                out.push(binding);
+            if !cond_ctx.evaluate_condition(v.get("Condition")) {
+                continue;
+            }
+            let scaling = cond_ctx.evaluate_scaling(v.get("Scaling"));
+            if let Some(mut binding) = CombatEffectModifierBinding::from_json(v, catalog) {
+                binding.chance *= multiplier * scaling;
+                if binding.chance > 0.0 {
+                    raw_bindings.push(binding);
+                }
             }
         }
     };
 
-    // Equipment
+    // 1. Equipment
     for item_id in active_equipment_items {
         if let Some(item) = catalog.items.get(item_id)
             && let Some(eq) = &item.capabilities.equipment
             && let Some(bonuses) = &eq.bonuses
         {
-            push_bundle(bonuses);
+            push_bundle(bonuses, 1.0);
         }
     }
 
-    // Equipment set bonuses
+    // 2. Equipment & Toolbelt set bonuses
     for set in catalog.equipment_set_bonuses.values() {
-        let count = set
+        let eq_count = set
             .items
             .iter()
             .filter(|id| active_equipment_items.iter().any(|eq_id| eq_id == *id))
             .count() as u32;
+        let tb_count = set
+            .items
+            .iter()
+            .filter(|id| active_toolbelt_items.iter().any(|tb_id| tb_id == *id))
+            .count() as u32;
         for tier in &set.bonuses {
-            if count >= tier.item_count {
-                push_bundle(&tier.modifiers);
+            if eq_count >= tier.item_count || tb_count >= tier.item_count {
+                push_bundle(&tier.modifiers, 1.0);
             }
         }
     }
 
-    // Toolbelt + Potions
+    // 3. Toolbelt + Potions
     for item_id in active_toolbelt_items {
         if let Some(item) = catalog.items.get(item_id)
             && let Some(tb) = &item.capabilities.toolbelt
             && let Some(bonuses) = &tb.bonuses
         {
-            push_bundle(bonuses);
+            push_bundle(bonuses, 1.0);
         }
     }
 
-    // Food passive combat effects
+    // 4. Food passive combat effects
     if let Some(fid) = active_food_id
         && let Some(item) = catalog.items.get(fid)
         && let Some(food) = &item.capabilities.food
         && let Some(bonuses) = &food.bonuses
     {
-        push_bundle(bonuses);
+        push_bundle(bonuses, 1.0);
     }
 
-    // Active prayers
+    // 5. Active prayers
     for pid in active_prayers {
         if let Some(prayer) = catalog.prayers.get(pid)
             && let Some(bonuses) = &prayer.bonuses
         {
-            push_bundle(bonuses);
+            push_bundle(bonuses, 1.0);
         }
     }
 
-    // Active imbuement
+    // 6. Active imbuement
     if let Some(imb_id) = active_imbuement_id
         && let Some(imb) = catalog.imbuements.get(imb_id)
         && let Some(bonuses) = &imb.bonuses
     {
-        push_bundle(bonuses);
+        push_bundle(bonuses, 1.0);
     }
 
-    // Attack stance
+    // 7. Attack stance
     if let Some(stance) = catalog.attack_stances.get(player_stance_id)
         && let Some(bonuses) = &stance.bonuses
     {
-        push_bundle(bonuses);
+        push_bundle(bonuses, 1.0);
     }
 
-    // Combat passives (enemy + area/dungeon)
-    for pid in active_passives {
-        if let Some(passive) = catalog.combat_passives.get(pid) {
-            push_bundle(&passive.modifiers);
+    // 8. Unlocked Astrology Nodes (minor + major: TerraMajor3, IridanMajor4, SylliaMajor3/4,
+    //    ArachiMajor4, ValeMajor3, TellusMajor3)
+    if let Some(profile) = cond_ctx.profile {
+        let mut const_ids: Vec<&String> = profile.astrology_constellations.keys().collect();
+        const_ids.sort();
+        for cid in const_ids {
+            if let Some(state) = profile.astrology_constellations.get(cid) {
+                for node_id in state
+                    .unlocked_minor_nodes
+                    .iter()
+                    .chain(state.unlocked_major_nodes.iter())
+                {
+                    if let Some(node) = catalog.astrology_nodes.get(node_id)
+                        && let Some(bonuses) = &node.bonuses
+                    {
+                        push_bundle(bonuses, 1.0);
+                    }
+                }
+            }
         }
     }
 
-    // Area / Dungeon category & effect
+    // 9. Combat passives (enemy + area/dungeon)
+    for pid in active_passives {
+        if let Some(passive) = catalog.combat_passives.get(pid) {
+            push_bundle(&passive.modifiers, 1.0);
+        }
+    }
+
+    // 10. Area / Dungeon category & effect (`CombatAreasComponent.AddCurrentArea` multiplies
+    //     `CurrentArea.Effect.Modifiers` by `AreaEffectMagnitude`, so `DisableAreaEffect` -> 0).
+    let area_mult = f64::from(cond_ctx.area_effect_magnitude.max(0));
     if let Some(aid) = area_id {
         if let Some(area) = catalog.combat_areas.get(aid) {
             if let Some(cat) = catalog.combat_area_categories.get(&area.category)
                 && let Some(bonuses) = &cat.bonuses
             {
-                push_bundle(bonuses);
+                push_bundle(bonuses, 1.0);
             }
-            if let Some(eff) = &area.effect {
-                push_bundle(&eff.modifiers);
+            if let Some(eff) = &area.effect
+                && area_mult > 0.0
+            {
+                push_bundle(&eff.modifiers, area_mult);
             }
         } else if let Some(dungeon) = catalog.dungeons.get(aid) {
             if let Some(cat) = catalog.combat_area_categories.get(&dungeon.category)
                 && let Some(bonuses) = &cat.bonuses
             {
-                push_bundle(bonuses);
+                push_bundle(bonuses, 1.0);
             }
-            if let Some(eff) = &dungeon.effect {
-                push_bundle(&eff.modifiers);
+            if let Some(eff) = &dungeon.effect
+                && area_mult > 0.0
+            {
+                push_bundle(&eff.modifiers, area_mult);
             }
         }
     }
 
-    // Silence unused warning for loadout while keeping signature clean for future extensions
+    // Merge identical `(owner, trigger, applies_to, effect)` entries by summing `chance` into
+    // `TotalChance` (`CombatEffectModifierTable.TotalChance`).
+    let mut merged: Vec<CombatEffectModifierBinding> = Vec::with_capacity(raw_bindings.len());
+    for binding in raw_bindings {
+        if let Some(existing) = merged.iter_mut().find(|m| {
+            m.owner == binding.owner
+                && m.trigger == binding.trigger
+                && m.applies_to == binding.applies_to
+                && m.effect == binding.effect
+        }) {
+            existing.chance += binding.chance;
+        } else {
+            merged.push(binding);
+        }
+    }
+
     let _ = loadout;
-    out
+    merged
 }
 
 // ==================== Active Combat Effect Instances ====================

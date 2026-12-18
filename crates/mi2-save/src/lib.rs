@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mi2_data::GameCatalog;
 use mi2_data::profile::{
-    AgilityTechniqueProgress, AstrologyConstellationState, ConsumableSlotConfig, DepletionMode,
-    FarmingPlotAssignment, HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot,
-    RanchingEnclosureAssignment, SkillLoadout, SlayerMasterConfig,
+    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, AgilityTechniqueProgress,
+    AstrologyConstellationState, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment,
+    HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot, RanchingEnclosureAssignment,
+    SkillLoadout, SlayerMasterConfig,
 };
 use mi2_data::raw::RawTypedData;
 use mi2_data::requirements::{evaluate_requirements, parse_requirements};
@@ -680,6 +681,39 @@ fn map_decoded_save_to_profile(
                 unlocked_major_nodes: major,
             },
         );
+    }
+
+    // 12b. Active Astrology & Rare Bonus Events (Aurora, Blue Moon, Blood Moon, 16 Skill Auroras)
+    if let Some(ev) = &decoded.active_astrology_bonus_event {
+        if !validate || catalog.astrology_bonuses_events.contains_key(&ev.event_id) {
+            profile.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+                event_id: ev.event_id.clone(),
+                charges_left: ev.charges_left,
+                is_activated: ev.is_activated,
+            });
+        } else {
+            warnings.push(format!(
+                "Skipped unknown astrology bonus event `{}`",
+                ev.event_id
+            ));
+        }
+    }
+    for (skill_id, ev) in &decoded.active_rare_bonus_events {
+        if !validate || catalog.rare_bonuses_events.contains_key(&ev.event_id) {
+            profile.active_rare_bonus_events.insert(
+                skill_id.clone(),
+                ActiveRareBonusEvent {
+                    event_id: ev.event_id.clone(),
+                    charges_left: ev.charges_left,
+                    is_activated: ev.is_activated,
+                },
+            );
+        } else {
+            warnings.push(format!(
+                "Skipped unknown rare bonus event `{}` on `{skill_id}`",
+                ev.event_id
+            ));
+        }
     }
 
     // 13. Slayer Masters & Blocked Enemies

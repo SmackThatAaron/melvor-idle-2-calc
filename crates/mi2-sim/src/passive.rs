@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mi2_data::profile::{
-    AfkSchedule, FarmingPlotAssignment, PlayerProfile, RanchingEnclosureAssignment, SkillLoadout,
+    AfkSchedule, DepletionMode, FarmingPlotAssignment, PlayerProfile, RanchingEnclosureAssignment,
+    SkillLoadout,
 };
 use mi2_data::requirements::evaluate_requirements;
 use mi2_data::{
     ComponentRef, CostBundle, FarmingCategory, FarmingRecipe, GameCatalog, GrainMillRecipe,
-    ModifierBundle, RanchingAnimal, RanchingEnclosure,
+    ModifierBundle, RanchingAnimal, RanchingEnclosure, TypedData,
 };
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::skills::{roll_chance, roll_weighted};
 use crate::stats::{
     ModifierContext, ModifierSourceKind, TICK_INTERVAL_MS, aggregate_stats, combine_group_a,
+    populate_profile_bonus_events,
 };
 
 /// Base Grain Mill processing interval (`FarmingGrainMillComponent._baseGrainMillInterval = 300,000 ms` = 5 min).
@@ -371,6 +373,11 @@ pub struct PassiveTrialOutcome {
     pub automation_items_consumed: BTreeMap<String, u64>,
     /// Compost items consumed across Farming lifecycles (post-`CompostPreservationChance`).
     pub compost_consumed: BTreeMap<String, u64>,
+    /// Farming & Ranching toolbelt/potion consumables consumed via `ConsumesOn` triggers
+    /// (`FarmingPotion*`, `SuperFarmingPotion*`, `*Scarecrow`, `PoisonPod`, `FirefliesinaJarFarming`,
+    /// `GiantHoneycomb`), post-`Toolbelt::PreservationChance`.
+    #[serde(default)]
+    pub consumables_consumed: BTreeMap<String, u64>,
     /// All direct currencies spent (currency ID -> quantity).
     pub currencies_consumed: BTreeMap<String, u64>,
     /// Harvest/craft/production cycle counts keyed by `demand_id`.
@@ -753,6 +760,7 @@ fn compute_farming_plot_stats(
     };
     ctx.displaced_farming_plots = displaced_farming_plots.clone();
     ctx.displaced_ranching_lands = displaced_ranching_lands.clone();
+    populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Farming"));
 
     let stats = aggregate_stats(catalog, profile, loadout, &ctx);
 
@@ -1141,6 +1149,7 @@ fn compute_grain_mill_stats(
     }
     ctx.displaced_farming_plots = displaced_farming_plots.clone();
     ctx.displaced_ranching_lands = displaced_ranching_lands.clone();
+    populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Farming"));
 
     let stats = aggregate_stats(catalog, profile, loadout, &ctx);
 
@@ -1295,6 +1304,7 @@ fn compute_ranching_variant_stats(
     ctx.ranching_same_species_count = Some(same_species_count);
     ctx.displaced_farming_plots = displaced_farming_plots.clone();
     ctx.displaced_ranching_lands = displaced_ranching_lands.clone();
+    populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Ranching"));
 
     let stats = aggregate_stats(catalog, profile, loadout, &ctx);
 
@@ -2625,9 +2635,268 @@ pub fn simulate_passive_trial(
     outcome
 }
 
+// ==================== Passive Toolbelt / Potion Consumable Tracker ====================
+
+struct PassiveConsumableEntry {
+    item_id: String,
+    depletion_mode: DepletionMode,
+    remaining: Option<u64>,
+    preservation_chance: f64,
+    consumes_on: Vec<TypedData>,
+}
+
+/// Tracks Farming & Ranching toolbelt/potion `ConsumesOn` depletion (`FarmingRecipePlanted`,
+/// `FarmingRecipeGrown`, `FarmingRecipeHarvested`, `RanchingAnimalFed`, `GainExperience`),
+/// honoring `Toolbelt::PreservationChance` (including `SlotCategory: MelvorBase:Potion`),
+/// `DepletionMode`, and dynamic loadout stripping on stock exhaustion.
+struct PassiveConsumableTracker {
+    skill_id: String,
+    working_loadout: SkillLoadout,
+    entries: Vec<PassiveConsumableEntry>,
+}
+
+impl PassiveConsumableTracker {
+    fn new(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        base_loadout: &SkillLoadout,
+        skill_id: &str,
+        displaced_farming_plots: &BTreeSet<String>,
+        displaced_ranching_lands: &BTreeSet<String>,
+    ) -> Self {
+        let mut working_loadout = base_loadout.clone();
+        let mut entries: Vec<PassiveConsumableEntry> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut depleted_now: BTreeSet<String> = BTreeSet::new();
+
+        let mut inspect_item =
+            |item_id: &str, mode: DepletionMode, qty_override: Option<u64>, enabled: bool| {
+                if !seen.insert(item_id.to_string()) {
+                    return;
+                }
+                if !enabled || qty_override == Some(0) {
+                    depleted_now.insert(item_id.to_string());
+                    return;
+                }
+                let Some(item) = catalog.items.get(item_id) else {
+                    return;
+                };
+                let Some(tb) = &item.capabilities.toolbelt else {
+                    return;
+                };
+                if tb.consumes_on.is_empty() {
+                    return;
+                }
+                let remaining = if mode == DepletionMode::Deplete {
+                    let stock = qty_override
+                        .unwrap_or_else(|| profile.owned_pool.consumable_quantity(item_id));
+                    if stock == 0 {
+                        depleted_now.insert(item_id.to_string());
+                        return;
+                    }
+                    Some(stock)
+                } else {
+                    None
+                };
+                entries.push(PassiveConsumableEntry {
+                    item_id: item_id.to_string(),
+                    depletion_mode: mode,
+                    remaining,
+                    preservation_chance: 0.0,
+                    consumes_on: tb.consumes_on.clone(),
+                });
+            };
+
+        if let Some(pot) = &base_loadout.potion {
+            inspect_item(
+                &pot.item_id,
+                pot.depletion_mode,
+                pot.quantity_override,
+                pot.enabled,
+            );
+        }
+        for (slot_id, extra) in &base_loadout.extra_consumables {
+            if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
+                && !slot_def.unlock_requirements.is_empty()
+                && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                    .is_unlocked()
+            {
+                continue;
+            }
+            inspect_item(
+                &extra.item_id,
+                extra.depletion_mode,
+                extra.quantity_override,
+                extra.enabled,
+            );
+        }
+        for (slot_id, item_id) in &base_loadout.toolbelt {
+            if let Some(slot_def) = catalog.toolbelt_slots.get(slot_id)
+                && !slot_def.unlock_requirements.is_empty()
+                && !evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                    .is_unlocked()
+            {
+                continue;
+            }
+            let extra_cfg = base_loadout.extra_consumables.get(slot_id).or_else(|| {
+                base_loadout
+                    .extra_consumables
+                    .values()
+                    .find(|c| c.item_id == *item_id)
+            });
+            let (mode, qty_ov, enabled) = extra_cfg
+                .map(|c| (c.depletion_mode, c.quantity_override, c.enabled))
+                .unwrap_or((DepletionMode::Deplete, None, true));
+            inspect_item(item_id, mode, qty_ov, enabled);
+        }
+
+        if !depleted_now.is_empty() {
+            Self::strip_items(&mut working_loadout, &depleted_now);
+        }
+
+        let mut tracker = Self {
+            skill_id: skill_id.to_string(),
+            working_loadout,
+            entries,
+        };
+        tracker.refresh_preservation(
+            catalog,
+            profile,
+            displaced_farming_plots,
+            displaced_ranching_lands,
+        );
+        tracker
+    }
+
+    fn strip_items(loadout: &mut SkillLoadout, depleted: &BTreeSet<String>) {
+        if loadout
+            .potion
+            .as_ref()
+            .is_some_and(|p| depleted.contains(&p.item_id))
+        {
+            loadout.potion = None;
+        }
+        loadout.toolbelt.retain(|_, v| !depleted.contains(v));
+        loadout
+            .extra_consumables
+            .retain(|_, c| !depleted.contains(&c.item_id));
+    }
+
+    fn refresh_preservation(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        displaced_farming_plots: &BTreeSet<String>,
+        displaced_ranching_lands: &BTreeSet<String>,
+    ) {
+        for entry in &mut self.entries {
+            let mut ctx = ModifierContext::for_skill(&self.skill_id)
+                .with_item(&entry.item_id)
+                .with_time_weather(profile.time_weather.clone())
+                .with_displace_global_buffs(false);
+            ctx.displaced_farming_plots = displaced_farming_plots.clone();
+            ctx.displaced_ranching_lands = displaced_ranching_lands.clone();
+            populate_profile_bonus_events(&mut ctx, profile, Some(&self.skill_id));
+            entry.preservation_chance =
+                aggregate_stats(catalog, profile, &self.working_loadout, &ctx)
+                    .component_value("MelvorBase:Toolbelt", "PreservationChance");
+        }
+    }
+
+    /// Emits a passive `ConsumesOn` event (`FarmingRecipePlanted`, `FarmingRecipeGrown`,
+    /// `FarmingRecipeHarvested`, `RanchingAnimalFed`, `GainExperience`), rolling trigger chance
+    /// & `Toolbelt::PreservationChance`, updating `outcome.consumables_consumed`, and returning
+    /// `true` if any finite consumable reached `0` stock (requiring plot/enclosure stat rebuild).
+    #[allow(clippy::too_many_arguments)]
+    fn fire(
+        &mut self,
+        event_kind: &str,
+        recipe_id: Option<&str>,
+        category_id: Option<&str>,
+        plot_id: Option<&str>,
+        animal_id: Option<&str>,
+        outcome: &mut PassiveTrialOutcome,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let mut newly_depleted: BTreeSet<String> = BTreeSet::new();
+        for entry in &mut self.entries {
+            if entry.remaining == Some(0) {
+                continue;
+            }
+            for co in &entry.consumes_on {
+                if co.kind != event_kind {
+                    continue;
+                }
+                if let Some(ent) = co
+                    .data
+                    .get("Component")
+                    .and_then(|c| c.get("Entity"))
+                    .and_then(serde_json::Value::as_str)
+                    && ent != self.skill_id
+                {
+                    continue;
+                }
+                if let Some(req_r) = co.data.get("Recipe").and_then(serde_json::Value::as_str)
+                    && recipe_id != Some(req_r)
+                {
+                    continue;
+                }
+                if let Some(req_c) = co.data.get("Category").and_then(serde_json::Value::as_str)
+                    && category_id != Some(req_c)
+                {
+                    continue;
+                }
+                if let Some(req_p) = co.data.get("Plot").and_then(serde_json::Value::as_str)
+                    && plot_id != Some(req_p)
+                {
+                    continue;
+                }
+                if let Some(req_a) = co.data.get("Animal").and_then(serde_json::Value::as_str)
+                    && animal_id != Some(req_a)
+                {
+                    continue;
+                }
+                let chance = co
+                    .data
+                    .get("Chance")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(1.0);
+                if !roll_chance(rng, chance) {
+                    continue;
+                }
+                if roll_chance(rng, entry.preservation_chance) {
+                    continue;
+                }
+                add_u64(&mut outcome.consumables_consumed, &entry.item_id, 1);
+                if entry.depletion_mode == DepletionMode::Deplete
+                    && let Some(rem) = entry.remaining.as_mut()
+                {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        newly_depleted.insert(entry.item_id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if !newly_depleted.is_empty() {
+            Self::strip_items(&mut self.working_loadout, &newly_depleted);
+            self.entries
+                .retain(|e| !newly_depleted.contains(&e.item_id));
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // ==================== Farming Discrete-Event Simulation ====================
 
 struct PlotSimState {
+    plot_id: String,
     detail: PassiveSlotDetail,
     init_stats: ComputedFarmingStats,
     init_no_compost_stats: ComputedFarmingStats,
@@ -2675,12 +2944,84 @@ fn simulate_farming_allocation(
     };
 
     let demand = &alloc.demand;
-    let loadout = demand
+    let base_loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Farming"));
+    let mut consumables = PassiveConsumableTracker::new(
+        catalog,
+        profile,
+        &base_loadout,
+        "MelvorBase:Farming",
+        &plan.displaced_farming_plots,
+        &plan.displaced_ranching_lands,
+    );
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
     let lag = profile.farming.manual_checkin_lag_hours;
+
+    let rebuild_farming_plot_stats = |plot: &mut PlotSimState, cur_loadout: &SkillLoadout| {
+        plot.init_stats = compute_farming_plot_stats(
+            catalog,
+            profile,
+            cur_loadout,
+            recipe,
+            category,
+            &plot.plot_id,
+            plot.detail.watered,
+            plot.detail.compost_item_id.as_deref(),
+            &plan.displaced_farming_plots,
+            &plan.displaced_ranching_lands,
+        );
+        plot.init_no_compost_stats = if plot.detail.compost_item_id.is_some() {
+            compute_farming_plot_stats(
+                catalog,
+                profile,
+                cur_loadout,
+                recipe,
+                category,
+                &plot.plot_id,
+                plot.detail.watered,
+                None,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            )
+        } else {
+            plot.init_stats.clone()
+        };
+        plot.replant_stats = compute_farming_plot_stats(
+            catalog,
+            profile,
+            cur_loadout,
+            recipe,
+            category,
+            &plot.plot_id,
+            plot.detail.auto_water,
+            if plot.detail.auto_compost {
+                plot.detail.compost_item_id.as_deref()
+            } else {
+                None
+            },
+            &plan.displaced_farming_plots,
+            &plan.displaced_ranching_lands,
+        );
+        plot.replant_no_compost_stats =
+            if plot.detail.auto_compost && plot.detail.compost_item_id.is_some() {
+                compute_farming_plot_stats(
+                    catalog,
+                    profile,
+                    cur_loadout,
+                    recipe,
+                    category,
+                    &plot.plot_id,
+                    plot.detail.auto_water,
+                    None,
+                    &plan.displaced_farming_plots,
+                    &plan.displaced_ranching_lands,
+                )
+            } else {
+                plot.replant_stats.clone()
+            };
+    };
 
     let horizon_end = demand
         .duration_hours_cap
@@ -2715,7 +3056,7 @@ fn simulate_farming_allocation(
         let init_stats = compute_farming_plot_stats(
             catalog,
             profile,
-            &loadout,
+            &consumables.working_loadout,
             recipe,
             category,
             plot_id,
@@ -2728,7 +3069,7 @@ fn simulate_farming_allocation(
             compute_farming_plot_stats(
                 catalog,
                 profile,
-                &loadout,
+                &consumables.working_loadout,
                 recipe,
                 category,
                 plot_id,
@@ -2743,7 +3084,7 @@ fn simulate_farming_allocation(
         let replant_stats = compute_farming_plot_stats(
             catalog,
             profile,
-            &loadout,
+            &consumables.working_loadout,
             recipe,
             category,
             plot_id,
@@ -2761,7 +3102,7 @@ fn simulate_farming_allocation(
                 compute_farming_plot_stats(
                     catalog,
                     profile,
-                    &loadout,
+                    &consumables.working_loadout,
                     recipe,
                     category,
                     plot_id,
@@ -2789,6 +3130,27 @@ fn simulate_farming_allocation(
         if !planted {
             continue;
         }
+        // `ActiveFarmingPlot.Plant()` fires `RecipePlanted` (`FarmingPotionP2B`, `SuperFarmingPotion*`)
+        let depleted = consumables.fire(
+            "MelvorBase:FarmingRecipePlanted",
+            Some(&recipe.id),
+            Some(&recipe.category),
+            Some(plot_id),
+            None,
+            outcome,
+            rng,
+        );
+        if depleted {
+            consumables.refresh_preservation(
+                catalog,
+                profile,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            );
+            for existing in &mut plots {
+                rebuild_farming_plot_stats(existing, &consumables.working_loadout);
+            }
+        }
         let active_init = if compost_applied {
             &init_stats
         } else {
@@ -2815,6 +3177,7 @@ fn simulate_farming_allocation(
         };
 
         plots.push(PlotSimState {
+            plot_id: plot_id.clone(),
             detail: slot_detail.clone(),
             regrows_left: active_init.regrows,
             init_stats,
@@ -2928,10 +3291,23 @@ fn simulate_farming_allocation(
             continue;
         }
 
-        // Phase 1: Harvest all due plots at `ev_time` first
+        // Phase 1: Grown -> Harvest all due plots at `ev_time` first
         let mut harvested_indices = Vec::with_capacity(due_indices.len());
         let mut target_reached = false;
+        let mut any_consumable_depleted = false;
         for p_idx in due_indices {
+            let plot_id_copy = plots[p_idx].plot_id.clone();
+            // `ActiveFarmingPlot.HandleStateChange(GrownState)` fires `FarmingRecipeGrown`
+            // (`FarmingPotion*`, `SuperFarmingPotion*`, `*Scarecrow`, `PoisonPod`).
+            any_consumable_depleted |= consumables.fire(
+                "MelvorBase:FarmingRecipeGrown",
+                Some(&recipe.id),
+                Some(&recipe.category),
+                Some(&plot_id_copy),
+                None,
+                outcome,
+                rng,
+            );
             let plot = &mut plots[p_idx];
             let stats_ref = plot.active_stats();
 
@@ -2951,9 +3327,41 @@ fn simulate_farming_allocation(
             harvests += 1;
             harvested_indices.push(p_idx);
 
+            // `ActiveFarmingPlot.Harvest()` fires `GainExperience` + `FarmingRecipeHarvested`
+            // (`FirefliesinaJarFarming`).
+            any_consumable_depleted |= consumables.fire(
+                "MelvorBase:GainExperience",
+                Some(&recipe.id),
+                Some(&recipe.category),
+                Some(&plot_id_copy),
+                None,
+                outcome,
+                rng,
+            );
+            any_consumable_depleted |= consumables.fire(
+                "MelvorBase:FarmingRecipeHarvested",
+                Some(&recipe.id),
+                Some(&recipe.category),
+                Some(&plot_id_copy),
+                None,
+                outcome,
+                rng,
+            );
+
             if target_qty > 0 && produced >= target_qty {
                 target_reached = true;
                 break;
+            }
+        }
+        if any_consumable_depleted {
+            consumables.refresh_preservation(
+                catalog,
+                profile,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            );
+            for p in &mut plots {
+                rebuild_farming_plot_stats(p, &consumables.working_loadout);
             }
         }
 
@@ -3023,6 +3431,16 @@ fn simulate_farming_allocation(
                     plot.next_event_time = f64::INFINITY;
                     continue;
                 }
+                let plot_id_copy = plot.plot_id.clone();
+                let replant_depleted = consumables.fire(
+                    "MelvorBase:FarmingRecipePlanted",
+                    Some(&recipe.id),
+                    Some(&recipe.category),
+                    Some(&plot_id_copy),
+                    None,
+                    outcome,
+                    rng,
+                );
                 plot.compost_applied = compost_applied;
                 let next_stats = plot.active_stats();
                 if is_auto_replant {
@@ -3054,6 +3472,17 @@ fn simulate_farming_allocation(
                 } else {
                     next_checkin_at_or_after(ready, &plan.schedule, lag)
                 };
+                if replant_depleted {
+                    consumables.refresh_preservation(
+                        catalog,
+                        profile,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    );
+                    for p in &mut plots {
+                        rebuild_farming_plot_stats(p, &consumables.working_loadout);
+                    }
+                }
             }
         }
     }
@@ -3307,6 +3736,7 @@ struct ActiveAnimalSim {
 }
 
 struct EnclosureSimState {
+    land_id: String,
     enclosure_costs: CostBundle,
     animal_limit: u32,
     auto_buy: bool,
@@ -3394,10 +3824,18 @@ fn simulate_ranching_allocation(
     };
 
     let demand = &alloc.demand;
-    let loadout = demand
+    let base_loadout = demand
         .loadout_override
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Ranching"));
+    let mut consumables = PassiveConsumableTracker::new(
+        catalog,
+        profile,
+        &base_loadout,
+        "MelvorBase:Ranching",
+        &plan.displaced_farming_plots,
+        &plan.displaced_ranching_lands,
+    );
     let offline_cap = effective_offline_cap_hours(&plan.schedule, profile);
     let lag = profile.ranching.manual_checkin_lag_hours;
 
@@ -3559,7 +3997,7 @@ fn simulate_ranching_allocation(
         let enclosure_stats = compute_ranching_variant_stats(
             catalog,
             profile,
-            &loadout,
+            &consumables.working_loadout,
             animal,
             land_id,
             None,
@@ -3575,7 +4013,7 @@ fn simulate_ranching_allocation(
             compute_ranching_variant_stats(
                 catalog,
                 profile,
-                &loadout,
+                &consumables.working_loadout,
                 animal,
                 land_id,
                 animal.base_variant.as_deref(),
@@ -3591,7 +4029,7 @@ fn simulate_ranching_allocation(
             let vs = compute_ranching_variant_stats(
                 catalog,
                 profile,
-                &loadout,
+                &consumables.working_loadout,
                 animal,
                 land_id,
                 Some(vid.as_str()),
@@ -3624,6 +4062,7 @@ fn simulate_ranching_allocation(
             next_strict_scheduled_checkin(start_hours, &plan.schedule).unwrap_or(f64::INFINITY);
 
         enclosures.push(EnclosureSimState {
+            land_id: land_id.clone(),
             enclosure_costs,
             animal_limit: *animal_limit,
             auto_buy: slot_detail.auto_buy,
@@ -3781,27 +4220,42 @@ fn simulate_ranching_allocation(
         }
 
         // 2-4. Food consumption, Maintenance decay, and Treats
+        let mut ranch_consumable_depleted = false;
         for (e_idx, enc) in enclosures.iter_mut().enumerate() {
             let base_stats = &enc.variant_stats[&animal.base_variant];
 
             if enc.next_food_time <= next_t + TIME_EPS {
                 for a in &mut enc.animals {
                     let vstats = enc.variant_stats.get(&a.variant_id).unwrap_or(base_stats);
-                    if !roll_chance(rng, vstats.food_preservation_chance) {
-                        if vstats.eats.is_empty() {
-                            a.hunger = 1.0;
-                        } else if try_consume_from_stock(
-                            demand.assume_infinite_inputs,
-                            &mut stock,
-                            &vstats.eats,
-                        ) {
-                            for (item_id, qty) in &vstats.eats {
-                                add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
-                            }
-                            a.hunger = 1.0;
-                        } else {
-                            a.hunger = (a.hunger - 0.1).max(0.0);
+                    let mut animal_fed = false;
+                    if roll_chance(rng, vstats.food_preservation_chance) {
+                        animal_fed = !vstats.eats.is_empty();
+                    } else if vstats.eats.is_empty() {
+                        a.hunger = 1.0;
+                    } else if try_consume_from_stock(
+                        demand.assume_infinite_inputs,
+                        &mut stock,
+                        &vstats.eats,
+                    ) {
+                        for (item_id, qty) in &vstats.eats {
+                            add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
                         }
+                        a.hunger = 1.0;
+                        animal_fed = true;
+                    } else {
+                        a.hunger = (a.hunger - 0.1).max(0.0);
+                    }
+                    if animal_fed {
+                        // `RanchingPassiveComponent.AnimalFed` (`GiantHoneycomb`)
+                        ranch_consumable_depleted |= consumables.fire(
+                            "MelvorBase:RanchingAnimalFed",
+                            None,
+                            None,
+                            None,
+                            Some(&animal.id),
+                            outcome,
+                            rng,
+                        );
                     }
                 }
                 enc.next_food_time = advance_passive_timer(
@@ -4057,6 +4511,59 @@ fn simulate_ranching_allocation(
             if sched_due {
                 enc.next_checkin_time =
                     next_strict_scheduled_checkin(next_t, &plan.schedule).unwrap_or(f64::INFINITY);
+            }
+        }
+
+        if ranch_consumable_depleted {
+            consumables.refresh_preservation(
+                catalog,
+                profile,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            );
+            for enc in &mut enclosures {
+                enc.enclosure_stats = compute_ranching_variant_stats(
+                    catalog,
+                    profile,
+                    &consumables.working_loadout,
+                    animal,
+                    &enc.land_id,
+                    None,
+                    enc.animal_limit,
+                    &plan.displaced_farming_plots,
+                    &plan.displaced_ranching_lands,
+                );
+                let base_stats = if animal.base_variant.is_some() {
+                    compute_ranching_variant_stats(
+                        catalog,
+                        profile,
+                        &consumables.working_loadout,
+                        animal,
+                        &enc.land_id,
+                        animal.base_variant.as_deref(),
+                        enc.animal_limit,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    )
+                } else {
+                    enc.enclosure_stats.clone()
+                };
+                enc.variant_stats
+                    .insert(animal.base_variant.clone(), base_stats);
+                for (vid, _) in &eligible_variants {
+                    let vs = compute_ranching_variant_stats(
+                        catalog,
+                        profile,
+                        &consumables.working_loadout,
+                        animal,
+                        &enc.land_id,
+                        Some(vid.as_str()),
+                        enc.animal_limit,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    );
+                    enc.variant_stats.insert(Some(vid.clone()), vs);
+                }
             }
         }
 

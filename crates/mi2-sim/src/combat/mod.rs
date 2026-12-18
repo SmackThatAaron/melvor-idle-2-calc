@@ -202,6 +202,9 @@ pub struct CombatEncounterSummary {
     pub elemental_bonus_active: bool,
     pub active_passives: Vec<String>,
     pub active_area_effect_magnitude: i32,
+    /// `true` when `MelvorBase:CombatAction::NoDeathPenalty > 0.0` (e.g. Protect Item prayer).
+    #[serde(default)]
+    pub no_death_penalty: bool,
 }
 
 /// Complete outcome of a single Combat or Dungeon simulation trial.
@@ -317,6 +320,21 @@ pub struct SlayerTaskOutcome {
     pub per_enemy: BTreeMap<String, SlayerEnemyBreakdown>,
     pub blocked_enemies_effective: BTreeSet<String>,
     pub available_pool: Vec<String>,
+    /// Effective post-modifier Slayer Master block cost (`SlayerTasksStats.BlockCost`, honors `PercentBlockCost`).
+    #[serde(default)]
+    pub effective_block_cost: u64,
+    /// Effective post-modifier Slayer Master reroll cost (`SlayerTasksStats.RerollCost`).
+    #[serde(default)]
+    pub effective_reroll_cost: u64,
+    /// Effective post-modifier Slayer Master extension cost (`SlayerTasksStats.ExtensionCost`).
+    #[serde(default)]
+    pub effective_extension_cost: u64,
+    /// Effective post-modifier minimum task length (`SlayerTasksStats.MinTaskLength`).
+    #[serde(default)]
+    pub min_task_length: u32,
+    /// Effective post-modifier maximum task length (`SlayerTasksStats.MaxTaskLength`).
+    #[serde(default)]
+    pub max_task_length: u32,
     pub milestones: Vec<LevelMilestone>,
     pub used_cache: bool,
 }

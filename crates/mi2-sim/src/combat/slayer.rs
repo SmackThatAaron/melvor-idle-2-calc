@@ -17,7 +17,9 @@ use crate::combat::{
     CombatSimConfig, CombatStopReason, SlayerEnemyBreakdown, SlayerStopCondition, SlayerTaskOutcome,
 };
 use crate::skills::{next_inclusive_i64, roll_chance};
-use crate::stats::{ModifierContext, TICKS_PER_SECOND, aggregate_stats};
+use crate::stats::{
+    ModifierContext, TICKS_PER_SECOND, aggregate_stats, populate_profile_bonus_events,
+};
 
 /// Per-task Slayer kill reward stats evaluated against the active per-monster loadout,
 /// `combat_style`, `attack_stance`, `combat_area_id`, and `enemy_id`.
@@ -55,6 +57,7 @@ fn compute_slayer_kill_reward_stats(
     ctx.enemy_id = Some(enemy_id.to_string());
     ctx.time_weather = cfg.time_weather.clone();
     ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+    populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Slayer"));
 
     let agg = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
 
@@ -68,12 +71,13 @@ fn compute_slayer_kill_reward_stats(
 }
 
 /// Computes Slayer master-level task stats (`MinTaskLength`, `MaxTaskLength`, `RerollCost`,
-/// `ExtensionCost`) from `aggregate_stats` matching `SlayerTasksStats` (`docs/formula-spec.md` §7.6).
+/// `BlockCost`, `ExtensionCost`) from `aggregate_stats` matching `SlayerTasksStats` (`docs/formula-spec.md` §7.6).
 #[derive(Debug, Clone)]
 struct SlayerMasterRuntimeStats {
     min_task_length: i64,
     max_task_length: i64,
     reroll_cost: i64,
+    block_cost: i64,
     extension_cost: i64,
 }
 
@@ -84,19 +88,28 @@ fn compute_slayer_master_stats(
     cfg: &CombatSimConfig,
 ) -> SlayerMasterRuntimeStats {
     let default_loadout = profile.loadout_for_skill("MelvorBase:Combat");
-    let mut ctx = ModifierContext::for_skill("MelvorBase:Slayer");
-    ctx.slayer_master_id = Some(master.id.clone());
-    ctx.currency_id = Some(master.reward_currency.clone());
-    ctx.fighting_slayer_task = true;
-    ctx.experience_skill_id = Some("MelvorBase:Slayer".to_string());
-    ctx.time_weather = cfg.time_weather.clone();
-    ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+    let mut base_ctx = ModifierContext::for_skill("MelvorBase:Slayer");
+    base_ctx.slayer_master_id = Some(master.id.clone());
+    base_ctx.fighting_slayer_task = true;
+    base_ctx.experience_skill_id = Some("MelvorBase:Slayer".to_string());
+    base_ctx.time_weather = cfg.time_weather.clone();
+    base_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+    populate_profile_bonus_events(&mut base_ctx, profile, Some("MelvorBase:Slayer"));
 
-    let agg = aggregate_stats(catalog, profile, &default_loadout, &ctx);
+    // Reroll & Extension share `RerollCurrencyContext` (`master.reroll_cost.currency`)
+    let mut reroll_ctx = base_ctx.clone();
+    reroll_ctx.currency_id = Some(master.reroll_cost.currency_id.clone());
+    let reroll_agg = aggregate_stats(catalog, profile, &default_loadout, &reroll_ctx);
 
-    let pct_len = agg.component_value("MelvorBase:SlayerTasks", "PercentTaskLength");
-    let pct_reroll = agg.component_value("MelvorBase:SlayerTasks", "PercentRerollCost");
-    let pct_ext = agg.component_value("MelvorBase:SlayerTasks", "PercentExtensionCost");
+    // BlockCost uses `BlockCurrencyContext` (`master.block_cost.currency_id`)
+    let mut block_ctx = base_ctx;
+    block_ctx.currency_id = Some(master.block_cost.currency_id.clone());
+    let block_agg = aggregate_stats(catalog, profile, &default_loadout, &block_ctx);
+
+    let pct_len = reroll_agg.component_value("MelvorBase:SlayerTasks", "PercentTaskLength");
+    let pct_reroll = reroll_agg.component_value("MelvorBase:SlayerTasks", "PercentRerollCost");
+    let pct_block = block_agg.component_value("MelvorBase:SlayerTasks", "PercentBlockCost");
+    let pct_ext = reroll_agg.component_value("MelvorBase:SlayerTasks", "PercentExtensionCost");
 
     let slayer_level = i64::from(profile.skill_level("MelvorBase:Slayer"));
     let base_len = i64::from(master.base_task_length);
@@ -105,6 +118,7 @@ fn compute_slayer_master_stats(
         ((((base_len + 3 * slayer_level) as f64) * (1.0 + pct_len)) as i64).max(min_task_length);
 
     let reroll_cost = (((master.reroll_cost.quantity as f64) * (1.0 + pct_reroll)) as i64).max(1);
+    let block_cost = (((master.block_cost.quantity as f64) * (1.0 + pct_block)) as i64).max(1);
     let extension_cost =
         ((((master.reroll_cost.quantity / 2) as f64) * (1.0 + pct_ext)) as i64).max(1);
 
@@ -112,6 +126,7 @@ fn compute_slayer_master_stats(
         min_task_length,
         max_task_length,
         reroll_cost,
+        block_cost,
         extension_cost,
     }
 }
@@ -259,6 +274,11 @@ pub fn run_slayer_master_trial(
         }
 
         let sl_stats = compute_slayer_master_stats(catalog, &session.profile, master, &task_cfg);
+        out.effective_block_cost = sl_stats.block_cost as u64;
+        out.effective_reroll_cost = sl_stats.reroll_cost as u64;
+        out.effective_extension_cost = sl_stats.extension_cost as u64;
+        out.min_task_length = sl_stats.min_task_length as u32;
+        out.max_task_length = sl_stats.max_task_length as u32;
 
         // 1. Uniform task assignment + skip/reroll loop
         let (assigned_enemy_id, assigned_area_id) = {

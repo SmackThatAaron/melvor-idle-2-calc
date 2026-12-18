@@ -8,7 +8,8 @@ pub mod thieving;
 use std::collections::BTreeMap;
 
 use mi2_data::profile::{
-    ActiveAstrologyBonusEvent, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, DepletionMode, PlayerProfile, SkillLoadout,
+    TimeWeatherConfig,
 };
 use mi2_data::{CostBundle, GameCatalog, TypedData};
 use rand_core::Rng;
@@ -16,7 +17,8 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
 
 use crate::stats::{
-    AggregatedStats, AutoEatState, ModifierContext, TICKS_PER_SECOND, aggregate_stats, ticks_to_ms,
+    AggregatedStats, AutoEatState, ModifierContext, RARE_EVENT_TIMER_TICKS, TICKS_PER_SECOND,
+    aggregate_stats, ticks_to_ms,
 };
 
 const DEFAULT_MAX_DURATION_HOURS: f64 = 10_000.0;
@@ -316,6 +318,9 @@ pub struct SkillTrialOutcome {
     /// Remaining state of a pre-activated `ActiveAstrologyBonusEvent` at trial end (if still active).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
+    /// Remaining state of a pre-activated skill `ActiveRareBonusEvent` (Aurora) at trial end (if still active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     /// Progression milestones crossed during `ProgressionMode::Dynamic`.
     pub milestones: Vec<LevelMilestone>,
     /// Informational Mastery Guild task hints crossed during the trial.
@@ -598,6 +603,8 @@ pub(crate) struct SimRuntime<'a> {
     pub astrology_events_triggered: BTreeMap<String, u64>,
     pub astrology_bonus_events_rolled: Vec<RolledAstrologyBonusEvent>,
     pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
+    pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
+    pub rare_event_timer_ticks: u64,
     pub milestones: Vec<LevelMilestone>,
 
     // Fine-grained counters for Mastery Guild goal hint matching
@@ -811,6 +818,11 @@ impl<'a> SimRuntime<'a> {
             .active_astrology_bonus_event
             .clone()
             .filter(|e| e.is_activated && e.charges_left > 0);
+        let active_rare_bonus_event = working_profile
+            .active_rare_bonus_events
+            .get(&skill_id)
+            .cloned()
+            .filter(|e| e.is_activated && e.charges_left > 0);
 
         let max_ticks = hours_to_ticks(cfg.max_duration_hours.max(1.0 / 3600.0));
         let duration_limit_ticks = match cfg.stop_condition {
@@ -849,6 +861,8 @@ impl<'a> SimRuntime<'a> {
             astrology_events_triggered: BTreeMap::new(),
             astrology_bonus_events_rolled: Vec::new(),
             active_astrology_bonus_event,
+            active_rare_bonus_event,
+            rare_event_timer_ticks: 0,
             milestones: Vec::new(),
             woodcutting_double_damage_procs: 0,
             woodcutting_instant_cuts: 0,
@@ -1005,6 +1019,12 @@ impl<'a> SimRuntime<'a> {
         {
             ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
         }
+        if let Some(active) = &self.active_rare_bonus_event
+            && active.is_activated
+            && active.charges_left > 0
+        {
+            ctx.active_rare_bonus_events = vec![active.event_id.clone()];
+        }
         ctx
     }
 
@@ -1038,6 +1058,26 @@ impl<'a> SimRuntime<'a> {
             return false;
         }
         self.elapsed_ticks += step;
+        // `RareEventsComponent.Tick()`: fires `TimedEventTimerFired` every 60,000 ms (3,600 ticks)
+        // while `TrackedAction.IsStarted`, decrementing `ActiveRareBonusesEvent.ChargesLeft`.
+        if self.active_rare_bonus_event.is_some() {
+            self.rare_event_timer_ticks += step;
+            let fires = self.rare_event_timer_ticks / RARE_EVENT_TIMER_TICKS;
+            if fires > 0 {
+                self.rare_event_timer_ticks %= RARE_EVENT_TIMER_TICKS;
+                let mut depleted = false;
+                if let Some(active) = self.active_rare_bonus_event.as_mut() {
+                    active.charges_left = (active.charges_left - fires as i64).max(0);
+                    if active.charges_left == 0 {
+                        depleted = true;
+                    }
+                }
+                if depleted {
+                    self.active_rare_bonus_event = None;
+                    self.mark_stats_dirty();
+                }
+            }
+        }
         true
     }
 
@@ -1445,6 +1485,12 @@ impl<'a> SimRuntime<'a> {
         {
             ctx.active_astrology_bonus_events = vec![active.event_id.clone()];
         }
+        if let Some(active) = &self.active_rare_bonus_event
+            && active.is_activated
+            && active.charges_left > 0
+        {
+            ctx.active_rare_bonus_events = vec![active.event_id.clone()];
+        }
         let combat_stats = aggregate_stats(
             self.catalog,
             &self.working_profile,
@@ -1608,6 +1654,7 @@ impl<'a> SimRuntime<'a> {
             astrology_events_triggered: self.astrology_events_triggered,
             astrology_bonus_events_rolled: self.astrology_bonus_events_rolled,
             final_active_astrology_bonus_event: self.active_astrology_bonus_event,
+            final_active_rare_bonus_event: self.active_rare_bonus_event,
             milestones: self.milestones,
             mastery_guild_hints,
             auto_eat_triggers,

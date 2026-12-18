@@ -102,6 +102,13 @@ pub struct DecodedAstrologyConstellation {
     pub unlocked_major_nodes: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBonusEvent {
+    pub event_id: String,
+    pub is_activated: bool,
+    pub charges_left: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DecodedSlayerMaster {
     pub current_task_enemy: Option<String>,
@@ -180,6 +187,9 @@ pub struct DecodedSave {
     pub active_agility_course: Option<String>,
     pub active_agility_path: Option<String>,
     pub astrology_constellations: BTreeMap<String, DecodedAstrologyConstellation>,
+    pub active_astrology_bonus_event: Option<DecodedBonusEvent>,
+    /// Skill entity ID -> decoded `RareEventsComponent.ActiveBonuses`
+    pub active_rare_bonus_events: BTreeMap<String, DecodedBonusEvent>,
     pub slayer_masters: BTreeMap<String, DecodedSlayerMaster>,
     pub farming_plots: BTreeMap<String, DecodedFarmingPlot>,
     pub ranching_lands: BTreeMap<String, DecodedRanchingLand>,
@@ -579,6 +589,8 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         active_agility_course: None,
         active_agility_path: None,
         astrology_constellations: BTreeMap::new(),
+        active_astrology_bonus_event: None,
+        active_rare_bonus_events: BTreeMap::new(),
         slayer_masters: BTreeMap::new(),
         farming_plots: BTreeMap::new(),
         ranching_lands: BTreeMap::new(),
@@ -657,6 +669,7 @@ fn decode_component(
         ("MelvorBase:Agility", "Techniques") => decode_agility_techniques(cursor, out)?,
         ("MelvorBase:Agility", "Action") => decode_agility_action(cursor, out)?,
         ("MelvorBase:Astrology", "Action") => decode_astrology_action(cursor, out)?,
+        (_, "RareEvents") => decode_rare_events(entity_id, cursor, out)?,
         ("MelvorBase:Slayer", "Tasks") => decode_slayer_tasks(cursor, out)?,
         ("MelvorBase:Farming", "Passive") => decode_farming_passive(cursor, out)?,
         ("MelvorBase:Ranching", "Passive") => decode_ranching_passive(cursor, out)?,
@@ -1121,6 +1134,51 @@ fn decode_astrology_action(
                     },
                     unlocked_minor_nodes,
                     unlocked_major_nodes,
+                },
+            );
+        }
+    }
+    // Tail of `AstrologyActionComponent.WriteTo`: SelectedConstellation, StudiedConstellation, ActiveBonuses
+    if cursor.remaining() > 0 && cursor.read_bool("AstrologyAction.HasSelectedConstellation")? {
+        let _selected = cursor.read_string("AstrologyAction.SelectedConstellation")?;
+    }
+    if cursor.remaining() > 0 && cursor.read_bool("AstrologyAction.HasStudiedConstellation")? {
+        let _studied = cursor.read_string("AstrologyAction.StudiedConstellation")?;
+    }
+    if cursor.remaining() > 0 && cursor.read_bool("AstrologyAction.HasActiveBonuses")? {
+        let event_id = cursor.read_string("AstrologyAction.ActiveBonuses.Event")?;
+        let mut b_cursor = cursor.read_region("ActiveBonusesEvent")?;
+        let is_activated = b_cursor.read_bool("ActiveBonusesEvent.IsActivated")?;
+        let charges_left = i64::from(b_cursor.read_i32("ActiveBonusesEvent.ChargesLeft")?);
+        if charges_left > 0 {
+            out.active_astrology_bonus_event = Some(DecodedBonusEvent {
+                event_id,
+                is_activated,
+                charges_left,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn decode_rare_events(
+    entity_id: &str,
+    cursor: &mut BinCursor<'_>,
+    out: &mut DecodedSave,
+) -> Result<(), SaveError> {
+    cursor.skip_tick_timer("RareEvents.TimedEventTimer")?;
+    if cursor.remaining() > 0 && cursor.read_bool("RareEvents.HasActiveBonuses")? {
+        let event_id = cursor.read_string("RareEvents.ActiveBonuses.Event")?;
+        let mut b_cursor = cursor.read_region("ActiveRareBonusesEvent")?;
+        let is_activated = b_cursor.read_bool("ActiveRareBonusesEvent.IsActivated")?;
+        let charges_left = i64::from(b_cursor.read_i32("ActiveRareBonusesEvent.ChargesLeft")?);
+        if charges_left > 0 {
+            out.active_rare_bonus_events.insert(
+                entity_id.to_string(),
+                DecodedBonusEvent {
+                    event_id,
+                    is_activated,
+                    charges_left,
                 },
             );
         }

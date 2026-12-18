@@ -6,7 +6,7 @@ use mi2_data::profile::{
     TimeWeatherConfig,
 };
 use mi2_data::requirements::{RequirementStatus, evaluate_requirements_with_lookup};
-use mi2_data::{CostBundle, GameCatalog, ItemQty, WeightedItemDrop};
+use mi2_data::{ComponentRef, CostBundle, GameCatalog, ItemQty, WeightedItemDrop};
 use rand_core::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,9 @@ use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
     standard_xp_for_level,
 };
-use crate::stats::{AggregatedStats, ModifierContext, aggregate_stats};
+use crate::stats::{
+    AggregatedStats, ModifierContext, aggregate_stats, populate_profile_bonus_events,
+};
 
 const DEFAULT_STAGE1_TRIALS: usize = 150;
 const DEFAULT_STAGE2_TRIALS: usize = 2_000;
@@ -46,6 +48,36 @@ fn default_seed() -> u64 {
 
 fn default_steady_state_hours() -> f64 {
     DEFAULT_STEADY_STATE_HOURS
+}
+
+/// Computes `ItemBuryingStats.RewardPerBury` matching `GamesByMalcs.Melvor2.dll`:
+/// `Math.Max(0L, (long)(CurrencyGain.Quantity * (1.0 + PercentReward) + FlatReward))`
+/// using `LocalContext: { Component: (MelvorBase:Bank, ItemBurying), Item }`.
+pub fn bury_reward_per_item(catalog: &GameCatalog, profile: &PlayerProfile, bone_id: &str) -> u64 {
+    let Some(bury) = catalog
+        .items
+        .get(bone_id)
+        .and_then(|it| it.capabilities.bury.as_ref())
+    else {
+        return 1;
+    };
+    let mut ctx = ModifierContext {
+        component_ref: Some(ComponentRef {
+            entity: "MelvorBase:Bank".to_string(),
+            component: "ItemBurying".to_string(),
+        }),
+        item_id: Some(bone_id.to_string()),
+        currency_id: Some(bury.currency_gain.currency_id.clone()),
+        time_weather: Some(profile.time_weather.clone()),
+        ..ModifierContext::default()
+    };
+    populate_profile_bonus_events(&mut ctx, profile, None);
+    let default_loadout = profile.loadout_for_skill("MelvorBase:Combat");
+    let agg = aggregate_stats(catalog, profile, &default_loadout, &ctx);
+    let pct = agg.component_value("MelvorBase:ItemBurying", "PercentReward");
+    let flat = agg.component_value("MelvorBase:ItemBurying", "FlatReward");
+    let val = ((bury.currency_gain.quantity as f64) * (1.0 + pct) + flat) as i64;
+    val.max(0) as u64
 }
 
 // ==================== Public DTOs (Tauri v2 IPC Ready) ====================
@@ -1497,11 +1529,7 @@ fn estimate_source_unit_standalone(
             return (est, item_deps, curr_deps);
         }
         SourceKind::BuryItem { item_id: bone_id } => {
-            let gain = catalog
-                .items
-                .get(bone_id)
-                .and_then(|it| it.capabilities.bury.as_ref())
-                .map_or(1.0, |b| b.currency_gain.quantity.max(1) as f64);
+            let gain = bury_reward_per_item(catalog, profile, bone_id).max(1) as f64;
             item_deps.push((bone_id.clone(), 1.0 / gain));
             return (est, item_deps, curr_deps);
         }
@@ -3834,11 +3862,8 @@ fn execute_dag_node_demand(
             }
         }
         SourceKind::BuryItem { item_id: bone_id } => {
-            let gain = catalog
-                .items
-                .get(bone_id)
-                .and_then(|it| it.capabilities.bury.as_ref())
-                .map_or(1u64, |b| b.currency_gain.quantity.max(1) as u64);
+            let trial_profile = ledger.apply_to_profile(&plan.active_working_profile);
+            let gain = bury_reward_per_item(catalog, &trial_profile, bone_id).max(1);
             let bones = remaining.div_ceil(gain);
             samples[node_idx].actions_completed += bones as f64;
             samples[node_idx].qty_produced += (bones * gain) as f64;
@@ -4409,7 +4434,8 @@ fn resolve_pending_passive_nodes(
                 }
             }
 
-            // Charge Farming automation & compost consumables cleanly across Farming allocations
+            // Charge Farming automation & compost consumables cleanly across Farming allocations,
+            // and toolbelt/potion consumables (`res.consumables_consumed`) across matching skill allocations
             let is_farming = node.skill_id.as_deref() == Some("MelvorBase:Farming");
             let farm_div = if farming_alloc_count > 0 {
                 farming_alloc_count as f64
@@ -4430,6 +4456,36 @@ fn resolve_pending_passive_nodes(
                     if !node.self_sustain_items.contains(aid) {
                         samples[nidx].non_self_farmed_consumable_gp_cost +=
                             share * item_opportunity_value_gp(catalog, aid);
+                    }
+                }
+            }
+            for (cid, &q) in &res.consumables_consumed {
+                let item_is_ranching = catalog
+                    .items
+                    .get(cid)
+                    .and_then(|it| it.capabilities.toolbelt.as_ref())
+                    .is_some_and(|tb| tb.fits_in_slot.contains("Ranching"));
+                let target_skill = if item_is_ranching {
+                    "MelvorBase:Ranching"
+                } else {
+                    "MelvorBase:Farming"
+                };
+                let matching_cnt = skill_alloc_counts.get(target_skill).copied().unwrap_or(0);
+                let matches_node = node.skill_id.as_deref() == Some(target_skill);
+                if matches_node || matching_cnt == 0 {
+                    let denom = if matching_cnt > 0 {
+                        matching_cnt as f64
+                    } else {
+                        total_demands
+                    };
+                    let share = q as f64 / denom;
+                    *samples[nidx]
+                        .consumables_consumed
+                        .entry(cid.clone())
+                        .or_insert(0.0) += share;
+                    if !node.self_sustain_items.contains(cid) {
+                        samples[nidx].non_self_farmed_consumable_gp_cost +=
+                            share * item_opportunity_value_gp(catalog, cid);
                     }
                 }
             }

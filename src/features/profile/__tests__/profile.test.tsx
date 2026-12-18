@@ -1998,4 +1998,116 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     expect(ammoConsumableSelect.value).toBe("");
     unmount();
   });
+
+  it("UnlocksPanel Astrology tab hides pruned AstrologyBonusesEvents, manages Rare Skill Auroras, and supports live AstrologyBonusesEvents when present", async () => {
+    const user = userEvent.setup();
+    const baseCatalog = buildMockCatalog();
+
+    // Case 1: Live v0.11.9 shape — astrology_bonuses_events is [] (Tier-1 pruned) while rare_bonuses_events has live Skill Auroras
+    const liveCatalog: CatalogIndexDto = {
+      ...baseCatalog,
+      astrology_bonuses_events: [],
+      rare_bonuses_events: [
+        {
+          id: "MelvorBase:CombatAurora",
+          display_name: "Combat Aurora",
+          icon_url: "mi2icon://localhost/aurora.webp",
+          charges: 180,
+          skill_id: "MelvorBase:Combat",
+          requirements: [],
+        },
+        {
+          id: "MelvorBase:WoodcuttingAurora",
+          display_name: "Woodcutting Aurora",
+          icon_url: "mi2icon://localhost/aurora.webp",
+          charges: 180,
+          skill_id: "MelvorBase:Woodcutting",
+          requirements: [],
+        },
+      ],
+    };
+
+    const capturedProfiles: PlayerProfile[] = [];
+    function Harness({ cat }: { cat: CatalogIndexDto }) {
+      const [profile, setProfile] = useState<PlayerProfile>(() =>
+        createDefaultProfile("p-astro", "Stargazer", cat),
+      );
+      return (
+        <ProfileView
+          catalog={cat}
+          profile={profile}
+          isDirty={false}
+          saving={false}
+          syncStatus={null}
+          previewLocked={false}
+          onChangeProfile={(next) => {
+            capturedProfiles.push(next);
+            setProfile(next);
+          }}
+          onSaveProfile={vi.fn(async () => {})}
+          onOpenSaveImport={vi.fn()}
+          onSyncSteam={vi.fn(async () => {})}
+        />
+      );
+    }
+
+    const { rerender } = render(
+      <StrictMode>
+        <Harness cat={liveCatalog} />
+      </StrictMode>,
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Astrology$/i }));
+    // Pruned AstrologyBonusesEvent card MUST stay hidden when catalog.astrology_bonuses_events is empty
+    expect(screen.queryByLabelText(/Active Astrology bonus event/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Active Skill Auroras/i)).toBeInTheDocument();
+
+    // Toggle Combat Aurora on -> sets active_rare_bonus_events["MelvorBase:Combat"] with 180 charges
+    const combatAuroraCb = screen.getByRole("checkbox", { name: /Combat Aurora/i });
+    await user.click(combatAuroraCb);
+    expect(combatAuroraCb).toBeChecked();
+    expect(capturedProfiles.at(-1)?.active_rare_bonus_events?.["MelvorBase:Combat"]).toEqual({
+      event_id: "MelvorBase:CombatAurora",
+      charges_left: 180,
+      is_activated: true,
+    });
+
+    // Edit Combat Aurora charges to 45
+    const chargesInput = screen.getByLabelText(/Combat Aurora charges left/i);
+    await user.clear(chargesInput);
+    await user.type(chargesInput, "45");
+    await user.tab();
+    expect(capturedProfiles.at(-1)?.active_rare_bonus_events?.["MelvorBase:Combat"]?.charges_left).toBe(45);
+
+    // Uncheck Combat Aurora -> removes entry
+    await user.click(combatAuroraCb);
+    expect(capturedProfiles.at(-1)?.active_rare_bonus_events?.["MelvorBase:Combat"]).toBeUndefined();
+
+    // Case 2: When a future patch attaches AstrologyBonusesEvents, the selector renders and updates profile cleanly
+    const futureCatalog: CatalogIndexDto = {
+      ...liveCatalog,
+      astrology_bonuses_events: [
+        {
+          id: "MelvorBase:BlueMoon",
+          display_name: "Blue Moon",
+          icon_url: null,
+          charges: 250,
+          requirements: [],
+        },
+      ],
+    };
+    rerender(
+      <StrictMode>
+        <Harness cat={futureCatalog} />
+      </StrictMode>,
+    );
+
+    const astroEventSelect = screen.getByLabelText(/Active Astrology bonus event/i);
+    await user.selectOptions(astroEventSelect, "MelvorBase:BlueMoon");
+    expect(capturedProfiles.at(-1)?.active_astrology_bonus_event).toEqual({
+      event_id: "MelvorBase:BlueMoon",
+      charges_left: 250,
+      is_activated: true,
+    });
+  });
 });

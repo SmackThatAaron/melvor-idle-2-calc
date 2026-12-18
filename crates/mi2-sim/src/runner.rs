@@ -290,6 +290,21 @@ pub struct CombatLabReport {
     pub net_gp_per_hr_dist: DistributionSummary,
     pub final_stats: AggregatedStats,
     pub slayer_per_enemy: BTreeMap<String, SlayerEnemyBreakdown>,
+    /// Effective post-modifier Slayer Master block cost (`SlayerTasksStats.BlockCost`, honors `PercentBlockCost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_effective_block_cost: Option<u64>,
+    /// Effective post-modifier Slayer Master reroll cost (`SlayerTasksStats.RerollCost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_effective_reroll_cost: Option<u64>,
+    /// Effective post-modifier Slayer Master extension cost (`SlayerTasksStats.ExtensionCost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_effective_extension_cost: Option<u64>,
+    /// Effective post-modifier Slayer Master min task length (`SlayerTasksStats.MinTaskLength`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_min_task_length: Option<u32>,
+    /// Effective post-modifier Slayer Master max task length (`SlayerTasksStats.MaxTaskLength`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slayer_max_task_length: Option<u32>,
 }
 
 // ==================== SimRunner ====================
@@ -987,6 +1002,11 @@ impl SimRunner {
         let mut xp_hr_sum: BTreeMap<String, f64> = BTreeMap::new();
         let mut effects_hr_sum: BTreeMap<String, f64> = BTreeMap::new();
         let mut slayer_per_enemy: BTreeMap<String, SlayerEnemyBreakdown> = BTreeMap::new();
+        let mut slayer_effective_block_cost: Option<u64> = None;
+        let mut slayer_effective_reroll_cost: Option<u64> = None;
+        let mut slayer_effective_extension_cost: Option<u64> = None;
+        let mut slayer_min_task_length: Option<u32> = None;
+        let mut slayer_max_task_length: Option<u32> = None;
         let mut final_stats: Option<AggregatedStats> = None;
 
         if let CombatTarget::SlayerMaster(mid) = &req.target {
@@ -1091,6 +1111,13 @@ impl SimRunner {
                     kph_vals.push(r.kills_per_hr);
                     fph_vals.push(r.food_per_hr);
                     gp_vals.push((gross_gp - cons_gp) / h);
+                    if slayer_effective_block_cost.is_none() && r.effective_block_cost > 0 {
+                        slayer_effective_block_cost = Some(r.effective_block_cost);
+                        slayer_effective_reroll_cost = Some(r.effective_reroll_cost);
+                        slayer_effective_extension_cost = Some(r.effective_extension_cost);
+                        slayer_min_task_length = Some(r.min_task_length);
+                        slayer_max_task_length = Some(r.max_task_length);
+                    }
 
                     for (eid, eb) in r.per_enemy {
                         let acc =
@@ -1275,6 +1302,11 @@ impl SimRunner {
             net_gp_per_hr_dist: compute_distribution_summary(&gp_vals),
             final_stats: final_stats.unwrap_or_default(),
             slayer_per_enemy,
+            slayer_effective_block_cost,
+            slayer_effective_reroll_cost,
+            slayer_effective_extension_cost,
+            slayer_min_task_length,
+            slayer_max_task_length,
         })
     }
 

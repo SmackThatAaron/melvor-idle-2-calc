@@ -814,7 +814,7 @@ export function CombatLabView({
                   <option key={area.id} value={area.id}>
                     {area.display_name}
                     {area.darkness > 0
-                      ? ` · Darkness ${area.darkness} (-${area.darkness * 5}%)`
+                      ? ` · Darkness ${area.darkness} (-${Math.min(area.darkness, 20) * 5}% w/o Light)`
                       : ""}
                   </option>
                 ))}
@@ -1232,6 +1232,18 @@ export function CombatLabView({
                     {inspectedEncounter.active_area_effect_magnitude > 0 && (
                       <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-200">
                         Area Effect: {inspectedEncounter.active_area_effect_magnitude}
+                      </span>
+                    )}
+                    {inspectedEncounter.player_snapshot.darkness_penalty > 0 && (
+                      <span className="rounded border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 font-semibold text-purple-200">
+                        Darkness Penalty: -
+                        {Math.min(inspectedEncounter.player_snapshot.darkness_penalty, 20) * 5}%
+                        Acc/Eva
+                      </span>
+                    )}
+                    {inspectedEncounter.no_death_penalty && (
+                      <span className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-semibold text-indigo-200">
+                        Protect Item (No Death Penalty)
                       </span>
                     )}
                   </div>
@@ -1701,14 +1713,25 @@ export function CombatLabView({
           {/* Slayer Master Weighted Task Pool Table */}
           {selectedSlayerMasterId && slayerPoolRows.length > 0 && (
             <section className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <h2 className="flex items-center gap-1.5 font-bold text-slate-100">
                   <Swords className="h-4 w-4 text-amber-400" aria-hidden="true" />
                   Slayer Master Weighted Task Pool ({slayerPoolRows.length} enemies)
                 </h2>
-                <span className="text-[11px] text-slate-400">
-                  Click any enemy to inspect its individual Auto-Eat safety margin
-                </span>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 tabular-nums">
+                  {report.slayer_effective_block_cost != null && (
+                    <span className="rounded border border-slate-700 bg-slate-900/90 px-2 py-0.5 text-slate-200">
+                      Block: {formatNumber(report.slayer_effective_block_cost)} SC · Reroll:{" "}
+                      {formatNumber(report.slayer_effective_reroll_cost ?? 0)} SC · Extend:{" "}
+                      {formatNumber(report.slayer_effective_extension_cost ?? 0)} SC
+                      {report.slayer_min_task_length != null &&
+                      report.slayer_max_task_length != null
+                        ? ` · Len ${report.slayer_min_task_length}–${report.slayer_max_task_length}`
+                        : ""}
+                    </span>
+                  )}
+                  <span>Click any enemy to inspect its individual Auto-Eat safety margin</span>
+                </div>
               </div>
 
               <div
