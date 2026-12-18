@@ -59,6 +59,7 @@ export interface TargetPickerProps {
   objective: ObjectiveMetric;
   onChangeObjective: (objective: ObjectiveMetric) => void;
   onRunNow: () => void;
+  onFindBestForSkill?: (skillId: string) => void;
   isRunning: boolean;
 }
 
@@ -469,6 +470,7 @@ export function TargetPicker({
   objective,
   onChangeObjective,
   onRunNow,
+  onFindBestForSkill,
   isRunning,
 }: TargetPickerProps) {
   const [open, setOpen] = useState(false);
@@ -483,6 +485,7 @@ export function TargetPicker({
   const [modeSkillId, setModeSkillId] = useState<string>("");
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
   const inputId = useId();
@@ -776,6 +779,16 @@ export function TargetPicker({
     }
   };
 
+  const activeModeSkillId =
+    typeof mode === "object" && "TargetLevel" in mode
+      ? mode.TargetLevel.skill_id
+      : typeof mode === "object" && "TargetXp" in mode
+        ? mode.TargetXp.skill_id
+        : null;
+  const activeModeSkillName = activeModeSkillId
+    ? (skillNameMap.get(activeModeSkillId) ?? shortEntityId(activeModeSkillId))
+    : null;
+
   return (
     <section
       aria-label="Target and calculation controls"
@@ -800,6 +813,7 @@ export function TargetPicker({
               Search target item, recipe, enemy, dungeon, or Slayer Master
             </label>
             <input
+              ref={inputRef}
               id={inputId}
               type="text"
               role="combobox"
@@ -816,7 +830,9 @@ export function TargetPicker({
               placeholder={
                 selectedTarget
                   ? `${selectedMeta.label} (${selectedMeta.subtitle}) — type to switch…`
-                  : "Search items, recipes, enemies, dungeons, Slayer Masters…"
+                  : activeModeSkillName
+                    ? `Pick a ${activeModeSkillName} recipe/item, or click "Find Best ${activeModeSkillName}"…`
+                    : "Search items, recipes, enemies, dungeons, Slayer Masters…"
               }
               onFocus={() => {
                 setOpen(true);
@@ -1008,19 +1024,45 @@ export function TargetPicker({
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={!selectedTarget || isRunning}
-          onClick={onRunNow}
-          className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isRunning ? (
-            <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-          ) : (
-            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          {isRunning ? "Simulating…" : "Simulate"}
-        </button>
+        {selectedTarget ? (
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={onRunNow}
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isRunning ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {isRunning ? "Simulating…" : "Simulate"}
+          </button>
+        ) : activeModeSkillId && onFindBestForSkill ? (
+          <button
+            type="button"
+            onClick={() => onFindBestForSkill(activeModeSkillId)}
+            title={`Rank all unlocked ${activeModeSkillName} methods to pick the best one for this goal`}
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            Find Best {activeModeSkillName}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setOpen(true);
+              setActiveIndex(0);
+              inputRef.current?.focus();
+            }}
+            title="Select a recipe, item, enemy, dungeon, or Slayer Master first"
+            className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+          >
+            <Search className="h-3.5 w-3.5" aria-hidden="true" />
+            Pick Target
+          </button>
+        )}
       </div>
 
       {/* Row 2: Calculation Mode Bar + Parameter Inputs */}

@@ -28,9 +28,11 @@ import {
   buildDefaultSkills,
   createDefaultProfile,
   type AfkSchedule,
+  type CalcMode,
   type CatalogIndexDto,
   type ChainTarget,
   type CombatTarget,
+  type ObjectiveMetric,
   type PlayerProfile,
   type ProfileSummary,
   type RateDenominator,
@@ -88,6 +90,14 @@ export function App() {
   const [selectedCalculatorTarget, setSelectedCalculatorTarget] = useState<ChainTarget | null>(
     null,
   );
+  const [calculatorMode, setCalculatorMode] = useState<CalcMode>("SteadyState");
+  const [calculatorObjective, setCalculatorObjective] =
+    useState<ObjectiveMetric>("TrueNetGpPerHr");
+  const [rankingsPreset, setRankingsPreset] = useState<{
+    skillId: string;
+    objective: ObjectiveMetric;
+    nonce: number;
+  } | null>(null);
   const [selectedCombatTarget, setSelectedCombatTarget] = useState<CombatTarget | null>(null);
 
   const [afkModalOpen, setAfkModalOpen] = useState(false);
@@ -715,11 +725,23 @@ export function App() {
               trialDepth={trialDepth}
               selectedTarget={selectedCalculatorTarget}
               cancelGeneration={simCancelGeneration}
+              initialMode={calculatorMode}
+              onModeChange={setCalculatorMode}
+              initialObjective={calculatorObjective}
+              onObjectiveChange={setCalculatorObjective}
               onSelectTarget={setSelectedCalculatorTarget}
               onChangeProfile={handleChangeProfile}
               onSaveProfile={handleSaveProfile}
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onOpenCombatLab={handleNavigateCombatLab}
+              onOpenRankingsForSkill={(skillId, objective) => {
+                setRankingsPreset((prev) => ({
+                  skillId,
+                  objective,
+                  nonce: (prev?.nonce ?? 0) + 1,
+                }));
+                setActiveTab("rankings");
+              }}
               onSimProgressChange={(prog) => {
                 if (prog) {
                   if (prog.jobId < latestChainJobIdRef.current) return;
@@ -755,6 +777,9 @@ export function App() {
               profile={activeProfile}
               previewLocked={previewLocked}
               cancelGeneration={simCancelGeneration}
+              initialSkillFilter={rankingsPreset?.skillId}
+              initialObjective={rankingsPreset?.objective}
+              navigationNonce={rankingsPreset?.nonce ?? 0}
               onSelectTarget={handleNavigateCalculator}
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onSimProgressChange={(prog) => {

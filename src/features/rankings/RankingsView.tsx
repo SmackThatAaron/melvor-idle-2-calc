@@ -55,6 +55,9 @@ export interface RankingsViewProps {
   profile: PlayerProfile;
   previewLocked: boolean;
   cancelGeneration?: number;
+  initialSkillFilter?: string;
+  initialObjective?: ObjectiveMetric;
+  navigationNonce?: number;
   onSelectTarget: (target: ChainTarget) => void;
   onOpenAfkSchedule: () => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
@@ -252,18 +255,57 @@ export function RankingsView({
   profile,
   previewLocked,
   cancelGeneration = 0,
+  initialSkillFilter,
+  initialObjective,
+  navigationNonce = 0,
   onSelectTarget,
   onOpenAfkSchedule,
   onSimProgressChange,
   onSimCancelled,
 }: RankingsViewProps) {
-  const [selectedSkillFilter, setSelectedSkillFilter] = useState<string>("");
+  const mapObjectiveToBackend = (obj?: ObjectiveMetric): RankingBackendObjective => {
+    if (
+      obj === "TrueNetGpPerHr" ||
+      obj === "EffectiveTargetXpPerHr" ||
+      obj === "TotalXpPerHr" ||
+      obj === "BestAfkSchedule"
+    ) {
+      return obj;
+    }
+    return obj === "FastestTime" ? "EffectiveTargetXpPerHr" : "TrueNetGpPerHr";
+  };
+
+  const initialMapped: RankingBackendObjective = mapObjectiveToBackend(initialObjective);
+
+  const [selectedSkillFilter, setSelectedSkillFilter] = useState<string>(
+    initialSkillFilter ?? "",
+  );
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [scheduleAware, setScheduleAware] = useState<boolean>(false);
-  const [backendObjective, setBackendObjective] = useState<ObjectiveMetric>("TrueNetGpPerHr");
-  const [sortColumn, setSortColumn] = useState<RankingSortColumn>("TrueNetGpPerHr");
+  const [scheduleAware, setScheduleAware] = useState<boolean>(
+    initialObjective === "BestAfkSchedule",
+  );
+  const [backendObjective, setBackendObjective] = useState<ObjectiveMetric>(initialMapped);
+  const [sortColumn, setSortColumn] = useState<RankingSortColumn>(initialMapped);
   const [sortDirection, setSortDirection] = useState<SortDirection>("descending");
   const [sortAnnouncement, setSortAnnouncement] = useState<string>("");
+
+  const lastNavNonceRef = useRef(navigationNonce);
+  useEffect(() => {
+    if (navigationNonce === lastNavNonceRef.current) return;
+    lastNavNonceRef.current = navigationNonce;
+    if (initialSkillFilter !== undefined) {
+      setSelectedSkillFilter(initialSkillFilter);
+    }
+    if (initialObjective) {
+      const next = mapObjectiveToBackend(initialObjective);
+      setSortColumn(next);
+      setSortDirection("descending");
+      setBackendObjective(next);
+      if (initialObjective === "BestAfkSchedule") {
+        setScheduleAware(true);
+      }
+    }
+  }, [navigationNonce, initialSkillFilter, initialObjective]);
 
   const [listenersReady, setListenersReady] = useState(false);
   const [isScanning, setIsScanning] = useState(false);

@@ -8,6 +8,7 @@ import {
   Save,
   Sparkles,
   Target,
+  Trophy,
   X,
   XCircle,
 } from "lucide-react";
@@ -82,6 +83,11 @@ export interface CalculatorViewProps {
   onSaveProfile: (profile?: PlayerProfile) => Promise<void>;
   onOpenAfkSchedule: () => void;
   onOpenCombatLab: (target: CombatTarget) => void;
+  onOpenRankingsForSkill?: (skillId: string, objective: ObjectiveMetric) => void;
+  initialMode?: CalcMode;
+  onModeChange?: (mode: CalcMode) => void;
+  initialObjective?: ObjectiveMetric;
+  onObjectiveChange?: (objective: ObjectiveMetric) => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
   onSimCancelled?: () => void;
 }
@@ -114,21 +120,42 @@ export function CalculatorView({
   onSaveProfile,
   onOpenAfkSchedule,
   onOpenCombatLab,
+  onOpenRankingsForSkill,
+  initialMode,
+  onModeChange,
+  initialObjective,
+  onObjectiveChange,
   onSimProgressChange,
   onSimCancelled,
 }: CalculatorViewProps) {
   const [subTab, setSubTab] = useState<CalculatorSubTab>("tree");
-  const [mode, setMode] = useState<CalcMode>("SteadyState");
-  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("FrozenSnapshot");
+  const [mode, setMode] = useState<CalcMode>(initialMode ?? "SteadyState");
+  const [progressionMode, setProgressionMode] = useState<ProgressionMode>(
+    (initialMode ?? "SteadyState") === "SteadyState" ? "FrozenSnapshot" : "Dynamic",
+  );
   const userTouchedProgressionRef = useRef(false);
-  const [objective, setObjective] = useState<ObjectiveMetric>("TrueNetGpPerHr");
+  const [objective, setObjective] = useState<ObjectiveMetric>(
+    initialObjective ?? "TrueNetGpPerHr",
+  );
 
-  const handleChangeMode = useCallback((nextMode: CalcMode) => {
-    setMode(nextMode);
-    if (!userTouchedProgressionRef.current) {
-      setProgressionMode(nextMode === "SteadyState" ? "FrozenSnapshot" : "Dynamic");
-    }
-  }, []);
+  const handleChangeMode = useCallback(
+    (nextMode: CalcMode) => {
+      setMode(nextMode);
+      onModeChange?.(nextMode);
+      if (!userTouchedProgressionRef.current) {
+        setProgressionMode(nextMode === "SteadyState" ? "FrozenSnapshot" : "Dynamic");
+      }
+    },
+    [onModeChange],
+  );
+
+  const handleChangeObjective = useCallback(
+    (nextObj: ObjectiveMetric) => {
+      setObjective(nextObj);
+      onObjectiveChange?.(nextObj);
+    },
+    [onObjectiveChange],
+  );
 
   const handleChangeProgressionMode = useCallback((nextProg: ProgressionMode) => {
     userTouchedProgressionRef.current = true;
@@ -899,32 +926,138 @@ export function CalculatorView({
     return seen.size;
   }, [catalog?.unmodeled_schema_warnings, syncStatus?.unmodeled_schema_warnings, allNodes]);
 
+  const activeModeSkillId = useMemo(() => {
+    if (typeof mode === "object" && "TargetLevel" in mode) return mode.TargetLevel.skill_id;
+    if (typeof mode === "object" && "TargetXp" in mode) return mode.TargetXp.skill_id;
+    return null;
+  }, [mode]);
+
+  const activeModeSkillName = useMemo(() => {
+    if (!activeModeSkillId) return null;
+    return (
+      catalog?.skills.find((s) => s.id === activeModeSkillId)?.display_name ??
+      activeModeSkillId.replace(/^[^:]+:/, "")
+    );
+  }, [catalog, activeModeSkillId]);
+
   const quickPickTargets = useMemo(() => {
     if (!catalog) return [];
-    const picks: Array<{
+    type QuickPick = {
       key: string;
       label: string;
       subtitle: string;
       iconUrl: string | null;
       target: ChainTarget;
-    }> = [];
+      reqLevel: number;
+      skillId: string;
+    };
+
+    const extractReqLevel = (
+      reqs: CatalogIndexDto["recipes"][number]["requirements"],
+      preferredSkillId: string,
+    ): number => {
+      let best = 0;
+      for (const req of reqs) {
+        if (req && typeof req === "object" && "SkillLevel" in req) {
+          const sl = req.SkillLevel as { skill_id?: string; level?: number } | null | undefined;
+          const lvl = typeof sl?.level === "number" ? sl.level : 0;
+          if (sl?.skill_id === preferredSkillId) {
+            best = Math.max(best, lvl);
+          } else if (best === 0) {
+            best = Math.max(best, lvl);
+          }
+        }
+      }
+      return best;
+    };
+
+    if (activeModeSkillId) {
+      const skillDto = catalog.skills.find((s) => s.id === activeModeSkillId);
+      if (activeModeSkillId === "MelvorBase:Slayer") {
+        const picks: QuickPick[] = [];
+        for (const m of catalog.slayer_masters) {
+          if (isTier1DisabledEntity(m.id, m.display_name)) continue;
+          const evalReq = evaluateRequirementsLocal(m.unlock_requirements, profile, catalog);
+          if (!previewLocked && !evalReq.unlocked) continue;
+          picks.push({
+            key: `slayer:${m.id}`,
+            label: m.display_name,
+            subtitle: "Slayer Master",
+            iconUrl: m.icon_url,
+            target: { Combat: { SlayerMaster: m.id } },
+            reqLevel: extractReqLevel(m.unlock_requirements, activeModeSkillId),
+            skillId: activeModeSkillId,
+          });
+        }
+        return picks.sort((a, b) => b.reqLevel - a.reqLevel).slice(0, 12);
+      }
+
+      if (skillDto?.is_combat || activeModeSkillId === "MelvorBase:Combat") {
+        const picks: QuickPick[] = [];
+        for (const e of catalog.enemies) {
+          if (isTier1DisabledEntity(e.id, e.display_name)) continue;
+          const evalReq = evaluateRequirementsLocal(e.requirements, profile, catalog);
+          if (!previewLocked && !evalReq.unlocked) continue;
+          const maxLv = Math.max(1, ...Object.values(e.levels));
+          picks.push({
+            key: `enemy:${e.id}`,
+            label: e.display_name,
+            subtitle: `Lv ${maxLv} Enemy`,
+            iconUrl: e.icon_url,
+            target: { Combat: { Enemy: e.id } },
+            reqLevel: maxLv,
+            skillId: activeModeSkillId,
+          });
+        }
+        return picks.sort((a, b) => a.reqLevel - b.reqLevel).slice(0, 12);
+      }
+
+      const matching: QuickPick[] = [];
+      for (const r of catalog.recipes) {
+        if (r.skill_id !== activeModeSkillId) continue;
+        if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
+        const evalReq = evaluateRequirementsLocal(r.requirements, profile, catalog);
+        if (!previewLocked && !evalReq.unlocked) continue;
+        const reqLevel = extractReqLevel(r.requirements, activeModeSkillId);
+        matching.push({
+          key: `${r.skill_id}:${r.id}`,
+          label: r.display_name,
+          subtitle: reqLevel > 1 ? `Lv ${reqLevel}` : (skillDto?.display_name ?? r.kind),
+          iconUrl: r.icon_url,
+          target: r.target,
+          reqLevel,
+          skillId: r.skill_id,
+        });
+      }
+      return matching
+        .sort((a, b) => b.reqLevel - a.reqLevel || a.label.localeCompare(b.label))
+        .slice(0, 12);
+    }
+
+    // Diverse cross-skill quick picks (highest unlocked activity per skill, up to 10 skills)
+    const bestBySkill = new Map<string, QuickPick>();
     for (const r of catalog.recipes) {
       if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
       const evalReq = evaluateRequirementsLocal(r.requirements, profile, catalog);
       if (!previewLocked && !evalReq.unlocked) continue;
-      const skillName =
-        catalog.skills.find((s) => s.id === r.skill_id)?.display_name ?? r.kind;
-      picks.push({
-        key: `${r.skill_id}:${r.id}`,
-        label: r.display_name,
-        subtitle: skillName,
-        iconUrl: r.icon_url,
-        target: r.target,
-      });
-      if (picks.length >= 8) break;
+      const reqLevel = extractReqLevel(r.requirements, r.skill_id);
+      const existing = bestBySkill.get(r.skill_id);
+      if (!existing || reqLevel > existing.reqLevel) {
+        const skillName =
+          catalog.skills.find((s) => s.id === r.skill_id)?.display_name ?? r.kind;
+        bestBySkill.set(r.skill_id, {
+          key: `${r.skill_id}:${r.id}`,
+          label: r.display_name,
+          subtitle: skillName,
+          iconUrl: r.icon_url,
+          target: r.target,
+          reqLevel,
+          skillId: r.skill_id,
+        });
+      }
     }
-    return picks;
-  }, [catalog, profile, previewLocked]);
+    return Array.from(bestBySkill.values()).slice(0, 10);
+  }, [catalog, profile, previewLocked, activeModeSkillId]);
 
   const handleSubTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     let nextIdx: number | null = null;
@@ -967,10 +1100,15 @@ export function CalculatorView({
         progressionMode={progressionMode}
         onChangeProgressionMode={handleChangeProgressionMode}
         objective={objective}
-        onChangeObjective={setObjective}
+        onChangeObjective={handleChangeObjective}
         onRunNow={() => {
           if (listenersReady && chainRequest) void launchChainSim(chainRequest);
         }}
+        onFindBestForSkill={
+          onOpenRankingsForSkill
+            ? (skillId) => onOpenRankingsForSkill(skillId, objective)
+            : undefined
+        }
         isRunning={isRunning}
       />
 
@@ -1088,10 +1226,29 @@ export function CalculatorView({
             deltas, and optimize AFK check-in blocks.
           </p>
 
+          {activeModeSkillId && activeModeSkillName && onOpenRankingsForSkill && (
+            <div className="mt-4 flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenRankingsForSkill(activeModeSkillId, objective)}
+                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-sm transition hover:bg-amber-400"
+              >
+                <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                Find Best {activeModeSkillName} Method in Rankings
+              </button>
+              <p className="text-[11px] text-slate-400">
+                Or pick a specific unlocked {activeModeSkillName} activity below to simulate its
+                full supply chain toward your goal:
+              </p>
+            </div>
+          )}
+
           {quickPickTargets.length > 0 && (
             <div className="mx-auto mt-5 max-w-3xl">
               <div className="mb-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
-                Quick-Start Unlocked Activities
+                {activeModeSkillName
+                  ? `Quick-Start Unlocked ${activeModeSkillName} Activities`
+                  : "Quick-Start Unlocked Activities"}
               </div>
               <div className="flex flex-wrap justify-center gap-2">
                 {quickPickTargets.map((pick) => (
