@@ -1,0 +1,697 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use mi2_data::GameCatalog;
+use mi2_data::profile::{load_profile, save_profile_atomic};
+use mi2_save::{
+    MAX_SUPPORTED_SAVE_VERSION, SaveError, SaveImportResult, discover_local_saves,
+    discover_local_saves_in_roots, import_save_bytes, import_save_file,
+};
+use tempfile::TempDir;
+
+// ==================== Binary Writer Helpers for Synthetic .sav Fixtures ====================
+
+fn write_7bit_len(out: &mut Vec<u8>, mut len: usize) {
+    loop {
+        let mut byte = (len & 0x7F) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+}
+
+fn write_dotnet_string(out: &mut Vec<u8>, s: &str) {
+    write_7bit_len(out, s.len());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn write_region(out: &mut Vec<u8>, payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as i32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn brotli_compress(raw: &[u8]) -> Vec<u8> {
+    let mut compressed = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+        writer.write_all(raw).expect("compress write");
+        writer.flush().expect("compress flush");
+    }
+    compressed
+}
+
+/// Simulates Melvor Idle 2's `LocalSaveSource.WriteSaveToId` quirk where
+/// `BrotliStream.Flush()` is called and bytes are read BEFORE `Dispose()` writes
+/// the terminating `ISLAST` EOF block.
+fn brotli_compress_flushed_without_islast(raw: &[u8]) -> Vec<u8> {
+    let mut compressed = Vec::new();
+    let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+    writer.write_all(raw).expect("compress write");
+    writer.flush().expect("compress flush");
+    // Read the flushed buffer before Drop writes the final ISLAST meta-block.
+    let snapshot = writer.get_ref().to_vec();
+    std::mem::forget(writer);
+    snapshot
+}
+
+fn build_synthetic_header(version: i32, name: &str, total_level: i32, gp: i64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&version.to_le_bytes());
+    buf.extend_from_slice(&[
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ]);
+    write_dotnet_string(&mut buf, name);
+    write_dotnet_string(&mut buf, "MelvorBase:Standard");
+    buf.extend_from_slice(&0i64.to_le_bytes()); // DateTime.ToBinary()
+    if version < 9 {
+        write_dotnet_string(&mut buf, "Woodcutting");
+    } else {
+        write_dotnet_string(&mut buf, "Woodcutting");
+        write_dotnet_string(&mut buf, "res://icon.png");
+        write_dotnet_string(&mut buf, "Normal Tree");
+        write_dotnet_string(&mut buf, "res://tree.png");
+    }
+    buf.extend_from_slice(&total_level.to_le_bytes());
+    buf.extend_from_slice(&gp.to_le_bytes());
+    buf.extend_from_slice(&500i64.to_le_bytes()); // slayerCoins
+    if version >= 24 {
+        buf.push(0u8); // isDemo = false
+    }
+    buf
+}
+
+fn build_synthetic_v34_save_raw() -> Vec<u8> {
+    let mut raw = build_synthetic_header(34, "SyntheticHero", 55, 12_345);
+
+    // Entities: Woodcutting, Bank, Shop, Quests, Combat, Hunting, Agility, Astrology, Slayer
+    let mut entities: Vec<(&str, Vec<u8>)> = Vec::new();
+
+    // 1. MelvorBase:Woodcutting (Experience + Pets + Toolbelt)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&3i32.to_le_bytes()); // 3 components
+
+        // Experience (v34 -> f64 only = 8 bytes; XP for level 50 = 101_331.0)
+        write_dotnet_string(&mut ent, "Experience");
+        let exp = 101_331.0f64.to_le_bytes();
+        write_region(&mut ent, &exp);
+
+        // Pets
+        write_dotnet_string(&mut ent, "Pets");
+        let mut pets = Vec::new();
+        pets.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut pets, "MelvorBase:WoodcuttingPet");
+        let active_pet = vec![
+            1u8, // isUnlocked = true
+            0u8, // hasActiveGoal = false
+            0u8, // hasObtainedInfo = false
+        ];
+        write_region(&mut pets, &active_pet);
+        write_region(&mut ent, &pets);
+
+        // Toolbelt
+        write_dotnet_string(&mut ent, "Toolbelt");
+        let mut tb = Vec::new();
+        tb.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut tb, "MelvorBase:WoodcuttingAxeSlot");
+        let mut slot = Vec::new();
+        slot.extend_from_slice(&1i32.to_le_bytes()); // qty
+        slot.push(1u8); // hasEquipped
+        write_dotnet_string(&mut slot, "MelvorBase:BronzeAxe");
+        write_region(&mut tb, &slot);
+        tb.extend_from_slice(&0i32.to_le_bytes()); // loadoutCount = 0
+        write_region(&mut ent, &tb);
+
+        entities.push(("MelvorBase:Woodcutting", ent));
+    }
+
+    // 2. MelvorBase:Bank (Inventory + Wallet)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&2i32.to_le_bytes());
+
+        // Inventory
+        write_dotnet_string(&mut ent, "Inventory");
+        let mut inv = Vec::new();
+        inv.extend_from_slice(&0i32.to_le_bytes()); // defaultNewItemTab
+        inv.extend_from_slice(&1i32.to_le_bytes()); // tabCount = 1
+        // Tab 0 (StackableInventory + BankTabInventory)
+        inv.extend_from_slice(&100i32.to_le_bytes()); // maxStacks
+        inv.extend_from_slice(&0i32.to_le_bytes()); // minStackQty
+        inv.extend_from_slice(&i32::MAX.to_le_bytes()); // maxStackQty
+        inv.push(1u8); // allowCombining
+        inv.push(0u8); // allowSameItem
+        inv.extend_from_slice(&2i32.to_le_bytes()); // stackCount = 2
+        // Stack 0: NormalLogs x 250
+        inv.extend_from_slice(&250i32.to_le_bytes());
+        inv.push(0u8); // isPlaceholder
+        inv.push(0u8); // isLocked
+        write_dotnet_string(&mut inv, "MelvorBase:NormalLogs");
+        // Stack 1: placeholder Shrimp x 0 (should NOT show qty > 0)
+        inv.extend_from_slice(&0i32.to_le_bytes());
+        inv.push(1u8); // isPlaceholder
+        inv.push(0u8); // isLocked
+        write_dotnet_string(&mut inv, "MelvorBase:CookedShrimp");
+        // BankTabInventory trailing fields
+        write_dotnet_string(&mut inv, "Main"); // label
+        inv.extend_from_slice(&0i32.to_le_bytes()); // tagCount
+        inv.push(0u8); // hasIcon (v32+)
+        write_region(&mut ent, &inv);
+
+        // Wallet
+        write_dotnet_string(&mut ent, "Wallet");
+        let mut wallet = Vec::new();
+        wallet.extend_from_slice(&2i32.to_le_bytes());
+        wallet.extend_from_slice(&12_345i64.to_le_bytes());
+        write_dotnet_string(&mut wallet, "MelvorBase:GP");
+        wallet.extend_from_slice(&500i64.to_le_bytes());
+        write_dotnet_string(&mut wallet, "MelvorBase:SlayerCoins");
+        write_region(&mut ent, &wallet);
+
+        entities.push(("MelvorBase:Bank", ent));
+    }
+
+    // 3. MelvorBase:Shop (Shop)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Shop");
+        let mut shop = Vec::new();
+        shop.push(1u8); // showPurchased
+        shop.push(1u8); // showLocked
+        shop.push(0u8); // holdToBuy
+        shop.extend_from_slice(&1i32.to_le_bytes()); // customQuantity
+        shop.extend_from_slice(&0i32.to_le_bytes()); // purchaseMode
+        shop.extend_from_slice(&1i32.to_le_bytes()); // count
+        shop.extend_from_slice(&1i32.to_le_bytes()); // purchaseCount
+        write_dotnet_string(&mut shop, "MelvorBase:AutoEat2");
+        write_region(&mut ent, &shop);
+        entities.push(("MelvorBase:Shop", ent));
+    }
+
+    // 4. MelvorBase:Quests (Quests)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Quests");
+        let mut quests = Vec::new();
+        quests.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut quests, "MelvorBase:MQ1");
+        let mut aq = Vec::new();
+        aq.extend_from_slice(&3i32.to_le_bytes()); // Claimed
+        aq.extend_from_slice(&0i32.to_le_bytes()); // stepCount
+        write_region(&mut quests, &aq);
+        write_region(&mut ent, &quests);
+        entities.push(("MelvorBase:Quests", ent));
+    }
+
+    // 5. MelvorBase:Hunting (Journal)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Journal");
+        let mut journal = Vec::new();
+        journal.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut journal, "MelvorBase:Rabbit");
+        let mut entry = Vec::new();
+        entry.push(1u8); // isDiscovered
+        entry.extend_from_slice(&500.0f64.to_le_bytes()); // journal XP (L10 = 499 -> level 10)
+        entry.push(0u8); // hasBestOverall = false
+        entry.extend_from_slice(&0.0f64.to_le_bytes());
+        entry.extend_from_slice(&0.0f64.to_le_bytes());
+        write_region(&mut journal, &entry);
+        journal.extend_from_slice(&0i32.to_le_bytes());
+        journal.extend_from_slice(&0i32.to_le_bytes());
+        write_region(&mut ent, &journal);
+        entities.push(("MelvorBase:Hunting", ent));
+    }
+
+    // 6. MelvorBase:Agility (Techniques)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Techniques");
+        let mut techs = Vec::new();
+        techs.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut techs, "MelvorBase:Climbing");
+        let tech_xp = 3_043.0f64.to_le_bytes(); // Agility Technique L10 = 3043
+        write_region(&mut techs, &tech_xp);
+        write_region(&mut ent, &techs);
+        entities.push(("MelvorBase:Agility", ent));
+    }
+
+    // 7. MelvorBase:Astrology (Action)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Action");
+        let mut astro = Vec::new();
+        astro.push(0u8); // ActionComponent.IsStarted
+        // TickTimer (13 bytes: bool + i32 + i32 + i32)
+        astro.push(0u8);
+        astro.extend_from_slice(&0i32.to_le_bytes());
+        astro.extend_from_slice(&60i32.to_le_bytes());
+        astro.extend_from_slice(&0i32.to_le_bytes());
+        astro.push(1u8); // showImage
+        astro.push(1u8); // showLines
+        astro.extend_from_slice(&1i32.to_le_bytes()); // constellationCount
+        write_dotnet_string(&mut astro, "MelvorBase:Deedree");
+        let mut c = Vec::new();
+        c.extend_from_slice(&420.5f64.to_le_bytes());
+        c.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut c, "MelvorBase:DeedreeMinor1");
+        c.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut c, "MelvorBase:DeedreeMajor1");
+        write_region(&mut astro, &c);
+        write_region(&mut ent, &astro);
+        entities.push(("MelvorBase:Astrology", ent));
+    }
+
+    // 8. MelvorBase:Slayer (Tasks)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Tasks");
+        let mut tasks = Vec::new();
+        tasks.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut tasks, "MelvorBase:EasySlayerMaster");
+        let mut master = Vec::new();
+        master.push(1u8); // hasCurrentTask
+        write_dotnet_string(&mut master, "MelvorBase:Cow");
+        master.extend_from_slice(&30i32.to_le_bytes()); // taskLength
+        master.extend_from_slice(&7i32.to_le_bytes()); // taskProgress
+        master.push(0u8); // isExtended
+        master.push(1u8); // autoSlayer
+        master.extend_from_slice(&1i32.to_le_bytes()); // blockSlotCount
+        write_dotnet_string(&mut master, "BlockSlot1");
+        let mut bslot = Vec::new();
+        bslot.push(1u8); // isUnlocked
+        bslot.push(1u8); // hasBlockedEnemy
+        write_dotnet_string(&mut bslot, "MelvorBase:Goblin");
+        write_region(&mut master, &bslot);
+        write_region(&mut tasks, &master);
+        tasks.push(0u8); // hasRecentMaster
+        write_region(&mut ent, &tasks);
+        entities.push(("MelvorBase:Slayer", ent));
+    }
+
+    raw.extend_from_slice(&(entities.len() as i32).to_le_bytes());
+    for (id, body) in entities {
+        write_dotnet_string(&mut raw, id);
+        write_region(&mut raw, &body);
+    }
+
+    raw
+}
+
+// ==================== Tests ====================
+
+#[test]
+fn test_discover_local_saves_paths() {
+    let dir = TempDir::new().expect("temp dir");
+
+    // Synthetic Linux layout: <data_local>/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav
+    let linux_root = dir.path().join("linux_local_share");
+    let linux_saves = linux_root
+        .join("Games By Malcs")
+        .join("Melvor Idle 2")
+        .join("steam")
+        .join("76561198000000001")
+        .join("saves");
+    fs::create_dir_all(&linux_saves).expect("mkdir linux");
+    let linux_sav = linux_saves.join("save_11111111-1111-1111-1111-111111111111.sav");
+    let linux_bak_dup = linux_saves.join("save_11111111-1111-1111-1111-111111111111.bak");
+    fs::write(&linux_sav, brotli_compress(&build_synthetic_v34_save_raw()))
+        .expect("write linux sav");
+    fs::write(&linux_bak_dup, b"backup bytes").expect("write dup bak");
+
+    // Synthetic Windows layout: <APPDATA>/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav
+    let windows_root = dir.path().join("windows_appdata_roaming");
+    let windows_saves = windows_root
+        .join("Games By Malcs")
+        .join("Melvor Idle 2")
+        .join("steam")
+        .join("76561198000000002")
+        .join("saves");
+    fs::create_dir_all(&windows_saves).expect("mkdir windows");
+    let windows_sav = windows_saves.join("save_22222222-2222-2222-2222-222222222222.sav");
+    let windows_orphan_bak = windows_saves.join("save_33333333-3333-3333-3333-333333333333.bak");
+    fs::write(
+        &windows_sav,
+        brotli_compress(&build_synthetic_v34_save_raw()),
+    )
+    .expect("write windows sav");
+    fs::write(
+        &windows_orphan_bak,
+        brotli_compress(&build_synthetic_v34_save_raw()),
+    )
+    .expect("write orphan bak");
+
+    let discovered = discover_local_saves_in_roots(&[linux_root, windows_root]);
+
+    // Expect linux .sav, windows .sav, and orphan windows .bak (companion linux .bak is skipped)
+    let paths: Vec<&Path> = discovered.iter().map(|s| s.path.as_path()).collect();
+    assert_eq!(discovered.len(), 3, "discovered saves: {discovered:#?}");
+    assert!(paths.contains(&linux_sav.as_path()));
+    assert!(paths.contains(&windows_sav.as_path()));
+    assert!(paths.contains(&windows_orphan_bak.as_path()));
+    assert!(!paths.contains(&linux_bak_dup.as_path()));
+
+    let linux_entry = discovered
+        .iter()
+        .find(|s| s.path == linux_sav)
+        .expect("linux entry");
+    assert_eq!(linux_entry.steam_id, "76561198000000001");
+    assert!(!linux_entry.is_backup);
+    assert_eq!(
+        linux_entry
+            .header
+            .as_ref()
+            .map(|h| h.character_name.as_str()),
+        Some("SyntheticHero")
+    );
+
+    let bak_entry = discovered
+        .iter()
+        .find(|s| s.path == windows_orphan_bak)
+        .expect("orphan bak");
+    assert!(bak_entry.is_backup);
+    assert_eq!(bak_entry.steam_id, "76561198000000002");
+}
+
+#[test]
+fn test_import_corrupted_or_unknown_version_save_returns_graceful_error() {
+    let catalog = GameCatalog::default();
+
+    // 1. Future save version -> typed SaveError::UnsupportedVersion
+    let future_ver = MAX_SUPPORTED_SAVE_VERSION + 100;
+    let future_raw = build_synthetic_header(future_ver, "FutureHero", 10, 0);
+    let future_bytes = brotli_compress(&future_raw);
+    let err = import_save_bytes(&future_bytes, &catalog).expect_err("future version must fail");
+    assert!(
+        matches!(err, SaveError::UnsupportedVersion { found, .. } if found == future_ver),
+        "expected UnsupportedVersion({future_ver}), got {err:?}"
+    );
+
+    // 2. Negative / Unknown version (-1) -> typed SaveError::UnsupportedVersion
+    let unknown_raw = (-1i32).to_le_bytes().to_vec();
+    let unknown_bytes = brotli_compress(&unknown_raw);
+    let err = import_save_bytes(&unknown_bytes, &catalog).expect_err("negative version must fail");
+    assert!(
+        matches!(err, SaveError::UnsupportedVersion { found: -1, .. }),
+        "expected UnsupportedVersion(-1), got {err:?}"
+    );
+
+    // 3. Garbage non-Brotli bytes -> graceful Decompression error (no panic)
+    let garbage = [0xFFu8, 0xFE, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+    let err = import_save_bytes(&garbage, &catalog).expect_err("garbage must fail");
+    assert!(
+        matches!(err, SaveError::Decompression(_) | SaveError::CorruptData(_)),
+        "expected Decompression/CorruptData, got {err:?}"
+    );
+
+    // 4. Truncated stream after valid version -> graceful CorruptData error (no panic)
+    let truncated_raw = 34i32.to_le_bytes().to_vec();
+    let truncated_bytes = brotli_compress(&truncated_raw);
+    let err = import_save_bytes(&truncated_bytes, &catalog).expect_err("truncated must fail");
+    assert!(
+        matches!(err, SaveError::CorruptData(_)),
+        "expected CorruptData, got {err:?}"
+    );
+}
+
+#[test]
+fn test_import_synthetic_flushed_brotli_without_islast() {
+    let catalog = GameCatalog::default();
+    let raw = build_synthetic_v34_save_raw();
+    let flushed_without_islast = brotli_compress_flushed_without_islast(&raw);
+
+    let SaveImportResult { profile, warnings } =
+        import_save_bytes(&flushed_without_islast, &catalog).expect("import flushed brotli");
+
+    assert_eq!(profile.name, "SyntheticHero");
+    assert_eq!(profile.skill_level("MelvorBase:Woodcutting"), 50);
+    assert_eq!(
+        profile.owned_pool.bank_quantity("MelvorBase:NormalLogs"),
+        250
+    );
+    assert_eq!(
+        profile.owned_pool.bank_quantity("MelvorBase:CookedShrimp"),
+        0
+    );
+    assert_eq!(profile.owned_pool.currency("MelvorBase:GP"), 12_345);
+    assert_eq!(profile.owned_pool.currency("MelvorBase:SlayerCoins"), 500);
+    assert_eq!(profile.shop_purchase_count("MelvorBase:AutoEat2"), 1);
+    assert!(profile.has_completed_quest("MelvorBase:MQ1"));
+    assert!(profile.owned_pets.contains("MelvorBase:WoodcuttingPet"));
+    assert_eq!(
+        profile.skill_loadouts["MelvorBase:Woodcutting"]
+            .toolbelt
+            .get("MelvorBase:WoodcuttingAxeSlot")
+            .map(String::as_str),
+        Some("MelvorBase:BronzeAxe")
+    );
+    assert_eq!(
+        profile.hunting_journal["MelvorBase:Rabbit"].journal_level,
+        10
+    );
+    assert_eq!(profile.agility_techniques["MelvorBase:Climbing"].level, 10);
+    assert!(profile.has_astrology_major_node("MelvorBase:DeedreeMajor1"));
+    assert!(
+        profile.slayer_preferences.masters["MelvorBase:EasySlayerMaster"]
+            .blocked_enemies
+            .contains("MelvorBase:Goblin")
+    );
+    assert!(profile.slayer_preferences.masters["MelvorBase:EasySlayerMaster"].auto_slayer);
+    let _ = warnings;
+}
+
+#[test]
+fn test_import_real_local_save() {
+    let saves = discover_local_saves();
+    let Some(save) = saves.iter().find(|s| !s.is_backup) else {
+        // Gracefully skip on CI machines without local Melvor Idle 2 saves.
+        return;
+    };
+
+    let Ok(install) = mi2_pck::steam::detect_melvor_install(None) else {
+        return;
+    };
+
+    let cache_dir = TempDir::new().expect("cache temp dir");
+    let bundle =
+        mi2_pck::extract_game_bundle(&install, cache_dir.path()).expect("extract game bundle");
+    let catalog = mi2_data::load_catalog(&bundle).expect("load live catalog");
+
+    // Import live local save directly (strictly read-only; no writes to game dir).
+    let SaveImportResult { profile, warnings } =
+        import_save_file(&save.path, &catalog).expect("import live local save");
+
+    // Also verify import succeeds on a strictly read-only permissioned copy of the file.
+    let ro_dir = TempDir::new().expect("readonly temp dir");
+    let ro_copy = ro_dir.path().join("readonly_copy.sav");
+    fs::copy(&save.path, &ro_copy).expect("copy save for readonly check");
+    let mut perms = fs::metadata(&ro_copy).expect("ro meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_copy, perms).expect("set readonly");
+    let ro_result = import_save_file(&ro_copy, &catalog).expect("import read-only .sav copy");
+    assert_eq!(ro_result.profile.name, profile.name);
+    assert_eq!(ro_result.profile.skills.len(), profile.skills.len());
+
+    // Profile identity & exact total level parity with SaveHeader
+    assert!(!profile.id.is_empty());
+    assert!(!profile.name.is_empty());
+    if let Some(header) = &save.header {
+        assert_eq!(
+            profile.total_level() as i32,
+            header.total_level,
+            "decoded skill levels must sum exactly to SaveHeader.TotalLevel"
+        );
+    }
+
+    // Non-empty skills, all valid catalog skill IDs, sane levels
+    assert!(!profile.skills.is_empty(), "expected decoded skills");
+    for (skill_id, prog) in &profile.skills {
+        assert!(
+            catalog.skills.contains_key(skill_id),
+            "decoded skill `{skill_id}` not in catalog.skills"
+        );
+        assert!(
+            (1..=120).contains(&prog.level),
+            "skill `{skill_id}` level out of range: {}",
+            prog.level
+        );
+        assert!(prog.xp >= 0.0);
+    }
+
+    // Non-empty bank quantities, valid catalog item IDs
+    assert!(
+        !profile.owned_pool.bank_quantities.is_empty(),
+        "expected non-empty bank quantities"
+    );
+    for (item_id, qty) in &profile.owned_pool.bank_quantities {
+        assert!(*qty > 0, "bank item `{item_id}` should have qty > 0");
+        assert!(
+            catalog.items.contains_key(item_id),
+            "imported bank item `{item_id}` should exist in live catalog"
+        );
+    }
+
+    // Valid currencies
+    assert!(!profile.owned_pool.currencies.is_empty());
+    for currency_id in profile.owned_pool.currencies.keys() {
+        assert!(
+            catalog.currencies.contains_key(currency_id),
+            "imported currency `{currency_id}` not in catalog"
+        );
+    }
+
+    // Valid unlocks across subsystems
+    for purchase_id in profile.shop_purchases.keys() {
+        assert!(
+            catalog.shop_purchases.contains_key(purchase_id),
+            "imported shop purchase `{purchase_id}` not in catalog"
+        );
+    }
+    for quest_id in &profile.completed_quests {
+        assert!(
+            catalog.quests.contains_key(quest_id),
+            "imported quest `{quest_id}` not in catalog"
+        );
+    }
+    for pet_id in &profile.owned_pets {
+        assert!(
+            catalog.pets.contains_key(pet_id),
+            "imported pet `{pet_id}` not in catalog"
+        );
+    }
+    for (skill_id, ranks) in &profile.mastery_guild_ranks {
+        assert!(catalog.skills.contains_key(skill_id));
+        for rank_id in ranks {
+            assert!(
+                catalog.mastery_guild_ranks.contains_key(rank_id),
+                "imported mastery guild rank `{rank_id}` not in catalog"
+            );
+        }
+    }
+    for bonus_id in &profile.mastery_guild_bonuses {
+        assert!(
+            catalog.mastery_guild_bonuses.contains_key(bonus_id),
+            "imported mastery guild bonus `{bonus_id}` not in catalog"
+        );
+    }
+    for animal_id in profile.hunting_journal.keys() {
+        assert!(
+            catalog.hunting_animals.contains_key(animal_id),
+            "imported hunting journal animal `{animal_id}` not in catalog"
+        );
+    }
+    for tech_id in profile.agility_techniques.keys() {
+        assert!(
+            catalog.agility_techniques.contains_key(tech_id),
+            "imported agility technique `{tech_id}` not in catalog"
+        );
+    }
+    for (constellation_id, state) in &profile.astrology_constellations {
+        assert!(
+            catalog
+                .astrology_constellations
+                .contains_key(constellation_id),
+            "imported astrology constellation `{constellation_id}` not in catalog"
+        );
+        for node_id in state
+            .unlocked_minor_nodes
+            .iter()
+            .chain(state.unlocked_major_nodes.iter())
+        {
+            assert!(
+                catalog.astrology_nodes.contains_key(node_id),
+                "imported astrology node `{node_id}` not in catalog"
+            );
+        }
+    }
+    for plot_id in &profile.farming.unlocked_plots {
+        assert!(
+            catalog.farming_plots.contains_key(plot_id),
+            "imported farming plot `{plot_id}` not in catalog"
+        );
+    }
+    for land_id in &profile.ranching.unlocked_lands {
+        assert!(
+            catalog.ranching_lands.contains_key(land_id),
+            "imported ranching land `{land_id}` not in catalog"
+        );
+    }
+    for (skill_id, loadout) in &profile.skill_loadouts {
+        assert!(
+            skill_id == "MelvorBase:Combat" || catalog.skills.contains_key(skill_id),
+            "imported loadout skill `{skill_id}` not in catalog"
+        );
+        for (slot_id, item_id) in &loadout.equipment {
+            assert!(catalog.equipment_slots.contains_key(slot_id));
+            assert!(catalog.items.contains_key(item_id));
+        }
+        for (slot_id, item_id) in &loadout.toolbelt {
+            assert!(catalog.toolbelt_slots.contains_key(slot_id));
+            assert!(catalog.items.contains_key(item_id));
+        }
+        if let Some(food) = &loadout.food {
+            assert!(catalog.items.contains_key(&food.item_id));
+        }
+        if let Some(potion) = &loadout.potion {
+            assert!(catalog.items.contains_key(&potion.item_id));
+        }
+        for (slot_id, prayer_id) in &loadout.prayers {
+            assert!(catalog.prayer_slots.contains_key(slot_id));
+            assert!(catalog.prayers.contains_key(prayer_id));
+        }
+    }
+
+    // Imported profile persists cleanly via atomic save + reload
+    let profile_dir = TempDir::new().expect("profile dir");
+    save_profile_atomic(profile_dir.path(), &profile).expect("save imported profile");
+    let reloaded = load_profile(profile_dir.path(), &profile.id).expect("reload imported profile");
+    assert_eq!(reloaded, profile);
+
+    // Emit compact diagnostics when run with --nocapture
+    let total_level: u32 = profile.skills.values().map(|s| s.level).sum();
+    eprintln!(
+        "Live save imported: name={} skills={} total_level={} (header={:?}) bank_items={} consumables={} currencies={} shop={} quests={} pets={} mg_ranks={} mg_bonuses={} loadouts={} hunting={} agility_techs={} shortcuts={} astro={} plots={} lands={} slayer_masters={} thieving_distractions={} discovered={} warnings={}",
+        profile.name,
+        profile.skills.len(),
+        total_level,
+        save.header.as_ref().map(|h| h.total_level),
+        profile.owned_pool.bank_quantities.len(),
+        profile.owned_pool.consumable_quantities.len(),
+        profile.owned_pool.currencies.len(),
+        profile.shop_purchases.len(),
+        profile.completed_quests.len(),
+        profile.owned_pets.len(),
+        profile
+            .mastery_guild_ranks
+            .values()
+            .map(std::collections::BTreeSet::len)
+            .sum::<usize>(),
+        profile.mastery_guild_bonuses.len(),
+        profile.skill_loadouts.len(),
+        profile.hunting_journal.len(),
+        profile.agility_techniques.len(),
+        profile.agility_shortcuts.len(),
+        profile.astrology_constellations.len(),
+        profile.farming.unlocked_plots.len(),
+        profile.ranching.unlocked_lands.len(),
+        profile.slayer_preferences.masters.len(),
+        profile.thieving_distractions.len(),
+        profile.discovered_items.len(),
+        warnings.len()
+    );
+
+    let _unused: PathBuf = save.path.clone();
+}

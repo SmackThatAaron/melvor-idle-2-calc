@@ -1,6 +1,64 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tempfile::Builder as TempFileBuilder;
+use thiserror::Error;
+
+/// Current serialized JSON schema version for [`PlayerProfile`].
+pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    PROFILE_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Errors returned by profile persistence and validation operations.
+#[derive(Debug, Error)]
+pub enum ProfileError {
+    #[error("I/O error during profile persistence: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization/deserialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid profile ID `{0}` (must be 1..=128 ASCII alphanumeric, `-`, or `_` chars)")]
+    InvalidProfileId(String),
+    #[error("profile `{0}` not found")]
+    NotFound(String),
+    #[error("profile `{0}` already exists")]
+    AlreadyExists(String),
+    #[error("invalid AFK schedule: {0}")]
+    InvalidSchedule(String),
+    #[error("could not determine platform application data directory")]
+    NoDataDir,
+}
+
+/// Lightweight profile metadata returned by [`list_profiles`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub schema_version: u32,
+    pub total_level: u32,
+    pub is_demo: bool,
+    pub updated_at_epoch_ms: u64,
+}
 
 /// Per-skill level and XP progress.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,17 +114,408 @@ pub struct AstrologyConstellationState {
     pub unlocked_major_nodes: BTreeSet<String>,
 }
 
-/// Core player progression & unlock state used for Tier-2 requirement gating,
-/// acquisition source resolution, and simulation.
-///
-/// Extended in Task 3 with owned-item pools, per-skill loadouts, AFK schedules,
-/// and atomic JSON persistence.
+/// Player's owned equipment/toolbelt pool, bank & consumable quantities, and currency balances.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedPool {
+    /// Checked-off owned permanent/equippable items (equipment, skill tools, toolbelt gear).
+    #[serde(default)]
+    pub owned_items: BTreeSet<String>,
+    /// Exact integer bank stock quantities by item ID (crafting inputs and general inventory).
+    #[serde(default)]
+    pub bank_quantities: BTreeMap<String, u64>,
+    /// Exact integer consumable quantities by item ID (potions per group/potency, food, bait,
+    /// runes, ammo, traps, feed, charcoal, toolbelt utility charges).
+    ///
+    /// When an item is present here, [`Self::consumable_quantity`] uses this value directly
+    /// (avoiding double-counting against `bank_quantities`); otherwise it falls back to
+    /// `bank_quantities`.
+    #[serde(default)]
+    pub consumable_quantities: BTreeMap<String, u64>,
+    /// Exact integer currency balances by currency ID (`MelvorBase:GP`, `MelvorBase:SlayerCoins`,
+    /// `MelvorBase:PrayerPoints`, etc.).
+    #[serde(default)]
+    pub currencies: BTreeMap<String, i64>,
+}
+
+impl OwnedPool {
+    /// Returns `true` if the item is checked off as owned or has positive stock in bank/consumables.
+    pub fn is_owned(&self, item_id: &str) -> bool {
+        self.owned_items.contains(item_id)
+            || self.bank_quantity(item_id) > 0
+            || self
+                .consumable_quantities
+                .get(item_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+    }
+
+    pub fn mark_owned(&mut self, item_id: impl Into<String>) {
+        self.owned_items.insert(item_id.into());
+    }
+
+    pub fn bank_quantity(&self, item_id: &str) -> u64 {
+        self.bank_quantities.get(item_id).copied().unwrap_or(0)
+    }
+
+    pub fn set_bank_quantity(&mut self, item_id: impl Into<String>, quantity: u64) {
+        let key = item_id.into();
+        if quantity == 0 {
+            self.bank_quantities.remove(&key);
+        } else {
+            self.bank_quantities.insert(key, quantity);
+        }
+    }
+
+    /// Returns the effective consumable stock for `item_id`, preferring `consumable_quantities`
+    /// if explicitly recorded and falling back to `bank_quantities` without double-counting.
+    pub fn consumable_quantity(&self, item_id: &str) -> u64 {
+        self.consumable_quantities
+            .get(item_id)
+            .or_else(|| self.bank_quantities.get(item_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn set_consumable_quantity(&mut self, item_id: impl Into<String>, quantity: u64) {
+        let key = item_id.into();
+        if quantity == 0 {
+            self.consumable_quantities.remove(&key);
+        } else {
+            self.consumable_quantities.insert(key, quantity);
+        }
+    }
+
+    pub fn currency(&self, currency_id: &str) -> i64 {
+        self.currencies.get(currency_id).copied().unwrap_or(0)
+    }
+
+    pub fn set_currency(&mut self, currency_id: impl Into<String>, quantity: i64) {
+        self.currencies.insert(currency_id.into(), quantity);
+    }
+}
+
+/// How a finite consumable behaves when its entered stock reaches 0 during simulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DepletionMode {
+    /// Runs buffed/active until stock hits 0, then drops optional buff or halts required action.
+    #[default]
+    Deplete,
+    /// Dynamically attaches consumable replenishment as a child supply-chain node.
+    SelfSustain,
+    /// Ignores stock cap to preview steady-state buffed rates (still deducts GP cost).
+    Infinite,
+}
+
+/// Configuration for a single active consumable slot (potion, food, bait, ammo, trap, utility).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumableSlotConfig {
+    pub item_id: String,
+    #[serde(default)]
+    pub depletion_mode: DepletionMode,
+    /// Optional per-loadout quantity override; when `None`, draws from `PlayerProfile.owned_pool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_override: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl ConsumableSlotConfig {
+    pub fn new(item_id: impl Into<String>, depletion_mode: DepletionMode) -> Self {
+        Self {
+            item_id: item_id.into(),
+            depletion_mode,
+            quantity_override: None,
+            enabled: true,
+        }
+    }
+}
+
+/// Configured equipment, toolbelt, combat, and consumable loadout for a skill (or enemy override).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillLoadout {
+    /// EquipmentSlot ID -> Item ID (respecting 12 live EquipmentSlots & 42 Set Bonuses).
+    #[serde(default)]
+    pub equipment: BTreeMap<String, String>,
+    /// ToolbeltSlot ID -> Item ID (skill tools, potions, and utility slots).
+    #[serde(default)]
+    pub toolbelt: BTreeMap<String, String>,
+    /// Active food slot (shared across Combat, Thieving fail damage, and Agility obstacle/trap damage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub food: Option<ConsumableSlotConfig>,
+    /// Active potion slot config with depletion mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub potion: Option<ConsumableSlotConfig>,
+    /// Active fishing bait or hunting bait consumable config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bait: Option<ConsumableSlotConfig>,
+    /// Active hunting trap consumable config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trap: Option<ConsumableSlotConfig>,
+    /// Active ranged ammo consumable config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ammo: Option<ConsumableSlotConfig>,
+    /// Additional consumable slots keyed by slot/toolbelt/purpose ID (e.g. toolbelt charges).
+    #[serde(default)]
+    pub extra_consumables: BTreeMap<String, ConsumableSlotConfig>,
+    /// Selected combat attack stance ID (e.g. `MelvorBase:Stab`, `MelvorBase:Slash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_stance: Option<String>,
+    /// Selected magic attack spell ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_spell: Option<String>,
+    /// Selected magic imbuement ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_imbuement: Option<String>,
+    /// Active prayers keyed by PrayerSlot ID -> Prayer ID.
+    #[serde(default)]
+    pub prayers: BTreeMap<String, String>,
+    /// Depletion mode for Magic spell & imbuement runes.
+    #[serde(default)]
+    pub rune_depletion_mode: DepletionMode,
+    /// Depletion mode for Prayer points.
+    #[serde(default)]
+    pub prayer_depletion_mode: DepletionMode,
+    /// Whether Hunting trapless mode is enabled for this loadout.
+    #[serde(default)]
+    pub trapless_enabled: bool,
+}
+
+/// Per-Slayer-Master task rules (blocked enemies, skipped/rerolled enemies, auto-extend, auto-slayer).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlayerMasterConfig {
+    /// Enemy IDs placed in unlocked Slayer block slots (excluded from task pool).
+    #[serde(default)]
+    pub blocked_enemies: BTreeSet<String>,
+    /// Enemy IDs rerolled/skipped when assigned (incurs master reroll cost).
+    #[serde(default)]
+    pub skipped_enemies: BTreeSet<String>,
+    /// Enemy IDs extended once when assigned (incurs extension cost).
+    #[serde(default)]
+    pub extended_enemies: BTreeSet<String>,
+    #[serde(default)]
+    pub auto_slayer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_task_enemy: Option<String>,
+    #[serde(default)]
+    pub current_task_length: u32,
+    #[serde(default)]
+    pub current_task_progress: u32,
+}
+
+/// Player's Slayer Master preferences, block/skip/extend rules, and per-enemy combat overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlayerPreferences {
+    /// SlayerMaster ID -> block/skip/extend/auto-slayer config.
+    #[serde(default)]
+    pub masters: BTreeMap<String, SlayerMasterConfig>,
+    /// Global fallback enemy IDs to skip across all masters.
+    #[serde(default)]
+    pub global_skip_enemies: BTreeSet<String>,
+    /// Optional per-enemy Combat loadout overrides (Enemy ID -> SkillLoadout).
+    #[serde(default)]
+    pub enemy_loadouts: BTreeMap<String, SkillLoadout>,
+}
+
+/// Configured/imported state of a single Farming plot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarmingPlotAssignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    /// Whether the plot is grown/providing its `BonusesWhenGrown`.
+    #[serde(default)]
+    pub providing_bonuses: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compost_item_id: Option<String>,
+    #[serde(default)]
+    pub auto_plant: bool,
+    #[serde(default)]
+    pub auto_harvest: bool,
+    #[serde(default)]
+    pub auto_compost: bool,
+    #[serde(default)]
+    pub auto_water: bool,
+}
+
+/// Player's Farming unlocks, planted global-buff plots, automation flags, and check-in lag settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FarmingProfileState {
+    #[serde(default)]
+    pub unlocked_plots: BTreeSet<String>,
+    #[serde(default)]
+    pub plot_assignments: BTreeMap<String, FarmingPlotAssignment>,
+    /// Extra harvest/replant check-in lag in hours for non-automated plots in Continuous mode.
+    #[serde(default)]
+    pub manual_checkin_lag_hours: f64,
+    /// Whether dedicating plots to a supply chain displaces planted global-buff crops.
+    #[serde(default)]
+    pub displace_global_buffs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_compost_item: Option<String>,
+    #[serde(default = "default_true")]
+    pub default_water_plots: bool,
+}
+
+impl Default for FarmingProfileState {
+    fn default() -> Self {
+        Self {
+            unlocked_plots: BTreeSet::new(),
+            plot_assignments: BTreeMap::new(),
+            manual_checkin_lag_hours: 0.0,
+            displace_global_buffs: false,
+            default_compost_item: None,
+            default_water_plots: true,
+        }
+    }
+}
+
+/// Animal count & variant housed in a Ranching enclosure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RanchingAnimalSlot {
+    pub animal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+}
+
+/// Constructed enclosure, purchased upgrades, and active animals on a Ranching land.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RanchingEnclosureAssignment {
+    pub enclosure_id: String,
+    #[serde(default)]
+    pub active_upgrades: BTreeSet<String>,
+    #[serde(default)]
+    pub animals: Vec<RanchingAnimalSlot>,
+    #[serde(default)]
+    pub auto_buy_animals: BTreeSet<String>,
+}
+
+/// Player's Ranching lands, enclosures, upgrades, active animal variants, and displacement settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RanchingProfileState {
+    #[serde(default)]
+    pub unlocked_lands: BTreeSet<String>,
+    #[serde(default)]
+    pub enclosures: BTreeMap<String, RanchingEnclosureAssignment>,
+    #[serde(default)]
+    pub discovered_variants: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub blacklisted_treats: BTreeSet<String>,
+    /// Extra check-in lag in hours for non-automated enclosures in Continuous mode.
+    #[serde(default)]
+    pub manual_checkin_lag_hours: f64,
+    /// Whether dedicating enclosures to a supply chain displaces active global-buff variants.
+    #[serde(default)]
+    pub displace_global_buffs: bool,
+}
+
+/// Player check-in & AFK session schedule.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum AfkSchedule {
+    /// Instant task switching the moment a step finishes.
+    #[default]
+    Continuous,
+    /// Single repeating AFK window in hours (e.g. `24.0` = 1x/day).
+    SingleWindow {
+        hours: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offline_cap_hours: Option<f64>,
+    },
+    /// Multi-block repeating check-in pattern in hours (e.g. `vec![6.0, 6.0, 12.0]`).
+    Repeating(Vec<f64>),
+}
+
+impl AfkSchedule {
+    pub fn is_continuous(&self) -> bool {
+        matches!(self, Self::Continuous)
+    }
+
+    pub fn block_hours(&self) -> Vec<f64> {
+        match self {
+            Self::Continuous => Vec::new(),
+            Self::SingleWindow { hours, .. } => vec![*hours],
+            Self::Repeating(blocks) => blocks.clone(),
+        }
+    }
+
+    pub fn cycle_hours(&self) -> f64 {
+        self.block_hours().into_iter().sum()
+    }
+
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        match self {
+            Self::Continuous => Ok(()),
+            Self::SingleWindow {
+                hours,
+                offline_cap_hours,
+            } => {
+                if !hours.is_finite() || *hours <= 0.0 {
+                    return Err(ProfileError::InvalidSchedule(format!(
+                        "single AFK window hours must be positive and finite, got {hours}"
+                    )));
+                }
+                if let Some(cap) = offline_cap_hours
+                    && (!cap.is_finite() || *cap <= 0.0)
+                {
+                    return Err(ProfileError::InvalidSchedule(format!(
+                        "offline cap hours must be positive and finite, got {cap}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Repeating(blocks) => {
+                if blocks.is_empty() {
+                    return Err(ProfileError::InvalidSchedule(
+                        "repeating AFK schedule must contain at least one block".to_string(),
+                    ));
+                }
+                for (i, &h) in blocks.iter().enumerate() {
+                    if !h.is_finite() || h <= 0.0 {
+                        return Err(ProfileError::InvalidSchedule(format!(
+                            "AFK schedule block {i} must be positive and finite, got {h}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Environment Time-of-Day & Weather simulation mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeWeatherConfig {
+    /// Weight conditional modifiers across the full 24h Day/Sunset/Night and Clear/Rain cycle.
+    #[default]
+    AverageFullCycle,
+    /// Pin simulation to a specific `DaySegment` and/or `WeatherType` ID.
+    Pinned {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        day_segment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weather_type: Option<String>,
+    },
+}
+
+/// Complete player progression, unlocks, owned-item pool, per-skill loadouts, and schedule profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerProfile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub gamemode: String,
+    #[serde(default)]
+    pub updated_at_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_save_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_save_version: Option<i32>,
+
     /// Skill entity ID (e.g. `"MelvorBase:Woodcutting"`) -> level & XP.
     #[serde(default)]
     pub skills: HashMap<String, SkillProgress>,
@@ -88,10 +537,10 @@ pub struct PlayerProfile {
     /// Unlocked Pet IDs.
     #[serde(default)]
     pub owned_pets: BTreeSet<String>,
-    /// Currently equipped combat items (item ID -> quantity).
+    /// Currently equipped combat items (item ID -> quantity; kept synced with Combat loadout).
     #[serde(default)]
     pub equipped_items: HashMap<String, u32>,
-    /// Currently equipped toolbelt items (item ID -> quantity).
+    /// Flat toolbelt items fallback (item ID -> quantity; used when no per-skill loadouts are set).
     #[serde(default)]
     pub equipped_toolbelt_items: HashMap<String, u32>,
     /// Discovered/owned item IDs (satisfies `BankItemFound >= 1` when no finer stat is set).
@@ -127,16 +576,21 @@ pub struct PlayerProfile {
     /// Agility obstacle IDs with created shortcuts.
     #[serde(default)]
     pub agility_shortcuts: BTreeSet<String>,
+    /// Optional active Agility course & path IDs (imported from `.sav` or configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agility_course: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agility_path: Option<String>,
     /// Per-constellation Astrology state.
     #[serde(default)]
     pub astrology_constellations: HashMap<String, AstrologyConstellationState>,
-    /// Unlocked Farming plot IDs.
+    /// Unlocked Farming plot IDs (mirrored with `farming.unlocked_plots`).
     #[serde(default)]
     pub unlocked_farming_plots: BTreeSet<String>,
-    /// Unlocked Ranching land IDs.
+    /// Unlocked Ranching land IDs (mirrored with `ranching.unlocked_lands`).
     #[serde(default)]
     pub unlocked_ranching_lands: BTreeSet<String>,
-    /// Ranching land ID -> constructed enclosure ID.
+    /// Ranching land ID -> constructed enclosure ID (mirrored with `ranching.enclosures`).
     #[serde(default)]
     pub unlocked_ranching_enclosures: HashMap<String, String>,
     /// Unlocked Thieving distraction IDs.
@@ -151,12 +605,98 @@ pub struct PlayerProfile {
     /// Whether this profile is restricted to demo mode (`DemoLocked` requirements).
     #[serde(default)]
     pub is_demo: bool,
+
+    // ==================== Task 3 Extended Profile Subsystems ====================
+    /// Owned gear, exact bank/consumable quantities, and currency balances.
+    #[serde(default)]
+    pub owned_pool: OwnedPool,
+    /// Per-skill configured loadouts keyed by skill entity ID (e.g. `"MelvorBase:Woodcutting"`, `"MelvorBase:Combat"`).
+    #[serde(default)]
+    pub skill_loadouts: BTreeMap<String, SkillLoadout>,
+    /// Slayer Master block/skip/extend rules and per-enemy loadout overrides.
+    #[serde(default)]
+    pub slayer_preferences: SlayerPreferences,
+    /// Farming plots, planted global-buff assignments, automation flags, and check-in lag.
+    #[serde(default)]
+    pub farming: FarmingProfileState,
+    /// Ranching lands, enclosures, upgrades, active variants, and check-in lag.
+    #[serde(default)]
+    pub ranching: RanchingProfileState,
+    /// Player AFK check-in schedule (`Continuous`, `SingleWindow`, or `Repeating(vec![...])`).
+    #[serde(default)]
+    pub afk_schedule: AfkSchedule,
+    /// Optional offline progress cap in hours enforced across AFK blocks (e.g. `Some(24.0)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_cap_hours: Option<f64>,
+    /// Environment Time-of-Day & Weather simulation mode.
+    #[serde(default)]
+    pub time_weather: TimeWeatherConfig,
+}
+
+impl Default for PlayerProfile {
+    fn default() -> Self {
+        Self {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            id: String::new(),
+            name: String::new(),
+            gamemode: String::new(),
+            updated_at_epoch_ms: 0,
+            source_save_path: None,
+            source_save_version: None,
+            skills: HashMap::new(),
+            shop_purchases: HashMap::new(),
+            completed_quests: BTreeSet::new(),
+            active_quest_steps: HashMap::new(),
+            mastery_guild_ranks: HashMap::new(),
+            mastery_guild_bonuses: BTreeSet::new(),
+            owned_pets: BTreeSet::new(),
+            equipped_items: HashMap::new(),
+            equipped_toolbelt_items: HashMap::new(),
+            discovered_items: BTreeSet::new(),
+            item_statistics: HashMap::new(),
+            enemy_statistics: HashMap::new(),
+            dungeon_statistics: HashMap::new(),
+            slayer_master_statistics: HashMap::new(),
+            agility_course_statistics: HashMap::new(),
+            astrology_event_statistics: HashMap::new(),
+            hunting_animal_statistics: HashMap::new(),
+            hunting_species_statistics: HashMap::new(),
+            farming_recipe_statistics: HashMap::new(),
+            currency_statistics: HashMap::new(),
+            hunting_journal: HashMap::new(),
+            agility_techniques: HashMap::new(),
+            agility_shortcuts: BTreeSet::new(),
+            active_agility_course: None,
+            active_agility_path: None,
+            astrology_constellations: HashMap::new(),
+            unlocked_farming_plots: BTreeSet::new(),
+            unlocked_ranching_lands: BTreeSet::new(),
+            unlocked_ranching_enclosures: HashMap::new(),
+            thieving_distractions: BTreeSet::new(),
+            thieving_heist_bonuses: BTreeSet::new(),
+            preferred_sources: HashMap::new(),
+            is_demo: false,
+            owned_pool: OwnedPool::default(),
+            skill_loadouts: BTreeMap::new(),
+            slayer_preferences: SlayerPreferences::default(),
+            farming: FarmingProfileState::default(),
+            ranching: RanchingProfileState::default(),
+            afk_schedule: AfkSchedule::default(),
+            offline_cap_hours: None,
+            time_weather: TimeWeatherConfig::default(),
+        }
+    }
 }
 
 impl PlayerProfile {
     /// Returns the player's level for `skill_id`, defaulting to `1` for uninitialized skills.
     pub fn skill_level(&self, skill_id: &str) -> u32 {
         self.skills.get(skill_id).map_or(1, |s| s.level)
+    }
+
+    /// Returns the sum of all recorded skill levels.
+    pub fn total_level(&self) -> u32 {
+        self.skills.values().map(|s| s.level).sum()
     }
 
     pub fn set_skill_level(&mut self, skill_id: impl Into<String>, level: u32) {
@@ -232,6 +772,176 @@ impl PlayerProfile {
             .entry(technique_id.into())
             .or_default();
         entry.level = level;
+    }
+
+    /// Returns the configured [`SkillLoadout`] for `skill_id`, or an empty default loadout.
+    pub fn loadout_for_skill(&self, skill_id: &str) -> SkillLoadout {
+        self.skill_loadouts
+            .get(skill_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the per-enemy Combat loadout override if set, falling back to `MelvorBase:Combat`.
+    pub fn loadout_for_enemy(&self, enemy_id: &str) -> SkillLoadout {
+        self.slayer_preferences
+            .enemy_loadouts
+            .get(enemy_id)
+            .cloned()
+            .unwrap_or_else(|| self.loadout_for_skill("MelvorBase:Combat"))
+    }
+
+    /// Returns the equipped quantity of `item_id` in combat equipment slots, combining
+    /// `skill_loadouts["MelvorBase:Combat"].equipment` and the legacy `equipped_items` map.
+    pub fn equipped_item_quantity(&self, item_id: &str) -> u32 {
+        let flat = self.equipped_items.get(item_id).copied().unwrap_or(0);
+        let loadout_qty = self
+            .skill_loadouts
+            .get("MelvorBase:Combat")
+            .map_or(0, |loadout| {
+                let slots_equipped = loadout
+                    .equipment
+                    .values()
+                    .filter(|id| id.as_str() == item_id)
+                    .count() as u32;
+                if slots_equipped == 0 {
+                    0
+                } else {
+                    let ammo_override = loadout
+                        .ammo
+                        .as_ref()
+                        .filter(|c| c.enabled && c.item_id == item_id)
+                        .and_then(|c| c.quantity_override)
+                        .and_then(|q| u32::try_from(q).ok())
+                        .unwrap_or(0);
+                    let pool_qty = u32::try_from(self.owned_pool.consumable_quantity(item_id))
+                        .unwrap_or(u32::MAX);
+                    slots_equipped.max(ammo_override).max(pool_qty)
+                }
+            });
+        flat.max(loadout_qty)
+    }
+
+    /// Returns the equipped quantity of `item_id` on `skill_id`'s toolbelt.
+    ///
+    /// When per-skill toolbelt loadouts exist in `skill_loadouts`, evaluates strictly within
+    /// `skill_loadouts[skill_id]` so items equipped on one skill's toolbelt do not satisfy
+    /// another skill's `ToolbeltItemEquipped` requirement. Falls back to the flat
+    /// `equipped_toolbelt_items` map when no per-skill toolbelt loadouts are configured.
+    pub fn toolbelt_equipped_quantity(&self, skill_id: &str, item_id: &str) -> u32 {
+        let has_skill_toolbelts = self
+            .skill_loadouts
+            .values()
+            .any(|l| !l.toolbelt.is_empty() || l.potion.is_some());
+
+        if !has_skill_toolbelts {
+            return self
+                .equipped_toolbelt_items
+                .get(item_id)
+                .copied()
+                .unwrap_or(0);
+        }
+
+        let Some(loadout) = self.skill_loadouts.get(skill_id) else {
+            return 0;
+        };
+
+        let mut slots_equipped = loadout
+            .toolbelt
+            .values()
+            .filter(|id| id.as_str() == item_id)
+            .count() as u32;
+
+        if slots_equipped == 0
+            && loadout
+                .potion
+                .as_ref()
+                .is_some_and(|p| p.enabled && p.item_id == item_id)
+        {
+            slots_equipped = 1;
+        }
+
+        if slots_equipped == 0 {
+            return 0;
+        }
+
+        let override_qty = loadout
+            .potion
+            .as_ref()
+            .filter(|p| p.enabled && p.item_id == item_id)
+            .and_then(|p| p.quantity_override)
+            .or_else(|| {
+                loadout
+                    .extra_consumables
+                    .values()
+                    .find(|c| c.enabled && c.item_id == item_id)
+                    .and_then(|c| c.quantity_override)
+            })
+            .map(|q| u32::try_from(q).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+
+        let pool_qty =
+            u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
+        let flat_qty = self
+            .equipped_toolbelt_items
+            .get(item_id)
+            .copied()
+            .unwrap_or(0);
+
+        slots_equipped.max(override_qty).max(pool_qty).max(flat_qty)
+    }
+
+    pub fn is_farming_plot_unlocked(&self, plot_id: &str) -> bool {
+        self.farming.unlocked_plots.contains(plot_id)
+            || self.unlocked_farming_plots.contains(plot_id)
+    }
+
+    pub fn is_ranching_land_unlocked(&self, land_id: &str) -> bool {
+        self.ranching.unlocked_lands.contains(land_id)
+            || self.unlocked_ranching_lands.contains(land_id)
+    }
+
+    /// Synchronizes mirrored unlock fields (`unlocked_farming_plots`, `unlocked_ranching_lands`,
+    /// `unlocked_ranching_enclosures`) with `farming` and `ranching` states.
+    pub fn sync_unlock_mirrors(&mut self) {
+        for plot_id in &self.unlocked_farming_plots {
+            self.farming.unlocked_plots.insert(plot_id.clone());
+        }
+        for plot_id in &self.farming.unlocked_plots {
+            self.unlocked_farming_plots.insert(plot_id.clone());
+        }
+
+        for land_id in &self.unlocked_ranching_lands {
+            self.ranching.unlocked_lands.insert(land_id.clone());
+        }
+        for land_id in &self.ranching.unlocked_lands {
+            self.unlocked_ranching_lands.insert(land_id.clone());
+        }
+
+        for (land_id, enc) in &self.ranching.enclosures {
+            self.unlocked_ranching_enclosures
+                .insert(land_id.clone(), enc.enclosure_id.clone());
+        }
+        for (land_id, enc_id) in &self.unlocked_ranching_enclosures {
+            self.ranching
+                .enclosures
+                .entry(land_id.clone())
+                .or_insert_with(|| RanchingEnclosureAssignment {
+                    enclosure_id: enc_id.clone(),
+                    ..RanchingEnclosureAssignment::default()
+                });
+        }
+    }
+
+    pub fn summary(&self) -> ProfileSummary {
+        ProfileSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            schema_version: self.schema_version,
+            total_level: self.total_level(),
+            is_demo: self.is_demo,
+            updated_at_epoch_ms: self.updated_at_epoch_ms,
+        }
     }
 
     pub fn item_statistic(&self, stat_id: &str, item_id: &str) -> f64 {
@@ -332,5 +1042,152 @@ impl PlayerProfile {
             .and_then(|m| m.get(currency_id))
             .copied()
             .unwrap_or(0.0)
+    }
+}
+
+// ==================== Atomic Cross-Platform JSON Persistence ====================
+
+/// Returns the default platform profile directory (`<data_dir>/melvor-idle-2-calc/profiles`).
+pub fn default_profiles_dir() -> Result<PathBuf, ProfileError> {
+    let base = dirs::data_dir().ok_or(ProfileError::NoDataDir)?;
+    Ok(base.join("melvor-idle-2-calc").join("profiles"))
+}
+
+/// Validates that a profile ID is a safe single-segment filename stem (no path traversal).
+pub fn validate_profile_id(profile_id: &str) -> Result<(), ProfileError> {
+    if profile_id.is_empty() || profile_id.len() > 128 {
+        return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
+    }
+    let mut chars = profile_id.chars();
+    let Some(first) = chars.next() else {
+        return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
+    };
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
+    }
+    Ok(())
+}
+
+fn profile_path(dir: &Path, profile_id: &str) -> Result<PathBuf, ProfileError> {
+    validate_profile_id(profile_id)?;
+    Ok(dir.join(format!("{profile_id}.json")))
+}
+
+/// Lists all saved profiles in `dir`, sorted deterministically by display name then ID.
+///
+/// Returns an empty vector if `dir` does not exist yet.
+pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut summaries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if validate_profile_id(stem).is_err() {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        let mut profile: PlayerProfile = serde_json::from_slice(&bytes)?;
+        if profile.id.is_empty() {
+            profile.id = stem.to_string();
+        }
+        summaries.push(profile.summary());
+    }
+
+    summaries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(summaries)
+}
+
+/// Loads a saved [`PlayerProfile`] by ID from `dir`.
+pub fn load_profile(dir: &Path, profile_id: &str) -> Result<PlayerProfile, ProfileError> {
+    let path = profile_path(dir, profile_id)?;
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProfileError::NotFound(profile_id.to_string()));
+        }
+        Err(e) => return Err(ProfileError::Io(e)),
+    };
+    let mut profile: PlayerProfile = serde_json::from_slice(&bytes)?;
+    if profile.id.is_empty() {
+        profile.id = profile_id.to_string();
+    }
+    Ok(profile)
+}
+
+/// Atomically writes `profile` as pretty-printed JSON into `dir/<profile.id>.json`
+/// using a same-directory temporary file, `sync_all`, and atomic rename/replace.
+pub fn save_profile_atomic(dir: &Path, profile: &PlayerProfile) -> Result<PathBuf, ProfileError> {
+    let target = profile_path(dir, &profile.id)?;
+    profile.afk_schedule.validate()?;
+    fs::create_dir_all(dir)?;
+
+    let payload = serde_json::to_vec_pretty(profile)?;
+    let mut tmp = TempFileBuilder::new()
+        .prefix(".mi2-profile-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(&payload)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+
+    tmp.persist(&target)
+        .map_err(|e| ProfileError::Io(e.error))?;
+    Ok(target)
+}
+
+/// Clones an existing profile `source_id` into a new profile `new_id` with `new_name`
+/// and saves it atomically in `dir`.
+pub fn clone_profile(
+    dir: &Path,
+    source_id: &str,
+    new_id: &str,
+    new_name: impl Into<String>,
+) -> Result<PlayerProfile, ProfileError> {
+    validate_profile_id(source_id)?;
+    let new_target = profile_path(dir, new_id)?;
+    if new_target.exists() {
+        return Err(ProfileError::AlreadyExists(new_id.to_string()));
+    }
+
+    let mut cloned = load_profile(dir, source_id)?;
+    cloned.id = new_id.to_string();
+    cloned.name = new_name.into();
+    cloned.updated_at_epoch_ms = now_epoch_ms();
+    save_profile_atomic(dir, &cloned)?;
+    Ok(cloned)
+}
+
+/// Deletes a saved profile JSON file from `dir`.
+pub fn delete_profile(dir: &Path, profile_id: &str) -> Result<(), ProfileError> {
+    let path = profile_path(dir, profile_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ProfileError::NotFound(profile_id.to_string()))
+        }
+        Err(e) => Err(ProfileError::Io(e)),
     }
 }

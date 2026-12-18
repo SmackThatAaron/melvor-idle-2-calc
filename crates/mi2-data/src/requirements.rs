@@ -742,7 +742,7 @@ fn eval_single(
             }
         }
         RequirementKind::EquipmentItemEquipped { item_id, quantity } => {
-            let cur = profile.equipped_items.get(item_id).copied().unwrap_or(0);
+            let cur = profile.equipped_item_quantity(item_id);
             if cur >= *quantity {
                 None
             } else {
@@ -760,11 +760,7 @@ fn eval_single(
             item_id,
             quantity,
         } => {
-            let cur = profile
-                .equipped_toolbelt_items
-                .get(item_id)
-                .copied()
-                .unwrap_or(0);
+            let cur = profile.toolbelt_equipped_quantity(skill_id, item_id);
             if cur >= *quantity {
                 None
             } else {

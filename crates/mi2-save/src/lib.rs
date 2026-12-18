@@ -1,0 +1,978 @@
+pub mod decoder;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mi2_data::GameCatalog;
+use mi2_data::profile::{
+    AgilityTechniqueProgress, AstrologyConstellationState, ConsumableSlotConfig, DepletionMode,
+    FarmingPlotAssignment, HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot,
+    RanchingEnclosureAssignment, SkillLoadout, SlayerMasterConfig,
+};
+use mi2_data::raw::RawTypedData;
+use mi2_data::requirements::{evaluate_requirements, parse_requirements};
+use serde::{Deserialize, Serialize};
+
+pub use crate::decoder::{
+    MAX_SUPPORTED_SAVE_VERSION, MIN_SUPPORTED_SAVE_VERSION, SaveError, SaveHeaderPreview,
+    decode_save_bytes, decode_save_header,
+};
+
+/// Result of importing a local Melvor Idle 2 `.sav` file into a [`PlayerProfile`].
+#[derive(Debug, Clone)]
+pub struct SaveImportResult {
+    pub profile: PlayerProfile,
+    pub warnings: Vec<String>,
+}
+
+/// Metadata for a locally discovered Melvor Idle 2 `.sav` (or fallback `.bak`) file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredSave {
+    pub path: PathBuf,
+    pub steam_id: String,
+    pub file_name: String,
+    pub is_backup: bool,
+    pub modified_epoch_ms: Option<u64>,
+    pub header: Option<SaveHeaderPreview>,
+}
+
+/// Discovers local Melvor Idle 2 `.sav` files strictly read-only across platform locations:
+/// - Linux: `~/.local/share/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav`
+/// - Windows: `%APPDATA%\Games By Malcs\Melvor Idle 2\steam\<steamId>\saves\*.sav`
+pub fn discover_local_saves() -> Vec<DiscoveredSave> {
+    let mut roots = Vec::new();
+    if let Some(local_data) = dirs::data_local_dir() {
+        roots.push(local_data);
+    }
+    if let Some(roaming_data) = dirs::data_dir()
+        && !roots.contains(&roaming_data)
+    {
+        roots.push(roaming_data);
+    }
+    discover_local_saves_in_roots(&roots)
+}
+
+/// Discovers `.sav` (and orphan `.bak` fallback) files under one or more candidate platform
+/// data roots (`~/.local/share`, `%APPDATA%`, or direct `Melvor Idle 2` directories).
+///
+/// Strictly read-only: never creates or mutates any directory or save file.
+pub fn discover_local_saves_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSave> {
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut discovered = Vec::new();
+
+    for root in roots {
+        let steam_dir = resolve_steam_saves_parent(root);
+        let Ok(steam_entries) = fs::read_dir(&steam_dir) else {
+            continue;
+        };
+
+        for steam_entry in steam_entries.flatten() {
+            let steam_path = steam_entry.path();
+            if !steam_path.is_dir() {
+                continue;
+            }
+            let steam_id = steam_entry.file_name().to_string_lossy().to_string();
+            let saves_dir = steam_path.join("saves");
+            let Ok(save_entries) = fs::read_dir(&saves_dir) else {
+                continue;
+            };
+
+            let mut sav_stems: BTreeSet<String> = BTreeSet::new();
+            let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+
+            for entry in save_entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let is_sav = ext.eq_ignore_ascii_case("sav");
+                let is_bak = ext.eq_ignore_ascii_case("bak");
+                if !is_sav && !is_bak {
+                    continue;
+                }
+                let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+                else {
+                    continue;
+                };
+                if is_sav {
+                    sav_stems.insert(stem.clone());
+                }
+                candidates.push((path, stem, is_bak));
+            }
+
+            for (path, stem, is_backup) in candidates {
+                // Only surface `.bak` files when the corresponding primary `.sav` is absent.
+                if is_backup && sav_stems.contains(&stem) {
+                    continue;
+                }
+                if !seen_paths.insert(path.clone()) {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let modified_epoch_ms = fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let header = fs::read(&path)
+                    .ok()
+                    .and_then(|b| decode_save_header(&b).ok());
+
+                discovered.push(DiscoveredSave {
+                    path,
+                    steam_id: steam_id.clone(),
+                    file_name,
+                    is_backup,
+                    modified_epoch_ms,
+                    header,
+                });
+            }
+        }
+    }
+
+    // Sort primary `.sav` first, then newest modified timestamp first, then path.
+    discovered.sort_by(|a, b| {
+        a.is_backup
+            .cmp(&b.is_backup)
+            .then_with(|| b.modified_epoch_ms.cmp(&a.modified_epoch_ms))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    discovered
+}
+
+fn resolve_steam_saves_parent(root: &Path) -> PathBuf {
+    let nested = root
+        .join("Games By Malcs")
+        .join("Melvor Idle 2")
+        .join("steam");
+    if nested.is_dir() {
+        return nested;
+    }
+    let direct_steam = root.join("steam");
+    if direct_steam.is_dir() {
+        return direct_steam;
+    }
+    nested
+}
+
+/// Imports a local Melvor Idle 2 `.sav` file strictly read-only into a [`PlayerProfile`].
+pub fn import_save_file(path: &Path, catalog: &GameCatalog) -> Result<SaveImportResult, SaveError> {
+    let bytes = fs::read(path)?;
+    let mut result = import_save_bytes(&bytes, catalog)?;
+    result.profile.source_save_path = Some(path.to_string_lossy().to_string());
+    Ok(result)
+}
+
+/// Imports compressed `.sav` bytes into a [`PlayerProfile`] validated against `catalog`.
+pub fn import_save_bytes(
+    bytes: &[u8],
+    catalog: &GameCatalog,
+) -> Result<SaveImportResult, SaveError> {
+    let decoded = decode_save_bytes(bytes)?;
+    Ok(map_decoded_save_to_profile(decoded, catalog))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn sanitize_profile_id_from_uuid(uuid: &str, name: &str) -> String {
+    let candidate = format!("save_{uuid}");
+    let sanitized: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    if !sanitized.is_empty()
+        && sanitized
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return sanitized;
+    }
+    let fallback: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if fallback.is_empty() {
+        "imported_profile".to_string()
+    } else {
+        format!("save_{fallback}")
+    }
+}
+
+fn is_consumable_item(item_id: &str, catalog: &GameCatalog) -> bool {
+    let Some(item) = catalog.items.get(item_id) else {
+        return false;
+    };
+    if item.capabilities.food.is_some()
+        || item.capabilities.fishing_bait.is_some()
+        || item.capabilities.hunting_trap.is_some()
+        || item.capabilities.compost.is_some()
+        || item.capabilities.bury.is_some()
+    {
+        return true;
+    }
+    if let Some(eq) = &item.capabilities.equipment
+        && (eq.can_equip_quantity || eq.ammo_type.is_some() || !eq.consumes_on.is_empty())
+    {
+        return true;
+    }
+    if let Some(tb) = &item.capabilities.toolbelt
+        && (tb.can_equip_quantity || !tb.consumes_on.is_empty())
+    {
+        return true;
+    }
+    item.bank_tags.iter().any(|t| {
+        t.bank_tag.contains("Potion")
+            || t.bank_tag.contains("Rune")
+            || t.bank_tag.contains("Food")
+            || t.bank_tag.contains("Consumable")
+    })
+}
+
+fn is_potion_item(item_id: &str, slot_id: &str, catalog: &GameCatalog) -> bool {
+    if slot_id.contains("Potion") {
+        return true;
+    }
+    catalog
+        .herblore_recipes
+        .values()
+        .any(|r| r.products.iter().any(|p| p.item_id == item_id))
+}
+
+fn map_decoded_save_to_profile(
+    decoded: decoder::DecodedSave,
+    catalog: &GameCatalog,
+) -> SaveImportResult {
+    let validate = !catalog.skills.is_empty() || !catalog.items.is_empty();
+    let mut warnings = decoded.warnings;
+
+    let mut profile = PlayerProfile {
+        id: sanitize_profile_id_from_uuid(&decoded.header.uuid, &decoded.header.character_name),
+        name: if decoded.header.character_name.is_empty() {
+            "Imported Character".to_string()
+        } else {
+            decoded.header.character_name.clone()
+        },
+        gamemode: decoded.header.gamemode.clone(),
+        updated_at_epoch_ms: now_epoch_ms(),
+        source_save_version: Some(decoded.header.version),
+        is_demo: decoded.header.is_demo,
+        ..PlayerProfile::default()
+    };
+
+    // 1. Skills (XP -> Level via StandardExperienceTable.Default; cap 99 matches live ExperienceComponent)
+    let skill_level_cap = 99u32;
+    for (skill_id, xp) in &decoded.skill_xp {
+        if validate && !catalog.skills.contains_key(skill_id) {
+            warnings.push(format!("Ignored unknown skill `{skill_id}` from save"));
+            continue;
+        }
+        let level = decoder::standard_level_from_xp(*xp, skill_level_cap);
+        profile.set_skill_progress(skill_id.clone(), level, *xp);
+    }
+
+    // 2. Bank inventory & OwnedPool
+    for (item_id, qty) in &decoded.bank_quantities {
+        if *qty == 0 {
+            continue;
+        }
+        if validate && !catalog.items.contains_key(item_id) {
+            warnings.push(format!(
+                "Skipped bank item `{item_id}` (not present in live Tier-1 catalog)"
+            ));
+            continue;
+        }
+        profile.owned_pool.set_bank_quantity(item_id.clone(), *qty);
+        profile.owned_pool.mark_owned(item_id.clone());
+        profile.discovered_items.insert(item_id.clone());
+        if is_consumable_item(item_id, catalog) {
+            profile
+                .owned_pool
+                .set_consumable_quantity(item_id.clone(), *qty);
+        }
+    }
+
+    // 3. Currencies (Wallet)
+    for (currency_id, qty) in &decoded.currencies {
+        if validate && !catalog.currencies.contains_key(currency_id) {
+            warnings.push(format!(
+                "Ignored unknown currency `{currency_id}` from save"
+            ));
+            continue;
+        }
+        profile.owned_pool.set_currency(currency_id.clone(), *qty);
+    }
+    // Ensure GP & SlayerCoins fallback from header if wallet omitted them
+    if !profile.owned_pool.currencies.contains_key("MelvorBase:GP")
+        && (!validate || catalog.currencies.contains_key("MelvorBase:GP"))
+        && decoded.header.gp != 0
+    {
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:GP", decoded.header.gp);
+    }
+    if !profile
+        .owned_pool
+        .currencies
+        .contains_key("MelvorBase:SlayerCoins")
+        && (!validate || catalog.currencies.contains_key("MelvorBase:SlayerCoins"))
+        && decoded.header.slayer_coins != 0
+    {
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:SlayerCoins", decoded.header.slayer_coins);
+    }
+
+    // 4. Shop purchases
+    for (purchase_id, count) in &decoded.shop_purchases {
+        if validate && !catalog.shop_purchases.contains_key(purchase_id) {
+            warnings.push(format!(
+                "Skipped shop purchase `{purchase_id}` (not present in live Tier-1 catalog)"
+            ));
+            continue;
+        }
+        profile.set_shop_purchase(purchase_id.clone(), *count);
+    }
+
+    // 5. Quests
+    for quest_id in &decoded.completed_quests {
+        if validate && !catalog.quests.contains_key(quest_id) {
+            warnings.push(format!("Skipped unknown/unreleased quest `{quest_id}`"));
+            continue;
+        }
+        profile.complete_quest(quest_id.clone());
+    }
+    for (quest_id, step) in &decoded.active_quest_steps {
+        if validate && !catalog.quests.contains_key(quest_id) {
+            continue;
+        }
+        profile.active_quest_steps.insert(quest_id.clone(), *step);
+    }
+
+    // 6. Pets
+    for pet_id in &decoded.owned_pets {
+        if validate && !catalog.pets.contains_key(pet_id) {
+            warnings.push(format!("Skipped unknown/unreleased pet `{pet_id}`"));
+            continue;
+        }
+        profile.owned_pets.insert(pet_id.clone());
+    }
+
+    // 7. Combat Equipment + Loadouts + Food + Prayers + Magic Spells
+    {
+        let mut combat_loadout = SkillLoadout::default();
+        for (slot_id, eq) in &decoded.combat_equipment {
+            if validate && !catalog.equipment_slots.contains_key(slot_id) {
+                warnings.push(format!(
+                    "Skipped equipment slot `{slot_id}` (disabled or unknown)"
+                ));
+                continue;
+            }
+            if validate && !catalog.items.contains_key(&eq.item_id) {
+                warnings.push(format!(
+                    "Skipped equipped item `{}` (not in live catalog)",
+                    eq.item_id
+                ));
+                continue;
+            }
+            combat_loadout
+                .equipment
+                .insert(slot_id.clone(), eq.item_id.clone());
+            *profile
+                .equipped_items
+                .entry(eq.item_id.clone())
+                .or_insert(0) += eq.quantity;
+            profile.owned_pool.mark_owned(eq.item_id.clone());
+            profile.discovered_items.insert(eq.item_id.clone());
+
+            // Track equipped ammo / stackable consumables into consumable_quantities (bank + equipped)
+            let is_ammo = catalog
+                .items
+                .get(&eq.item_id)
+                .and_then(|i| i.capabilities.equipment.as_ref())
+                .is_some_and(|e| e.ammo_type.is_some() || e.can_equip_quantity);
+            if is_ammo {
+                let bank_qty = profile.owned_pool.bank_quantity(&eq.item_id);
+                profile
+                    .owned_pool
+                    .set_consumable_quantity(eq.item_id.clone(), bank_qty + u64::from(eq.quantity));
+                combat_loadout.ammo = Some(ConsumableSlotConfig::new(
+                    eq.item_id.clone(),
+                    DepletionMode::Deplete,
+                ));
+            }
+        }
+
+        for (slot_id, prayer_id) in &decoded.selected_prayers {
+            if validate
+                && (!catalog.prayer_slots.contains_key(slot_id)
+                    || !catalog.prayers.contains_key(prayer_id))
+            {
+                continue;
+            }
+            combat_loadout
+                .prayers
+                .insert(slot_id.clone(), prayer_id.clone());
+        }
+        if let Some(spell_id) = &decoded.selected_magic_spell
+            && (!validate || catalog.magic_spells.contains_key(spell_id))
+        {
+            combat_loadout.magic_spell = Some(spell_id.clone());
+        }
+        if let Some(imb_id) = &decoded.selected_magic_imbuement
+            && (!validate || catalog.imbuements.contains_key(imb_id))
+        {
+            combat_loadout.magic_imbuement = Some(imb_id.clone());
+        }
+
+        // Resolve active attack stance from equipped weapon's WeaponType
+        let equipped_weapon_type = combat_loadout.equipment.values().find_map(|item_id| {
+            catalog
+                .items
+                .get(item_id)
+                .and_then(|item| item.capabilities.weapon.as_ref())
+                .map(|w| w.weapon_type.as_str())
+        });
+        let resolved_stance = equipped_weapon_type
+            .and_then(|wt| decoded.selected_stances.get(wt))
+            .or_else(|| decoded.selected_stances.values().next());
+        if let Some(stance_id) = resolved_stance
+            && (!validate || catalog.attack_stances.contains_key(stance_id))
+        {
+            combat_loadout.attack_stance = Some(stance_id.clone());
+        }
+
+        if !combat_loadout.equipment.is_empty()
+            || !combat_loadout.prayers.is_empty()
+            || combat_loadout.magic_spell.is_some()
+            || combat_loadout.magic_imbuement.is_some()
+            || combat_loadout.attack_stance.is_some()
+        {
+            profile
+                .skill_loadouts
+                .insert("MelvorBase:Combat".to_string(), combat_loadout);
+        }
+    }
+
+    // 8. Per-Skill Toolbelts (including Combat Toolbelt)
+    for (entity_id, slots) in &decoded.toolbelts {
+        if validate && entity_id != "MelvorBase:Combat" && !catalog.skills.contains_key(entity_id) {
+            continue;
+        }
+        let mut valid_slots = BTreeMap::new();
+        let mut potion_cfg: Option<ConsumableSlotConfig> = None;
+        let mut extra_consumables: BTreeMap<String, ConsumableSlotConfig> = BTreeMap::new();
+
+        for (slot_id, eq) in slots {
+            if validate && !catalog.toolbelt_slots.contains_key(slot_id) {
+                warnings.push(format!("Skipped unknown toolbelt slot `{slot_id}`"));
+                continue;
+            }
+            if validate && !catalog.items.contains_key(&eq.item_id) {
+                warnings.push(format!(
+                    "Skipped toolbelt item `{}` (not in live catalog)",
+                    eq.item_id
+                ));
+                continue;
+            }
+            valid_slots.insert(slot_id.clone(), eq.item_id.clone());
+            *profile
+                .equipped_toolbelt_items
+                .entry(eq.item_id.clone())
+                .or_insert(0) += eq.quantity;
+            profile.owned_pool.mark_owned(eq.item_id.clone());
+            profile.discovered_items.insert(eq.item_id.clone());
+
+            let stackable_tb = catalog
+                .items
+                .get(&eq.item_id)
+                .and_then(|i| i.capabilities.toolbelt.as_ref())
+                .is_some_and(|tb| tb.can_equip_quantity || !tb.consumes_on.is_empty());
+            if stackable_tb {
+                let bank_qty = profile.owned_pool.bank_quantity(&eq.item_id);
+                profile
+                    .owned_pool
+                    .set_consumable_quantity(eq.item_id.clone(), bank_qty + u64::from(eq.quantity));
+                if is_potion_item(&eq.item_id, slot_id, catalog) {
+                    potion_cfg = Some(ConsumableSlotConfig::new(
+                        eq.item_id.clone(),
+                        DepletionMode::Deplete,
+                    ));
+                } else {
+                    extra_consumables.insert(
+                        slot_id.clone(),
+                        ConsumableSlotConfig::new(eq.item_id.clone(), DepletionMode::Deplete),
+                    );
+                }
+            }
+        }
+
+        if !valid_slots.is_empty() {
+            let loadout = profile.skill_loadouts.entry(entity_id.clone()).or_default();
+            loadout.toolbelt.extend(valid_slots);
+            if potion_cfg.is_some() {
+                loadout.potion = potion_cfg;
+            }
+            loadout.extra_consumables.extend(extra_consumables);
+        }
+    }
+
+    // 9. Selected Food (Combat, Agility, Thieving), Fishing Bait & Hunting Trap/Trapless
+    for (entity_id, food_item_id) in &decoded.selected_food {
+        if validate && !catalog.items.contains_key(food_item_id) {
+            continue;
+        }
+        let loadout = profile.skill_loadouts.entry(entity_id.clone()).or_default();
+        loadout.food = Some(ConsumableSlotConfig::new(
+            food_item_id.clone(),
+            DepletionMode::Deplete,
+        ));
+    }
+    if let Some(bait_id) = &decoded.selected_fishing_bait
+        && (!validate || catalog.items.contains_key(bait_id))
+    {
+        let loadout = profile
+            .skill_loadouts
+            .entry("MelvorBase:Fishing".to_string())
+            .or_default();
+        loadout.bait = Some(ConsumableSlotConfig::new(
+            bait_id.clone(),
+            DepletionMode::Deplete,
+        ));
+    }
+    if let Some(sel_animal) = &decoded.hunting_selected_animal
+        && let Some(cfg) = decoded.hunting_animal_configs.get(sel_animal)
+    {
+        let loadout = profile
+            .skill_loadouts
+            .entry("MelvorBase:Hunting".to_string())
+            .or_default();
+        loadout.trapless_enabled = cfg.trapless_enabled;
+        if let Some(trap_id) = &cfg.selected_trap
+            && (!validate || catalog.items.contains_key(trap_id))
+        {
+            loadout.trap = Some(ConsumableSlotConfig::new(
+                trap_id.clone(),
+                DepletionMode::Deplete,
+            ));
+        }
+        if cfg.use_bait
+            && let Some(pref_bait) = catalog
+                .hunting_animals
+                .get(sel_animal)
+                .and_then(|a| a.preferred_bait.as_ref())
+        {
+            loadout.bait = Some(ConsumableSlotConfig::new(
+                pref_bait.clone(),
+                DepletionMode::Deplete,
+            ));
+        }
+    }
+
+    // 10. Hunting Journal
+    for (animal_id, entry) in &decoded.hunting_journal {
+        if validate && !catalog.hunting_animals.contains_key(animal_id) {
+            warnings.push(format!("Skipped unknown hunting animal `{animal_id}`"));
+            continue;
+        }
+        let cap = catalog
+            .hunting_animals
+            .get(animal_id)
+            .map_or(25, |a| if a.log_to_journal { 25 } else { 1 });
+        let journal_level = decoder::hunting_journal_level_from_xp(entry.xp, cap);
+        profile.hunting_journal.insert(
+            animal_id.clone(),
+            HuntingAnimalProgress {
+                discovered: entry.discovered,
+                journal_level,
+                journal_xp: entry.xp,
+            },
+        );
+    }
+
+    // 11. Agility Techniques & Shortcuts
+    for (tech_id, xp) in &decoded.agility_technique_xp {
+        if validate && !catalog.agility_techniques.contains_key(tech_id) {
+            warnings.push(format!("Skipped unknown agility technique `{tech_id}`"));
+            continue;
+        }
+        let cap = catalog
+            .agility_techniques
+            .get(tech_id)
+            .map_or(50, |t| t.level_cap);
+        let level = decoder::agility_technique_level_from_xp(*xp, cap);
+        profile
+            .agility_techniques
+            .insert(tech_id.clone(), AgilityTechniqueProgress { level, xp: *xp });
+    }
+    for obs_id in &decoded.agility_shortcuts {
+        if validate && !catalog.agility_obstacles.contains_key(obs_id) {
+            continue;
+        }
+        profile.agility_shortcuts.insert(obs_id.clone());
+    }
+    if let Some(course_id) = &decoded.active_agility_course
+        && (!validate || catalog.agility_courses.contains_key(course_id))
+    {
+        profile.active_agility_course = Some(course_id.clone());
+    }
+    if let Some(path_id) = &decoded.active_agility_path
+        && (!validate || catalog.agility_course_paths.contains_key(path_id))
+    {
+        profile.active_agility_path = Some(path_id.clone());
+    }
+
+    // 12. Astrology Constellations & Nodes
+    for (constellation_id, state) in &decoded.astrology_constellations {
+        if validate
+            && !catalog
+                .astrology_constellations
+                .contains_key(constellation_id)
+        {
+            warnings.push(format!(
+                "Skipped unknown astrology constellation `{constellation_id}`"
+            ));
+            continue;
+        }
+        let minor: BTreeSet<String> = state
+            .unlocked_minor_nodes
+            .iter()
+            .filter(|id| !validate || catalog.astrology_nodes.contains_key(*id))
+            .cloned()
+            .collect();
+        let major: BTreeSet<String> = state
+            .unlocked_major_nodes
+            .iter()
+            .filter(|id| !validate || catalog.astrology_nodes.contains_key(*id))
+            .cloned()
+            .collect();
+        profile.astrology_constellations.insert(
+            constellation_id.clone(),
+            AstrologyConstellationState {
+                knowledge: state.knowledge,
+                unlocked_minor_nodes: minor,
+                unlocked_major_nodes: major,
+            },
+        );
+    }
+
+    // 13. Slayer Masters & Blocked Enemies
+    for (master_id, m) in &decoded.slayer_masters {
+        if validate && !catalog.slayer_masters.contains_key(master_id) {
+            warnings.push(format!("Skipped unknown slayer master `{master_id}`"));
+            continue;
+        }
+        let blocked_enemies: BTreeSet<String> = m
+            .blocked_enemies
+            .iter()
+            .filter(|id| !validate || catalog.enemies.contains_key(*id))
+            .cloned()
+            .collect();
+        let current_task_enemy = m
+            .current_task_enemy
+            .as_ref()
+            .filter(|id| !validate || catalog.enemies.contains_key(*id))
+            .cloned();
+        profile.slayer_preferences.masters.insert(
+            master_id.clone(),
+            SlayerMasterConfig {
+                blocked_enemies,
+                skipped_enemies: BTreeSet::new(),
+                extended_enemies: BTreeSet::new(),
+                auto_slayer: m.auto_slayer,
+                current_task_enemy,
+                current_task_length: m.task_length,
+                current_task_progress: m.task_progress,
+            },
+        );
+    }
+
+    // 14. Farming Plots
+    for (plot_id, plot) in &decoded.farming_plots {
+        if !plot.unlocked {
+            continue;
+        }
+        if validate && !catalog.farming_plots.contains_key(plot_id) {
+            warnings.push(format!("Skipped unknown farming plot `{plot_id}`"));
+            continue;
+        }
+        profile.farming.unlocked_plots.insert(plot_id.clone());
+        let recipe_id = plot
+            .recipe_id
+            .as_ref()
+            .filter(|id| !validate || catalog.farming_recipes.contains_key(*id))
+            .cloned();
+        let compost_item_id = plot
+            .compost_item_id
+            .as_ref()
+            .filter(|id| !validate || catalog.items.contains_key(*id))
+            .cloned();
+        profile.farming.plot_assignments.insert(
+            plot_id.clone(),
+            FarmingPlotAssignment {
+                recipe_id,
+                providing_bonuses: plot.providing_bonuses,
+                compost_item_id,
+                auto_plant: plot.auto_plant,
+                auto_harvest: plot.auto_harvest,
+                auto_compost: plot.auto_compost,
+                auto_water: plot.auto_water,
+            },
+        );
+    }
+
+    // 15. Ranching Lands, Enclosures, Upgrades & Active Animals
+    for (land_id, land) in &decoded.ranching_lands {
+        if validate && !catalog.ranching_lands.contains_key(land_id) {
+            warnings.push(format!("Skipped unknown ranching land `{land_id}`"));
+            continue;
+        }
+        if land.purchased {
+            profile.ranching.unlocked_lands.insert(land_id.clone());
+        }
+        if let Some(enclosure_id) = &land.enclosure_id
+            && (!validate || catalog.ranching_enclosures.contains_key(enclosure_id))
+        {
+            let active_upgrades: BTreeSet<String> = land
+                .active_upgrades
+                .iter()
+                .filter(|id| !validate || catalog.ranching_enclosure_upgrades.contains_key(*id))
+                .cloned()
+                .collect();
+            let auto_buy_animals: BTreeSet<String> = land
+                .auto_buy_animals
+                .iter()
+                .filter(|id| !validate || catalog.ranching_animals.contains_key(*id))
+                .cloned()
+                .collect();
+            let mut grouped_animals: BTreeMap<(String, Option<String>), u32> = BTreeMap::new();
+            for animal in &land.animals {
+                if validate && !catalog.ranching_animals.contains_key(&animal.animal_id) {
+                    continue;
+                }
+                let variant_id = animal
+                    .variant_id
+                    .as_ref()
+                    .filter(|id| !validate || catalog.ranching_animal_variants.contains_key(*id))
+                    .cloned();
+                *grouped_animals
+                    .entry((animal.animal_id.clone(), variant_id))
+                    .or_insert(0) += 1;
+            }
+            let animals: Vec<RanchingAnimalSlot> = grouped_animals
+                .into_iter()
+                .map(|((animal_id, variant_id), count)| RanchingAnimalSlot {
+                    animal_id,
+                    variant_id,
+                    count,
+                })
+                .collect();
+
+            profile.ranching.enclosures.insert(
+                land_id.clone(),
+                RanchingEnclosureAssignment {
+                    enclosure_id: enclosure_id.clone(),
+                    active_upgrades,
+                    animals,
+                    auto_buy_animals,
+                },
+            );
+        }
+    }
+    for (variant_id, count) in &decoded.ranching_discovered_variants {
+        if validate && !catalog.ranching_animal_variants.contains_key(variant_id) {
+            continue;
+        }
+        profile
+            .ranching
+            .discovered_variants
+            .insert(variant_id.clone(), *count);
+    }
+    for item_id in &decoded.ranching_blacklisted_treats {
+        if validate && !catalog.items.contains_key(item_id) {
+            continue;
+        }
+        profile.ranching.blacklisted_treats.insert(item_id.clone());
+    }
+
+    profile.sync_unlock_mirrors();
+
+    // 16. Statistics Trackers & Discovered Items
+    profile.item_statistics = decoded.item_statistics;
+    profile.currency_statistics = decoded.currency_statistics;
+    profile.enemy_statistics = decoded.enemy_statistics;
+    profile.dungeon_statistics = decoded.dungeon_statistics;
+    profile.slayer_master_statistics = decoded.slayer_master_statistics;
+    profile.agility_course_statistics = decoded.agility_course_statistics;
+    profile.astrology_event_statistics = decoded.astrology_event_statistics;
+    profile.hunting_animal_statistics = decoded.hunting_animal_statistics;
+    profile.hunting_species_statistics = decoded.hunting_species_statistics;
+    profile.farming_recipe_statistics = decoded.farming_recipe_statistics;
+
+    if let Some(found_map) = profile.item_statistics.get("MelvorBase:BankItemFound") {
+        let discovered: Vec<String> = found_map
+            .iter()
+            .filter(|(_, val)| **val >= 1.0)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for item_id in discovered {
+            if !validate || catalog.items.contains_key(&item_id) {
+                profile.discovered_items.insert(item_id);
+            }
+        }
+    }
+
+    // 17. Derive Mastery Guild Ranks & Bonuses from saved task progress + catalog definitions
+    if validate {
+        derive_mastery_guild_unlocks(&decoded.mastery_guild_tasks, catalog, &mut profile);
+        derive_thieving_unlocks(catalog, &mut profile);
+    }
+
+    SaveImportResult { profile, warnings }
+}
+
+/// Evaluates `MasteryGuildComponent.OnSaveLoaded()` rank & bonus derivation from decoded tasks.
+fn derive_mastery_guild_unlocks(
+    saved_tasks: &BTreeMap<String, BTreeMap<String, decoder::DecodedMasteryTask>>,
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+) {
+    // Group catalog tasks by skill_id
+    let mut tasks_by_skill: HashMap<&str, Vec<&mi2_data::MasteryGuildTask>> = HashMap::new();
+    for task in catalog.mastery_guild_tasks.values() {
+        if let Some(skill_id) = task.skill_id.as_deref() {
+            tasks_by_skill.entry(skill_id).or_default().push(task);
+        }
+    }
+
+    // Group catalog ranks by skill_id
+    let mut ranks_by_skill: HashMap<&str, Vec<&mi2_data::MasteryGuildRank>> = HashMap::new();
+    for rank in catalog.mastery_guild_ranks.values() {
+        if let Some(skill_id) = rank.skill_id.as_deref() {
+            ranks_by_skill.entry(skill_id).or_default().push(rank);
+        }
+    }
+
+    for (skill_id, tasks) in &tasks_by_skill {
+        let saved_for_skill = saved_tasks.get(*skill_id);
+        let mut total_points: i64 = 0;
+        let mut earned_points: i64 = 0;
+
+        for task in tasks {
+            let pts = catalog
+                .mastery_guild_categories
+                .get(&task.category)
+                .map_or(0, |c| c.base_points);
+            total_points += pts;
+
+            let saved = saved_for_skill.and_then(|m| m.get(&task.id));
+            let active_goal_ok = if let Some(goal_val) = &task.goal {
+                let direct_ok = saved.is_some_and(|s| s.has_active_goal && s.goal_complete);
+                if direct_ok {
+                    true
+                } else if let Some(linked_id) = &task.linked_task {
+                    // Mirrors `MasteryGuildComponent.OnSaveLoaded()` linked-task progress sync.
+                    let max_progress = goal_val
+                        .get("Data")
+                        .and_then(|d| d.get("Quantity").or_else(|| d.get("MaxProgress")))
+                        .and_then(serde_json::Value::as_f64);
+                    saved_for_skill
+                        .and_then(|m| m.get(linked_id))
+                        .is_some_and(|linked| {
+                            linked.has_active_goal
+                                && max_progress.is_some_and(|max_p| linked.goal_progress >= max_p)
+                        })
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            let trigger_goal_ok = if task.has_trigger_goal {
+                saved.is_some_and(|s| s.trigger_goal_met)
+            } else {
+                true
+            };
+            let condition_goal_ok = if let Some(raw_cond) = &task.condition_goal {
+                match serde_json::from_value::<RawTypedData>(raw_cond.clone()) {
+                    Ok(typed) => {
+                        let mut scratch = Vec::new();
+                        let reqs = parse_requirements(
+                            &[typed],
+                            "MasteryGuildTask.ConditionGoal",
+                            &mut scratch,
+                        );
+                        evaluate_requirements(&reqs, profile, catalog).is_unlocked()
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                true
+            };
+
+            if active_goal_ok && trigger_goal_ok && condition_goal_ok {
+                earned_points += pts;
+            }
+        }
+
+        if let Some(ranks) = ranks_by_skill.get(skill_id) {
+            for rank in ranks {
+                let req_pts = ((total_points as f64) * rank.point_percent_required).ceil() as i64;
+                if earned_points >= req_pts {
+                    profile.unlock_mastery_guild_rank((*skill_id).to_string(), rank.id.clone());
+                }
+            }
+        }
+    }
+
+    // Unlock all MasteryGuildBonuses whose requirements (now including computed ranks) are met
+    for bonus in catalog.mastery_guild_bonuses.values() {
+        if evaluate_requirements(&bonus.requirements, profile, catalog).is_unlocked() {
+            profile.mastery_guild_bonuses.insert(bonus.id.clone());
+        }
+    }
+}
+
+/// Evaluates unlocked Thieving distractions & heist bonuses from live profile requirements.
+fn derive_thieving_unlocks(catalog: &GameCatalog, profile: &mut PlayerProfile) {
+    for distraction in catalog.thieving_distractions.values() {
+        let shop_ok = distraction
+            .linked_shop_purchase
+            .as_deref()
+            .is_none_or(|p| profile.shop_purchase_count(p) > 0);
+        if shop_ok
+            && evaluate_requirements(&distraction.requirements, profile, catalog).is_unlocked()
+        {
+            profile.thieving_distractions.insert(distraction.id.clone());
+        }
+    }
+    for heist in catalog.thieving_heist_bonuses.values() {
+        if evaluate_requirements(&heist.requirements, profile, catalog).is_unlocked() {
+            profile.thieving_heist_bonuses.insert(heist.id.clone());
+        }
+    }
+}

@@ -15,7 +15,11 @@ use thiserror::Error;
 
 use crate::acquisition::AcquisitionIndex;
 use crate::availability::{Tier1FilterStats, apply_tier1_availability_gate};
-use crate::profile::PlayerProfile;
+pub use crate::profile::{
+    AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingProfileState, OwnedPool,
+    PlayerProfile, RanchingProfileState, SkillLoadout, SkillProgress, SlayerPreferences,
+    TimeWeatherConfig,
+};
 use crate::raw::{
     KNOWN_CONDITION_TYPES, KNOWN_SCALING_TYPES, RawAttackChance, RawBuryCapability,
     RawChanceItemQty, RawCombatEffectBase, RawCombatStatsBlock, RawComponentModifier,
@@ -1172,6 +1176,10 @@ pub struct MasteryGuildTask {
     pub category: String,
     pub custom_description: Option<String>,
     pub goal: Option<serde_json::Value>,
+    #[serde(default)]
+    pub condition_goal: Option<serde_json::Value>,
+    #[serde(default)]
+    pub has_trigger_goal: bool,
     pub linked_task: Option<String>,
 }
 
@@ -4306,6 +4314,8 @@ pub fn load_catalog_from_str(
                     .as_deref()
                     .map(|d| resolve_po(&catalog.localization, d)),
                 goal: t.goal.clone(),
+                condition_goal: t.condition_goal.clone(),
+                has_trigger_goal: t.trigger_goal.is_some(),
                 linked_task: t.linked_task.clone(),
             },
         );
