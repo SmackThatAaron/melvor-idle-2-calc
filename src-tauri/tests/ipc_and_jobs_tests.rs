@@ -1035,6 +1035,32 @@ fn test_profiles_and_all_sim_commands_roundtrip() {
                 ),
                 "Rankings must never include Tier-1 stripped entries"
             );
+            assert!(
+                rows.iter().all(|r| !r.icon.starts_with("res://")),
+                "Ranking rows must never leak unresolved res:// icon URIs"
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| r.icon.is_empty() || r.icon.starts_with("mi2icon://localhost/")),
+                "Ranking row icons must be either empty or resolved mi2icon://localhost/ URLs"
+            );
+            let smith_row = rows
+                .iter()
+                .find(|r| r.target_id == "MelvorBase:SmeltCopperBar")
+                .expect("SmeltCopperBar must be present in rankings");
+            assert_eq!(
+                smith_row.icon, "mi2icon://localhost/11111111111111111111111111111111.webp",
+                "Icon present in icon_manifest must resolve to mi2icon://localhost/ URL"
+            );
+            let wc_row = rows
+                .iter()
+                .find(|r| r.target_id == "MelvorBase:NormalTree")
+                .expect("NormalTree must be present in rankings");
+            assert!(
+                wc_row.icon.is_empty(),
+                "Icon absent from icon_manifest must be cleared instead of leaking `{}`",
+                wc_row.icon
+            );
         }
         other => panic!("Expected completed rankings, got {other:?}"),
     }
@@ -1044,6 +1070,23 @@ fn test_profiles_and_all_sim_commands_roundtrip() {
             .iter()
             .any(|e| matches!(e, SimIpcEvent::RankingsComplete(p) if p.job_id == rank_job.job_id))
     );
+    for event in &rank_events {
+        match event {
+            SimIpcEvent::RankingsBatch(p) => {
+                assert!(
+                    p.rows.iter().all(|r| !r.icon.starts_with("res://")),
+                    "rankings:batch payload must never leak unresolved res:// icon URIs"
+                );
+            }
+            SimIpcEvent::RankingsComplete(p) => {
+                assert!(
+                    p.rows.iter().all(|r| !r.icon.starts_with("res://")),
+                    "rankings:complete payload must never leak unresolved res:// icon URIs"
+                );
+            }
+            _ => {}
+        }
+    }
 
     // 4. Auto-Equip Best Owned
     let auto_eq = state
@@ -1197,6 +1240,70 @@ fn test_startup_patch_update_detection_and_cancel_all() {
         assert!(
             status.patch_updated,
             "Changed fingerprint on startup must flag patch_updated = true"
+        );
+    }
+}
+
+#[test]
+fn test_startup_sync_failure_does_not_clobber_synced_catalog() {
+    let tmp = TempDir::new().unwrap();
+    let missing_path = tmp.path().join("does_not_exist_melvor");
+    let missing_str = missing_path.to_string_lossy().into_owned();
+
+    // 1. Before any catalog is synced, a failed startup sync properly reports synced = false.
+    let unsynced_state = AppState::new(temp_app_paths(&tmp));
+    let failed = unsynced_state.initialize_on_startup_with_path(Some(&missing_str));
+    assert!(!failed.synced);
+    assert!(!unsynced_state.get_sync_status_core().synced);
+    assert!(!failed.message.is_empty());
+
+    // 2. Once a catalog has been loaded (e.g. concurrent manual sync succeeded), a failing
+    //    startup sync must NOT overwrite sync_status with synced = false.
+    let synced_tmp = TempDir::new().unwrap();
+    let synced_paths = temp_app_paths(&synced_tmp);
+    let catalog = Arc::new(make_synthetic_catalog(Some(&synced_paths.icons_dir())));
+    let synced_state = AppState::with_catalog(synced_paths, catalog);
+    let expected_items = synced_state.get_sync_status_core().item_count;
+    assert!(synced_state.get_sync_status_core().synced);
+
+    let after_failed_startup = synced_state.initialize_on_startup_with_path(Some(&missing_str));
+    assert!(
+        after_failed_startup.synced,
+        "Failed startup sync must return existing synced status when catalog is already loaded"
+    );
+    assert_eq!(after_failed_startup.item_count, expected_items);
+    assert!(
+        synced_state.get_sync_status_core().synced,
+        "sync_status must remain synced = true when catalog is already loaded"
+    );
+    assert!(synced_state.get_catalog_index_core().is_ok());
+
+    // 3. Concurrent manual sync vs failing startup sync against local Steam install (when present).
+    if detect_melvor_install(None).is_ok() {
+        let race_tmp = TempDir::new().unwrap();
+        let race_state = Arc::new(AppState::new(temp_app_paths(&race_tmp)));
+        let st_manual = Arc::clone(&race_state);
+        let st_startup = Arc::clone(&race_state);
+        let missing_for_thread = missing_str.clone();
+
+        let t_manual = thread::spawn(move || st_manual.sync_steam_data_core(None));
+        let t_startup = thread::spawn(move || {
+            st_startup.initialize_on_startup_with_path(Some(&missing_for_thread))
+        });
+
+        let manual_res = t_manual
+            .join()
+            .expect("manual sync thread must not panic")
+            .expect("manual sync against local Steam install must succeed");
+        assert!(manual_res.synced);
+        let _ = t_startup
+            .join()
+            .expect("startup sync thread must not panic");
+
+        assert!(race_state.catalog_snapshot().is_some());
+        assert!(
+            race_state.get_sync_status_core().synced,
+            "Concurrent failing startup sync must never leave sync_status.synced = false after manual sync succeeded"
         );
     }
 }

@@ -517,7 +517,7 @@ fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRankingRow]) {
     for row in rows {
         if let Some(url) = resolve_icon_url(&catalog.icon_manifest, &row.icon) {
             row.icon = url;
-        } else if row.icon.to_ascii_lowercase().contains("missing_artwork") {
+        } else if !row.icon.starts_with("mi2icon://") {
             row.icon.clear();
         }
     }

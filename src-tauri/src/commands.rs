@@ -261,7 +261,10 @@ impl AppState {
 
     pub fn sync_steam_data_core(&self, custom_path: Option<&str>) -> Result<SyncStatusDto, String> {
         let _sync_guard = self.sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_steam_data_locked(custom_path)
+    }
 
+    fn sync_steam_data_locked(&self, custom_path: Option<&str>) -> Result<SyncStatusDto, String> {
         let (install, updated_custom_path) = match custom_path {
             Some(raw) if raw.trim().is_empty() => {
                 // Explicit empty string clears persisted custom override and falls back to auto-detect.
@@ -361,9 +364,43 @@ impl AppState {
     /// Runs automatic Steam detection + patch freshness check on application startup without
     /// failing hard if Melvor Idle 2 is not installed in a default Steam location.
     pub fn initialize_on_startup(&self) -> SyncStatusDto {
-        match self.sync_steam_data_core(None) {
+        self.initialize_on_startup_with_path(None)
+    }
+
+    /// Runs startup sync against `custom_path` (or auto-detect when `None`) serialized under
+    /// `self.sync_mutex`. If a concurrent manual sync already populated `self.catalog`, a
+    /// startup failure never overwrites `self.sync_status` and returns the synced status.
+    pub fn initialize_on_startup_with_path(&self, custom_path: Option<&str>) -> SyncStatusDto {
+        let _sync_guard = self.sync_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if custom_path.is_none()
+            && self
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return self
+                .sync_status
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
+
+        match self.sync_steam_data_locked(custom_path) {
             Ok(status) => status,
             Err(err) => {
+                if self
+                    .catalog
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+                {
+                    return self
+                        .sync_status
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                }
                 let mut status = self.sync_status.write().unwrap_or_else(|e| e.into_inner());
                 status.synced = false;
                 status.patch_updated = false;

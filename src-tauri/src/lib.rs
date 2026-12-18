@@ -27,8 +27,9 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("mi2-startup-sync".to_string())
                 .spawn(move || {
-                    let status = state.initialize_on_startup();
-                    let _ = handle.emit(jobs::EVENT_SYNC_STATUS, &status);
+                    let _ = state.initialize_on_startup();
+                    let latest = state.get_sync_status_core();
+                    let _ = handle.emit(jobs::EVENT_SYNC_STATUS, &latest);
                 });
             Ok(())
         })
