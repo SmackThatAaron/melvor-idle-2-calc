@@ -8,16 +8,17 @@ use mi2_data::profile::{
 };
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
-    AgilityObstacle, AgilityTechnique, AstrologyConstellation, AstrologyNode, CombatArea,
-    CombatStatsBlock, ComponentModifier, CompostCapability, CostBundle, CurrencyQty, DaySegment,
-    EquipmentCapability, EquipmentSetBonus, EquipmentSetBonusTier, EquipmentSlot, FarmingCategory,
-    FarmingPlot, FarmingRecipe, FiremakingBonfire, FoodCapability, GameCatalog, GlobalModifier,
-    HuntingAnimal, HuntingJournalBonus, HuntingTrapCapability, Item, ItemCapabilities, ItemQty,
-    MasteryGuildBonus, MasteryGuildBonusRewards, ModifierBundle, PackSatisfactionBonus, Pet,
-    Prayer, PrayerSlot, RanchingAnimal, RanchingAnimalVariant, RanchingEnclosureUpgrade,
-    SchemaWarning, SchemaWarningKind, ShopProvides, ShopPurchase, StatKey, ThievingDistraction,
-    ThievingHeistBonus, ThievingLocation, ThievingRecipe, ToolbeltCapability, ToolbeltSlot,
-    TypedData, WeatherType, load_catalog,
+    AgilityObstacle, AgilityTechnique, ArtisanRecipe, AstrologyConstellation, AstrologyNode,
+    CombatArea, CombatAreaEffect, CombatStatsBlock, ComponentModifier, CompostCapability,
+    CostBundle, CurrencyQty, DaySegment, Dungeon, EquipmentCapability, EquipmentSetBonus,
+    EquipmentSetBonusTier, EquipmentSlot, FarmingCategory, FarmingPlot, FarmingRecipe,
+    FiremakingBonfire, FoodCapability, GameCatalog, GlobalModifier, HuntingAnimal,
+    HuntingJournalBonus, HuntingTrapCapability, Item, ItemCapabilities, ItemQty, MasteryGuildBonus,
+    MasteryGuildBonusRewards, MiningRecipe, ModifierBundle, OvergrowthEffect,
+    PackSatisfactionBonus, Pet, Prayer, PrayerSlot, RanchingAnimal, RanchingAnimalVariant,
+    RanchingEnclosureUpgrade, SchemaWarning, SchemaWarningKind, ShopProvides, ShopPurchase,
+    StatKey, ThievingDistraction, ThievingHeistBonus, ThievingLocation, ThievingRecipe,
+    ToolbeltCapability, ToolbeltSlot, TypedData, WeatherType, WoodcuttingRecipe, load_catalog,
 };
 use mi2_pck::ExtractedBundle;
 use mi2_pck::extract_game_bundle;
@@ -1908,6 +1909,172 @@ fn test_real_melvor_base_catalog_stats_and_autoeat() {
         assert!(approx_eq(ae_cfg.efficiency, 1.10, 1e-9));
         assert!(approx_eq(ae_cfg.threshold_hp(), 175.0, 1e-9));
         assert!(ae_cfg.food_healing >= base_heal as f64);
+
+        // Real DesertPlains area effect reduces CombatFood healing by 25%, unless DisableAreaEffect > 0!
+        let desert_ctx = combat_ctx
+            .clone()
+            .with_combat_area("MelvorBase:DesertPlains");
+        let desert_stats = aggregate_stats(catalog, &profile, &ae_loadout, &desert_ctx);
+        let desert_pct = desert_stats.component("MelvorBase:CombatFood", "PercentHealing");
+        assert!(
+            desert_pct.contributions.iter().any(|c| {
+                c.source_kind == ModifierSourceKind::CombatAreaEffect
+                    && c.source_id == "MelvorBase:DesertPlains"
+                    && approx_eq(c.effective_value, -0.25, 1e-9)
+            }),
+            "expected DesertPlains -0.25 CombatFood::PercentHealing, got {desert_pct:?}"
+        );
+        let desert_ae = desert_stats.build_auto_eat_config(catalog, &ae_loadout, 500.0);
+        let expected_reduced = ((base_heal as f64) * 0.75).trunc().max(1.0);
+        assert!(
+            approx_eq(desert_ae.food_healing, expected_reduced, 1e-9),
+            "expected DesertPlains reduced healing {expected_reduced}, got {}",
+            desert_ae.food_healing
+        );
+
+        // Buy the real ShopPurchase that disables DesertPlains area effect -> restores full healing!
+        if let Some(disable_shop_id) = catalog.shop_purchases.values().find_map(|sp| {
+            let disables_desert = sp.provides.bonuses.as_ref().is_some_and(|b| {
+                b.component.iter().any(|m| {
+                    m.stat.stats_type == "MelvorBase:CombatAreas"
+                        && m.stat.name == "DisableAreaEffect"
+                        && m.local_context
+                            .as_ref()
+                            .and_then(|lc| lc.get("Area"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("MelvorBase:DesertPlains")
+                })
+            });
+            disables_desert.then(|| sp.id.clone())
+        }) {
+            let mut disabled_profile = profile.clone();
+            disabled_profile.set_shop_purchase(disable_shop_id, 1);
+            let disabled_stats =
+                aggregate_stats(catalog, &disabled_profile, &ae_loadout, &desert_ctx);
+            assert!(approx_eq(
+                disabled_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+                0.0,
+                1e-9
+            ));
+            let restored_ae = disabled_stats.build_auto_eat_config(catalog, &ae_loadout, 500.0);
+            assert!(approx_eq(restored_ae.food_healing, base_heal as f64, 1e-9));
+        }
+
+        // DesertPlains Combat::Food penalty must NOT leak into Agility or Thieving!
+        let agi_desert = ModifierContext::for_skill("MelvorBase:Agility")
+            .with_combat_area("MelvorBase:DesertPlains");
+        let agi_stats = aggregate_stats(catalog, &profile, &ae_loadout, &agi_desert);
+        assert!(approx_eq(
+            agi_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // Real BushOvergrowth binds Placeholder:Placeholder to active FlaxBush recipe (and NOT NormalTree)
+    if catalog
+        .overgrowth_effects
+        .contains_key("MelvorBase:BushOvergrowth")
+        && catalog
+            .woodcutting_recipes
+            .contains_key("MelvorBase:FlaxBush")
+    {
+        let mut bush_ctx =
+            ModifierContext::for_skill("MelvorBase:Woodcutting").with_recipe("MelvorBase:FlaxBush");
+        bush_ctx
+            .active_overgrowth_effects
+            .push("MelvorBase:BushOvergrowth".to_string());
+        let bush_stats = aggregate_stats(catalog, &profile, &SkillLoadout::default(), &bush_ctx);
+        assert!(approx_eq(
+            bush_stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity"),
+            1.0,
+            1e-9
+        ));
+        assert!(approx_eq(
+            bush_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnHitItemQuantity"),
+            1.0,
+            1e-9
+        ));
+        assert!(approx_eq(
+            bush_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnCutItemQuantity"),
+            1.0,
+            1e-9
+        ));
+
+        let mut tree_ctx = ModifierContext::for_skill("MelvorBase:Woodcutting")
+            .with_recipe("MelvorBase:NormalTree");
+        tree_ctx
+            .active_overgrowth_effects
+            .push("MelvorBase:BushOvergrowth".to_string());
+        let tree_stats = aggregate_stats(catalog, &profile, &SkillLoadout::default(), &tree_ctx);
+        assert!(approx_eq(
+            tree_stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // Real DeedreeMajor3 (`PercentBonusesWhileGrowing = 0.5` for Flowers) activates growing Flower
+    // BonusesWhenGrown even when outer query is non-Flower (e.g. an Allotment recipe)!
+    if catalog
+        .astrology_nodes
+        .contains_key("MelvorBase:DeedreeMajor3")
+        && catalog.farming_recipes.contains_key("MelvorBase:Marigold")
+    {
+        let mut farm_profile = PlayerProfile::default();
+        farm_profile.astrology_constellations.insert(
+            "MelvorBase:Deedree".to_string(),
+            AstrologyConstellationState {
+                knowledge: 1000.0,
+                unlocked_minor_nodes: BTreeSet::new(),
+                unlocked_major_nodes: BTreeSet::from(["MelvorBase:DeedreeMajor3".to_string()]),
+            },
+        );
+        farm_profile.farming.plot_assignments.insert(
+            "MelvorBase:FlowerPlot1".to_string(),
+            FarmingPlotAssignment {
+                recipe_id: Some("MelvorBase:Marigold".to_string()),
+                providing_bonuses: false,
+                ..Default::default()
+            },
+        );
+        let non_flower_farm_ctx =
+            ModifierContext::for_skill("MelvorBase:Farming").with_category("MelvorBase:Allotments");
+        let f_stats = aggregate_stats(
+            catalog,
+            &farm_profile,
+            &SkillLoadout::default(),
+            &non_flower_farm_ctx,
+        );
+        // Marigold BonusesWhenGrown is +0.10 Farming PercentXPGained; 50% while growing = +0.05!
+        assert!(
+            approx_eq(
+                f_stats.component_value("MelvorBase:Experience", "PercentXPGained"),
+                0.05,
+                1e-9
+            ),
+            "expected growing Marigold +0.05 Farming XP on non-Flower query, got {}",
+            f_stats.component_value("MelvorBase:Experience", "PercentXPGained")
+        );
+    }
+
+    // Real cross-collection collision: `MelvorBase:Diamond` exists in BOTH MiningRecipe (`Gem`)
+    // and ArtisanRecipe (`Resources`). Verify Crafting resolves `Resources` (not `Gem`).
+    if catalog.mining_recipes.contains_key("MelvorBase:Diamond")
+        && catalog.artisan_recipes.contains_key("MelvorBase:Diamond")
+    {
+        assert_eq!(
+            catalog.mining_recipes["MelvorBase:Diamond"]
+                .category
+                .as_deref(),
+            Some("MelvorBase:Gem")
+        );
+        assert_eq!(
+            catalog.artisan_recipes["MelvorBase:Diamond"]
+                .category
+                .as_deref(),
+            Some("MelvorBase:Resources")
+        );
     }
 }
 
@@ -2383,4 +2550,880 @@ fn test_farming_while_growing_compost_and_autoeat_bankers_rounding() {
         infinite_food: true,
     };
     assert!(approx_eq(low_limit_cfg.safe_max_hit(), 105.0, 1e-9));
+}
+
+#[test]
+fn test_growing_flower_bonuses_while_growing_across_non_flower_queries() {
+    let mut catalog = base_time_weather_catalog();
+
+    // Real MelvorBase shape: AstrologyNode[18] (`DeedreeMajor3`) grants +0.50 PercentBonusesWhileGrowing
+    // scoped strictly to `Farming::Passive` + `Category: MelvorBase:Flowers`.
+    catalog.astrology_nodes.insert(
+        "MelvorBase:DeedreeMajor3".to_string(),
+        AstrologyNode {
+            id: "MelvorBase:DeedreeMajor3".to_string(),
+            display_name: "Major 3".to_string(),
+            node_type: "Major".to_string(),
+            description: None,
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "PercentBonusesWhileGrowing".to_string(),
+                    },
+                    value: 0.50,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                        "Recipe": null,
+                        "Plot": null,
+                        "Category": "MelvorBase:Flowers",
+                        "Item": null
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: Vec::new(),
+            }),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    // Growing Flower crop grants GlobalPercentXpGained +0.10 when grown (so +0.05 while growing!)
+    catalog.farming_recipes.insert(
+        "MelvorBase:GlobalFlower".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:GlobalFlower".to_string(),
+            display_name: "Global Flower".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Flowers".to_string(),
+            base_experience: 20.0,
+            base_interval: 3600000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "GlobalPercentXpGained".to_string(),
+                    value: 0.10,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: Vec::new(),
+                combat_effect: Vec::new(),
+            }),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Growing Allotment crop (NOT a Flower) must NOT inherit the Flowers-scoped PercentBonusesWhileGrowing!
+    catalog.farming_recipes.insert(
+        "MelvorBase:AllotmentBuff".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:AllotmentBuff".to_string(),
+            display_name: "Allotment Buff".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 20.0,
+            base_interval: 3600000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "GlobalPercentXpGained".to_string(),
+                    value: 0.40,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: Vec::new(),
+                combat_effect: Vec::new(),
+            }),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.astrology_constellations.insert(
+        "MelvorBase:Deedree".to_string(),
+        AstrologyConstellationState {
+            knowledge: 500.0,
+            unlocked_minor_nodes: BTreeSet::new(),
+            unlocked_major_nodes: BTreeSet::from(["MelvorBase:DeedreeMajor3".to_string()]),
+        },
+    );
+    profile.farming.plot_assignments.insert(
+        "MelvorBase:FlowerPlot1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: Some("MelvorBase:GlobalFlower".to_string()),
+            providing_bonuses: false,
+            ..Default::default()
+        },
+    );
+    profile.farming.plot_assignments.insert(
+        "MelvorBase:Allotment1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: Some("MelvorBase:AllotmentBuff".to_string()),
+            providing_bonuses: false,
+            ..Default::default()
+        },
+    );
+
+    // Must grant exactly 50% of GlobalFlower (0.05) and 0% of AllotmentBuff during Mining,
+    // Woodcutting, and Combat queries!
+    for ctx in [
+        ModifierContext::for_skill("MelvorBase:Mining"),
+        ModifierContext::for_skill("MelvorBase:Woodcutting"),
+        ModifierContext::for_combat(),
+    ] {
+        let stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &ctx);
+        let xp = stats.component("MelvorBase:Experience", "PercentXPGained");
+        assert!(
+            approx_eq(xp.final_value, 0.05, 1e-9),
+            "expected +0.05 XP from growing Flower under {:?}, got {}",
+            ctx.skill_id,
+            xp.final_value
+        );
+        assert_eq!(xp.contributions.len(), 1);
+        assert_eq!(
+            xp.contributions[0].source_kind,
+            ModifierSourceKind::FarmingGrown
+        );
+        assert!(approx_eq(xp.contributions[0].source_multiplier, 0.50, 1e-9));
+    }
+}
+
+#[test]
+fn test_overgrowth_effect_placeholder_recipe_binding() {
+    let mut catalog = base_time_weather_catalog();
+
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:FlaxBush".to_string(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:FlaxBush".to_string(),
+            display_name: "Flax Bush".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:Bushes".to_string()),
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 3000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Flax".to_string(),
+                quantity: 1,
+            },
+            base_max_health: 5,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:NormalTree".to_string(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:NormalTree".to_string(),
+            display_name: "Normal Tree".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:Trees".to_string()),
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 3000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:NormalLog".to_string(),
+                quantity: 1,
+            },
+            base_max_health: 5,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.overgrowth_effects.insert(
+        "MelvorBase:BushOvergrowth".to_string(),
+        OvergrowthEffect {
+            id: "MelvorBase:BushOvergrowth".to_string(),
+            display_name: "Overgrowth".to_string(),
+            icon: String::new(),
+            applies_to_category: "MelvorBase:Bushes".to_string(),
+            bonuses: vec![
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:WoodcuttingAction".to_string(),
+                        name: "FlatOnHitItemQuantity".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(wc_component_ctx(Some("Placeholder:Placeholder"), None)),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:WoodcuttingAction".to_string(),
+                        name: "FlatProductQuantity".to_string(),
+                    },
+                    value: 1.0,
+                    local_context: Some(wc_component_ctx(Some("Placeholder:Placeholder"), None)),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+        },
+    );
+
+    let profile = PlayerProfile::default();
+    let loadout = SkillLoadout::default();
+
+    // Matching Bush recipe binds Placeholder:Placeholder -> MelvorBase:FlaxBush
+    let mut bush_ctx =
+        ModifierContext::for_skill("MelvorBase:Woodcutting").with_recipe("MelvorBase:FlaxBush");
+    bush_ctx
+        .active_overgrowth_effects
+        .push("MelvorBase:BushOvergrowth".to_string());
+    let bush_stats = aggregate_stats(&catalog, &profile, &loadout, &bush_ctx);
+    assert!(approx_eq(
+        bush_stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity"),
+        1.0,
+        1e-9
+    ));
+    assert!(approx_eq(
+        bush_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnHitItemQuantity"),
+        1.0,
+        1e-9
+    ));
+
+    // Non-matching category (Trees) and missing recipe_id must NOT activate BushOvergrowth
+    let mut tree_ctx =
+        ModifierContext::for_skill("MelvorBase:Woodcutting").with_recipe("MelvorBase:NormalTree");
+    tree_ctx
+        .active_overgrowth_effects
+        .push("MelvorBase:BushOvergrowth".to_string());
+    let tree_stats = aggregate_stats(&catalog, &profile, &loadout, &tree_ctx);
+    assert!(approx_eq(
+        tree_stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity"),
+        0.0,
+        1e-9
+    ));
+
+    let mut no_recipe_ctx =
+        ModifierContext::for_skill("MelvorBase:Woodcutting").with_category("MelvorBase:Bushes");
+    no_recipe_ctx
+        .active_overgrowth_effects
+        .push("MelvorBase:BushOvergrowth".to_string());
+    let no_recipe_stats = aggregate_stats(&catalog, &profile, &loadout, &no_recipe_ctx);
+    assert!(approx_eq(
+        no_recipe_stats.component_value("MelvorBase:WoodcuttingAction", "FlatProductQuantity"),
+        0.0,
+        1e-9
+    ));
+}
+
+#[test]
+fn test_combat_area_and_dungeon_effect_modifiers_and_disable() {
+    let mut catalog = base_time_weather_catalog();
+
+    let mut bread = empty_item("MelvorBase:Bread", "Bread");
+    bread.capabilities.food = Some(FoodCapability {
+        base_healing: 100,
+        bonuses: None,
+    });
+    catalog.items.insert(bread.id.clone(), bread);
+
+    catalog.combat_areas.insert(
+        "MelvorBase:DesertPlains".to_string(),
+        CombatArea {
+            id: "MelvorBase:DesertPlains".to_string(),
+            display_name: "Desert Plains".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:CombatAreas".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: Vec::new(),
+            passives: Vec::new(),
+            effect: Some(CombatAreaEffect {
+                magnitude: 1,
+                modifiers: ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: -0.25,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Food" },
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: Vec::new(),
+                },
+            }),
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.dungeons.insert(
+        "MelvorBase:BloodSanctum".to_string(),
+        Dungeon {
+            id: "MelvorBase:BloodSanctum".to_string(),
+            display_name: "Blood Sanctum".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:StandardDungeons".to_string(),
+            difficulty: None,
+            darkness: 0,
+            waves: Vec::new(),
+            rewards: Default::default(),
+            passives: Vec::new(),
+            effect: Some(CombatAreaEffect {
+                magnitude: 1,
+                modifiers: ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Character".to_string(),
+                            name: "PercentAccuracyRating".to_string(),
+                        },
+                        value: -0.20,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: Vec::new(),
+                },
+            }),
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.shop_purchases.insert(
+        "MelvorBase:DesertImmunity".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:DesertImmunity".to_string(),
+            display_name: "Desert Immunity".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            provides: ShopProvides {
+                items: Vec::new(),
+                currencies: Vec::new(),
+                bonuses: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatAreas".to_string(),
+                            name: "DisableAreaEffect".to_string(),
+                        },
+                        value: 1.0,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Areas" },
+                            "Area": "MelvorBase:DesertPlains",
+                            "Category": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: Vec::new(),
+                }),
+            },
+            costs: CostBundle::default(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Pet increasing FlatAreaEffectMagnitude by +0.01 -> (int)(0.01 * 100.0) + 1 = 2x magnitude!
+    catalog.pets.insert(
+        "MelvorBase:CursePet".to_string(),
+        Pet {
+            id: "MelvorBase:CursePet".to_string(),
+            display_name: "Curse Pet".to_string(),
+            skill_id: None,
+            description: None,
+            icon: String::new(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:CombatAreas".to_string(),
+                        name: "FlatAreaEffectMagnitude".to_string(),
+                    },
+                    value: 0.01,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Areas" },
+                        "Area": null,
+                        "Category": null
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: Vec::new(),
+            }),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    let loadout = SkillLoadout {
+        food: Some(ConsumableSlotConfig::new(
+            "MelvorBase:Bread",
+            DepletionMode::Deplete,
+        )),
+        ..Default::default()
+    };
+
+    // 1. DesertPlains reduces 100-heal Bread by 25% -> 75 heal
+    let desert_ctx = ModifierContext::for_combat().with_combat_area("MelvorBase:DesertPlains");
+    let d_stats = aggregate_stats(&catalog, &profile, &loadout, &desert_ctx);
+    assert!(approx_eq(
+        d_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        -0.25,
+        1e-9
+    ));
+    let ae_cfg = d_stats.build_auto_eat_config(&catalog, &loadout, 500.0);
+    assert!(approx_eq(ae_cfg.food_healing, 75.0, 1e-9));
+
+    // 2. FlatAreaEffectMagnitude (+0.01 -> +1 magnitude -> 2x) doubles penalty to -0.50 (50 heal)
+    profile.owned_pets.insert("MelvorBase:CursePet".to_string());
+    let d_amp = aggregate_stats(&catalog, &profile, &loadout, &desert_ctx);
+    assert!(approx_eq(
+        d_amp.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        -0.50,
+        1e-9
+    ));
+    assert!(approx_eq(
+        d_amp
+            .build_auto_eat_config(&catalog, &loadout, 500.0)
+            .food_healing,
+        50.0,
+        1e-9
+    ));
+
+    // 3. DisableAreaEffect > 0 suppresses DesertPlains effect completely -> back to 100 heal!
+    profile.set_shop_purchase("MelvorBase:DesertImmunity", 1);
+    let d_off = aggregate_stats(&catalog, &profile, &loadout, &desert_ctx);
+    assert!(approx_eq(
+        d_off.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        0.0,
+        1e-9
+    ));
+    assert!(approx_eq(
+        d_off
+            .build_auto_eat_config(&catalog, &loadout, 500.0)
+            .food_healing,
+        100.0,
+        1e-9
+    ));
+
+    // 4. Dungeon effect applies with amplified magnitude (2 * -0.20 = -0.40 Accuracy)
+    let dung_ctx = ModifierContext::for_combat().with_combat_area("MelvorBase:BloodSanctum");
+    let dung_stats = aggregate_stats(&catalog, &profile, &loadout, &dung_ctx);
+    assert!(approx_eq(
+        dung_stats.component_value("MelvorBase:Character", "PercentAccuracyRating"),
+        -0.40,
+        1e-9
+    ));
+}
+
+#[test]
+fn test_skill_scoped_recipe_enrichment_resolves_cross_collection_collisions() {
+    let mut catalog = base_time_weather_catalog();
+
+    // `MelvorBase:Diamond` collides between MiningRecipe (`Category: Gem`) and ArtisanRecipe (`Category: Resources`)
+    catalog.mining_recipes.insert(
+        "MelvorBase:Diamond".to_string(),
+        MiningRecipe {
+            id: "MelvorBase:Diamond".to_string(),
+            display_name: "Diamond Vein".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:Gem".to_string()),
+            subcategory: None,
+            base_experience: 50.0,
+            base_interval: 3000.0,
+            base_product_chance: 0.25,
+            product: ItemQty {
+                item_id: "MelvorBase:UncutDiamond".to_string(),
+                quantity: 1,
+            },
+            random_products_per_hit: Vec::new(),
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:Diamond".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:Diamond".to_string(),
+            skill_id: "MelvorBase:Crafting".to_string(),
+            display_name: "Cut Diamond".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:Resources".to_string()),
+            subcategory: None,
+            base_experience: 60.0,
+            base_interval: 2000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.pets.insert(
+        "MelvorBase:GemPet".to_string(),
+        Pet {
+            id: "MelvorBase:GemPet".to_string(),
+            display_name: "Gem Pet".to_string(),
+            skill_id: None,
+            description: None,
+            icon: String::new(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:MiningAction".to_string(),
+                            name: "DoublingChance".to_string(),
+                        },
+                        value: 0.20,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Mining", "Component": "Action" },
+                            "Category": "MelvorBase:Gem",
+                            "Recipe": null,
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:ArtisanAction".to_string(),
+                            name: "DoublingChance".to_string(),
+                        },
+                        value: 0.15,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Crafting", "Component": "Action" },
+                            "Category": "MelvorBase:Resources",
+                            "Recipe": null,
+                            "Subcategory": null,
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    // Guard against wrong category match under Crafting
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:ArtisanAction".to_string(),
+                            name: "PreservationChance".to_string(),
+                        },
+                        value: 0.99,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Crafting", "Component": "Action" },
+                            "Category": "MelvorBase:Gem",
+                            "Recipe": null,
+                            "Subcategory": null,
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                ],
+                combat_effect: Vec::new(),
+            }),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.owned_pets.insert("MelvorBase:GemPet".to_string());
+
+    // Under Crafting, Diamond resolves to ArtisanRecipe (`Category: Resources`, NOT `Gem`)!
+    let craft_ctx =
+        ModifierContext::for_skill("MelvorBase:Crafting").with_recipe("MelvorBase:Diamond");
+    let c_stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &craft_ctx);
+    assert!(approx_eq(
+        c_stats.component_value("MelvorBase:ArtisanAction", "DoublingChance"),
+        0.15,
+        1e-9
+    ));
+    assert!(approx_eq(
+        c_stats.component_value("MelvorBase:ArtisanAction", "PreservationChance"),
+        0.0,
+        1e-9
+    ));
+
+    // Under Mining, Diamond resolves to MiningRecipe (`Category: Gem`)!
+    let mine_ctx =
+        ModifierContext::for_skill("MelvorBase:Mining").with_recipe("MelvorBase:Diamond");
+    let m_stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &mine_ctx);
+    assert!(approx_eq(
+        m_stats.component_value("MelvorBase:MiningAction", "DoublingChance"),
+        0.20,
+        1e-9
+    ));
+}
+
+#[test]
+fn test_food_component_isolation_across_combat_agility_and_thieving() {
+    let mut catalog = base_time_weather_catalog();
+
+    // DesertPlains Combat::Food penalty + distinct Combat/Agility/Thieving/Componentless Food bonuses
+    catalog.combat_areas.insert(
+        "MelvorBase:DesertPlains".to_string(),
+        CombatArea {
+            id: "MelvorBase:DesertPlains".to_string(),
+            display_name: "Desert Plains".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:CombatAreas".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: Vec::new(),
+            passives: Vec::new(),
+            effect: Some(CombatAreaEffect {
+                magnitude: 1,
+                modifiers: ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: -0.25,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Food" },
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: Vec::new(),
+                },
+            }),
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    catalog.pets.insert(
+        "MelvorBase:FoodScopePet".to_string(),
+        Pet {
+            id: "MelvorBase:FoodScopePet".to_string(),
+            display_name: "Food Scope Pet".to_string(),
+            skill_id: None,
+            description: None,
+            icon: String::new(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: 0.05,
+                        local_context: Some(json!({ "Component": null, "Item": null })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: 0.10,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Food" },
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: 0.20,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Agility", "Component": "Food" },
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatFood".to_string(),
+                            name: "PercentHealing".to_string(),
+                        },
+                        value: 0.30,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Thieving", "Component": "Food" },
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                ],
+                combat_effect: Vec::new(),
+            }),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .owned_pets
+        .insert("MelvorBase:FoodScopePet".to_string());
+
+    // Combat in DesertPlains: global(0.05) + Combat::Food(0.10) + DesertPlains(-0.25) = -0.10
+    let c_ctx = ModifierContext::for_combat().with_combat_area("MelvorBase:DesertPlains");
+    let c_stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &c_ctx);
+    assert!(approx_eq(
+        c_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        -0.10,
+        1e-9
+    ));
+
+    // Agility (even with DesertPlains set): global(0.05) + Agility::Food(0.20) = 0.25 (NO Combat::Food leak!)
+    let a_ctx = ModifierContext::for_skill("MelvorBase:Agility")
+        .with_combat_area("MelvorBase:DesertPlains");
+    let a_stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &a_ctx);
+    assert!(approx_eq(
+        a_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        0.25,
+        1e-9
+    ));
+
+    // Thieving (even with DesertPlains set): global(0.05) + Thieving::Food(0.30) = 0.35 (NO Combat::Food leak!)
+    let t_ctx = ModifierContext::for_skill("MelvorBase:Thieving")
+        .with_combat_area("MelvorBase:DesertPlains");
+    let t_stats = aggregate_stats(&catalog, &profile, &SkillLoadout::default(), &t_ctx);
+    assert!(approx_eq(
+        t_stats.component_value("MelvorBase:CombatFood", "PercentHealing"),
+        0.35,
+        1e-9
+    ));
+}
+
+#[test]
+fn test_autoeat_safe_max_hit_interior_step_down_minima() {
+    // Exact review case: max_hp = 1000, threshold = 0.35 (350), limit = 0.50 (500), heal = 200
+    // At hp = 1: qty = floor(499 / 200) = 2 -> post_eat = 401
+    // At hp = 101 (step-down boundary <= 350): qty = floor(399 / 200) = 1 -> post_eat = 301
+    // Therefore a 301 hit kills on the next turn; safe_max_hit MUST be 300.0 (NOT 350.0)!
+    let cfg = AutoEatConfig {
+        max_hp: 1000.0,
+        threshold_fraction: 0.35,
+        limit_fraction: 0.50,
+        efficiency: 1.0,
+        food_healing: 200.0,
+        food_preservation_chance: 0.0,
+        infinite_food: true,
+    };
+    assert!(
+        approx_eq(cfg.safe_max_hit(), 300.0, 1e-9),
+        "expected safe_max_hit == 300.0, got {}",
+        cfg.safe_max_hit()
+    );
+
+    // Empirically confirm: hit dropping HP to 101 triggers qty = 1 -> hp_after = 301;
+    // subsequent 301 hit is a lethal one-shot, whereas 300 survives!
+    let mut lethal_run = AutoEatState::new(401.0, 100);
+    let drop_to_101 = lethal_run.apply_damage(300.0, &cfg);
+    assert!(drop_to_101.survived);
+    assert_eq!(drop_to_101.food_eaten, 1);
+    assert!(approx_eq(drop_to_101.hp_after, 301.0, 1e-9));
+
+    let mut survive_run = lethal_run.clone();
+    let kill = lethal_run.apply_damage(301.0, &cfg);
+    assert!(!kill.survived);
+    assert!(kill.lethal_oneshot);
+
+    let safe = survive_run.apply_damage(300.0, &cfg);
+    assert!(safe.survived);
+    assert!(approx_eq(safe.hp_after, 401.0, 1e-9));
+
+    // Exhaustive brute-force check across diverse (max_hp, threshold, limit, heal) configurations
+    for &(max_hp, thresh, limit, heal) in &[
+        (1000.0, 0.35, 0.50, 200.0),
+        (1000.0, 0.35, 1.00, 200.0),
+        (1000.0, 0.30, 0.20, 105.0),
+        (1000.0, 0.45, 0.70, 130.0),
+        (750.0, 0.35, 0.55, 85.0),
+        (250.0, 0.25, 0.40, 33.0),
+    ] {
+        let test_cfg = AutoEatConfig {
+            max_hp,
+            threshold_fraction: thresh,
+            limit_fraction: limit,
+            efficiency: 1.0,
+            food_healing: heal,
+            food_preservation_chance: 0.0,
+            infinite_food: true,
+        };
+        let t_hp = test_cfg.threshold_hp() as i64;
+        let l_hp = test_cfg.limit_hp();
+        let e_hp = test_cfg.auto_eat_healing();
+        let mut brute_min_post = max_hp;
+        for h in 1..=t_hp {
+            let q = ((l_hp - h as f64) / e_hp).floor().max(1.0);
+            let post = (h as f64 + q * e_hp).min(max_hp);
+            brute_min_post = brute_min_post.min(post);
+        }
+        let expected_safe = ((t_hp as f64 + 1.0).min(brute_min_post).min(max_hp) - 1.0).max(0.0);
+        assert!(
+            approx_eq(test_cfg.safe_max_hit(), expected_safe, 1e-9),
+            "safe_max_hit mismatch for ({max_hp}, {thresh}, {limit}, {heal}): got {}, brute expected {expected_safe}",
+            test_cfg.safe_max_hit()
+        );
+    }
 }

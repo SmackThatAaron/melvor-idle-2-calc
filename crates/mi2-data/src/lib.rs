@@ -22,13 +22,14 @@ pub use crate::profile::{
 };
 use crate::raw::{
     KNOWN_CONDITION_TYPES, KNOWN_SCALING_TYPES, RawAttackChance, RawBuryCapability,
-    RawChanceItemQty, RawCombatEffectBase, RawCombatStatsBlock, RawComponentModifier,
-    RawCompostCapability, RawCosts, RawCurrencyQty, RawCurrencyRange, RawDisplayName, RawDropPool,
-    RawEquipmentCapability, RawFishingBaitCapability, RawFoodCapability, RawGlobalModifier,
-    RawHuntingTrapCapability, RawItemQty, RawItemRange, RawMelvorPackage, RawModifierBundle,
-    RawOpenableCapability, RawToolbeltCapability, RawTypedData, RawWeaponCapability,
-    RawWeightedItemDrop, extract_entity_config_ids, is_known_component_stat,
-    is_known_global_stat_group, is_known_object_collection, parse_json_value,
+    RawChanceItemQty, RawCombatAreaEffect, RawCombatEffectBase, RawCombatStatsBlock,
+    RawComponentModifier, RawCompostCapability, RawCosts, RawCurrencyQty, RawCurrencyRange,
+    RawDisplayName, RawDropPool, RawEquipmentCapability, RawFishingBaitCapability,
+    RawFoodCapability, RawGlobalModifier, RawHuntingTrapCapability, RawItemQty, RawItemRange,
+    RawMelvorPackage, RawModifierBundle, RawOpenableCapability, RawToolbeltCapability,
+    RawTypedData, RawWeaponCapability, RawWeightedItemDrop, extract_entity_config_ids,
+    is_known_component_stat, is_known_global_stat_group, is_known_object_collection,
+    parse_json_value,
 };
 use crate::requirements::{
     Requirement, RequirementStatus, UnmetRequirement, append_condition_group,
@@ -1289,6 +1290,12 @@ pub struct Enemy {
     pub ignore_completion: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CombatAreaEffect {
+    pub magnitude: i32,
+    pub modifiers: ModifierBundle,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombatArea {
     pub id: String,
@@ -1299,7 +1306,7 @@ pub struct CombatArea {
     pub darkness: i64,
     pub enemies: Vec<String>,
     pub passives: Vec<String>,
-    pub effect: Option<serde_json::Value>,
+    pub effect: Option<CombatAreaEffect>,
     pub rewards: Option<DropPool>,
     pub unlock_requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
@@ -1337,7 +1344,7 @@ pub struct Dungeon {
     pub waves: Vec<DungeonWave>,
     pub rewards: DropPool,
     pub passives: Vec<String>,
-    pub effect: Option<serde_json::Value>,
+    pub effect: Option<CombatAreaEffect>,
     pub unlock_requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
 }
@@ -4548,7 +4555,9 @@ pub fn load_catalog_from_str(
                 darkness: a.darkness,
                 enemies: a.enemies.clone(),
                 passives: a.passives.clone(),
-                effect: a.effect.clone(),
+                effect: a.effect.as_ref().map(|ef| {
+                    normalize_combat_area_effect(ef, &format!("{p}.Effect"), &mut warnings)
+                }),
                 rewards: a
                     .rewards
                     .as_ref()
@@ -4628,7 +4637,9 @@ pub fn load_catalog_from_str(
                 waves,
                 rewards: normalize_drop_pool(&d.rewards, &format!("{p}.Rewards"), &mut warnings),
                 passives: d.passives.clone(),
-                effect: d.effect.clone(),
+                effect: d.effect.as_ref().map(|ef| {
+                    normalize_combat_area_effect(ef, &format!("{p}.Effect"), &mut warnings)
+                }),
                 unlock_requirements: parse_requirements(
                     &d.unlock_requirements,
                     &format!("{p}.UnlockRequirements"),
@@ -5141,6 +5152,22 @@ fn normalize_component_modifiers(
             }
         })
         .collect()
+}
+
+fn normalize_combat_area_effect(
+    raw: &RawCombatAreaEffect,
+    path: &str,
+    warnings: &mut Vec<SchemaWarning>,
+) -> CombatAreaEffect {
+    record_extra_fields(&raw.extra, path, warnings);
+    CombatAreaEffect {
+        magnitude: raw.magnitude,
+        modifiers: normalize_modifier_bundle(
+            &raw.modifiers,
+            &format!("{path}.Modifiers"),
+            warnings,
+        ),
+    }
 }
 
 fn normalize_modifier_bundle(

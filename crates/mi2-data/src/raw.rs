@@ -2718,6 +2718,17 @@ pub struct RawEnemy {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawCombatAreaEffect {
+    #[serde(default)]
+    pub magnitude: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub modifiers: RawModifierBundle,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RawCombatArea {
@@ -2743,7 +2754,7 @@ pub struct RawCombatArea {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub passives: Vec<String>,
     #[serde(default)]
-    pub effect: Option<serde_json::Value>,
+    pub effect: Option<RawCombatAreaEffect>,
     #[serde(default)]
     pub rewards: Option<RawDropPool>,
     #[serde(flatten)]
@@ -2815,7 +2826,7 @@ pub struct RawDungeon {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub passives: Vec<String>,
     #[serde(default)]
-    pub effect: Option<serde_json::Value>,
+    pub effect: Option<RawCombatAreaEffect>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }

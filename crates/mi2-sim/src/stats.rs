@@ -298,6 +298,7 @@ pub enum ModifierSourceKind {
     ElementalBonus,
     CombatPassive,
     CombatAreaCategory,
+    CombatAreaEffect,
     OvergrowthEffect,
     AstrologyBonusesEvent,
     RareBonusesEvent,
@@ -953,7 +954,21 @@ fn build_resolved_context<'a>(
     }
 
     if !ctx.is_enemy {
-        active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+        match ctx.skill_id.as_deref() {
+            Some("MelvorBase:Agility") => {
+                active_components.insert(("MelvorBase:Agility".to_string(), "Food".to_string()));
+            }
+            Some("MelvorBase:Thieving") => {
+                active_components.insert(("MelvorBase:Thieving".to_string(), "Food".to_string()));
+            }
+            Some(skill) if is_combat_skill(skill) => {
+                active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+            }
+            None if ctx.component_ref.is_none() => {
+                active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+            }
+            _ => {}
+        }
         active_components.insert(("MelvorBase:Bank".to_string(), "Inventory".to_string()));
         active_components.insert(("MelvorBase:Bank".to_string(), "ItemBurying".to_string()));
         active_components.insert(("MelvorBase:Bank".to_string(), "ItemSale".to_string()));
@@ -991,76 +1006,20 @@ fn build_resolved_context<'a>(
         ranching_animal_id.clone_from(&recipe_id);
     }
 
-    // Auto-enrich category/subcategory/location from recipe registries
+    // Auto-enrich category/subcategory/location from recipe registries, dispatching on `ctx.skill_id`
+    // first so cross-collection ID collisions (e.g. gems shared between `MiningRecipe` and
+    // `ArtisanRecipe`) resolve cleanly to the active skill's recipe definition.
     if let Some(rid) = recipe_id.as_deref() {
-        if let Some(r) = catalog.woodcutting_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.mining_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.fishing_recipes.get(rid) {
-            if location_id.is_none() {
-                location_id = Some(r.location.clone());
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.artisan_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.cooking_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.herblore_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.firemaking_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id.clone_from(&r.category);
-            }
-            if subcategory_id.is_none() {
-                subcategory_id.clone_from(&r.subcategory);
-            }
-        } else if let Some(r) = catalog.thieving_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id = Some(r.category.clone());
-            }
-            if location_id.is_none() {
-                location_id = Some(r.category.clone());
-            }
-            if recipe_type.is_none() {
-                recipe_type.clone_from(&r.recipe_type);
-            }
-        } else if let Some(r) = catalog.farming_recipes.get(rid) {
-            if category_id.is_none() {
-                category_id = Some(r.category.clone());
-            }
-        } else if let Some(r) = catalog.grain_mill_recipes.get(rid)
-            && category_id.is_none()
-        {
-            category_id.clone_from(&r.category);
-        }
+        enrich_recipe_context(
+            catalog,
+            ctx.skill_id.as_deref(),
+            ctx.component_ref.as_ref().map(|c| c.component.as_str()),
+            rid,
+            &mut category_id,
+            &mut subcategory_id,
+            &mut location_id,
+            &mut recipe_type,
+        );
     }
 
     if let Some(aid) = hunting_animal_id.as_deref()
@@ -1228,6 +1187,154 @@ fn build_resolved_context<'a>(
         time_weather,
         day_segment_weights: compute_day_segment_weights(catalog),
         weather_weights: compute_weather_weights(catalog),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_recipe_context(
+    catalog: &GameCatalog,
+    skill_id: Option<&str>,
+    component_id: Option<&str>,
+    rid: &str,
+    category_id: &mut Option<String>,
+    subcategory_id: &mut Option<String>,
+    location_id: &mut Option<String>,
+    recipe_type: &mut Option<String>,
+) {
+    let apply_cat_sub = |cat: &Option<String>,
+                         sub: &Option<String>,
+                         category_id: &mut Option<String>,
+                         subcategory_id: &mut Option<String>| {
+        if category_id.is_none() {
+            category_id.clone_from(cat);
+        }
+        if subcategory_id.is_none() {
+            subcategory_id.clone_from(sub);
+        }
+    };
+
+    match skill_id {
+        Some("MelvorBase:Woodcutting") => {
+            if let Some(r) = catalog.woodcutting_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Mining") => {
+            if let Some(r) = catalog.mining_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Fishing") => {
+            if let Some(r) = catalog.fishing_recipes.get(rid) {
+                if location_id.is_none() {
+                    *location_id = Some(r.location.clone());
+                }
+                if subcategory_id.is_none() {
+                    subcategory_id.clone_from(&r.subcategory);
+                }
+            }
+        }
+        Some(
+            "MelvorBase:Smithing"
+            | "MelvorBase:Fletching"
+            | "MelvorBase:Crafting"
+            | "MelvorBase:Runecrafting"
+            | "MelvorBase:Beastcrafting",
+        ) => {
+            if let Some(r) = catalog.artisan_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Cooking") => {
+            if let Some(r) = catalog.cooking_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Herblore") => {
+            if let Some(r) = catalog.herblore_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Firemaking") => {
+            if let Some(r) = catalog.firemaking_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            }
+        }
+        Some("MelvorBase:Thieving") => {
+            if let Some(r) = catalog.thieving_recipes.get(rid) {
+                if category_id.is_none() {
+                    *category_id = Some(r.category.clone());
+                }
+                if location_id.is_none() {
+                    *location_id = Some(r.category.clone());
+                }
+                if recipe_type.is_none() {
+                    recipe_type.clone_from(&r.recipe_type);
+                }
+            }
+        }
+        Some("MelvorBase:Farming") => {
+            if component_id == Some("GrainMill") {
+                if let Some(r) = catalog.grain_mill_recipes.get(rid) {
+                    if category_id.is_none() {
+                        category_id.clone_from(&r.category);
+                    }
+                } else if let Some(r) = catalog.farming_recipes.get(rid)
+                    && category_id.is_none()
+                {
+                    *category_id = Some(r.category.clone());
+                }
+            } else if let Some(r) = catalog.farming_recipes.get(rid) {
+                if category_id.is_none() {
+                    *category_id = Some(r.category.clone());
+                }
+            } else if let Some(r) = catalog.grain_mill_recipes.get(rid)
+                && category_id.is_none()
+            {
+                category_id.clone_from(&r.category);
+            }
+        }
+        Some(_) => {}
+        None => {
+            if let Some(r) = catalog.woodcutting_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.mining_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.fishing_recipes.get(rid) {
+                if location_id.is_none() {
+                    *location_id = Some(r.location.clone());
+                }
+                if subcategory_id.is_none() {
+                    subcategory_id.clone_from(&r.subcategory);
+                }
+            } else if let Some(r) = catalog.artisan_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.cooking_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.herblore_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.firemaking_recipes.get(rid) {
+                apply_cat_sub(&r.category, &r.subcategory, category_id, subcategory_id);
+            } else if let Some(r) = catalog.thieving_recipes.get(rid) {
+                if category_id.is_none() {
+                    *category_id = Some(r.category.clone());
+                }
+                if location_id.is_none() {
+                    *location_id = Some(r.category.clone());
+                }
+                if recipe_type.is_none() {
+                    recipe_type.clone_from(&r.recipe_type);
+                }
+            } else if let Some(r) = catalog.farming_recipes.get(rid) {
+                if category_id.is_none() {
+                    *category_id = Some(r.category.clone());
+                }
+            } else if let Some(r) = catalog.grain_mill_recipes.get(rid)
+                && category_id.is_none()
+            {
+                category_id.clone_from(&r.category);
+            }
+        }
     }
 }
 
@@ -2837,18 +2944,21 @@ pub fn aggregate_stats(
 
     for eff_id in &ctx.active_overgrowth_effects {
         if let Some(eff) = catalog.overgrowth_effects.get(eff_id)
-            && resolved
-                .category_id
-                .as_deref()
-                .is_none_or(|c| c == eff.applies_to_category)
+            && resolved.recipe_id.is_some()
+            && (eff.applies_to_category.is_empty()
+                || resolved.category_id.as_deref() == Some(eff.applies_to_category.as_str()))
         {
+            let binding = TemplateBinding {
+                recipe_id: resolved.recipe_id.as_deref(),
+                ..Default::default()
+            };
             collector.apply_components(
                 ModifierSourceKind::OvergrowthEffect,
                 &eff.id,
                 &eff.display_name,
                 &eff.bonuses,
                 1.0,
-                &default_binding,
+                &binding,
             );
         }
     }
@@ -2881,16 +2991,13 @@ pub fn aggregate_stats(
         }
     }
 
-    // ==================== Pass 2a: Farming `BonusesWhenGrown` (honoring displacement & `PercentBonusesWhileGrowing`) ====================
+    // ==================== Pass 2a: Farming `BonusesWhenGrown` (honoring displacement & per-plot `PercentBonusesWhileGrowing`) ====================
     let farming_displaced = ctx
         .displace_global_buffs
         .unwrap_or(profile.farming.displace_global_buffs);
     if !farming_displaced {
         let check_farming_unlocks = !profile.farming.unlocked_plots.is_empty()
             || !profile.unlocked_farming_plots.is_empty();
-        let pct_while_growing = collector
-            .current_component_sum("MelvorBase:FarmingAction", "PercentBonusesWhileGrowing")
-            .max(0.0);
 
         for (plot_id, assignment) in &profile.farming.plot_assignments {
             if ctx.displaced_farming_plots.contains(plot_id) {
@@ -2911,7 +3018,39 @@ pub fn aggregate_stats(
             let mult = if assignment.providing_bonuses {
                 1.0
             } else {
-                pct_while_growing
+                // Matches `ActiveFarmingPlot.GrowingState.AddBonusesWhileGrowing`: each growing
+                // plot evaluates `PercentBonusesWhileGrowing` against its own Farming context
+                // (`Farming::Passive`, `plot_id`, `recipe_id`, `recipe.category`).
+                let mut plot_ctx = ModifierContext::for_skill("MelvorBase:Farming")
+                    .with_farming_plot(plot_id)
+                    .with_recipe(recipe_id)
+                    .with_category(&recipe.category)
+                    .with_time_weather(resolved.time_weather.clone())
+                    .with_displace_global_buffs(true);
+                plot_ctx.farming_watered = assignment.auto_water;
+                plot_ctx.farming_compost_item_id = assignment.compost_item_id.clone();
+                plot_ctx.ignore_unlock_requirements = ctx.ignore_unlock_requirements;
+                plot_ctx.require_consumable_stock = ctx.require_consumable_stock;
+
+                let owned_plot_loadout;
+                let plot_loadout: &SkillLoadout =
+                    if ctx.skill_id.as_deref() == Some("MelvorBase:Farming") {
+                        loadout
+                    } else if let Some(fl) = profile.skill_loadouts.get("MelvorBase:Farming") {
+                        let mut merged = fl.clone();
+                        if !loadout.equipment.is_empty() {
+                            merged.equipment = loadout.equipment.clone();
+                        }
+                        owned_plot_loadout = merged;
+                        &owned_plot_loadout
+                    } else {
+                        loadout
+                    };
+
+                let plot_stats = aggregate_stats(catalog, profile, plot_loadout, &plot_ctx);
+                plot_stats
+                    .component_value("MelvorBase:FarmingAction", "PercentBonusesWhileGrowing")
+                    .max(0.0)
             };
             if mult > 0.0 {
                 collector.apply_bundle(
@@ -2943,6 +3082,46 @@ pub fn aggregate_stats(
                     1.0,
                     &default_binding,
                 );
+            }
+        }
+    }
+
+    // ==================== Pass 2c: CombatArea & Dungeon `Effect.Modifiers` ====================
+    // Matches `CombatAreasComponent.AddCurrentArea` & `CombatAreasStats.ModifyAreaEffectMagnitude`:
+    //   multiplier = (DisableAreaEffect > 0.0) ? 0 : max(0, (int)(FlatAreaEffectMagnitude * 100.0) + Effect.Magnitude)
+    if let Some(area_id) = resolved.combat_area_id.as_deref() {
+        let area_effect: Option<(&str, &str, &mi2_data::CombatAreaEffect)> = catalog
+            .combat_areas
+            .get(area_id)
+            .and_then(|a| {
+                a.effect
+                    .as_ref()
+                    .map(|e| (a.id.as_str(), a.display_name.as_str(), e))
+            })
+            .or_else(|| {
+                catalog.dungeons.get(area_id).and_then(|d| {
+                    d.effect
+                        .as_ref()
+                        .map(|e| (d.id.as_str(), d.display_name.as_str(), e))
+                })
+            });
+        if let Some((src_id, src_name, effect)) = area_effect {
+            let disable =
+                collector.current_component_sum("MelvorBase:CombatAreas", "DisableAreaEffect");
+            if disable <= 0.0 {
+                let flat_mag = collector
+                    .current_component_sum("MelvorBase:CombatAreas", "FlatAreaEffectMagnitude");
+                let effective_mag = ((flat_mag * 100.0).trunc() as i32 + effect.magnitude).max(0);
+                if effective_mag > 0 {
+                    collector.apply_bundle(
+                        ModifierSourceKind::CombatAreaEffect,
+                        src_id,
+                        &format!("{src_name} (Area Effect)"),
+                        &effect.modifiers,
+                        f64::from(effective_mag),
+                        &default_binding,
+                    );
+                }
             }
         }
     }
@@ -3092,8 +3271,9 @@ impl AutoEatConfig {
     }
 
     /// Largest single integer damage instance guaranteed not to one-shot a player standing at the
-    /// lowest reachable steady-state HP (accounting for both `threshold_hp + 1` and worst-case
-    /// post-Auto-Eat HP if `AutoEatLimit` is below `AutoEatThreshold`), assuming food is available.
+    /// lowest reachable steady-state HP (accounting for both `threshold_hp + 1` and all worst-case
+    /// post-Auto-Eat minima including interior step-down boundaries of `floor((limit_hp - hp) / heal)`),
+    /// assuming food is available.
     pub fn safe_max_hit(&self) -> f64 {
         let heal = self.auto_eat_healing();
         if heal <= 0.0 {
@@ -3104,9 +3284,23 @@ impl AutoEatConfig {
         if threshold_hp <= 0.0 {
             return 0.0;
         }
-        let needed_from_one = self.limit_hp() - 1.0;
-        let qty_from_one = (needed_from_one / heal).floor().max(1.0);
-        let min_post_eat_hp = (1.0 + qty_from_one * heal).min(max_hp);
+        let limit_hp = self.limit_hp();
+        let post_eat = |h: f64| -> f64 {
+            let qty = ((limit_hp - h) / heal).floor().max(1.0);
+            (h + qty * heal).min(max_hp)
+        };
+
+        let mut min_post_eat_hp = post_eat(1.0);
+        let k = ((limit_hp - 1.0) / heal).floor();
+        if k >= 2.0 {
+            let h_step = (limit_hp - k * heal).floor() + 1.0;
+            for cand in [h_step - 1.0, h_step, h_step + 1.0] {
+                if cand >= 1.0 && cand <= threshold_hp {
+                    min_post_eat_hp = min_post_eat_hp.min(post_eat(cand));
+                }
+            }
+        }
+
         let min_standing_hp = (threshold_hp + 1.0).min(min_post_eat_hp).min(max_hp);
         (min_standing_hp - 1.0).max(0.0)
     }
