@@ -723,3 +723,90 @@ fn test_owned_pool_quantity_helpers_and_afk_schedule_validation() {
     );
     assert!(AfkSchedule::Continuous.validate().is_ok());
 }
+
+#[test]
+fn test_list_profiles_skips_corrupt_json_and_aligns_summary_id_to_stem() {
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Valid profile saved normally
+    let mut alpha = PlayerProfile {
+        id: "alpha".to_string(),
+        name: "Alpha Hero".to_string(),
+        ..PlayerProfile::default()
+    };
+    alpha.set_skill_level("MelvorBase:Hitpoints", 10);
+    save_profile_atomic(dir.path(), &alpha).expect("save alpha");
+
+    // 2. Corrupt JSON file in the same profiles directory
+    std::fs::write(dir.path().join("corrupt.json"), "{ this is not valid json")
+        .expect("write corrupt.json");
+
+    // 3. Valid profile whose internal `id` differs from its filename stem (manually renamed file)
+    let mut renamed = PlayerProfile {
+        id: "stale_internal_id".to_string(),
+        name: "Renamed Hero".to_string(),
+        ..PlayerProfile::default()
+    };
+    renamed.set_skill_level("MelvorBase:Hitpoints", 25);
+    let renamed_bytes = serde_json::to_vec_pretty(&renamed).expect("serialize renamed");
+    std::fs::write(dir.path().join("renamed_hero.json"), renamed_bytes)
+        .expect("write renamed_hero.json");
+
+    // `list_profiles` must NOT abort on corrupt.json, and must align summary.id to file stems
+    let summaries = list_profiles(dir.path()).expect("list_profiles succeeds despite corrupt file");
+    assert_eq!(summaries.len(), 2);
+    let ids: Vec<&str> = summaries.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha", "renamed_hero"]);
+
+    // Every returned summary.id must resolve via `load_profile`
+    for summary in &summaries {
+        let loaded = load_profile(dir.path(), &summary.id).expect("load_profile resolves stem");
+        assert_eq!(loaded.id, summary.id);
+        assert_eq!(loaded.name, summary.name);
+    }
+}
+
+#[test]
+fn test_equipped_item_quantity_falls_back_to_loadout_ammo_when_ammo_slot_unset() {
+    let mut profile = PlayerProfile::default();
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:IronArrow", 450);
+
+    // Only `loadout.ammo` is populated (`equipment["MelvorBase:Ammo"]` is unset)
+    profile.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        SkillLoadout {
+            ammo: Some(ConsumableSlotConfig {
+                item_id: "MelvorBase:IronArrow".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: None,
+                enabled: true,
+            }),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:IronArrow"), 450);
+
+    // Respects quantity_override when ammo slot is unset
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .ammo
+        .as_mut()
+        .unwrap()
+        .quantity_override = Some(75);
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:IronArrow"), 75);
+
+    // Disabled ammo reports 0 even when pool has stock
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .ammo
+        .as_mut()
+        .unwrap()
+        .enabled = false;
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:IronArrow"), 0);
+}

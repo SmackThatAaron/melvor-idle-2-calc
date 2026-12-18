@@ -795,7 +795,7 @@ pub fn auto_equip_best_owned(
             let Some(tb) = &item.capabilities.toolbelt else {
                 continue;
             };
-            if tb.fits_in_slot != *slot_id {
+            if tb.fits_in_slot != slot_def.fits_type && tb.fits_in_slot != *slot_id {
                 continue;
             }
             let is_cons = is_consumable_toolbelt(item, slot_id);
@@ -818,7 +818,9 @@ pub fn auto_equip_best_owned(
                 continue;
             }
             if is_potion_slot {
-                potion_candidates.push(item.id.clone());
+                if !potion_candidates.contains(&item.id) {
+                    potion_candidates.push(item.id.clone());
+                }
             } else {
                 let is_set = set_member_ids.contains(item.id.as_str());
                 items_for_slot.push((item.id.clone(), quick_item_heuristic(item, goal), is_set));
@@ -894,17 +896,36 @@ pub fn auto_equip_best_owned(
     for set_bonus in catalog.equipment_set_bonuses.values() {
         let mut eq_pairs: Vec<(String, String)> = Vec::new();
         let mut tb_pairs: Vec<(String, String)> = Vec::new();
+        let mut used_tb_slots: BTreeSet<String> = BTreeSet::new();
+        let mut used_tb_items: BTreeSet<String> = BTreeSet::new();
         for item_id in &set_bonus.items {
             if let Some((slot_id, _)) = equip_candidates
                 .iter()
                 .find(|(_, ids)| ids.iter().any(|x| x == item_id))
             {
                 eq_pairs.push((slot_id.clone(), item_id.clone()));
-            } else if let Some((slot_id, _)) = toolbelt_candidates
-                .iter()
-                .find(|(_, ids)| ids.iter().any(|x| x == item_id))
-            {
-                tb_pairs.push((slot_id.clone(), item_id.clone()));
+            } else if !used_tb_items.contains(item_id) {
+                // Prefer the slot already holding `item_id` in `base_loadout` (if unused),
+                // otherwise pick the first unused matching toolbelt slot so sibling utility slots
+                // receive distinct set items without duplicating one item across two slots.
+                let matched_slot = toolbelt_candidates
+                    .iter()
+                    .find(|(slot_id, ids)| {
+                        !used_tb_slots.contains(*slot_id)
+                            && base_loadout.toolbelt.get(*slot_id) == Some(item_id)
+                            && ids.iter().any(|x| x == item_id)
+                    })
+                    .or_else(|| {
+                        toolbelt_candidates.iter().find(|(slot_id, ids)| {
+                            !used_tb_slots.contains(*slot_id) && ids.iter().any(|x| x == item_id)
+                        })
+                    })
+                    .map(|(slot_id, _)| slot_id.clone());
+                if let Some(slot_id) = matched_slot {
+                    used_tb_slots.insert(slot_id.clone());
+                    used_tb_items.insert(item_id.clone());
+                    tb_pairs.push((slot_id, item_id.clone()));
+                }
             }
         }
         let max_achievable = eq_pairs.len().max(tb_pairs.len()) as u32;
@@ -920,6 +941,13 @@ pub fn auto_equip_best_owned(
                 equip_item_safely(catalog, &mut set_seed, slot_id, item_id);
             }
             for (slot_id, item_id) in &tb_pairs {
+                if set_seed
+                    .toolbelt
+                    .iter()
+                    .any(|(other_slot, other_id)| other_slot != slot_id && other_id == item_id)
+                {
+                    continue;
+                }
                 set_seed.toolbelt.insert(slot_id.clone(), item_id.clone());
             }
             set_group_loadouts.push(set_seed.clone());
@@ -1021,6 +1049,13 @@ pub fn auto_equip_best_owned(
                 let mut best_slot_m = cur_m.clone();
                 for item_id in cands {
                     if cur_lo.toolbelt.get(slot_id) == Some(item_id) {
+                        continue;
+                    }
+                    if cur_lo
+                        .toolbelt
+                        .iter()
+                        .any(|(other_slot, other_id)| other_slot != slot_id && other_id == item_id)
+                    {
                         continue;
                     }
                     let mut trial_lo = cur_lo.clone();

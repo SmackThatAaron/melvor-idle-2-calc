@@ -3336,21 +3336,26 @@ pub(crate) fn simulate_chain_trial(
             skill_id,
             target_level,
         } => {
-            let sid = skill_id
+            let raw_sid = skill_id
                 .as_deref()
                 .or(plan.target_skill_id.as_deref())
                 .unwrap_or("MelvorBase:Smithing");
+            let resolved_sid = if raw_sid == "MelvorBase:Combat" {
+                resolve_combat_primary_skill(catalog, &plan.nodes[plan.root_idx].loadout)
+            } else {
+                raw_sid.to_string()
+            };
             let cur_xp = req
                 .profile
                 .skills
-                .get(sid)
+                .get(&resolved_sid)
                 .map_or(0.0, |p| p.xp.max(standard_xp_for_level(p.level.max(1))));
             let xp_needed = (standard_xp_for_level(*target_level) - cur_xp).max(0.0);
             run_target_xp_trial(
                 catalog,
                 req,
                 plan,
-                sid,
+                &resolved_sid,
                 xp_needed,
                 cache,
                 trial_seed,
@@ -5010,6 +5015,106 @@ fn run_target_duration_trial(
     }
 }
 
+/// Resolves `"MelvorBase:Combat"` to the primary combat skill trained by the active
+/// `AttackStance` (falling back to `Attack` / `Ranged` / `Magic` by weapon/style).
+fn resolve_combat_primary_skill(catalog: &GameCatalog, loadout: &SkillLoadout) -> String {
+    let weapon_item_id = loadout
+        .equipment
+        .get("MelvorBase:Weapon")
+        .filter(|id| {
+            catalog
+                .items
+                .get(*id)
+                .is_some_and(|it| it.capabilities.weapon.is_some())
+        })
+        .cloned()
+        .or_else(|| {
+            loadout
+                .equipment
+                .values()
+                .find(|id| {
+                    catalog
+                        .items
+                        .get(*id)
+                        .is_some_and(|it| it.capabilities.weapon.is_some())
+                })
+                .cloned()
+        });
+
+    let weapon_type_id = weapon_item_id
+        .as_deref()
+        .and_then(|wid| catalog.items.get(wid))
+        .and_then(|it| it.capabilities.weapon.as_ref())
+        .map(|w| w.weapon_type.as_str())
+        .unwrap_or("MelvorBase:Melee");
+
+    let allowed_stances = catalog
+        .weapon_types
+        .get(weapon_type_id)
+        .map(|wt| wt.stances.as_slice())
+        .filter(|s| !s.is_empty());
+
+    let stance_id = match (loadout.attack_stance.as_deref(), allowed_stances) {
+        (Some(req), Some(allowed)) if allowed.iter().any(|a| a == req) => req,
+        (Some(req), None) if catalog.attack_stances.contains_key(req) => req,
+        (_, Some(allowed)) => allowed[0].as_str(),
+        _ => "MelvorBase:Stab",
+    };
+
+    if let Some(stance) = catalog.attack_stances.get(stance_id) {
+        if let Some(primary) = stance
+            .experience_gain
+            .iter()
+            .filter(|g| g.experience_per_damage > 0.0 && g.skill_id != "MelvorBase:Hitpoints")
+            .max_by(|a, b| a.experience_per_damage.total_cmp(&b.experience_per_damage))
+        {
+            return primary.skill_id.clone();
+        }
+        if let Some(first) = stance
+            .experience_gain
+            .iter()
+            .find(|g| g.experience_per_damage > 0.0)
+        {
+            return first.skill_id.clone();
+        }
+        if stance.combat_style == "MelvorBase:Ranged" {
+            return "MelvorBase:Ranged".to_string();
+        }
+        if stance.combat_style == "MelvorBase:Magic" {
+            return "MelvorBase:Magic".to_string();
+        }
+    }
+
+    let wt_lower = weapon_type_id.to_ascii_lowercase();
+    if wt_lower.contains("bow") || wt_lower.contains("ranged") || wt_lower.contains("throw") {
+        "MelvorBase:Ranged".to_string()
+    } else if wt_lower.contains("staff")
+        || wt_lower.contains("wand")
+        || wt_lower.contains("magic")
+        || wt_lower.contains("tome")
+    {
+        "MelvorBase:Magic".to_string()
+    } else {
+        "MelvorBase:Attack".to_string()
+    }
+}
+
+fn target_skill_xp_from_map(
+    catalog: &GameCatalog,
+    xp_by_skill: &BTreeMap<String, f64>,
+    skill_id: &str,
+) -> f64 {
+    if skill_id == "MelvorBase:Combat" {
+        xp_by_skill
+            .iter()
+            .filter(|(k, _)| catalog.skills.get(*k).is_some_and(|s| s.is_combat))
+            .map(|(_, &v)| v)
+            .sum()
+    } else {
+        xp_by_skill.get(skill_id).copied().unwrap_or(0.0)
+    }
+}
+
 /// Solves `CalcMode::TargetLevel` / `CalcMode::TargetXp` over the full chain via bracketed search.
 #[allow(clippy::too_many_arguments)]
 fn run_target_xp_trial(
@@ -5028,7 +5133,7 @@ fn run_target_xp_trial(
     let eval_at =
         |n: u64, cap: bool| run_target_qty_trial(catalog, req, plan, n, cache, trial_seed, cap);
     let probe = eval_at(10, false);
-    let xp10 = probe.xp_by_skill.get(skill_id).copied().unwrap_or(0.0);
+    let xp10 = target_skill_xp_from_map(catalog, &probe.xp_by_skill, skill_id);
     if xp10 <= 1e-9 {
         return eval_at(1, capture_stats);
     }
@@ -5036,12 +5141,12 @@ fn run_target_xp_trial(
     let s = eval_at(guess, false);
     let mut lo = 0u64;
     let mut hi = guess;
-    if s.xp_by_skill.get(skill_id).copied().unwrap_or(0.0) < xp_needed {
+    if target_skill_xp_from_map(catalog, &s.xp_by_skill, skill_id) < xp_needed {
         lo = guess;
         hi = guess.saturating_mul(2).max(guess + 1);
         for _ in 0..16 {
             let sh = eval_at(hi, false);
-            if sh.xp_by_skill.get(skill_id).copied().unwrap_or(0.0) >= xp_needed {
+            if target_skill_xp_from_map(catalog, &sh.xp_by_skill, skill_id) >= xp_needed {
                 break;
             }
             lo = hi;
@@ -5054,7 +5159,7 @@ fn run_target_xp_trial(
         guess = (guess / 2).max(1);
         while guess > 0 {
             let sl = eval_at(guess, false);
-            if sl.xp_by_skill.get(skill_id).copied().unwrap_or(0.0) < xp_needed {
+            if target_skill_xp_from_map(catalog, &sl.xp_by_skill, skill_id) < xp_needed {
                 lo = guess;
                 break;
             }
@@ -5068,7 +5173,7 @@ fn run_target_xp_trial(
         }
         let mid = lo + (hi - lo) / 2;
         let sm = eval_at(mid, false);
-        if sm.xp_by_skill.get(skill_id).copied().unwrap_or(0.0) >= xp_needed {
+        if target_skill_xp_from_map(catalog, &sm.xp_by_skill, skill_id) >= xp_needed {
             hi = mid;
         } else {
             lo = mid;
@@ -5407,7 +5512,12 @@ pub(crate) fn aggregate_chain_trials(
         // Populate ConsumableUsageSummary entries
         for (cid, total_consumed) in cons_totals {
             let mode = consumable_mode_for_item(catalog, &node.loadout, &cid);
-            let start_stock = req.profile.owned_pool.consumable_quantity(&cid);
+            let start_stock =
+                if catalog.currencies.contains_key(&cid) || cid == "MelvorBase:PrayerPoints" {
+                    req.profile.owned_pool.currency(&cid).max(0) as u64
+                } else {
+                    req.profile.owned_pool.consumable_quantity(&cid)
+                };
             let burn_rate = safe_div(total_consumed, node_h);
             let runtime = if mode == DepletionMode::Deplete && burn_rate > 1e-9 {
                 Some(start_stock as f64 / burn_rate)
@@ -5540,6 +5650,9 @@ fn consumable_mode_for_item(
     loadout: &SkillLoadout,
     item_id: &str,
 ) -> DepletionMode {
+    if item_id == "MelvorBase:PrayerPoints" {
+        return loadout.prayer_depletion_mode;
+    }
     for slot in [
         &loadout.food,
         &loadout.potion,

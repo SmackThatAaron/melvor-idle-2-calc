@@ -28,6 +28,7 @@ import {
   syncSteamData,
 } from "./lib/ipc";
 import {
+  buildDefaultSkills,
   createDefaultProfile,
   type AfkSchedule,
   type CatalogIndexDto,
@@ -91,6 +92,7 @@ export function App() {
   } | null>(null);
 
   const isMountedRef = useRef(true);
+  const isProfileDirtyRef = useRef(false);
   const catalogReqSeqRef = useRef(0);
   const profileLoadSeqRef = useRef(0);
   const createSeqRef = useRef(0);
@@ -104,12 +106,33 @@ export function App() {
     document.title = TAB_TITLES[activeTab];
   }, [activeTab]);
 
+  // Hydrate untouched starter profile's skills once the live catalog loads so first launch
+  // displays realistic starting levels (Hitpoints 10, all others 1) instead of Total Lv 0.
+  useEffect(() => {
+    if (!catalog || isProfileDirty) return;
+    setActiveProfile((prev) => {
+      if (Object.keys(prev.skills).length > 0) return prev;
+      return { ...prev, skills: buildDefaultSkills(catalog) };
+    });
+  }, [catalog, isProfileDirty]);
+
+  useEffect(() => {
+    isProfileDirtyRef.current = isProfileDirty;
+  }, [isProfileDirty]);
+
   const fetchCatalog = useCallback(async () => {
     const seq = ++catalogReqSeqRef.current;
     try {
       const idx = await getCatalogIndex();
       if (!isMountedRef.current || seq !== catalogReqSeqRef.current) return;
       setCatalog(idx);
+      if (!isProfileDirtyRef.current) {
+        setActiveProfile((prev) =>
+          Object.keys(prev.skills).length > 0
+            ? prev
+            : { ...prev, skills: buildDefaultSkills(idx) },
+        );
+      }
     } catch {
       // Catalog unavailable until synced.
     }

@@ -5440,3 +5440,718 @@ fn test_review9_slayer_master_currency_node_honors_loadout_and_consumables() {
         rep.byproduct_gp
     );
 }
+
+#[test]
+fn test_final_review_auto_equip_utility_slots_fits_type_no_duplication_and_potion_unlock() {
+    let mut cat = build_supply_chain_catalog();
+
+    // Two sibling live-style Utility slots sharing the same `fits_type` ("MelvorBase:MiningUtility")
+    // while having distinct slot IDs ("MelvorBase:MiningUtility1" and "MelvorBase:MiningUtility2").
+    for slot_id in ["MelvorBase:MiningUtility1", "MelvorBase:MiningUtility2"] {
+        cat.toolbelt_slots.insert(
+            slot_id.to_string(),
+            ToolbeltSlot {
+                id: slot_id.to_string(),
+                display_name: slot_id.to_string(),
+                skill_id: Some("MelvorBase:Mining".to_string()),
+                fits_type: "MelvorBase:MiningUtility".to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+    }
+
+    // Also add a live-style Mining Potion slot whose `id` differs from its `fits_type` and is
+    // initially gated behind Mining Level 50, to verify stats.rs potion slot unlock matching.
+    cat.toolbelt_slots.insert(
+        "MelvorBase:MiningPotionSlot1".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:MiningPotionSlot1".to_string(),
+            display_name: "Mining Potion Slot 1".to_string(),
+            skill_id: Some("MelvorBase:Mining".to_string()),
+            fits_type: "MelvorBase:MiningPotion".to_string(),
+            unlock_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Mining".to_string(),
+                    level: 50,
+                },
+            }],
+        },
+    );
+
+    let make_utility = |id: &str, name: &str, speed_reduction: f64| -> Item {
+        let mut it = make_item(id, name, 100);
+        it.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "MelvorBase:MiningUtility".to_string(),
+            requirements: Vec::new(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Action",
+                    "PercentInterval",
+                    speed_reduction,
+                    Some(json!({
+                        "Component": { "Entity": "MelvorBase:Mining", "Component": "Action" }
+                    })),
+                )],
+                combat_effect: Vec::new(),
+            }),
+            can_equip_quantity: false,
+            consumes_on: Vec::new(),
+        });
+        it
+    };
+
+    // Two distinct MiningUtility items — UtilA is stronger (-20%), UtilB is second-best (-10%).
+    // Also add a 2-piece toolbelt set bonus spanning both to cover set-seed construction too!
+    cat.items.insert(
+        "MelvorBase:MiningUtilA".to_string(),
+        make_utility("MelvorBase:MiningUtilA", "Mining Charm A", -0.20),
+    );
+    cat.items.insert(
+        "MelvorBase:MiningUtilB".to_string(),
+        make_utility("MelvorBase:MiningUtilB", "Mining Charm B", -0.10),
+    );
+    cat.equipment_set_bonuses.insert(
+        "MelvorBase:MinerUtilitySet".to_string(),
+        EquipmentSetBonus {
+            id: "MelvorBase:MinerUtilitySet".to_string(),
+            display_name: "Miner Utility Set".to_string(),
+            items: vec![
+                "MelvorBase:MiningUtilA".to_string(),
+                "MelvorBase:MiningUtilB".to_string(),
+            ],
+            bonuses: vec![EquipmentSetBonusTier {
+                item_count: 2,
+                modifiers: ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![comp_mod(
+                        "MelvorBase:Experience",
+                        "PercentXPGained",
+                        0.15,
+                        Some(json!({
+                            "Component": { "Entity": "MelvorBase:Mining", "Component": "Experience" }
+                        })),
+                    )],
+                    combat_effect: Vec::new(),
+                },
+            }],
+        },
+    );
+
+    let mut pot = make_item("MelvorBase:MiningPotI", "Mining Potion I", 50);
+    pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:MiningPotion".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:Action",
+                "PercentInterval",
+                -0.12,
+                Some(json!({
+                    "Component": { "Entity": "MelvorBase:Mining", "Component": "Action" }
+                })),
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: Vec::new(),
+    });
+    cat.items.insert(pot.id.clone(), pot);
+
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Mining", 20);
+    profile
+        .owned_pool
+        .owned_items
+        .insert("MelvorBase:MiningUtilA".to_string());
+    profile
+        .owned_pool
+        .owned_items
+        .insert("MelvorBase:MiningUtilB".to_string());
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:MiningPotI", 100);
+
+    // 1. Verify stats.rs potion slot unlock matching `slot_def.fits_type == tb.fits_in_slot`:
+    //    Locked at Mining Lv 20 -> potion modifier is NOT applied; unlocked at Lv 50 -> applied!
+    let pot_loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:MiningPotI".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: None,
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    let mining_ctx = mi2_sim::stats::ModifierContext::for_skill("MelvorBase:Mining");
+    let locked_stats = mi2_sim::stats::aggregate_stats(&cat, &profile, &pot_loadout, &mining_ctx);
+    assert!(
+        approx_eq(
+            locked_stats.component_value("MelvorBase:Action", "PercentInterval"),
+            0.0,
+            1e-9
+        ),
+        "locked potion slot matched via fits_type must block potion bonus"
+    );
+    let mut unlocked_profile = profile.clone();
+    unlocked_profile.set_skill_level("MelvorBase:Mining", 50);
+    let unlocked_stats =
+        mi2_sim::stats::aggregate_stats(&cat, &unlocked_profile, &pot_loadout, &mining_ctx);
+    assert!(
+        approx_eq(
+            unlocked_stats.component_value("MelvorBase:Action", "PercentInterval"),
+            -0.12,
+            1e-9
+        ),
+        "unlocked potion slot matched via fits_type must apply potion bonus"
+    );
+
+    // 2. Verify Auto-Equip Best Owned equips BOTH distinct `*Utility` items across Utility1 & Utility2
+    //    without duplicating one item across sibling slots!
+    let cat_arc = Arc::new(cat);
+    let runner = SimRunner::new(Arc::clone(&cat_arc), profile.clone());
+    let target = AutoEquipTarget::SkillAction(SkillActionTarget::Mining {
+        recipe_id: "MelvorBase:MineCopper".to_string(),
+    });
+    let res = runner.auto_equip_best_owned(&profile, &target, AutoEquipGoal::MaxXpPerHr, false);
+    let u1 = res
+        .recommended_loadout
+        .toolbelt
+        .get("MelvorBase:MiningUtility1")
+        .map(String::as_str);
+    let u2 = res
+        .recommended_loadout
+        .toolbelt
+        .get("MelvorBase:MiningUtility2")
+        .map(String::as_str);
+    assert!(
+        u1.is_some() && u2.is_some(),
+        "Auto-Equip must populate both MiningUtility1 and MiningUtility2 (got {:?})",
+        res.recommended_loadout.toolbelt
+    );
+    assert_ne!(
+        u1, u2,
+        "Auto-Equip must never duplicate one unique utility item across sibling slots (got {:?})",
+        res.recommended_loadout.toolbelt
+    );
+    let equipped_set: std::collections::BTreeSet<&str> = [u1.unwrap(), u2.unwrap()].into();
+    assert_eq!(
+        equipped_set,
+        std::collections::BTreeSet::from(["MelvorBase:MiningUtilA", "MelvorBase:MiningUtilB"])
+    );
+    assert!(
+        res.recommended_xp_per_hr > res.baseline_xp_per_hr,
+        "equipping both utility items must improve XP/hr ({} vs {})",
+        res.recommended_xp_per_hr,
+        res.baseline_xp_per_hr
+    );
+}
+
+fn build_ranged_prayer_combat_catalog() -> GameCatalog {
+    let mut ccat = build_combat_auto_equip_catalog();
+    ccat.skills.insert(
+        "MelvorBase:Ranged".to_string(),
+        make_skill("MelvorBase:Ranged", "Ranged", true),
+    );
+    ccat.skills.insert(
+        "MelvorBase:Prayer".to_string(),
+        make_skill("MelvorBase:Prayer", "Prayer", true),
+    );
+    ccat.currencies.insert(
+        "MelvorBase:PrayerPoints".to_string(),
+        Currency {
+            id: "MelvorBase:PrayerPoints".to_string(),
+            display_name: "Prayer Points".to_string(),
+            display_name_short: "PP".to_string(),
+            icon: String::new(),
+            display_priority: 2,
+        },
+    );
+    ccat.combat_styles.insert(
+        "MelvorBase:Ranged".to_string(),
+        CombatStyle {
+            id: "MelvorBase:Ranged".to_string(),
+            display_name: "Ranged".to_string(),
+            icon: String::new(),
+            max_hitpoints_level: "MelvorBase:Hitpoints".to_string(),
+            max_ward_stat: "MelvorBase:MaximumWard".to_string(),
+            armour_stat: "MelvorBase:Armour".to_string(),
+            lifesteal_stat: "MelvorBase:Lifesteal".to_string(),
+            attack_interval_stat: "MelvorBase:AttackInterval".to_string(),
+            accuracy_rating_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Ranged".to_string(),
+                ratio: 1.0,
+            }],
+            evasion_levels: vec![LevelRatio {
+                level_id: "MelvorBase:Defence".to_string(),
+                ratio: 1.0,
+            }],
+            max_hit_formula: Some(TypedData {
+                kind: "MelvorBase:StrengthBonus".to_string(),
+                data: json!({
+                    "StrengthBonusStat": "MelvorBase:RangedStrengthBonus",
+                    "Levels": [{ "Level": "MelvorBase:Ranged", "Ratio": 1.0 }]
+                }),
+            }),
+            combat_level_ratios: vec![LevelRatio {
+                level_id: "MelvorBase:Ranged".to_string(),
+                ratio: 0.65,
+            }],
+            uses_spells: false,
+        },
+    );
+    ccat.attack_stances.insert(
+        "MelvorBase:Accurate".to_string(),
+        AttackStance {
+            id: "MelvorBase:Accurate".to_string(),
+            display_name: "Accurate".to_string(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Ranged".to_string(),
+            accuracy_stat: "MelvorBase:AccurateAttackBonus".to_string(),
+            evasion_stat: "MelvorBase:SlashDefenceBonus".to_string(),
+            experience_gain: vec![
+                DamageExperienceGain {
+                    skill_id: "MelvorBase:Hitpoints".to_string(),
+                    experience_per_damage: 0.133,
+                },
+                DamageExperienceGain {
+                    skill_id: "MelvorBase:Ranged".to_string(),
+                    experience_per_damage: 0.4,
+                },
+            ],
+            bonuses: None,
+        },
+    );
+    ccat.weapon_types.insert(
+        "MelvorBase:Bow".to_string(),
+        WeaponType {
+            id: "MelvorBase:Bow".to_string(),
+            display_name: "Bow".to_string(),
+            stances: vec!["MelvorBase:Accurate".to_string()],
+        },
+    );
+    for id in [
+        "MelvorBase:AccurateAttackBonus",
+        "MelvorBase:RangedStrengthBonus",
+    ] {
+        ccat.combat_stats.insert(
+            id.to_string(),
+            CombatStatDef {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                display_name_short: None,
+                icon: String::new(),
+                is_percent: false,
+                allow_negative: true,
+                display_priority: 0,
+                category: None,
+            },
+        );
+    }
+    ccat.equipment_slots.insert(
+        "MelvorBase:Ammo".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:Ammo".to_string(),
+            display_name: "Ammo".to_string(),
+            fits_type: "MelvorBase:Ammo".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    ccat.prayer_slots.insert(
+        "MelvorBase:CombatPrayer".to_string(),
+        PrayerSlot {
+            id: "MelvorBase:CombatPrayer".to_string(),
+            fits_type: "MelvorBase:CombatPrayer".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    let mut bow = make_item("MelvorBase:TestBow", "Test Bow", 100);
+    bow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: Vec::new(),
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([
+                ("MelvorBase:AttackInterval".to_string(), 2_000.0),
+                ("MelvorBase:AccurateAttackBonus".to_string(), 25.0),
+            ]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 20.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: vec![AttackChance {
+            attack_id: "MelvorBase:NormalAttack".to_string(),
+            chance: 1.0,
+        }],
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    bow.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "MelvorBase:Bow".to_string(),
+        damage_type: "MelvorBase:Normal".to_string(),
+        elements: vec!["MelvorBase:Neutral".to_string()],
+        required_ammo_type: Some("MelvorBase:Arrows".to_string()),
+    });
+    ccat.items.insert(bow.id.clone(), bow);
+
+    let mut arrow = make_item("MelvorBase:IronArrow", "Iron Arrow", 5);
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".to_string(),
+        occupies_slots: Vec::new(),
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:RangedStrengthBonus".to_string(), 15.0)]),
+            power_ratings: BTreeMap::new(),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:Character",
+                "PercentMaxHit",
+                0.08,
+                Some(char_ctx("Player")),
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: Some("MelvorBase:Arrows".to_string()),
+        consumes_on: Vec::new(),
+    });
+    ccat.items.insert(arrow.id.clone(), arrow);
+
+    ccat.prayers.insert(
+        "MelvorBase:SharpEye".to_string(),
+        Prayer {
+            id: "MelvorBase:SharpEye".to_string(),
+            display_name: "Sharp Eye".to_string(),
+            icon: String::new(),
+            fits_in_slot: "MelvorBase:CombatPrayer".to_string(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Character",
+                    "PercentMaxHit",
+                    0.10,
+                    Some(char_ctx("Player")),
+                )],
+                combat_effect: Vec::new(),
+            }),
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".to_string(),
+                quantity: 2,
+            },
+            consumes_on: Some(TypedData {
+                kind: "MelvorBase:AttackTurn".to_string(),
+                data: json!({
+                    "Character": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                }),
+            }),
+            unlock_requirements: Vec::new(),
+        },
+    );
+
+    ccat.enemies.insert(
+        "MelvorBase:TargetDummy".to_string(),
+        Enemy {
+            id: "MelvorBase:TargetDummy".to_string(),
+            display_name: "Target Dummy".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([
+                ("MelvorBase:Hitpoints".to_string(), 25),
+                ("MelvorBase:Attack".to_string(), 1),
+                ("MelvorBase:Strength".to_string(), 1),
+                ("MelvorBase:Defence".to_string(), 1),
+            ]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([
+                    ("MelvorBase:AttackInterval".to_string(), 4_000.0),
+                    ("MelvorBase:MeleeStrengthBonus".to_string(), 1.0),
+                ]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 1.0)]),
+                protection_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 1.0)]),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Slash".to_string(),
+                weight: 100.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "MelvorBase:NormalAttack".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    ccat.acquisition_index = AcquisitionIndex::build(&ccat);
+    ccat
+}
+
+#[test]
+fn test_final_review_ranged_ammo_fallback_in_stats_and_combat_when_ammo_slot_unset() {
+    let ccat = Arc::new(build_ranged_prayer_combat_catalog());
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    profile.set_skill_level("MelvorBase:Ranged", 50);
+    profile.set_skill_level("MelvorBase:Defence", 50);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:IronArrow", 1_000);
+
+    // Equip bow ONLY + configure `loadout.ammo` WITHOUT `loadout.equipment["MelvorBase:Ammo"]`!
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    loadout.attack_stance = Some("MelvorBase:Accurate".to_string());
+    loadout.ammo = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:IronArrow".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: None,
+        enabled: true,
+    });
+
+    // 1. stats.rs aggregate_stats applies IronArrow's +8% PercentMaxHit modifier
+    let combat_ctx = mi2_sim::stats::ModifierContext::for_combat();
+    let agg = mi2_sim::stats::aggregate_stats(&ccat, &profile, &loadout, &combat_ctx);
+    assert!(
+        approx_eq(
+            agg.component_value("MelvorBase:Character", "PercentMaxHit"),
+            0.08,
+            1e-9
+        ),
+        "stats.rs must fall back to loadout.ammo when MelvorBase:Ammo equipment slot is unset"
+    );
+
+    // 2. combat/tick.rs fires arrows, deals damage, earns Ranged XP, and consumes ammo!
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+    let res = mi2_sim::combat::simulate_combat_trial_with_config(
+        &ccat,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("MelvorBase:TargetDummy".to_string()),
+        mi2_sim::combat::CombatStopCondition::Kills(5),
+        None,
+        &mi2_sim::combat::CombatSimConfig::default(),
+        &mut rng,
+    );
+    assert_eq!(res.kills, 5, "player must kill target using fallback ammo");
+    assert!(
+        res.ammo_consumed > 0,
+        "fallback ammo must be consumed during ranged attacks"
+    );
+    assert!(
+        res.xp_gained
+            .get("MelvorBase:Ranged")
+            .copied()
+            .unwrap_or(0.0)
+            > 0.0,
+        "fallback ammo must allow ranged XP gain"
+    );
+}
+
+#[test]
+fn test_final_review_prayer_points_supply_tree_mode_and_currency_stock_runtime() {
+    let ccat = Arc::new(build_ranged_prayer_combat_catalog());
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    profile.set_skill_level("MelvorBase:Ranged", 50);
+    profile.set_skill_level("MelvorBase:Defence", 50);
+    profile.set_skill_level("MelvorBase:Prayer", 50);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:IronArrow", 10_000);
+    profile
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 5_000);
+
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    loadout.equipment.insert(
+        "MelvorBase:Ammo".to_string(),
+        "MelvorBase:IronArrow".to_string(),
+    );
+    loadout.attack_stance = Some("MelvorBase:Accurate".to_string());
+    loadout.ammo = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:IronArrow".to_string(),
+        depletion_mode: DepletionMode::Infinite,
+        quantity_override: None,
+        enabled: true,
+    });
+    loadout.prayers.insert(
+        "MelvorBase:CombatPrayer".to_string(),
+        "MelvorBase:SharpEye".to_string(),
+    );
+    loadout.prayer_depletion_mode = DepletionMode::Deplete;
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), loadout.clone());
+
+    let runner = SimRunner::new(Arc::clone(&ccat), profile.clone());
+    let token = SimJobToken::new();
+
+    // Case 1: Deplete mode -> reports currency stock (5,000) and positive finite stock runtime!
+    let mut req_dep = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:TargetDummy".to_string())),
+    );
+    req_dep.mode = CalcMode::TargetQuantity(20);
+    req_dep.stage1_trials = 4;
+    req_dep.stage2_trials = 4;
+    let rep_dep = runner
+        .run_chain_two_stage(&req_dep, &token, |_| {})
+        .expect("Deplete prayer chain succeeds");
+    let pp_dep = rep_dep
+        .root
+        .consumables
+        .iter()
+        .find(|c| c.item_id == "MelvorBase:PrayerPoints")
+        .expect("PrayerPoints entry in Supply Tree");
+    assert_eq!(pp_dep.depletion_mode, DepletionMode::Deplete);
+    assert_eq!(pp_dep.starting_stock, 5_000);
+    assert!(
+        pp_dep.stock_runtime_hours.is_some_and(|h| h > 0.0),
+        "Deplete mode PrayerPoints must compute positive runtime from currency stock (got {:?})",
+        pp_dep.stock_runtime_hours
+    );
+
+    // Case 2: Infinite mode -> reports DepletionMode::Infinite and None finite runtime!
+    loadout.prayer_depletion_mode = DepletionMode::Infinite;
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), loadout);
+    let mut req_inf = ChainRequest::new(
+        profile,
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:TargetDummy".to_string())),
+    );
+    req_inf.mode = CalcMode::TargetQuantity(20);
+    req_inf.stage1_trials = 4;
+    req_inf.stage2_trials = 4;
+    let rep_inf = runner
+        .run_chain_two_stage(&req_inf, &token, |_| {})
+        .expect("Infinite prayer chain succeeds");
+    let pp_inf = rep_inf
+        .root
+        .consumables
+        .iter()
+        .find(|c| c.item_id == "MelvorBase:PrayerPoints")
+        .expect("PrayerPoints entry in Supply Tree (Infinite)");
+    assert_eq!(pp_inf.depletion_mode, DepletionMode::Infinite);
+    assert_eq!(pp_inf.starting_stock, 5_000);
+    assert_eq!(pp_inf.stock_runtime_hours, None);
+}
+
+#[test]
+fn test_final_review_combat_target_level_and_target_xp_default_skill_id_none() {
+    let ccat = Arc::new(build_ranged_prayer_combat_catalog());
+    let mut profile = default_test_profile();
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    profile.set_skill_level("MelvorBase:Ranged", 10); // Lv 10 = 1,154 XP; Lv 12 = 1,584 XP (~430 XP needed)
+    profile.set_skill_level("MelvorBase:Defence", 50);
+
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    loadout.equipment.insert(
+        "MelvorBase:Ammo".to_string(),
+        "MelvorBase:IronArrow".to_string(),
+    );
+    loadout.attack_stance = Some("MelvorBase:Accurate".to_string());
+    loadout.ammo = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:IronArrow".to_string(),
+        depletion_mode: DepletionMode::Infinite,
+        quantity_override: None,
+        enabled: true,
+    });
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), loadout);
+
+    let runner = SimRunner::new(Arc::clone(&ccat), profile.clone());
+    let token = SimJobToken::new();
+
+    // 1. TargetLevel with skill_id: None resolves to active AttackStance's primary skill (Ranged),
+    //    NOT falling back to 1 kill!
+    let mut req_lvl = ChainRequest::new(
+        profile.clone(),
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:TargetDummy".to_string())),
+    );
+    req_lvl.mode = CalcMode::TargetLevel {
+        skill_id: None,
+        target_level: 12,
+    };
+    req_lvl.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+    req_lvl.stage1_trials = 4;
+    req_lvl.stage2_trials = 4;
+    let rep_lvl = runner
+        .run_chain_two_stage(&req_lvl, &token, |_| {})
+        .expect("TargetLevel with skill_id: None on Combat succeeds");
+    let ranged_xp = rep_lvl
+        .xp_by_skill
+        .get("MelvorBase:Ranged")
+        .copied()
+        .unwrap_or(0.0);
+    let expected_delta =
+        mi2_sim::skills::standard_xp_for_level(12) - mi2_sim::skills::standard_xp_for_level(10);
+    assert!(
+        ranged_xp >= expected_delta - 1.0,
+        "TargetLevel(None, 12) must solve Ranged XP >= {} (got {}, kills={})",
+        expected_delta,
+        ranged_xp,
+        rep_lvl.output_quantity
+    );
+    assert!(
+        rep_lvl.output_quantity > 1.5,
+        "TargetLevel(None, 12) must take multiple kills, not degenerate to 1 kill (got {})",
+        rep_lvl.output_quantity
+    );
+
+    // 2. TargetXp with skill_id: None sums all `is_combat` skill XP matching `target_xp_for_map`!
+    let mut req_xp = ChainRequest::new(
+        profile,
+        ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:TargetDummy".to_string())),
+    );
+    req_xp.mode = CalcMode::TargetXp {
+        skill_id: None,
+        xp_gain: 500.0,
+    };
+    req_xp.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+    req_xp.stage1_trials = 4;
+    req_xp.stage2_trials = 4;
+    let rep_xp = runner
+        .run_chain_two_stage(&req_xp, &token, |_| {})
+        .expect("TargetXp with skill_id: None on Combat succeeds");
+    let combined_combat_xp: f64 = rep_xp
+        .xp_by_skill
+        .iter()
+        .filter(|(k, _)| ccat.skills.get(*k).is_some_and(|s| s.is_combat))
+        .map(|(_, &v)| v)
+        .sum();
+    assert!(
+        combined_combat_xp >= 499.0,
+        "TargetXp(None, 500) must reach >= 500 combined combat XP (got {}, kills={})",
+        combined_combat_xp,
+        rep_xp.output_quantity
+    );
+    assert!(
+        rep_xp.output_quantity > 1.5,
+        "TargetXp(None, 500) must take multiple kills (got {})",
+        rep_xp.output_quantity
+    );
+}

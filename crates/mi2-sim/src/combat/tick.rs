@@ -1340,6 +1340,26 @@ pub fn build_fight_snapshot(
         }
     }
 
+    // Fall back to `loadout.ammo` (when enabled) if `"MelvorBase:Ammo"` equipment slot is unset
+    if !loadout.equipment.contains_key("MelvorBase:Ammo")
+        && let Some(ammo_cfg) = &loadout.ammo
+        && ammo_cfg.enabled
+    {
+        let ammo_slot_unlocked =
+            catalog
+                .equipment_slots
+                .get("MelvorBase:Ammo")
+                .is_none_or(|slot_def| {
+                    cfg.ignore_unlock_requirements
+                        || slot_def.unlock_requirements.is_empty()
+                        || evaluate_requirements(&slot_def.unlock_requirements, profile, catalog)
+                            .is_unlocked()
+                });
+        if ammo_slot_unlocked && seen_equip.insert(ammo_cfg.item_id.clone()) {
+            active_equip_items.push(ammo_cfg.item_id.clone());
+        }
+    }
+
     // 2. Resolve weapon capability (fallback to DefaultWeapon: 4000ms Melee Neutral Normal)
     let (weapon_type_id, player_damage_type, weapon_elements, player_required_ammo_type) =
         if let Some(wid) = weapon_item_id.as_deref()
@@ -1455,6 +1475,7 @@ pub fn build_fight_snapshot(
             let mode = loadout
                 .ammo
                 .as_ref()
+                .filter(|a| equipped_ammo == Some(&a.item_id))
                 .map(|a| a.depletion_mode)
                 .unwrap_or(DepletionMode::Deplete);
             (equipped_ammo.cloned(), mode)

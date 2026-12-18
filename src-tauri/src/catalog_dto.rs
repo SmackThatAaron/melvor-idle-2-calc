@@ -46,6 +46,7 @@ pub struct ItemSummaryDto {
     pub is_toolbelt: bool,
     pub is_weapon: bool,
     pub is_food: bool,
+    pub is_compost: bool,
     pub is_openable: bool,
     pub equipment_slot_type: Option<String>,
     pub occupies_slots: Vec<String>,
@@ -597,6 +598,7 @@ pub fn build_catalog_index(
                 is_toolbelt: tb.is_some(),
                 is_weapon: wp.is_some(),
                 is_food: fd.is_some(),
+                is_compost: it.capabilities.compost.is_some(),
                 is_openable: it.capabilities.openable.is_some(),
                 equipment_slot_type: eq.map(|e| e.equipment_type.clone()),
                 occupies_slots: eq

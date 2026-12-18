@@ -2150,6 +2150,36 @@ pub fn aggregate_stats(
         active_equipment_items.insert(slot_id.clone(), item_id.clone());
     }
 
+    // Fall back to `loadout.ammo` (when active) if the `"MelvorBase:Ammo"` equipment slot is unset
+    if !loadout.equipment.contains_key("MelvorBase:Ammo")
+        && let Some(ammo_cfg) = &loadout.ammo
+        && is_consumable_active(ammo_cfg, profile, ctx.require_consumable_stock)
+    {
+        let ammo_slot_ok = if catalog.equipment_slots.is_empty() {
+            true
+        } else {
+            catalog
+                .equipment_slots
+                .get("MelvorBase:Ammo")
+                .is_some_and(|slot_def| {
+                    is_slot_unlocked(
+                        &slot_def.unlock_requirements,
+                        profile,
+                        catalog,
+                        ctx.ignore_unlock_requirements,
+                    )
+                })
+        };
+        if ammo_slot_ok
+            && !active_equipment_items
+                .values()
+                .any(|id| id == &ammo_cfg.item_id)
+        {
+            active_equipment_slots.insert("MelvorBase:Ammo".to_string());
+            active_equipment_items.insert("MelvorBase:Ammo".to_string(), ammo_cfg.item_id.clone());
+        }
+    }
+
     // Identify secondary slots occupied by multi-slot (2H) weapons (e.g., `StoneMallet` with
     // `Type = MelvorBase:Weapon`, `OccupiesSlots = ["MelvorBase:Offhand"]`) so we neither
     // double-count nor falsely satisfy `EquipmentSlotEquipped(Offhand)`.
@@ -2307,17 +2337,25 @@ pub fn aggregate_stats(
         && let Some(item) = catalog.items.get(&potion_cfg.item_id)
         && let Some(tb) = &item.capabilities.toolbelt
     {
-        let slot_ok = catalog
+        let mut matching_slots = catalog
             .toolbelt_slots
-            .get(&tb.fits_in_slot)
-            .is_none_or(|slot_def| {
+            .iter()
+            .filter(|(slot_id, slot_def)| {
+                *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
+            })
+            .peekable();
+        let slot_ok = if matching_slots.peek().is_none() {
+            true
+        } else {
+            matching_slots.any(|(_, slot_def)| {
                 is_slot_unlocked(
                     &slot_def.unlock_requirements,
                     profile,
                     catalog,
                     ctx.ignore_unlock_requirements,
                 )
-            });
+            })
+        };
         if slot_ok {
             unique_toolbelt_item_ids.insert(item.id.clone());
             if let Some(bonuses) = &tb.bonuses {

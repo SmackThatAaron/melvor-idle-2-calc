@@ -267,6 +267,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: true,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -292,6 +293,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -317,6 +319,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Ammo",
         occupies_slots: ["MelvorBase:Ammo"],
@@ -342,6 +345,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: true,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -721,10 +725,10 @@ describe("AutoEatGauge", () => {
     expect(margin).not.toHaveTextContent(/\+130 HP margin/i);
   });
 
-  it("renders red LETHAL ONE-SHOT RISK warning when Enemy Max Hit >= Auto-Eat Safe Max Hit", () => {
+  it("renders red LETHAL ONE-SHOT RISK warning when Enemy Max Hit > Auto-Eat Safe Max Hit", () => {
     render(
       <AutoEatGauge
-        enemyMaxHit={290}
+        enemyMaxHit={291}
         autoEatThresholdHp={240}
         autoEatSafeMaxHit={290}
         playerMaxHp={600}
@@ -767,6 +771,30 @@ describe("AutoEatGauge", () => {
     const badge = screen.getByTestId("autoeat-status-badge");
     expect(badge).toHaveTextContent(/FOOD EXHAUSTION RISK/i);
     expect(badge).toHaveAttribute("data-safety", "warning");
+  });
+
+  it("treats enemyMaxHit === autoEatSafeMaxHit as SAFE with +0 HP margin (matching Rust > semantics)", () => {
+    render(
+      <AutoEatGauge
+        enemyMaxHit={240}
+        autoEatThresholdHp={240}
+        autoEatSafeMaxHit={240}
+        playerMaxHp={600}
+        playerMaxWard={0}
+        lethalOneShotWarning={false}
+        foodExhaustionDeathRate={0}
+        deathProbability={0}
+        survivalProbability={1}
+        autoEatTriggersPerHr={10}
+        foodPerHr={10}
+        foodGpCostPerHr={800}
+      />,
+    );
+
+    const badge = screen.getByTestId("autoeat-status-badge");
+    expect(badge).toHaveTextContent(/SAFE/i);
+    expect(badge).toHaveAttribute("data-safety", "safe");
+    expect(screen.getByTestId("autoeat-margin-badge")).toHaveTextContent("+0 HP margin");
   });
 });
 
@@ -1221,5 +1249,104 @@ describe("CombatLabView", () => {
       });
       expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/SAFE/i);
     });
+  });
+
+  it("renders Darkness as level with -5% per level penalty and keeps lethal Dungeon wave from being overwritten by non-lethal waves", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"]!;
+
+    // Build a Dungeon report where Wave 1 is lethal (margin -10) and Wave 2 is non-lethal
+    // (even with a smaller numeric margin -25), plus Wave 3 at exact equality enemyMaxHit === safeMaxHit (Safe).
+    const dungeonWithLethalGuard: CombatLabReport = {
+      ...buildDungeonReport(combatLoadout),
+      dungeon_waves: [
+        {
+          wave_index: 0,
+          enemy_id: "MelvorBase:Goblin",
+          enemy_name: "Goblin",
+          count: 1,
+          encounter_summary: {
+            ...buildEncounter("MelvorBase:Goblin", 250, 240, 240, true),
+          },
+        },
+        {
+          wave_index: 1,
+          enemy_id: "MelvorBase:SkeletonKing",
+          enemy_name: "Skeleton King",
+          count: 1,
+          encounter_summary: {
+            ...buildEncounter("MelvorBase:SkeletonKing", 265, 240, 240, false),
+          },
+        },
+        {
+          wave_index: 2,
+          enemy_id: "MelvorBase:Goblin",
+          enemy_name: "Boundary Guard",
+          count: 1,
+          encounter_summary: {
+            ...buildEncounter("MelvorBase:Goblin", 240, 240, 240, false),
+          },
+        },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "run_combat_lab") {
+        const req = args.req as CombatLabRequest;
+        if ("Dungeon" in req.target) {
+          return dungeonWithLethalGuard;
+        }
+        return buildEnemyReport(req.target, combatLoadout);
+      }
+      return null;
+    });
+
+    // 1. Skeleton King appears in Dark Crypt (darkness: 15) -> must display "Darkness 15 (-75%)", NOT "Darkness 15%"
+    const { rerender } = render(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{
+          EnemyInArea: { enemy_id: "MelvorBase:SkeletonKing", area_id: "MelvorBase:Crypt" },
+        }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    const areaSelect = await screen.findByLabelText(/Combat area/i);
+    expect(within(areaSelect).getByText(/Darkness 15 \(-75%\)/)).toBeInTheDocument();
+    expect(within(areaSelect).queryByText(/Darkness 15%/)).not.toBeInTheDocument();
+
+    // 2. Dungeon worst-wave comparator preserves Wave 1 (lethal) over Wave 2 (non-lethal),
+    //    and Wave 3 (240 vs 240 exact equality) displays Safe rather than Lethal!
+    rerender(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Dungeon: "MelvorBase:CryptDungeon" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Worst Wave: Wave 1 · Goblin/i)).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+    const waveTable = screen.getByTestId("dungeon-waves-table");
+    const boundaryRow = within(waveTable).getByText("Boundary Guard").closest("tr")!;
+    expect(within(boundaryRow).getByText(/SAFE \(\+0\)/i)).toBeInTheDocument();
   });
 });

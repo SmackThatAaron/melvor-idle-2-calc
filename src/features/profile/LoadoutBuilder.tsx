@@ -77,7 +77,10 @@ function isTrap(item: ItemSummaryDto): boolean {
 }
 
 function isAmmo(item: ItemSummaryDto): boolean {
-  return item.ammo_type !== null;
+  return (
+    item.equipment_slot_type === "MelvorBase:Ammo" ||
+    (!item.is_weapon && item.ammo_type !== null)
+  );
 }
 
 export function LoadoutBuilder({
@@ -248,11 +251,29 @@ export function LoadoutBuilder({
     );
   }, [targetOptions, selectedTargetKey, isCombatContext, enemyOverrideId]);
 
-  // Equip an item into an equipment slot while resolving 2-handed `occupies_slots` conflicts.
+  const ammoSlotId = useMemo(
+    () =>
+      catalog.equipment_slots.find(
+        (s) => s.id === "MelvorBase:Ammo" || s.fits_type === "MelvorBase:Ammo",
+      )?.id ?? "MelvorBase:Ammo",
+    [catalog.equipment_slots],
+  );
+
+  // Equip an item into an equipment slot while resolving 2-handed `occupies_slots` conflicts
+  // and keeping `equipment["MelvorBase:Ammo"]` <-> `loadout.ammo` synchronized bidirectionally.
   const handleEquipmentChange = (slotId: string, itemId: string) => {
+    const isAmmoSlot =
+      slotId === ammoSlotId ||
+      slotId === "MelvorBase:Ammo" ||
+      catalog.equipment_slots.find((s) => s.id === slotId)?.fits_type === "MelvorBase:Ammo";
     const nextEquip = { ...activeLoadout.equipment };
+    let nextAmmo = activeLoadout.ammo;
     if (!itemId) {
+      const removedId = nextEquip[slotId];
       delete nextEquip[slotId];
+      if (isAmmoSlot || (removedId && nextAmmo?.item_id === removedId)) {
+        nextAmmo = null;
+      }
     } else {
       // Remove any existing item that occupies `slotId`.
       for (const [otherSlot, otherItemId] of Object.entries(nextEquip)) {
@@ -268,12 +289,24 @@ export function LoadoutBuilder({
         for (const occ of chosen.occupies_slots) {
           if (occ !== slotId) {
             delete nextEquip[occ];
+            if (occ === ammoSlotId || occ === "MelvorBase:Ammo") {
+              nextAmmo = null;
+            }
           }
         }
       }
       nextEquip[slotId] = itemId;
+      if (isAmmoSlot) {
+        const sameAmmo = nextAmmo?.item_id === itemId;
+        nextAmmo = {
+          item_id: itemId,
+          depletion_mode: nextAmmo?.depletion_mode ?? "Deplete",
+          quantity_override: sameAmmo ? (nextAmmo?.quantity_override ?? null) : null,
+          enabled: true,
+        };
+      }
     }
-    commitLoadout({ ...activeLoadout, equipment: nextEquip });
+    commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: nextAmmo });
   };
 
   const handleToolbeltChange = (slotId: string, itemId: string) => {
@@ -288,26 +321,57 @@ export function LoadoutBuilder({
     patch: Partial<ConsumableSlotConfig> | null,
   ) => {
     if (patch === null) {
+      if (field === "ammo") {
+        const nextEquip = { ...activeLoadout.equipment };
+        delete nextEquip[ammoSlotId];
+        delete nextEquip["MelvorBase:Ammo"];
+        commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: null });
+        return;
+      }
       commitLoadout({ ...activeLoadout, [field]: null });
       return;
     }
     const existing = activeLoadout[field];
-    const itemId = patch.item_id ?? existing?.item_id ?? "";
+    const itemId =
+      patch.item_id ??
+      existing?.item_id ??
+      (field === "ammo"
+        ? (activeLoadout.equipment[ammoSlotId] ?? activeLoadout.equipment["MelvorBase:Ammo"] ?? "")
+        : "");
     if (!itemId) {
+      if (field === "ammo") {
+        const nextEquip = { ...activeLoadout.equipment };
+        delete nextEquip[ammoSlotId];
+        delete nextEquip["MelvorBase:Ammo"];
+        commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: null });
+        return;
+      }
       commitLoadout({ ...activeLoadout, [field]: null });
+      return;
+    }
+    const nextSlot: ConsumableSlotConfig = {
+      item_id: itemId,
+      depletion_mode: patch.depletion_mode ?? existing?.depletion_mode ?? "Deplete",
+      quantity_override:
+        patch.quantity_override !== undefined
+          ? patch.quantity_override
+          : (existing?.quantity_override ?? null),
+      enabled: patch.enabled ?? existing?.enabled ?? true,
+    };
+    if (field === "ammo") {
+      const nextEquip = { ...activeLoadout.equipment };
+      if (nextSlot.enabled) {
+        nextEquip[ammoSlotId] = itemId;
+      } else {
+        delete nextEquip[ammoSlotId];
+        delete nextEquip["MelvorBase:Ammo"];
+      }
+      commitLoadout({ ...activeLoadout, equipment: nextEquip, ammo: nextSlot });
       return;
     }
     commitLoadout({
       ...activeLoadout,
-      [field]: {
-        item_id: itemId,
-        depletion_mode: patch.depletion_mode ?? existing?.depletion_mode ?? "Deplete",
-        quantity_override:
-          patch.quantity_override !== undefined
-            ? patch.quantity_override
-            : (existing?.quantity_override ?? null),
-        enabled: patch.enabled ?? existing?.enabled ?? true,
-      },
+      [field]: nextSlot,
     });
   };
 
@@ -684,7 +748,10 @@ export function LoadoutBuilder({
               const slotReq = evaluateRequirementsLocal(slot.unlock_requirements, profile, catalog);
               if (!slotReq.unlocked && !previewLocked) return null;
 
-              const equippedId = activeLoadout.equipment[slot.id] ?? "";
+              const isAmmoSlot = slot.id === ammoSlotId || slot.fits_type === "MelvorBase:Ammo";
+              const equippedId =
+                activeLoadout.equipment[slot.id] ??
+                (isAmmoSlot && activeLoadout.ammo?.enabled ? activeLoadout.ammo.item_id : "");
               const equippedItem = equippedId ? itemMap.get(equippedId) : undefined;
 
               const candidates = catalog.items
@@ -1044,7 +1111,23 @@ export function LoadoutBuilder({
               ["ammo", "Ranged Ammo", consumableLists.ammo],
             ] as const
           ).map(([field, label, options]) => {
-            const cfg = activeLoadout[field];
+            const rawCfg = activeLoadout[field];
+            const equippedAmmoFallback =
+              field === "ammo"
+                ? (activeLoadout.equipment[ammoSlotId] ??
+                  activeLoadout.equipment["MelvorBase:Ammo"] ??
+                  "")
+                : "";
+            const cfg: ConsumableSlotConfig | null | undefined =
+              rawCfg ??
+              (equippedAmmoFallback
+                ? {
+                    item_id: equippedAmmoFallback,
+                    depletion_mode: "Deplete",
+                    quantity_override: null,
+                    enabled: true,
+                  }
+                : null);
             const poolQty = cfg ? getEffectiveConsumableQty(profile.owned_pool, cfg.item_id) : 0;
             return (
               <div

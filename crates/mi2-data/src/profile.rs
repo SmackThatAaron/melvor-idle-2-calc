@@ -822,11 +822,10 @@ impl PlayerProfile {
             .values()
             .filter(|id| id.as_str() == item_id)
             .count() as u32;
-        if slots_equipped == 0 {
-            return 0;
-        }
 
-        if let Some(ammo) = loadout.ammo.as_ref().filter(|c| c.item_id == item_id) {
+        if let Some(ammo) = loadout.ammo.as_ref().filter(|c| c.item_id == item_id)
+            && (slots_equipped > 0 || !loadout.equipment.contains_key("MelvorBase:Ammo"))
+        {
             if !ammo.enabled {
                 return 0;
             }
@@ -838,7 +837,7 @@ impl PlayerProfile {
             return if pool_qty > 0 {
                 pool_qty
             } else {
-                slots_equipped
+                slots_equipped.max(1)
             };
         }
 
@@ -1134,7 +1133,9 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
 
     let mut summaries = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -1151,11 +1152,13 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<ProfileSummary>, ProfileError> {
         if validate_profile_id(stem).is_err() {
             continue;
         }
-        let bytes = fs::read(&path)?;
-        let mut profile: PlayerProfile = serde_json::from_slice(&bytes)?;
-        if profile.id.is_empty() {
-            profile.id = stem.to_string();
-        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut profile) = serde_json::from_slice::<PlayerProfile>(&bytes) else {
+            continue;
+        };
+        profile.id = stem.to_string();
         summaries.push(profile.summary());
     }
 
@@ -1179,9 +1182,7 @@ pub fn load_profile(dir: &Path, profile_id: &str) -> Result<PlayerProfile, Profi
         Err(e) => return Err(ProfileError::Io(e)),
     };
     let mut profile: PlayerProfile = serde_json::from_slice(&bytes)?;
-    if profile.id.is_empty() {
-        profile.id = profile_id.to_string();
-    }
+    profile.id = profile_id.to_string();
     Ok(profile)
 }
 

@@ -127,6 +127,12 @@ function findWorstDungeonWave(waves: DungeonWaveSummary[]): DungeonWaveSummary |
     worst.encounter_summary.auto_eat_safe_max_hit -
     worst.encounter_summary.enemy_worst_case_hit;
   for (const w of waves.slice(1)) {
+    if (
+      worst.encounter_summary.lethal_oneshot_warning &&
+      !w.encounter_summary.lethal_oneshot_warning
+    ) {
+      continue;
+    }
     const m =
       w.encounter_summary.auto_eat_safe_max_hit -
       w.encounter_summary.enemy_worst_case_hit;
@@ -807,7 +813,9 @@ export function CombatLabView({
                 {currentEnemyAreas.map((area) => (
                   <option key={area.id} value={area.id}>
                     {area.display_name}
-                    {area.darkness > 0 ? ` (Darkness ${area.darkness}%)` : ""}
+                    {area.darkness > 0
+                      ? ` · Darkness ${area.darkness} (-${area.darkness * 5}%)`
+                      : ""}
                   </option>
                 ))}
               </select>
@@ -1605,9 +1613,7 @@ export function CombatLabView({
                       const safeLim = Math.max(0, sum.auto_eat_safe_max_hit);
                       const isWaveLethal =
                         sum.lethal_oneshot_warning ||
-                        (safeLim > 0
-                          ? sum.enemy_worst_case_hit >= safeLim
-                          : sum.enemy_worst_case_hit > 0);
+                        sum.enemy_worst_case_hit > safeLim;
                       const isActive =
                         selectedWaveIndex === wave.wave_index ||
                         (selectedWaveIndex === null &&

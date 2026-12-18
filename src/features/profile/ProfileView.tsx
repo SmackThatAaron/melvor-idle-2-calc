@@ -45,7 +45,13 @@ export function ProfileView({
   const [subTab, setSubTab] = useState<ProfileSubTab>("unlocks");
   const [showWarnings, setShowWarnings] = useState(false);
 
-  const totalLevel = Object.values(profile.skills).reduce((sum, s) => sum + (s?.level ?? 0), 0);
+  const totalLevel =
+    Object.keys(profile.skills).length > 0
+      ? Object.values(profile.skills).reduce((sum, s) => sum + (s?.level ?? 0), 0)
+      : (catalog?.skills ?? []).reduce(
+          (sum, s) => sum + (s.id === "MelvorBase:Hitpoints" ? 10 : 1),
+          0,
+        );
   const gp =
     profile.owned_pool.currencies["MelvorBase:GP"] ??
     profile.owned_pool.currencies["MelvorBase:GoldPieces"] ??

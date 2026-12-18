@@ -1073,6 +1073,7 @@ export interface ItemSummaryDto {
   is_toolbelt: boolean;
   is_weapon: boolean;
   is_food: boolean;
+  is_compost: boolean;
   is_openable: boolean;
   equipment_slot_type: string | null;
   occupies_slots: string[];
@@ -1516,17 +1517,27 @@ export function createEmptySkillLoadout(): SkillLoadout {
   };
 }
 
+export function buildDefaultSkills(
+  catalog?: CatalogIndexDto | null,
+): Record<string, SkillProgress> {
+  const skills: Record<string, SkillProgress> = {};
+  if (catalog) {
+    for (const s of catalog.skills) {
+      skills[s.id] =
+        s.id === "MelvorBase:Hitpoints"
+          ? { level: 10, xp: 1154 }
+          : { level: 1, xp: 0 };
+    }
+  }
+  return skills;
+}
+
 export function createDefaultProfile(
   id: string,
   name: string,
   catalog?: CatalogIndexDto | null,
 ): PlayerProfile {
-  const skills: Record<string, SkillProgress> = {};
-  if (catalog) {
-    for (const s of catalog.skills) {
-      skills[s.id] = { level: 1, xp: 0 };
-    }
-  }
+  const skills = buildDefaultSkills(catalog);
   return {
     schema_version: PROFILE_SCHEMA_VERSION,
     id,

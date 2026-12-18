@@ -119,8 +119,21 @@ export function CalculatorView({
 }: CalculatorViewProps) {
   const [subTab, setSubTab] = useState<CalculatorSubTab>("tree");
   const [mode, setMode] = useState<CalcMode>("SteadyState");
-  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("Dynamic");
+  const [progressionMode, setProgressionMode] = useState<ProgressionMode>("FrozenSnapshot");
+  const userTouchedProgressionRef = useRef(false);
   const [objective, setObjective] = useState<ObjectiveMetric>("TrueNetGpPerHr");
+
+  const handleChangeMode = useCallback((nextMode: CalcMode) => {
+    setMode(nextMode);
+    if (!userTouchedProgressionRef.current) {
+      setProgressionMode(nextMode === "SteadyState" ? "FrozenSnapshot" : "Dynamic");
+    }
+  }, []);
+
+  const handleChangeProgressionMode = useCallback((nextProg: ProgressionMode) => {
+    userTouchedProgressionRef.current = true;
+    setProgressionMode(nextProg);
+  }, []);
 
   const currentTargetKey = selectedTarget ? chainTargetKey(selectedTarget) : null;
 
@@ -692,9 +705,9 @@ export function CalculatorView({
           onSelectTarget(nextTarget);
         }}
         mode={mode}
-        onChangeMode={setMode}
+        onChangeMode={handleChangeMode}
         progressionMode={progressionMode}
-        onChangeProgressionMode={setProgressionMode}
+        onChangeProgressionMode={handleChangeProgressionMode}
         objective={objective}
         onChangeObjective={setObjective}
         onRunNow={() => {

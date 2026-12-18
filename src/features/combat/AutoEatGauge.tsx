@@ -73,7 +73,7 @@ export function AutoEatGauge({
 
   const isLethal =
     lethalOneShotWarning ||
-    (!slayerAggregateOnly && (safeMaxHit > 0 ? enemyMaxHit >= safeMaxHit : enemyMaxHit > 0));
+    (!slayerAggregateOnly && enemyMaxHit > safeMaxHit);
   const isFoodExhaustionRisk = !isLethal && foodExhaustionDeathRate > 0.0001;
   const isSurvivalRisk = !isLethal && !isFoodExhaustionRisk && deathProbability > 0.0001;
 
@@ -194,14 +194,14 @@ export function AutoEatGauge({
               <span
                 data-testid="autoeat-margin-badge"
                 className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                  marginHp > 0 && safeMaxHit > 0
+                  marginHp >= 0 && safeMaxHit > 0
                     ? "bg-emerald-500/15 text-emerald-300"
                     : "bg-rose-500/20 text-rose-200"
                 }`}
               >
                 {safeMaxHit <= 0 && enemyMaxHit > 0
                   ? `${formatNumber(enemyMaxHit)} HP over safe limit (No Food / No Auto-Eat)`
-                  : marginHp > 0
+                  : marginHp >= 0 && safeMaxHit > 0
                     ? `+${formatNumber(marginHp)} HP margin`
                     : `${formatNumber(Math.abs(marginHp))} HP over safe limit`}
               </span>

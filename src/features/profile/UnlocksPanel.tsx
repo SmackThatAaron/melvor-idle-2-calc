@@ -132,12 +132,7 @@ export function UnlocksPanel({
   );
 
   const compostItems = useMemo(
-    () =>
-      catalog.items.filter(
-        (it) =>
-          it.display_name.toLowerCase().includes("compost") ||
-          it.bank_tags.some((t) => t.toLowerCase().includes("farming")),
-      ),
+    () => catalog.items.filter((it) => it.is_compost),
     [catalog.items],
   );
 
@@ -149,7 +144,9 @@ export function UnlocksPanel({
   const normalizedQuery = search.trim().toLowerCase();
 
   const updateSkill = (skillId: string, level: number, xp?: number) => {
-    const prev = profile.skills[skillId] ?? { level: 1, xp: 0 };
+    const prev =
+      profile.skills[skillId] ??
+      (skillId === "MelvorBase:Hitpoints" ? { level: 10, xp: 1154 } : { level: 1, xp: 0 });
     onChangeProfile({
       ...profile,
       skills: {
@@ -427,7 +424,11 @@ export function UnlocksPanel({
 
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {catalog.skills.map((skill) => {
-              const prog = profile.skills[skill.id] ?? { level: 1, xp: 0 };
+              const prog =
+                profile.skills[skill.id] ??
+                (skill.id === "MelvorBase:Hitpoints"
+                  ? { level: 10, xp: 1154 }
+                  : { level: 1, xp: 0 });
               const levelInputId = `skill-level-${skill.id}`;
               const xpInputId = `skill-xp-${skill.id}`;
               return (

@@ -158,6 +158,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -183,6 +184,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -208,6 +210,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -233,6 +236,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -258,6 +262,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: true,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -283,6 +288,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -2342,5 +2348,68 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
 
     expect(await screen.findByText(/91\.5K GP\/hr/i)).toBeInTheDocument();
     expect(screen.getByTestId("tree-row-MelvorBase:CopperOre")).toBeInTheDocument();
+  });
+
+  it("defaults progressionMode to FrozenSnapshot in SteadyState and Dynamic in goal modes while preserving manual toggles", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const seenRequests: ChainRequest[] = [];
+
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "start_chain_sim") {
+        seenRequests.push(args.req as ChainRequest);
+        return { job_id: seenRequests.length };
+      }
+      if (cmd === "cancel_sim") return { channel: "chain", new_generation: 1 };
+      return null;
+    });
+
+    render(
+      <CalculatorView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={buildMockSyncStatus(catalog)}
+        denominator="ActiveTime"
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Item: { item_id: "MelvorBase:BronzeBar" } }}
+        onSelectTarget={() => {}}
+        onChangeProfile={() => {}}
+        onSaveProfile={async () => {}}
+        onOpenAfkSchedule={() => {}}
+        onOpenCombatLab={() => {}}
+        onSimProgressChange={() => {}}
+      />,
+    );
+
+    // 1. Initial SteadyState defaults to FrozenSnapshot
+    await waitFor(() => {
+      expect(seenRequests.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(seenRequests[0].mode).toBe("SteadyState");
+    expect(seenRequests[0].progression_mode).toBe("FrozenSnapshot");
+
+    // 2. Switching to TargetLevel switches progressionMode automatically to Dynamic
+    await user.click(screen.getByRole("button", { name: /Target Level/i }));
+    await waitFor(() => {
+      expect(
+        seenRequests.some(
+          (r) =>
+            typeof r.mode === "object" &&
+            "TargetLevel" in r.mode &&
+            r.progression_mode === "Dynamic",
+        ),
+      ).toBe(true);
+    });
+
+    // 3. Manually toggling progressionMode to FrozenSnapshot is preserved when switching modes
+    await user.click(screen.getByRole("button", { name: /Frozen Snapshot/i }));
+    await user.click(screen.getByRole("button", { name: /Target Time/i }));
+    await waitFor(() => {
+      const last = seenRequests[seenRequests.length - 1];
+      expect(typeof last.mode === "object" && "TargetDuration" in last.mode).toBe(true);
+      expect(last.progression_mode).toBe("FrozenSnapshot");
+    });
   });
 });

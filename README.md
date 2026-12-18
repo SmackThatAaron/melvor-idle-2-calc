@@ -27,7 +27,7 @@ Every item, skill, recipe, combat area, dungeon, Slayer Master, modifier, and ic
 - **Linux Auto-Detection:** Checks `~/.local/share/Steam/steamapps/common/Melvor Idle 2`, `~/.steam/steam/...`, Flatpak Steam (`~/.var/app/com.valvesoftware.Steam/...`), and parses `libraryfolders.vdf` across mounted drives.
 - **Windows Auto-Detection:** Checks `C:\Program Files (x86)\Steam\steamapps\common\Melvor Idle 2`, Steam registry keys, and `libraryfolders.vdf`.
 - **Manual Override:** Use the **Steam Folder** button in the header to pick any custom install directory containing `MelvorIdle2.x86_64` or `MelvorIdle2.exe`.
-- **Tier-1 Live Data Filtering:** Automatically strips unreleased/disabled game content (`FiremakingBonfire`, `Distillery`, `RingSlot2`, `UniqueCombatSlot`, `MiningGlobalBonus`) and placeholder artwork (`missing_artwork.png`) so only live playable content is shown.
+- **Tier-1 Live Data Filtering:** Automatically strips disabled, unattached, and unreachable game content (`FiremakingBonfire`, `Distillery`, `RingSlot2`, `UniqueCombatSlot`, `MiningGlobalBonus`), while live Early Access items referencing `missing_artwork.png` remain playable with fallback initials badges (and `mi2icon://` never serves `missing_artwork.png`).
 
 ## Architecture
 

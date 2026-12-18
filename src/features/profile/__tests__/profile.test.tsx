@@ -184,6 +184,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: true,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -211,6 +212,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: true,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -238,6 +240,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Helmet",
         occupies_slots: [],
@@ -265,6 +268,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Helmet",
         occupies_slots: [],
@@ -292,6 +296,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: true,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Weapon",
         occupies_slots: ["MelvorBase:Offhand"],
@@ -319,6 +324,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: "MelvorBase:Offhand",
         occupies_slots: [],
@@ -346,6 +352,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: true,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -371,6 +378,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: true,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -396,6 +404,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: true,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -421,6 +430,7 @@ function buildMockCatalog(): CatalogIndexDto {
         is_toolbelt: false,
         is_weapon: false,
         is_food: false,
+        is_compost: false,
         is_openable: false,
         equipment_slot_type: null,
         occupies_slots: [],
@@ -1830,5 +1840,162 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     pendingImport.resolve?.({ profile: initialProfile, warnings: [] });
     await Promise.resolve();
     expect(onImportedSpy).not.toHaveBeenCalled();
+  });
+
+  it("Final Review #3, #7, #8: syncs Ranged Ammo bidirectionally, filters Compost strictly by is_compost, and hydrates starter profile Total Lv on first launch", async () => {
+    const user = userEvent.setup();
+    const baseCatalog = buildMockCatalog();
+    const extendedCatalog: CatalogIndexDto = {
+      ...baseCatalog,
+      equipment_slots: [
+        ...baseCatalog.equipment_slots,
+        {
+          id: "MelvorBase:Ammo",
+          display_name: "Ammo",
+          fits_type: "MelvorBase:Ammo",
+          unlock_requirements: [],
+        },
+      ],
+      items: [
+        ...baseCatalog.items,
+        {
+          id: "MelvorBase:IronArrow",
+          display_name: "Iron Arrow",
+          description: "Standard iron arrows",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 5 },
+          bank_tags: ["MelvorBase:Ammo"],
+          is_consumable: true,
+          is_equipment: true,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: "MelvorBase:Ammo",
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: "MelvorBase:Arrows",
+          base_healing: null,
+          can_equip_quantity: true,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:BasicCompost",
+          display_name: "Basic Compost",
+          description: "Improves farming harvest yield",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 50 },
+          bank_tags: ["MelvorBase:Farming"],
+          is_consumable: true,
+          is_equipment: false,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: true,
+          is_openable: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+        {
+          id: "MelvorBase:PotatoSeed",
+          display_name: "Potato Seed",
+          description: "Non-compost farming item",
+          icon_url: null,
+          sells_for: { currency_id: "MelvorBase:GP", quantity: 4 },
+          bank_tags: ["MelvorBase:Farming"],
+          is_consumable: false,
+          is_equipment: false,
+          is_toolbelt: false,
+          is_weapon: false,
+          is_food: false,
+          is_compost: false,
+          is_openable: false,
+          equipment_slot_type: null,
+          occupies_slots: [],
+          toolbelt_slot: null,
+          weapon_type: null,
+          damage_type: null,
+          elements: [],
+          ammo_type: null,
+          base_healing: null,
+          can_equip_quantity: false,
+          equipment_requirements: [],
+          toolbelt_requirements: [],
+        },
+      ],
+    };
+
+    // Part 1 (Finding #8): createDefaultProfile seeds Hitpoints at Lv 10 / 1154 XP, others at Lv 1 / 0 XP
+    const fresh = createDefaultProfile("fresh", "Fresh Hero", extendedCatalog);
+    expect(fresh.skills["MelvorBase:Hitpoints"]).toEqual({ level: 10, xp: 1154 });
+    expect(fresh.skills["MelvorBase:Woodcutting"]).toEqual({ level: 1, xp: 0 });
+    const expectedStarterTotal = extendedCatalog.skills.length - 1 + 10;
+
+    // First-launch App hydration when list_profiles returns [] and catalog loads asynchronously
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(extendedCatalog);
+      if (cmd === "get_catalog_index") return extendedCatalog;
+      if (cmd === "list_profiles") return [];
+      return null;
+    });
+
+    const { unmount } = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Total Lv/i)).toHaveTextContent(
+        `Total Lv ${expectedStarterTotal}`,
+      );
+    });
+    expect(screen.getByLabelText(/Hitpoints level/i)).toHaveValue(10);
+
+    // Part 2 (Finding #7): Farming Compost dropdown strictly uses `it.is_compost`
+    await user.click(screen.getByRole("button", { name: /^Farming$/i }));
+    await user.click(screen.getByRole("checkbox", { name: /Allotment Plot 1/i }));
+    const compostSelect = document.getElementById("plot-compost-MelvorBase:AllotmentPlot1") as HTMLSelectElement;
+    expect(compostSelect).not.toBeNull();
+    const compostOptions = Array.from(compostSelect.options).map((o) => o.text);
+    expect(compostOptions).toContain("Basic Compost");
+    expect(compostOptions).not.toContain("Potato Seed");
+
+    // Part 3 (Finding #3): LoadoutBuilder syncs `equipment["MelvorBase:Ammo"]` <-> `loadout.ammo` bidirectionally
+    await user.click(screen.getByRole("tab", { name: /Loadout Builder/i }));
+    const ammoEquipSelect = screen.getByLabelText(/Ammo slot/i) as HTMLSelectElement;
+    const ammoConsumableSelect = document.getElementById("consumable-item-ammo") as HTMLSelectElement;
+    expect(ammoEquipSelect.value).toBe("");
+    expect(ammoConsumableSelect.value).toBe("");
+
+    // Equipping ammo via Equipment slot syncs Ranged Ammo consumable selector
+    await user.selectOptions(ammoEquipSelect, "MelvorBase:IronArrow");
+    expect(ammoEquipSelect.value).toBe("MelvorBase:IronArrow");
+    expect(ammoConsumableSelect.value).toBe("MelvorBase:IronArrow");
+
+    // Clearing via Ranged Ammo consumable selector clears Equipment Ammo slot too
+    await user.selectOptions(ammoConsumableSelect, "");
+    expect(ammoEquipSelect.value).toBe("");
+    expect(ammoConsumableSelect.value).toBe("");
+
+    // Selecting via Ranged Ammo consumable selector equips Equipment Ammo slot too
+    await user.selectOptions(ammoConsumableSelect, "MelvorBase:IronArrow");
+    expect(ammoEquipSelect.value).toBe("MelvorBase:IronArrow");
+    expect(ammoConsumableSelect.value).toBe("MelvorBase:IronArrow");
+
+    // Clearing Equipment Ammo slot clears Ranged Ammo consumable selector too
+    await user.selectOptions(ammoEquipSelect, "");
+    expect(ammoEquipSelect.value).toBe("");
+    expect(ammoConsumableSelect.value).toBe("");
+    unmount();
   });
 });

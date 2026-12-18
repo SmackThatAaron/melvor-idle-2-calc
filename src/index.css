@@ -41,95 +41,99 @@
   }
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    margin: 0;
+    background-color: var(--mi2-bg);
+    color: var(--mi2-text);
+    font-family:
+      Inter,
+      system-ui,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--mi2-gold);
+    outline-offset: 2px;
+  }
+
+  /* Native <dialog> modal scroll containment & backdrop styling (Modern Web Guidance) */
+  dialog {
+    padding: 0;
+    border: 1px solid var(--mi2-border-strong);
+    border-radius: 0.75rem;
+    background-color: var(--mi2-surface);
+    color: var(--mi2-text);
+    box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
+    max-width: calc(100vw - 2rem);
+    max-height: calc(100vh - 2rem);
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+  }
+
+  dialog::backdrop {
+    background-color: rgb(3 7 18 / 0.75);
+    backdrop-filter: blur(4px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
 }
 
-html,
-body,
-#root {
-  min-height: 100%;
-  margin: 0;
-  background-color: var(--mi2-bg);
-  color: var(--mi2-text);
-  font-family:
-    Inter,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    Roboto,
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-}
+@layer components {
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: nowrap !important;
+  }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
+  /* Responsive Supply-Chain Table scroll container (Modern Web Guidance) */
+  .mi2-table-wrapper {
+    overflow: auto;
+    max-inline-size: 100%;
+    max-block-size: min(680px, 72vh);
+    container-type: inline-size;
+  }
 
-:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--mi2-gold);
-  outline-offset: 2px;
-}
+  /* Tab underline indicator driven by aria-selected so color is never the sole cue (WCAG 1.4.1) */
+  .mi2-subtab[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--mi2-gold);
+  }
 
-/* Native <dialog> modal scroll containment & backdrop styling (Modern Web Guidance) */
-dialog {
-  padding: 0;
-  border: 1px solid var(--mi2-border-strong);
-  border-radius: 0.75rem;
-  background-color: var(--mi2-surface);
-  color: var(--mi2-text);
-  box-shadow: 0 24px 64px rgb(0 0 0 / 0.65);
-  max-width: calc(100vw - 2rem);
-  max-height: calc(100vh - 2rem);
-}
-
-dialog:modal {
-  overscroll-behavior: contain;
-  margin: auto;
-}
-
-dialog::backdrop {
-  background-color: rgb(3 7 18 / 0.75);
-  backdrop-filter: blur(4px);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-.visually-hidden:where(:not(:focus-within, :active)) {
-  position: absolute !important;
-  clip-path: inset(50%) !important;
-  overflow: hidden !important;
-  width: 1px !important;
-  height: 1px !important;
-  margin: -1px !important;
-  padding: 0 !important;
-  border: 0 !important;
-  white-space: nowrap !important;
-}
-
-/* Responsive Supply-Chain Table scroll container (Modern Web Guidance) */
-.mi2-table-wrapper {
-  overflow: auto;
-  max-inline-size: 100%;
-  max-block-size: min(680px, 72vh);
-  container-type: inline-size;
-}
-
-/* Tab underline indicator driven by aria-selected so color is never the sole cue (WCAG 1.4.1) */
-.mi2-subtab[aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  border-block-end: 2px solid var(--mi2-gold);
-}
-
-/* Slide-over native <dialog> drawer styling */
-dialog.mi2-drawer-dialog:modal {
-  margin-inline-start: auto;
-  margin-inline-end: 1rem;
-  margin-block: 1rem;
-  height: calc(100vh - 2rem);
+  /* Slide-over native <dialog> drawer styling */
+  dialog.mi2-drawer-dialog:modal {
+    margin-inline-start: auto;
+    margin-inline-end: 1rem;
+    margin-block: 1rem;
+    height: calc(100vh - 2rem);
+  }
 }
