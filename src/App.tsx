@@ -90,7 +90,7 @@ export function App() {
 
   const [denominator, setDenominator] = useState<RateDenominator>("ActiveTime");
   const [previewLocked, setPreviewLocked] = useState(false);
-  const [trialDepth, setTrialDepth] = useState<TrialDepth>(2000);
+  const [trialDepth, setTrialDepth] = useState<TrialDepth>(10000);
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
 

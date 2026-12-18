@@ -571,7 +571,7 @@ export function CalculatorView({
             channel: "chain",
             jobId: started.job_id,
             trialsCompleted: 0,
-            trialsTotal: req.stage2_trials ?? 2000,
+            trialsTotal: req.stage2_trials ?? 10000,
             fraction: 0,
             label: "Chain Sim",
           });

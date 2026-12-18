@@ -364,7 +364,7 @@ export function GlobalHeader({
   const nonDefaultSettingCount =
     (previewLocked ? 1 : 0) +
     (denominator !== "ActiveTime" ? 1 : 0) +
-    (trialDepth !== 2000 ? 1 : 0) +
+    (trialDepth !== 10000 ? 1 : 0) +
     (isPinnedEnv ? 1 : 0);
 
   const closedByAny = { closedby: "any" } as Record<string, string>;
@@ -713,9 +713,9 @@ export function GlobalHeader({
                 Wall-Clock
               </span>
             )}
-            {trialDepth === 10000 && (
-              <span className="hidden rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[#f5d388] lg:inline-flex">
-                10k Deep
+            {trialDepth === 2000 && (
+              <span className="hidden rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mi2-text-muted)] lg:inline-flex">
+                2k Fast
               </span>
             )}
 
