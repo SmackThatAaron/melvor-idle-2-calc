@@ -1781,3 +1781,675 @@ fn test_requirement_lookup_cached_on_acquisition_index() {
         Some("Woodcutting")
     );
 }
+
+#[test]
+fn test_wave_a_real_catalog_preservations_gates_and_acquisition_fixes() {
+    let Some(shared) = real_catalog() else {
+        eprintln!("skipping Wave A real catalog test: local Steam install not found");
+        return;
+    };
+    let catalog = &shared.catalog;
+
+    // 1. Preserved fields on FishingLocation, EquipmentSetBonus, FarmingRecipe, ToolbeltSlotType,
+    //    and separate gathering/mill/ranching category maps with zero collisions.
+    let shallow_shores = catalog
+        .fishing_locations
+        .get("MelvorBase:ShallowShores")
+        .expect("ShallowShores must exist");
+    assert!(
+        !shallow_shores.priority_requirements.is_empty(),
+        "FishingLocation.priority_requirements must be preserved"
+    );
+
+    let fire_wizard = catalog
+        .equipment_set_bonuses
+        .get("MelvorBase:FireWizard")
+        .expect("FireWizard set bonus must exist");
+    assert!(
+        !fire_wizard.applies_to.is_empty(),
+        "EquipmentSetBonus.applies_to must be preserved"
+    );
+
+    let onion = catalog
+        .farming_recipes
+        .get("MelvorBase:Onion")
+        .expect("Onion farming recipe must exist");
+    assert_eq!(onion.can_water, Some(true));
+    assert_eq!(onion.can_compost, Some(true));
+    assert_eq!(onion.attracts_disease, Some(true));
+    assert_eq!(onion.attracts_pests, Some(true));
+
+    let wc_tool = catalog
+        .toolbelt_slot_types
+        .get("MelvorBase:WoodcuttingTool")
+        .expect("WoodcuttingTool slot type must exist");
+    assert!(wc_tool.display_name.is_some());
+    assert!(wc_tool.icon.is_some());
+
+    assert!(
+        catalog
+            .woodcutting_recipe_categories
+            .contains_key("MelvorBase:Trees")
+    );
+    assert!(
+        catalog
+            .mining_recipe_categories
+            .contains_key("MelvorBase:Ore")
+    );
+    assert!(
+        catalog
+            .farming_mill_categories
+            .contains_key("MelvorBase:TheMill")
+    );
+    assert!(
+        catalog
+            .ranching_categories
+            .contains_key("MelvorBase:Animals")
+    );
+    assert!(
+        catalog
+            .ranching_categories
+            .contains_key("MelvorBase:Enclosures")
+    );
+
+    // 2. Availability fixes: ToragTrap, WeightedRockNet, SeersIncense, Constellations kept;
+    //    unattached RecipeCategories (e.g. StarForge, SlayerAmmo) stripped.
+    assert!(
+        catalog
+            .hunting_trap_types
+            .contains_key("MelvorBase:ToragTrap"),
+        "live ToragTrap referenced by animals must be preserved"
+    );
+    assert!(
+        catalog
+            .hunting_trap_types
+            .contains_key("MelvorBase:WeightedRockNet"),
+        "live WeightedRockNet referenced by animals must be preserved"
+    );
+    assert!(
+        catalog
+            .herblore_potion_groups
+            .contains_key("MelvorBase:SeersIncense"),
+        "live SeersIncense potion group must be preserved"
+    );
+    assert!(
+        catalog
+            .recipe_categories
+            .contains_key("MelvorBase:Constellations"),
+        "Constellations category must be preserved"
+    );
+    for unattached in [
+        "MelvorBase:StarForge",
+        "MelvorBase:SlayerAmmo",
+        "MelvorBase:BeastWeapon",
+        "MelvorBase:BeastcraftingResources",
+        "MelvorBase:DragonhideArmour",
+        "MelvorBase:HunterGear",
+        "MelvorBase:TwoHandedCrossbows",
+    ] {
+        assert!(
+            !catalog.recipe_categories.contains_key(unattached),
+            "unattached RecipeCategory `{unattached}` must be stripped"
+        );
+    }
+
+    // 3. FiremakingEvent (Firefly): must attach to Logs-category FiremakingRecipes with
+    //    `recipe:MelvorBase:Firemaking:{recipe_id}:event:MelvorBase:Fireflies` and NEVER emit
+    //    bogus `recipe_id == "MelvorBase:Fireflies"`.
+    let base_profile = PlayerProfile::default();
+    let firefly_sources =
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:Firefly", &base_profile, true);
+    let fm_firefly_sources: Vec<_> = firefly_sources
+        .iter()
+        .filter(|s| matches!(s.kind, SourceKind::Recipe { ref skill_id, .. } if skill_id == "MelvorBase:Firemaking"))
+        .collect();
+    assert!(
+        !fm_firefly_sources.is_empty(),
+        "Firefly must have Firemaking recipe event sources"
+    );
+    for src in &fm_firefly_sources {
+        let SourceKind::Recipe { recipe_id, .. } = &src.kind else {
+            unreachable!();
+        };
+        assert_ne!(
+            recipe_id, "MelvorBase:Fireflies",
+            "must NOT emit bogus FiremakingEvent ID as recipe_id"
+        );
+        let recipe = catalog
+            .firemaking_recipes
+            .get(recipe_id)
+            .expect("recipe_id must be a live FiremakingRecipe");
+        assert_eq!(
+            recipe.category.as_deref(),
+            Some("MelvorBase:Logs"),
+            "Fireflies event must only attach to Logs-category FiremakingRecipes"
+        );
+        assert_eq!(
+            src.source_id,
+            format!("recipe:MelvorBase:Firemaking:{recipe_id}:event:MelvorBase:Fireflies")
+        );
+        let expected_qty = ((2.0 * (recipe.base_interval / 1000.0)).trunc().max(1.0)) * 0.5;
+        assert!(
+            (src.expected_quantity_per_action.unwrap() - expected_qty).abs() < 1e-9,
+            "unexpected Firefly expected quantity for {recipe_id}"
+        );
+        assert!(
+            !src.status.is_unlocked(),
+            "Fireflies must be locked without AmeriaMajor4"
+        );
+    }
+
+    // 4. Herblore SuperPotionResearch category gate (SuperWoodcuttingPotionP1A).
+    let mut herb_no_research = PlayerProfile::default();
+    herb_no_research.set_skill_level("MelvorBase:Herblore", 99);
+    let super_wc_item = catalog
+        .herblore_recipes
+        .get("MelvorBase:SuperWoodcuttingPotionP1A")
+        .expect("SuperWoodcuttingPotionP1A recipe")
+        .products[0]
+        .item_id
+        .clone();
+    let locked_super = catalog
+        .acquisition_index
+        .sources_for_item(&super_wc_item, &herb_no_research, false)
+        .into_iter()
+        .any(|s| s.source_id == "recipe:MelvorBase:Herblore:MelvorBase:SuperWoodcuttingPotionP1A");
+    assert!(
+        !locked_super,
+        "Super Potions must be locked without SuperPotionResearch shop purchase"
+    );
+    let mut herb_with_research = herb_no_research.clone();
+    herb_with_research.set_shop_purchase("MelvorBase:SuperPotionResearch", 1);
+    let unlocked_super = catalog
+        .acquisition_index
+        .sources_for_item(&super_wc_item, &herb_with_research, false)
+        .into_iter()
+        .any(|s| s.source_id == "recipe:MelvorBase:Herblore:MelvorBase:SuperWoodcuttingPotionP1A");
+    assert!(
+        unlocked_super,
+        "Super Potions must unlock once Herblore >= 70 AND SuperPotionResearch is purchased"
+    );
+
+    // 5. Farming BonusesWhenGrown qty==0 flowers must NOT emit bogus MelvorBase:NormalLog sources.
+    let normal_log_sources =
+        catalog
+            .acquisition_index
+            .sources_for_item("MelvorBase:NormalLog", &base_profile, true);
+    assert!(
+        !normal_log_sources
+            .iter()
+            .any(|s| matches!(s.kind, SourceKind::Passive { ref skill_id, .. } if skill_id == "MelvorBase:Farming")),
+        "BonusesWhenGrown flowers with qty=0 must not emit Farming sources for NormalLog"
+    );
+
+    // 6. AstralOfferings Lv 80 Beastcrafting gate for CharitableGiftOfCeedyr.
+    let mut bc_79 = PlayerProfile::default();
+    bc_79.set_skill_level("MelvorBase:Beastcrafting", 79);
+    bc_79.unlock_astrology_major_node("MelvorBase:Ceedyr", "MelvorBase:CeedyrMajor4");
+    let gift_79_unlocked = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:CharitableGiftOfCeedyr", &bc_79, false)
+        .into_iter()
+        .any(|s| matches!(s.kind, SourceKind::RewardMode { .. }));
+    assert!(
+        !gift_79_unlocked,
+        "CharitableGiftOfCeedyr must be locked at Beastcrafting Lv 79"
+    );
+    let mut bc_80 = bc_79.clone();
+    bc_80.set_skill_level("MelvorBase:Beastcrafting", 80);
+    let gift_80_unlocked = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:CharitableGiftOfCeedyr", &bc_80, false)
+        .into_iter()
+        .any(|s| matches!(s.kind, SourceKind::RewardMode { .. }));
+    assert!(
+        gift_80_unlocked,
+        "CharitableGiftOfCeedyr must unlock at Beastcrafting Lv 80 + CeedyrMajor4"
+    );
+
+    // 7. Ranching base (Tier-I) enclosure gate: GreenDragon requires DragonEnclosureI
+    //    (Ranching Lv 75 + EnemyTasksCompleted(GreenDragon) >= 1), NOT bypassed by DragonEnclosureII.
+    let green_dragon = catalog
+        .ranching_animals
+        .get("MelvorBase:GreenDragon")
+        .expect("GreenDragon ranching animal");
+    let green_dragon_prod = &green_dragon.products[0].item_id;
+    let mut ranch_no_task = PlayerProfile::default();
+    ranch_no_task.set_skill_level("MelvorBase:Ranching", 99);
+    let dragon_without_task = catalog
+        .acquisition_index
+        .sources_for_item(green_dragon_prod, &ranch_no_task, false)
+        .into_iter()
+        .any(|s| s.source_id == "passive:MelvorBase:Ranching:MelvorBase:GreenDragon");
+    assert!(
+        !dragon_without_task,
+        "GreenDragon must remain locked without EnemyTasksCompleted(GreenDragon) >= 1 via base DragonEnclosureI"
+    );
+    let mut ranch_with_task = ranch_no_task.clone();
+    ranch_with_task
+        .enemy_statistics
+        .entry("MelvorBase:EnemyTasksCompleted".to_string())
+        .or_default()
+        .insert("MelvorBase:GreenDragon".to_string(), 1.0);
+    let dragon_with_task = catalog
+        .acquisition_index
+        .sources_for_item(green_dragon_prod, &ranch_with_task, false)
+        .into_iter()
+        .any(|s| s.source_id == "passive:MelvorBase:Ranching:MelvorBase:GreenDragon");
+    assert!(
+        dragon_with_task,
+        "GreenDragon must unlock once Ranching Lv >= 75 and GreenDragon Slayer task is completed"
+    );
+
+    // 8. Enemy[ArcheryTarget] CharacterUsingCombatStyle(Ranged) & DisplayRequirements quest gate.
+    let archery_target = catalog
+        .enemies
+        .get("MelvorBase:ArcheryTarget")
+        .expect("ArcheryTarget enemy");
+    let archery_reqs = catalog.effective_enemy_requirements(archery_target);
+    assert!(
+        !evaluate_requirements(&archery_reqs, &base_profile, catalog).is_unlocked(),
+        "ArcheryTarget (Ranged required) must be locked on default unarmed/Melee profile"
+    );
+    let mut ranged_profile = PlayerProfile::default();
+    ranged_profile.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        mi2_data::profile::SkillLoadout {
+            attack_stance: Some("MelvorBase:Accurate".to_string()),
+            ..mi2_data::profile::SkillLoadout::default()
+        },
+    );
+    assert!(
+        evaluate_requirements(&archery_reqs, &ranged_profile, catalog).is_unlocked(),
+        "ArcheryTarget must unlock when Combat loadout uses Ranged style"
+    );
+
+    let arcane_sentinel = catalog
+        .enemies
+        .get("MelvorBase:ArcaneSentinel")
+        .expect("ArcaneSentinel enemy");
+    let sentinel_reqs = catalog.effective_enemy_requirements(arcane_sentinel);
+    assert!(
+        !evaluate_requirements(&sentinel_reqs, &base_profile, catalog).is_unlocked(),
+        "ArcaneSentinel DisplayRequirements(QuestStepActive MQ12 step 2) must gate default profile"
+    );
+
+    // 9. Astrology observation/item/table/bonuses event display names cached in RequirementLookup.
+    let lookup = catalog.acquisition_index.lookup();
+    assert!(
+        lookup.display_names.contains_key("MelvorBase:MeteorShower"),
+        "AstrologyItemEvent display name must be in RequirementLookup"
+    );
+    assert!(
+        lookup
+            .display_names
+            .contains_key("MelvorBase:DeedreeObservation"),
+        "AstrologyTableEvent display name must be in RequirementLookup"
+    );
+    assert!(
+        !lookup.agility_technique_ids.is_empty(),
+        "RequirementLookup must cache live agility_technique_ids"
+    );
+    let sparse_num_techs_lvl1 = vec![Requirement {
+        is_or: false,
+        kind: RequirementKind::AgilityNumTechniquesLevel {
+            num_techniques: 5,
+            level: 1,
+        },
+    }];
+    assert!(
+        evaluate_requirements(&sparse_num_techs_lvl1, &base_profile, catalog).is_unlocked(),
+        "AgilityNumTechniquesLevel(5, level=1) must pass on sparse profile using live technique count"
+    );
+}
+
+#[test]
+fn test_wave_a_synthetic_or_impossible_level_astro_table_heists_and_9_condition_goals() {
+    use mi2_data::raw::RawTypedData;
+    use mi2_data::requirements::{has_impossible_level, parse_requirements};
+
+    // 1. has_impossible_level respects ConditionGroup IsOr grouping:
+    //    OR(Level 130, Level 50) is NOT impossible; OR(Level 130, Level 140) IS impossible.
+    let or_mixed = vec![
+        Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Mining".to_string(),
+                level: 130,
+            },
+        },
+        Requirement {
+            is_or: true,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Mining".to_string(),
+                level: 50,
+            },
+        },
+    ];
+    assert!(!has_impossible_level(&or_mixed));
+
+    let or_all_impossible = vec![
+        Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Mining".to_string(),
+                level: 130,
+            },
+        },
+        Requirement {
+            is_or: true,
+            kind: RequirementKind::Level {
+                skill_id: "MelvorBase:Woodcutting".to_string(),
+                level: 140,
+            },
+        },
+    ];
+    assert!(has_impossible_level(&or_all_impossible));
+
+    // 2. AstrologyTableEvent chance * weight/total and table.requirements propagation +
+    //    Thieving heist stages scaling + Woodcutting/Mining random_products_per_hit scaling +
+    //    display_requirements DemoLocked on ShopPurchase / CombatArea / Dungeon.
+    let fixture = r#"{
+        "Namespace": "MelvorBase",
+        "Objects": {
+            "Item": [
+                { "Id": "Log", "DisplayName": "Log", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "Sap", "DisplayName": "Sap", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "Ore", "DisplayName": "Ore", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "Gem", "DisplayName": "Gem", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "Loot", "DisplayName": "Loot", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "FinalChest", "DisplayName": "Final Chest", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "StarShard", "DisplayName": "Star Shard", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} },
+                { "Id": "DemoItem", "DisplayName": "Demo Item", "SellsFor": { "Currency": "MelvorBase:GoldPieces", "Quantity": 1 }, "Capabilities": {} }
+            ],
+            "Currency": [
+                { "Id": "GoldPieces", "DisplayName": "GP", "DisplayNameShort": "GP" }
+            ],
+            "WoodcuttingRecipe": [
+                {
+                    "Id": "Oak",
+                    "DisplayName": "Oak",
+                    "BaseExperience": 10.0,
+                    "BaseInterval": 2000.0,
+                    "BaseMaxHealth": 4,
+                    "Product": { "Item": "MelvorBase:Log", "Quantity": 1 },
+                    "RandomProductsPerHit": [{ "Item": "MelvorBase:Sap", "Quantity": 1, "Chance": 0.25 }],
+                    "RandomProductsPerCut": [],
+                    "Requirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "MiningRecipe": [
+                {
+                    "Id": "Copper",
+                    "DisplayName": "Copper",
+                    "BaseExperience": 10.0,
+                    "BaseInterval": 2000.0,
+                    "BaseProductChance": 0.5,
+                    "Product": { "Item": "MelvorBase:Ore", "Quantity": 1 },
+                    "RandomProductsPerHit": [{ "Item": "MelvorBase:Gem", "Quantity": 1, "Chance": 0.2 }],
+                    "Requirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "ThievingLocation": [
+                { "Id": "Vault", "DisplayName": "Vault", "Requirements": [], "DisplayRequirements": [] }
+            ],
+            "ThievingRecipe": [
+                {
+                    "Id": "Heist1",
+                    "DisplayName": "Heist 1",
+                    "Category": "MelvorBase:Vault",
+                    "BaseExperience": 10.0,
+                    "BaseInterval": 3000.0,
+                    "Stages": 5,
+                    "Damage": 10,
+                    "Perception": 10.0,
+                    "BaseCurrencyLootChance": 0.5,
+                    "CurrencyReward": { "Currency": "MelvorBase:GoldPieces", "MinQuantity": 10, "MaxQuantity": 10 },
+                    "BaseCommonLootChance": 0.4,
+                    "CommonDropTable": [{ "Item": "MelvorBase:Loot", "MinQuantity": 1, "MaxQuantity": 1, "Weight": 100.0 }],
+                    "BaseRareLootChance": 0.0,
+                    "RareDropTable": [],
+                    "CompletionDropTable": [{ "Item": "MelvorBase:FinalChest", "MinQuantity": 1, "MaxQuantity": 1, "Weight": 100.0 }],
+                    "Requirements": [],
+                    "AccessRequirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "AstrologyConstellation": [
+                {
+                    "Id": "C1",
+                    "DisplayName": "C1",
+                    "BaseExperience": 10.0,
+                    "BaseInterval": 2000.0,
+                    "BaseKnowledge": 1.0,
+                    "MinorNodesPerMajorNode": 4,
+                    "Events": ["MelvorBase:T1"],
+                    "Requirements": [],
+                    "SecondaryRequirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "AstrologyTableEvent": [
+                {
+                    "Id": "T1",
+                    "DisplayName": "T1",
+                    "EventType": "MelvorBase:Observation",
+                    "Chance": 0.1,
+                    "Requirements": [
+                        { "Type": "MelvorBase:Level", "Data": { "Component": { "Entity": "MelvorBase:Astrology", "Component": "Experience" }, "Level": 40, "IsOr": false } }
+                    ],
+                    "Events": [
+                        { "Event": "MelvorBase:E1", "Weight": 25.0 },
+                        { "Event": "MelvorBase:Obs1", "Weight": 75.0 }
+                    ]
+                }
+            ],
+            "AstrologyItemEvent": [
+                {
+                    "Id": "E1",
+                    "DisplayName": "E1",
+                    "EventType": "MelvorBase:Sighting",
+                    "Chance": 1.0,
+                    "Item": "MelvorBase:StarShard",
+                    "BaseQuantity": 10,
+                    "LevelScalingQuantity": 0,
+                    "Requirements": []
+                }
+            ],
+            "AstrologyObservationEvent": [
+                { "Id": "Obs1", "DisplayName": "Obs1", "EventType": "MelvorBase:Observation", "Chance": 0.0, "Requirements": [] }
+            ],
+            "ShopCategory": [
+                {
+                    "Id": "DemoCat",
+                    "DisplayName": "Demo Cat",
+                    "Requirements": [],
+                    "DisplayRequirements": [
+                        { "Type": "MelvorBase:DemoLocked", "Data": { "IsOr": false } }
+                    ]
+                }
+            ],
+            "ShopSubcategory": [
+                { "Id": "DemoSub", "DisplayName": "Demo Sub", "Category": "MelvorBase:DemoCat" }
+            ],
+            "ShopPurchase": [
+                {
+                    "Id": "DemoShop",
+                    "DisplayName": "Demo Shop",
+                    "Subcategory": "MelvorBase:DemoSub",
+                    "Provides": { "Items": [{ "Item": "MelvorBase:DemoItem", "Quantity": 1 }], "Currencies": [] },
+                    "Costs": { "Items": [], "Currencies": [] },
+                    "Requirements": [],
+                    "DisplayRequirements": []
+                }
+            ],
+            "CombatArea": [
+                {
+                    "Id": "DemoArea",
+                    "DisplayName": "Demo Area",
+                    "Category": "MelvorBase:CombatAreas",
+                    "Enemies": [],
+                    "UnlockRequirements": [],
+                    "DisplayRequirements": [
+                        { "Type": "MelvorBase:DemoLocked", "Data": { "IsOr": false } }
+                    ]
+                }
+            ],
+            "Dungeon": [
+                {
+                    "Id": "DemoDungeon",
+                    "DisplayName": "Demo Dungeon",
+                    "Category": "MelvorBase:Dungeons",
+                    "Waves": [],
+                    "Rewards": { "FixedItems": [], "ItemTables": [], "FixedCurrencies": [] },
+                    "UnlockRequirements": [],
+                    "DisplayRequirements": [
+                        { "Type": "MelvorBase:DemoLocked", "Data": { "IsOr": false } }
+                    ]
+                }
+            ]
+        },
+        "EntityConfig": {}
+    }"#;
+
+    let catalog = load_catalog_from_str(fixture, "", HashMap::new()).expect("load fixture");
+    let mut profile = PlayerProfile::default();
+
+    // Woodcutting random_products_per_hit scaled by base_max_health (4): 1 * 0.25 * 4 = 1.0
+    let sap_src = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:Sap", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Woodcutting:MelvorBase:Oak")
+        .expect("Sap source");
+    assert!((sap_src.expected_quantity_per_action.unwrap() - 1.0).abs() < 1e-9);
+
+    // Mining random_products_per_hit scaled by E[H] for p=0.5 (n=2 -> 1.0 + 0.5 = 1.5): 0.2 * 1.5 = 0.3
+    let gem_src = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:Gem", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Mining:MelvorBase:Copper")
+        .expect("Gem source");
+    assert!((gem_src.expected_quantity_per_action.unwrap() - 0.3).abs() < 1e-9);
+
+    // Thieving Heist (5 stages): common 0.4*5=2.0, currency 0.5*10*5=25.0, completion stays 1.0
+    let loot_src = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:Loot", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Thieving:MelvorBase:Heist1")
+        .expect("Loot source");
+    assert!((loot_src.expected_quantity_per_action.unwrap() - 2.0).abs() < 1e-9);
+    let chest_src = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:FinalChest", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Thieving:MelvorBase:Heist1")
+        .expect("FinalChest source");
+    assert!((chest_src.expected_quantity_per_action.unwrap() - 1.0).abs() < 1e-9);
+    let gp_src = catalog
+        .acquisition_index
+        .sources_for_currency("MelvorBase:GoldPieces", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Thieving:MelvorBase:Heist1")
+        .expect("GP source");
+    assert!((gp_src.expected_quantity_per_action.unwrap() - 25.0).abs() < 1e-9);
+
+    // Astrology table-nested item event: expected = 10 * (0.1 * 25/100) = 0.25, gated on Astrology Lv 40.
+    let shard_locked = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:StarShard", &profile, true)
+        .into_iter()
+        .find(|s| s.source_id == "gather:MelvorBase:Astrology:MelvorBase:E1")
+        .expect("StarShard source");
+    assert!((shard_locked.expected_quantity_per_action.unwrap() - 0.25).abs() < 1e-9);
+    assert!(!shard_locked.status.is_unlocked());
+    profile.set_skill_level("MelvorBase:Astrology", 40);
+    let shard_unlocked = catalog
+        .acquisition_index
+        .sources_for_item("MelvorBase:StarShard", &profile, false)
+        .into_iter()
+        .any(|s| s.source_id == "gather:MelvorBase:Astrology:MelvorBase:E1");
+    assert!(shard_unlocked);
+
+    // DemoLocked in DisplayRequirements gates selectable_shop_purchases / combat_areas / dungeons.
+    let mut demo = PlayerProfile::default();
+    demo.is_demo = true;
+    assert!(catalog.selectable_shop_purchases(&demo, false).is_empty());
+    assert!(catalog.selectable_combat_areas(&demo, false).is_empty());
+    assert!(catalog.selectable_dungeons(&demo, false).is_empty());
+    assert_eq!(catalog.selectable_shop_purchases(&profile, false).len(), 1);
+    assert_eq!(catalog.selectable_combat_areas(&profile, false).len(), 1);
+    assert_eq!(catalog.selectable_dungeons(&profile, false).len(), 1);
+
+    // 3. All 9 Mastery Guild ConditionGoal types parse with zero warnings and evaluate accurately.
+    let raw_goals: Vec<RawTypedData> = serde_json::from_value(serde_json::json!([
+        { "Type": "MelvorBase:AstrologyMinorNodeUnlockCount", "Data": { "Constellation": "MelvorBase:C1", "Count": 2, "IsOr": false } },
+        { "Type": "MelvorBase:AstrologyMajorNodeUnlockCount", "Data": { "Constellation": "MelvorBase:C1", "Count": 1, "IsOr": false } },
+        { "Type": "MelvorBase:RanchingAnimalStatistic", "Data": { "Statistic": "MelvorBase:RanchingAnimalTimeSpentAliveStatistic", "Animal": "MelvorBase:Chicken", "Value": 100.0, "IsOr": false } },
+        { "Type": "MelvorBase:PetUnlocked", "Data": { "Pet": "MelvorBase:Woody", "IsOr": false } },
+        { "Type": "MelvorBase:ValueStatistic", "Data": { "Statistic": "MelvorBase:AstrologyTotalMinorNodesUnlocked", "Value": 2.0, "IsOr": false } },
+        { "Type": "MelvorBase:HuntingMaxLevelAnimals", "Data": { "Level": 5, "Count": 2, "IsOr": false } },
+        { "Type": "MelvorBase:HuntingUniqueRareSpeciesFound", "Data": { "Count": 3, "IsOr": false } },
+        { "Type": "MelvorBase:HuntingUniqueCollectablesFound", "Data": { "Count": 1, "IsOr": false } },
+        { "Type": "MelvorBase:AgilityShortcutsCreated", "Data": { "Count": 2, "IsOr": false } }
+    ]))
+    .expect("parse raw goals");
+    let mut warnings = Vec::new();
+    let parsed = parse_requirements(&raw_goals, "TestGoals", &mut warnings);
+    assert!(warnings.is_empty(), "expected 0 warnings, got {warnings:?}");
+
+    let empty = PlayerProfile::default();
+    assert_eq!(
+        evaluate_requirements(&parsed, &empty, &catalog)
+            .unmet()
+            .len(),
+        9,
+        "all 9 ConditionGoals should fail on an empty profile"
+    );
+
+    let mut satisfied = PlayerProfile::default();
+    let astro = satisfied
+        .astrology_constellations
+        .entry("MelvorBase:C1".to_string())
+        .or_default();
+    astro.unlocked_minor_nodes.insert("N1".to_string());
+    astro.unlocked_minor_nodes.insert("N2".to_string());
+    astro.unlocked_major_nodes.insert("M1".to_string());
+    satisfied
+        .ranching_animal_statistics
+        .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".to_string())
+        .or_default()
+        .insert("MelvorBase:Chicken".to_string(), 150.0);
+    satisfied.owned_pets.insert("MelvorBase:Woody".to_string());
+    satisfied.hunting_journal.insert(
+        "A1".to_string(),
+        mi2_data::profile::HuntingAnimalProgress {
+            discovered: true,
+            journal_level: 5,
+            journal_xp: 100.0,
+        },
+    );
+    satisfied.hunting_journal.insert(
+        "A2".to_string(),
+        mi2_data::profile::HuntingAnimalProgress {
+            discovered: true,
+            journal_level: 20,
+            journal_xp: 5000.0,
+        },
+    );
+    satisfied.hunting_unique_rare_species_found = 3;
+    satisfied.hunting_unique_collectables_found = 1;
+    satisfied.agility_shortcuts.insert("Obs1".to_string());
+    satisfied.agility_shortcuts.insert("Obs2".to_string());
+
+    assert!(
+        evaluate_requirements(&parsed, &satisfied, &catalog).is_unlocked(),
+        "all 9 ConditionGoals should pass on satisfied profile (including computed ValueStatistic total)"
+    );
+}

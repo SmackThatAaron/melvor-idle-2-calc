@@ -5,7 +5,8 @@ pub mod steam;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -145,7 +146,7 @@ pub fn extract_game_bundle(
         let digest = Md5::digest(res_path.as_bytes());
         let filename = format!("{}.{}", bytes_to_lower_hex(&digest), decoded.ext);
         let disk_path = icons_dir.join(&filename);
-        fs::write(&disk_path, &decoded.bytes)?;
+        write_atomic(&disk_path, &decoded.bytes)?;
 
         cached_icons.insert(res_path.clone(), filename);
         icon_manifest.insert(res_path, disk_path);
@@ -184,6 +185,9 @@ fn try_load_cached_bundle(
 
     let mut icon_manifest = HashMap::with_capacity(cached.icons.len());
     for (res_path, filename) in cached.icons {
+        if !is_valid_icon_filename(&filename) {
+            return None;
+        }
         let disk_path = icons_dir.join(&filename);
         if !disk_path.is_file() {
             return None;
@@ -231,9 +235,23 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+fn is_valid_icon_filename(filename: &str) -> bool {
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(filename).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
 fn is_icon_extension(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".jpg")
+    lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".svg")
 }
 
 fn parse_godot_import_ctex_path(import_text: &str) -> Option<String> {
@@ -252,15 +270,20 @@ fn parse_godot_import_ctex_path(import_text: &str) -> Option<String> {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PckError> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let tmp = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{file_name}."))
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|err| PckError::Io(err.error))?;
     Ok(())
 }

@@ -84,10 +84,10 @@ struct SlayerMasterRuntimeStats {
 fn compute_slayer_master_stats(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
+    eff_loadout: &SkillLoadout,
     master: &SlayerMaster,
     cfg: &CombatSimConfig,
 ) -> SlayerMasterRuntimeStats {
-    let default_loadout = profile.loadout_for_skill("MelvorBase:Combat");
     let mut base_ctx = ModifierContext::for_skill("MelvorBase:Slayer");
     base_ctx.slayer_master_id = Some(master.id.clone());
     base_ctx.fighting_slayer_task = true;
@@ -99,12 +99,12 @@ fn compute_slayer_master_stats(
     // Reroll & Extension share `RerollCurrencyContext` (`master.reroll_cost.currency`)
     let mut reroll_ctx = base_ctx.clone();
     reroll_ctx.currency_id = Some(master.reroll_cost.currency_id.clone());
-    let reroll_agg = aggregate_stats(catalog, profile, &default_loadout, &reroll_ctx);
+    let reroll_agg = aggregate_stats(catalog, profile, eff_loadout, &reroll_ctx);
 
     // BlockCost uses `BlockCurrencyContext` (`master.block_cost.currency_id`)
     let mut block_ctx = base_ctx;
     block_ctx.currency_id = Some(master.block_cost.currency_id.clone());
-    let block_agg = aggregate_stats(catalog, profile, &default_loadout, &block_ctx);
+    let block_agg = aggregate_stats(catalog, profile, eff_loadout, &block_ctx);
 
     let pct_len = reroll_agg.component_value("MelvorBase:SlayerTasks", "PercentTaskLength");
     let pct_reroll = reroll_agg.component_value("MelvorBase:SlayerTasks", "PercentRerollCost");
@@ -175,6 +175,15 @@ pub fn run_slayer_master_trial(
         return out;
     };
 
+    // Enforce SlayerMaster unlock requirements unless explicitly ignored
+    if !cfg.ignore_unlock_requirements
+        && !master.unlock_requirements.is_empty()
+        && !evaluate_requirements(&master.unlock_requirements, profile, catalog).is_unlocked()
+    {
+        out.stop_reason = CombatStopReason::InvalidTarget;
+        return out;
+    }
+
     let master_cfg = profile
         .slayer_preferences
         .masters
@@ -182,7 +191,8 @@ pub fn run_slayer_master_trial(
         .cloned()
         .unwrap_or_default();
 
-    // Respect unlocked block slots (checking `slot.unlock_requirements` unless ignored)
+    // Respect unlocked block slots (checking `slot.unlock_requirements` unless ignored),
+    // and filter `blocked_enemies` to enemies actually in `master.areas` before enforcing `max_blocks`.
     let max_blocks = if master.block_slots.is_empty() {
         master_cfg.blocked_enemies.len()
     } else if cfg.ignore_unlock_requirements {
@@ -198,8 +208,17 @@ pub fn run_slayer_master_trial(
             })
             .count()
     };
+    let master_area_enemies: BTreeSet<&str> = master
+        .areas
+        .iter()
+        .filter_map(|aid| catalog.combat_areas.get(aid))
+        .flat_map(|area| area.enemies.iter().map(String::as_str))
+        .collect();
     let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
     for eid in &master_cfg.blocked_enemies {
+        if !master_area_enemies.contains(eid.as_str()) {
+            continue;
+        }
         if blocked_effective.len() < max_blocks {
             blocked_effective.insert(eid.clone());
         }
@@ -273,7 +292,26 @@ pub fn run_slayer_master_trial(
             break;
         }
 
-        let sl_stats = compute_slayer_master_stats(catalog, &session.profile, master, &task_cfg);
+        let default_eff_loadout = if session.base_loadout == default_combat_loadout {
+            session.mask.effective_loadout(&default_combat_loadout)
+        } else {
+            let def_mask = ActiveConsumableMask::initial_from_stocks(
+                catalog,
+                &session.profile,
+                &default_combat_loadout,
+                &session.item_stocks,
+                session.prayer_points_remaining,
+                &task_cfg,
+            );
+            def_mask.effective_loadout(&default_combat_loadout)
+        };
+        let sl_stats = compute_slayer_master_stats(
+            catalog,
+            &session.profile,
+            &default_eff_loadout,
+            master,
+            &task_cfg,
+        );
         out.effective_block_cost = sl_stats.block_cost as u64;
         out.effective_reroll_cost = sl_stats.reroll_cost as u64;
         out.effective_extension_cost = sl_stats.extension_cost as u64;
@@ -360,8 +398,9 @@ pub fn run_slayer_master_trial(
             out.lethal_oneshot_warning = true;
         }
         // Compute per-task Slayer XP/Coins/TaskDoubling using the ACTIVE per-monster loadout +
-        // style, stance, combat_area_id, and enemy_id!
-        let kill_sl_stats = compute_slayer_kill_reward_stats(
+        // style, stance, combat_area_id, and enemy_id, refreshing mid-task if mask, active bonus
+        // events, or Slayer level change!
+        let mut kill_sl_stats = compute_slayer_kill_reward_stats(
             catalog,
             &session.profile,
             &session.base_loadout,
@@ -373,6 +412,10 @@ pub fn run_slayer_master_trial(
             &check_snap.player_stance,
             &task_cfg,
         );
+        let mut last_sl_mask = session.mask.clone();
+        let mut last_sl_astro = session.active_astrology_bonus_event.clone();
+        let mut last_sl_rare = session.active_rare_bonus_event.clone();
+        let mut last_sl_level = session.profile.skill_level("MelvorBase:Slayer");
         let enemy_base_hp = i64::from(
             enemy
                 .levels
@@ -399,7 +442,12 @@ pub fn run_slayer_master_trial(
 
             // Try MicroBracketCache when safe and remaining duration comfortably exceeds 1 encounter
             let mut used_cache_here = false;
-            let sample: EncounterSample = if let Some(c) = cache
+            let cache_eligible = session.active_astrology_bonus_event.is_none()
+                && session.active_rare_bonus_event.is_none()
+                && session.player_effects.player.is_empty()
+                && session.mask.food_active;
+            let sample: EncounterSample = if cache_eligible
+                && let Some(c) = cache
                 && let Some(entry) = c.get_or_populate(
                     catalog,
                     &session,
@@ -413,7 +461,12 @@ pub fn run_slayer_master_trial(
                 && let Some(drawn) = entry.draw_sample(rng)
             {
                 let cloned = drawn.clone();
-                apply_bootstrapped_sample_to_session(&mut session, &cloned, &task_cfg);
+                apply_bootstrapped_sample_to_session(
+                    &mut session,
+                    &cloned,
+                    entry.snapshot.as_ref(),
+                    &task_cfg,
+                );
                 used_cache_here = true;
                 out.used_cache = true;
                 cloned
@@ -438,8 +491,42 @@ pub fn run_slayer_master_trial(
             out.auto_eat_triggers += sample.auto_eat_triggers;
             out.food_eaten += sample.food_eaten;
             out.food_consumed += sample.food_consumed;
+            if sample.food_consumed > 0
+                && let Some(food_id) = session
+                    .base_loadout
+                    .food
+                    .as_ref()
+                    .map(|f| f.item_id.as_str())
+            {
+                *out.food_consumed_by_item
+                    .entry(food_id.to_string())
+                    .or_insert(0) += sample.food_consumed;
+            }
             out.prayer_points_consumed += sample.prayer_points_consumed;
             out.ammo_consumed += sample.ammo_consumed;
+            if sample.ammo_consumed > 0
+                && let Some(ammo_id) = check_snap
+                    .player_ammo_item_id
+                    .as_deref()
+                    .or_else(|| {
+                        session
+                            .base_loadout
+                            .ammo
+                            .as_ref()
+                            .map(|a| a.item_id.as_str())
+                    })
+                    .or_else(|| {
+                        session
+                            .base_loadout
+                            .equipment
+                            .get("MelvorBase:Ammo")
+                            .map(String::as_str)
+                    })
+            {
+                *out.ammo_consumed_by_item
+                    .entry(ammo_id.to_string())
+                    .or_insert(0) += sample.ammo_consumed;
+            }
             for (k, &v) in &sample.runes_consumed {
                 *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
             }
@@ -461,6 +548,9 @@ pub fn run_slayer_master_trial(
 
             if !sample.survived {
                 out.deaths += 1;
+                if sample.food_exhaustion_death {
+                    out.food_exhaustion_deaths += 1;
+                }
                 if sample.lethal_oneshot_death {
                     out.lethal_oneshot_warning = true;
                 }
@@ -482,6 +572,31 @@ pub fn run_slayer_master_trial(
             if sample.kills == 0 {
                 // Duration cap hit mid-fight
                 continue;
+            }
+
+            // Recompute per-kill Slayer reward stats if mask, active bonus events, or Slayer level changed mid-task!
+            let cur_sl_level = session.profile.skill_level("MelvorBase:Slayer");
+            if session.mask != last_sl_mask
+                || session.active_astrology_bonus_event != last_sl_astro
+                || session.active_rare_bonus_event != last_sl_rare
+                || cur_sl_level != last_sl_level
+            {
+                kill_sl_stats = compute_slayer_kill_reward_stats(
+                    catalog,
+                    &session.profile,
+                    &session.base_loadout,
+                    &session.mask,
+                    master,
+                    &assigned_enemy_id,
+                    &assigned_area_id,
+                    &check_snap.player_style,
+                    &check_snap.player_stance,
+                    &task_cfg,
+                );
+                last_sl_mask = session.mask.clone();
+                last_sl_astro = session.active_astrology_bonus_event.clone();
+                last_sl_rare = session.active_rare_bonus_event.clone();
+                last_sl_level = cur_sl_level;
             }
 
             // Kill succeeded -> ProgressTask()

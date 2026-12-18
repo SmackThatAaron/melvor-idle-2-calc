@@ -328,13 +328,21 @@ fn map_decoded_save_to_profile(
         profile.owned_pool.set_currency(currency_id.clone(), *qty);
     }
     // Ensure GP & SlayerCoins fallback from header if wallet omitted them
-    if !profile.owned_pool.currencies.contains_key("MelvorBase:GP")
-        && (!validate || catalog.currencies.contains_key("MelvorBase:GP"))
-        && decoded.header.gp != 0
-    {
-        profile
-            .owned_pool
-            .set_currency("MelvorBase:GP", decoded.header.gp);
+    let has_gp = profile
+        .owned_pool
+        .currencies
+        .contains_key("MelvorBase:GoldPieces")
+        || profile.owned_pool.currencies.contains_key("MelvorBase:GP");
+    if !has_gp && decoded.header.gp != 0 {
+        if !validate || catalog.currencies.contains_key("MelvorBase:GoldPieces") {
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:GoldPieces", decoded.header.gp);
+        } else if catalog.currencies.contains_key("MelvorBase:GP") {
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:GP", decoded.header.gp);
+        }
     }
     if !profile
         .owned_pool
@@ -410,22 +418,31 @@ fn map_decoded_save_to_profile(
             profile.owned_pool.mark_owned(eq.item_id.clone());
             profile.discovered_items.insert(eq.item_id.clone());
 
-            // Track equipped ammo / stackable consumables into consumable_quantities (bank + equipped)
-            let is_ammo = catalog
+            // Track equipped ammo / stackable consumables (e.g. Offhand Lit Lanterns) into
+            // `consumable_quantities` without clobbering `combat_loadout.ammo` with non-ammo slots.
+            let equip_cap = catalog
                 .items
                 .get(&eq.item_id)
-                .and_then(|i| i.capabilities.equipment.as_ref())
-                .is_some_and(|e| e.ammo_type.is_some() || e.can_equip_quantity);
-            if is_ammo {
+                .and_then(|i| i.capabilities.equipment.as_ref());
+            let is_stackable_or_consumable = equip_cap.is_some_and(|e| {
+                e.ammo_type.is_some() || e.can_equip_quantity || !e.consumes_on.is_empty()
+            });
+            let is_ammo =
+                equip_cap.is_some_and(|e| e.ammo_type.is_some()) || slot_id == "MelvorBase:Ammo";
+            if is_stackable_or_consumable || is_ammo {
                 let current_qty = profile.owned_pool.consumable_quantity(&eq.item_id);
                 profile.owned_pool.set_consumable_quantity(
                     eq.item_id.clone(),
                     current_qty.saturating_add(u64::from(eq.quantity)),
                 );
-                combat_loadout.ammo = Some(ConsumableSlotConfig::new(
-                    eq.item_id.clone(),
-                    DepletionMode::Deplete,
-                ));
+                let cfg = ConsumableSlotConfig::new(eq.item_id.clone(), DepletionMode::Deplete);
+                if is_ammo {
+                    combat_loadout.ammo = Some(cfg);
+                } else {
+                    combat_loadout
+                        .extra_consumables
+                        .insert(slot_id.clone(), cfg);
+                }
             }
         }
 
@@ -451,21 +468,46 @@ fn map_decoded_save_to_profile(
             combat_loadout.magic_imbuement = Some(imb_id.clone());
         }
 
-        // Resolve active attack stance from equipped weapon's WeaponType
-        let equipped_weapon_type = combat_loadout.equipment.values().find_map(|item_id| {
-            catalog
-                .items
-                .get(item_id)
+        // Resolve active attack stance from equipped weapon's WeaponType (defaulting to
+        // `MelvorBase:Melee` when unarmed, and falling back to the weapon type's first stance
+        // rather than an unrelated weapon type's stance).
+        let has_combat_state = !combat_loadout.equipment.is_empty()
+            || !combat_loadout.prayers.is_empty()
+            || combat_loadout.magic_spell.is_some()
+            || combat_loadout.magic_imbuement.is_some()
+            || decoded.has_combat_player
+            || !decoded.selected_stances.is_empty();
+        if has_combat_state {
+            let equipped_weapon_type = combat_loadout
+                .equipment
+                .get("MelvorBase:Weapon")
+                .and_then(|item_id| catalog.items.get(item_id))
                 .and_then(|item| item.capabilities.weapon.as_ref())
+                .or_else(|| {
+                    combat_loadout.equipment.values().find_map(|item_id| {
+                        catalog
+                            .items
+                            .get(item_id)
+                            .and_then(|item| item.capabilities.weapon.as_ref())
+                    })
+                })
                 .map(|w| w.weapon_type.as_str())
-        });
-        let resolved_stance = equipped_weapon_type
-            .and_then(|wt| decoded.selected_stances.get(wt))
-            .or_else(|| decoded.selected_stances.values().next());
-        if let Some(stance_id) = resolved_stance
-            && (!validate || catalog.attack_stances.contains_key(stance_id))
-        {
-            combat_loadout.attack_stance = Some(stance_id.clone());
+                .unwrap_or("MelvorBase:Melee");
+            let resolved_stance =
+                decoded
+                    .selected_stances
+                    .get(equipped_weapon_type)
+                    .or_else(|| {
+                        catalog
+                            .weapon_types
+                            .get(equipped_weapon_type)
+                            .and_then(|w| w.stances.first())
+                    });
+            if let Some(stance_id) = resolved_stance
+                && (!validate || catalog.attack_stances.contains_key(stance_id))
+            {
+                combat_loadout.attack_stance = Some(stance_id.clone());
+            }
         }
 
         if !combat_loadout.equipment.is_empty()
@@ -597,6 +639,8 @@ fn map_decoded_save_to_profile(
     }
 
     // 10. Hunting Journal
+    profile.hunting_unique_rare_species_found = decoded.hunting_unique_rare_species_found;
+    profile.hunting_unique_collectables_found = decoded.hunting_unique_collectables_found;
     for (animal_id, entry) in &decoded.hunting_journal {
         if validate && !catalog.hunting_animals.contains_key(animal_id) {
             warnings.push(format!("Skipped unknown hunting animal `{animal_id}`"));
@@ -767,12 +811,26 @@ fn map_decoded_save_to_profile(
             .as_ref()
             .filter(|id| !validate || catalog.items.contains_key(*id))
             .cloned();
+        let selected_recipe_id = plot
+            .selected_recipe_id
+            .as_ref()
+            .filter(|id| !validate || catalog.farming_recipes.contains_key(*id))
+            .cloned();
+        let selected_compost_item_id = plot
+            .selected_compost_item_id
+            .as_ref()
+            .filter(|id| !validate || catalog.items.contains_key(*id))
+            .cloned();
         profile.farming.plot_assignments.insert(
             plot_id.clone(),
             FarmingPlotAssignment {
                 recipe_id,
+                is_growing: Some(plot.is_growing),
+                is_watered: plot.is_watered,
                 providing_bonuses: plot.providing_bonuses,
                 compost_item_id,
+                selected_recipe_id,
+                selected_compost_item_id,
                 auto_plant: plot.auto_plant,
                 auto_harvest: plot.auto_harvest,
                 auto_compost: plot.auto_compost,
@@ -868,6 +926,8 @@ fn map_decoded_save_to_profile(
     profile.hunting_animal_statistics = decoded.hunting_animal_statistics;
     profile.hunting_species_statistics = decoded.hunting_species_statistics;
     profile.farming_recipe_statistics = decoded.farming_recipe_statistics;
+    profile.ranching_animal_statistics = decoded.ranching_animal_statistics;
+    profile.simple_statistics = decoded.simple_statistics;
 
     if let Some(found_map) = profile.item_statistics.get("MelvorBase:BankItemFound") {
         let discovered: Vec<String> = found_map
@@ -889,6 +949,20 @@ fn map_decoded_save_to_profile(
     }
 
     SaveImportResult { profile, warnings }
+}
+
+fn goal_max_progress(goal_val: &serde_json::Value) -> Option<f64> {
+    goal_val
+        .get("Data")
+        .and_then(|d| d.get("Quantity").or_else(|| d.get("MaxProgress")))
+        .and_then(serde_json::Value::as_f64)
+}
+
+fn goal_expected_id(goal_val: &serde_json::Value) -> Option<&str> {
+    goal_val
+        .get("Data")
+        .and_then(|d| d.get("Id"))
+        .and_then(serde_json::Value::as_str)
 }
 
 /// Evaluates `MasteryGuildComponent.OnSaveLoaded()` rank & bonus derivation from decoded tasks.
@@ -915,6 +989,87 @@ fn derive_mastery_guild_unlocks(
 
     for (skill_id, tasks) in &tasks_by_skill {
         let saved_for_skill = saved_tasks.get(*skill_id);
+        let task_by_id: HashMap<&str, &mi2_data::MasteryGuildTask> =
+            tasks.iter().map(|t| (t.id.as_str(), *t)).collect();
+
+        // Seed effective `(progress, complete)` per goal-bearing task, honoring
+        // `ActiveMasteryGuildTask.ReadFrom` goal-ID verification and `goal_complete => max_progress`.
+        let mut goal_state: HashMap<&str, (f64, bool)> = HashMap::with_capacity(tasks.len());
+        for task in tasks {
+            let Some(goal_val) = &task.goal else {
+                continue;
+            };
+            let max_p = goal_max_progress(goal_val);
+            let expected_id = goal_expected_id(goal_val);
+            let saved = saved_for_skill.and_then(|m| m.get(&task.id));
+            let (mut progress, mut complete) = match saved {
+                Some(s) if s.has_active_goal => {
+                    let id_matches = match expected_id {
+                        Some(exp) => s.goal_id.as_deref() == Some(exp),
+                        None => true,
+                    };
+                    if id_matches {
+                        (s.goal_progress, s.goal_complete)
+                    } else {
+                        (0.0, false)
+                    }
+                }
+                _ => (0.0, false),
+            };
+            if complete && let Some(m) = max_p {
+                progress = progress.max(m);
+            }
+            if let Some(m) = max_p
+                && m > 0.0
+                && progress >= m
+            {
+                complete = true;
+            }
+            goal_state.insert(task.id.as_str(), (progress, complete));
+        }
+
+        // Propagate `LinkedTask` chains iteratively to fixed point (with cycle guard) mirroring
+        // `MasteryGuildComponent.OnSaveLoaded()` + `ActiveMasteryGuildTask.UpdateForLinkedTaskProgress`.
+        let max_passes = tasks.len().max(1);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for task in tasks {
+                let Some(linked_id) = task.linked_task.as_deref() else {
+                    continue;
+                };
+                let Some(goal_val) = &task.goal else {
+                    continue;
+                };
+                let Some(&(linked_prog, linked_complete)) = goal_state.get(linked_id) else {
+                    continue;
+                };
+                let effective_linked_prog = if linked_complete {
+                    task_by_id
+                        .get(linked_id)
+                        .and_then(|lt| lt.goal.as_ref())
+                        .and_then(goal_max_progress)
+                        .map_or(linked_prog, |m| linked_prog.max(m))
+                } else {
+                    linked_prog
+                };
+                if let Some((prog, comp)) = goal_state.get_mut(task.id.as_str())
+                    && effective_linked_prog > *prog
+                {
+                    *prog = effective_linked_prog;
+                    if let Some(max_p) = goal_max_progress(goal_val)
+                        && max_p > 0.0
+                        && *prog >= max_p
+                    {
+                        *comp = true;
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         let mut total_points: i64 = 0;
         let mut earned_points: i64 = 0;
 
@@ -926,25 +1081,10 @@ fn derive_mastery_guild_unlocks(
             total_points += pts;
 
             let saved = saved_for_skill.and_then(|m| m.get(&task.id));
-            let active_goal_ok = if let Some(goal_val) = &task.goal {
-                let direct_ok = saved.is_some_and(|s| s.has_active_goal && s.goal_complete);
-                if direct_ok {
-                    true
-                } else if let Some(linked_id) = &task.linked_task {
-                    // Mirrors `MasteryGuildComponent.OnSaveLoaded()` linked-task progress sync.
-                    let max_progress = goal_val
-                        .get("Data")
-                        .and_then(|d| d.get("Quantity").or_else(|| d.get("MaxProgress")))
-                        .and_then(serde_json::Value::as_f64);
-                    saved_for_skill
-                        .and_then(|m| m.get(linked_id))
-                        .is_some_and(|linked| {
-                            linked.has_active_goal
-                                && max_progress.is_some_and(|max_p| linked.goal_progress >= max_p)
-                        })
-                } else {
-                    false
-                }
+            let active_goal_ok = if task.goal.is_some() {
+                goal_state
+                    .get(task.id.as_str())
+                    .is_some_and(|&(_, complete)| complete)
             } else {
                 true
             };

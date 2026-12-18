@@ -541,11 +541,18 @@ fn test_extract_from_local_steam_install() {
         po_map.len()
     );
 
-    // 3. >= 100 valid decoded .webp/.png icons
+    // 3. >= 100 valid decoded .webp/.png icons, including GoldPieces.svg -> .ctex
     assert!(
         bundle.icon_manifest.len() >= 100,
         "expected >= 100 decoded icons, got {}",
         bundle.icon_manifest.len()
+    );
+    assert!(
+        bundle
+            .icon_manifest
+            .keys()
+            .any(|k| k.ends_with("GoldPieces.svg")),
+        "expected GoldPieces.svg currency icon to be extracted into icon_manifest"
     );
     let mut checked = 0usize;
     for (res_path, disk_path) in &bundle.icon_manifest {
@@ -584,4 +591,141 @@ fn test_extract_from_local_steam_install() {
         mtime_before, mtime_after,
         "cached extraction should skip rewriting MelvorBase.json"
     );
+}
+
+#[test]
+fn test_pck_v4_oom_guard_rel_filebase_and_removed_flag() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Corrupt PCK with entry_count exceeding remaining bytes must fail fast without OOM.
+    let oom_path = tmp.path().join("oom.pck");
+    let mut oom_buf = Vec::new();
+    oom_buf.extend_from_slice(b"GDPC");
+    oom_buf.extend_from_slice(&4u32.to_le_bytes()); // format = 4
+    oom_buf.extend_from_slice(&4u32.to_le_bytes());
+    oom_buf.extend_from_slice(&8u32.to_le_bytes());
+    oom_buf.extend_from_slice(&0u32.to_le_bytes());
+    oom_buf.extend_from_slice(&0u32.to_le_bytes()); // flags = 0
+    oom_buf.extend_from_slice(&104u64.to_le_bytes()); // file_base
+    oom_buf.extend_from_slice(&104u64.to_le_bytes()); // dir_base
+    oom_buf.resize(104, 0);
+    oom_buf.extend_from_slice(&1_500_000u32.to_le_bytes()); // bogus entry_count
+    fs::write(&oom_path, &oom_buf).unwrap();
+    assert!(matches!(
+        PckArchive::open(&oom_path),
+        Err(PckError::CorruptArchive(_))
+    ));
+
+    // 2. Embedded PCK v4 with flags == 0 (PACK_REL_FILEBASE unset) still resolves file_base
+    //    relative to pck_start, and PACK_FILE_REMOVED (1 << 1) skips/removes entries.
+    let mut pck = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", b"{}", 0),
+        ("Assets/Old.png", b"old_bytes", 0),
+        ("Assets/Old.png", b"", 1 << 1),   // removes previous entry
+        ("Assets/Ghost.png", b"", 1 << 1), // skipped standalone removed entry
+        ("Locale/en_GB.po", b"msgid \"A\"\nmsgstr \"B\"\n", 0),
+    ]);
+    // Clear PACK_REL_FILEBASE flag (offset 20..24) to 0.
+    pck[20..24].copy_from_slice(&0u32.to_le_bytes());
+
+    let embedded_path = tmp.path().join("embedded_no_rel_flag.bin");
+    let mut embedded = vec![0x7Fu8; 256]; // non-zero pck_start = 256
+    embedded.extend_from_slice(&pck);
+    embedded.extend_from_slice(&(pck.len() as u64).to_le_bytes());
+    embedded.extend_from_slice(b"GDPC");
+    fs::write(&embedded_path, &embedded).unwrap();
+
+    let archive = PckArchive::open(&embedded_path).expect("v4 embedded with flags=0 must open");
+    assert!(archive.has_entry("Data/Packages/MelvorBase.json"));
+    assert!(archive.has_entry("Locale/en_GB.po"));
+    assert!(!archive.has_entry("Assets/Old.png"));
+    assert!(!archive.has_entry("Assets/Ghost.png"));
+    assert_eq!(archive.list_entries().len(), 2);
+    assert_eq!(
+        archive
+            .read_entry("Data/Packages/MelvorBase.json")
+            .expect("read json"),
+        b"{}"
+    );
+}
+
+#[test]
+fn test_po_parser_skips_fuzzy_resets_on_blank_and_strips_bom() {
+    let po = "\u{FEFF}msgid \"First\"\nmsgstr \"FirstVal\"\n\n\
+        #, fuzzy\n\
+        msgid \"FuzzyOne\"\n\
+        msgstr \"WrongTranslation\"\n\n\
+        #, c-format, fuzzy\n\
+        msgctxt \"Ctx\"\n\
+        msgid \"FuzzyCtx\"\n\
+        msgstr \"WrongCtx\"\n\n\
+        #, fuzzy\n\n\
+        msgid \"AfterOrphanFuzzy\"\n\
+        msgstr \"GoodAfterBlank\"\n\n\
+        msgctxt \"OrphanCtx\"\n\n\
+        msgid \"AfterOrphanCtx\"\n\
+        msgstr \"GoodPlain\"\n\n\
+        #, not-fuzzy\n\
+        msgid \"NotFuzzy\"\n\
+        msgstr \"Kept\"\n";
+
+    let map = parse_po(po);
+    assert_eq!(map.get("First").map(String::as_str), Some("FirstVal"));
+    assert!(!map.contains_key("FuzzyOne"));
+    assert!(!map.contains_key("FuzzyCtx"));
+    assert_eq!(
+        map.get("AfterOrphanFuzzy").map(String::as_str),
+        Some("GoodAfterBlank")
+    );
+    assert_eq!(
+        map.get("AfterOrphanCtx").map(String::as_str),
+        Some("GoodPlain")
+    );
+    assert_eq!(map.get("NotFuzzy").map(String::as_str), Some("Kept"));
+}
+
+#[test]
+fn test_svg_icon_extraction_and_manifest_path_validation() {
+    let base_json = br#"{"Objects":[{"Icon":"res://Assets/Icons/GoldPieces.svg"}]}"#;
+    let po_bytes = b"msgid \"GP\"\nmsgstr \"GP\"\n";
+    let import_bytes = b"[deps]\npath=\"res://.godot/imported/gold.ctex\"\n";
+    let mut png_payload = Vec::new();
+    png_payload.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png_payload.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+    let ctex = make_synthetic_gst2(32, 32, 1, &png_payload);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pck_path = tmp.path().join("MelvorIdle2.pck");
+    let pck = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+        ("Assets/Icons/GoldPieces.svg.import", import_bytes, 0),
+        (".godot/imported/gold.ctex", &ctex, 0),
+    ]);
+    fs::write(&pck_path, &pck).unwrap();
+
+    let install = detect_melvor_install(Some(&pck_path)).expect("detect synthetic pck");
+    let cache = tempfile::tempdir().expect("cache");
+    let bundle = extract_game_bundle(&install, cache.path()).expect("extract bundle");
+    let gold_path = bundle
+        .icon_manifest
+        .get("res://Assets/Icons/GoldPieces.svg")
+        .expect("GoldPieces.svg should be extracted");
+    assert!(gold_path.is_file());
+
+    // Tamper cached manifest with a path traversal icon filename; cache loader must reject and re-extract.
+    let manifest_path = cache.path().join("bundle_manifest.json");
+    let mut manifest_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest_val["icons"]["res://Assets/Icons/GoldPieces.svg"] =
+        serde_json::json!("../MelvorBase.json");
+    fs::write(&manifest_path, serde_json::to_vec(&manifest_val).unwrap()).unwrap();
+
+    let bundle_reextracted =
+        extract_game_bundle(&install, cache.path()).expect("invalid manifest should re-extract");
+    let fixed_gold = bundle_reextracted
+        .icon_manifest
+        .get("res://Assets/Icons/GoldPieces.svg")
+        .expect("re-extracted GoldPieces.svg");
+    assert!(fixed_gold.starts_with(cache.path().join("icons")));
 }

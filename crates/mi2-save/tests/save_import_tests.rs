@@ -658,6 +658,18 @@ fn test_import_real_local_save() {
     }
 
     // Imported profile persists cleanly via atomic save + reload
+    assert!(
+        profile.hunting_unique_rare_species_found > 0,
+        "expected decoded HuntingJournal unique_rare_species_found > 0 on live save"
+    );
+    assert!(
+        !profile.ranching_animal_statistics.is_empty(),
+        "expected decoded Ranching::Statistics RanchingAnimalStatistics on live save"
+    );
+    assert!(
+        !profile.simple_statistics.is_empty(),
+        "expected decoded SimpleStatistics on live save"
+    );
     let profile_dir = TempDir::new().expect("profile dir");
     save_profile_atomic(profile_dir.path(), &profile).expect("save imported profile");
     let reloaded = load_profile(profile_dir.path(), &profile.id).expect("reload imported profile");
@@ -1031,4 +1043,597 @@ fn test_import_farming_plot_states_only_providing_bonus_sets_flag() {
         profile.farming.plot_assignments["MelvorBase:PlotBonus"].providing_bonuses,
         "FarmingPlotState::ProvidingBonus (5) must set providing_bonuses = true"
     );
+}
+
+#[test]
+fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linked_chains() {
+    use mi2_data::{
+        AttackStance, Currency, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask,
+        WeaponType,
+    };
+
+    let mut catalog = GameCatalog::default();
+    catalog.currencies.insert(
+        "MelvorBase:GoldPieces".to_string(),
+        Currency {
+            id: "MelvorBase:GoldPieces".to_string(),
+            display_name: "Gold Pieces".to_string(),
+            display_name_short: "GP".to_string(),
+            icon: String::new(),
+            display_priority: 0,
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Woodcutting".to_string(),
+        Skill {
+            id: "MelvorBase:Woodcutting".to_string(),
+            display_name: "Woodcutting".to_string(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Hunting".to_string(),
+        Skill {
+            id: "MelvorBase:Hunting".to_string(),
+            display_name: "Hunting".to_string(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Ranching".to_string(),
+        Skill {
+            id: "MelvorBase:Ranching".to_string(),
+            display_name: "Ranching".to_string(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    for (slot_id, fits) in [
+        ("MelvorBase:Ammo", "MelvorBase:Ammo"),
+        ("MelvorBase:Offhand", "MelvorBase:Offhand"),
+    ] {
+        catalog.equipment_slots.insert(
+            slot_id.to_string(),
+            EquipmentSlot {
+                id: slot_id.to_string(),
+                display_name: slot_id.to_string(),
+                fits_type: fits.to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+    }
+    catalog.weapon_types.insert(
+        "MelvorBase:Melee".to_string(),
+        WeaponType {
+            id: "MelvorBase:Melee".to_string(),
+            display_name: "Melee".to_string(),
+            stances: vec!["MelvorBase:Stab".to_string()],
+        },
+    );
+    for (sid, style) in [
+        ("MelvorBase:Stab", "MelvorBase:Melee"),
+        ("MelvorBase:Accurate", "MelvorBase:Ranged"),
+    ] {
+        catalog.attack_stances.insert(
+            sid.to_string(),
+            AttackStance {
+                id: sid.to_string(),
+                display_name: sid.to_string(),
+                icon: String::new(),
+                combat_style: style.to_string(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: Vec::new(),
+                bonuses: None,
+            },
+        );
+    }
+    catalog.items.insert(
+        "MelvorBase:IronArrow".to_string(),
+        Item {
+            id: "MelvorBase:IronArrow".to_string(),
+            display_name: "Iron Arrow".to_string(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".to_string(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Ammo".to_string(),
+                    occupies_slots: vec!["MelvorBase:Ammo".to_string()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    can_equip_quantity: true,
+                    attacks: Vec::new(),
+                    ammo_type: Some("MelvorBase:Arrow".to_string()),
+                    consumes_on: Vec::new(),
+                }),
+                ..ItemCapabilities::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:LitLantern".to_string(),
+        Item {
+            id: "MelvorBase:LitLantern".to_string(),
+            display_name: "Lit Lantern".to_string(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".to_string(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:Offhand".to_string(),
+                    occupies_slots: vec!["MelvorBase:Offhand".to_string()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    can_equip_quantity: true,
+                    attacks: Vec::new(),
+                    ammo_type: None,
+                    consumes_on: vec![mi2_data::TypedData {
+                        kind: "MelvorBase:OnAttack".to_string(),
+                        data: serde_json::json!({}),
+                    }],
+                }),
+                ..ItemCapabilities::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:Compost".to_string(),
+        Item {
+            id: "MelvorBase:Compost".to_string(),
+            display_name: "Compost".to_string(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".to_string(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities::default(),
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.farming_plots.insert(
+        "MelvorBase:Allotment1".to_string(),
+        mi2_data::FarmingPlot {
+            id: "MelvorBase:Allotment1".to_string(),
+            display_name: "Allotment 1".to_string(),
+            category: "MelvorBase:Allotments".to_string(),
+            costs: mi2_data::CostBundle::default(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_recipes.insert(
+        "MelvorBase:Potato".to_string(),
+        mi2_data::FarmingRecipe {
+            id: "MelvorBase:Potato".to_string(),
+            display_name: "Potato".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 10.0,
+            base_interval: 60_000.0,
+            product: mi2_data::ItemQty {
+                item_id: "MelvorBase:Compost".to_string(),
+                quantity: 1,
+            },
+            ingredients: mi2_data::CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: mi2_data::CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            can_water: Some(true),
+            can_compost: Some(true),
+            attracts_disease: None,
+            attracts_pests: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Mastery Guild setup: 3-hop LinkedTask chain (T1 -> T2 -> T3), mismatched goal_id T4,
+    // plus Hunting RareSpecies ConditionGoal and RanchingAnimalStatistic ConditionGoal.
+    catalog.mastery_guild_categories.insert(
+        "MelvorBase:Easy".to_string(),
+        MasteryGuildCategory {
+            id: "MelvorBase:Easy".to_string(),
+            display_name: "Easy".to_string(),
+            icon: String::new(),
+            base_points: 10,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "MelvorBase:WcRank75".to_string(),
+        MasteryGuildRank {
+            id: "MelvorBase:WcRank75".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            display_name: "WC 75%".to_string(),
+            point_percent_required: 0.75,
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "MelvorBase:WcRank100".to_string(),
+        MasteryGuildRank {
+            id: "MelvorBase:WcRank100".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            display_name: "WC 100%".to_string(),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:T1".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:T1".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(
+                serde_json::json!({ "Type": "Goal", "Data": { "Id": "g1", "MaxProgress": 100.0 } }),
+            ),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:T2".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:T2".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(
+                serde_json::json!({ "Type": "Goal", "Data": { "Id": "g2", "MaxProgress": 500.0 } }),
+            ),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: Some("MelvorBase:T1".to_string()),
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:T3".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:T3".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(serde_json::json!({ "Type": "Goal", "Data": { "Id": "g3", "MaxProgress": 1000.0 } })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: Some("MelvorBase:T2".to_string()),
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:T4_Mismatch".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:T4_Mismatch".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(serde_json::json!({ "Type": "Goal", "Data": { "Id": "g4_new", "MaxProgress": 50.0 } })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "MelvorBase:HuntRank100".to_string(),
+        MasteryGuildRank {
+            id: "MelvorBase:HuntRank100".to_string(),
+            skill_id: Some("MelvorBase:Hunting".to_string()),
+            display_name: "Hunt 100%".to_string(),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:HuntRareTask".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:HuntRareTask".to_string(),
+            skill_id: Some("MelvorBase:Hunting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: None,
+            condition_goal: Some(serde_json::json!({
+                "Type": "MelvorBase:HuntingUniqueRareSpeciesFound",
+                "Data": { "Count": 4, "IsOr": false }
+            })),
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.mastery_guild_ranks.insert(
+        "MelvorBase:RanchRank100".to_string(),
+        MasteryGuildRank {
+            id: "MelvorBase:RanchRank100".to_string(),
+            skill_id: Some("MelvorBase:Ranching".to_string()),
+            display_name: "Ranch 100%".to_string(),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:RanchStatTask".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:RanchStatTask".to_string(),
+            skill_id: Some("MelvorBase:Ranching".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: None,
+            condition_goal: Some(serde_json::json!({
+                "Type": "MelvorBase:RanchingAnimalStatistic",
+                "Data": {
+                    "Statistic": "MelvorBase:RanchingAnimalTimeSpentAliveStatistic",
+                    "Animal": "MelvorBase:Chicken",
+                    "Value": 500.0,
+                    "IsOr": false
+                }
+            })),
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+
+    // Build synthetic v34 save with GP=77_777 in header (no Wallet -> GoldPieces fallback),
+    // Ammo + Offhand LitLantern, unarmed Combat::Player with only Ranged stance saved,
+    // Empty watered Farming plot with selected_recipe/selected_compost, HuntingJournal rare=4/coll=2,
+    // Ranching::Statistics with Chicken time alive = 750.0, and WC MasteryGuild tasks.
+    let mut raw = build_synthetic_header(34, "WaveAHero", 10, 77_777);
+    let mut entities: Vec<(&str, Vec<u8>)> = Vec::new();
+
+    // 1. Combat (Equipment: Ammo=IronArrow x200, Offhand=LitLantern x30; Player: only Ranged stance)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&2i32.to_le_bytes());
+
+        write_dotnet_string(&mut ent, "Equipment");
+        let mut eq = Vec::new();
+        eq.extend_from_slice(&2i32.to_le_bytes());
+        // Ammo first
+        write_dotnet_string(&mut eq, "MelvorBase:Ammo");
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(&200i32.to_le_bytes());
+        s1.push(0u8);
+        s1.push(1u8);
+        write_dotnet_string(&mut s1, "MelvorBase:IronArrow");
+        write_region(&mut eq, &s1);
+        // Offhand LitLantern second (would previously overwrite combat_loadout.ammo!)
+        write_dotnet_string(&mut eq, "MelvorBase:Offhand");
+        let mut s2 = Vec::new();
+        s2.extend_from_slice(&30i32.to_le_bytes());
+        s2.push(0u8);
+        s2.push(1u8);
+        write_dotnet_string(&mut s2, "MelvorBase:LitLantern");
+        write_region(&mut eq, &s2);
+        write_region(&mut ent, &eq);
+
+        write_dotnet_string(&mut ent, "Player");
+        let mut pl = Vec::new();
+        write_region(&mut pl, &[]); // GlobalHealth
+        write_region(&mut pl, &[]); // Ward
+        write_region(&mut pl, &[]); // TurnTimer
+        pl.extend_from_slice(&0i32.to_le_bytes()); // TurnKind = Idle
+        pl.push(0u8); // isExecuting
+        pl.extend_from_slice(&0i32.to_le_bytes()); // lastAttackDmg
+        pl.extend_from_slice(&0i64.to_le_bytes()); // currentTick
+        pl.extend_from_slice(&0i32.to_le_bytes()); // damagedByStancesCount
+        pl.push(0u8); // armourBroken
+        pl.extend_from_slice(&1i32.to_le_bytes()); // selectedStances count = 1
+        write_dotnet_string(&mut pl, "MelvorBase:Accurate"); // WeaponType (Ranged)
+        write_dotnet_string(&mut pl, "MelvorBase:Accurate"); // AttackStance (Ranged)
+        write_region(&mut ent, &pl);
+
+        entities.push(("MelvorBase:Combat", ent));
+    }
+
+    // 2. Farming (Empty watered plot with selected_recipe & selected_compost, NO current_compost)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Passive");
+        let mut passive = Vec::new();
+        passive.push(0u8);
+        passive.extend_from_slice(&0i64.to_le_bytes());
+        passive.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut passive, "MelvorBase:Allotment1");
+        let mut p = Vec::new();
+        p.push(1u8); // is_watered = true
+        p.extend_from_slice(&[1u8, 0u8, 1u8, 0u8]); // auto_plant, auto_harvest, auto_compost, auto_water
+        p.push(1u8);
+        write_dotnet_string(&mut p, "MelvorBase:Potato"); // selected_recipe
+        p.push(1u8);
+        write_dotnet_string(&mut p, "MelvorBase:Compost"); // selected_compost
+        p.push(0u8); // has_current_compost = false
+        p.extend_from_slice(&1i32.to_le_bytes()); // state_kind = 1 (Empty)
+        write_region(&mut passive, &p);
+        write_region(&mut ent, &passive);
+        entities.push(("MelvorBase:Farming", ent));
+    }
+
+    // 3. Hunting (Journal trailing rare=4, collectables=2)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Journal");
+        let mut j = Vec::new();
+        j.extend_from_slice(&0i32.to_le_bytes());
+        j.extend_from_slice(&4i32.to_le_bytes()); // unique_rare_species_found
+        j.extend_from_slice(&2i32.to_le_bytes()); // unique_collectables_found
+        write_region(&mut ent, &j);
+        entities.push(("MelvorBase:Hunting", ent));
+    }
+
+    // 4. Ranching (Statistics: SimpleStat + RanchingAnimalStatistics)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Statistics");
+        let mut st = Vec::new();
+        // SimpleStatistics (1 entry)
+        st.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut st, "MelvorBase:TestSimpleStat");
+        write_region(&mut st, &42.5f64.to_le_bytes());
+        // ItemStatistics (0) + CurrencyStatistics (0)
+        st.extend_from_slice(&0i32.to_le_bytes());
+        st.extend_from_slice(&0i32.to_le_bytes());
+        // RanchingAnimalStatistics (1 stat with 1 entry)
+        st.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut st, "MelvorBase:RanchingAnimalTimeSpentAliveStatistic");
+        let mut body = Vec::new();
+        body.extend_from_slice(&1i32.to_le_bytes());
+        body.extend_from_slice(&750.0f64.to_le_bytes());
+        write_dotnet_string(&mut body, "MelvorBase:Chicken");
+        write_region(&mut st, &body);
+        write_region(&mut ent, &st);
+        entities.push(("MelvorBase:Ranching", ent));
+    }
+
+    // 5. Woodcutting (MasteryGuild: T1 has progress=1200/complete=true -> propagates T1->T2->T3;
+    //    T4_Mismatch has mismatched goal_id "g4_old" so resets and stays incomplete!)
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "MasteryGuild");
+        let mut mg = Vec::new();
+        mg.push(0u8); // hasSelectedCategory
+        mg.extend_from_slice(&2i32.to_le_bytes()); // 2 saved tasks (T1 and T4_Mismatch)
+        // T1
+        write_dotnet_string(&mut mg, "MelvorBase:T1");
+        let mut t1 = Vec::new();
+        t1.push(1u8); // has_active_goal
+        write_dotnet_string(&mut t1, "g1");
+        let mut g1 = Vec::new();
+        g1.extend_from_slice(&1200.0f64.to_le_bytes());
+        g1.push(1u8); // complete
+        g1.push(0u8); // active
+        write_region(&mut t1, &g1);
+        t1.push(0u8); // trigger_goal_met
+        write_region(&mut mg, &t1);
+        // T4_Mismatch
+        write_dotnet_string(&mut mg, "MelvorBase:T4_Mismatch");
+        let mut t4 = Vec::new();
+        t4.push(1u8);
+        write_dotnet_string(&mut t4, "g4_old"); // mismatch vs "g4_new"!
+        let mut g4 = Vec::new();
+        g4.extend_from_slice(&999.0f64.to_le_bytes());
+        g4.push(1u8); // would be complete if goal_id wasn't checked!
+        g4.push(0u8);
+        write_region(&mut t4, &g4);
+        t4.push(0u8);
+        write_region(&mut mg, &t4);
+        write_region(&mut ent, &mg);
+        entities.push(("MelvorBase:Woodcutting", ent));
+    }
+
+    raw.extend_from_slice(&(entities.len() as i32).to_le_bytes());
+    for (id, body) in entities {
+        write_dotnet_string(&mut raw, id);
+        write_region(&mut raw, &body);
+    }
+
+    let compressed = brotli_compress(&raw);
+    let SaveImportResult { profile, warnings } =
+        import_save_bytes(&compressed, &catalog).expect("import Wave A synthetic save");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    // GP fallback wrote to MelvorBase:GoldPieces (not GP).
+    assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 77_777);
+    assert_eq!(profile.owned_pool.currency("MelvorBase:GP"), 0);
+
+    // Offhand LitLantern did NOT clobber IronArrow in combat_loadout.ammo.
+    let combat = &profile.skill_loadouts["MelvorBase:Combat"];
+    assert_eq!(
+        combat.ammo.as_ref().map(|c| c.item_id.as_str()),
+        Some("MelvorBase:IronArrow")
+    );
+    assert_eq!(
+        combat
+            .extra_consumables
+            .get("MelvorBase:Offhand")
+            .map(|c| c.item_id.as_str()),
+        Some("MelvorBase:LitLantern")
+    );
+    assert_eq!(
+        profile
+            .owned_pool
+            .consumable_quantity("MelvorBase:IronArrow"),
+        200
+    );
+    assert_eq!(
+        profile
+            .owned_pool
+            .consumable_quantity("MelvorBase:LitLantern"),
+        30
+    );
+
+    // Unarmed Combat::Player fell back to Melee's first stance (Stab), NOT unrelated Ranged stance.
+    assert_eq!(combat.attack_stance.as_deref(), Some("MelvorBase:Stab"));
+
+    // Empty Farming plot keeps recipe_id=None, compost_item_id=None, while preserving
+    // selected_recipe_id, selected_compost_item_id, is_watered=true, is_growing=Some(false).
+    let plot = &profile.farming.plot_assignments["MelvorBase:Allotment1"];
+    assert_eq!(plot.recipe_id, None);
+    assert_eq!(plot.compost_item_id, None);
+    assert_eq!(
+        plot.selected_recipe_id.as_deref(),
+        Some("MelvorBase:Potato")
+    );
+    assert_eq!(
+        plot.selected_compost_item_id.as_deref(),
+        Some("MelvorBase:Compost")
+    );
+    assert!(plot.is_watered);
+    assert_eq!(plot.is_growing, Some(false));
+    assert!(!plot.providing_bonuses);
+
+    // HuntingJournal trailing fields + SimpleStatistics + RanchingAnimalStatistics
+    assert_eq!(profile.hunting_unique_rare_species_found, 4);
+    assert_eq!(profile.hunting_unique_collectables_found, 2);
+    assert_eq!(
+        profile.simple_statistic("MelvorBase:TestSimpleStat"),
+        Some(42.5)
+    );
+    assert_eq!(
+        profile.ranching_animal_statistic(
+            "MelvorBase:RanchingAnimalTimeSpentAliveStatistic",
+            "MelvorBase:Chicken"
+        ),
+        750.0
+    );
+
+    // Mastery Guild: T1->T2->T3 propagated (3/4 tasks = 75% -> WcRank75 unlocked),
+    // T4_Mismatch reset due to goal_id mismatch (WcRank100 remains locked);
+    // Hunting & Ranching ConditionGoal tasks unlocked their 100% ranks!
+    assert!(profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank75"));
+    assert!(!profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank100"));
+    assert!(profile.has_mastery_guild_rank("MelvorBase:Hunting", "MelvorBase:HuntRank100"));
+    assert!(profile.has_mastery_guild_rank("MelvorBase:Ranching", "MelvorBase:RanchRank100"));
 }

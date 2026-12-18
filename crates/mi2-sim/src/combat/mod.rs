@@ -315,6 +315,12 @@ pub struct SlayerTaskOutcome {
     pub ammo_consumed: u64,
     pub consumables_consumed: BTreeMap<String, u64>,
     pub deaths: u64,
+    #[serde(default)]
+    pub food_exhaustion_deaths: u64,
+    #[serde(default)]
+    pub food_consumed_by_item: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub ammo_consumed_by_item: BTreeMap<String, u64>,
     pub death_probability: f64,
     pub lethal_oneshot_warning: bool,
     pub per_enemy: BTreeMap<String, SlayerEnemyBreakdown>,
@@ -433,7 +439,12 @@ pub fn simulate_combat_trial_with_config(
                     .or_else(|| Some(max_ticks_cap.saturating_sub(out.elapsed_ticks)));
 
                 // Check if MicroBracketCache can safely bootstrap the next encounter
-                let sample = if let Some(c) = cache
+                let cache_eligible = session.active_astrology_bonus_event.is_none()
+                    && session.active_rare_bonus_event.is_none()
+                    && session.player_effects.player.is_empty()
+                    && session.mask.food_active;
+                let sample = if cache_eligible
+                    && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
                         catalog,
                         &session,
@@ -448,7 +459,12 @@ pub fn simulate_combat_trial_with_config(
                     && let Some(drawn) = entry.draw_sample(rng)
                 {
                     let cloned = drawn.clone();
-                    apply_bootstrapped_sample_to_session(&mut session, &cloned, cfg);
+                    apply_bootstrapped_sample_to_session(
+                        &mut session,
+                        &cloned,
+                        entry.snapshot.as_ref(),
+                        cfg,
+                    );
                     if last_snap.is_none() {
                         last_snap = entry.snapshot.clone();
                     }
@@ -507,7 +523,12 @@ pub fn simulate_combat_trial_with_config(
                 };
                 let full_clear_needed = max_kills_rem.is_none_or(|kr| kr >= enemies_per_clear);
 
+                let cache_eligible = session.active_astrology_bonus_event.is_none()
+                    && session.active_rare_bonus_event.is_none()
+                    && session.player_effects.player.is_empty()
+                    && session.mask.food_active;
                 let sample = if full_clear_needed
+                    && cache_eligible
                     && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
                         catalog,
@@ -523,7 +544,12 @@ pub fn simulate_combat_trial_with_config(
                     && let Some(drawn) = entry.draw_sample(rng)
                 {
                     let cloned = drawn.clone();
-                    apply_bootstrapped_sample_to_session(&mut session, &cloned, cfg);
+                    apply_bootstrapped_sample_to_session(
+                        &mut session,
+                        &cloned,
+                        entry.snapshot.as_ref(),
+                        cfg,
+                    );
                     if last_snap.is_none() {
                         last_snap = entry.snapshot.clone();
                     }
@@ -689,6 +715,7 @@ fn simulate_slayer_via_combat_target(
             0.0
         },
         deaths: sl.deaths,
+        food_exhaustion_deaths: sl.food_exhaustion_deaths,
         death_probability: sl.death_probability,
         lethal_oneshot_warning: sl.lethal_oneshot_warning,
         auto_eat_triggers: sl.auto_eat_triggers,

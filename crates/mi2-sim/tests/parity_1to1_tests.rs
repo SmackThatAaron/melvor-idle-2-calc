@@ -27,7 +27,8 @@ use mi2_sim::combat::effects::{
 };
 use mi2_sim::combat::{
     CombatSimConfig, CombatStopCondition, CombatTarget, SlayerStopCondition,
-    simulate_combat_trial_with_config, simulate_slayer_master_trial_with_config,
+    build_encounter_summary, simulate_combat_trial_with_config,
+    simulate_slayer_master_trial_with_config,
 };
 use mi2_sim::passive::{PassiveDemand, partition_passive_slots, simulate_passive_trial};
 use mi2_sim::skills::{
@@ -1103,7 +1104,7 @@ fn test_combat_consumes_on_conditions_lantern_wardbreaker_and_enemy_filter() {
             .copied()
             .unwrap_or(0)
             > 0,
-        "WardBreakerPotion must burn while Enemy has Ward > 0"
+        "WardBreakerPotion must burn for full fight against Enemy with BaseMaxWard > 0"
     );
     assert_eq!(
         out_dark
@@ -1126,6 +1127,8 @@ fn test_toolbelt_slot_category_potion_preservation_qimican_major2() {
         ToolbeltSlotType {
             id: "MelvorBase:CombatPotion".to_string(),
             category: Some("MelvorBase:Potion".to_string()),
+            display_name: None,
+            icon: None,
         },
     );
     catalog.toolbelt_slot_types.insert(
@@ -1133,6 +1136,8 @@ fn test_toolbelt_slot_category_potion_preservation_qimican_major2() {
         ToolbeltSlotType {
             id: "MelvorBase:CombatUtility".to_string(),
             category: Some("MelvorBase:UtilityItem".to_string()),
+            display_name: None,
+            icon: None,
         },
     );
     let mut pot = make_item("MelvorBase:MeleePotionP1A", "Melee Potion");
@@ -1488,6 +1493,10 @@ fn test_farming_and_ranching_consumes_on_depletion_and_dynamic_rebuild() {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     catalog.toolbelt_slots.insert(
@@ -1639,6 +1648,7 @@ fn test_farming_and_ranching_consumes_on_depletion_and_dynamic_rebuild() {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     catalog.ranching_animals.insert(
@@ -1668,6 +1678,7 @@ fn test_farming_and_ranching_consumes_on_depletion_and_dynamic_rebuild() {
             pack_satisfaction_bonuses: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     catalog.toolbelt_slots.insert(
@@ -1915,6 +1926,501 @@ fn test_live_melvor_base_100_percent_stat_and_trigger_coverage() {
                 tr.kind,
                 ev.id
             );
+        }
+    }
+}
+
+/// Wave B H2: `CharacterHasWard` checks `BaseMaxWard` (NOT current remaining ward), so
+/// `WardBreakerPotion` keeps consuming on EVERY player turn for the entire fight even after
+/// the enemy's Ward breaks to 0 on hit 1!
+#[test]
+fn test_wave_b_character_has_ward_checks_base_max_ward_after_ward_breaks() {
+    let mut catalog = minimal_combat_catalog();
+    // Unavoidable 10 dmg player attack
+    catalog.attacks.insert(
+        "MelvorBase:Chip10".to_string(),
+        Attack {
+            id: "MelvorBase:Chip10".to_string(),
+            display_name: "Chip 10".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 10 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    let mut sword = make_item("MelvorBase:ChipSword", "Chip Sword");
+    sword.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Weapon".to_string(),
+        occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 1000.0)]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 100.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: false,
+        attacks: vec![mi2_data::AttackChance {
+            attack_id: "MelvorBase:Chip10".to_string(),
+            chance: 1.0,
+        }],
+        ammo_type: None,
+        consumes_on: Vec::new(),
+    });
+    sword.capabilities.weapon = Some(mi2_data::WeaponCapability {
+        weapon_type: "MelvorBase:Sword".to_string(),
+        damage_type: "MelvorBase:Normal".to_string(),
+        elements: vec!["MelvorBase:Neutral".to_string()],
+        required_ammo_type: None,
+    });
+    catalog.items.insert(sword.id.clone(), sword);
+
+    let mut ward_pot = make_item("MelvorBase:WardBreakerTest", "Ward Breaker Test");
+    ward_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:CombatPotion".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterTurnEnded".to_string(),
+            data: json!({
+                "Conditions": [
+                    { "Type": "MelvorBase:CharacterHasWard", "Data": { "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" }, "MinWard": null, "MaxWard": null, "IsOr": false } }
+                ]
+            }),
+        }],
+    });
+    catalog.items.insert(ward_pot.id.clone(), ward_pot);
+
+    // Enemy with BaseMaxWard = 1 and 100 HP (Ward breaks on hit 1; hits 2..11 happen at 0 remaining ward!)
+    catalog.enemies.insert(
+        "MelvorBase:ThinWardTank".to_string(),
+        Enemy {
+            id: "MelvorBase:ThinWardTank".to_string(),
+            display_name: "Thin Ward Tank".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 10)]), // 100 HP
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([
+                    ("MelvorBase:AttackInterval".to_string(), 50_000.0),
+                    ("MelvorBase:MaximumWard".to_string(), 1.0),
+                ]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: Vec::new(),
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    catalog.enemies.insert(
+        "MelvorBase:ZeroWardTank".to_string(),
+        Enemy {
+            id: "MelvorBase:ZeroWardTank".to_string(),
+            display_name: "Zero Ward Tank".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 50_000.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: Vec::new(),
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 50);
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:ChipSword".to_string(),
+    );
+    loadout.attack_stance = Some("MelvorBase:Stab".to_string());
+    loadout.potion = Some(ConsumableSlotConfig::new(
+        "MelvorBase:WardBreakerTest",
+        DepletionMode::Infinite,
+    ));
+
+    let mut cfg = CombatSimConfig::default();
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng_w = Xoshiro256PlusPlus::seed_from_u64(9101);
+    let out_ward = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("MelvorBase:ThinWardTank".to_string()),
+        CombatStopCondition::Kills(1),
+        None,
+        &cfg,
+        &mut rng_w,
+    );
+    assert!(
+        out_ward.player_attacks_performed >= 10,
+        "expected >= 10 hits to kill 100 HP + 1 Ward enemy, got {}",
+        out_ward.player_attacks_performed
+    );
+    assert_eq!(
+        out_ward
+            .consumables_consumed
+            .get("MelvorBase:WardBreakerTest")
+            .copied(),
+        Some(out_ward.player_attacks_performed),
+        "WardBreakerPotion must consume on EVERY turn (BaseMaxWard > 0), even after current Ward breaks on hit 1!"
+    );
+
+    let mut rng_z = Xoshiro256PlusPlus::seed_from_u64(9102);
+    let out_zero = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("MelvorBase:ZeroWardTank".to_string()),
+        CombatStopCondition::Kills(1),
+        None,
+        &cfg,
+        &mut rng_z,
+    );
+    assert_eq!(
+        out_zero
+            .consumables_consumed
+            .get("MelvorBase:WardBreakerTest")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "WardBreakerPotion must NOT consume vs 0-BaseMaxWard enemy"
+    );
+}
+
+/// Wave B H3: `StrengthRank4` (-10% Enemy Armour conditioned on Player using Melee) evaluates
+/// against the PLAYER's combat style, NOT the Enemy's combat style — verified synthetically and
+/// against real Steam `MelvorIdle2.x86_64` data!
+#[test]
+fn test_wave_b_strength_rank4_player_style_modifies_enemy_armour() {
+    // (a) Synthetic verification via build_encounter_summary
+    {
+        let mut catalog = minimal_combat_catalog();
+        // Add Magic combat style + Offensive stance + Staff
+        catalog.combat_styles.insert(
+            "MelvorBase:Magic".to_string(),
+            CombatStyle {
+                id: "MelvorBase:Magic".to_string(),
+                display_name: "Magic".to_string(),
+                icon: String::new(),
+                max_hitpoints_level: "MelvorBase:Hitpoints".to_string(),
+                max_ward_stat: "MelvorBase:MaximumWard".to_string(),
+                armour_stat: "MelvorBase:Armour".to_string(),
+                lifesteal_stat: "MelvorBase:Lifesteal".to_string(),
+                attack_interval_stat: "MelvorBase:AttackInterval".to_string(),
+                accuracy_rating_levels: vec![LevelRatio {
+                    level_id: "MelvorBase:Magic".to_string(),
+                    ratio: 1.0,
+                }],
+                evasion_levels: vec![LevelRatio {
+                    level_id: "MelvorBase:Defence".to_string(),
+                    ratio: 1.0,
+                }],
+                max_hit_formula: None,
+                combat_level_ratios: Vec::new(),
+                uses_spells: true,
+            },
+        );
+        catalog.attack_stances.insert(
+            "MelvorBase:Offensive".to_string(),
+            AttackStance {
+                id: "MelvorBase:Offensive".to_string(),
+                display_name: "Offensive".to_string(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Magic".to_string(),
+                evasion_stat: "MelvorBase:StabDefenceBonus".to_string(),
+                accuracy_stat: "MelvorBase:StabAttackBonus".to_string(),
+                experience_gain: Vec::new(),
+                bonuses: None,
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Staff".to_string(),
+            WeaponType {
+                id: "MelvorBase:Staff".to_string(),
+                display_name: "Staff".to_string(),
+                stances: vec!["MelvorBase:Offensive".to_string()],
+            },
+        );
+        let mut staff = make_item("MelvorBase:PlainStaff", "Plain Staff");
+        staff.capabilities.equipment = Some(EquipmentCapability {
+            equipment_type: "MelvorBase:Weapon".to_string(),
+            occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+            requirements: Vec::new(),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2000.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 50.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            bonuses: None,
+            can_equip_quantity: false,
+            attacks: Vec::new(),
+            ammo_type: None,
+            consumes_on: Vec::new(),
+        });
+        staff.capabilities.weapon = Some(mi2_data::WeaponCapability {
+            weapon_type: "MelvorBase:Staff".to_string(),
+            damage_type: "MelvorBase:Normal".to_string(),
+            elements: vec!["MelvorBase:Air".to_string()],
+            required_ammo_type: None,
+        });
+        catalog.items.insert(staff.id.clone(), staff);
+
+        let mut sword = make_item("MelvorBase:PlainSword", "Plain Sword");
+        sword.capabilities.equipment = Some(EquipmentCapability {
+            equipment_type: "MelvorBase:Weapon".to_string(),
+            occupies_slots: vec!["MelvorBase:Weapon".to_string()],
+            requirements: Vec::new(),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2000.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 50.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            bonuses: None,
+            can_equip_quantity: false,
+            attacks: Vec::new(),
+            ammo_type: None,
+            consumes_on: Vec::new(),
+        });
+        sword.capabilities.weapon = Some(mi2_data::WeaponCapability {
+            weapon_type: "MelvorBase:Sword".to_string(),
+            damage_type: "MelvorBase:Normal".to_string(),
+            elements: vec!["MelvorBase:Neutral".to_string()],
+            required_ammo_type: None,
+        });
+        catalog.items.insert(sword.id.clone(), sword);
+
+        // StrengthRank4-shaped bonus: -10% Enemy Armour when Player uses Melee!
+        catalog.shop_purchases.insert(
+            "MelvorBase:StrengthRank4Like".to_string(),
+            ShopPurchase {
+                id: "MelvorBase:StrengthRank4Like".to_string(),
+                display_name: "Strength Rank 4 Like".to_string(),
+                icon: String::new(),
+                description: None,
+                subcategory: "Test".to_string(),
+                provides: ShopProvides {
+                    bonuses: Some(bundle_comp(vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Character".to_string(),
+                            name: "PercentCombatStatValue".to_string(),
+                        },
+                        value: -0.10,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                            "CombatStat": "MelvorBase:Armour"
+                        })),
+                        from_context: None,
+                        condition: Some(TypedData {
+                            kind: "MelvorBase:CharacterUsingCombatStyle".to_string(),
+                            data: json!({
+                                "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" },
+                                "Style": "MelvorBase:Melee"
+                            }),
+                        }),
+                        scaling: None,
+                    }])),
+                    ..Default::default()
+                },
+                costs: CostBundle::default(),
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+
+        // Armored Magic Enemy (100 base Armour, uses Magic stance Offensive)
+        catalog.enemies.insert(
+            "MelvorBase:ArmoredMage".to_string(),
+            Enemy {
+                id: "MelvorBase:ArmoredMage".to_string(),
+                display_name: "Armored Mage".to_string(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 50)]),
+                stats: CombatStatsBlock {
+                    stats: BTreeMap::from([
+                        ("MelvorBase:AttackInterval".to_string(), 2000.0),
+                        ("MelvorBase:Armour".to_string(), 100.0),
+                    ]),
+                    power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 50.0)]),
+                    protection_ratings: BTreeMap::new(),
+                },
+                damage_type: Some("MelvorBase:Normal".to_string()),
+                element: Some("MelvorBase:Air".to_string()),
+                stances: vec![EnemyStanceWeight {
+                    stance_id: "MelvorBase:Offensive".to_string(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: Vec::new(),
+                passives: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        // Armored Melee Enemy (100 base Armour, uses Melee stance Stab)
+        catalog.enemies.insert(
+            "MelvorBase:ArmoredKnight".to_string(),
+            Enemy {
+                id: "MelvorBase:ArmoredKnight".to_string(),
+                display_name: "Armored Knight".to_string(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 50)]),
+                stats: CombatStatsBlock {
+                    stats: BTreeMap::from([
+                        ("MelvorBase:AttackInterval".to_string(), 2000.0),
+                        ("MelvorBase:Armour".to_string(), 100.0),
+                    ]),
+                    power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 50.0)]),
+                    protection_ratings: BTreeMap::new(),
+                },
+                damage_type: Some("MelvorBase:Normal".to_string()),
+                element: Some("MelvorBase:Neutral".to_string()),
+                stances: vec![EnemyStanceWeight {
+                    stance_id: "MelvorBase:Stab".to_string(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: Vec::new(),
+                passives: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile
+            .shop_purchases
+            .insert("MelvorBase:StrengthRank4Like".to_string(), 1);
+
+        // Player Melee vs Magic enemy -> Enemy Armour reduced 100 -> 90!
+        let mut melee_ld = SkillLoadout::default();
+        melee_ld.equipment.insert(
+            "MelvorBase:Weapon".to_string(),
+            "MelvorBase:PlainSword".to_string(),
+        );
+        melee_ld.attack_stance = Some("MelvorBase:Stab".to_string());
+        let sum_melee_vs_mage = build_encounter_summary(
+            &catalog,
+            &profile,
+            &melee_ld,
+            "MelvorBase:ArmoredMage",
+            None,
+            false,
+        )
+        .expect("melee vs mage");
+        assert_eq!(
+            sum_melee_vs_mage.enemy_snapshot.armour, 90,
+            "StrengthRank4 must shred Magic enemy Armour when PLAYER uses Melee"
+        );
+
+        // Player Magic vs Melee enemy -> Enemy Armour stays 100 (must NOT trigger off enemy's Melee style)!
+        let mut magic_ld = SkillLoadout::default();
+        magic_ld.equipment.insert(
+            "MelvorBase:Weapon".to_string(),
+            "MelvorBase:PlainStaff".to_string(),
+        );
+        magic_ld.attack_stance = Some("MelvorBase:Offensive".to_string());
+        let sum_magic_vs_knight = build_encounter_summary(
+            &catalog,
+            &profile,
+            &magic_ld,
+            "MelvorBase:ArmoredKnight",
+            None,
+            false,
+        )
+        .expect("magic vs knight");
+        assert_eq!(
+            sum_magic_vs_knight.enemy_snapshot.armour, 100,
+            "StrengthRank4 must NOT shred Melee enemy Armour when PLAYER uses Magic"
+        );
+    }
+
+    // (b) Live Steam PCK verification of real MelvorBase:StrengthRank4 if installed
+    if let Some(catalog) = real_catalog() {
+        if let Some(sr4_id) = catalog
+            .mastery_guild_bonuses
+            .keys()
+            .find(|id| id.ends_with("StrengthRank4"))
+        {
+            if let Some(armored_enemy) = catalog.enemies.values().find(|e| {
+                e.stats
+                    .stats
+                    .get("MelvorBase:Armour")
+                    .copied()
+                    .unwrap_or(0.0)
+                    >= 20.0
+            }) {
+                let mut base_prof = PlayerProfile::default();
+                base_prof.set_skill_level("MelvorBase:Attack", 50);
+                base_prof.set_skill_level("MelvorBase:Strength", 50);
+                base_prof.set_skill_level("MelvorBase:Magic", 50);
+                let mut sr4_prof = base_prof.clone();
+                sr4_prof.mastery_guild_bonuses.insert(sr4_id.clone());
+
+                let mut melee_ld = SkillLoadout::default();
+                melee_ld.attack_stance = Some("MelvorBase:Stab".to_string());
+                let base_sum = build_encounter_summary(
+                    catalog,
+                    &base_prof,
+                    &melee_ld,
+                    &armored_enemy.id,
+                    None,
+                    false,
+                )
+                .expect("base live summary");
+                let sr4_sum = build_encounter_summary(
+                    catalog,
+                    &sr4_prof,
+                    &melee_ld,
+                    &armored_enemy.id,
+                    None,
+                    false,
+                )
+                .expect("sr4 live summary");
+                assert!(
+                    sr4_sum.enemy_snapshot.armour < base_sum.enemy_snapshot.armour,
+                    "real {} must reduce {} Armour when Player uses Melee ({} vs {})",
+                    sr4_id,
+                    armored_enemy.id,
+                    sr4_sum.enemy_snapshot.armour,
+                    base_sum.enemy_snapshot.armour
+                );
+            }
         }
     }
 }

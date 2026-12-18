@@ -54,6 +54,16 @@ pub enum RequirementKind {
     AstrologyMajorNodeUnlocked {
         major_node_id: String,
     },
+    AstrologyMinorNodeUnlockCount {
+        #[serde(default)]
+        constellation_id: Option<String>,
+        count: u32,
+    },
+    AstrologyMajorNodeUnlockCount {
+        #[serde(default)]
+        constellation_id: Option<String>,
+        count: u32,
+    },
     AgilityTechniqueLevel {
         technique_id: String,
         level: u32,
@@ -61,6 +71,9 @@ pub enum RequirementKind {
     AgilityNumTechniquesLevel {
         num_techniques: u32,
         level: u32,
+    },
+    AgilityShortcutsCreated {
+        count: u32,
     },
     EquipmentItemEquipped {
         item_id: String,
@@ -70,6 +83,31 @@ pub enum RequirementKind {
         skill_id: String,
         item_id: String,
         quantity: u32,
+    },
+    CharacterUsingCombatStyle {
+        style_id: String,
+    },
+    PetUnlocked {
+        pet_id: String,
+    },
+    ValueStatistic {
+        statistic_id: String,
+        value: f64,
+    },
+    RanchingAnimalStatistic {
+        statistic_id: String,
+        animal_id: String,
+        value: f64,
+    },
+    HuntingMaxLevelAnimals {
+        level: u32,
+        count: u32,
+    },
+    HuntingUniqueRareSpeciesFound {
+        count: u32,
+    },
+    HuntingUniqueCollectablesFound {
+        count: u32,
     },
     ItemStatistic {
         statistic_id: String,
@@ -170,6 +208,15 @@ pub struct RequirementLookup {
     pub display_names: HashMap<String, String>,
     /// Mastery guild rank ID -> `(skill_id, point_percent_required)`.
     pub mastery_rank_thresholds: HashMap<String, (String, f64)>,
+    /// Live Agility technique IDs so `AgilityNumTechniquesLevel` handles `level <= 1` on sparse profiles.
+    #[serde(default)]
+    pub agility_technique_ids: Vec<String>,
+    /// AttackStance ID -> CombatStyle ID (e.g. `"MelvorBase:Accurate"` -> `"MelvorBase:Ranged"`).
+    #[serde(default)]
+    pub attack_stance_styles: HashMap<String, String>,
+    /// Weapon Item ID -> CombatStyle ID resolved via WeaponType -> AttackStance.
+    #[serde(default)]
+    pub weapon_item_styles: HashMap<String, String>,
 }
 
 impl RequirementLookup {
@@ -205,14 +252,38 @@ impl RequirementLookup {
         for (id, course) in &catalog.agility_courses {
             display_names.insert(id.clone(), course.display_name.clone());
         }
+        for (id, constellation) in &catalog.astrology_constellations {
+            display_names.insert(id.clone(), constellation.display_name.clone());
+        }
         for (id, node) in &catalog.astrology_nodes {
             display_names.insert(id.clone(), node.display_name.clone());
+        }
+        for (id, ev) in &catalog.astrology_observation_events {
+            display_names.insert(id.clone(), ev.display_name.clone());
+        }
+        for (id, ev) in &catalog.astrology_item_events {
+            display_names.insert(id.clone(), ev.display_name.clone());
+        }
+        for (id, ev) in &catalog.astrology_table_events {
+            display_names.insert(id.clone(), ev.display_name.clone());
+        }
+        for (id, ev) in &catalog.astrology_bonuses_events {
+            display_names.insert(id.clone(), ev.display_name.clone());
         }
         for (id, animal) in &catalog.hunting_animals {
             display_names.insert(id.clone(), animal.display_name.clone());
         }
         for (id, species) in &catalog.hunting_animal_species {
             display_names.insert(id.clone(), species.display_name.clone());
+        }
+        for (id, animal) in &catalog.ranching_animals {
+            display_names.insert(id.clone(), animal.display_name.clone());
+        }
+        for (id, pet) in &catalog.pets {
+            display_names.insert(id.clone(), pet.display_name.clone());
+        }
+        for (id, style) in &catalog.combat_styles {
+            display_names.insert(id.clone(), style.display_name.clone());
         }
         for (id, crop) in &catalog.farming_recipes {
             display_names.insert(id.clone(), crop.display_name.clone());
@@ -231,9 +302,34 @@ impl RequirementLookup {
             }
         }
 
+        let agility_technique_ids: Vec<String> =
+            catalog.agility_techniques.keys().cloned().collect();
+
+        let attack_stance_styles: HashMap<String, String> = catalog
+            .attack_stances
+            .iter()
+            .map(|(id, stance)| (id.clone(), stance.combat_style.clone()))
+            .collect();
+
+        let mut weapon_item_styles = HashMap::new();
+        for (item_id, item) in &catalog.items {
+            if let Some(weapon) = &item.capabilities.weapon
+                && let Some(wt) = catalog.weapon_types.get(&weapon.weapon_type)
+                && let Some(style) = wt
+                    .stances
+                    .iter()
+                    .find_map(|stance_id| attack_stance_styles.get(stance_id))
+            {
+                weapon_item_styles.insert(item_id.clone(), style.clone());
+            }
+        }
+
         Self {
             display_names,
             mastery_rank_thresholds,
+            agility_technique_ids,
+            attack_stance_styles,
+            weapon_item_styles,
         }
     }
 
@@ -341,6 +437,28 @@ fn parse_single_requirement(
         "MelvorBase:AstrologyMajorNodeUnlocked" => RequirementKind::AstrologyMajorNodeUnlocked {
             major_node_id: str_field("MajorNode"),
         },
+        "MelvorBase:AstrologyMinorNodeUnlockCount" => {
+            let constellation_id = data
+                .get("Constellation")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            RequirementKind::AstrologyMinorNodeUnlockCount {
+                constellation_id,
+                count: u32_field("Count", 1),
+            }
+        }
+        "MelvorBase:AstrologyMajorNodeUnlockCount" => {
+            let constellation_id = data
+                .get("Constellation")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            RequirementKind::AstrologyMajorNodeUnlockCount {
+                constellation_id,
+                count: u32_field("Count", 1),
+            }
+        }
         "MelvorBase:AgilityTechniqueLevel" => RequirementKind::AgilityTechniqueLevel {
             technique_id: str_field("Technique"),
             level: u32_field("Level", 1),
@@ -348,6 +466,9 @@ fn parse_single_requirement(
         "MelvorBase:AgilityNumTechniquesLevel" => RequirementKind::AgilityNumTechniquesLevel {
             num_techniques: u32_field("NumTechniques", 1),
             level: u32_field("Level", 1),
+        },
+        "MelvorBase:AgilityShortcutsCreated" => RequirementKind::AgilityShortcutsCreated {
+            count: u32_field("Count", 1),
         },
         "MelvorBase:EquipmentItemEquipped" => RequirementKind::EquipmentItemEquipped {
             item_id: str_field("Item"),
@@ -358,6 +479,35 @@ fn parse_single_requirement(
             item_id: str_field("Item"),
             quantity: u32_field("Quantity", 1),
         },
+        "MelvorBase:CharacterUsingCombatStyle" => RequirementKind::CharacterUsingCombatStyle {
+            style_id: str_field("Style"),
+        },
+        "MelvorBase:PetUnlocked" => RequirementKind::PetUnlocked {
+            pet_id: str_field("Pet"),
+        },
+        "MelvorBase:ValueStatistic" => RequirementKind::ValueStatistic {
+            statistic_id: str_field("Statistic"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:RanchingAnimalStatistic" => RequirementKind::RanchingAnimalStatistic {
+            statistic_id: str_field("Statistic"),
+            animal_id: str_field("Animal"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:HuntingMaxLevelAnimals" => RequirementKind::HuntingMaxLevelAnimals {
+            level: u32_field("Level", 5),
+            count: u32_field("Count", 1),
+        },
+        "MelvorBase:HuntingUniqueRareSpeciesFound" => {
+            RequirementKind::HuntingUniqueRareSpeciesFound {
+                count: u32_field("Count", 1),
+            }
+        }
+        "MelvorBase:HuntingUniqueCollectablesFound" => {
+            RequirementKind::HuntingUniqueCollectablesFound {
+                count: u32_field("Count", 1),
+            }
+        }
         "MelvorBase:ItemStatistic" => RequirementKind::ItemStatistic {
             statistic_id: str_field("Statistic"),
             item_id: str_field("Item"),
@@ -410,7 +560,6 @@ fn parse_single_requirement(
         },
         "MelvorBase:DemoLocked" => RequirementKind::DemoLocked,
         "MelvorBase:ActionIsActive"
-        | "MelvorBase:CharacterUsingCombatStyle"
         | "MelvorBase:CharacterUsingStance"
         | "MelvorBase:FightingSlayerTask"
         | "MelvorBase:PrayerActive" => RequirementKind::RuntimeState {
@@ -449,37 +598,9 @@ pub fn append_condition_group(dst: &mut Vec<Requirement>, group: &[Requirement])
     }
 }
 
-/// Returns `true` if any requirement is an impossible level gate (`Level > 120`).
-pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
-    reqs.iter().any(|req| {
-        matches!(
-            req.kind,
-            RequirementKind::Level { level, .. } if level > MAX_LIVE_SKILL_LEVEL
-        )
-    })
-}
-
-/// Evaluates a Melvor Idle 2 `ConditionGroup` against `profile` and `catalog`.
-pub fn evaluate_requirements(
-    reqs: &[Requirement],
-    profile: &PlayerProfile,
-    catalog: &GameCatalog,
-) -> RequirementStatus {
-    evaluate_requirements_with_lookup(reqs, profile, catalog.acquisition_index.lookup())
-}
-
-/// Evaluates a `ConditionGroup` using a pre-built [`RequirementLookup`].
-pub fn evaluate_requirements_with_lookup(
-    reqs: &[Requirement],
-    profile: &PlayerProfile,
-    lookup: &RequirementLookup,
-) -> RequirementStatus {
-    if reqs.is_empty() {
-        return RequirementStatus::Unlocked;
-    }
-
-    // Partition into AND entries and contiguous OR groups matching
-    // `GamesByMalcs.Melvor2.Conditions.ConditionGroup` constructor verbatim.
+/// Partitions a requirement list into AND entries and contiguous OR groups matching
+/// `GamesByMalcs.Melvor2.Conditions.ConditionGroup` constructor verbatim.
+fn partition_condition_group(reqs: &[Requirement]) -> (Vec<&Requirement>, Vec<Vec<&Requirement>>) {
     let mut and_entries: Vec<&Requirement> = Vec::new();
     let mut or_groups: Vec<Vec<&Requirement>> = Vec::new();
     let mut current_or: Option<Vec<&Requirement>> = None;
@@ -503,6 +624,48 @@ pub fn evaluate_requirements_with_lookup(
     if let Some(group) = current_or {
         or_groups.push(group);
     }
+
+    (and_entries, or_groups)
+}
+
+fn is_impossible_level_req(req: &Requirement) -> bool {
+    matches!(
+        req.kind,
+        RequirementKind::Level { level, .. } if level > MAX_LIVE_SKILL_LEVEL
+    )
+}
+
+/// Returns `true` if the `ConditionGroup` is permanently impossible due to a level gate
+/// (`Level > 120`), respecting `IsOr` grouping (an OR group is impossible ONLY if EVERY entry
+/// in the OR group has `Level > 120`).
+pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
+    let (and_entries, or_groups) = partition_condition_group(reqs);
+    and_entries.into_iter().any(is_impossible_level_req)
+        || or_groups
+            .into_iter()
+            .any(|group| !group.is_empty() && group.into_iter().all(is_impossible_level_req))
+}
+
+/// Evaluates a Melvor Idle 2 `ConditionGroup` against `profile` and `catalog`.
+pub fn evaluate_requirements(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    catalog: &GameCatalog,
+) -> RequirementStatus {
+    evaluate_requirements_with_lookup(reqs, profile, catalog.acquisition_index.lookup())
+}
+
+/// Evaluates a `ConditionGroup` using a pre-built [`RequirementLookup`].
+pub fn evaluate_requirements_with_lookup(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    lookup: &RequirementLookup,
+) -> RequirementStatus {
+    if reqs.is_empty() {
+        return RequirementStatus::Unlocked;
+    }
+
+    let (and_entries, or_groups) = partition_condition_group(reqs);
 
     let mut unmet = Vec::new();
 
@@ -696,6 +859,72 @@ fn eval_single(
                 })
             }
         }
+        RequirementKind::AstrologyMinorNodeUnlockCount {
+            constellation_id,
+            count,
+        } => {
+            let cur: u32 = match constellation_id.as_deref() {
+                Some(cid) => profile
+                    .astrology_constellations
+                    .get(cid)
+                    .map_or(0, |c| c.unlocked_minor_nodes.len() as u32),
+                None => profile
+                    .astrology_constellations
+                    .values()
+                    .map(|c| c.unlocked_minor_nodes.len() as u32)
+                    .sum(),
+            };
+            if cur >= *count {
+                None
+            } else {
+                let target_desc = constellation_id
+                    .as_deref()
+                    .map(|cid| format!(" in {}", lookup.label(cid)))
+                    .unwrap_or_default();
+                Some(UnmetRequirement {
+                    kind: "AstrologyMinorNodeUnlockCount".to_string(),
+                    description: format!(
+                        "Unlock {count} Astrology minor nodes{target_desc} (current: {cur})"
+                    ),
+                    target_id: constellation_id.clone(),
+                    required: Some(f64::from(*count)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::AstrologyMajorNodeUnlockCount {
+            constellation_id,
+            count,
+        } => {
+            let cur: u32 = match constellation_id.as_deref() {
+                Some(cid) => profile
+                    .astrology_constellations
+                    .get(cid)
+                    .map_or(0, |c| c.unlocked_major_nodes.len() as u32),
+                None => profile
+                    .astrology_constellations
+                    .values()
+                    .map(|c| c.unlocked_major_nodes.len() as u32)
+                    .sum(),
+            };
+            if cur >= *count {
+                None
+            } else {
+                let target_desc = constellation_id
+                    .as_deref()
+                    .map(|cid| format!(" in {}", lookup.label(cid)))
+                    .unwrap_or_default();
+                Some(UnmetRequirement {
+                    kind: "AstrologyMajorNodeUnlockCount".to_string(),
+                    description: format!(
+                        "Unlock {count} Astrology major nodes{target_desc} (current: {cur})"
+                    ),
+                    target_id: constellation_id.clone(),
+                    required: Some(f64::from(*count)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
         RequirementKind::AgilityTechniqueLevel {
             technique_id,
             level,
@@ -722,11 +951,19 @@ fn eval_single(
             num_techniques,
             level,
         } => {
-            let count = profile
-                .agility_techniques
-                .values()
-                .filter(|t| t.level >= *level)
-                .count() as u32;
+            let count = if !lookup.agility_technique_ids.is_empty() {
+                lookup
+                    .agility_technique_ids
+                    .iter()
+                    .filter(|tech_id| profile.agility_technique_level(tech_id) >= *level)
+                    .count() as u32
+            } else {
+                profile
+                    .agility_techniques
+                    .values()
+                    .filter(|t| t.level >= *level)
+                    .count() as u32
+            };
             if count >= *num_techniques {
                 None
             } else {
@@ -738,6 +975,20 @@ fn eval_single(
                     target_id: None,
                     required: Some(f64::from(*num_techniques)),
                     current: Some(f64::from(count)),
+                })
+            }
+        }
+        RequirementKind::AgilityShortcutsCreated { count } => {
+            let cur = profile.agility_shortcuts.len() as u32;
+            if cur >= *count {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AgilityShortcutsCreated".to_string(),
+                    description: format!("Create {count} Agility shortcuts (current: {cur})"),
+                    target_id: None,
+                    required: Some(f64::from(*count)),
+                    current: Some(f64::from(cur)),
                 })
             }
         }
@@ -774,6 +1025,149 @@ fn eval_single(
                     ),
                     target_id: Some(item_id.clone()),
                     required: Some(f64::from(*quantity)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::CharacterUsingCombatStyle { style_id } => {
+            let active_style = resolve_active_combat_style(profile, lookup);
+            if active_style == style_id {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "CharacterUsingCombatStyle".to_string(),
+                    description: format!(
+                        "Use {} combat style (current: {})",
+                        lookup.label(style_id),
+                        lookup.label(active_style)
+                    ),
+                    target_id: Some(style_id.clone()),
+                    required: None,
+                    current: None,
+                })
+            }
+        }
+        RequirementKind::PetUnlocked { pet_id } => {
+            if profile.owned_pets.contains(pet_id) {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "PetUnlocked".to_string(),
+                    description: format!("Unlock pet {}", lookup.label(pet_id)),
+                    target_id: Some(pet_id.clone()),
+                    required: Some(1.0),
+                    current: Some(0.0),
+                })
+            }
+        }
+        RequirementKind::ValueStatistic {
+            statistic_id,
+            value,
+        } => {
+            let cur = profile
+                .simple_statistic(statistic_id)
+                .unwrap_or_else(|| match statistic_id.as_str() {
+                    "MelvorBase:AstrologyTotalMinorNodesUnlocked" => profile
+                        .astrology_constellations
+                        .values()
+                        .map(|c| c.unlocked_minor_nodes.len() as f64)
+                        .sum(),
+                    "MelvorBase:AstrologyTotalMajorNodesUnlocked" => profile
+                        .astrology_constellations
+                        .values()
+                        .map(|c| c.unlocked_major_nodes.len() as f64)
+                        .sum(),
+                    _ => 0.0,
+                });
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "ValueStatistic".to_string(),
+                    description: format!(
+                        "{} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(statistic_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::RanchingAnimalStatistic {
+            statistic_id,
+            animal_id,
+            value,
+        } => {
+            let cur = profile.ranching_animal_statistic(statistic_id, animal_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "RanchingAnimalStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(animal_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(animal_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::HuntingMaxLevelAnimals { level, count } => {
+            let cur = profile
+                .hunting_journal
+                .values()
+                .filter(|entry| entry.journal_level >= *level)
+                .count() as u32;
+            if cur >= *count {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "HuntingMaxLevelAnimals".to_string(),
+                    description: format!(
+                        "Reach Hunting Journal Level {level} for {count} animals (current: {cur})"
+                    ),
+                    target_id: None,
+                    required: Some(f64::from(*count)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::HuntingUniqueRareSpeciesFound { count } => {
+            let cur = profile.hunting_unique_rare_species_found;
+            if cur >= *count {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "HuntingUniqueRareSpeciesFound".to_string(),
+                    description: format!(
+                        "Discover {count} unique rare Hunting species (current: {cur})"
+                    ),
+                    target_id: None,
+                    required: Some(f64::from(*count)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::HuntingUniqueCollectablesFound { count } => {
+            let cur = profile.hunting_unique_collectables_found;
+            if cur >= *count {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "HuntingUniqueCollectablesFound".to_string(),
+                    description: format!(
+                        "Find {count} unique Hunting collectables (current: {cur})"
+                    ),
+                    target_id: None,
+                    required: Some(f64::from(*count)),
                     current: Some(f64::from(cur)),
                 })
             }
@@ -1045,6 +1439,43 @@ fn eval_single(
             current: None,
         }),
     }
+}
+
+fn resolve_active_combat_style<'a>(
+    profile: &'a PlayerProfile,
+    lookup: &'a RequirementLookup,
+) -> &'a str {
+    if let Some(loadout) = profile.skill_loadouts.get("MelvorBase:Combat") {
+        if let Some(weapon_id) = loadout.equipment.get("MelvorBase:Weapon")
+            && let Some(style) = lookup.weapon_item_styles.get(weapon_id)
+        {
+            return style.as_str();
+        }
+        if let Some(style) = loadout
+            .equipment
+            .values()
+            .find_map(|item_id| lookup.weapon_item_styles.get(item_id))
+        {
+            return style.as_str();
+        }
+        if let Some(stance_id) = loadout.attack_stance.as_deref()
+            && let Some(style) = lookup.attack_stance_styles.get(stance_id)
+        {
+            return style.as_str();
+        }
+        return "MelvorBase:Melee";
+    }
+
+    if let Some(style) = profile
+        .equipped_items
+        .iter()
+        .filter(|&(_, &qty)| qty > 0)
+        .find_map(|(item_id, _)| lookup.weapon_item_styles.get(item_id))
+    {
+        return style.as_str();
+    }
+
+    "MelvorBase:Melee"
 }
 
 fn is_mastery_rank_met(

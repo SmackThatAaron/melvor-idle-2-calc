@@ -958,8 +958,8 @@ pub struct RawEquipmentSetBonus {
     pub items: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub bonuses: Vec<RawEquipmentSetBonusTier>,
-    #[serde(default)]
-    pub applies_to: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub applies_to: Vec<RawComponentRef>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -968,6 +968,10 @@ pub struct RawEquipmentSetBonus {
 #[serde(rename_all = "PascalCase")]
 pub struct RawToolbeltSlotType {
     pub id: String,
+    #[serde(default)]
+    pub display_name: Option<RawDisplayName>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(flatten)]
@@ -1067,6 +1071,67 @@ pub struct RawRecipeSubcategory {
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawWoodcuttingRecipeCategory {
+    pub id: String,
+    pub display_name: RawDisplayName,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub category_color_hex: Option<String>,
+    #[serde(default)]
+    pub hit_audio: Option<String>,
+    #[serde(default)]
+    pub action_audio: Option<String>,
+    #[serde(default)]
+    pub step_audio: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub requirements: Vec<RawTypedData>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_requirements: Vec<RawTypedData>,
+    #[serde(default)]
+    pub only_show_when_recipes_available: bool,
+    #[serde(default)]
+    pub show_subcategory_buttons: bool,
+    #[serde(default)]
+    pub show_in_milestones: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawMiningRecipeCategory {
+    pub id: String,
+    pub display_name: RawDisplayName,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub panel_texture: Option<String>,
+    #[serde(default)]
+    pub rock_hit_audio: Option<String>,
+    #[serde(default)]
+    pub action_audio: Option<String>,
+    #[serde(default)]
+    pub step_audio: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub requirements: Vec<RawTypedData>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub display_requirements: Vec<RawTypedData>,
+    #[serde(default)]
+    pub only_show_when_recipes_available: bool,
+    #[serde(default)]
+    pub show_subcategory_buttons: bool,
+    #[serde(default)]
+    pub show_in_milestones: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+pub type RawFarmingMillCategory = RawRecipeCategory;
+pub type RawRanchingCategory = RawRecipeCategory;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -3143,7 +3208,11 @@ pub struct RawObjects {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub recipe_subcategory: Vec<RawRecipeSubcategory>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub woodcutting_recipe_category: Vec<RawWoodcuttingRecipeCategory>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub woodcutting_recipe: Vec<RawWoodcuttingRecipe>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mining_recipe_category: Vec<RawMiningRecipeCategory>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mining_recipe: Vec<RawMiningRecipe>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -3229,6 +3298,8 @@ pub struct RawObjects {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub farming_category: Vec<RawFarmingCategory>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub farming_mill_category: Vec<RawFarmingMillCategory>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub farming_plot: Vec<RawFarmingPlot>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub farming_recipe: Vec<RawFarmingRecipe>,
@@ -3236,6 +3307,8 @@ pub struct RawObjects {
     pub grain_mill: Vec<RawGrainMill>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub grain_mill_recipe: Vec<RawGrainMillRecipe>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ranching_category: Vec<RawRanchingCategory>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ranching_land: Vec<RawRanchingLand>,
     #[serde(default, deserialize_with = "deserialize_null_default")]

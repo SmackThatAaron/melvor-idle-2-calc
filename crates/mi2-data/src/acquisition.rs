@@ -5,9 +5,43 @@ use serde::{Deserialize, Serialize};
 use crate::GameCatalog;
 use crate::profile::PlayerProfile;
 use crate::requirements::{
-    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement, append_condition_group,
-    evaluate_requirements_with_lookup,
+    Requirement, RequirementKind, RequirementLookup, RequirementStatus, UnmetRequirement,
+    append_condition_group, evaluate_requirements_with_lookup,
 };
+
+fn merge_expected_qty(existing: Option<f64>, incoming: Option<f64>) -> Option<f64> {
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Exact base expected hits per rock break under Mining prospecting pity-progress:
+/// `E[H] = sum_{k=0}^{ceil(0.9999 / p) - 1} (1 - p)^k`.
+fn expected_mining_hits_per_break(base_product_chance: f64) -> f64 {
+    if !base_product_chance.is_finite() || base_product_chance <= 0.0 {
+        return 1.0;
+    }
+    let p = base_product_chance.min(1.0);
+    if p >= 1.0 {
+        return 1.0;
+    }
+    let n = (0.9999 / p).ceil().max(1.0) as u64;
+    let q = 1.0 - p;
+    if n > 10_000 {
+        let pow = q.powf(n as f64);
+        return (1.0 - pow) / p;
+    }
+    let mut sum = 0.0;
+    let mut term = 1.0;
+    for _ in 0..n {
+        sum += term;
+        term *= q;
+    }
+    sum
+}
 
 /// Discriminant identifying how an item or currency can be obtained.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,12 +150,10 @@ impl AcquisitionIndex {
             }
             let entry = item_sources.entry(item_id.to_string()).or_default();
             if let Some(existing) = entry.iter_mut().find(|s| s.source_id == src.source_id) {
-                if let (Some(a), Some(b)) = (
+                existing.expected_quantity_per_action = merge_expected_qty(
                     existing.expected_quantity_per_action,
                     src.expected_quantity_per_action,
-                ) {
-                    existing.expected_quantity_per_action = Some(a + b);
-                }
+                );
             } else {
                 entry.push(src);
             }
@@ -132,20 +164,19 @@ impl AcquisitionIndex {
                 return;
             }
             let entry = currency_sources.entry(currency_id.to_string()).or_default();
-            if !entry.iter().any(|s| s.source_id == src.source_id) {
+            if let Some(existing) = entry.iter_mut().find(|s| s.source_id == src.source_id) {
+                existing.expected_quantity_per_action = merge_expected_qty(
+                    existing.expected_quantity_per_action,
+                    src.expected_quantity_per_action,
+                );
+            } else {
                 entry.push(src);
             }
         };
 
         // 1. Woodcutting
         for (id, r) in &catalog.woodcutting_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat_id) = &r.category
-                && let Some(cat) = catalog.recipe_categories.get(cat_id)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_woodcutting_recipe_requirements(r);
             let make_src = |qty: f64| IndexedSource {
                 source_id: format!("gather:MelvorBase:Woodcutting:{id}"),
                 kind: SourceKind::Gathering {
@@ -159,11 +190,14 @@ impl AcquisitionIndex {
                 any_of_requirement_groups: Vec::new(),
             };
             push_item(&r.product.item_id, make_src(r.product.quantity as f64));
-            for extra in r
-                .random_products_per_hit
-                .iter()
-                .chain(r.random_products_per_cut.iter())
-            {
+            let base_hits = r.base_max_health.max(1) as f64;
+            for extra in &r.random_products_per_hit {
+                push_item(
+                    &extra.item_id,
+                    make_src(extra.quantity as f64 * extra.chance * base_hits),
+                );
+            }
+            for extra in &r.random_products_per_cut {
                 push_item(
                     &extra.item_id,
                     make_src(extra.quantity as f64 * extra.chance),
@@ -173,13 +207,7 @@ impl AcquisitionIndex {
 
         // 2. Mining
         for (id, r) in &catalog.mining_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat_id) = &r.category
-                && let Some(cat) = catalog.recipe_categories.get(cat_id)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_mining_recipe_requirements(r);
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Mining:{id}"),
                 kind: SourceKind::Gathering {
@@ -196,10 +224,11 @@ impl AcquisitionIndex {
                 &r.product.item_id,
                 make_src(Some(r.product.quantity as f64)),
             );
+            let expected_hits = expected_mining_hits_per_break(r.base_product_chance);
             for extra in &r.random_products_per_hit {
                 push_item(
                     &extra.item_id,
-                    make_src(Some(extra.quantity as f64 * extra.chance)),
+                    make_src(Some(extra.quantity as f64 * extra.chance * expected_hits)),
                 );
             }
             if let Some(bar) = &r.bar_item {
@@ -237,11 +266,7 @@ impl AcquisitionIndex {
 
         // 3. Fishing
         for (id, r) in &catalog.fishing_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(loc) = catalog.fishing_locations.get(&r.location) {
-                append_condition_group(&mut reqs, &loc.requirements);
-            }
+            let reqs = catalog.effective_fishing_recipe_requirements(r);
             let total_weight: f64 = r.random_products.iter().map(|p| p.weight).sum();
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Fishing:{id}"),
@@ -274,13 +299,7 @@ impl AcquisitionIndex {
 
         // 4. Artisan (Smithing, Fletching, Crafting, Runecrafting, Beastcrafting)
         for (id, r) in &catalog.artisan_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat_id) = &r.category
-                && let Some(cat) = catalog.recipe_categories.get(cat_id)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_artisan_recipe_requirements(r);
             let skill_label = lookup
                 .display_names
                 .get(&r.skill_id)
@@ -307,13 +326,7 @@ impl AcquisitionIndex {
 
         // 5. Cooking
         for (id, r) in &catalog.cooking_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat_id) = &r.category
-                && let Some(cat) = catalog.recipe_categories.get(cat_id)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_cooking_recipe_requirements(r);
             for prod in &r.products {
                 push_item(
                     &prod.item_id,
@@ -335,13 +348,7 @@ impl AcquisitionIndex {
 
         // 6. Herblore
         for (id, r) in &catalog.herblore_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(group_id) = &r.potion_group
-                && let Some(group) = catalog.herblore_potion_groups.get(group_id)
-            {
-                append_condition_group(&mut reqs, &group.requirements);
-            }
+            let reqs = catalog.effective_herblore_recipe_requirements(r);
             for prod in &r.products {
                 push_item(
                     &prod.item_id,
@@ -361,15 +368,9 @@ impl AcquisitionIndex {
             }
         }
 
-        // 7. Firemaking & Firemaking Events
+        // 7. Firemaking & Firemaking Events (attached to compatible live FiremakingRecipes)
         for (id, r) in &catalog.firemaking_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat_id) = &r.category
-                && let Some(cat) = catalog.recipe_categories.get(cat_id)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_firemaking_recipe_requirements(r);
             for prod in &r.products {
                 push_item(
                     &prod.item_id,
@@ -404,24 +405,52 @@ impl AcquisitionIndex {
                     },
                 );
             }
-        }
-        for (id, ev) in &catalog.firemaking_events {
-            if let Some(reward) = &ev.reward {
-                push_item(
-                    &reward.item_id,
-                    IndexedSource {
-                        source_id: format!("event:MelvorBase:Firemaking:{id}"),
-                        kind: SourceKind::Recipe {
-                            skill_id: "MelvorBase:Firemaking".to_string(),
-                            recipe_id: id.clone(),
+            for (ev_id, ev) in &catalog.firemaking_events {
+                let Some(reward) = &ev.reward else {
+                    continue;
+                };
+                if ev.category.is_some() && ev.category != r.category {
+                    continue;
+                }
+                let scaled_qty = ((reward.quantity as f64) * (r.base_interval / 1000.0))
+                    .trunc()
+                    .max(1.0);
+                let expected = scaled_qty * ev.chance;
+                if ev.requirements.is_empty() {
+                    push_item(
+                        &reward.item_id,
+                        IndexedSource {
+                            source_id: format!("recipe:MelvorBase:Firemaking:{id}"),
+                            kind: SourceKind::Recipe {
+                                skill_id: "MelvorBase:Firemaking".to_string(),
+                                recipe_id: id.clone(),
+                            },
+                            label: format!("Firemaking: {}", r.display_name),
+                            skill_id: Some("MelvorBase:Firemaking".to_string()),
+                            expected_quantity_per_action: Some(expected),
+                            requirements: reqs.clone(),
+                            any_of_requirement_groups: Vec::new(),
                         },
-                        label: format!("Firemaking Event: {}", ev.display_name),
-                        skill_id: Some("MelvorBase:Firemaking".to_string()),
-                        expected_quantity_per_action: Some(reward.quantity as f64 * ev.chance),
-                        requirements: ev.requirements.clone(),
-                        any_of_requirement_groups: Vec::new(),
-                    },
-                );
+                    );
+                } else {
+                    let mut ev_reqs = reqs.clone();
+                    append_condition_group(&mut ev_reqs, &ev.requirements);
+                    push_item(
+                        &reward.item_id,
+                        IndexedSource {
+                            source_id: format!("recipe:MelvorBase:Firemaking:{id}:event:{ev_id}"),
+                            kind: SourceKind::Recipe {
+                                skill_id: "MelvorBase:Firemaking".to_string(),
+                                recipe_id: id.clone(),
+                            },
+                            label: format!("Firemaking: {} ({})", r.display_name, ev.display_name),
+                            skill_id: Some("MelvorBase:Firemaking".to_string()),
+                            expected_quantity_per_action: Some(expected),
+                            requirements: ev_reqs,
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
             }
         }
 
@@ -461,6 +490,20 @@ impl AcquisitionIndex {
         }
         for (id, rm) in &catalog.astral_offerings_reward_modes {
             for r in &rm.rewards {
+                let mut reqs = Vec::new();
+                append_condition_group(&mut reqs, &rm.unlock_requirements);
+                if r.min_level > 1 {
+                    append_condition_group(
+                        &mut reqs,
+                        &[Requirement {
+                            is_or: false,
+                            kind: RequirementKind::Level {
+                                skill_id: "MelvorBase:Beastcrafting".to_string(),
+                                level: r.min_level,
+                            },
+                        }],
+                    );
+                }
                 push_item(
                     &r.item_id,
                     IndexedSource {
@@ -472,7 +515,7 @@ impl AcquisitionIndex {
                         label: format!("Reward Mode: {}", rm.display_name),
                         skill_id: Some("MelvorBase:Beastcrafting".to_string()),
                         expected_quantity_per_action: Some(r.quantity as f64),
-                        requirements: rm.unlock_requirements.clone(),
+                        requirements: reqs,
                         any_of_requirement_groups: Vec::new(),
                     },
                 );
@@ -481,11 +524,7 @@ impl AcquisitionIndex {
 
         // 9. Hunting
         for (id, a) in &catalog.hunting_animals {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &a.requirements);
-            if let Some(loc) = catalog.hunting_locations.get(&a.location) {
-                append_condition_group(&mut reqs, &loc.requirements);
-            }
+            let reqs = catalog.effective_hunting_animal_requirements(a);
             let make_src = |qty: f64| IndexedSource {
                 source_id: format!("gather:MelvorBase:Hunting:{id}"),
                 kind: SourceKind::Gathering {
@@ -548,11 +587,7 @@ impl AcquisitionIndex {
 
         // 10. Agility
         for (id, c) in &catalog.agility_courses {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &c.requirements);
-            if let Some(loc) = catalog.agility_locations.get(&c.location) {
-                append_condition_group(&mut reqs, &loc.requirements);
-            }
+            let reqs = catalog.effective_agility_course_requirements(c);
             if let Some(rewards) = &c.completion_rewards {
                 for item in &rewards.items {
                     push_item(
@@ -653,12 +688,7 @@ impl AcquisitionIndex {
 
         // 11. Thieving
         for (id, r) in &catalog.thieving_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            append_condition_group(&mut reqs, &r.access_requirements);
-            if let Some(loc) = catalog.thieving_locations.get(&r.category) {
-                append_condition_group(&mut reqs, &loc.requirements);
-            }
+            let reqs = catalog.effective_thieving_recipe_requirements(r);
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Thieving:{id}"),
                 kind: SourceKind::Gathering {
@@ -686,75 +716,155 @@ impl AcquisitionIndex {
                         push(&row.item_id, make_src(Some(p * avg)));
                     }
                 };
+            let stages = r.stages.max(1) as f64;
             add_weighted_table(
                 &r.common_drop_table,
-                r.base_common_loot_chance,
+                r.base_common_loot_chance * stages,
                 &mut push_item,
             );
-            add_weighted_table(&r.rare_drop_table, r.base_rare_loot_chance, &mut push_item);
+            add_weighted_table(
+                &r.rare_drop_table,
+                r.base_rare_loot_chance * stages,
+                &mut push_item,
+            );
             add_weighted_table(&r.completion_drop_table, 1.0, &mut push_item);
             if let Some(curr) = &r.currency_reward {
                 let avg = 0.5 * (curr.min_quantity + curr.max_quantity) as f64;
                 push_currency(
                     &curr.currency_id,
-                    make_src(Some(r.base_currency_loot_chance * avg)),
+                    make_src(Some(r.base_currency_loot_chance * avg * stages)),
                 );
             }
         }
 
-        // 12. Astrology Item Events
-        let mut event_constellations: HashMap<String, Vec<String>> = HashMap::new();
+        // 12. Astrology Item Events (propagating AstrologyTableEvent chance * weight/total and table.requirements)
+        struct AstroEventRoute {
+            constellation_id: Option<String>,
+            trigger_chance: f64,
+            table_reqs: Vec<Requirement>,
+        }
+        fn collect_astro_item_routes(
+            catalog: &GameCatalog,
+            event_id: &str,
+            constellation_id: Option<&str>,
+            inherited_chance: Option<f64>,
+            table_reqs: &[Requirement],
+            visited: &mut BTreeSet<String>,
+            out: &mut HashMap<String, Vec<AstroEventRoute>>,
+        ) {
+            if !visited.insert(event_id.to_string()) {
+                return;
+            }
+            if let Some(ev) = catalog.astrology_item_events.get(event_id) {
+                let trigger_chance = inherited_chance.unwrap_or(ev.chance);
+                out.entry(event_id.to_string())
+                    .or_default()
+                    .push(AstroEventRoute {
+                        constellation_id: constellation_id.map(ToOwned::to_owned),
+                        trigger_chance,
+                        table_reqs: table_reqs.to_vec(),
+                    });
+            }
+            if let Some(table) = catalog.astrology_table_events.get(event_id) {
+                let total_w: f64 = table.events.iter().map(|r| r.weight).sum();
+                if total_w > 0.0 {
+                    let base_chance = inherited_chance.unwrap_or(table.chance);
+                    let mut next_reqs = table_reqs.to_vec();
+                    append_condition_group(&mut next_reqs, &table.requirements);
+                    for row in &table.events {
+                        let child_chance = base_chance * (row.weight / total_w);
+                        collect_astro_item_routes(
+                            catalog,
+                            &row.event_id,
+                            constellation_id,
+                            Some(child_chance),
+                            &next_reqs,
+                            visited,
+                            out,
+                        );
+                    }
+                }
+            }
+            visited.remove(event_id);
+        }
+
+        let mut astro_routes: HashMap<String, Vec<AstroEventRoute>> = HashMap::new();
         let all_constellation_ids: Vec<String> =
             catalog.astrology_constellations.keys().cloned().collect();
         for global_ev in &catalog.astrology_global_events {
-            let mut stack = vec![global_ev.clone()];
-            let mut visited = BTreeSet::new();
-            while let Some(eid) = stack.pop() {
-                if !visited.insert(eid.clone()) {
-                    continue;
-                }
-                event_constellations
-                    .entry(eid.clone())
-                    .or_default()
-                    .extend(all_constellation_ids.iter().cloned());
-                if let Some(table) = catalog.astrology_table_events.get(&eid) {
-                    for row in &table.events {
-                        stack.push(row.event_id.clone());
-                    }
+            if all_constellation_ids.is_empty() {
+                let mut visited = BTreeSet::new();
+                collect_astro_item_routes(
+                    catalog,
+                    global_ev,
+                    None,
+                    None,
+                    &[],
+                    &mut visited,
+                    &mut astro_routes,
+                );
+            } else {
+                for cid in &all_constellation_ids {
+                    let mut visited = BTreeSet::new();
+                    collect_astro_item_routes(
+                        catalog,
+                        global_ev,
+                        Some(cid),
+                        None,
+                        &[],
+                        &mut visited,
+                        &mut astro_routes,
+                    );
                 }
             }
         }
         for (cid, c) in &catalog.astrology_constellations {
-            let mut stack = c.events.clone();
-            let mut visited = BTreeSet::new();
-            while let Some(eid) = stack.pop() {
-                if !visited.insert(eid.clone()) {
-                    continue;
-                }
-                event_constellations
-                    .entry(eid.clone())
-                    .or_default()
-                    .push(cid.clone());
-                if let Some(table) = catalog.astrology_table_events.get(&eid) {
-                    for row in &table.events {
-                        stack.push(row.event_id.clone());
-                    }
-                }
+            for ev_id in &c.events {
+                let mut visited = BTreeSet::new();
+                collect_astro_item_routes(
+                    catalog,
+                    ev_id,
+                    Some(cid),
+                    None,
+                    &[],
+                    &mut visited,
+                    &mut astro_routes,
+                );
             }
         }
         for (ev_id, ev) in &catalog.astrology_item_events {
             let mut any_of = Vec::new();
-            if let Some(cids) = event_constellations.get(ev_id) {
-                let unique: BTreeSet<&String> = cids.iter().collect();
-                for cid in unique {
-                    if let Some(c) = catalog.astrology_constellations.get(cid) {
-                        let mut c_reqs = Vec::new();
-                        append_condition_group(&mut c_reqs, &c.requirements);
-                        append_condition_group(&mut c_reqs, &c.secondary_requirements);
-                        any_of.push((c.display_name.clone(), c_reqs));
+            let mut direct_reqs = ev.requirements.clone();
+            let mut best_chance: Option<f64> = None;
+
+            if let Some(routes) = astro_routes.get(ev_id) {
+                // Aggregate total trigger chance per constellation across routes, and collect
+                // unlock groups `(label, constellation_reqs + table_reqs)`.
+                let mut per_constellation_chance: HashMap<Option<String>, f64> = HashMap::new();
+                for route in routes {
+                    *per_constellation_chance
+                        .entry(route.constellation_id.clone())
+                        .or_insert(0.0) += route.trigger_chance;
+
+                    if let Some(cid) = &route.constellation_id {
+                        if let Some(c) = catalog.astrology_constellations.get(cid) {
+                            let mut group_reqs =
+                                catalog.effective_astrology_constellation_requirements(c);
+                            append_condition_group(&mut group_reqs, &route.table_reqs);
+                            any_of.push((c.display_name.clone(), group_reqs));
+                        }
+                    } else if !route.table_reqs.is_empty() {
+                        any_of.push((ev.display_name.clone(), route.table_reqs.clone()));
                     }
                 }
+                if any_of.len() == 1 && routes.len() == 1 && routes[0].constellation_id.is_none() {
+                    let (_, tbl_reqs) = any_of.remove(0);
+                    append_condition_group(&mut direct_reqs, &tbl_reqs);
+                }
+                best_chance = per_constellation_chance.values().copied().reduce(f64::max);
             }
+
+            let effective_chance = best_chance.unwrap_or(ev.chance);
             push_item(
                 &ev.item_id,
                 IndexedSource {
@@ -765,8 +875,8 @@ impl AcquisitionIndex {
                     },
                     label: format!("Astrology Event: {}", ev.display_name),
                     skill_id: Some("MelvorBase:Astrology".to_string()),
-                    expected_quantity_per_action: Some(ev.base_quantity as f64 * ev.chance),
-                    requirements: ev.requirements.clone(),
+                    expected_quantity_per_action: Some(ev.base_quantity as f64 * effective_chance),
+                    requirements: direct_reqs,
                     any_of_requirement_groups: any_of,
                 },
             );
@@ -774,11 +884,11 @@ impl AcquisitionIndex {
 
         // 13. Farming & Grain Mill
         for (id, r) in &catalog.farming_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            if let Some(cat) = catalog.farming_categories.get(&r.category) {
-                append_condition_group(&mut reqs, &cat.requirements);
+            // Exclude BonusesWhenGrown-only crops (e.g., flowers with placeholder NormalLog qty=0).
+            if r.product.quantity <= 0 {
+                continue;
             }
+            let reqs = catalog.effective_farming_recipe_requirements(r);
             push_item(
                 &r.product.item_id,
                 IndexedSource {
@@ -795,14 +905,13 @@ impl AcquisitionIndex {
                 },
             );
         }
-        let mut grain_mill_reqs: Vec<Requirement> = Vec::new();
-        for m in catalog.grain_mills.values() {
-            append_condition_group(&mut grain_mill_reqs, &m.requirements);
-        }
+        let grain_mill_groups: Vec<(String, Vec<Requirement>)> = catalog
+            .grain_mills
+            .values()
+            .map(|m| (m.display_name.clone(), m.requirements.clone()))
+            .collect();
         for (id, r) in &catalog.grain_mill_recipes {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &r.requirements);
-            append_condition_group(&mut reqs, &grain_mill_reqs);
+            let reqs = catalog.effective_grain_mill_recipe_requirements(r);
             push_item(
                 &r.product.item_id,
                 IndexedSource {
@@ -815,13 +924,16 @@ impl AcquisitionIndex {
                     skill_id: Some("MelvorBase:Farming".to_string()),
                     expected_quantity_per_action: Some(r.product.quantity as f64),
                     requirements: reqs,
-                    any_of_requirement_groups: Vec::new(),
+                    any_of_requirement_groups: grain_mill_groups.clone(),
                 },
             );
         }
 
-        // 14. Ranching
+        // 14. Ranching (gated on animal effective requirements + any live base Tier-I enclosure)
         for (id, a) in &catalog.ranching_animals {
+            let reqs = catalog.effective_ranching_animal_requirements(a);
+            let base_enclosure_groups =
+                catalog.ranching_animal_base_enclosure_requirement_groups(id);
             for p in &a.products {
                 push_item(
                     &p.item_id,
@@ -834,8 +946,8 @@ impl AcquisitionIndex {
                         label: format!("Ranching: {}", a.display_name),
                         skill_id: Some("MelvorBase:Ranching".to_string()),
                         expected_quantity_per_action: Some(p.quantity as f64),
-                        requirements: a.requirements.clone(),
-                        any_of_requirement_groups: Vec::new(),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: base_enclosure_groups.clone(),
                     },
                 );
             }
@@ -845,11 +957,12 @@ impl AcquisitionIndex {
         let mut enemy_areas: HashMap<String, Vec<(String, String, Vec<Requirement>)>> =
             HashMap::new();
         for (area_id, area) in &catalog.combat_areas {
+            let area_reqs = catalog.effective_combat_area_requirements(area);
             for enemy_id in &area.enemies {
                 enemy_areas.entry(enemy_id.clone()).or_default().push((
                     area_id.clone(),
                     area.display_name.clone(),
-                    area.unlock_requirements.clone(),
+                    area_reqs.clone(),
                 ));
             }
             if let Some(rewards) = &area.rewards {
@@ -865,7 +978,7 @@ impl AcquisitionIndex {
                             label: format!("Combat Area: {}", area.display_name),
                             skill_id: Some("MelvorBase:Combat".to_string()),
                             expected_quantity_per_action: Some(avg),
-                            requirements: area.unlock_requirements.clone(),
+                            requirements: area_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
                         },
                     );
@@ -889,7 +1002,7 @@ impl AcquisitionIndex {
                                 label: format!("Combat Area: {}", area.display_name),
                                 skill_id: Some("MelvorBase:Combat".to_string()),
                                 expected_quantity_per_action: Some(p * avg),
-                                requirements: area.unlock_requirements.clone(),
+                                requirements: area_reqs.clone(),
                                 any_of_requirement_groups: Vec::new(),
                             },
                         );
@@ -907,7 +1020,7 @@ impl AcquisitionIndex {
                             label: format!("Combat Area: {}", area.display_name),
                             skill_id: Some("MelvorBase:Combat".to_string()),
                             expected_quantity_per_action: Some(avg),
-                            requirements: area.unlock_requirements.clone(),
+                            requirements: area_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
                         },
                     );
@@ -915,6 +1028,7 @@ impl AcquisitionIndex {
             }
         }
         for (dungeon_id, dungeon) in &catalog.dungeons {
+            let dungeon_reqs = catalog.effective_dungeon_requirements(dungeon);
             let mut seen_in_dungeon = BTreeSet::new();
             for wave in &dungeon.waves {
                 for entry in &wave.enemies {
@@ -925,7 +1039,7 @@ impl AcquisitionIndex {
                             .push((
                                 dungeon_id.clone(),
                                 dungeon.display_name.clone(),
-                                dungeon.unlock_requirements.clone(),
+                                dungeon_reqs.clone(),
                             ));
                     }
                 }
@@ -942,7 +1056,7 @@ impl AcquisitionIndex {
                         label: format!("Dungeon: {}", dungeon.display_name),
                         skill_id: Some("MelvorBase:Combat".to_string()),
                         expected_quantity_per_action: Some(avg),
-                        requirements: dungeon.unlock_requirements.clone(),
+                        requirements: dungeon_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
                 );
@@ -966,7 +1080,7 @@ impl AcquisitionIndex {
                             label: format!("Dungeon: {}", dungeon.display_name),
                             skill_id: Some("MelvorBase:Combat".to_string()),
                             expected_quantity_per_action: Some(p * avg),
-                            requirements: dungeon.unlock_requirements.clone(),
+                            requirements: dungeon_reqs.clone(),
                             any_of_requirement_groups: Vec::new(),
                         },
                     );
@@ -984,13 +1098,14 @@ impl AcquisitionIndex {
                         label: format!("Dungeon: {}", dungeon.display_name),
                         skill_id: Some("MelvorBase:Combat".to_string()),
                         expected_quantity_per_action: Some(avg),
-                        requirements: dungeon.unlock_requirements.clone(),
+                        requirements: dungeon_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
                 );
             }
         }
         for (enemy_id, enemy) in &catalog.enemies {
+            let enemy_reqs = catalog.effective_enemy_requirements(enemy);
             let hosting = enemy_areas.get(enemy_id).cloned().unwrap_or_default();
             let area_ids: Vec<String> = hosting.iter().map(|(id, _, _)| id.clone()).collect();
             let any_of: Vec<(String, Vec<Requirement>)> = hosting
@@ -1007,7 +1122,7 @@ impl AcquisitionIndex {
                 label: format!("Combat Drop: {}", enemy.display_name),
                 skill_id: Some("MelvorBase:Combat".to_string()),
                 expected_quantity_per_action: Some(qty),
-                requirements: enemy.requirements.clone(),
+                requirements: enemy_reqs.clone(),
                 any_of_requirement_groups: any_of.clone(),
             };
             for fi in &enemy.drops.fixed_items {
@@ -1034,13 +1149,7 @@ impl AcquisitionIndex {
 
         // 16. Shop Purchases
         for (id, shop) in &catalog.shop_purchases {
-            let mut reqs = Vec::new();
-            append_condition_group(&mut reqs, &shop.requirements);
-            if let Some(sub) = catalog.shop_subcategories.get(&shop.subcategory)
-                && let Some(cat) = catalog.shop_categories.get(&sub.category)
-            {
-                append_condition_group(&mut reqs, &cat.requirements);
-            }
+            let reqs = catalog.effective_shop_purchase_requirements(shop);
             for item in &shop.provides.items {
                 push_item(
                     &item.item_id,
@@ -1077,6 +1186,7 @@ impl AcquisitionIndex {
 
         // 17. Item Upgrades
         for (id, up) in &catalog.item_upgrades {
+            let reqs = catalog.effective_item_upgrade_requirements(up);
             let label = catalog
                 .items
                 .get(&up.upgraded_item)
@@ -1092,7 +1202,7 @@ impl AcquisitionIndex {
                     label: format!("Item Upgrade: {label}"),
                     skill_id: None,
                     expected_quantity_per_action: Some(up.quantity_per_upgrade as f64),
-                    requirements: up.requirements.clone(),
+                    requirements: reqs,
                     any_of_requirement_groups: Vec::new(),
                 },
             );
@@ -1146,6 +1256,9 @@ impl AcquisitionIndex {
 
         // 19. Quests
         for (id, q) in &catalog.quests {
+            let mut q_reqs = Vec::new();
+            append_condition_group(&mut q_reqs, &q.requirements);
+            append_condition_group(&mut q_reqs, &q.display_requirements);
             for item in &q.rewards.items {
                 push_item(
                     &item.item_id,
@@ -1157,7 +1270,7 @@ impl AcquisitionIndex {
                         label: format!("Quest Reward: {}", q.display_name),
                         skill_id: None,
                         expected_quantity_per_action: Some(item.quantity as f64),
-                        requirements: q.requirements.clone(),
+                        requirements: q_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
                 );
@@ -1173,7 +1286,7 @@ impl AcquisitionIndex {
                         label: format!("Quest Reward: {}", q.display_name),
                         skill_id: None,
                         expected_quantity_per_action: Some(curr.quantity as f64),
-                        requirements: q.requirements.clone(),
+                        requirements: q_reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
                 );

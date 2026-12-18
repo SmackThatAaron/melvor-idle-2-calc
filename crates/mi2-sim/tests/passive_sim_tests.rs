@@ -220,6 +220,10 @@ fn base_farming_catalog() -> GameCatalog {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -261,6 +265,10 @@ fn base_farming_catalog() -> GameCatalog {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -302,6 +310,10 @@ fn base_farming_catalog() -> GameCatalog {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -343,6 +355,10 @@ fn base_farming_catalog() -> GameCatalog {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -478,6 +494,7 @@ fn test_farming_growth_regrow_compost_and_grain_mill() {
             auto_harvest: true,
             auto_compost: true,
             auto_water: true,
+            ..FarmingPlotAssignment::default()
         },
     );
 
@@ -712,6 +729,10 @@ fn test_farming_growth_regrow_compost_and_grain_mill() {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     let dist_plan = partition_passive_slots(
@@ -776,6 +797,7 @@ fn base_ranching_catalog() -> GameCatalog {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     catalog.ranching_enclosures.insert(
@@ -796,6 +818,7 @@ fn base_ranching_catalog() -> GameCatalog {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -957,6 +980,7 @@ fn base_ranching_catalog() -> GameCatalog {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -1220,6 +1244,7 @@ fn test_multi_crop_slot_partitioning_minimizes_max_passive_time() {
                 auto_harvest: true,
                 auto_compost: false,
                 auto_water: false,
+                ..FarmingPlotAssignment::default()
             },
         );
     }
@@ -1372,6 +1397,7 @@ fn test_multi_crop_slot_partitioning_minimizes_max_passive_time() {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     ranch_cat.ranching_animals.insert(
@@ -1398,6 +1424,7 @@ fn test_multi_crop_slot_partitioning_minimizes_max_passive_time() {
             pack_satisfaction_bonuses: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     ranch_cat.ranching_animals.insert(
@@ -1424,6 +1451,7 @@ fn test_multi_crop_slot_partitioning_minimizes_max_passive_time() {
             pack_satisfaction_bonuses: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     let mut ranch_prof = PlayerProfile::default();
@@ -1548,6 +1576,7 @@ fn test_non_automated_checkin_harvest_alignment() {
             auto_harvest: true,
             auto_compost: false,
             auto_water: false,
+            ..FarmingPlotAssignment::default()
         },
     );
     let plan_auto = partition_passive_slots(
@@ -1666,6 +1695,10 @@ fn test_global_buff_displacement_flag() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -1934,6 +1967,10 @@ fn test_global_buff_displacement_flag() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     catalog.ranching_enclosures.insert(
@@ -1948,6 +1985,7 @@ fn test_global_buff_displacement_flag() {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     catalog.ranching_animal_variants.insert(
@@ -2087,6 +2125,7 @@ fn test_saved_plot_compost_suppression_compost_first_order_and_manual_overhead()
             auto_harvest: true,
             auto_compost: false,
             auto_water: false,
+            ..FarmingPlotAssignment::default()
         },
     );
 
@@ -2456,6 +2495,7 @@ fn test_ranching_continuous_petting_unvariated_enclosure_stats_and_per_slot_wave
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     for (aid, prod) in [
@@ -2486,6 +2526,7 @@ fn test_ranching_continuous_petting_unvariated_enclosure_stats_and_per_slot_wave
                 pack_satisfaction_bonuses: Vec::new(),
                 requirements: Vec::new(),
                 display_requirements: Vec::new(),
+                category: None,
             },
         );
     }
@@ -2720,6 +2761,10 @@ fn test_minimax_unreserved_plots_and_infinite_row_slack() {
             bonuses_when_grown: Some(ModifierBundle::default()),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -2820,6 +2865,10 @@ fn test_minimax_unreserved_plots_and_infinite_row_slack() {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     let slack_demands = vec![
@@ -2914,6 +2963,7 @@ fn test_live_catalog_passive_farming_grain_mill_and_ranching_smoke() {
                 auto_harvest: true,
                 auto_compost: true,
                 auto_water: true,
+                ..FarmingPlotAssignment::default()
             },
         );
     }

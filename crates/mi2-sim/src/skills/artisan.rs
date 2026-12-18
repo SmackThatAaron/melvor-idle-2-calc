@@ -55,13 +55,17 @@ fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) ->
     let (item_costs, currency_costs) =
         SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
 
-    // Group A: Flat BEFORE Percent (`ArtisanActionStats.Products`)
-    let flat_prod = stats.component_value("MelvorBase:ArtisanAction", "FlatProductQuantity");
-    let pct_prod = stats.component_value("MelvorBase:ArtisanAction", "PercentProductQuantity");
+    // Group A: Flat BEFORE Percent (`ArtisanActionStats.Products`), queried per product `Item`
     let mut products: Vec<ArtisanProductSpec> = recipe
         .products
         .iter()
         .map(|p| {
+            let item_ctx = ctx.clone().with_item(&p.item_id);
+            let item_stats = rt.aggregate(&item_ctx);
+            let flat_prod =
+                item_stats.component_value("MelvorBase:ArtisanAction", "FlatProductQuantity");
+            let pct_prod =
+                item_stats.component_value("MelvorBase:ArtisanAction", "PercentProductQuantity");
             let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
                 .trunc()
                 .max(1.0) as u64;
@@ -235,15 +239,20 @@ pub(crate) fn simulate_artisan(
     let mut cache = build_artisan_cache(&rt, recipe);
     rt.clear_stats_dirty();
     let mut health = cache.steps;
+    let mut need_reset = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
             let old_steps = cache.steps;
             cache = build_artisan_cache(&rt, recipe);
             rt.clear_stats_dirty();
-            if cache.steps != old_steps {
+            if !need_reset && cache.steps != old_steps {
                 health = health.min(cache.steps).max(1);
             }
+        }
+        if need_reset {
+            health = cache.steps;
+            need_reset = false;
         }
 
         if !rt.can_afford_costs(&cache.item_costs, &cache.currency_costs) {
@@ -293,7 +302,7 @@ pub(crate) fn simulate_artisan(
         }
 
         if health == 0 {
-            health = cache.steps;
+            need_reset = true;
             rt.actions_completed += 1;
             rt.successful_actions += 1;
 
@@ -385,12 +394,16 @@ fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) ->
     let (item_costs, currency_costs) =
         SimRuntime::compute_modified_costs(&recipe.ingredients, pct_cost);
 
-    let flat_prod = stats.component_value("MelvorBase:CookingAction", "FlatProductQuantity");
-    let pct_prod = stats.component_value("MelvorBase:CookingAction", "PercentProductQuantity");
     let mut products: Vec<ArtisanProductSpec> = recipe
         .products
         .iter()
         .map(|p| {
+            let item_ctx = ctx.clone().with_item(&p.item_id);
+            let item_stats = rt.aggregate(&item_ctx);
+            let flat_prod =
+                item_stats.component_value("MelvorBase:CookingAction", "FlatProductQuantity");
+            let pct_prod =
+                item_stats.component_value("MelvorBase:CookingAction", "PercentProductQuantity");
             let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
                 .max(1.0)
                 .trunc() as u64;

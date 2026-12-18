@@ -603,11 +603,13 @@ pub(crate) struct SimRuntime<'a> {
     pub astrology_events_triggered: BTreeMap<String, u64>,
     pub astrology_bonus_events_rolled: Vec<RolledAstrologyBonusEvent>,
     pub active_astrology_bonus_event: Option<ActiveAstrologyBonusEvent>,
+    pub astrology_bonus_slot_occupied: bool,
     pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     pub rare_event_timer_ticks: u64,
     pub milestones: Vec<LevelMilestone>,
 
     // Fine-grained counters for Mastery Guild goal hint matching
+    pub woodcutting_damage_dealt: u64,
     pub woodcutting_double_damage_procs: u64,
     pub woodcutting_instant_cuts: u64,
     pub mining_early_breaks: u64,
@@ -814,6 +816,10 @@ impl<'a> SimRuntime<'a> {
             working_loadout.toolbelt.remove(&slot_id);
         }
 
+        let astrology_bonus_slot_occupied = working_profile
+            .active_astrology_bonus_event
+            .as_ref()
+            .is_some_and(|e| e.charges_left > 0);
         let active_astrology_bonus_event = working_profile
             .active_astrology_bonus_event
             .clone()
@@ -861,9 +867,11 @@ impl<'a> SimRuntime<'a> {
             astrology_events_triggered: BTreeMap::new(),
             astrology_bonus_events_rolled: Vec::new(),
             active_astrology_bonus_event,
+            astrology_bonus_slot_occupied,
             active_rare_bonus_event,
             rare_event_timer_ticks: 0,
             milestones: Vec::new(),
+            woodcutting_damage_dealt: 0,
             woodcutting_double_damage_procs: 0,
             woodcutting_instant_cuts: 0,
             mining_early_breaks: 0,
@@ -1417,6 +1425,7 @@ impl<'a> SimRuntime<'a> {
                 }
                 if depleted {
                     self.active_astrology_bonus_event = None;
+                    self.astrology_bonus_slot_occupied = false;
                     self.mark_stats_dirty();
                 }
             }
@@ -1699,6 +1708,7 @@ impl<'a> SimRuntime<'a> {
                 if let Some(r) = self.catalog.artisan_recipes.get(&self.target_id) {
                     meta.category = r.category.clone();
                     meta.subcategory = r.subcategory.clone();
+                    meta.goal_categories = r.goal_categories.clone();
                 }
             }
             "MelvorBase:Cooking" => {
@@ -1906,7 +1916,7 @@ impl<'a> SimRuntime<'a> {
                     && recipe_ok("Recipe")
                     && recipe_ok("Tree")
                 {
-                    self.sub_actions_performed
+                    self.woodcutting_damage_dealt
                 } else {
                     0
                 }
@@ -1961,6 +1971,15 @@ impl<'a> SimRuntime<'a> {
                     } else {
                         self.actions_completed
                     }
+                } else {
+                    0
+                }
+            }
+            "ArtisanCreateRecipeGoalCategory" => {
+                if let Some(gc) = opt_str("GoalCategory")
+                    && meta.goal_categories.iter().any(|c| c == gc)
+                {
+                    self.total_primary_output_qty()
                 } else {
                     0
                 }
@@ -2297,6 +2316,7 @@ struct TargetMeta {
     recipe_type: Option<String>,
     potion_group: Option<String>,
     potency: Option<String>,
+    goal_categories: Vec<String>,
 }
 
 pub(crate) fn available_minor_nodes(

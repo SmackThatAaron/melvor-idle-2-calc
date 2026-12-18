@@ -222,6 +222,7 @@ fn build_rich_profile() -> PlayerProfile {
                 auto_harvest: true,
                 auto_compost: false,
                 auto_water: true,
+                ..FarmingPlotAssignment::default()
             },
         )]),
         manual_checkin_lag_hours: 0.5,
@@ -461,6 +462,7 @@ fn test_equipped_and_toolbelt_quantity_strict_loadout_overrides_and_no_bank_infl
             ),
         ]),
         mastery_rank_thresholds: HashMap::new(),
+        ..RequirementLookup::default()
     };
 
     // 1. Stale equipped_items must NOT satisfy EquipmentItemEquipped once Combat loadout exists
@@ -650,6 +652,7 @@ fn test_skill_scoped_toolbelt_requirement_and_legacy_fallback() {
             ("MelvorBase:SteelAxe".to_string(), "Steel Axe".to_string()),
         ]),
         mastery_rank_thresholds: HashMap::new(),
+        ..RequirementLookup::default()
     };
 
     let wc_req = vec![Requirement {
@@ -809,4 +812,117 @@ fn test_equipped_item_quantity_falls_back_to_loadout_ammo_when_ammo_slot_unset()
         .unwrap()
         .enabled = false;
     assert_eq!(profile.equipped_item_quantity("MelvorBase:IronArrow"), 0);
+}
+
+#[test]
+fn test_wave_a_profile_deplete_zero_extra_consumables_validation_mirrors_and_noclobber() {
+    // 1. Deplete mode returns 0 when pool_qty == 0; Infinite/SelfSustain return >= 1;
+    //    Combat extra_consumables (e.g. Offhand Lit Lantern) is honored by equipped_item_quantity.
+    let mut profile = PlayerProfile::default();
+    profile.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        SkillLoadout {
+            equipment: BTreeMap::from([(
+                "MelvorBase:Offhand".to_string(),
+                "MelvorBase:LitLantern".to_string(),
+            )]),
+            extra_consumables: BTreeMap::from([(
+                "MelvorBase:Offhand".to_string(),
+                ConsumableSlotConfig::new("MelvorBase:LitLantern", DepletionMode::Deplete),
+            )]),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(
+        profile.equipped_item_quantity("MelvorBase:LitLantern"),
+        0,
+        "Deplete mode with 0 pool stock must return 0"
+    );
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .extra_consumables
+        .get_mut("MelvorBase:Offhand")
+        .unwrap()
+        .depletion_mode = DepletionMode::Infinite;
+    assert_eq!(
+        profile.equipped_item_quantity("MelvorBase:LitLantern"),
+        1,
+        "Infinite mode with 0 pool stock must return >= 1"
+    );
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:LitLantern", 42);
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:LitLantern"), 42);
+
+    // Same Deplete == 0 check for toolbelt_equipped_quantity
+    profile.skill_loadouts.insert(
+        "MelvorBase:Woodcutting".to_string(),
+        SkillLoadout {
+            toolbelt: BTreeMap::from([(
+                "MelvorBase:WoodcuttingPotionSlot".to_string(),
+                "MelvorBase:EmptyPotion".to_string(),
+            )]),
+            potion: Some(ConsumableSlotConfig::new(
+                "MelvorBase:EmptyPotion",
+                DepletionMode::Deplete,
+            )),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(
+        profile.toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:EmptyPotion"),
+        0
+    );
+
+    // 2. sync_unlock_mirrors does not resurrect deleted canonical plots/lands/enclosures.
+    let mut mirrors = PlayerProfile::default();
+    mirrors.farming.unlocked_plots.insert("PlotA".to_string());
+    mirrors.farming.unlocked_plots.insert("PlotB".to_string());
+    mirrors.sync_unlock_mirrors();
+    assert!(mirrors.unlocked_farming_plots.contains("PlotB"));
+    mirrors.farming.unlocked_plots.remove("PlotB");
+    mirrors.sync_unlock_mirrors();
+    assert!(!mirrors.farming.unlocked_plots.contains("PlotB"));
+    assert!(!mirrors.unlocked_farming_plots.contains("PlotB"));
+
+    // 3. save_profile_atomic validates offline_cap_hours and farming/ranching checkin lags.
+    let dir = TempDir::new().expect("tempdir");
+    let mut bad = PlayerProfile {
+        id: "valid_id".to_string(),
+        offline_cap_hours: Some(0.0),
+        ..PlayerProfile::default()
+    };
+    assert!(matches!(
+        save_profile_atomic(dir.path(), &bad),
+        Err(ProfileError::InvalidSchedule(_))
+    ));
+    bad.offline_cap_hours = Some(f64::NAN);
+    assert!(matches!(
+        save_profile_atomic(dir.path(), &bad),
+        Err(ProfileError::InvalidSchedule(_))
+    ));
+    bad.offline_cap_hours = Some(24.0);
+    bad.farming.manual_checkin_lag_hours = -0.5;
+    assert!(matches!(
+        save_profile_atomic(dir.path(), &bad),
+        Err(ProfileError::InvalidSchedule(_))
+    ));
+    bad.farming.manual_checkin_lag_hours = 0.0;
+    bad.ranching.manual_checkin_lag_hours = f64::INFINITY;
+    assert!(matches!(
+        save_profile_atomic(dir.path(), &bad),
+        Err(ProfileError::InvalidSchedule(_))
+    ));
+
+    // 4. clone_profile uses persist_noclobber and returns AlreadyExists cleanly.
+    bad.ranching.manual_checkin_lag_hours = 0.0;
+    save_profile_atomic(dir.path(), &bad).expect("save valid profile");
+    let cloned = clone_profile(dir.path(), "valid_id", "clone_id", "Clone").expect("clone ok");
+    assert_eq!(cloned.id, "clone_id");
+    assert!(matches!(
+        clone_profile(dir.path(), "valid_id", "clone_id", "Dup"),
+        Err(ProfileError::AlreadyExists(_))
+    ));
 }

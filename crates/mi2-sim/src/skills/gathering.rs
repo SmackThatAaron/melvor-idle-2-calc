@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use mi2_data::GameCatalog;
 use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::requirements::evaluate_requirements;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
@@ -107,8 +108,8 @@ fn build_woodcutting_cache(
 
     let mut overgrowth_chances = Vec::new();
     for eff in rt.catalog.overgrowth_effects.values() {
-        let cat_matches = eff.applies_to_category.is_empty()
-            || recipe.category.as_deref() == Some(eff.applies_to_category.as_str());
+        let cat_matches = !eff.applies_to_category.is_empty()
+            && recipe.category.as_deref() == Some(eff.applies_to_category.as_str());
         if !cat_matches {
             continue;
         }
@@ -167,15 +168,20 @@ pub(crate) fn simulate_woodcutting(
     rt.clear_stats_dirty();
 
     let mut tree_hp = cache.max_health;
+    let mut need_reset = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
             let old_max = cache.max_health;
             cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
             rt.clear_stats_dirty();
-            if cache.max_health != old_max {
+            if !need_reset && cache.max_health != old_max {
                 tree_hp = tree_hp.min(cache.max_health).max(1);
             }
+        }
+        if need_reset {
+            tree_hp = cache.max_health;
+            need_reset = false;
         }
 
         if !rt.advance_ticks(cache.interval_ticks) {
@@ -214,10 +220,18 @@ pub(crate) fn simulate_woodcutting(
                 }
             }
         }
+        rt.woodcutting_damage_dealt += dmg.max(0) as u64;
         tree_hp = (tree_hp - dmg).max(0);
 
-        // Overgrowth effects roll on hit
+        // Overgrowth effects roll on hit (skip non-matching categories)
         for (eff_id, app_chance) in &cache.overgrowth_chances {
+            let cat_ok = catalog.overgrowth_effects.get(eff_id).is_some_and(|eff| {
+                !eff.applies_to_category.is_empty()
+                    && recipe.category.as_deref() == Some(eff.applies_to_category.as_str())
+            });
+            if !cat_ok {
+                continue;
+            }
             if roll_chance(rng, *app_chance) {
                 let entry = active_overgrowth.entry(eff_id.clone()).or_insert(0);
                 if *entry == 0 {
@@ -298,12 +312,8 @@ pub(crate) fn simulate_woodcutting(
                 rng,
             );
 
-            // Refresh stats if overgrowth expired, potion depleted, or level changed before resetting tree HP
-            if rt.is_stats_dirty() {
-                cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
-                rt.clear_stats_dirty();
-            }
-            tree_hp = cache.max_health;
+            // Defer tree_hp reset until after top-of-loop `is_stats_dirty()` rebuild
+            need_reset = true;
         }
     }
 
@@ -695,12 +705,29 @@ pub(crate) fn simulate_fishing(
         return rt.finish(stats);
     };
 
+    let is_priority_unlocked = |rt: &SimRuntime<'_>| -> bool {
+        if priority_product_id.is_none() {
+            return false;
+        }
+        if cfg.ignore_unlock_requirements {
+            return true;
+        }
+        let Some(loc) = catalog.fishing_locations.get(&recipe.location) else {
+            return true;
+        };
+        loc.priority_requirements.is_empty()
+            || evaluate_requirements(&loc.priority_requirements, &rt.working_profile, catalog)
+                .is_unlocked()
+    };
+
     let mut cache = build_fishing_cache(&rt, recipe);
+    let mut priority_unlocked = is_priority_unlocked(&rt);
     rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
             cache = build_fishing_cache(&rt, recipe);
+            priority_unlocked = is_priority_unlocked(&rt);
             rt.clear_stats_dirty();
         }
 
@@ -715,9 +742,10 @@ pub(crate) fn simulate_fishing(
         let mut obtained_item_id: Option<String> = None;
         let mut caught_junk = false;
 
-        // 1. Optional priority product roll
+        // 1. Optional priority product roll (gated by `location.priority_requirements`)
         let mut caught_priority = false;
-        if let Some(priority_id) = priority_product_id
+        if priority_unlocked
+            && let Some(priority_id) = priority_product_id
             && roll_chance(rng, cache.fish_chance)
             && let Some(prod) = roll_weighted(rng, &recipe.random_products, |p| p.weight)
             && prod.item_id == priority_id

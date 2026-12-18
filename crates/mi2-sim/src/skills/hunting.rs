@@ -318,6 +318,10 @@ pub(crate) fn simulate_hunting(
             || animal.trapless_requirements.is_empty()
             || evaluate_requirements(&animal.trapless_requirements, &rt.working_profile, catalog)
                 .is_unlocked());
+    // Lock `working_loadout.trapless_enabled` to startup `trapless_active` matching
+    // `ActiveHuntingAnimal.TraplessRequirementsAllMetHandler` (auto-disables when unmet and
+    // never auto-enables mid-run), keeping `stats.rs` and `hunting.rs` strictly synchronized.
+    rt.working_loadout.trapless_enabled = trapless_active;
 
     let requires_trap = !trapless_active && animal.trap_type.is_some();
     if let Some(req_trap_type) = animal.trap_type.as_deref()

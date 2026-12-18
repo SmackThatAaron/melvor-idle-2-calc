@@ -341,11 +341,23 @@ pub struct SlayerPreferences {
 pub struct FarmingPlotAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_id: Option<String>,
+    /// Whether the plot is actively growing (`FarmingPlotState::Growing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_growing: Option<bool>,
+    /// Whether the plot is currently watered.
+    #[serde(default)]
+    pub is_watered: bool,
     /// Whether the plot is grown/providing its `BonusesWhenGrown`.
     #[serde(default)]
     pub providing_bonuses: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compost_item_id: Option<String>,
+    /// User-selected recipe for auto-planting (distinct from active planted `recipe_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_recipe_id: Option<String>,
+    /// User-selected compost for auto-composting (distinct from active `compost_item_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_compost_item_id: Option<String>,
     #[serde(default)]
     pub auto_plant: bool,
     #[serde(default)]
@@ -586,9 +598,20 @@ pub struct PlayerProfile {
     pub farming_recipe_statistics: HashMap<String, HashMap<String, f64>>,
     #[serde(default)]
     pub currency_statistics: HashMap<String, HashMap<String, f64>>,
+    #[serde(default)]
+    pub ranching_animal_statistics: HashMap<String, HashMap<String, f64>>,
+    /// Scalar simple statistics keyed by statistic ID (e.g. `ValueStatistic` counters).
+    #[serde(default)]
+    pub simple_statistics: HashMap<String, f64>,
     /// Per-animal Hunting Journal state.
     #[serde(default)]
     pub hunting_journal: HashMap<String, HuntingAnimalProgress>,
+    /// Count of unique rare Hunting species discovered (`HuntingJournalComponent`).
+    #[serde(default)]
+    pub hunting_unique_rare_species_found: u32,
+    /// Count of unique Hunting collectables found (`HuntingJournalComponent`).
+    #[serde(default)]
+    pub hunting_unique_collectables_found: u32,
     /// Per-technique Agility Technique state.
     #[serde(default)]
     pub agility_techniques: HashMap<String, AgilityTechniqueProgress>,
@@ -689,7 +712,11 @@ impl Default for PlayerProfile {
             hunting_species_statistics: HashMap::new(),
             farming_recipe_statistics: HashMap::new(),
             currency_statistics: HashMap::new(),
+            ranching_animal_statistics: HashMap::new(),
+            simple_statistics: HashMap::new(),
             hunting_journal: HashMap::new(),
+            hunting_unique_rare_species_found: 0,
+            hunting_unique_collectables_found: 0,
             agility_techniques: HashMap::new(),
             agility_shortcuts: BTreeSet::new(),
             active_agility_course: None,
@@ -838,19 +865,38 @@ impl PlayerProfile {
             .filter(|id| id.as_str() == item_id)
             .count() as u32;
 
-        if let Some(ammo) = loadout.ammo.as_ref().filter(|c| c.item_id == item_id)
-            && (slots_equipped > 0 || !loadout.equipment.contains_key("MelvorBase:Ammo"))
-        {
-            if !ammo.enabled {
+        let matching_consumable = loadout
+            .ammo
+            .as_ref()
+            .filter(|c| {
+                c.item_id == item_id
+                    && (slots_equipped > 0 || !loadout.equipment.contains_key("MelvorBase:Ammo"))
+            })
+            .or_else(|| {
+                loadout
+                    .extra_consumables
+                    .iter()
+                    .find(|(slot_id, c)| {
+                        c.item_id == item_id
+                            && (slots_equipped > 0
+                                || !loadout.equipment.contains_key(slot_id.as_str()))
+                    })
+                    .map(|(_, c)| c)
+            });
+
+        if let Some(cfg) = matching_consumable {
+            if !cfg.enabled {
                 return 0;
             }
-            if let Some(override_qty) = ammo.quantity_override {
+            if let Some(override_qty) = cfg.quantity_override {
                 return u32::try_from(override_qty).unwrap_or(u32::MAX);
             }
             let pool_qty =
                 u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
             return if pool_qty > 0 {
                 pool_qty
+            } else if cfg.depletion_mode == DepletionMode::Deplete {
+                0
             } else {
                 slots_equipped.max(1)
             };
@@ -912,6 +958,8 @@ impl PlayerProfile {
                 u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
             return if pool_qty > 0 {
                 pool_qty
+            } else if cfg.depletion_mode == DepletionMode::Deplete {
+                0
             } else {
                 slots_equipped.max(1)
             };
@@ -931,35 +979,39 @@ impl PlayerProfile {
     }
 
     /// Synchronizes mirrored unlock fields (`unlocked_farming_plots`, `unlocked_ranching_lands`,
-    /// `unlocked_ranching_enclosures`) with `farming` and `ranching` states.
+    /// `unlocked_ranching_enclosures`) with canonical `farming` and `ranching` states.
+    ///
+    /// Legacy mirrors are imported into canonical containers ONLY when the canonical container is
+    /// empty, then canonical state is mirrored back out so deletions from canonical never
+    /// resurrect stale legacy entries.
     pub fn sync_unlock_mirrors(&mut self) {
-        for plot_id in &self.unlocked_farming_plots {
-            self.farming.unlocked_plots.insert(plot_id.clone());
+        if self.farming.unlocked_plots.is_empty() && !self.unlocked_farming_plots.is_empty() {
+            self.farming.unlocked_plots = self.unlocked_farming_plots.clone();
         }
-        for plot_id in &self.farming.unlocked_plots {
-            self.unlocked_farming_plots.insert(plot_id.clone());
-        }
+        self.unlocked_farming_plots = self.farming.unlocked_plots.clone();
 
-        for land_id in &self.unlocked_ranching_lands {
-            self.ranching.unlocked_lands.insert(land_id.clone());
+        if self.ranching.unlocked_lands.is_empty() && !self.unlocked_ranching_lands.is_empty() {
+            self.ranching.unlocked_lands = self.unlocked_ranching_lands.clone();
         }
-        for land_id in &self.ranching.unlocked_lands {
-            self.unlocked_ranching_lands.insert(land_id.clone());
-        }
+        self.unlocked_ranching_lands = self.ranching.unlocked_lands.clone();
 
-        for (land_id, enc) in &self.ranching.enclosures {
-            self.unlocked_ranching_enclosures
-                .insert(land_id.clone(), enc.enclosure_id.clone());
+        if self.ranching.enclosures.is_empty() && !self.unlocked_ranching_enclosures.is_empty() {
+            for (land_id, enc_id) in &self.unlocked_ranching_enclosures {
+                self.ranching.enclosures.insert(
+                    land_id.clone(),
+                    RanchingEnclosureAssignment {
+                        enclosure_id: enc_id.clone(),
+                        ..RanchingEnclosureAssignment::default()
+                    },
+                );
+            }
         }
-        for (land_id, enc_id) in &self.unlocked_ranching_enclosures {
-            self.ranching
-                .enclosures
-                .entry(land_id.clone())
-                .or_insert_with(|| RanchingEnclosureAssignment {
-                    enclosure_id: enc_id.clone(),
-                    ..RanchingEnclosureAssignment::default()
-                });
-        }
+        self.unlocked_ranching_enclosures = self
+            .ranching
+            .enclosures
+            .iter()
+            .map(|(land_id, enc)| (land_id.clone(), enc.enclosure_id.clone()))
+            .collect();
     }
 
     pub fn summary(&self) -> ProfileSummary {
@@ -1071,6 +1123,18 @@ impl PlayerProfile {
             .and_then(|m| m.get(currency_id))
             .copied()
             .unwrap_or(0.0)
+    }
+
+    pub fn ranching_animal_statistic(&self, stat_id: &str, animal_id: &str) -> f64 {
+        self.ranching_animal_statistics
+            .get(stat_id)
+            .and_then(|m| m.get(animal_id))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    pub fn simple_statistic(&self, stat_id: &str) -> Option<f64> {
+        self.simple_statistics.get(stat_id).copied()
     }
 }
 
@@ -1201,11 +1265,37 @@ pub fn load_profile(dir: &Path, profile_id: &str) -> Result<PlayerProfile, Profi
     Ok(profile)
 }
 
-/// Atomically writes `profile` as pretty-printed JSON into `dir/<profile.id>.json`
-/// using a same-directory temporary file, `sync_all`, and atomic rename/replace.
-pub fn save_profile_atomic(dir: &Path, profile: &PlayerProfile) -> Result<PathBuf, ProfileError> {
-    let target = profile_path(dir, &profile.id)?;
+fn validate_profile_timings(profile: &PlayerProfile) -> Result<(), ProfileError> {
     profile.afk_schedule.validate()?;
+    if let Some(cap) = profile.offline_cap_hours
+        && (!cap.is_finite() || cap <= 0.0)
+    {
+        return Err(ProfileError::InvalidSchedule(format!(
+            "offline cap hours must be positive and finite, got {cap}"
+        )));
+    }
+    let farming_lag = profile.farming.manual_checkin_lag_hours;
+    if !farming_lag.is_finite() || farming_lag < 0.0 {
+        return Err(ProfileError::InvalidSchedule(format!(
+            "farming manual_checkin_lag_hours must be non-negative and finite, got {farming_lag}"
+        )));
+    }
+    let ranching_lag = profile.ranching.manual_checkin_lag_hours;
+    if !ranching_lag.is_finite() || ranching_lag < 0.0 {
+        return Err(ProfileError::InvalidSchedule(format!(
+            "ranching manual_checkin_lag_hours must be non-negative and finite, got {ranching_lag}"
+        )));
+    }
+    Ok(())
+}
+
+fn write_profile_atomic_impl(
+    dir: &Path,
+    profile: &PlayerProfile,
+    noclobber: bool,
+) -> Result<PathBuf, ProfileError> {
+    let target = profile_path(dir, &profile.id)?;
+    validate_profile_timings(profile)?;
     fs::create_dir_all(dir)?;
 
     let payload = serde_json::to_vec_pretty(profile)?;
@@ -1217,13 +1307,29 @@ pub fn save_profile_atomic(dir: &Path, profile: &PlayerProfile) -> Result<PathBu
     tmp.flush()?;
     tmp.as_file().sync_all()?;
 
-    tmp.persist(&target)
-        .map_err(|e| ProfileError::Io(e.error))?;
+    if noclobber {
+        tmp.persist_noclobber(&target).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                ProfileError::AlreadyExists(profile.id.clone())
+            } else {
+                ProfileError::Io(e.error)
+            }
+        })?;
+    } else {
+        tmp.persist(&target)
+            .map_err(|e| ProfileError::Io(e.error))?;
+    }
     Ok(target)
 }
 
+/// Atomically writes `profile` as pretty-printed JSON into `dir/<profile.id>.json`
+/// using a same-directory temporary file, `sync_all`, and atomic rename/replace.
+pub fn save_profile_atomic(dir: &Path, profile: &PlayerProfile) -> Result<PathBuf, ProfileError> {
+    write_profile_atomic_impl(dir, profile, false)
+}
+
 /// Clones an existing profile `source_id` into a new profile `new_id` with `new_name`
-/// and saves it atomically in `dir`.
+/// and saves it atomically in `dir` without clobbering an existing target.
 pub fn clone_profile(
     dir: &Path,
     source_id: &str,
@@ -1231,16 +1337,13 @@ pub fn clone_profile(
     new_name: impl Into<String>,
 ) -> Result<PlayerProfile, ProfileError> {
     validate_profile_id(source_id)?;
-    let new_target = profile_path(dir, new_id)?;
-    if new_target.exists() {
-        return Err(ProfileError::AlreadyExists(new_id.to_string()));
-    }
+    validate_profile_id(new_id)?;
 
     let mut cloned = load_profile(dir, source_id)?;
     cloned.id = new_id.to_string();
     cloned.name = new_name.into();
     cloned.updated_at_epoch_ms = now_epoch_ms();
-    save_profile_atomic(dir, &cloned)?;
+    write_profile_atomic_impl(dir, &cloned, true)?;
     Ok(cloned)
 }
 

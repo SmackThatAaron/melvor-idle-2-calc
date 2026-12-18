@@ -253,6 +253,8 @@ pub struct WeaponCapability {
 pub struct FoodCapability {
     pub base_healing: i64,
     pub bonuses: Option<ModifierBundle>,
+    #[serde(default)]
+    pub bonuses_component: Option<ComponentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -360,11 +362,17 @@ pub struct EquipmentSetBonus {
     pub display_name: String,
     pub items: Vec<String>,
     pub bonuses: Vec<EquipmentSetBonusTier>,
+    #[serde(default)]
+    pub applies_to: Vec<ComponentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolbeltSlotType {
     pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub category: Option<String>,
 }
 
@@ -456,6 +464,8 @@ pub struct FishingLocation {
     pub icon: String,
     pub requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
+    #[serde(default)]
+    pub priority_requirements: Vec<Requirement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -491,6 +501,8 @@ pub struct ArtisanRecipe {
     pub products: Vec<ChanceItemQty>,
     pub requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
+    #[serde(default)]
+    pub goal_categories: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -824,6 +836,8 @@ pub struct AstrologyConstellation {
     pub id: String,
     pub display_name: String,
     pub icon: String,
+    #[serde(default)]
+    pub category: Option<String>,
     pub base_experience: f64,
     pub base_interval: f64,
     pub base_knowledge: f64,
@@ -959,6 +973,14 @@ pub struct FarmingRecipe {
     pub regrow_interval: f64,
     pub grown_interval: f64,
     pub bonuses_when_grown: Option<ModifierBundle>,
+    #[serde(default)]
+    pub can_water: Option<bool>,
+    #[serde(default)]
+    pub can_compost: Option<bool>,
+    #[serde(default)]
+    pub attracts_disease: Option<bool>,
+    #[serde(default)]
+    pub attracts_pests: Option<bool>,
     pub requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
 }
@@ -1000,6 +1022,8 @@ pub struct RanchingEnclosure {
     pub id: String,
     pub display_name: String,
     pub icon: String,
+    #[serde(default)]
+    pub category: Option<String>,
     pub animals: Vec<String>,
     pub animal_limit: u32,
     pub costs: CostBundle,
@@ -1045,6 +1069,8 @@ pub struct RanchingAnimal {
     pub display_name: String,
     pub display_name_plural: Option<String>,
     pub icon: String,
+    #[serde(default)]
+    pub category: Option<String>,
     pub base_experience: f64,
     pub purchase_costs: CostBundle,
     pub base_variant_interval: f64,
@@ -1542,7 +1568,11 @@ pub struct GameCatalog {
     // Recipes
     pub recipe_categories: BTreeMap<String, RecipeCategory>,
     pub recipe_subcategories: BTreeMap<String, RecipeSubcategory>,
+    #[serde(default)]
+    pub woodcutting_recipe_categories: BTreeMap<String, RecipeCategory>,
     pub woodcutting_recipes: BTreeMap<String, WoodcuttingRecipe>,
+    #[serde(default)]
+    pub mining_recipe_categories: BTreeMap<String, RecipeCategory>,
     pub mining_recipes: BTreeMap<String, MiningRecipe>,
     pub mining_stone_items: Vec<String>,
     pub mining_essence_items: Vec<String>,
@@ -1594,10 +1624,14 @@ pub struct GameCatalog {
 
     // Farming & Ranching
     pub farming_categories: BTreeMap<String, FarmingCategory>,
+    #[serde(default)]
+    pub farming_mill_categories: BTreeMap<String, RecipeCategory>,
     pub farming_plots: BTreeMap<String, FarmingPlot>,
     pub farming_recipes: BTreeMap<String, FarmingRecipe>,
     pub grain_mills: BTreeMap<String, GrainMill>,
     pub grain_mill_recipes: BTreeMap<String, GrainMillRecipe>,
+    #[serde(default)]
+    pub ranching_categories: BTreeMap<String, RecipeCategory>,
     pub ranching_lands: BTreeMap<String, RanchingLand>,
     pub ranching_enclosures: BTreeMap<String, RanchingEnclosure>,
     pub ranching_enclosure_upgrades: BTreeMap<String, RanchingEnclosureUpgrade>,
@@ -1755,6 +1789,321 @@ impl GameCatalog {
             .collect()
     }
 
+    pub fn effective_woodcutting_recipe_requirements(
+        &self,
+        r: &WoodcuttingRecipe,
+    ) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.woodcutting_recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_mining_recipe_requirements(&self, r: &MiningRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.mining_recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_fishing_recipe_requirements(&self, r: &FishingRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(loc) = self.fishing_locations.get(&r.location) {
+            append_condition_group(&mut reqs, &loc.requirements);
+            append_condition_group(&mut reqs, &loc.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_artisan_recipe_requirements(&self, r: &ArtisanRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_cooking_recipe_requirements(&self, r: &CookingRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_herblore_recipe_requirements(&self, r: &HerbloreRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        let group = r
+            .potion_group
+            .as_deref()
+            .and_then(|gid| self.herblore_potion_groups.get(gid));
+        if let Some(g) = group {
+            append_condition_group(&mut reqs, &g.requirements);
+            append_condition_group(&mut reqs, &g.display_requirements);
+        }
+        let cat_id = r
+            .category
+            .as_deref()
+            .or_else(|| group.and_then(|g| g.category.as_deref()));
+        if let Some(cat_id) = cat_id
+            && let Some(cat) = self.recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_firemaking_recipe_requirements(
+        &self,
+        r: &FiremakingRecipe,
+    ) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        if let Some(sub_id) = &r.subcategory
+            && let Some(sub) = self.recipe_subcategories.get(sub_id)
+        {
+            append_condition_group(&mut reqs, &sub.requirements);
+            append_condition_group(&mut reqs, &sub.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_hunting_animal_requirements(&self, a: &HuntingAnimal) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &a.requirements);
+        append_condition_group(&mut reqs, &a.display_requirements);
+        if let Some(loc) = self.hunting_locations.get(&a.location) {
+            append_condition_group(&mut reqs, &loc.requirements);
+            append_condition_group(&mut reqs, &loc.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_agility_course_requirements(&self, c: &AgilityCourse) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &c.requirements);
+        append_condition_group(&mut reqs, &c.display_requirements);
+        if let Some(loc) = self.agility_locations.get(&c.location) {
+            append_condition_group(&mut reqs, &loc.requirements);
+            append_condition_group(&mut reqs, &loc.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_thieving_recipe_requirements(&self, r: &ThievingRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.access_requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(loc) = self.thieving_locations.get(&r.category) {
+            append_condition_group(&mut reqs, &loc.requirements);
+            append_condition_group(&mut reqs, &loc.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_astrology_constellation_requirements(
+        &self,
+        c: &AstrologyConstellation,
+    ) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &c.requirements);
+        append_condition_group(&mut reqs, &c.secondary_requirements);
+        append_condition_group(&mut reqs, &c.display_requirements);
+        if let Some(cat_id) = &c.category
+            && let Some(cat) = self.recipe_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_farming_recipe_requirements(&self, r: &FarmingRecipe) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat) = self.farming_categories.get(&r.category) {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_grain_mill_recipe_requirements(
+        &self,
+        r: &GrainMillRecipe,
+    ) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &r.requirements);
+        append_condition_group(&mut reqs, &r.display_requirements);
+        if let Some(cat_id) = &r.category
+            && let Some(cat) = self.farming_mill_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_ranching_animal_requirements(&self, a: &RanchingAnimal) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &a.requirements);
+        append_condition_group(&mut reqs, &a.display_requirements);
+        if let Some(cat_id) = &a.category
+            && let Some(cat) = self.ranching_categories.get(cat_id)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    /// Returns `(enclosure_display_name, effective_requirements)` groups for each live base
+    /// (Tier-I) `RanchingEnclosure` housing `animal_id`. Base enclosures are those not targeted
+    /// by any live enclosure's `upgrades_to` chain.
+    pub fn ranching_animal_base_enclosure_requirement_groups(
+        &self,
+        animal_id: &str,
+    ) -> Vec<(String, Vec<Requirement>)> {
+        let upgraded_targets: std::collections::HashSet<&str> = self
+            .ranching_enclosures
+            .values()
+            .filter_map(|e| e.upgrades_to.as_deref())
+            .collect();
+        let mut groups = Vec::new();
+        for enc in self.ranching_enclosures.values() {
+            if upgraded_targets.contains(enc.id.as_str()) {
+                continue;
+            }
+            if !enc.animals.iter().any(|a| a == animal_id) {
+                continue;
+            }
+            let mut reqs = Vec::new();
+            append_condition_group(&mut reqs, &enc.requirements);
+            append_condition_group(&mut reqs, &enc.display_requirements);
+            if let Some(cat_id) = &enc.category
+                && let Some(cat) = self.ranching_categories.get(cat_id)
+            {
+                append_condition_group(&mut reqs, &cat.requirements);
+                append_condition_group(&mut reqs, &cat.display_requirements);
+            }
+            groups.push((enc.display_name.clone(), reqs));
+        }
+        groups
+    }
+
+    pub fn effective_shop_purchase_requirements(&self, sp: &ShopPurchase) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &sp.requirements);
+        append_condition_group(&mut reqs, &sp.display_requirements);
+        if let Some(sub) = self.shop_subcategories.get(&sp.subcategory)
+            && let Some(cat) = self.shop_categories.get(&sub.category)
+        {
+            append_condition_group(&mut reqs, &cat.requirements);
+            append_condition_group(&mut reqs, &cat.display_requirements);
+        }
+        reqs
+    }
+
+    pub fn effective_combat_area_requirements(&self, a: &CombatArea) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &a.unlock_requirements);
+        append_condition_group(&mut reqs, &a.display_requirements);
+        reqs
+    }
+
+    pub fn effective_dungeon_requirements(&self, d: &Dungeon) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &d.unlock_requirements);
+        append_condition_group(&mut reqs, &d.display_requirements);
+        reqs
+    }
+
+    pub fn effective_enemy_requirements(&self, e: &Enemy) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &e.requirements);
+        append_condition_group(&mut reqs, &e.display_requirements);
+        reqs
+    }
+
+    pub fn effective_item_upgrade_requirements(&self, u: &ItemUpgrade) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &u.requirements);
+        append_condition_group(&mut reqs, &u.display_requirements);
+        reqs
+    }
+
     pub fn selectable_shop_purchases(
         &self,
         profile: &PlayerProfile,
@@ -1764,13 +2113,7 @@ impl GameCatalog {
         self.shop_purchases
             .values()
             .filter_map(|sp| {
-                let mut reqs = Vec::new();
-                append_condition_group(&mut reqs, &sp.requirements);
-                if let Some(sub) = self.shop_subcategories.get(&sp.subcategory)
-                    && let Some(cat) = self.shop_categories.get(&sub.category)
-                {
-                    append_condition_group(&mut reqs, &cat.requirements);
-                }
+                let reqs = self.effective_shop_purchase_requirements(sp);
                 let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: sp.id.clone(),
@@ -1790,8 +2133,8 @@ impl GameCatalog {
         self.combat_areas
             .values()
             .filter_map(|a| {
-                let status =
-                    evaluate_requirements_with_lookup(&a.unlock_requirements, profile, lookup);
+                let reqs = self.effective_combat_area_requirements(a);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: a.id.clone(),
                     display_name: a.display_name.clone(),
@@ -1810,8 +2153,8 @@ impl GameCatalog {
         self.dungeons
             .values()
             .filter_map(|d| {
-                let status =
-                    evaluate_requirements_with_lookup(&d.unlock_requirements, profile, lookup);
+                let reqs = self.effective_dungeon_requirements(d);
+                let status = evaluate_requirements_with_lookup(&reqs, profile, lookup);
                 (preview_locked || status.is_unlocked()).then(|| SelectableEntry {
                     id: d.id.clone(),
                     display_name: d.display_name.clone(),
@@ -2084,6 +2427,17 @@ pub fn load_catalog_from_str(
             let local = entity_id
                 .rsplit_once(':')
                 .map_or(entity_id.as_str(), |(_, l)| l);
+            let is_combat = matches!(
+                entity_id.as_str(),
+                "MelvorBase:Attack"
+                    | "MelvorBase:Strength"
+                    | "MelvorBase:Defence"
+                    | "MelvorBase:Hitpoints"
+                    | "MelvorBase:Ranged"
+                    | "MelvorBase:Magic"
+                    | "MelvorBase:Prayer"
+                    | "MelvorBase:Slayer"
+            );
             catalog.skills.insert(
                 entity_id.clone(),
                 Skill {
@@ -2091,7 +2445,7 @@ pub fn load_catalog_from_str(
                     display_name: resolve_po(&catalog.localization, local),
                     icon: String::new(),
                     category: None,
-                    is_combat: false,
+                    is_combat,
                     requirements: Vec::new(),
                 },
             );
@@ -2234,17 +2588,37 @@ pub fn load_catalog_from_str(
                 "MelvorBase:Food" => match parse_json_value::<RawFoodCapability>(cap_val.clone()) {
                     Ok(f) => {
                         record_extra_fields(&f.extra, &cp, &mut warnings);
-                        let bonuses = f.bonuses.map(|fb| {
-                            record_extra_fields(&fb.extra, &format!("{cp}.Bonuses"), &mut warnings);
-                            normalize_modifier_bundle(
-                                &fb.modifiers,
-                                &format!("{cp}.Bonuses.Modifiers"),
-                                &mut warnings,
-                            )
-                        });
+                        let (bonuses, bonuses_component) = match f.bonuses {
+                            Some(fb) => {
+                                record_extra_fields(
+                                    &fb.extra,
+                                    &format!("{cp}.Bonuses"),
+                                    &mut warnings,
+                                );
+                                let comp = fb.component.map(|c| {
+                                    record_extra_fields(
+                                        &c.extra,
+                                        &format!("{cp}.Bonuses.Component"),
+                                        &mut warnings,
+                                    );
+                                    ComponentRef {
+                                        entity: c.entity,
+                                        component: c.component,
+                                    }
+                                });
+                                let mods = normalize_modifier_bundle(
+                                    &fb.modifiers,
+                                    &format!("{cp}.Bonuses.Modifiers"),
+                                    &mut warnings,
+                                );
+                                (Some(mods), comp)
+                            }
+                            None => (None, None),
+                        };
                         caps.food = Some(FoodCapability {
                             base_healing: f.base_healing,
                             bonuses,
+                            bonuses_component,
                         });
                     }
                     Err(err) => {
@@ -2497,6 +2871,18 @@ pub fn load_catalog_from_str(
                 }
             })
             .collect();
+        let applies_to = sb
+            .applies_to
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                record_extra_fields(&c.extra, &format!("{p}.AppliesTo[{i}]"), &mut warnings);
+                ComponentRef {
+                    entity: c.entity.clone(),
+                    component: c.component.clone(),
+                }
+            })
+            .collect();
         catalog.equipment_set_bonuses.insert(
             id.clone(),
             EquipmentSetBonus {
@@ -2504,15 +2890,23 @@ pub fn load_catalog_from_str(
                 display_name: resolve_dn(&catalog.localization, &sb.display_name),
                 items: sb.items.clone(),
                 bonuses: tiers,
+                applies_to,
             },
         );
     }
     for st in &raw.objects.toolbelt_slot_type {
         let id = qualify(&ns, &st.id);
+        let p = format!("ToolbeltSlotType.{id}");
+        record_extra_fields(&st.extra, &p, &mut warnings);
         catalog.toolbelt_slot_types.insert(
             id.clone(),
             ToolbeltSlotType {
                 id,
+                display_name: st
+                    .display_name
+                    .as_ref()
+                    .map(|dn| resolve_dn(&catalog.localization, dn)),
+                icon: st.icon.clone(),
                 category: st.category.clone(),
             },
         );
@@ -2610,6 +3004,98 @@ pub fn load_catalog_from_str(
         catalog.recipe_subcategories.insert(
             id.clone(),
             RecipeSubcategory {
+                id,
+                display_name: resolve_dn(&catalog.localization, &c.display_name),
+                icon: c.icon.clone().unwrap_or_default(),
+                requirements: parse_requirements(
+                    &c.requirements,
+                    &format!("{p}.Requirements"),
+                    &mut warnings,
+                ),
+                display_requirements: parse_requirements(
+                    &c.display_requirements,
+                    &format!("{p}.DisplayRequirements"),
+                    &mut warnings,
+                ),
+            },
+        );
+    }
+    for c in &raw.objects.woodcutting_recipe_category {
+        let id = qualify(&ns, &c.id);
+        let p = format!("WoodcuttingRecipeCategory.{id}");
+        record_extra_fields(&c.extra, &p, &mut warnings);
+        catalog.woodcutting_recipe_categories.insert(
+            id.clone(),
+            RecipeCategory {
+                id,
+                display_name: resolve_dn(&catalog.localization, &c.display_name),
+                icon: c.icon.clone().unwrap_or_default(),
+                requirements: parse_requirements(
+                    &c.requirements,
+                    &format!("{p}.Requirements"),
+                    &mut warnings,
+                ),
+                display_requirements: parse_requirements(
+                    &c.display_requirements,
+                    &format!("{p}.DisplayRequirements"),
+                    &mut warnings,
+                ),
+            },
+        );
+    }
+    for c in &raw.objects.mining_recipe_category {
+        let id = qualify(&ns, &c.id);
+        let p = format!("MiningRecipeCategory.{id}");
+        record_extra_fields(&c.extra, &p, &mut warnings);
+        catalog.mining_recipe_categories.insert(
+            id.clone(),
+            RecipeCategory {
+                id,
+                display_name: resolve_dn(&catalog.localization, &c.display_name),
+                icon: c.icon.clone().unwrap_or_default(),
+                requirements: parse_requirements(
+                    &c.requirements,
+                    &format!("{p}.Requirements"),
+                    &mut warnings,
+                ),
+                display_requirements: parse_requirements(
+                    &c.display_requirements,
+                    &format!("{p}.DisplayRequirements"),
+                    &mut warnings,
+                ),
+            },
+        );
+    }
+    for c in &raw.objects.farming_mill_category {
+        let id = qualify(&ns, &c.id);
+        let p = format!("FarmingMillCategory.{id}");
+        record_extra_fields(&c.extra, &p, &mut warnings);
+        catalog.farming_mill_categories.insert(
+            id.clone(),
+            RecipeCategory {
+                id,
+                display_name: resolve_dn(&catalog.localization, &c.display_name),
+                icon: c.icon.clone().unwrap_or_default(),
+                requirements: parse_requirements(
+                    &c.requirements,
+                    &format!("{p}.Requirements"),
+                    &mut warnings,
+                ),
+                display_requirements: parse_requirements(
+                    &c.display_requirements,
+                    &format!("{p}.DisplayRequirements"),
+                    &mut warnings,
+                ),
+            },
+        );
+    }
+    for c in &raw.objects.ranching_category {
+        let id = qualify(&ns, &c.id);
+        let p = format!("RanchingCategory.{id}");
+        record_extra_fields(&c.extra, &p, &mut warnings);
+        catalog.ranching_categories.insert(
+            id.clone(),
+            RecipeCategory {
                 id,
                 display_name: resolve_dn(&catalog.localization, &c.display_name),
                 icon: c.icon.clone().unwrap_or_default(),
@@ -2728,6 +3214,11 @@ pub fn load_catalog_from_str(
                     &format!("{p}.DisplayRequirements"),
                     &mut warnings,
                 ),
+                priority_requirements: parse_requirements(
+                    &l.priority_requirements,
+                    &format!("{p}.PriorityRequirements"),
+                    &mut warnings,
+                ),
             },
         );
     }
@@ -2811,6 +3302,7 @@ pub fn load_catalog_from_str(
                     &format!("{p}.DisplayRequirements"),
                     &mut warnings,
                 ),
+                goal_categories: r.goal_categories.clone(),
             },
         );
     }
@@ -3566,6 +4058,7 @@ pub fn load_catalog_from_str(
                 id,
                 display_name: resolve_dn(&catalog.localization, &c.display_name),
                 icon: c.icon.clone().unwrap_or_default(),
+                category: c.category.clone(),
                 base_experience: c.base_experience,
                 base_interval: c.base_interval,
                 base_knowledge: c.base_knowledge,
@@ -3839,6 +4332,10 @@ pub fn load_catalog_from_str(
                 bonuses_when_grown: r.bonuses_when_grown.as_ref().map(|b| {
                     normalize_modifier_bundle(b, &format!("{p}.BonusesWhenGrown"), &mut warnings)
                 }),
+                can_water: r.can_water,
+                can_compost: r.can_compost,
+                attracts_disease: r.attracts_disease,
+                attracts_pests: r.attracts_pests,
                 requirements: parse_requirements(
                     &r.requirements,
                     &format!("{p}.Requirements"),
@@ -3938,6 +4435,7 @@ pub fn load_catalog_from_str(
                 id,
                 display_name: resolve_dn(&catalog.localization, &e.display_name),
                 icon: e.icon.clone().unwrap_or_default(),
+                category: e.category.clone(),
                 animals: e.animals.clone(),
                 animal_limit: e.animal_limit,
                 costs: normalize_costs(&e.costs, &format!("{p}.Costs"), &mut warnings),
@@ -4037,6 +4535,7 @@ pub fn load_catalog_from_str(
                     .plural()
                     .map(|pl| resolve_po(&catalog.localization, pl)),
                 icon: a.icon.clone().unwrap_or_default(),
+                category: a.category.clone(),
                 base_experience: a.base_experience,
                 purchase_costs: normalize_costs(
                     &a.purchase_costs,

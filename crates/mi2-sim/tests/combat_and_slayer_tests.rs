@@ -1,22 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use mi2_data::profile::{
-    ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment, PlayerProfile, SkillLoadout,
-    SlayerMasterConfig, SlayerPreferences,
+    ActiveAstrologyBonusEvent, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment,
+    PlayerProfile, SkillLoadout, SlayerMasterConfig, SlayerPreferences,
 };
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
-    Attack, AttackChance, AttackStance, CombatArea, CombatAreaEffect, CombatEffectDef,
-    CombatLevelDef, CombatPassive, CombatStatDef, CombatStatsBlock, CombatStyle,
-    CombatTriangleBonus, ComponentModifier, CurrencyQty, CurrencyRange, DamageExperienceGain,
-    DropPool, DropTable, Dungeon, DungeonWave, DungeonWaveEnemy, ElementalBonus, Enemy,
-    EnemyStanceWeight, EquipmentCapability, EquipmentSlot, FoodCapability, GameCatalog, Imbuement,
-    Item, ItemCapabilities, ItemQty, ItemRange, LevelRatio, MagicSpell, ModifierBundle,
-    NamedIconEntry, OvergrowthEffect, Prayer, PrayerSlot, SlayerBlockSlot, SlayerMaster, StatKey,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType, WeightedItemDrop,
-    load_catalog,
+    AstrologyBonusesEvent, Attack, AttackChance, AttackStance, CombatArea, CombatAreaCategory,
+    CombatAreaEffect, CombatEffectDef, CombatLevelDef, CombatPassive, CombatStatDef,
+    CombatStatsBlock, CombatStyle, CombatTriangleBonus, ComponentModifier, CostBundle, CurrencyQty,
+    CurrencyRange, DamageExperienceGain, DropPool, DropTable, Dungeon, DungeonWave,
+    DungeonWaveEnemy, ElementalBonus, Enemy, EnemyStanceWeight, EquipmentCapability, EquipmentSlot,
+    FoodCapability, GameCatalog, Imbuement, Item, ItemCapabilities, ItemQty, ItemRange, LevelRatio,
+    MagicSpell, ModifierBundle, NamedIconEntry, OvergrowthEffect, Prayer, PrayerSlot, ShopProvides,
+    ShopPurchase, SlayerBlockSlot, SlayerMaster, StatKey, ToolbeltCapability, ToolbeltSlot,
+    TypedData, WeaponCapability, WeaponType, WeightedItemDrop, load_catalog,
 };
 use mi2_pck::steam::detect_melvor_install;
 use mi2_pck::{ExtractedBundle, extract_game_bundle};
@@ -27,7 +27,7 @@ use mi2_sim::combat::{
     compute_final_max_hit, compute_hit_chance, compute_magic_base_max_hit, compute_min_hit,
     compute_prayer_base_xp, compute_resistance, compute_spawn_interval_ms,
     compute_strength_base_max_hit, simulate_combat_trial, simulate_combat_trial_with_config,
-    simulate_slayer_master_trial,
+    simulate_slayer_master_trial, simulate_slayer_master_trial_with_config,
 };
 use mi2_sim::skills::ProgressionMode;
 use rand_core::SeedableRng;
@@ -644,6 +644,7 @@ fn base_combat_catalog() -> GameCatalog {
     bread.capabilities.food = Some(FoodCapability {
         base_healing: 80,
         bonuses: None,
+        bonuses_component: None,
     });
     catalog.items.insert(bread.id.clone(), bread);
 
@@ -3681,8 +3682,12 @@ fn test_bank_consumables_never_resurrect_across_slayer_switches() {
     );
 }
 
-/// Finding #4: Dead combatants never attack or drain defensive prayers on the tick they die
-/// (when Player and Enemy attack timers align on the exact killing tick).
+/// Finding #4 / Wave B H4: Exact `CombatEntity.Tick()` ordering:
+/// (a) When Player and Enemy attack timers align on the exact same lethal tick `T`, BOTH
+///     `Player.Tick()` and `Enemy.Tick()` execute on tick `T`, then `Player.DeathTick()` runs
+///     before `Enemy.DeathTick()` — so simultaneous lethality kills the Player (0 kills, 1 death)!
+/// (b) When Player is strictly faster (1000ms vs 1100ms Enemy), Enemy dies on tick 100 and never
+///     acts or drains defensive prayers (`kills == 5`, `deaths == 0`, `enemy_attacks_performed == 0`).
 #[test]
 fn test_dead_combatant_does_not_act_on_killing_tick() {
     let mut catalog = base_combat_catalog();
@@ -3791,6 +3796,34 @@ fn test_dead_combatant_does_not_act_on_killing_tick() {
         DepletionMode::Infinite,
     ));
 
+    // (a) Same-tick simultaneous lethal strikes (1000ms vs 1000ms):
+    // Both Player.Tick() and Enemy.Tick() execute, then Player.DeathTick() kills Player first!
+    let mut rng_same = Xoshiro256PlusPlus::seed_from_u64(4004);
+    let out_same = simulate_combat_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("MelvorBase:GlassCannon".to_string()),
+        CombatStopCondition::Kills(5),
+        None,
+        &mut rng_same,
+    );
+    assert_eq!(
+        out_same.kills, 0,
+        "Player.DeathTick() must abort fight before Enemy.DeathTick()"
+    );
+    assert_eq!(out_same.deaths, 1);
+    assert_eq!(out_same.stop_reason, CombatStopReason::PlayerDied);
+    assert_eq!(out_same.enemy_attacks_performed, 1);
+
+    // (b) Strictly faster Player (1000ms vs 1100ms Enemy): Enemy dies on tick 100 and never acts!
+    catalog
+        .enemies
+        .get_mut("MelvorBase:GlassCannon")
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 1100.0);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(4004);
     let out = simulate_combat_trial(
         &catalog,
@@ -5805,5 +5838,1503 @@ fn test_potion_in_toolbelt_preserves_infinite_and_mismatched_imbuement_no_bonus(
             .player_snapshot
             .max_hit
             > base_sum.player_snapshot.max_hit
+    );
+}
+
+#[test]
+fn test_wave_b_cache_bonus_event_non_poisoning_hash_env_and_equip_ammo_depletion() {
+    let mut catalog = base_combat_catalog();
+    // Huge Astrology bonus event (+1000% MaxHit, 2 charges on EnemyKilled)
+    catalog.astrology_bonuses_events.insert(
+        "MelvorBase:MegaDmgStar".to_string(),
+        AstrologyBonusesEvent {
+            id: "MelvorBase:MegaDmgStar".to_string(),
+            display_name: "Mega Dmg Star".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Bonuses".to_string(),
+            chance: 0.0,
+            charges: 2,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:EnemyKilled".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                }),
+            }],
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Character",
+                    "PercentMaxHit",
+                    10.0,
+                    char_ctx("Player"),
+                )],
+                combat_effect: Vec::new(),
+            }),
+            requirements: Vec::new(),
+        },
+    );
+    // Arrow item equipped ONLY via loadout.equipment["MelvorBase:Ammo"] (loadout.ammo == None!)
+    let mut arrow = simple_item("MelvorBase:EquipOnlyArrow", "Equip Only Arrow");
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".to_string(),
+        occupies_slots: vec!["MelvorBase:Ammo".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:RangedStrengthBonus".to_string(), 100.0)]),
+            power_ratings: BTreeMap::new(),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: Some("MelvorBase:Arrows".to_string()),
+        consumes_on: Vec::new(),
+    });
+    catalog.items.insert(arrow.id.clone(), arrow);
+
+    catalog.enemies.insert(
+        "MelvorBase:CacheDummy".to_string(),
+        Enemy {
+            id: "MelvorBase:CacheDummy".to_string(),
+            display_name: "Cache Dummy".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 5)]), // 50 HP
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 2500.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: Vec::new(),
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    // (a) Active Astrology bonus event must NOT populate or poison shared MicroBracketCache (C1)!
+    let cache = MicroBracketCache::new();
+    let mut prof_star = combat_profile(30);
+    prof_star.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+        event_id: "MelvorBase:MegaDmgStar".to_string(),
+        charges_left: 2,
+        is_activated: true,
+    });
+    let mut melee_ld = SkillLoadout::default();
+    melee_ld.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestSword".to_string(),
+    );
+    melee_ld.attack_stance = Some("MelvorBase:Stab".to_string());
+    melee_ld.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+    let mut cfg = CombatSimConfig::default();
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+
+    let mut rng1 = Xoshiro256PlusPlus::seed_from_u64(9001);
+    let out_star = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_star,
+        &melee_ld,
+        &CombatTarget::Enemy("MelvorBase:CacheDummy".to_string()),
+        CombatStopCondition::Kills(30),
+        Some(&cache),
+        &cfg,
+        &mut rng1,
+    );
+    assert_eq!(out_star.kills, 30);
+    // Cache should STILL be empty (or unpoisoned): verify unbuffed run sharing `cache` matches direct uncached run closely!
+    let prof_plain = combat_profile(30);
+    let mut rng_cached = Xoshiro256PlusPlus::seed_from_u64(9002);
+    let out_plain_cached = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_plain,
+        &melee_ld,
+        &CombatTarget::Enemy("MelvorBase:CacheDummy".to_string()),
+        CombatStopCondition::Kills(30),
+        Some(&cache),
+        &cfg,
+        &mut rng_cached,
+    );
+    let mut rng_direct = Xoshiro256PlusPlus::seed_from_u64(9002);
+    let out_plain_direct = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_plain,
+        &melee_ld,
+        &CombatTarget::Enemy("MelvorBase:CacheDummy".to_string()),
+        CombatStopCondition::Kills(30),
+        None,
+        &cfg,
+        &mut rng_direct,
+    );
+    // If MegaDmgStar (+1000% MaxHit) had poisoned the cache, out_plain_cached would be ~3x faster than direct!
+    let ratio = out_plain_cached.elapsed_ticks as f64 / out_plain_direct.elapsed_ticks as f64;
+    assert!(
+        (0.70..=1.35).contains(&ratio),
+        "Active Astrology bonus event poisoned MicroBracketCache! cached={} ticks vs direct={} ticks",
+        out_plain_cached.elapsed_ticks,
+        out_plain_direct.elapsed_ticks
+    );
+
+    // (b) Ammo equipped ONLY via equipment["MelvorBase:Ammo"] (loadout.ammo == None) must deplete
+    //     at exact owned stock (5 arrows) in BOTH cached and direct combat simulations (C3)!
+    let mut prof_ammo = combat_profile(30);
+    prof_ammo
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:EquipOnlyArrow", 5);
+    let mut bow_ld = SkillLoadout::default();
+    bow_ld.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    bow_ld.equipment.insert(
+        "MelvorBase:Ammo".to_string(),
+        "MelvorBase:EquipOnlyArrow".to_string(),
+    );
+    bow_ld.attack_stance = Some("MelvorBase:Accurate".to_string());
+    bow_ld.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+
+    let ammo_cache = MicroBracketCache::new();
+    for (label, maybe_cache) in [("direct", None), ("cached", Some(&ammo_cache))] {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(9003);
+        let out = simulate_combat_trial_with_config(
+            &catalog,
+            &prof_ammo,
+            &bow_ld,
+            &CombatTarget::Enemy("MelvorBase:CacheDummy".to_string()),
+            CombatStopCondition::Kills(100),
+            maybe_cache,
+            &cfg,
+            &mut rng,
+        );
+        assert_eq!(
+            out.ammo_consumed, 5,
+            "{label}: equipment-only ammo must consume exactly 5 owned arrows and never give infinite free ammo"
+        );
+        assert_eq!(
+            out.stop_reason,
+            CombatStopReason::CannotAttackDepleted,
+            "{label}: bow requiring arrows must stop with CannotAttackDepleted once equipment-only ammo depletes"
+        );
+    }
+}
+
+#[test]
+fn test_wave_b_unaffordable_secondary_prayer_and_imbuement_deactivation() {
+    // (a) Unaffordable secondary prayer deactivates synchronously when Player prayer drains (C2)
+    {
+        let mut catalog = base_combat_catalog();
+        catalog.attacks.insert(
+            "MelvorBase:Fixed10".to_string(),
+            Attack {
+                id: "MelvorBase:Fixed10".to_string(),
+                display_name: "Fixed 10".to_string(),
+                damage_type: None,
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 10 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: Vec::new(),
+                on_hit_effects: Vec::new(),
+            },
+        );
+        catalog.attacks.insert(
+            "MelvorBase:EnemyFixed100".to_string(),
+            Attack {
+                id: "MelvorBase:EnemyFixed100".to_string(),
+                display_name: "Enemy Fixed 100".to_string(),
+                damage_type: None,
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 100 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: Vec::new(),
+                on_hit_effects: Vec::new(),
+            },
+        );
+        // Make TestDefPrayer grant +0.50 FlatResistance (cost 3 on Enemy turn)
+        let def_pr = catalog.prayers.get_mut("MelvorBase:TestDefPrayer").unwrap();
+        def_pr.bonuses = Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:Target",
+                "FlatResistance",
+                0.50,
+                char_ctx("Player"),
+            )],
+            combat_effect: Vec::new(),
+        });
+        let sword = catalog.items.get_mut("MelvorBase:TestSword").unwrap();
+        let eq = sword.capabilities.equipment.as_mut().unwrap();
+        eq.stats
+            .stats
+            .insert("MelvorBase:AttackInterval".to_string(), 1000.0);
+        eq.attacks = vec![AttackChance {
+            attack_id: "MelvorBase:Fixed10".to_string(),
+            chance: 1.0,
+        }];
+        catalog.enemies.insert(
+            "MelvorBase:PrayerCheckEnemy".to_string(),
+            Enemy {
+                id: "MelvorBase:PrayerCheckEnemy".to_string(),
+                display_name: "Prayer Check Enemy".to_string(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 50)]), // 500 HP
+                stats: CombatStatsBlock {
+                    stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 1500.0)]),
+                    power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 100.0)]),
+                    protection_ratings: BTreeMap::new(),
+                },
+                damage_type: Some("MelvorBase:Normal".to_string()),
+                element: Some("MelvorBase:Neutral".to_string()),
+                stances: vec![EnemyStanceWeight {
+                    stance_id: "MelvorBase:Stab".to_string(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: vec![AttackChance {
+                    attack_id: "MelvorBase:EnemyFixed100".to_string(),
+                    chance: 1.0,
+                }],
+                passives: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+
+        let mut profile = combat_profile(50);
+        // Only 6 PrayerPoints: Player attacks at t=1.0s consuming 4 (TestOffPrayer) -> 2 left!
+        // TestDefPrayer (cost 3 > 2) MUST be immediately deactivated before Enemy attacks at t=1.5s!
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:PrayerPoints", 6);
+        let mut loadout = SkillLoadout::default();
+        loadout.equipment.insert(
+            "MelvorBase:Weapon".to_string(),
+            "MelvorBase:TestSword".to_string(),
+        );
+        loadout.attack_stance = Some("MelvorBase:Stab".to_string());
+        loadout.prayers.insert(
+            "MelvorBase:CombatSlot1".to_string(),
+            "MelvorBase:TestOffPrayer".to_string(), // cost 4
+        );
+        loadout.prayers.insert(
+            "MelvorBase:CombatSlot2".to_string(),
+            "MelvorBase:TestDefPrayer".to_string(), // cost 3, +50% DR
+        );
+        loadout.food = Some(ConsumableSlotConfig::new(
+            "MelvorBase:TestFood",
+            DepletionMode::Infinite,
+        ));
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(9004);
+        let out = simulate_combat_trial(
+            &catalog,
+            &profile,
+            &loadout,
+            &CombatTarget::Enemy("MelvorBase:PrayerCheckEnemy".to_string()),
+            CombatStopCondition::DurationHours(5.0 / 3600.0), // 3.0s spawn + 2.0s fight: 1 player attack at 4.0s, 1 enemy attack at 4.5s
+            None,
+            &mut rng,
+        );
+        assert_eq!(out.prayer_points_consumed, 4);
+        assert_eq!(out.enemy_attacks_performed, 1);
+        // Without TestDefPrayer's +50% DR, EnemyFixed100 deals full 100 damage (not 50)!
+        assert_eq!(
+            out.total_damage_taken_by_player, 100,
+            "Unaffordable TestDefPrayer (cost 3 > 2 left) must deactivate immediately and NOT grant free 50% DR"
+        );
+    }
+
+    // (b) Imbuement rune exhaustion deactivates imbuement BEFORE the attack hit (M2)
+    {
+        let mut catalog = base_combat_catalog();
+        catalog.items.insert(
+            "MelvorBase:TestRune".to_string(),
+            simple_item("MelvorBase:TestRune", "Test Rune"),
+        );
+        catalog.imbuements.insert(
+            "MelvorBase:MegaImbue".to_string(),
+            Imbuement {
+                id: "MelvorBase:MegaImbue".to_string(),
+                display_name: "Mega Imbue".to_string(),
+                icon: String::new(),
+                element: "MelvorBase:Air".to_string(),
+                unlock_requirements: Vec::new(),
+                rune_costs: vec![ItemQty {
+                    item_id: "MelvorBase:TestRune".to_string(),
+                    quantity: 2,
+                }],
+                bonuses: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![comp_mod(
+                        "MelvorBase:Character",
+                        "PercentMaxHit",
+                        5.0, // +500% MaxHit when active!
+                        char_ctx("Player"),
+                    )],
+                    combat_effect: Vec::new(),
+                }),
+            },
+        );
+        // Unavoidable basic hit using Player's MaxHit
+        catalog.attacks.insert(
+            "MelvorBase:PlayerMaxHit".to_string(),
+            Attack {
+                id: "MelvorBase:PlayerMaxHit".to_string(),
+                display_name: "Max Hit".to_string(),
+                damage_type: None,
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:MaxHit", "Data": { "Percent": 1.0 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: Vec::new(),
+                on_hit_effects: Vec::new(),
+            },
+        );
+        let sword = catalog.items.get_mut("MelvorBase:TestSword").unwrap();
+        let eq = sword.capabilities.equipment.as_mut().unwrap();
+        eq.stats
+            .stats
+            .insert("MelvorBase:AttackInterval".to_string(), 1000.0);
+        eq.attacks = vec![AttackChance {
+            attack_id: "MelvorBase:PlayerMaxHit".to_string(),
+            chance: 1.0,
+        }];
+        catalog.enemies.insert(
+            "MelvorBase:ImbueTarget".to_string(),
+            Enemy {
+                id: "MelvorBase:ImbueTarget".to_string(),
+                display_name: "Imbue Target".to_string(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 500)]),
+                stats: CombatStatsBlock {
+                    stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 50_000.0)]),
+                    power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+                    protection_ratings: BTreeMap::new(),
+                },
+                damage_type: Some("MelvorBase:Normal".to_string()),
+                element: Some("MelvorBase:Neutral".to_string()),
+                stances: vec![EnemyStanceWeight {
+                    stance_id: "MelvorBase:Stab".to_string(),
+                    weight: 1.0,
+                }],
+                drops: DropPool::default(),
+                attacks: Vec::new(),
+                passives: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+
+        let prof_no_imb = combat_profile(20);
+        let mut prof_short_runes = combat_profile(20);
+        // Only 1 rune owned (need 2 per attack!) -> cannot afford even attack #1!
+        prof_short_runes
+            .owned_pool
+            .set_consumable_quantity("MelvorBase:TestRune", 1);
+
+        let mut base_ld = SkillLoadout::default();
+        base_ld.equipment.insert(
+            "MelvorBase:Weapon".to_string(),
+            "MelvorBase:TestSword".to_string(),
+        );
+        base_ld.attack_stance = Some("MelvorBase:Stab".to_string());
+        base_ld.food = Some(ConsumableSlotConfig::new(
+            "MelvorBase:TestFood",
+            DepletionMode::Infinite,
+        ));
+        let mut imb_ld = base_ld.clone();
+        imb_ld.magic_imbuement = Some("MelvorBase:MegaImbue".to_string());
+
+        let mut cfg = CombatSimConfig::default();
+        cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+        let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(9005);
+        let out_base = simulate_combat_trial_with_config(
+            &catalog,
+            &prof_no_imb,
+            &base_ld,
+            &CombatTarget::Enemy("MelvorBase:ImbueTarget".to_string()),
+            CombatStopCondition::DurationHours(4.5 / 3600.0), // 3.0s spawn + 1.5s fight (1 attack at 4.0s)
+            None,
+            &cfg,
+            &mut rng_a,
+        );
+        let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(9005);
+        let out_short = simulate_combat_trial_with_config(
+            &catalog,
+            &prof_short_runes,
+            &imb_ld,
+            &CombatTarget::Enemy("MelvorBase:ImbueTarget".to_string()),
+            CombatStopCondition::DurationHours(4.5 / 3600.0),
+            None,
+            &cfg,
+            &mut rng_b,
+        );
+        assert_eq!(out_base.player_attacks_performed, 1);
+        assert_eq!(out_short.player_attacks_performed, 1);
+        assert_eq!(
+            out_short.total_damage_dealt_to_enemy, out_base.total_damage_dealt_to_enemy,
+            "Unaffordable imbuement must deactivate BEFORE hit so it grants 0 free damage bonus"
+        );
+    }
+}
+
+#[test]
+fn test_wave_b_effect_and_reflect_lifesteal_min1_and_reflect_food_eaten() {
+    let mut catalog = base_combat_catalog();
+    // 1. Burn effect: 100 dmg per proc (interval 400ms, 1 proc)
+    catalog.damage_over_time_effects.insert(
+        "MelvorBase:BigBurn".to_string(),
+        CombatEffectDef {
+            id: "MelvorBase:BigBurn".to_string(),
+            display_name: "Big Burn".to_string(),
+            icon: String::new(),
+            is_positive: false,
+            modifiers: Vec::new(),
+            default_turns: None,
+            default_attacks: None,
+            removal_effect: None,
+            proc_interval: Some(400.0),
+            proc_count: Some(1),
+            damage_per_proc: Some(json!({
+                "Character": "Source",
+                "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 100 } }
+            })),
+            percent_damage_dealt_per_proc: None,
+            damage_per_turn: None,
+            healing_per_turn: None,
+            max_stacks: Some(1),
+            default_stacks_to_add: Some(1),
+            stacks_required: None,
+            remove_on_miss: None,
+            should_interrupt_turn: Some(false),
+            default_min_stacks: None,
+            default_max_stacks: None,
+        },
+    );
+    // Player attack deals 10 dmg and applies BigBurn (100 dmg) to Target
+    catalog.attacks.insert(
+        "MelvorBase:BurnSlash".to_string(),
+        Attack {
+            id: "MelvorBase:BurnSlash".to_string(),
+            display_name: "Burn Slash".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 10 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: vec![json!({
+                "AppliesTo": "Target",
+                "Chance": 1.0,
+                "Effect": {
+                    "Type": "MelvorBase:DamageOverTime",
+                    "Data": { "Effect": "MelvorBase:BigBurn" }
+                }
+            })],
+        },
+    );
+    // Enemy attack deals 150 dmg to drop Player HP (500 -> 350, still above 175 auto-eat threshold)
+    catalog.attacks.insert(
+        "MelvorBase:EnemySlap150".to_string(),
+        Attack {
+            id: "MelvorBase:EnemySlap150".to_string(),
+            display_name: "Slap 150".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 150 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+
+    // Passive giving Enemy tiny reflect (0.01% of 10 dmg => raw_ref == 0 -> min 1 dmg reflected!) + 100% Lifesteal
+    catalog.combat_passives.insert(
+        "MelvorBase:TinyReflectLifesteal".to_string(),
+        CombatPassive {
+            id: "MelvorBase:TinyReflectLifesteal".to_string(),
+            display_name: "Tiny Reflect Lifesteal".to_string(),
+            modifiers: ModifierBundle {
+                global: Vec::new(),
+                component: vec![
+                    comp_mod(
+                        "MelvorBase:Character",
+                        "PercentAttackReflect",
+                        0.001,
+                        placeholder_char_ctx(),
+                    ),
+                    comp_mod(
+                        "MelvorBase:Character",
+                        "FlatCombatStatValue",
+                        1.0,
+                        json!({
+                            "Component": { "Entity": "Placeholder:Placeholder", "Component": "Placeholder" },
+                            "CombatStat": "MelvorBase:Lifesteal"
+                        }),
+                    ),
+                ],
+                combat_effect: Vec::new(),
+            },
+        },
+    );
+    // Passive giving Enemy massive reflect (5000% of 10 = 500 dmg -> clamped to HP-1, triggering Auto-Eat!)
+    catalog.combat_passives.insert(
+        "MelvorBase:HugeReflect".to_string(),
+        CombatPassive {
+            id: "MelvorBase:HugeReflect".to_string(),
+            display_name: "Huge Reflect".to_string(),
+            modifiers: ModifierBundle {
+                global: Vec::new(),
+                component: vec![comp_mod(
+                    "MelvorBase:Character",
+                    "PercentAttackReflect",
+                    50.0,
+                    placeholder_char_ctx(),
+                )],
+                combat_effect: Vec::new(),
+            },
+        },
+    );
+    // Player Lifesteal = 1.0 via shop purchase
+    catalog.shop_purchases.insert(
+        "MelvorBase:FullLifesteal".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:FullLifesteal".to_string(),
+            display_name: "Full Lifesteal".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: "Test".to_string(),
+            provides: ShopProvides {
+                bonuses: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![comp_mod(
+                        "MelvorBase:Character",
+                        "FlatCombatStatValue",
+                        1.0,
+                        json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" },
+                            "CombatStat": "MelvorBase:Lifesteal"
+                        }),
+                    )],
+                    combat_effect: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            costs: CostBundle::default(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    // Consumable triggering on FoodEaten
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:FoodTrigSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:FoodTrigSlot".to_string(),
+            display_name: "Food Trig".to_string(),
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            fits_type: "MelvorBase:FoodTrig".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let mut food_trig_pot = simple_item("MelvorBase:FoodTriggerPot", "Food Trigger Pot");
+    food_trig_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:FoodTrigSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:FoodEaten".to_string(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+            }),
+        }],
+    });
+    catalog
+        .items
+        .insert(food_trig_pot.id.clone(), food_trig_pot);
+
+    let sword = catalog.items.get_mut("MelvorBase:TestSword").unwrap();
+    let eq = sword.capabilities.equipment.as_mut().unwrap();
+    eq.stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 1000.0);
+    eq.attacks = vec![AttackChance {
+        attack_id: "MelvorBase:BurnSlash".to_string(),
+        chance: 1.0,
+    }];
+
+    // (a) Tiny reflect (min 1 dmg!) + CombatEffect Lifesteal (H1 + M1):
+    // Enemy hits at 0.5s for 150 (Player 500 -> 350). Player hits at 1.0s for 10 (+10 LS, -1 tiny reflect!).
+    // Burn ticks at 1.4s for 100 dmg -> Player heals +100 via character Lifesteal (359 -> 459)!
+    // Enemy hits again at 2.0s for 150 -> WITHOUT Burn Lifesteal Player would drop to 209 (still >175),
+    // wait: use 280 enemy hit at 0.5s (500 -> 220), second 100 hit at 1.8s:
+    //   With Burn Lifesteal: 220 + 10 - 1 + 100 = 329 -> 329 - 100 = 229 > 175 => 0 food eaten!
+    //   Without Burn Lifesteal: 220 + 10 - 1 = 229 -> 229 - 100 = 129 <= 175 => Auto-Eat triggers!
+    catalog
+        .attacks
+        .get_mut("MelvorBase:EnemySlap150")
+        .unwrap()
+        .hits = vec![json!({
+        "Count": 1,
+        "Interval": 1,
+        "Damage": [{
+            "Character": "Attacker",
+            "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 180 } }
+        }]
+    })];
+    catalog.enemies.insert(
+        "MelvorBase:ReflectBurnEnemy".to_string(),
+        Enemy {
+            id: "MelvorBase:ReflectBurnEnemy".to_string(),
+            display_name: "Reflect Burn Enemy".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 200)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 800.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 100.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "MelvorBase:EnemySlap150".to_string(),
+                chance: 1.0,
+            }],
+            passives: vec!["MelvorBase:TinyReflectLifesteal".to_string()],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+    let mut profile = combat_profile(50); // 500 HP, threshold = 175 HP
+    profile
+        .shop_purchases
+        .insert("MelvorBase:FullLifesteal".to_string(), 1);
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestSword".to_string(),
+    );
+    loadout.attack_stance = Some("MelvorBase:Stab".to_string());
+    loadout.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+
+    let mut cfg = CombatSimConfig::default();
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(9006);
+    // Run 4.7s (3.0s initial spawn + 1.7s fight):
+    // fight t=0.8s: Enemy deals 180 (500 -> 320).
+    // fight t=1.0s: Player deals 10 (+10 LS -> 330), TinyReflect reflects min 1 dmg (330 -> 329)!
+    // fight t=1.4s: BigBurn deals 100 -> Player Lifesteal heals +100 (329 -> 429)!
+    // fight t=1.6s: Enemy deals 180 (429 -> 249 > 175 threshold => 0 food eaten! Without Burn LS: 329-180=149<=175 => eats food!).
+    let out = simulate_combat_trial_with_config(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy("MelvorBase:ReflectBurnEnemy".to_string()),
+        CombatStopCondition::DurationHours(4.7 / 3600.0),
+        None,
+        &cfg,
+        &mut rng,
+    );
+    assert_eq!(out.enemy_attacks_performed, 2);
+    assert_eq!(out.player_attacks_performed, 1);
+    // Total damage taken = 180 + 1 (tiny reflect minimum!) + 180 = 361!
+    assert_eq!(
+        out.total_damage_taken_by_player, 361,
+        "PercentAttackReflect > 0 must reflect at least 1 damage even when raw_ref == 0"
+    );
+    assert_eq!(
+        out.food_consumed, 0,
+        "CombatEffect damage must heal Player via character Lifesteal (keeping HP above Auto-Eat threshold)"
+    );
+
+    // (b) Huge reflect triggers Auto-Eat -> fires FoodEaten consumable trigger & marks food_active=false on exhaustion (H6)!
+    catalog
+        .enemies
+        .get_mut("MelvorBase:ReflectBurnEnemy")
+        .unwrap()
+        .passives = vec!["MelvorBase:HugeReflect".to_string()];
+    catalog
+        .enemies
+        .get_mut("MelvorBase:ReflectBurnEnemy")
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 50_000.0);
+    let prof_refl = combat_profile(50);
+    let mut ld_refl = loadout.clone();
+    ld_refl.food = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:TestFood".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: Some(1), // exactly 1 food!
+        enabled: true,
+    });
+    ld_refl.potion = Some(ConsumableSlotConfig::new(
+        "MelvorBase:FoodTriggerPot",
+        DepletionMode::Infinite,
+    ));
+    let mut rng_r = Xoshiro256PlusPlus::seed_from_u64(9007);
+    let out_r = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_refl,
+        &ld_refl,
+        &CombatTarget::Enemy("MelvorBase:ReflectBurnEnemy".to_string()),
+        CombatStopCondition::DurationHours(4.5 / 3600.0), // 3.0s spawn + 1.5s fight (1 player hit at 4.0s)
+        None,
+        &cfg,
+        &mut rng_r,
+    );
+    assert_eq!(out_r.food_consumed, 1);
+    assert_eq!(
+        out_r
+            .consumables_consumed
+            .get("MelvorBase:FoodTriggerPot")
+            .copied(),
+        Some(1),
+        "Auto-Eat triggered by Reflect must fire FoodEaten consumable triggers"
+    );
+}
+
+#[test]
+fn test_wave_b_spawn_tick180_dot_cnf_extra_consumables_lantern_and_equip_pres() {
+    let mut catalog = base_combat_catalog();
+    // 1. Spawn-phase tick 180 DoT with Armour subtraction & Auto-Eat (H7)
+    // Enemy applies Burn (proc_interval = 1800ms, 1 proc, 100 dmg) at t=0.5s, dies at t=0.6s ->
+    // During 1800ms (180-tick) spawn wait, Burn proc lands on tick 170 (or set proc_interval=1900ms -> lands right on tick 180 of spawn!).
+    // Attack happens at t=0.5s (tick 50), Enemy dies at t=0.6s (tick 60).
+    // 1900ms proc_interval -> timer counts 10 ticks during fight (50..60) + 180 ticks during spawn -> triggers ON spawn tick 180!
+    catalog.damage_over_time_effects.insert(
+        "MelvorBase:Tick180Burn".to_string(),
+        CombatEffectDef {
+            id: "MelvorBase:Tick180Burn".to_string(),
+            display_name: "Tick 180 Burn".to_string(),
+            icon: String::new(),
+            is_positive: false,
+            modifiers: Vec::new(),
+            default_turns: None,
+            default_attacks: None,
+            removal_effect: None,
+            proc_interval: Some(3100.0), // 100ms in fight + 3000ms (180 ticks) spawn -> fires RIGHT ON spawn tick 180!
+            proc_count: Some(1),
+            damage_per_proc: Some(json!({
+                "Character": "Source",
+                "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 20 } }
+            })),
+            percent_damage_dealt_per_proc: None,
+            damage_per_turn: None,
+            healing_per_turn: None,
+            max_stacks: Some(1),
+            default_stacks_to_add: Some(1),
+            stacks_required: None,
+            remove_on_miss: None,
+            should_interrupt_turn: Some(false),
+            default_min_stacks: None,
+            default_max_stacks: None,
+        },
+    );
+    catalog.attacks.insert(
+        "MelvorBase:ApplyTick180Burn".to_string(),
+        Attack {
+            id: "MelvorBase:ApplyTick180Burn".to_string(),
+            display_name: "Apply Tick 180 Burn".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: vec![json!({
+                "AppliesTo": "Target",
+                "Chance": 1.0,
+                "Effect": {
+                    "Type": "MelvorBase:DamageOverTime",
+                    "Data": { "Effect": "MelvorBase:Tick180Burn" }
+                }
+            })],
+        },
+    );
+    catalog.attacks.insert(
+        "MelvorBase:OneShotEnemy".to_string(),
+        Attack {
+            id: "MelvorBase:OneShotEnemy".to_string(),
+            display_name: "One Shot Enemy".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 500 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    let sword = catalog.items.get_mut("MelvorBase:TestSword").unwrap();
+    let eq = sword.capabilities.equipment.as_mut().unwrap();
+    eq.stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 600.0);
+    eq.attacks = vec![AttackChance {
+        attack_id: "MelvorBase:OneShotEnemy".to_string(),
+        chance: 1.0,
+    }];
+
+    // CombatArea + Category for CNF test (H8) & Lit Lantern test (H9)
+    catalog.combat_area_categories.insert(
+        "MelvorBase:DarkCat".to_string(),
+        CombatAreaCategory {
+            id: "MelvorBase:DarkCat".to_string(),
+            display_name: "Dark".to_string(),
+            icon: String::new(),
+            description: None,
+            bonuses: None,
+        },
+    );
+    catalog.combat_areas.insert(
+        "MelvorBase:DarkZone".to_string(),
+        CombatArea {
+            id: "MelvorBase:DarkZone".to_string(),
+            display_name: "Dark Zone".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:DarkCat".to_string(),
+            difficulty: None,
+            darkness: 1,
+            enemies: vec!["MelvorBase:SpawnDotMob".to_string()],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.enemies.insert(
+        "MelvorBase:SpawnDotMob".to_string(),
+        Enemy {
+            id: "MelvorBase:SpawnDotMob".to_string(),
+            display_name: "Spawn Dot Mob".to_string(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 1)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 500.0)]),
+                power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            damage_type: Some("MelvorBase:Normal".to_string()),
+            element: Some("MelvorBase:Neutral".to_string()),
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Stab".to_string(),
+                weight: 1.0,
+            }],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "MelvorBase:ApplyTick180Burn".to_string(),
+                chance: 1.0,
+            }],
+            passives: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    // Extra consumable with CNF ConditionGroup: [InDarkZone(IsOr=false), InOther(IsOr=true), HasWard(IsOr=false)]
+    // CNF = (InDarkZone || InOther) && HasWard => TRUE && FALSE == FALSE!
+    // Broken DNF would have evaluated (TRUE) || (FALSE && FALSE) == TRUE!
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:ExtraSlot1".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:ExtraSlot1".to_string(),
+            display_name: "Extra 1".to_string(),
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            fits_type: "MelvorBase:Extra1".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:ExtraSlot2".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:ExtraSlot2".to_string(),
+            display_name: "Extra 2".to_string(),
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            fits_type: "MelvorBase:Extra2".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let mut cnf_pot = simple_item("MelvorBase:CnfFalsePot", "CNF False Pot");
+    cnf_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:ExtraSlot1".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterTurnEnded".to_string(),
+            data: json!({
+                "Conditions": [
+                    { "Type": "MelvorBase:CombatInArea", "Data": { "Areas": ["MelvorBase:DarkZone"], "AreaCategories": [], "IsOr": false } },
+                    { "Type": "MelvorBase:CombatInArea", "Data": { "Areas": ["MelvorBase:NonExistent"], "AreaCategories": [], "IsOr": true } },
+                    { "Type": "MelvorBase:CharacterHasWard", "Data": { "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" }, "MinWard": null, "MaxWard": null, "IsOr": false } }
+                ]
+            }),
+        }],
+    });
+    catalog.items.insert(cnf_pot.id.clone(), cnf_pot);
+
+    // Second extra_consumables item with true condition (verifies extra_consumables trigger registration, H9!)
+    let mut extra_true_pot = simple_item("MelvorBase:ExtraTruePot", "Extra True Pot");
+    extra_true_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:ExtraSlot2".to_string(),
+        requirements: Vec::new(),
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterTurnEnded".to_string(),
+            data: json!({}),
+        }],
+    });
+    catalog
+        .items
+        .insert(extra_true_pot.id.clone(), extra_true_pot);
+
+    // Lit Lantern in Offhand: grants +50 Armour, consumes on CharacterAttacked in DarkCat!
+    let mut lantern = simple_item("MelvorBase:TestLitLantern", "Test Lit Lantern");
+    lantern.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Offhand".to_string(),
+        occupies_slots: vec!["MelvorBase:Offhand".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:Armour".to_string(), 10.0)]),
+            power_ratings: BTreeMap::new(),
+            protection_ratings: BTreeMap::new(),
+        },
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: None,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterAttacked".to_string(),
+            data: json!({
+                "Conditions": [
+                    { "Type": "MelvorBase:CombatInArea", "Data": { "Areas": [], "AreaCategories": ["MelvorBase:DarkCat"], "IsOr": false } }
+                ]
+            }),
+        }],
+    });
+    catalog.items.insert(lantern.id.clone(), lantern);
+
+    // Shop purchase granting 100% Equipment::PreservationChance (L1)
+    catalog.shop_purchases.insert(
+        "MelvorBase:EquipPres100".to_string(),
+        ShopPurchase {
+            id: "MelvorBase:EquipPres100".to_string(),
+            display_name: "Equip Pres 100".to_string(),
+            icon: String::new(),
+            description: None,
+            subcategory: "Test".to_string(),
+            provides: ShopProvides {
+                bonuses: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![comp_mod(
+                        "MelvorBase:Equipment",
+                        "PreservationChance",
+                        1.0,
+                        json!({ "Component": { "Entity": "MelvorBase:Combat", "Component": "Equipment" } }),
+                    )],
+                    combat_effect: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            costs: CostBundle::default(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // Run 2 kills (1 full spawn phase between kill 1 & kill 2!) with 0-stock Lit Lantern vs preserved Lantern:
+    // (a) 0-stock Lit Lantern in Deplete mode must be deactivated immediately at startup (Armour == 0 -> Burn deals full 20 on tick 180!)
+    let prof_zero = combat_profile(20);
+    // owned_pool has 0 TestLitLantern!
+    let mut ld = SkillLoadout::default();
+    ld.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestSword".to_string(),
+    );
+    ld.equipment.insert(
+        "MelvorBase:Offhand".to_string(),
+        "MelvorBase:TestLitLantern".to_string(),
+    );
+    ld.attack_stance = Some("MelvorBase:Stab".to_string());
+    ld.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+    ld.extra_consumables.insert(
+        "MelvorBase:ExtraSlot1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:CnfFalsePot", DepletionMode::Infinite),
+    );
+    ld.extra_consumables.insert(
+        "MelvorBase:ExtraSlot2".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:ExtraTruePot", DepletionMode::Infinite),
+    );
+    let mut cfg = CombatSimConfig::default();
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng_a = Xoshiro256PlusPlus::seed_from_u64(9008);
+    let out_zero = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_zero,
+        &ld,
+        &CombatTarget::EnemyInArea {
+            area_id: "MelvorBase:DarkZone".to_string(),
+            enemy_id: "MelvorBase:SpawnDotMob".to_string(),
+        },
+        CombatStopCondition::Kills(2),
+        None,
+        &cfg,
+        &mut rng_a,
+    );
+    assert_eq!(out_zero.kills, 2);
+    // Kill 1: 1 direct dmg + spawn tick-180 Burn (20 dmg, 0 Armour since 0-stock Lantern depleted!).
+    // Kill 2: 1 direct dmg (no spawn wait after last kill!). Total = 22!
+    assert_eq!(
+        out_zero.total_damage_taken_by_player, 22,
+        "Spawn tick 180 Burn must fire for full 20 dmg when 0-stock Lit Lantern is depleted"
+    );
+    assert_eq!(
+        out_zero
+            .consumables_consumed
+            .get("MelvorBase:CnfFalsePot")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "CNF (true || false) && false must evaluate to false"
+    );
+    assert_eq!(
+        out_zero
+            .consumables_consumed
+            .get("MelvorBase:ExtraTruePot")
+            .copied(),
+        Some(2),
+        "extra_consumables item must fire its ConsumesOn trigger"
+    );
+    assert_eq!(
+        out_zero
+            .consumables_consumed
+            .get("MelvorBase:TestLitLantern")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "0-stock Lit Lantern must stay depleted"
+    );
+
+    // (b) Stock = 1 Lit Lantern + 100% Equipment::PreservationChance -> stays active, Armour 10 subtracts from spawn-phase Burn (20 - 10 = 10), and 0 Lantern charges consumed (L1)!
+    let mut prof_pres = combat_profile(20);
+    prof_pres
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:TestLitLantern", 1);
+    prof_pres
+        .shop_purchases
+        .insert("MelvorBase:EquipPres100".to_string(), 1);
+    let mut rng_b = Xoshiro256PlusPlus::seed_from_u64(9009);
+    let out_pres = simulate_combat_trial_with_config(
+        &catalog,
+        &prof_pres,
+        &ld,
+        &CombatTarget::EnemyInArea {
+            area_id: "MelvorBase:DarkZone".to_string(),
+            enemy_id: "MelvorBase:SpawnDotMob".to_string(),
+        },
+        CombatStopCondition::Kills(2),
+        None,
+        &cfg,
+        &mut rng_b,
+    );
+    // Kill 1: 1 dmg (min 1 after Armour 10) + spawn tick-180 Burn (20 - 10 Armour = 10!). Kill 2: 1 dmg. Total = 12!
+    assert_eq!(
+        out_pres.total_damage_taken_by_player, 12,
+        "Spawn-phase DoT must subtract live Player Armour (20 - 10 = 10)"
+    );
+    assert_eq!(
+        out_pres
+            .consumables_consumed
+            .get("MelvorBase:TestLitLantern")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "100% Equipment::PreservationChance must preserve Lit Lantern charges"
+    );
+}
+
+#[test]
+fn test_wave_b_slayer_mid_task_potion_depletion_unlock_blocks_and_telemetry() {
+    let mut catalog = base_combat_catalog();
+    catalog.attacks.insert(
+        "MelvorBase:SlayerZap".to_string(),
+        Attack {
+            id: "MelvorBase:SlayerZap".to_string(),
+            display_name: "Slayer Zap".to_string(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 500 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    let sword = catalog.items.get_mut("MelvorBase:TestSword").unwrap();
+    let eq = sword.capabilities.equipment.as_mut().unwrap();
+    eq.stats
+        .stats
+        .insert("MelvorBase:AttackInterval".to_string(), 1000.0);
+    eq.attacks = vec![AttackChance {
+        attack_id: "MelvorBase:SlayerZap".to_string(),
+        chance: 1.0,
+    }];
+
+    // Slayer potion granting +100% PercentSlayerCoins, consumes on CharacterTurnEnded when FightingSlayerTask!
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:SlayerPotSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:SlayerPotSlot".to_string(),
+            display_name: "Slayer Pot".to_string(),
+            skill_id: Some("MelvorBase:Combat".to_string()),
+            fits_type: "MelvorBase:SlayerPot".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    let mut sl_pot = simple_item("MelvorBase:DoubleSlayerCoinsPot", "Double Slayer Coins Pot");
+    sl_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:SlayerPotSlot".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:Slayer",
+                "PercentSlayerCoins",
+                1.0,
+                json!({ "Component": { "Entity": "MelvorBase:Slayer", "Component": "Action" } }),
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:CharacterTurnEnded".to_string(),
+            data: json!({
+                "Conditions": [
+                    { "Type": "MelvorBase:FightingSlayerTask", "Data": { "IsOr": false } }
+                ]
+            }),
+        }],
+    });
+    catalog.items.insert(sl_pot.id.clone(), sl_pot);
+
+    // 2 enemies in Master's area + 1 unrelated enemy in AnotherArea
+    let mk_enemy = |id: &str| Enemy {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 10)]), // 100 HP -> 100 base Slayer Coins/kill
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 50_000.0)]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        damage_type: Some("MelvorBase:Normal".to_string()),
+        element: Some("MelvorBase:Neutral".to_string()),
+        stances: vec![EnemyStanceWeight {
+            stance_id: "MelvorBase:Stab".to_string(),
+            weight: 1.0,
+        }],
+        drops: DropPool::default(),
+        attacks: Vec::new(),
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    catalog.enemies.insert(
+        "MelvorBase:SlMobA".to_string(),
+        mk_enemy("MelvorBase:SlMobA"),
+    );
+    catalog.enemies.insert(
+        "MelvorBase:SlMobB".to_string(),
+        mk_enemy("MelvorBase:SlMobB"),
+    );
+    catalog.enemies.insert(
+        "MelvorBase:ForeignMob".to_string(),
+        mk_enemy("MelvorBase:ForeignMob"),
+    );
+
+    catalog.combat_areas.insert(
+        "MelvorBase:SlayerZone".to_string(),
+        CombatArea {
+            id: "MelvorBase:SlayerZone".to_string(),
+            display_name: "Slayer Zone".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:NormalAreas".to_string(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec![
+                "MelvorBase:SlMobA".to_string(),
+                "MelvorBase:SlMobB".to_string(),
+            ],
+            passives: Vec::new(),
+            effect: None,
+            rewards: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.slayer_masters.insert(
+        "MelvorBase:GatedMaster".to_string(),
+        SlayerMaster {
+            id: "MelvorBase:GatedMaster".to_string(),
+            display_name: "Gated Master".to_string(),
+            icon: String::new(),
+            areas: vec!["MelvorBase:SlayerZone".to_string()],
+            unlock_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Slayer".to_string(),
+                    level: 20,
+                },
+            }],
+            base_task_length: 10, // min=5, max=10 kills/task
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 100,
+            },
+            block_slots: vec![SlayerBlockSlot {
+                id: "MelvorBase:Block1".to_string(),
+                unlock_requirements: Vec::new(),
+            }],
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".to_string(),
+                quantity: 100,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".to_string(),
+        },
+    );
+
+    let mut base_ld = SkillLoadout::default();
+    base_ld.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestSword".to_string(),
+    );
+    base_ld.attack_stance = Some("MelvorBase:Stab".to_string());
+    base_ld.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+    base_ld.potion = Some(ConsumableSlotConfig {
+        item_id: "MelvorBase:DoubleSlayerCoinsPot".to_string(),
+        depletion_mode: DepletionMode::Deplete,
+        quantity_override: Some(1), // 1 charge! Depletes on kill #1 of task!
+        enabled: true,
+    });
+
+    // (a) Unlock requirements enforced when !ignore_unlock_requirements (M5)
+    let mut low_prof = combat_profile(10); // Slayer Lv 10 < 20!
+    low_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), base_ld.clone());
+    let mut cfg = CombatSimConfig::default();
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng_locked = Xoshiro256PlusPlus::seed_from_u64(9010);
+    let out_locked = simulate_slayer_master_trial_with_config(
+        &catalog,
+        &low_prof,
+        "MelvorBase:GatedMaster",
+        SlayerStopCondition::Tasks(1),
+        None,
+        &cfg,
+        &mut rng_locked,
+    );
+    assert_eq!(out_locked.stop_reason, CombatStopReason::InvalidTarget);
+    assert_eq!(out_locked.tasks_completed, 0);
+
+    // (b) Filtered blocked_enemies + mid-task potion depletion recomputing kill_sl_stats (H10 & M5)!
+    let mut ok_prof = combat_profile(25);
+    ok_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), base_ld.clone());
+    let mut master_cfg = SlayerMasterConfig::default();
+    // ForeignMob is NOT in GatedMaster's areas -> must be filtered out BEFORE enforcing max_blocks=1,
+    // so SlMobB still fits in the 1 block slot and EVERY task assigns ONLY SlMobA!
+    master_cfg.blocked_enemies = BTreeSet::from([
+        "MelvorBase:ForeignMob".to_string(),
+        "MelvorBase:SlMobB".to_string(),
+    ]);
+    ok_prof.slayer_preferences = SlayerPreferences {
+        masters: BTreeMap::from([("MelvorBase:GatedMaster".to_string(), master_cfg)]),
+        ..Default::default()
+    };
+    let mut rng_ok = Xoshiro256PlusPlus::seed_from_u64(9011);
+    let out_ok = simulate_slayer_master_trial_with_config(
+        &catalog,
+        &ok_prof,
+        "MelvorBase:GatedMaster",
+        SlayerStopCondition::Tasks(1),
+        None,
+        &cfg,
+        &mut rng_ok,
+    );
+    assert_eq!(out_ok.tasks_completed, 1);
+    assert_eq!(
+        out_ok.blocked_enemies_effective,
+        BTreeSet::from(["MelvorBase:SlMobB".to_string()]),
+        "ForeignMob outside master's areas must be filtered out before enforcing max_blocks"
+    );
+    assert_eq!(
+        out_ok.per_enemy.keys().collect::<Vec<_>>(),
+        vec!["MelvorBase:SlMobA"]
+    );
+    assert_eq!(
+        out_ok
+            .consumables_consumed
+            .get("MelvorBase:DoubleSlayerCoinsPot")
+            .copied(),
+        Some(1)
+    );
+    // Kill #1 (with potion) awards 2x coins (200); remaining (total_kills - 1) kills award 1x coins (100)!
+    // NOTE: base coins per kill = enemy max HP (100) * 1.0 = 100.
+    // Wait: check if potion depletes BEFORE or ON kill 1's CharacterTurnEnded:
+    // On kill 1, CharacterTurnEnded depletes the potion -> on kill 1, kill_sl_stats is computed BEFORE kill 1,
+    // or after? Either way, coins MUST be strictly less than 200 * total_kills (proving stale double coins did NOT persist for the whole task)!
+    assert!(out_ok.total_kills >= 5);
+    assert!(
+        out_ok.slayer_coins_gross < 200 * out_ok.total_kills,
+        "Mid-task potion depletion must recompute kill_sl_stats (got {} coins for {} kills)",
+        out_ok.slayer_coins_gross,
+        out_ok.total_kills
+    );
+
+    // (c) Slayer Wave C telemetry: food_consumed_by_item, ammo_consumed_by_item, food_exhaustion_deaths!
+    let mut arrow = simple_item("MelvorBase:SlayerArrow", "Slayer Arrow");
+    arrow.capabilities.equipment = Some(EquipmentCapability {
+        equipment_type: "MelvorBase:Ammo".to_string(),
+        occupies_slots: vec!["MelvorBase:Ammo".to_string()],
+        requirements: Vec::new(),
+        stats: CombatStatsBlock::default(),
+        bonuses: None,
+        can_equip_quantity: true,
+        attacks: Vec::new(),
+        ammo_type: Some("MelvorBase:Arrows".to_string()),
+        consumes_on: Vec::new(),
+    });
+    catalog.items.insert(arrow.id.clone(), arrow);
+    catalog
+        .items
+        .get_mut("MelvorBase:TestBow")
+        .unwrap()
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .attacks = vec![AttackChance {
+        attack_id: "MelvorBase:SlayerZap".to_string(),
+        chance: 1.0,
+    }];
+    let mut bow_ld = SkillLoadout::default();
+    bow_ld.equipment.insert(
+        "MelvorBase:Weapon".to_string(),
+        "MelvorBase:TestBow".to_string(),
+    );
+    bow_ld.ammo = Some(ConsumableSlotConfig::new(
+        "MelvorBase:SlayerArrow",
+        DepletionMode::Infinite,
+    ));
+    bow_ld.attack_stance = Some("MelvorBase:Accurate".to_string());
+    bow_ld.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFood",
+        DepletionMode::Infinite,
+    ));
+    ok_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), bow_ld);
+    let mut rng_tel = Xoshiro256PlusPlus::seed_from_u64(9012);
+    let out_tel = simulate_slayer_master_trial_with_config(
+        &catalog,
+        &ok_prof,
+        "MelvorBase:GatedMaster",
+        SlayerStopCondition::Tasks(1),
+        None,
+        &cfg,
+        &mut rng_tel,
+    );
+    assert_eq!(out_tel.food_exhaustion_deaths, 0);
+    assert_eq!(
+        out_tel
+            .ammo_consumed_by_item
+            .get("MelvorBase:SlayerArrow")
+            .copied(),
+        Some(out_tel.total_kills),
+        "SlayerTaskOutcome::ammo_consumed_by_item must track per-item ammo consumed"
     );
 }

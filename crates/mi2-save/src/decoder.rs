@@ -123,8 +123,12 @@ pub struct DecodedSlayerMaster {
 pub struct DecodedFarmingPlot {
     pub unlocked: bool,
     pub recipe_id: Option<String>,
+    pub is_growing: bool,
+    pub is_watered: bool,
     pub providing_bonuses: bool,
     pub compost_item_id: Option<String>,
+    pub selected_recipe_id: Option<String>,
+    pub selected_compost_item_id: Option<String>,
     pub auto_plant: bool,
     pub auto_harvest: bool,
     pub auto_compost: bool,
@@ -149,6 +153,7 @@ pub struct DecodedRanchingLand {
 #[derive(Debug, Clone, Default)]
 pub struct DecodedMasteryTask {
     pub has_active_goal: bool,
+    pub goal_id: Option<String>,
     pub goal_progress: f64,
     pub goal_complete: bool,
     pub trigger_goal_met: bool,
@@ -176,10 +181,13 @@ pub struct DecodedSave {
     pub selected_prayers: BTreeMap<String, String>,
     /// WeaponType ID -> selected AttackStance ID (from `Combat::Player`).
     pub selected_stances: BTreeMap<String, String>,
+    pub has_combat_player: bool,
     pub selected_magic_spell: Option<String>,
     pub selected_magic_imbuement: Option<String>,
     pub selected_fishing_bait: Option<String>,
     pub hunting_journal: BTreeMap<String, DecodedHuntingJournalEntry>,
+    pub hunting_unique_rare_species_found: u32,
+    pub hunting_unique_collectables_found: u32,
     pub hunting_selected_animal: Option<String>,
     pub hunting_animal_configs: BTreeMap<String, DecodedHuntingAnimalConfig>,
     pub agility_technique_xp: BTreeMap<String, f64>,
@@ -208,6 +216,8 @@ pub struct DecodedSave {
     pub hunting_animal_statistics: HashMap<String, HashMap<String, f64>>,
     pub hunting_species_statistics: HashMap<String, HashMap<String, f64>>,
     pub farming_recipe_statistics: HashMap<String, HashMap<String, f64>>,
+    pub ranching_animal_statistics: HashMap<String, HashMap<String, f64>>,
+    pub simple_statistics: HashMap<String, f64>,
     pub warnings: Vec<String>,
 }
 
@@ -578,10 +588,13 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         selected_food: BTreeMap::new(),
         selected_prayers: BTreeMap::new(),
         selected_stances: BTreeMap::new(),
+        has_combat_player: false,
         selected_magic_spell: None,
         selected_magic_imbuement: None,
         selected_fishing_bait: None,
         hunting_journal: BTreeMap::new(),
+        hunting_unique_rare_species_found: 0,
+        hunting_unique_collectables_found: 0,
         hunting_selected_animal: None,
         hunting_animal_configs: BTreeMap::new(),
         agility_technique_xp: BTreeMap::new(),
@@ -607,6 +620,8 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         hunting_animal_statistics: HashMap::new(),
         hunting_species_statistics: HashMap::new(),
         farming_recipe_statistics: HashMap::new(),
+        ranching_animal_statistics: HashMap::new(),
+        simple_statistics: HashMap::new(),
         warnings: Vec::new(),
     };
 
@@ -946,6 +961,7 @@ fn decode_combat_player(
     }
 
     // PlayerComponent selected stances per WeaponType
+    out.has_combat_player = true;
     let stance_count = cursor.read_count("Player.SelectedStancesCount")?;
     for _ in 0..stance_count {
         let weapon_type = cursor.read_string("Player.SelectedStance.WeaponType")?;
@@ -986,6 +1002,12 @@ fn decode_hunting_journal(
             out.hunting_journal
                 .insert(animal_id, DecodedHuntingJournalEntry { discovered, xp });
         }
+    }
+    if cursor.remaining() >= 8 {
+        let unique_rare = cursor.read_i32("HuntingJournal.UniqueRareSpeciesFound")?;
+        let unique_collectables = cursor.read_i32("HuntingJournal.UniqueCollectablesFound")?;
+        out.hunting_unique_rare_species_found = unique_rare.max(0) as u32;
+        out.hunting_unique_collectables_found = unique_collectables.max(0) as u32;
     }
     Ok(())
 }
@@ -1241,7 +1263,7 @@ fn decode_farming_passive(
     for _ in 0..plot_count {
         let plot_id = cursor.read_string("FarmingPassive.PlotId")?;
         let mut p_cursor = cursor.read_region("ActiveFarmingPlot")?;
-        let _is_watered = p_cursor.read_bool("ActiveFarmingPlot.IsWatered")?;
+        let is_watered = p_cursor.read_bool("ActiveFarmingPlot.IsWatered")?;
         let auto_plant = p_cursor.read_bool("ActiveFarmingPlot.AutoPlant")?;
         let auto_harvest = p_cursor.read_bool("ActiveFarmingPlot.AutoHarvest")?;
         let auto_compost = p_cursor.read_bool("ActiveFarmingPlot.AutoCompost")?;
@@ -1265,6 +1287,7 @@ fn decode_farming_passive(
         // FarmingPlotState: 0=Locked, 1=Empty, 2=Growing, 3=Grown, 4=Regrowing, 5=ProvidingBonus
         let state_kind = p_cursor.read_i32("ActiveFarmingPlot.StateKind")?;
         let unlocked = state_kind != 0;
+        let is_growing = state_kind == 2;
         let (planted_recipe, providing_bonuses) = match state_kind {
             0 | 1 => (None, false),
             2 => {
@@ -1299,9 +1322,13 @@ fn decode_farming_passive(
                 plot_id,
                 DecodedFarmingPlot {
                     unlocked: true,
-                    recipe_id: planted_recipe.or(selected_recipe),
+                    recipe_id: planted_recipe,
+                    is_growing,
+                    is_watered,
                     providing_bonuses,
-                    compost_item_id: current_compost.or(selected_compost),
+                    compost_item_id: current_compost,
+                    selected_recipe_id: selected_recipe,
+                    selected_compost_item_id: selected_compost,
                     auto_plant,
                     auto_harvest,
                     auto_compost,
@@ -1434,10 +1461,11 @@ fn decode_mastery_guild(
         }
         let mut t_cursor = cursor.read_region("ActiveMasteryGuildTask")?;
         let has_active_goal = t_cursor.read_bool("ActiveMasteryGuildTask.HasActiveGoal")?;
+        let mut goal_id = None;
         let mut goal_progress = 0.0;
         let mut goal_complete = true;
         if has_active_goal {
-            let _goal_id = t_cursor.read_string("ActiveMasteryGuildTask.GoalId")?;
+            goal_id = Some(t_cursor.read_string("ActiveMasteryGuildTask.GoalId")?);
             let mut g_cursor = t_cursor.read_region("ActiveMasteryGuildTask.ActiveGoal")?;
             goal_progress = g_cursor.read_f64("ActiveGoal.Progress")?;
             goal_complete = g_cursor.read_bool("ActiveGoal.IsComplete")?;
@@ -1448,6 +1476,7 @@ fn decode_mastery_guild(
             task_id,
             DecodedMasteryTask {
                 has_active_goal,
+                goal_id,
                 goal_progress: if goal_progress.is_finite() {
                     goal_progress
                 } else {
@@ -1502,8 +1531,14 @@ fn decode_statistics(
     // Base StatisticsComponent: SimpleStatistics, ItemStatistics, CurrencyStatistics
     let simple_count = cursor.read_count("Statistics.SimpleCount")?;
     for _ in 0..simple_count {
-        let _stat_id = cursor.read_string("Statistics.SimpleId")?;
-        cursor.skip_region("Statistics.SimpleValue")?;
+        let stat_id = cursor.read_string("Statistics.SimpleId")?;
+        let mut val_cursor = cursor.read_region("Statistics.SimpleValue")?;
+        if val_cursor.remaining() >= 8 {
+            let val = val_cursor.read_f64("Statistics.SimpleValue.F64")?;
+            if val.is_finite() {
+                out.simple_statistics.insert(stat_id, val);
+            }
+        }
     }
     read_dictionary_stat_list(
         cursor,
@@ -1581,6 +1616,15 @@ fn decode_statistics(
                     cursor,
                     Some(&mut out.farming_recipe_statistics),
                     "FarmingStats.Recipe",
+                )?;
+            }
+        }
+        "MelvorBase:Ranching" => {
+            if cursor.version >= save_version::ALPHA_0_7_0 {
+                read_dictionary_stat_list(
+                    cursor,
+                    Some(&mut out.ranching_animal_statistics),
+                    "RanchingStats.Animal",
                 )?;
             }
         }

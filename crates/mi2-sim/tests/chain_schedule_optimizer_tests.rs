@@ -399,6 +399,10 @@ fn build_supply_chain_catalog() -> GameCatalog {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -471,6 +475,7 @@ fn build_supply_chain_catalog() -> GameCatalog {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -508,6 +513,7 @@ fn build_supply_chain_catalog() -> GameCatalog {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -539,6 +545,7 @@ fn build_supply_chain_catalog() -> GameCatalog {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -815,6 +822,7 @@ fn test_cycle_detection_and_self_sustain_breaker() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.artisan_recipes.insert(
@@ -844,6 +852,7 @@ fn test_cycle_detection_and_self_sustain_breaker() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.shop_purchases.insert(
@@ -901,6 +910,7 @@ fn test_cycle_detection_and_self_sustain_breaker() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.artisan_recipes.insert(
@@ -930,6 +940,7 @@ fn test_cycle_detection_and_self_sustain_breaker() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -1094,6 +1105,7 @@ fn test_shared_stock_upstream_order_and_no_double_counting() {
     shrimp.capabilities.food = Some(FoodCapability {
         base_healing: 50,
         bonuses: None,
+        bonuses_component: None,
     });
     cat.items.insert(shrimp.id.clone(), shrimp);
 
@@ -1194,6 +1206,7 @@ fn test_shared_stock_upstream_order_and_no_double_counting() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -1459,6 +1472,7 @@ fn test_side_drop_crediting_reduces_upstream_farming() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -1872,6 +1886,7 @@ fn test_auto_expand_preferred_source_and_optimization() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -2290,6 +2305,7 @@ fn build_combat_auto_equip_catalog() -> GameCatalog {
                     combat_effect: Vec::new(),
                 },
             }],
+            applies_to: Vec::new(),
         },
     );
 
@@ -2298,6 +2314,7 @@ fn build_combat_auto_equip_catalog() -> GameCatalog {
     basic_food.capabilities.food = Some(FoodCapability {
         base_healing: 60,
         bonuses: None,
+        bonuses_component: None,
     });
     cat.items.insert(basic_food.id.clone(), basic_food);
 
@@ -2314,6 +2331,7 @@ fn build_combat_auto_equip_catalog() -> GameCatalog {
             )],
             combat_effect: Vec::new(),
         }),
+        bonuses_component: None,
     });
     cat.items.insert(super_food.id.clone(), super_food);
 
@@ -3167,6 +3185,7 @@ fn test_review2_manual_farming_ranking_uses_wall_clock_hours() {
             auto_harvest: false,
             auto_compost: false,
             auto_water: false,
+            ..FarmingPlotAssignment::default()
         },
     );
     profile.afk_schedule = AfkSchedule::SingleWindow {
@@ -3345,6 +3364,10 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
             bonuses_when_grown: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -3372,6 +3395,7 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     cat.ranching_animal_variants.insert(
@@ -3418,6 +3442,7 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
             pack_satisfaction_bonuses: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -3453,6 +3478,7 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
                 }],
                 requirements: Vec::new(),
                 display_requirements: Vec::new(),
+                goal_categories: Vec::new(),
             },
         );
     }
@@ -3493,6 +3519,7 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.acquisition_index = AcquisitionIndex::build(&cat);
@@ -3520,6 +3547,7 @@ fn test_review3_multi_passive_batch_exact_xp_byproducts_surplus_and_orders() {
                 auto_harvest: true,
                 auto_compost: false,
                 auto_water: false,
+                ..FarmingPlotAssignment::default()
             },
         );
     }
@@ -3677,6 +3705,7 @@ fn test_review4_no_food_double_counting_in_chain_and_auto_equip() {
     bread.capabilities.food = Some(FoodCapability {
         base_healing: 25,
         bonuses: None,
+        bonuses_component: None,
     });
     cat.items.insert(bread.id.clone(), bread);
     cat.items.insert(
@@ -3931,6 +3960,10 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     // FarmHerb: 1h growth, 1 herb, 0 seeds/disease
@@ -3968,6 +4001,7 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
             upgrades_to: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     cat.ranching_animal_variants.insert(
@@ -4019,6 +4053,7 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
             pack_satisfaction_bonuses: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -4060,6 +4095,7 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.acquisition_index = AcquisitionIndex::build(&cat);
@@ -4080,6 +4116,7 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
             auto_harvest: true,
             auto_compost: false,
             auto_water: false,
+            ..FarmingPlotAssignment::default()
         },
     );
     // Land1 enclosure currently holding GoldenSheep!
@@ -4255,6 +4292,7 @@ fn test_review6_shared_stock_pre_exec_keeps_self_sustain_and_respects_yield() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     // Upstream 2: SelfBuffPot gathered deterministically via Mining (1s)
@@ -4341,6 +4379,7 @@ fn test_review6_shared_stock_pre_exec_keeps_self_sustain_and_respects_yield() {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     cat.acquisition_index = AcquisitionIndex::build(&cat);
@@ -4427,6 +4466,7 @@ fn test_review7_afk_schedule_combat_consumables_mining_food_and_optional_potion_
     bread.capabilities.food = Some(FoodCapability {
         base_healing: 25,
         bonuses: None,
+        bonuses_component: None,
     });
     cat.items.insert(bread.id.clone(), bread);
 
@@ -5536,6 +5576,7 @@ fn test_final_review_auto_equip_utility_slots_fits_type_no_duplication_and_potio
                     combat_effect: Vec::new(),
                 },
             }],
+            applies_to: Vec::new(),
         },
     );
 

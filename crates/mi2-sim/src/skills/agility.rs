@@ -485,7 +485,10 @@ pub(crate) fn simulate_agility(
             need_start_course = false;
         }
 
-        // Bypass shortcutted obstacles immediately (`StartNextObstacle` -> `OnObstacleCompleted` in DLL)
+        // Bypass shortcutted obstacles immediately (`StartNextObstacle` -> `OnObstacleCompleted(skipped: false)` in DLL):
+        // when a shortcutted obstacle completes and advances to a non-shortcutted obstacle, roll
+        // `SkipObstacleChance` on that next obstacle (completing it with `skipped: true`, no chained skip roll),
+        // then continue looping in case subsequent obstacles are also shortcutted.
         let mut completed_via_shortcut = false;
         while obs_idx < cache.obstacles.len() && cache.obstacles[obs_idx].shortcut_created {
             if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
@@ -503,6 +506,33 @@ pub(crate) fn simulate_agility(
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
                 obs_idx += 1;
+                if obs_idx < cache.obstacles.len() && !cache.obstacles[obs_idx].shortcut_created {
+                    let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
+                    if roll_chance(rng, skip_chance) {
+                        // Recursive `OnObstacleCompleted(skipped: true)` — no chained skip roll
+                        if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
+                            && r_idx == obs_idx
+                        {
+                            let mut final_qty = qty;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                final_qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            rt.record_byproduct(item_id, final_qty, rng);
+                            current_obstacle_reward = None;
+                        }
+                        if obs_idx + 1 < cache.obstacles.len() {
+                            let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                            emit_agility_obstacle_attempted(
+                                &mut rt, course, path, &skip_oid, true, rng,
+                            );
+                            obs_idx += 1;
+                        } else {
+                            completed_via_shortcut = true;
+                            break;
+                        }
+                    }
+                }
             } else {
                 completed_via_shortcut = true;
                 break;
@@ -561,28 +591,30 @@ pub(crate) fn simulate_agility(
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
                 obs_idx += 1;
-                let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
-                if roll_chance(rng, skip_chance) {
-                    // Recursive `OnObstacleCompleted(skipped: true)`
-                    if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
-                        && r_idx == obs_idx
-                    {
-                        let mut final_qty = qty;
-                        if roll_chance(rng, cache.doubling_chance) {
-                            final_qty *= 2;
-                            rt.doubling_procs += 1;
+                if !cache.obstacles[obs_idx].shortcut_created {
+                    let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
+                    if roll_chance(rng, skip_chance) {
+                        // Recursive `OnObstacleCompleted(skipped: true)`
+                        if let Some((r_idx, ref item_id, qty)) = current_obstacle_reward
+                            && r_idx == obs_idx
+                        {
+                            let mut final_qty = qty;
+                            if roll_chance(rng, cache.doubling_chance) {
+                                final_qty *= 2;
+                                rt.doubling_procs += 1;
+                            }
+                            rt.record_byproduct(item_id, final_qty, rng);
+                            current_obstacle_reward = None;
                         }
-                        rt.record_byproduct(item_id, final_qty, rng);
-                        current_obstacle_reward = None;
-                    }
-                    if obs_idx + 1 < cache.obstacles.len() {
-                        let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
-                        emit_agility_obstacle_attempted(
-                            &mut rt, course, path, &skip_oid, true, rng,
-                        );
-                        obs_idx += 1;
-                    } else {
-                        obs_idx = cache.obstacles.len();
+                        if obs_idx + 1 < cache.obstacles.len() {
+                            let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                            emit_agility_obstacle_attempted(
+                                &mut rt, course, path, &skip_oid, true, rng,
+                            );
+                            obs_idx += 1;
+                        } else {
+                            obs_idx = cache.obstacles.len();
+                        }
                     }
                 }
             } else {
@@ -610,17 +642,22 @@ pub(crate) fn simulate_agility(
             if obs_c.keep_reward_on_fail <= 0.0 {
                 current_obstacle_reward = None;
             }
+            let mut died_and_stop = false;
             if !roll_chance(rng, obs_c.avoid_damage_chance) {
                 let dmg = next_inclusive_i64(rng, 1, obs_c.max_damage) as f64;
                 let died = rt.apply_player_damage(dmg, &obs_c.stats, rng);
                 if died && cfg.stop_on_death {
                     rt.stop_reason = Some(StopReason::PlayerDied);
-                    break;
+                    died_and_stop = true;
                 }
             }
-            let repeat_failed = roll_chance(rng, obs_c.repeat_failed_chance);
+            let repeat_failed = !died_and_stop && roll_chance(rng, obs_c.repeat_failed_chance);
             let fail_oid = obs_c.obstacle_id.clone();
             emit_agility_obstacle_attempted(&mut rt, course, path, &fail_oid, false, rng);
+
+            if died_and_stop {
+                break;
+            }
 
             if !repeat_failed {
                 need_start_course = true;

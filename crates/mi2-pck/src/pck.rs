@@ -13,10 +13,12 @@ use crate::PckError;
 const PCK_MAGIC: &[u8; 4] = b"GDPC";
 const SUPPORTED_PCK_FORMAT: u32 = 4;
 const PACK_DIR_ENCRYPTED: u32 = 1 << 0;
-const PACK_REL_FILEBASE: u32 = 1 << 1;
 const ENTRY_FLAG_ENCRYPTED: u32 = 1 << 0;
+const ENTRY_FLAG_REMOVED: u32 = 1 << 1;
 const MAX_PATH_BYTES: usize = 64 * 1024;
 const MAX_ENTRY_COUNT: u32 = 2_000_000;
+const INITIAL_CAPACITY_CAP: usize = 65_536;
+const MIN_DIR_ENTRY_BYTES: u64 = 41; // 4-byte path_len + >=1-byte path + 36-byte metadata
 
 pub const MELVOR_BASE_ENTRY_PATH: &str = "Data/Packages/MelvorBase.json";
 pub const EN_GB_PO_ENTRY_PATH: &str = "Locale/en_GB.po";
@@ -99,11 +101,17 @@ impl PckArchive {
         let file_base = read_u64_le(&hdr, 24);
         let dir_base = read_u64_le(&hdr, 32);
 
-        let rel_filebase = (flags & PACK_REL_FILEBASE) != 0;
+        // Godot 4 PCK format v4 unconditionally computes `file_base` relative to `pck_start`.
+        let base = pck_start
+            .checked_add(file_base)
+            .ok_or_else(|| PckError::CorruptArchive("file_base overflow".into()))?;
         let dir_offset = pck_start
             .checked_add(dir_base)
             .ok_or_else(|| PckError::CorruptArchive("directory offset overflow".into()))?;
-        if dir_offset >= file_len {
+        let dir_entries_start = dir_offset
+            .checked_add(4)
+            .ok_or_else(|| PckError::CorruptArchive("directory header offset overflow".into()))?;
+        if dir_entries_start > file_len {
             return Err(PckError::CorruptArchive(format!(
                 "directory offset {dir_offset} exceeds file length {file_len}"
             )));
@@ -120,9 +128,21 @@ impl PckArchive {
                 "unreasonable entry count: {entry_count}"
             )));
         }
+        let remaining_bytes = file_len - dir_entries_start;
+        let min_dir_bytes = u64::from(entry_count)
+            .checked_mul(MIN_DIR_ENTRY_BYTES)
+            .ok_or_else(|| {
+                PckError::CorruptArchive(format!("entry count {entry_count} overflows byte check"))
+            })?;
+        if min_dir_bytes > remaining_bytes {
+            return Err(PckError::CorruptArchive(format!(
+                "entry count {entry_count} requires at least {min_dir_bytes} bytes, only {remaining_bytes} remaining"
+            )));
+        }
 
-        let mut entries = Vec::with_capacity(entry_count as usize);
-        let mut index = HashMap::with_capacity(entry_count as usize);
+        let initial_cap = (entry_count as usize).min(INITIAL_CAPACITY_CAP);
+        let mut entries: Vec<PckEntry> = Vec::with_capacity(initial_cap);
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(initial_cap);
 
         for i in 0..entry_count {
             let mut plen_buf = [0u8; 4];
@@ -155,13 +175,16 @@ impl PckArchive {
             md5.copy_from_slice(&meta[16..32]);
             let entry_flags = read_u32_le(&meta, 32);
 
-            let base = if rel_filebase {
-                pck_start
-                    .checked_add(file_base)
-                    .ok_or_else(|| PckError::CorruptArchive("file_base overflow".into()))?
-            } else {
-                file_base
-            };
+            if (entry_flags & ENTRY_FLAG_REMOVED) != 0 {
+                if let Some(old_idx) = index.remove(&normalized_path) {
+                    entries.swap_remove(old_idx);
+                    if let Some(moved) = entries.get(old_idx) {
+                        index.insert(moved.path.clone(), old_idx);
+                    }
+                }
+                continue;
+            }
+
             let abs_offset = base
                 .checked_add(rel_offset)
                 .ok_or_else(|| PckError::CorruptArchive("entry offset overflow".into()))?;
@@ -174,15 +197,20 @@ impl PckArchive {
                 )));
             }
 
-            let idx = entries.len();
-            index.insert(normalized_path.clone(), idx);
-            entries.push(PckEntry {
-                path: normalized_path,
+            let new_entry = PckEntry {
+                path: normalized_path.clone(),
                 offset: abs_offset,
                 size,
                 md5,
                 flags: entry_flags,
-            });
+            };
+            if let Some(&old_idx) = index.get(&normalized_path) {
+                entries[old_idx] = new_entry;
+            } else {
+                let idx = entries.len();
+                index.insert(normalized_path, idx);
+                entries.push(new_entry);
+            }
         }
 
         drop(reader);

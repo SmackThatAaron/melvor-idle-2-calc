@@ -182,6 +182,10 @@ fn execute_astrology_event(
     }
 
     if let Some(ev) = rt.catalog.astrology_bonuses_events.get(event_id) {
+        // Match `AstrologyBonusesEvent.CanOccur`: only one `ActiveBonuses` slot exists.
+        if rt.astrology_bonus_slot_occupied {
+            return;
+        }
         if !rt.cfg.ignore_unlock_requirements
             && !ev.requirements.is_empty()
             && !evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
@@ -189,6 +193,7 @@ fn execute_astrology_event(
         {
             return;
         }
+        rt.astrology_bonus_slot_occupied = true;
         *rt.astrology_events_triggered
             .entry(ev.id.clone())
             .or_default() += 1;
@@ -218,9 +223,7 @@ fn execute_astrology_event(
         {
             return;
         }
-        *rt.astrology_events_triggered
-            .entry(ev.id.clone())
-            .or_default() += 1;
+        // `AstrologyTableEvent.IsMeta == true`: only the resolved non-meta child event is counted.
         let child_id = roll_weighted(rng, &ev.events, |e| e.weight).map(|e| e.event_id.clone());
         if let Some(cid) = child_id {
             execute_astrology_event(rt, constellation, cache, &cid, rng, depth + 1);
@@ -339,8 +342,13 @@ pub(crate) fn simulate_astrology(
         // 2. Award Astrology XP (fires `MelvorBase:GainExperience`)
         rt.add_skill_xp("MelvorBase:Astrology", cache.xp_per_study, rng);
 
-        // 3. Independently roll all GlobalEvents ∪ constellation.Events
+        // 3. Independently roll all GlobalEvents ∪ constellation.Events (respecting `CanOccur`)
         for ev in &cache.events {
+            if rt.astrology_bonus_slot_occupied
+                && catalog.astrology_bonuses_events.contains_key(&ev.event_id)
+            {
+                continue;
+            }
             if roll_chance(rng, ev.chance) {
                 execute_astrology_event(&mut rt, constellation, &cache, &ev.event_id, rng, 0);
             }

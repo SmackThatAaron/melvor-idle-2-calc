@@ -5,6 +5,7 @@ use mi2_data::profile::{
     ActiveAstrologyBonusEvent, AgilityTechniqueProgress, AstrologyConstellationState,
     ConsumableSlotConfig, DepletionMode, HuntingAnimalProgress, PlayerProfile, SkillLoadout,
 };
+use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     AgilityCourse, AgilityCoursePath, AgilityObstacle, AgilityTechnique, ArtisanRecipe,
     AstrologyBonusesEvent, AstrologyConstellation, AstrologyItemEvent, AstrologyObservationEvent,
@@ -97,6 +98,7 @@ fn food_item(id: &str, name: &str, healing: i64) -> Item {
     item.capabilities.food = Some(FoodCapability {
         base_healing: healing,
         bonuses: None,
+        bonuses_component: None,
     });
     item
 }
@@ -468,6 +470,7 @@ fn test_gathering_woodcutting_mining_fishing_mechanics() {
             icon: String::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            priority_requirements: Vec::new(),
         },
     );
     catalog.fishing_recipes.insert(
@@ -641,6 +644,7 @@ fn test_artisan_cooking_herblore_firemaking_steps_and_preservation() {
             ],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
     catalog.sacrificial_anvil_reward_modes.insert(
@@ -2010,6 +2014,7 @@ fn test_astrology_knowledge_and_events() {
             requirements: Vec::new(),
             secondary_requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -2076,10 +2081,10 @@ fn test_astrology_knowledge_and_events() {
         .collect();
     assert_eq!(major_milestones, vec![1, 2]);
 
-    // Observation, Table, Item, and Bonus events all triggered
+    // Observation, Item (resolved via CosmicTable), and Bonus events triggered;
+    // meta `AstrologyTableEvent` (`IsMeta = true`) must NOT be double-counted!
     for ev_id in [
         "MelvorBase:MeteorShower",
-        "MelvorBase:CosmicTable",
         "MelvorBase:StardustDrop",
         "MelvorBase:GoldenDrop",
         "MelvorBase:StarAlignment",
@@ -2093,6 +2098,14 @@ fn test_astrology_knowledge_and_events() {
             "Expected Astrology event `{ev_id}` to trigger"
         );
     }
+    assert_eq!(
+        out.astrology_events_triggered
+            .get("MelvorBase:CosmicTable")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "Meta AstrologyTableEvent (`IsMeta = true`) must NOT be counted in astrology_events_triggered"
+    );
     assert!(
         out.byproducts_produced
             .get("MelvorBase:Stardust")
@@ -3019,6 +3032,7 @@ fn test_astrology_bonus_event_activation_charges_and_child_doubling() {
             requirements: Vec::new(),
             secondary_requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -3026,9 +3040,11 @@ fn test_astrology_bonus_event_activation_charges_and_child_doubling() {
         constellation_id: "MelvorBase:Lyra".to_string(),
     };
 
-    // Case 1: No pre-activated bonus event -> rolled AuroraLike has computed charges = 13,
-    // does NOT auto-activate (knowledge = exact 10 * 20 = 200), and ChildDust is NEVER doubled
-    // by ParentTable's ItemDoublingChance (10 * 2 = 20 GoldenStardust, 0 doubling_procs).
+    // Case 1: No pre-activated bonus event -> rolled AuroraLike once on action 1 (`CanOccur`
+    // returns false for actions 2..10 while the single ActiveBonuses slot is occupied!), has
+    // computed charges = 13, does NOT auto-activate (knowledge = exact 10 * 20 = 200), and
+    // ChildDust is NEVER doubled by ParentTable's ItemDoublingChance (10 * 2 = 20 GoldenStardust,
+    // 0 doubling_procs).
     let mut profile = PlayerProfile::default();
     profile
         .shop_purchases
@@ -3044,12 +3060,31 @@ fn test_astrology_bonus_event_activation_charges_and_child_doubling() {
     );
     assert_eq!(out.actions_completed, 10);
     assert!((out.astrology_knowledge_gained["MelvorBase:Lyra"] - 200.0).abs() < 1e-6);
-    assert_eq!(out.astrology_bonus_events_rolled.len(), 10);
+    assert_eq!(
+        out.astrology_bonus_events_rolled.len(),
+        1,
+        "AstrologyBonusesEvent.CanOccur must block rolling again while ActiveBonuses slot is occupied"
+    );
     assert!(
         out.astrology_bonus_events_rolled
             .iter()
             .all(|e| e.event_id == "MelvorBase:AuroraLike" && e.charges == 13),
         "BonusesEventStats.Charges must be max(trunc(5 * (1+1.0) + 3), 1) = 13"
+    );
+    assert_eq!(
+        out.astrology_events_triggered
+            .get("MelvorBase:ParentTable")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "Meta ParentTable must NOT increment astrology_events_triggered"
+    );
+    assert_eq!(
+        out.astrology_events_triggered
+            .get("MelvorBase:ChildDust")
+            .copied()
+            .unwrap_or(0),
+        10
     );
     assert!(out.final_active_astrology_bonus_event.is_none());
     assert_eq!(out.byproducts_produced["MelvorBase:GoldenStardust"], 20);
@@ -4083,5 +4118,1086 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     assert_eq!(
         herb_sub_out.consumables_consumed["MelvorBase:NonSubOnlyToken"], 10,
         "IsSubAction: false must fire only on Bottling (10 times)"
+    );
+}
+
+fn wave_b_shop(id: &str, mods: Vec<ComponentModifier>) -> ShopPurchase {
+    ShopPurchase {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        description: None,
+        subcategory: "Test".to_string(),
+        provides: ShopProvides {
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: mods,
+                combat_effect: Vec::new(),
+            }),
+            ..Default::default()
+        },
+        costs: CostBundle::default(),
+        allow_bulk_purchase: false,
+        default_buy_limit: 1,
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    }
+}
+
+#[test]
+fn test_wave_b_fishing_priority_requirements_gating() {
+    let mut catalog = GameCatalog::default();
+    for id in ["MelvorBase:CommonFish", "MelvorBase:RareFish"] {
+        catalog.items.insert(id.to_string(), make_item(id, id, 10));
+    }
+    catalog.fishing_locations.insert(
+        "MelvorBase:GatedBay".to_string(),
+        FishingLocation {
+            id: "MelvorBase:GatedBay".to_string(),
+            display_name: "Gated Bay".to_string(),
+            icon: String::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            priority_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Fishing".to_string(),
+                    level: 2,
+                },
+            }],
+        },
+    );
+    catalog.fishing_recipes.insert(
+        "MelvorBase:GatedSpot".to_string(),
+        FishingRecipe {
+            id: "MelvorBase:GatedSpot".to_string(),
+            display_name: "Gated Spot".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:GatedBay".to_string(),
+            subcategory: None,
+            base_experience: 100.0, // reaches Fishing Lv 2 on action 1!
+            base_min_interval: 1000.0,
+            base_max_interval: 1000.0,
+            fish_chance: 1.0,
+            junk_item: None,
+            random_products: vec![
+                WeightedItemDrop {
+                    item_id: "MelvorBase:CommonFish".to_string(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 1.0,
+                },
+                WeightedItemDrop {
+                    item_id: "MelvorBase:RareFish".to_string(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 1.0,
+                },
+            ],
+            special_products: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Fishing", 1);
+    let target = SkillActionTarget::Fishing {
+        recipe_id: "MelvorBase:GatedSpot".to_string(),
+        priority_product_id: Some("MelvorBase:RareFish".to_string()),
+    };
+
+    // (a) FrozenSnapshot at Lv 1 -> priority_requirements unmet -> 50/50 split (~200/400 RareFish)!
+    let mut frozen_cfg = default_cfg(StopCondition::Actions(400));
+    frozen_cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(801);
+    let out_frozen = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &frozen_cfg,
+        &mut rng,
+    );
+    let rare_frozen = out_frozen
+        .items_produced
+        .get("MelvorBase:RareFish")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        (160..=240).contains(&rare_frozen),
+        "unmet priority_requirements must disable priority double-roll (~50%); got {rare_frozen}/400 rare fish"
+    );
+
+    // (b) Dynamic starting at Lv 1 -> unlocks Lv 2 after action 1 -> priority double-roll activates (~75% = ~300/400)!
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(801);
+    let out_dyn = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &default_cfg(StopCondition::Actions(400)),
+        &mut rng,
+    );
+    let rare_dyn = out_dyn
+        .items_produced
+        .get("MelvorBase:RareFish")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        rare_dyn >= 270,
+        "Dynamic Fishing level-up to Lv 2 must unlock priority_requirements mid-run (~75%); got {rare_dyn}/400"
+    );
+
+    // (c) ignore_unlock_requirements: true -> ~75% RareFish even at Frozen Lv 1!
+    let mut ignore_cfg = frozen_cfg.clone();
+    ignore_cfg.ignore_unlock_requirements = true;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(801);
+    let out_ign = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &ignore_cfg,
+        &mut rng,
+    );
+    let rare_ign = out_ign
+        .items_produced
+        .get("MelvorBase:RareFish")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        rare_ign >= 270,
+        "ignore_unlock_requirements must enable priority targeting at Lv 1 (~75%); got {rare_ign}/400"
+    );
+}
+
+#[test]
+fn test_wave_b_woodcutting_damage_dealt_reset_order_and_overgrowth_category() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "MelvorBase:OakLog".to_string(),
+        make_item("MelvorBase:OakLog", "Oak Log", 10),
+    );
+    // Potion that grants -2 FlatMaxHealth on tree, consumes on WoodcuttingTreeCut (1 charge!)
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:WCPotion".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:WCPotion".to_string(),
+            display_name: "WC Potion".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            fits_type: "MelvorBase:WCPotion".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:ShortTreePot".to_string(),
+        toolbelt_item(
+            "MelvorBase:ShortTreePot",
+            "Short Tree Pot",
+            "MelvorBase:WCPotion",
+            vec![comp_mod(
+                "MelvorBase:WoodcuttingAction",
+                "FlatMaxHealth",
+                -2.0,
+                "MelvorBase:Woodcutting",
+                "Action",
+            )],
+            true,
+            vec![TypedData {
+                kind: "MelvorBase:WoodcuttingCutTree".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Woodcutting", "Component": "Action" }
+                }),
+            }],
+        ),
+    );
+    // Guaranteed DoubleDamageChance (+1.0) so each hit deals 2 dmg (tree HP 4 -> 2 hits, tree HP 6 -> 3 hits)
+    catalog.shop_purchases.insert(
+        "MelvorBase:DoubleDmg".to_string(),
+        wave_b_shop(
+            "MelvorBase:DoubleDmg",
+            vec![
+                comp_mod(
+                    "MelvorBase:WoodcuttingAction",
+                    "DoubleDamageChance",
+                    1.0,
+                    "MelvorBase:Woodcutting",
+                    "Action",
+                ),
+                // 100% overgrowth chance with wrong-category overgrowth effect
+                comp_mod(
+                    "MelvorBase:WoodcuttingAction",
+                    "OvergrowthChance",
+                    1.0,
+                    "MelvorBase:Woodcutting",
+                    "Action",
+                ),
+            ],
+        ),
+    );
+    // Only overgrowth effect is for Bushes, NOT StandardTrees!
+    catalog.overgrowth_effects.insert(
+        "MelvorBase:BushOnly".to_string(),
+        OvergrowthEffect {
+            id: "MelvorBase:BushOnly".to_string(),
+            display_name: "Bush Only".to_string(),
+            icon: String::new(),
+            applies_to_category: "MelvorBase:Bushes".to_string(),
+            bonuses: vec![comp_mod(
+                "MelvorBase:WoodcuttingAction",
+                "FlatExperience",
+                999.0,
+                "MelvorBase:Woodcutting",
+                "Action",
+            )],
+        },
+    );
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:OakTree".to_string(),
+        WoodcuttingRecipe {
+            id: "MelvorBase:OakTree".to_string(),
+            display_name: "Oak Tree".to_string(),
+            icon: String::new(),
+            category: Some("MelvorBase:StandardTrees".to_string()),
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:OakLog".to_string(),
+                quantity: 1,
+            },
+            base_max_health: 6,
+            random_products_per_hit: Vec::new(),
+            random_products_per_cut: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    // Mastery Guild task: WoodcuttingDamageTree (10 total damage = 5 hits at 2 dmg/hit!)
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:DmgTask".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:DmgTask".to_string(),
+            skill_id: Some("MelvorBase:Woodcutting".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(json!({
+                "Type": "MelvorBase:WoodcuttingDamageTree",
+                "Data": { "MaxProgress": 10 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .shop_purchases
+        .insert("MelvorBase:DoubleDmg".to_string(), 1);
+    let loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:ShortTreePot".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(1),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+
+    let mut cfg = default_cfg(StopCondition::Actions(2));
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(802);
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &SkillActionTarget::Woodcutting {
+            recipe_id: "MelvorBase:OakTree".to_string(),
+        },
+        &cfg,
+        &mut rng,
+    );
+    // Tree 1 with potion: max_health = 6 - 2 = 4 -> 2 hits (4 dmg), potion depletes on cut!
+    // Tree 2 MUST reset tree_hp AFTER stats rebuild -> max_health = 6 -> 3 hits (6 dmg)!
+    // Total hits = 5, total damage = 10 -> Mastery Guild hint "MelvorBase:DmgTask" must be 10/10!
+    assert_eq!(out.actions_completed, 2);
+    assert_eq!(
+        out.sub_actions_performed, 5,
+        "Tree 2 must reset to unbuffed max_health=6 (3 hits) after Tree 1 potion depletion"
+    );
+    // Non-matching overgrowth (Bushes) must NOT grant +999 XP!
+    let wc_xp = out
+        .xp_gained
+        .get("MelvorBase:Woodcutting")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        (wc_xp - 20.0).abs() < 1e-6,
+        "wrong-category overgrowth must not apply; got XP {wc_xp}"
+    );
+    let dmg_hint = out
+        .mastery_guild_hints
+        .iter()
+        .find(|h| h.task_id == "MelvorBase:DmgTask")
+        .expect("WoodcuttingDamageTree hint");
+    assert_eq!(
+        dmg_hint.achieved_amount, 10,
+        "WoodcuttingDamageTree hint must track woodcutting_damage_dealt (10), not hit count (5)"
+    );
+    assert_eq!(dmg_hint.target_amount, 10);
+}
+
+#[test]
+fn test_wave_b_artisan_cooking_item_context_steps_reset_and_goal_category() {
+    let mut catalog = GameCatalog::default();
+    for id in [
+        "MelvorBase:Ore",
+        "MelvorBase:MainBar",
+        "MelvorBase:SideScrap",
+        "MelvorBase:RawSteak",
+        "MelvorBase:CookedSteak",
+        "MelvorBase:Gravy",
+    ] {
+        catalog.items.insert(id.to_string(), make_item(id, id, 5));
+    }
+    // Item-scoped FlatProductQuantity (+3 ONLY on MainBar, +2 ONLY on CookedSteak)
+    catalog.shop_purchases.insert(
+        "MelvorBase:ItemScopedQty".to_string(),
+        wave_b_shop(
+            "MelvorBase:ItemScopedQty",
+            vec![
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ArtisanAction".to_string(),
+                        name: "FlatProductQuantity".to_string(),
+                    },
+                    value: 3.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Smithing", "Component": "Action" },
+                        "Item": "MelvorBase:MainBar"
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:CookingAction".to_string(),
+                        name: "FlatProductQuantity".to_string(),
+                    },
+                    value: 2.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Cooking", "Component": "Action" },
+                        "Item": "MelvorBase:CookedSteak"
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+        ),
+    );
+    // Potion giving -2 FlatSteps on Smithing, consumes on GlobalActionPerformed (IsSubAction: false)
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:SmithPotSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:SmithPotSlot".to_string(),
+            display_name: "Smith Pot".to_string(),
+            skill_id: Some("MelvorBase:Smithing".to_string()),
+            fits_type: "MelvorBase:SmithPot".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:StepPot".to_string(),
+        toolbelt_item(
+            "MelvorBase:StepPot",
+            "Step Pot",
+            "MelvorBase:SmithPotSlot",
+            vec![comp_mod(
+                "MelvorBase:ArtisanAction",
+                "FlatSteps",
+                -2.0,
+                "MelvorBase:Smithing",
+                "Action",
+            )],
+            true,
+            vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": false
+                }),
+            }],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "MelvorBase:ForgeBar".to_string(),
+        ArtisanRecipe {
+            id: "MelvorBase:ForgeBar".to_string(),
+            skill_id: "MelvorBase:Smithing".to_string(),
+            display_name: "Forge Bar".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            steps: 4,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:Ore".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            products: vec![
+                ChanceItemQty {
+                    item_id: "MelvorBase:MainBar".to_string(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                },
+                ChanceItemQty {
+                    item_id: "MelvorBase:SideScrap".to_string(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                },
+            ],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            goal_categories: vec!["MelvorBase:SmithingBars".to_string()],
+        },
+    );
+    catalog.cooking_recipes.insert(
+        "MelvorBase:CookSteak".to_string(),
+        CookingRecipe {
+            id: "MelvorBase:CookSteak".to_string(),
+            display_name: "Cook Steak".to_string(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            difficulty: 1.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "MelvorBase:RawSteak".to_string(),
+                    quantity: 1,
+                }],
+                currencies: Vec::new(),
+            },
+            products: vec![
+                ChanceItemQty {
+                    item_id: "MelvorBase:CookedSteak".to_string(),
+                    quantity: 1,
+                    chance: 0.5,
+                    is_collectable: false,
+                },
+                ChanceItemQty {
+                    item_id: "MelvorBase:Gravy".to_string(),
+                    quantity: 1,
+                    chance: 0.5,
+                    is_collectable: false,
+                },
+            ],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "MelvorBase:GoalCatTask".to_string(),
+        MasteryGuildTask {
+            id: "MelvorBase:GoalCatTask".to_string(),
+            skill_id: Some("MelvorBase:Smithing".to_string()),
+            category: "MelvorBase:Easy".to_string(),
+            custom_description: None,
+            goal: Some(json!({
+                "Type": "MelvorBase:ArtisanCreateRecipeGoalCategory",
+                "Data": { "GoalCategory": "MelvorBase:SmithingBars", "MaxProgress": 8 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Cooking", 99);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:ItemScopedQty".to_string(), 1);
+    let smith_ld = SkillLoadout {
+        potion: Some(ConsumableSlotConfig {
+            item_id: "MelvorBase:StepPot".to_string(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(1),
+            enabled: true,
+        }),
+        ..SkillLoadout::default()
+    };
+    let mut cfg = default_cfg(StopCondition::Actions(2));
+    cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    cfg.enforce_ingredient_stock = false;
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(803);
+    let smith_out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &smith_ld,
+        &SkillActionTarget::Artisan {
+            skill_id: "MelvorBase:Smithing".to_string(),
+            recipe_id: "MelvorBase:ForgeBar".to_string(),
+            alternative_reward_mode_id: None,
+        },
+        &cfg,
+        &mut rng,
+    );
+    // Craft 1: steps = 4 - 2 = 2 (potion depletes). Craft 2: resets after stats rebuild -> steps = 4. Total = 6!
+    assert_eq!(smith_out.sub_actions_performed, 6);
+    // Per-product Item context: MainBar gets +3 -> 4/craft (8 total), SideScrap gets 1/craft (2 total)!
+    assert_eq!(
+        smith_out.items_produced.get("MelvorBase:MainBar").copied(),
+        Some(8)
+    );
+    assert_eq!(
+        smith_out
+            .items_produced
+            .get("MelvorBase:SideScrap")
+            .copied(),
+        Some(2)
+    );
+    // Mastery Guild GoalCategory hint: total primary output = 8 + 2 = 10 >= 8!
+    let goal_hint = smith_out
+        .mastery_guild_hints
+        .iter()
+        .find(|h| h.task_id == "MelvorBase:GoalCatTask")
+        .expect("ArtisanCreateRecipeGoalCategory hint");
+    assert_eq!(goal_hint.achieved_amount, 10);
+    assert_eq!(goal_hint.target_amount, 8);
+
+    // Cooking per-product Item context: CookedSteak gets +2 -> 3/proc, Gravy gets 1/proc!
+    let mut cook_cfg = cfg.clone();
+    cook_cfg.stop_condition = StopCondition::Actions(40);
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(804);
+    let cook_out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Cooking {
+            recipe_id: "MelvorBase:CookSteak".to_string(),
+        },
+        &cook_cfg,
+        &mut rng,
+    );
+    let steak = cook_out
+        .items_produced
+        .get("MelvorBase:CookedSteak")
+        .copied()
+        .unwrap_or(0);
+    let gravy = cook_out
+        .items_produced
+        .get("MelvorBase:Gravy")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        steak > 0 && gravy > 0,
+        "expected both CookedSteak and Gravy"
+    );
+    assert_eq!(
+        steak % 3,
+        0,
+        "CookedSteak must produce 3 per proc (got {steak})"
+    );
+    assert_eq!(
+        steak / 3 + gravy,
+        40,
+        "CookedSteak (3/proc) + Gravy (1/proc) must total 40 cooking completions"
+    );
+}
+
+#[test]
+fn test_wave_b_agility_shortcut_skip_chance_and_fatal_obstacle_event_order() {
+    let mut catalog = GameCatalog::default();
+    catalog.agility_techniques.insert(
+        "MelvorBase:TestClimb".to_string(),
+        AgilityTechnique {
+            id: "MelvorBase:TestClimb".to_string(),
+            display_name: "Test Climb".to_string(),
+            icon: String::new(),
+            level_cap: 50,
+            unlock_requirements: Vec::new(),
+            difficulty_met_bonuses: Vec::new(),
+            training_location: None,
+        },
+    );
+    let mk_obs = |id: &str, tech: Option<&str>, dmg: f64, is_trap: bool| AgilityObstacle {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        base_interval: 1000.0,
+        technique: tech.map(str::to_string),
+        difficulty: 1.0,
+        damage: dmg,
+        is_trap,
+        shortcut_costs: None,
+        shortcut_requirements: Vec::new(),
+    };
+    catalog.agility_obstacles.insert(
+        "MelvorBase:Obs1".to_string(),
+        mk_obs("MelvorBase:Obs1", Some("MelvorBase:TestClimb"), 0.0, false),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:Obs2".to_string(),
+        mk_obs("MelvorBase:Obs2", Some("MelvorBase:TestClimb"), 0.0, false),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:Obs3".to_string(),
+        mk_obs("MelvorBase:Obs3", Some("MelvorBase:TestClimb"), 0.0, false),
+    );
+    catalog.agility_obstacles.insert(
+        "MelvorBase:FatalObs".to_string(),
+        mk_obs("MelvorBase:FatalObs", None, 500.0, true),
+    );
+
+    catalog.agility_course_paths.insert(
+        "MelvorBase:ShortPath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:ShortPath".to_string(),
+            display_name: "Short Path".to_string(),
+            obstacles: vec![
+                "MelvorBase:Obs1".to_string(),
+                "MelvorBase:Obs2".to_string(),
+                "MelvorBase:Obs3".to_string(),
+            ],
+            base_experience: 10.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_course_paths.insert(
+        "MelvorBase:FatalPath".to_string(),
+        AgilityCoursePath {
+            id: "MelvorBase:FatalPath".to_string(),
+            display_name: "Fatal Path".to_string(),
+            obstacles: vec!["MelvorBase:FatalObs".to_string()],
+            base_experience: 10.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: Vec::new(),
+        },
+    );
+    catalog.agility_courses.insert(
+        "MelvorBase:TestCourse".to_string(),
+        AgilityCourse {
+            id: "MelvorBase:TestCourse".to_string(),
+            display_name: "Test Course".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:Hills".to_string(),
+            paths: vec![
+                "MelvorBase:ShortPath".to_string(),
+                "MelvorBase:FatalPath".to_string(),
+            ],
+            entry_cost: None,
+            completion_rewards: None,
+            timed_completion_rewards: Vec::new(),
+            gives_technique_xp: false,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // 100% SkipObstacleChance -> shortcutted Obs1 completes instantly and rolls skip on Obs2 (skipped!),
+    // then Obs3 MUST still run (no chained skip after skipped Obs2 -> 1000ms per lap!)
+    catalog.shop_purchases.insert(
+        "MelvorBase:Skip100".to_string(),
+        wave_b_shop(
+            "MelvorBase:Skip100",
+            vec![comp_mod(
+                "MelvorBase:Agility",
+                "SkipObstacleChance",
+                1.0,
+                "MelvorBase:Agility",
+                "Action",
+            )],
+        ),
+    );
+    // Potion consuming on AgilityObstacleAttempted
+    catalog.toolbelt_slots.insert(
+        "MelvorBase:AgiPotSlot".to_string(),
+        ToolbeltSlot {
+            id: "MelvorBase:AgiPotSlot".to_string(),
+            display_name: "Agi Pot".to_string(),
+            skill_id: Some("MelvorBase:Agility".to_string()),
+            fits_type: "MelvorBase:AgiPot".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    catalog.items.insert(
+        "MelvorBase:AgiAttemptPot".to_string(),
+        toolbelt_item(
+            "MelvorBase:AgiAttemptPot",
+            "Agi Attempt Pot",
+            "MelvorBase:AgiPotSlot",
+            Vec::new(),
+            true,
+            vec![TypedData {
+                kind: "MelvorBase:AgilityObstacleAttempted".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:Agility", "Component": "Action" }
+                }),
+            }],
+        ),
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Agility", 50);
+    profile.set_skill_level("MelvorBase:Hitpoints", 10);
+    profile.agility_techniques.insert(
+        "MelvorBase:TestClimb".to_string(),
+        AgilityTechniqueProgress { level: 50, xp: 0.0 },
+    );
+    profile
+        .shop_purchases
+        .insert("MelvorBase:Skip100".to_string(), 1);
+    profile
+        .agility_shortcuts
+        .insert("MelvorBase:Obs1".to_string());
+
+    // (a) Shortcutted Obs1 -> rolls SkipObstacleChance on Obs2 -> skips Obs2 -> executes Obs3 (1.0s/lap!)
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(805);
+    let out_short = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:TestCourse".to_string(),
+            path_id: "MelvorBase:ShortPath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    assert_eq!(out_short.actions_completed, 5);
+    let elapsed_secs = out_short.elapsed_hours * 3600.0;
+    assert!(
+        (elapsed_secs - 5.0).abs() < 1e-6,
+        "Obs1 shortcut -> Obs2 skipped (no chain skip on Obs3) => 1.0s/lap * 5 = 5.0s; got {elapsed_secs}s"
+    );
+
+    // (b) Fatal obstacle hit must still emit AgilityObstacleAttempted (consuming 1 potion) before PlayerDied!
+    let mut fatal_profile = PlayerProfile::default();
+    fatal_profile.set_skill_level("MelvorBase:Agility", 1);
+    fatal_profile.set_skill_level("MelvorBase:Hitpoints", 10);
+    let fatal_ld = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new(
+            "MelvorBase:AgiAttemptPot",
+            DepletionMode::Infinite,
+        )),
+        ..SkillLoadout::default()
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(806);
+    let out_fatal = simulate_skill_trial(
+        &catalog,
+        &fatal_profile,
+        &fatal_ld,
+        &SkillActionTarget::Agility {
+            course_id: "MelvorBase:TestCourse".to_string(),
+            path_id: "MelvorBase:FatalPath".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    assert_eq!(out_fatal.deaths, 1);
+    assert_eq!(out_fatal.stop_reason, StopReason::PlayerDied);
+    assert_eq!(
+        out_fatal
+            .consumables_consumed
+            .get("MelvorBase:AgiAttemptPot")
+            .copied(),
+        Some(1),
+        "fatal Agility obstacle must emit AgilityObstacleAttempted before stopping on death"
+    );
+}
+
+#[test]
+fn test_wave_b_hunting_dynamic_trapless_sync() {
+    let mut catalog = GameCatalog::default();
+    let mut snare = make_item("MelvorBase:SyncSnare", "Sync Snare", 5);
+    snare.capabilities.hunting_trap = Some(HuntingTrapCapability {
+        trap_type: "MelvorBase:Snare".to_string(),
+        trap_bonuses: vec![comp_mod(
+            "MelvorBase:HuntingAction",
+            "PercentTrappingInterval",
+            -0.50,
+            "MelvorBase:Hunting",
+            "Action",
+        )],
+        fail_bonuses: Vec::new(),
+    });
+    catalog.items.insert(snare.id.clone(), snare);
+    catalog.items.insert(
+        "MelvorBase:Pelt".to_string(),
+        make_item("MelvorBase:Pelt", "Pelt", 10),
+    );
+    catalog.hunting_locations.insert(
+        "MelvorBase:SyncWoods".to_string(),
+        HuntingLocation {
+            id: "MelvorBase:SyncWoods".to_string(),
+            display_name: "Sync Woods".to_string(),
+            icon: String::new(),
+            base_survey_interval: 1000.0,
+            base_surveying_experience: 0.0,
+            base_insights_chance: 0.0,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.hunting_animals.insert(
+        "MelvorBase:SyncFox".to_string(),
+        HuntingAnimal {
+            id: "MelvorBase:SyncFox".to_string(),
+            display_name: "Sync Fox".to_string(),
+            icon: String::new(),
+            location: "MelvorBase:SyncWoods".to_string(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: Some("MelvorBase:Snare".to_string()),
+            base_experience: 150.0, // levels up Hunting from 1 -> 2+ on first catch!
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 2000.0,
+            base_max_trap_interval: 2000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![ChanceItemQty {
+                item_id: "MelvorBase:Pelt".to_string(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: true,
+            trapless_bonuses: vec![comp_mod(
+                "MelvorBase:HuntingAction",
+                "PercentTrappingInterval",
+                1.0, // would double trap interval to 4000ms if stats.rs desynced!
+                "MelvorBase:Hunting",
+                "Action",
+            )],
+            trapless_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Hunting".to_string(),
+                    level: 2,
+                },
+            }],
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hunting", 1);
+    let loadout = SkillLoadout {
+        trap: Some(ConsumableSlotConfig::new(
+            "MelvorBase:SyncSnare",
+            DepletionMode::Infinite,
+        )),
+        trapless_enabled: true, // requested trapless, but Lv 1 < Lv 2 -> auto-disabled at startup!
+        ..SkillLoadout::default()
+    };
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(807);
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &SkillActionTarget::Hunting {
+            animal_id: "MelvorBase:SyncFox".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut rng,
+    );
+    // Every catch: 1s survey + 1s track + 2s*(1-0.5)=1s trap = 3.0s/catch -> 5 catches = 15.0s, 5 traps consumed!
+    // (If stats.rs had flipped to trapless mid-run at Lv 2 while hunting.rs kept consuming traps,
+    // trap interval would jump to 4s -> 27.0s!)
+    assert_eq!(out.actions_completed, 5);
+    assert_eq!(
+        out.consumables_consumed
+            .get("MelvorBase:SyncSnare")
+            .copied(),
+        Some(5)
+    );
+    let elapsed_secs = out.elapsed_hours * 3600.0;
+    assert!(
+        (elapsed_secs - 15.0).abs() < 1e-6,
+        "hunting.rs and stats.rs must remain synchronized on trap mode after mid-run level-up; got {elapsed_secs}s"
+    );
+}
+
+#[test]
+fn test_wave_b_astrology_can_occur_slot_and_non_meta_counting() {
+    let mut catalog = GameCatalog::default();
+    catalog.items.insert(
+        "MelvorBase:Dust".to_string(),
+        make_item("MelvorBase:Dust", "Dust", 5),
+    );
+    catalog.astrology_item_events.insert(
+        "MelvorBase:DustEv".to_string(),
+        AstrologyItemEvent {
+            id: "MelvorBase:DustEv".to_string(),
+            display_name: "Dust Ev".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Item".to_string(),
+            chance: 1.0,
+            item_id: "MelvorBase:Dust".to_string(),
+            base_quantity: 1,
+            level_scaling_quantity: 0.0,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.astrology_table_events.insert(
+        "MelvorBase:MetaTable".to_string(),
+        AstrologyTableEvent {
+            id: "MelvorBase:MetaTable".to_string(),
+            display_name: "Meta Table".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Table".to_string(),
+            chance: 1.0,
+            events: vec![WeightedEventRef {
+                event_id: "MelvorBase:DustEv".to_string(),
+                weight: 1.0,
+            }],
+            requirements: Vec::new(),
+        },
+    );
+    catalog.astrology_bonuses_events.insert(
+        "MelvorBase:BonusEv".to_string(),
+        AstrologyBonusesEvent {
+            id: "MelvorBase:BonusEv".to_string(),
+            display_name: "Bonus Ev".to_string(),
+            icon: String::new(),
+            event_type: "MelvorBase:Bonuses".to_string(),
+            chance: 1.0,
+            charges: 3,
+            consumes_on: vec![TypedData {
+                kind: "MelvorBase:GlobalActionPerformed".to_string(),
+                data: json!({
+                    "Component": { "Entity": "MelvorBase:EventBus", "Component": "Bus" },
+                    "IsSubAction": false
+                }),
+            }],
+            bonuses: None,
+            requirements: Vec::new(),
+        },
+    );
+    catalog.astrology_constellations.insert(
+        "MelvorBase:SlotConst".to_string(),
+        AstrologyConstellation {
+            id: "MelvorBase:SlotConst".to_string(),
+            display_name: "Slot Const".to_string(),
+            icon: String::new(),
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 0.0,
+            minor_node_unlock_knowledge: Vec::new(),
+            minor_nodes: Vec::new(),
+            minor_nodes_per_major_node: 0,
+            major_nodes: Vec::new(),
+            star_nodes: Vec::new(),
+            events: vec![
+                "MelvorBase:MetaTable".to_string(),
+                "MelvorBase:BonusEv".to_string(),
+            ],
+            entities: Vec::new(),
+            per_minor_node_bonuses: None,
+            requirements: Vec::new(),
+            secondary_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+            category: None,
+        },
+    );
+
+    // (a) Pre-existing UNACTIVATED bonus event with charges_left > 0 occupies the single slot ->
+    //     CanOccur == false for all 10 actions (0 new BonusEv rolls!), and MetaTable is never counted!
+    let mut prof_unact = PlayerProfile::default();
+    prof_unact.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+        event_id: "MelvorBase:BonusEv".to_string(),
+        charges_left: 3,
+        is_activated: false,
+    });
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(808);
+    let out_unact = simulate_skill_trial(
+        &catalog,
+        &prof_unact,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Astrology {
+            constellation_id: "MelvorBase:SlotConst".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(
+        out_unact.astrology_bonus_events_rolled.len(),
+        0,
+        "unactivated existing bonus event must block CanOccur"
+    );
+    assert_eq!(
+        out_unact
+            .astrology_events_triggered
+            .get("MelvorBase:MetaTable")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "IsMeta AstrologyTableEvent must not be counted in astrology_events_triggered"
+    );
+    assert_eq!(
+        out_unact
+            .astrology_events_triggered
+            .get("MelvorBase:DustEv")
+            .copied(),
+        Some(10),
+        "resolved non-meta child event must be counted"
+    );
+
+    // (b) Pre-existing ACTIVATED bonus event with charges_left = 2 drains to 0 on action 2 ->
+    //     slot becomes free -> action 3 rolls 1 new BonusEv, which occupies the slot for actions 4..=10!
+    let mut prof_act = PlayerProfile::default();
+    prof_act.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+        event_id: "MelvorBase:BonusEv".to_string(),
+        charges_left: 2,
+        is_activated: true,
+    });
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(809);
+    let out_act = simulate_skill_trial(
+        &catalog,
+        &prof_act,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Astrology {
+            constellation_id: "MelvorBase:SlotConst".to_string(),
+        },
+        &default_cfg(StopCondition::Actions(10)),
+        &mut rng,
+    );
+    assert_eq!(
+        out_act.astrology_bonus_events_rolled.len(),
+        1,
+        "draining active bonus event must free the slot for exactly 1 new roll"
+    );
+    assert_eq!(
+        out_act
+            .astrology_events_triggered
+            .get("MelvorBase:BonusEv")
+            .copied(),
+        Some(1)
     );
 }

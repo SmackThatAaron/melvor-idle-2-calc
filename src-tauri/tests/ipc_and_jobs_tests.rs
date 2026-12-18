@@ -329,6 +329,7 @@ fn make_synthetic_catalog(icons_dir: Option<&std::path::Path>) -> GameCatalog {
             }],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -408,6 +409,10 @@ fn make_synthetic_catalog(icons_dir: Option<&std::path::Path>) -> GameCatalog {
             regrow_interval: 0.0,
             grown_interval: 0.0,
             bonuses_when_grown: None,
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
             requirements: Vec::new(),
             display_requirements: Vec::new(),
         },

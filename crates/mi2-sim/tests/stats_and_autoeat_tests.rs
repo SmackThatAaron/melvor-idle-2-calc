@@ -9,10 +9,10 @@ use mi2_data::profile::{
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     AgilityObstacle, AgilityTechnique, ArtisanRecipe, AstrologyConstellation, AstrologyNode,
-    CombatArea, CombatAreaEffect, CombatStatsBlock, ComponentModifier, CompostCapability,
-    CostBundle, CurrencyQty, DaySegment, Dungeon, EquipmentCapability, EquipmentSetBonus,
-    EquipmentSetBonusTier, EquipmentSlot, FarmingCategory, FarmingPlot, FarmingRecipe,
-    FiremakingBonfire, FoodCapability, GameCatalog, GlobalModifier, HuntingAnimal,
+    CombatArea, CombatAreaEffect, CombatStatsBlock, ComponentModifier, ComponentRef,
+    CompostCapability, CostBundle, CurrencyQty, DaySegment, Dungeon, EquipmentCapability,
+    EquipmentSetBonus, EquipmentSetBonusTier, EquipmentSlot, FarmingCategory, FarmingPlot,
+    FarmingRecipe, FiremakingBonfire, FoodCapability, GameCatalog, GlobalModifier, HuntingAnimal,
     HuntingJournalBonus, HuntingTrapCapability, Item, ItemCapabilities, ItemQty, MasteryGuildBonus,
     MasteryGuildBonusRewards, MiningRecipe, ModifierBundle, OvergrowthEffect,
     PackSatisfactionBonus, Pet, Prayer, PrayerSlot, RanchingAnimal, RanchingAnimalVariant,
@@ -252,6 +252,7 @@ fn test_equipment_set_bonus_and_toolbelt_provenance() {
                     },
                 },
             ],
+            applies_to: Vec::new(),
         },
     );
 
@@ -859,6 +860,7 @@ fn test_all_secondary_sources_and_global_buff_displacement() {
             }],
             combat_effect: Vec::new(),
         }),
+        bonuses_component: None,
     });
     catalog.items.insert(food.id.clone(), food);
 
@@ -965,6 +967,7 @@ fn test_all_secondary_sources_and_global_buff_displacement() {
             requirements: Vec::new(),
             secondary_requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
 
@@ -1051,6 +1054,10 @@ fn test_all_secondary_sources_and_global_buff_displacement() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -1126,6 +1133,7 @@ fn test_all_secondary_sources_and_global_buff_displacement() {
             ],
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            category: None,
         },
     );
     catalog.ranching_enclosure_upgrades.insert(
@@ -1218,7 +1226,7 @@ fn test_all_secondary_sources_and_global_buff_displacement() {
                 condition: None,
                 scaling: None,
             }],
-            trap_type: None,
+            trap_type: Some("MelvorBase:Snare".to_string()),
             base_experience: 10.0,
             log_to_journal: true,
             base_journal_tracking_experience: 1.0,
@@ -2426,6 +2434,10 @@ fn test_farming_while_growing_compost_and_autoeat_bankers_rounding() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
     let mut compost = empty_item("MelvorBase:RichCompost", "Rich Compost");
@@ -2625,6 +2637,10 @@ fn test_growing_flower_bonuses_while_growing_across_non_flower_queries() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -2663,6 +2679,10 @@ fn test_growing_flower_bonuses_while_growing_across_non_flower_queries() {
             }),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            can_water: None,
+            can_compost: None,
+            attracts_disease: None,
+            attracts_pests: None,
         },
     );
 
@@ -2852,6 +2872,7 @@ fn test_combat_area_and_dungeon_effect_modifiers_and_disable() {
     bread.capabilities.food = Some(FoodCapability {
         base_healing: 100,
         bonuses: None,
+        bonuses_component: None,
     });
     catalog.items.insert(bread.id.clone(), bread);
 
@@ -3106,6 +3127,7 @@ fn test_skill_scoped_recipe_enrichment_resolves_cross_collection_collisions() {
             products: Vec::new(),
             requirements: Vec::new(),
             display_requirements: Vec::new(),
+            goal_categories: Vec::new(),
         },
     );
 
@@ -3425,5 +3447,836 @@ fn test_autoeat_safe_max_hit_interior_step_down_minima() {
             "safe_max_hit mismatch for ({max_hp}, {thresh}, {limit}, {heal}): got {}, brute expected {expected_safe}",
             test_cfg.safe_max_hit()
         );
+    }
+}
+
+#[test]
+fn test_wave_b_stats_trap_compat_context_sets_food_cross_comp_farming_and_clamping() {
+    let mk_shop = |id: &str, mods: Vec<ComponentModifier>| ShopPurchase {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        icon: String::new(),
+        description: None,
+        subcategory: "Test".to_string(),
+        provides: ShopProvides {
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: mods,
+                combat_effect: Vec::new(),
+            }),
+            ..Default::default()
+        },
+        costs: CostBundle::default(),
+        allow_bulk_purchase: false,
+        default_buy_limit: 1,
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+    };
+
+    // 1. Hunting trap type compatibility (M1)
+    {
+        let mut catalog = GameCatalog::default();
+        let mut snare = empty_item("MelvorBase:SnareTrap", "Snare Trap");
+        snare.capabilities.hunting_trap = Some(HuntingTrapCapability {
+            trap_type: "MelvorBase:Snare".to_string(),
+            trap_bonuses: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:HuntingAction".to_string(),
+                    name: "FlatTrapSuccessChance".to_string(),
+                },
+                value: 0.15,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Hunting", "Component": "Action" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            fail_bonuses: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:HuntingAction".to_string(),
+                    name: "FlatTrackSuccessChance".to_string(),
+                },
+                value: 0.05,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Hunting", "Component": "Action" }
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+        });
+        catalog.items.insert(snare.id.clone(), snare);
+        let mk_animal = |id: &str, trap_type: Option<&str>| HuntingAnimal {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            icon: String::new(),
+            location: "MelvorBase:Plains".to_string(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: Vec::new(),
+            trap_type: trap_type.map(str::to_string),
+            base_experience: 10.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 0.5,
+            base_trap_success_chance: 0.5,
+            products: Vec::new(),
+            surveying_products: Vec::new(),
+            rare_species: Vec::new(),
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: Vec::new(),
+            trapless_requirements: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        };
+        catalog.hunting_animals.insert(
+            "MelvorBase:SnareAnimal".to_string(),
+            mk_animal("MelvorBase:SnareAnimal", Some("MelvorBase:Snare")),
+        );
+        catalog.hunting_animals.insert(
+            "MelvorBase:BoxAnimal".to_string(),
+            mk_animal("MelvorBase:BoxAnimal", Some("MelvorBase:Box")),
+        );
+        catalog.hunting_animals.insert(
+            "MelvorBase:NoTrapAnimal".to_string(),
+            mk_animal("MelvorBase:NoTrapAnimal", None),
+        );
+
+        let profile = PlayerProfile::default();
+        let mut loadout = SkillLoadout::default();
+        loadout.trap = Some(ConsumableSlotConfig::new(
+            "MelvorBase:SnareTrap",
+            DepletionMode::Infinite,
+        ));
+        let mut base_ctx = ModifierContext::for_skill("MelvorBase:Hunting");
+        base_ctx.hunting_trap_fail_count = 1;
+
+        let match_stats = aggregate_stats(
+            &catalog,
+            &profile,
+            &loadout,
+            &base_ctx.clone().with_recipe("MelvorBase:SnareAnimal"),
+        );
+        assert!(approx_eq(
+            match_stats.component_value("MelvorBase:HuntingAction", "FlatTrapSuccessChance"),
+            0.15,
+            1e-9
+        ));
+        assert!(approx_eq(
+            match_stats.component_value("MelvorBase:HuntingAction", "FlatTrackSuccessChance"),
+            0.05,
+            1e-9
+        ));
+
+        for mismatch in ["MelvorBase:BoxAnimal", "MelvorBase:NoTrapAnimal"] {
+            let miss = aggregate_stats(
+                &catalog,
+                &profile,
+                &loadout,
+                &base_ctx.clone().with_recipe(mismatch),
+            );
+            assert!(
+                approx_eq(
+                    miss.component_value("MelvorBase:HuntingAction", "FlatTrapSuccessChance"),
+                    0.0,
+                    1e-9
+                ),
+                "incompatible trap must NOT apply trap_bonuses to {mismatch}"
+            );
+            assert!(
+                approx_eq(
+                    miss.component_value("MelvorBase:HuntingAction", "FlatTrackSuccessChance"),
+                    0.0,
+                    1e-9
+                ),
+                "incompatible trap must NOT apply fail_bonuses to {mismatch}"
+            );
+        }
+    }
+
+    // 2. build_resolved_context derives ammo_type/elements from validated active equipment (M2)
+    {
+        let mut catalog = GameCatalog::default();
+        for (slot, fits) in [
+            ("MelvorBase:Ammo", "MelvorBase:Ammo"),
+            ("MelvorBase:Ring1", "MelvorBase:Ring"),
+            ("MelvorBase:Ring2", "MelvorBase:Ring"),
+        ] {
+            catalog.equipment_slots.insert(
+                slot.to_string(),
+                EquipmentSlot {
+                    id: slot.to_string(),
+                    display_name: slot.to_string(),
+                    fits_type: fits.to_string(),
+                    unlock_requirements: Vec::new(),
+                },
+            );
+        }
+        let mut arrow = empty_item("MelvorBase:TestArrow", "Test Arrow");
+        arrow.capabilities.equipment = Some(EquipmentCapability {
+            equipment_type: "MelvorBase:Ammo".to_string(),
+            occupies_slots: vec!["MelvorBase:Ammo".to_string()],
+            requirements: Vec::new(),
+            stats: CombatStatsBlock::default(),
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".to_string(),
+                        name: "PercentMaxHit".to_string(),
+                    },
+                    value: 0.12,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" },
+                        "AmmoType": "MelvorBase:Arrow"
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: Vec::new(),
+            }),
+            can_equip_quantity: true,
+            attacks: Vec::new(),
+            ammo_type: Some("MelvorBase:Arrow".to_string()),
+            consumes_on: Vec::new(),
+        });
+        catalog.items.insert(arrow.id.clone(), arrow);
+
+        // Ring with locked requirement should NOT inject element context into build_resolved_context
+        let mut locked_ring = empty_item("MelvorBase:LockedFireRing", "Locked Fire Ring");
+        locked_ring.capabilities.equipment = Some(EquipmentCapability {
+            equipment_type: "MelvorBase:Ring".to_string(),
+            occupies_slots: vec!["MelvorBase:Ring1".to_string()],
+            requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Attack".to_string(),
+                    level: 99,
+                },
+            }],
+            stats: CombatStatsBlock {
+                stats: BTreeMap::new(),
+                power_ratings: BTreeMap::from([("MelvorBase:Fire".to_string(), 10.0)]),
+                protection_ratings: BTreeMap::new(),
+            },
+            bonuses: None,
+            can_equip_quantity: false,
+            attacks: Vec::new(),
+            ammo_type: None,
+            consumes_on: Vec::new(),
+        });
+        catalog.items.insert(locked_ring.id.clone(), locked_ring);
+
+        let mut profile = PlayerProfile::default();
+        catalog.shop_purchases.insert(
+            "MelvorBase:FireBoost".to_string(),
+            mk_shop(
+                "MelvorBase:FireBoost",
+                vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".to_string(),
+                        name: "PercentMaxHit".to_string(),
+                    },
+                    value: 0.20,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" },
+                        "Element": "MelvorBase:Fire"
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+            ),
+        );
+        profile
+            .shop_purchases
+            .insert("MelvorBase:FireBoost".to_string(), 1);
+
+        let mut loadout = SkillLoadout::default();
+        loadout.ammo = Some(ConsumableSlotConfig::new(
+            "MelvorBase:TestArrow",
+            DepletionMode::Infinite,
+        ));
+        loadout.equipment.insert(
+            "MelvorBase:Ring1".to_string(),
+            "MelvorBase:LockedFireRing".to_string(),
+        );
+        let ctx = ModifierContext::for_combat();
+        let stats = aggregate_stats(&catalog, &profile, &loadout, &ctx);
+        // Arrow AmmoType modifier (+0.12) applies via loadout.ammo; locked Fire ring does NOT leak Fire element!
+        assert!(approx_eq(
+            stats.component_value("MelvorBase:Character", "PercentMaxHit"),
+            0.12,
+            1e-9
+        ));
+    }
+
+    // 3. Set Bonuses applies_to & per-skill toolbelt scoping (M3)
+    {
+        let mut catalog = GameCatalog::default();
+        catalog.toolbelt_slots.insert(
+            "MelvorBase:WCSlot1".to_string(),
+            ToolbeltSlot {
+                id: "MelvorBase:WCSlot1".to_string(),
+                display_name: "WC 1".to_string(),
+                skill_id: Some("MelvorBase:Woodcutting".to_string()),
+                fits_type: "MelvorBase:TestTB".to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        catalog.toolbelt_slots.insert(
+            "MelvorBase:WCSlot2".to_string(),
+            ToolbeltSlot {
+                id: "MelvorBase:WCSlot2".to_string(),
+                display_name: "WC 2".to_string(),
+                skill_id: Some("MelvorBase:Woodcutting".to_string()),
+                fits_type: "MelvorBase:TestTB".to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        catalog.toolbelt_slots.insert(
+            "MelvorBase:MiningSlot1".to_string(),
+            ToolbeltSlot {
+                id: "MelvorBase:MiningSlot1".to_string(),
+                display_name: "Mining 1".to_string(),
+                skill_id: Some("MelvorBase:Mining".to_string()),
+                fits_type: "MelvorBase:TestTB".to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+        for (id, slot) in [
+            ("MelvorBase:PieceA", "MelvorBase:WCSlot1"),
+            ("MelvorBase:PieceB", "MelvorBase:MiningSlot1"),
+            ("MelvorBase:PieceC", "MelvorBase:WCSlot2"),
+        ] {
+            let mut it = empty_item(id, id);
+            it.capabilities.toolbelt = Some(ToolbeltCapability {
+                fits_in_slot: slot.to_string(),
+                requirements: Vec::new(),
+                bonuses: None,
+                can_equip_quantity: false,
+                consumes_on: Vec::new(),
+            });
+            catalog.items.insert(it.id.clone(), it);
+        }
+        // Set 1: applies_to = Combat::Equipment ONLY — must NOT trigger from toolbelt items!
+        catalog.equipment_set_bonuses.insert(
+            "MelvorBase:CombatOnlySet".to_string(),
+            EquipmentSetBonus {
+                id: "MelvorBase:CombatOnlySet".to_string(),
+                display_name: "Combat Only".to_string(),
+                items: vec![
+                    "MelvorBase:PieceA".to_string(),
+                    "MelvorBase:PieceC".to_string(),
+                ],
+                bonuses: vec![EquipmentSetBonusTier {
+                    item_count: 2,
+                    modifiers: ModifierBundle {
+                        global: Vec::new(),
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:WoodcuttingAction".to_string(),
+                                name: "PercentInterval".to_string(),
+                            },
+                            value: -0.50,
+                            local_context: Some(wc_component_ctx(None, None)),
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        combat_effect: Vec::new(),
+                    },
+                }],
+                applies_to: vec![ComponentRef {
+                    entity: "MelvorBase:Combat".to_string(),
+                    component: "Equipment".to_string(),
+                }],
+            },
+        );
+        // Set 2: unrestricted applies_to across 2 pieces — must count PER SKILL toolbelt, not pooled across WC + Mining!
+        catalog.equipment_set_bonuses.insert(
+            "MelvorBase:CrossSkillSet".to_string(),
+            EquipmentSetBonus {
+                id: "MelvorBase:CrossSkillSet".to_string(),
+                display_name: "Cross Skill".to_string(),
+                items: vec![
+                    "MelvorBase:PieceA".to_string(),
+                    "MelvorBase:PieceB".to_string(),
+                    "MelvorBase:PieceC".to_string(),
+                ],
+                bonuses: vec![EquipmentSetBonusTier {
+                    item_count: 2,
+                    modifiers: ModifierBundle {
+                        global: Vec::new(),
+                        component: vec![ComponentModifier {
+                            stat: StatKey {
+                                stats_type: "MelvorBase:WoodcuttingAction".to_string(),
+                                name: "FlatExperience".to_string(),
+                            },
+                            value: 25.0,
+                            local_context: Some(wc_component_ctx(None, None)),
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        }],
+                        combat_effect: Vec::new(),
+                    },
+                }],
+                applies_to: Vec::new(),
+            },
+        );
+
+        let profile = PlayerProfile::default();
+        let ctx = ModifierContext::for_skill("MelvorBase:Woodcutting");
+
+        // 1 piece in WC toolbelt + 1 piece in Mining toolbelt -> must NOT pool to 2!
+        let mut split_ld = SkillLoadout::default();
+        split_ld.toolbelt.insert(
+            "MelvorBase:WCSlot1".to_string(),
+            "MelvorBase:PieceA".to_string(),
+        );
+        split_ld.toolbelt.insert(
+            "MelvorBase:MiningSlot1".to_string(),
+            "MelvorBase:PieceB".to_string(),
+        );
+        let split_stats = aggregate_stats(&catalog, &profile, &split_ld, &ctx);
+        assert!(approx_eq(
+            split_stats.component_value("MelvorBase:WoodcuttingAction", "FlatExperience"),
+            0.0,
+            1e-9
+        ));
+
+        // 2 pieces in SAME WC toolbelt -> CrossSkillSet triggers (+25 XP), CombatOnlySet still blocked!
+        let mut same_ld = SkillLoadout::default();
+        same_ld.toolbelt.insert(
+            "MelvorBase:WCSlot1".to_string(),
+            "MelvorBase:PieceA".to_string(),
+        );
+        same_ld.toolbelt.insert(
+            "MelvorBase:WCSlot2".to_string(),
+            "MelvorBase:PieceC".to_string(),
+        );
+        let same_stats = aggregate_stats(&catalog, &profile, &same_ld, &ctx);
+        assert!(approx_eq(
+            same_stats.component_value("MelvorBase:WoodcuttingAction", "FlatExperience"),
+            25.0,
+            1e-9
+        ));
+        assert!(approx_eq(
+            same_stats.component_value("MelvorBase:WoodcuttingAction", "PercentInterval"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // 4. Food passive bonuses_component isolation (M4)
+    {
+        let mut catalog = GameCatalog::default();
+        let mut combat_food = empty_item("MelvorBase:CombatPie", "Combat Pie");
+        combat_food.capabilities.food = Some(FoodCapability {
+            base_healing: 100,
+            bonuses: Some(ModifierBundle {
+                global: Vec::new(),
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:GlobalSkill".to_string(),
+                        name: "PercentExperience".to_string(),
+                    },
+                    value: 0.10,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: Vec::new(),
+            }),
+            bonuses_component: Some(ComponentRef {
+                entity: "MelvorBase:Combat".to_string(),
+                component: "Food".to_string(),
+            }),
+        });
+        catalog.items.insert(combat_food.id.clone(), combat_food);
+
+        let profile = PlayerProfile::default();
+        let mut loadout = SkillLoadout::default();
+        loadout.food = Some(ConsumableSlotConfig::new(
+            "MelvorBase:CombatPie",
+            DepletionMode::Infinite,
+        ));
+        let combat_stats =
+            aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_combat());
+        let agility_stats = aggregate_stats(
+            &catalog,
+            &profile,
+            &loadout,
+            &ModifierContext::for_skill("MelvorBase:Agility"),
+        );
+        assert!(approx_eq(
+            combat_stats.component_value("MelvorBase:GlobalSkill", "PercentExperience"),
+            0.10,
+            1e-9
+        ));
+        assert!(approx_eq(
+            agility_stats.component_value("MelvorBase:GlobalSkill", "PercentExperience"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // 5. StrengthRank4 cross-component Condition (Player CombatStyle modifying Enemy Armour) (Shard 5 H3)
+    {
+        let mut catalog = GameCatalog::default();
+        catalog.shop_purchases.insert(
+            "MelvorBase:StrengthRank4Test".to_string(),
+            mk_shop(
+                "MelvorBase:StrengthRank4Test",
+                vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".to_string(),
+                        name: "PercentCombatStatValue".to_string(),
+                    },
+                    value: -0.10,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                        "CombatStat": "MelvorBase:Armour"
+                    })),
+                    from_context: None,
+                    condition: Some(TypedData {
+                        kind: "MelvorBase:CharacterUsingCombatStyle".to_string(),
+                        data: json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" },
+                            "Style": "MelvorBase:Melee"
+                        }),
+                    }),
+                    scaling: None,
+                }],
+            ),
+        );
+        let mut profile = PlayerProfile::default();
+        profile
+            .shop_purchases
+            .insert("MelvorBase:StrengthRank4Test".to_string(), 1);
+        let loadout = SkillLoadout::default();
+
+        // Enemy is Magic, Player is Melee -> Condition checks Player style -> APPLIES (-0.10)!
+        let mut enemy_ctx_player_melee = ModifierContext::for_enemy();
+        enemy_ctx_player_melee.combat_style = Some("MelvorBase:Magic".to_string());
+        enemy_ctx_player_melee.player_combat_style = Some("MelvorBase:Melee".to_string());
+        enemy_ctx_player_melee.combat_stat = Some("MelvorBase:Armour".to_string());
+        let s1 = aggregate_stats(&catalog, &profile, &loadout, &enemy_ctx_player_melee);
+        assert!(approx_eq(
+            s1.component_value("MelvorBase:Character", "PercentCombatStatValue"),
+            -0.10,
+            1e-9
+        ));
+
+        // Enemy is Melee, Player is Magic -> Condition checks Player style -> DOES NOT APPLY (0.0)!
+        let mut enemy_ctx_player_magic = ModifierContext::for_enemy();
+        enemy_ctx_player_magic.combat_style = Some("MelvorBase:Melee".to_string());
+        enemy_ctx_player_magic.player_combat_style = Some("MelvorBase:Magic".to_string());
+        enemy_ctx_player_magic.combat_stat = Some("MelvorBase:Armour".to_string());
+        let s2 = aggregate_stats(&catalog, &profile, &loadout, &enemy_ctx_player_magic);
+        assert!(approx_eq(
+            s2.component_value("MelvorBase:Character", "PercentCombatStatValue"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // 6. Farming plot state (is_growing == Some(false), is_watered, can_compost) (Shard 1 H3 / Shard 8 L3)
+    {
+        let mut catalog = GameCatalog::default();
+        catalog.farming_categories.insert(
+            "MelvorBase:NoCompostCat".to_string(),
+            FarmingCategory {
+                id: "MelvorBase:NoCompostCat".to_string(),
+                display_name: "No Compost".to_string(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: true,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "FlatDiseaseProtection".to_string(),
+                    },
+                    value: 20.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                        "Plot": "Placeholder:Placeholder"
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.farming_plots.insert(
+            "MelvorBase:Plot1".to_string(),
+            FarmingPlot {
+                id: "MelvorBase:Plot1".to_string(),
+                display_name: "Plot 1".to_string(),
+                category: "MelvorBase:NoCompostCat".to_string(),
+                costs: CostBundle::default(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.farming_recipes.insert(
+            "MelvorBase:BonusFlower".to_string(),
+            FarmingRecipe {
+                id: "MelvorBase:BonusFlower".to_string(),
+                display_name: "Bonus Flower".to_string(),
+                icon: String::new(),
+                category: "MelvorBase:NoCompostCat".to_string(),
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:BonusFlowerItem".to_string(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: Vec::new(),
+                free_auto_watering_requirements: Vec::new(),
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 1000.0,
+                bonuses_when_grown: Some(ModifierBundle {
+                    global: Vec::new(),
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:WoodcuttingAction".to_string(),
+                            name: "FlatExperience".to_string(),
+                        },
+                        value: 10.0,
+                        local_context: Some(wc_component_ctx(None, None)),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    combat_effect: Vec::new(),
+                }),
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        let mut compost = empty_item("MelvorBase:TestCompost", "Test Compost");
+        compost.capabilities.compost = Some(CompostCapability {
+            compost_modifier_template: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:FarmingAction".to_string(),
+                    name: "FlatPestProtection".to_string(),
+                },
+                value: 30.0,
+                local_context: Some(json!({
+                    "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" },
+                    "Plot": "Placeholder:Placeholder"
+                })),
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+        });
+        catalog.items.insert(compost.id.clone(), compost);
+        catalog.shop_purchases.insert(
+            "MelvorBase:GrowBonusBoost".to_string(),
+            mk_shop(
+                "MelvorBase:GrowBonusBoost",
+                vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".to_string(),
+                        name: "PercentBonusesWhileGrowing".to_string(),
+                    },
+                    value: 0.5,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+            ),
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile
+            .shop_purchases
+            .insert("MelvorBase:GrowBonusBoost".to_string(), 1);
+        profile
+            .farming
+            .unlocked_plots
+            .insert("MelvorBase:Plot1".to_string());
+        // Plot with is_growing: Some(false), is_watered: true, compost set on can_compost=false category!
+        profile.farming.plot_assignments.insert(
+            "MelvorBase:Plot1".to_string(),
+            FarmingPlotAssignment {
+                recipe_id: Some("MelvorBase:BonusFlower".to_string()),
+                compost_item_id: Some("MelvorBase:TestCompost".to_string()),
+                auto_water: false,
+                is_watered: true,
+                providing_bonuses: false,
+                is_growing: Some(false),
+                ..Default::default()
+            },
+        );
+        let loadout = SkillLoadout::default();
+        let wc_s = aggregate_stats(
+            &catalog,
+            &profile,
+            &loadout,
+            &ModifierContext::for_skill("MelvorBase:Woodcutting"),
+        );
+        // is_growing == Some(false) must NOT emit PercentBonusesWhileGrowing phantom bonus!
+        assert!(approx_eq(
+            wc_s.component_value("MelvorBase:WoodcuttingAction", "FlatExperience"),
+            0.0,
+            1e-9
+        ));
+        // Now mark is_growing: Some(true) -> emits 50% of 10.0 = 5.0!
+        profile
+            .farming
+            .plot_assignments
+            .get_mut("MelvorBase:Plot1")
+            .unwrap()
+            .is_growing = Some(true);
+        let wc_s_grow = aggregate_stats(
+            &catalog,
+            &profile,
+            &loadout,
+            &ModifierContext::for_skill("MelvorBase:Woodcutting"),
+        );
+        assert!(approx_eq(
+            wc_s_grow.component_value("MelvorBase:WoodcuttingAction", "FlatExperience"),
+            5.0,
+            1e-9
+        ));
+
+        // Farming plot context: is_watered applies (+20 DiseaseProtection), can_compost=false blocks compost (0 PestProtection)!
+        let farm_ctx =
+            ModifierContext::for_skill("MelvorBase:Farming").with_farming_plot("MelvorBase:Plot1");
+        let farm_s = aggregate_stats(&catalog, &profile, &loadout, &farm_ctx);
+        assert!(approx_eq(
+            farm_s.component_value("MelvorBase:FarmingAction", "FlatDiseaseProtection"),
+            20.0,
+            1e-9
+        ));
+        assert!(approx_eq(
+            farm_s.component_value("MelvorBase:FarmingAction", "FlatPestProtection"),
+            0.0,
+            1e-9
+        ));
+    }
+
+    // 7. Standalone probability clamping for SkipStageChance & Equipment::PreservationChance (L1)
+    {
+        let mut catalog = GameCatalog::default();
+        catalog.shop_purchases.insert(
+            "MelvorBase:OvercapProbs".to_string(),
+            mk_shop(
+                "MelvorBase:OvercapProbs",
+                vec![
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:ThievingAction".to_string(),
+                            name: "SkipStageChance".to_string(),
+                        },
+                        value: 1.75,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Thieving", "Component": "Action" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Equipment".to_string(),
+                            name: "PreservationChance".to_string(),
+                        },
+                        value: -0.40,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Equipment" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                ],
+            ),
+        );
+        let mut profile = PlayerProfile::default();
+        profile
+            .shop_purchases
+            .insert("MelvorBase:OvercapProbs".to_string(), 1);
+        let loadout = SkillLoadout::default();
+        let th_s = aggregate_stats(
+            &catalog,
+            &profile,
+            &loadout,
+            &ModifierContext::for_skill("MelvorBase:Thieving"),
+        );
+        assert!(approx_eq(
+            th_s.component_value("MelvorBase:ThievingAction", "SkipStageChance"),
+            1.0,
+            1e-9
+        ));
+        let eq_s = aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_combat());
+        assert!(approx_eq(
+            eq_s.component_value("MelvorBase:Equipment", "PreservationChance"),
+            0.0,
+            1e-9
+        ));
+        // Also verify upper bound clamp (> 1.0 -> 1.0) on Equipment::PreservationChance
+        catalog.shop_purchases.insert(
+            "MelvorBase:EquipPresHigh".to_string(),
+            mk_shop(
+                "MelvorBase:EquipPresHigh",
+                vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Equipment".to_string(),
+                        name: "PreservationChance".to_string(),
+                    },
+                    value: 2.0,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Equipment" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+            ),
+        );
+        profile
+            .shop_purchases
+            .insert("MelvorBase:EquipPresHigh".to_string(), 1);
+        let eq_s_high =
+            aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_combat());
+        assert!(approx_eq(
+            eq_s_high.component_value("MelvorBase:Equipment", "PreservationChance"),
+            1.0,
+            1e-9
+        ));
     }
 }
