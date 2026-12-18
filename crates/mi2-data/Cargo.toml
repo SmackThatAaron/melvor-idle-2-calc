@@ -1,0 +1,15 @@
+[package]
+name = "mi2-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Patch-resilient Melvor Idle 2 game catalog, Tier-1/Tier-2 availability gate, requirement evaluator, and acquisition DAG index"
+
+[dependencies]
+mi2-pck = { path = "../mi2-pck" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

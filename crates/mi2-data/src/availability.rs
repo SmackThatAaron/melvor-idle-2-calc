@@ -1,0 +1,1130 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::GameCatalog;
+use crate::raw::extract_entity_config_ids;
+use crate::requirements::has_impossible_level;
+
+/// Explicitly hard-disabled IDs verified from `GamesByMalcs.Melvor2.dll` (`docs/formula-spec.md` §8).
+pub const DISABLED_SHOP_PURCHASES: &[&str] = &["MelvorBase:UnlockBonfire"];
+pub const DISABLED_EQUIPMENT_SLOTS: &[&str] = &["MelvorBase:RingSlot2"];
+pub const DISABLED_PRAYER_SLOTS: &[&str] = &["MelvorBase:UniqueCombatSlot"];
+pub const DISABLED_FARMING_CATEGORIES: &[&str] = &["MelvorBase:Distillery"];
+
+/// Summary statistics recorded by the Tier-1 availability gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier1FilterStats {
+    pub raw_items: usize,
+    pub live_items: usize,
+    pub stripped_items: Vec<String>,
+    pub reachability_iterations: usize,
+    pub raw_bonfires: usize,
+    pub live_bonfires: usize,
+    pub raw_shop_purchases: usize,
+    pub live_shop_purchases: usize,
+    pub raw_enemies: usize,
+    pub live_enemies: usize,
+    pub raw_combat_areas: usize,
+    pub live_combat_areas: usize,
+    pub raw_dungeons: usize,
+    pub live_dungeons: usize,
+    pub raw_quests: usize,
+    pub live_quests: usize,
+    pub raw_pets: usize,
+    pub live_pets: usize,
+    pub raw_imbuements: usize,
+    pub live_imbuements: usize,
+    pub raw_artisan_recipes: usize,
+    pub live_artisan_recipes: usize,
+    pub raw_equipment_slots: usize,
+    pub live_equipment_slots: usize,
+    pub raw_prayer_slots: usize,
+    pub live_prayer_slots: usize,
+    pub raw_farming_categories: usize,
+    pub live_farming_categories: usize,
+}
+
+/// Applies the strict Tier-1 Availability Gate in place on a normalized [`GameCatalog`].
+///
+/// Always hard-strips:
+/// 1. All `FiremakingBonfire` entries and `ShopPurchase:UnlockBonfire`
+/// 2. All DLL-verified disabled / impossible-level (`> 120`) features (`RingSlot2`, `UniqueCombatSlot`, `Distillery`, etc.)
+/// 3. Objects unreferenced by live `EntityConfig` registries (and transitive closures)
+/// 4. Items unreachable via fixed-point obtainability from live acquisition roots
+///
+/// Preserves live Early Access objects (e.g. `AutoEat2`, `AutoEat3`, `FishingRecipe`,
+/// `AgilityObstacle`, `CombatArea`, `Dungeon`) even when their icon path is `missing_artwork.png`.
+pub fn apply_tier1_availability_gate(
+    catalog: &mut GameCatalog,
+    entity_config: &HashMap<String, HashMap<String, serde_json::Value>>,
+) {
+    let mut stats = Tier1FilterStats {
+        raw_items: catalog.items.len(),
+        raw_bonfires: catalog.firemaking_bonfires.len(),
+        raw_shop_purchases: catalog.shop_purchases.len(),
+        raw_enemies: catalog.enemies.len(),
+        raw_combat_areas: catalog.combat_areas.len(),
+        raw_dungeons: catalog.dungeons.len(),
+        raw_quests: catalog.quests.len(),
+        raw_pets: catalog.pets.len(),
+        raw_imbuements: catalog.imbuements.len(),
+        raw_artisan_recipes: catalog.artisan_recipes.len(),
+        raw_equipment_slots: catalog.equipment_slots.len(),
+        raw_prayer_slots: catalog.prayer_slots.len(),
+        raw_farming_categories: catalog.farming_categories.len(),
+        ..Tier1FilterStats::default()
+    };
+
+    // 1. Always strip FiremakingBonfire completely (BonfireUnlocked is permanently false in v0.11.9).
+    catalog.firemaking_bonfires.clear();
+    stats.live_bonfires = 0;
+
+    let ec_set = |entity: &str, field: &str| -> HashSet<String> {
+        extract_entity_config_ids(entity_config, entity, field)
+            .into_iter()
+            .collect()
+    };
+
+    let ec_union_field = |field: &str| -> HashSet<String> {
+        let mut out = HashSet::new();
+        for entity_id in entity_config.keys() {
+            for id in extract_entity_config_ids(entity_config, entity_id, field) {
+                out.insert(id);
+            }
+        }
+        out
+    };
+
+    // Helper: filter a BTreeMap by EntityConfig set (if EC has that section populated) + predicate.
+    fn retain_by_ec<T>(
+        map: &mut BTreeMap<String, T>,
+        ec_ids: &HashSet<String>,
+        ec_section_present: bool,
+        mut keep: impl FnMut(&str, &T) -> bool,
+    ) {
+        map.retain(|id, val| {
+            let in_ec = !ec_section_present || ec_ids.contains(id);
+            in_ec && keep(id, val)
+        });
+    }
+
+    // 2. Equipment & Prayer slots (strip RingSlot2, UniqueCombatSlot, Level > 120, unattached).
+    let combat_present = entity_config.contains_key("MelvorBase:Combat");
+    let equip_slot_ec = ec_set("MelvorBase:Combat", "EquipmentSlots");
+    retain_by_ec(
+        &mut catalog.equipment_slots,
+        &equip_slot_ec,
+        combat_present && !equip_slot_ec.is_empty(),
+        |id, slot| {
+            !DISABLED_EQUIPMENT_SLOTS.contains(&id)
+                && !has_impossible_level(&slot.unlock_requirements)
+        },
+    );
+
+    let prayer_slot_ec = ec_set("MelvorBase:Combat", "PrayerSlots");
+    retain_by_ec(
+        &mut catalog.prayer_slots,
+        &prayer_slot_ec,
+        combat_present && !prayer_slot_ec.is_empty(),
+        |id, slot| {
+            !DISABLED_PRAYER_SLOTS.contains(&id) && !has_impossible_level(&slot.unlock_requirements)
+        },
+    );
+
+    let loadout_ec = ec_set("MelvorBase:Combat", "LoadoutSlots");
+    retain_by_ec(
+        &mut catalog.loadout_slots,
+        &loadout_ec,
+        combat_present && !loadout_ec.is_empty(),
+        |_, slot| !has_impossible_level(&slot.unlock_requirements),
+    );
+
+    // 3. Toolbelt slots, Pets, Mastery Guild across all skills.
+    let toolbelt_ec = ec_union_field("ToolbeltSlots");
+    retain_by_ec(
+        &mut catalog.toolbelt_slots,
+        &toolbelt_ec,
+        !toolbelt_ec.is_empty(),
+        |_, slot| !has_impossible_level(&slot.unlock_requirements),
+    );
+
+    let pets_ec = ec_union_field("Pets");
+    retain_by_ec(&mut catalog.pets, &pets_ec, !pets_ec.is_empty(), |_, _| {
+        true
+    });
+
+    let mg_cats_ec = ec_union_field("MasteryGuildCategories");
+    retain_by_ec(
+        &mut catalog.mastery_guild_categories,
+        &mg_cats_ec,
+        !mg_cats_ec.is_empty(),
+        |_, c| {
+            !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+        },
+    );
+
+    let mg_ranks_ec = ec_union_field("MasteryGuildRanks");
+    retain_by_ec(
+        &mut catalog.mastery_guild_ranks,
+        &mg_ranks_ec,
+        !mg_ranks_ec.is_empty(),
+        |_, _| true,
+    );
+
+    let mg_bonuses_ec = ec_union_field("MasteryGuildBonuses");
+    retain_by_ec(
+        &mut catalog.mastery_guild_bonuses,
+        &mg_bonuses_ec,
+        !mg_bonuses_ec.is_empty(),
+        |_, b| !has_impossible_level(&b.requirements),
+    );
+
+    let mg_tasks_ec = ec_union_field("MasteryGuildTasks");
+    retain_by_ec(
+        &mut catalog.mastery_guild_tasks,
+        &mg_tasks_ec,
+        !mg_tasks_ec.is_empty(),
+        |_, _| true,
+    );
+
+    // 4. Gathering & Artisan skills.
+    let wc_ec = ec_set("MelvorBase:Woodcutting", "Recipes");
+    retain_by_ec(
+        &mut catalog.woodcutting_recipes,
+        &wc_ec,
+        entity_config.contains_key("MelvorBase:Woodcutting"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    let overgrowth_ec = ec_set("MelvorBase:Woodcutting", "OvergrowthEffects");
+    retain_by_ec(
+        &mut catalog.overgrowth_effects,
+        &overgrowth_ec,
+        entity_config.contains_key("MelvorBase:Woodcutting") && !overgrowth_ec.is_empty(),
+        |_, _| true,
+    );
+
+    let mining_ec = ec_set("MelvorBase:Mining", "Recipes");
+    retain_by_ec(
+        &mut catalog.mining_recipes,
+        &mining_ec,
+        entity_config.contains_key("MelvorBase:Mining"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    let fishing_loc_ec = ec_set("MelvorBase:Fishing", "Locations");
+    retain_by_ec(
+        &mut catalog.fishing_locations,
+        &fishing_loc_ec,
+        entity_config.contains_key("MelvorBase:Fishing") && !fishing_loc_ec.is_empty(),
+        |_, l| {
+            !has_impossible_level(&l.requirements) && !has_impossible_level(&l.display_requirements)
+        },
+    );
+    let fishing_ec = ec_set("MelvorBase:Fishing", "Recipes");
+    retain_by_ec(
+        &mut catalog.fishing_recipes,
+        &fishing_ec,
+        entity_config.contains_key("MelvorBase:Fishing"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    let mut artisan_ec = HashSet::new();
+    let mut artisan_entity_present = false;
+    for skill in [
+        "MelvorBase:Smithing",
+        "MelvorBase:Fletching",
+        "MelvorBase:Crafting",
+        "MelvorBase:Runecrafting",
+        "MelvorBase:Beastcrafting",
+    ] {
+        if entity_config.contains_key(skill) {
+            artisan_entity_present = true;
+            artisan_ec.extend(ec_set(skill, "Recipes"));
+        }
+    }
+    retain_by_ec(
+        &mut catalog.artisan_recipes,
+        &artisan_ec,
+        artisan_entity_present,
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    let cooking_ec = ec_set("MelvorBase:Cooking", "Recipes");
+    retain_by_ec(
+        &mut catalog.cooking_recipes,
+        &cooking_ec,
+        entity_config.contains_key("MelvorBase:Cooking"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    let herblore_ec = ec_set("MelvorBase:Herblore", "Recipes");
+    retain_by_ec(
+        &mut catalog.herblore_recipes,
+        &herblore_ec,
+        entity_config.contains_key("MelvorBase:Herblore"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+    let herb_groups_ec = ec_set("MelvorBase:Herblore", "PotionGroups");
+    retain_by_ec(
+        &mut catalog.herblore_potion_groups,
+        &herb_groups_ec,
+        entity_config.contains_key("MelvorBase:Herblore") && !herb_groups_ec.is_empty(),
+        |_, g| {
+            !has_impossible_level(&g.requirements) && !has_impossible_level(&g.display_requirements)
+        },
+    );
+
+    let fm_ec = ec_set("MelvorBase:Firemaking", "Recipes");
+    retain_by_ec(
+        &mut catalog.firemaking_recipes,
+        &fm_ec,
+        entity_config.contains_key("MelvorBase:Firemaking"),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+    let fm_events_ec = ec_set("MelvorBase:Firemaking", "Events");
+    retain_by_ec(
+        &mut catalog.firemaking_events,
+        &fm_events_ec,
+        entity_config.contains_key("MelvorBase:Firemaking") && !fm_events_ec.is_empty(),
+        |_, e| !has_impossible_level(&e.requirements),
+    );
+
+    let reward_modes_ec = ec_union_field("RewardModes");
+    retain_by_ec(
+        &mut catalog.sacrificial_anvil_reward_modes,
+        &reward_modes_ec,
+        !reward_modes_ec.is_empty(),
+        |_, m| !has_impossible_level(&m.unlock_requirements),
+    );
+    retain_by_ec(
+        &mut catalog.astral_offerings_reward_modes,
+        &reward_modes_ec,
+        !reward_modes_ec.is_empty(),
+        |_, m| !has_impossible_level(&m.unlock_requirements),
+    );
+
+    // 5. Hunting.
+    let hunting_present = entity_config.contains_key("MelvorBase:Hunting");
+    let hunt_loc_ec = ec_set("MelvorBase:Hunting", "Locations");
+    retain_by_ec(
+        &mut catalog.hunting_locations,
+        &hunt_loc_ec,
+        hunting_present && !hunt_loc_ec.is_empty(),
+        |_, l| {
+            !has_impossible_level(&l.requirements) && !has_impossible_level(&l.display_requirements)
+        },
+    );
+    let hunt_animals_ec = ec_set("MelvorBase:Hunting", "Animals");
+    retain_by_ec(
+        &mut catalog.hunting_animals,
+        &hunt_animals_ec,
+        hunting_present,
+        |_, a| {
+            !has_impossible_level(&a.requirements) && !has_impossible_level(&a.display_requirements)
+        },
+    );
+    let live_species: HashSet<String> = catalog
+        .hunting_animals
+        .values()
+        .flat_map(|a| a.rare_species.iter().map(|s| s.species_id.clone()))
+        .collect();
+    if hunting_present {
+        catalog
+            .hunting_animal_species
+            .retain(|id, sp| live_species.contains(id) && !has_impossible_level(&sp.requirements));
+    }
+    let hunt_journal_ec = ec_set("MelvorBase:Hunting", "JournalLevelBonuses");
+    retain_by_ec(
+        &mut catalog.hunting_journal_bonuses,
+        &hunt_journal_ec,
+        hunting_present && !hunt_journal_ec.is_empty(),
+        |_, _| true,
+    );
+    let hunt_traps_ec = ec_set("MelvorBase:Hunting", "TrapTypes");
+    retain_by_ec(
+        &mut catalog.hunting_trap_types,
+        &hunt_traps_ec,
+        hunting_present && !hunt_traps_ec.is_empty(),
+        |_, _| true,
+    );
+    let hunt_tools_ec = ec_set("MelvorBase:Hunting", "Tools");
+    retain_by_ec(
+        &mut catalog.hunting_tools,
+        &hunt_tools_ec,
+        hunting_present && !hunt_tools_ec.is_empty(),
+        |_, _| true,
+    );
+
+    // 6. Agility (Courses -> transitive Paths -> Obstacles).
+    let agility_present = entity_config.contains_key("MelvorBase:Agility");
+    let ag_loc_ec = ec_set("MelvorBase:Agility", "Locations");
+    retain_by_ec(
+        &mut catalog.agility_locations,
+        &ag_loc_ec,
+        agility_present && !ag_loc_ec.is_empty(),
+        |_, l| {
+            !has_impossible_level(&l.requirements) && !has_impossible_level(&l.display_requirements)
+        },
+    );
+    let ag_tech_ec = ec_set("MelvorBase:Agility", "Techniques");
+    retain_by_ec(
+        &mut catalog.agility_techniques,
+        &ag_tech_ec,
+        agility_present && !ag_tech_ec.is_empty(),
+        |_, t| !has_impossible_level(&t.unlock_requirements),
+    );
+    let ag_courses_ec = ec_set("MelvorBase:Agility", "Courses");
+    retain_by_ec(
+        &mut catalog.agility_courses,
+        &ag_courses_ec,
+        agility_present,
+        |_, c| {
+            !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+        },
+    );
+    if agility_present {
+        let live_paths: HashSet<String> = catalog
+            .agility_courses
+            .values()
+            .flat_map(|c| c.paths.iter().cloned())
+            .collect();
+        catalog
+            .agility_course_paths
+            .retain(|id, _| live_paths.contains(id));
+
+        let mut live_obstacles: HashSet<String> = ec_set("MelvorBase:Agility", "Obstacles");
+        for path in catalog.agility_course_paths.values() {
+            live_obstacles.extend(path.obstacles.iter().cloned());
+        }
+        catalog
+            .agility_obstacles
+            .retain(|id, _| live_obstacles.contains(id));
+    }
+
+    // 7. Thieving.
+    let thieving_present = entity_config.contains_key("MelvorBase:Thieving");
+    let thieving_loc_ec = ec_set("MelvorBase:Thieving", "Categories");
+    retain_by_ec(
+        &mut catalog.thieving_locations,
+        &thieving_loc_ec,
+        thieving_present && !thieving_loc_ec.is_empty(),
+        |_, l| {
+            !has_impossible_level(&l.requirements) && !has_impossible_level(&l.display_requirements)
+        },
+    );
+    let thieving_ec = ec_set("MelvorBase:Thieving", "Recipes");
+    retain_by_ec(
+        &mut catalog.thieving_recipes,
+        &thieving_ec,
+        thieving_present,
+        |_, r| {
+            !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.access_requirements)
+                && !has_impossible_level(&r.display_requirements)
+        },
+    );
+    if thieving_present {
+        let live_distractions: HashSet<String> = catalog
+            .thieving_locations
+            .values()
+            .flat_map(|l| l.available_distractions.iter().cloned())
+            .collect();
+        if !live_distractions.is_empty() {
+            catalog.thieving_distractions.retain(|id, d| {
+                live_distractions.contains(id) && !has_impossible_level(&d.requirements)
+            });
+        }
+        let live_heists: HashSet<String> = catalog
+            .thieving_recipes
+            .values()
+            .flat_map(|r| r.heist_bonuses.iter().cloned())
+            .collect();
+        if !live_heists.is_empty() {
+            catalog
+                .thieving_heist_bonuses
+                .retain(|id, h| live_heists.contains(id) && !has_impossible_level(&h.requirements));
+        }
+    }
+
+    // 8. Astrology.
+    let astro_present = entity_config.contains_key("MelvorBase:Astrology");
+    let astro_const_ec = ec_set("MelvorBase:Astrology", "Constellations");
+    retain_by_ec(
+        &mut catalog.astrology_constellations,
+        &astro_const_ec,
+        astro_present,
+        |_, c| {
+            !has_impossible_level(&c.requirements)
+                && !has_impossible_level(&c.secondary_requirements)
+                && !has_impossible_level(&c.display_requirements)
+        },
+    );
+    if astro_present {
+        let mut live_nodes = HashSet::new();
+        let mut live_stars = HashSet::new();
+        let mut event_queue: Vec<String> = catalog.astrology_global_events.clone();
+        for c in catalog.astrology_constellations.values() {
+            live_nodes.extend(c.minor_nodes.iter().cloned());
+            live_nodes.extend(c.major_nodes.iter().cloned());
+            live_stars.extend(c.star_nodes.iter().cloned());
+            event_queue.extend(c.events.iter().cloned());
+        }
+        catalog.astrology_nodes.retain(|id, n| {
+            live_nodes.contains(id) && !has_impossible_level(&n.unlock_requirements)
+        });
+        catalog
+            .astrology_star_nodes
+            .retain(|id, _| live_stars.contains(id));
+
+        let mut live_events = HashSet::new();
+        while let Some(eid) = event_queue.pop() {
+            if !live_events.insert(eid.clone()) {
+                continue;
+            }
+            if let Some(table) = catalog.astrology_table_events.get(&eid) {
+                for row in &table.events {
+                    event_queue.push(row.event_id.clone());
+                }
+            }
+        }
+        catalog
+            .astrology_observation_events
+            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+        catalog
+            .astrology_table_events
+            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+        catalog
+            .astrology_item_events
+            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+        catalog
+            .astrology_bonuses_events
+            .retain(|id, e| live_events.contains(id) && !has_impossible_level(&e.requirements));
+    }
+
+    // 9. Farming & Grain Mill (strip Distillery + unattached).
+    let farming_present = entity_config.contains_key("MelvorBase:Farming");
+    let farm_cat_ec = ec_set("MelvorBase:Farming", "Categories");
+    retain_by_ec(
+        &mut catalog.farming_categories,
+        &farm_cat_ec,
+        farming_present && !farm_cat_ec.is_empty(),
+        |id, c| {
+            !DISABLED_FARMING_CATEGORIES.contains(&id)
+                && !has_impossible_level(&c.requirements)
+                && !has_impossible_level(&c.display_requirements)
+        },
+    );
+    let farm_plots_ec = ec_set("MelvorBase:Farming", "Plots");
+    let live_farm_cats: HashSet<String> = catalog.farming_categories.keys().cloned().collect();
+    retain_by_ec(
+        &mut catalog.farming_plots,
+        &farm_plots_ec,
+        farming_present && !farm_plots_ec.is_empty(),
+        |_, p| {
+            !DISABLED_FARMING_CATEGORIES.contains(&p.category.as_str())
+                && (live_farm_cats.is_empty() || live_farm_cats.contains(&p.category))
+                && !has_impossible_level(&p.requirements)
+                && !has_impossible_level(&p.display_requirements)
+        },
+    );
+    let farm_recipes_ec = ec_set("MelvorBase:Farming", "Recipes");
+    retain_by_ec(
+        &mut catalog.farming_recipes,
+        &farm_recipes_ec,
+        farming_present,
+        |_, r| {
+            !DISABLED_FARMING_CATEGORIES.contains(&r.category.as_str())
+                && (live_farm_cats.is_empty() || live_farm_cats.contains(&r.category))
+                && !has_impossible_level(&r.requirements)
+                && !has_impossible_level(&r.display_requirements)
+        },
+    );
+    let mill_ec = ec_set("MelvorBase:Farming", "GrainMill");
+    retain_by_ec(
+        &mut catalog.grain_mills,
+        &mill_ec,
+        farming_present && !mill_ec.is_empty(),
+        |_, m| !has_impossible_level(&m.requirements),
+    );
+    let mill_recipes_ec = ec_set("MelvorBase:Farming", "GrainMillRecipes");
+    retain_by_ec(
+        &mut catalog.grain_mill_recipes,
+        &mill_recipes_ec,
+        farming_present && !mill_recipes_ec.is_empty(),
+        |_, r| {
+            !has_impossible_level(&r.requirements) && !has_impossible_level(&r.display_requirements)
+        },
+    );
+
+    // 10. Ranching (transitive enclosure upgrades & animal variants).
+    let ranch_present = entity_config.contains_key("MelvorBase:Ranching");
+    let ranch_lands_ec = ec_set("MelvorBase:Ranching", "Land");
+    retain_by_ec(
+        &mut catalog.ranching_lands,
+        &ranch_lands_ec,
+        ranch_present && !ranch_lands_ec.is_empty(),
+        |_, l| {
+            !has_impossible_level(&l.requirements) && !has_impossible_level(&l.display_requirements)
+        },
+    );
+    if ranch_present {
+        let base_enclosures = ec_set("MelvorBase:Ranching", "Enclosures");
+        if !base_enclosures.is_empty() {
+            let mut reachable_enc = HashSet::new();
+            let mut queue: Vec<String> = base_enclosures.into_iter().collect();
+            while let Some(enc_id) = queue.pop() {
+                if !reachable_enc.insert(enc_id.clone()) {
+                    continue;
+                }
+                if let Some(enc) = catalog.ranching_enclosures.get(&enc_id)
+                    && let Some(next) = &enc.upgrades_to
+                {
+                    queue.push(next.clone());
+                }
+            }
+            catalog.ranching_enclosures.retain(|id, e| {
+                reachable_enc.contains(id)
+                    && !has_impossible_level(&e.requirements)
+                    && !has_impossible_level(&e.display_requirements)
+            });
+        }
+    }
+    let ranch_upgrades_ec = ec_set("MelvorBase:Ranching", "EnclosureUpgrades");
+    retain_by_ec(
+        &mut catalog.ranching_enclosure_upgrades,
+        &ranch_upgrades_ec,
+        ranch_present && !ranch_upgrades_ec.is_empty(),
+        |_, u| {
+            !has_impossible_level(&u.requirements) && !has_impossible_level(&u.display_requirements)
+        },
+    );
+    let ranch_animals_ec = ec_set("MelvorBase:Ranching", "Animals");
+    retain_by_ec(
+        &mut catalog.ranching_animals,
+        &ranch_animals_ec,
+        ranch_present,
+        |_, a| {
+            !has_impossible_level(&a.requirements) && !has_impossible_level(&a.display_requirements)
+        },
+    );
+    if ranch_present {
+        let mut live_variants = HashSet::new();
+        for a in catalog.ranching_animals.values() {
+            if let Some(bv) = &a.base_variant {
+                live_variants.insert(bv.clone());
+            }
+            for v in &a.variants {
+                live_variants.insert(v.variant_id.clone());
+            }
+        }
+        catalog
+            .ranching_animal_variants
+            .retain(|id, v| live_variants.contains(id) && !has_impossible_level(&v.requirements));
+    }
+
+    // 11. Shop & Quests.
+    let shop_present = entity_config.contains_key("MelvorBase:Shop");
+    let shop_cats_ec = ec_set("MelvorBase:Shop", "Categories");
+    retain_by_ec(
+        &mut catalog.shop_categories,
+        &shop_cats_ec,
+        shop_present && !shop_cats_ec.is_empty(),
+        |_, c| {
+            !has_impossible_level(&c.requirements) && !has_impossible_level(&c.display_requirements)
+        },
+    );
+    let shop_subcats_ec = ec_set("MelvorBase:Shop", "Subcategories");
+    retain_by_ec(
+        &mut catalog.shop_subcategories,
+        &shop_subcats_ec,
+        shop_present && !shop_subcats_ec.is_empty(),
+        |_, _| true,
+    );
+    let shop_purchases_ec = ec_set("MelvorBase:Shop", "Purchases");
+    retain_by_ec(
+        &mut catalog.shop_purchases,
+        &shop_purchases_ec,
+        shop_present,
+        |id, s| {
+            !DISABLED_SHOP_PURCHASES.contains(&id)
+                && !has_impossible_level(&s.requirements)
+                && !has_impossible_level(&s.display_requirements)
+        },
+    );
+
+    let quests_present = entity_config.contains_key("MelvorBase:Quests");
+    let quests_ec = ec_set("MelvorBase:Quests", "Quests");
+    retain_by_ec(&mut catalog.quests, &quests_ec, quests_present, |_, q| {
+        !has_impossible_level(&q.requirements) && !has_impossible_level(&q.display_requirements)
+    });
+
+    // 12. Combat Areas, Dungeons, Enemies, Prayers, Spells, Imbuements, Slayer Masters.
+    let combat_areas_ec = ec_set("MelvorBase:Combat", "Areas");
+    let area_cats_ec = ec_set("MelvorBase:Combat", "AreaCategories");
+    retain_by_ec(
+        &mut catalog.combat_area_categories,
+        &area_cats_ec,
+        combat_present && !area_cats_ec.is_empty(),
+        |_, _| true,
+    );
+    retain_by_ec(
+        &mut catalog.combat_areas,
+        &combat_areas_ec,
+        combat_present,
+        |_, a| {
+            !has_impossible_level(&a.unlock_requirements)
+                && !has_impossible_level(&a.display_requirements)
+        },
+    );
+    retain_by_ec(
+        &mut catalog.dungeons,
+        &combat_areas_ec,
+        combat_present,
+        |_, d| {
+            !has_impossible_level(&d.unlock_requirements)
+                && !has_impossible_level(&d.display_requirements)
+        },
+    );
+    if combat_present {
+        let mut live_enemy_ids = HashSet::new();
+        for a in catalog.combat_areas.values() {
+            live_enemy_ids.extend(a.enemies.iter().cloned());
+        }
+        for d in catalog.dungeons.values() {
+            for wave in &d.waves {
+                for entry in &wave.enemies {
+                    live_enemy_ids.insert(entry.enemy_id.clone());
+                }
+            }
+        }
+        catalog.enemies.retain(|id, e| {
+            live_enemy_ids.contains(id)
+                && !has_impossible_level(&e.requirements)
+                && !has_impossible_level(&e.display_requirements)
+        });
+    }
+
+    let prayers_ec = ec_set("MelvorBase:Combat", "Prayers");
+    retain_by_ec(
+        &mut catalog.prayers,
+        &prayers_ec,
+        combat_present && !prayers_ec.is_empty(),
+        |_, p| !has_impossible_level(&p.unlock_requirements),
+    );
+    let spell_books_ec = ec_set("MelvorBase:Combat", "SpellBooks");
+    retain_by_ec(
+        &mut catalog.spell_books,
+        &spell_books_ec,
+        combat_present && !spell_books_ec.is_empty(),
+        |_, b| !has_impossible_level(&b.requirements),
+    );
+    let spells_ec = ec_set("MelvorBase:Combat", "Spells");
+    retain_by_ec(
+        &mut catalog.magic_spells,
+        &spells_ec,
+        combat_present && !spells_ec.is_empty(),
+        |_, s| !has_impossible_level(&s.unlock_requirements),
+    );
+    let imbuements_ec = ec_set("MelvorBase:Combat", "Imbuements");
+    retain_by_ec(
+        &mut catalog.imbuements,
+        &imbuements_ec,
+        combat_present && !imbuements_ec.is_empty(),
+        |_, i| !has_impossible_level(&i.unlock_requirements),
+    );
+
+    let slayer_present = entity_config.contains_key("MelvorBase:Slayer");
+    let slayer_ec = ec_set("MelvorBase:Slayer", "SlayerMasters");
+    retain_by_ec(
+        &mut catalog.slayer_masters,
+        &slayer_ec,
+        slayer_present,
+        |_, m| !has_impossible_level(&m.unlock_requirements),
+    );
+    for master in catalog.slayer_masters.values_mut() {
+        master.areas.retain(|area_id| {
+            catalog.combat_areas.contains_key(area_id) || catalog.dungeons.contains_key(area_id)
+        });
+    }
+
+    let tw_present = entity_config.contains_key("MelvorBase:TimeAndWeather");
+    let day_ec = ec_set("MelvorBase:TimeAndWeather", "DaySegments");
+    retain_by_ec(
+        &mut catalog.day_segments,
+        &day_ec,
+        tw_present && !day_ec.is_empty(),
+        |_, _| true,
+    );
+    let weather_ec = ec_set("MelvorBase:TimeAndWeather", "WeatherTypes");
+    retain_by_ec(
+        &mut catalog.weather_types,
+        &weather_ec,
+        tw_present && !weather_ec.is_empty(),
+        |_, _| true,
+    );
+
+    let rare_events_ec = ec_union_field("GlobalTimedEvents");
+    retain_by_ec(
+        &mut catalog.rare_bonuses_events,
+        &rare_events_ec,
+        !rare_events_ec.is_empty(),
+        |_, e| !has_impossible_level(&e.requirements),
+    );
+
+    // 13. Fixed-point item obtainability reachability across all live acquisition roots.
+    let mut rules: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+
+    // Unconditional gathering roots
+    for r in catalog.woodcutting_recipes.values() {
+        let mut prods = vec![r.product.item_id.clone()];
+        prods.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        prods.extend(r.random_products_per_cut.iter().map(|p| p.item_id.clone()));
+        rules.push((Vec::new(), prods));
+    }
+    for r in catalog.mining_recipes.values() {
+        let mut prods = vec![r.product.item_id.clone()];
+        prods.extend(r.random_products_per_hit.iter().map(|p| p.item_id.clone()));
+        if let Some(bar) = &r.bar_item {
+            prods.push(bar.clone());
+        }
+        if let Some(stone) = &r.stone_item {
+            prods.push(stone.clone());
+        }
+        if let Some(ess) = &r.essence_item {
+            prods.push(ess.clone());
+        }
+        rules.push((Vec::new(), prods));
+    }
+    if !catalog.mining_stone_items.is_empty() || !catalog.mining_essence_items.is_empty() {
+        let mut prods = catalog.mining_stone_items.clone();
+        prods.extend(catalog.mining_essence_items.iter().cloned());
+        rules.push((Vec::new(), prods));
+    }
+    for r in catalog.fishing_recipes.values() {
+        let mut prods = Vec::new();
+        if let Some(junk) = &r.junk_item {
+            prods.push(junk.clone());
+        }
+        prods.extend(r.random_products.iter().map(|p| p.item_id.clone()));
+        prods.extend(r.special_products.iter().map(|p| p.item_id.clone()));
+        rules.push((Vec::new(), prods));
+    }
+    for a in catalog.hunting_animals.values() {
+        let mut prods: Vec<String> = a.products.iter().map(|p| p.item_id.clone()).collect();
+        prods.extend(a.surveying_products.iter().map(|p| p.item_id.clone()));
+        for sp_ref in &a.rare_species {
+            if let Some(sp) = catalog.hunting_animal_species.get(&sp_ref.species_id) {
+                prods.extend(sp.extra_products.iter().map(|p| p.item_id.clone()));
+            }
+        }
+        rules.push((Vec::new(), prods));
+    }
+    for r in catalog.thieving_recipes.values() {
+        let mut prods = Vec::new();
+        prods.extend(r.common_drop_table.iter().map(|d| d.item_id.clone()));
+        prods.extend(r.rare_drop_table.iter().map(|d| d.item_id.clone()));
+        prods.extend(r.completion_drop_table.iter().map(|d| d.item_id.clone()));
+        rules.push((Vec::new(), prods));
+    }
+    for e in catalog.astrology_item_events.values() {
+        rules.push((Vec::new(), vec![e.item_id.clone()]));
+    }
+    for e in catalog.firemaking_events.values() {
+        if let Some(reward) = &e.reward {
+            rules.push((Vec::new(), vec![reward.item_id.clone()]));
+        }
+    }
+    for rm in catalog.sacrificial_anvil_reward_modes.values() {
+        let prods = rm.collectables.iter().map(|c| c.item_id.clone()).collect();
+        rules.push((Vec::new(), prods));
+    }
+    for rm in catalog.astral_offerings_reward_modes.values() {
+        let prods = rm.rewards.iter().map(|r| r.item_id.clone()).collect();
+        rules.push((Vec::new(), prods));
+    }
+    for e in catalog.enemies.values() {
+        rules.push((Vec::new(), e.drops.all_item_ids()));
+    }
+    for a in catalog.combat_areas.values() {
+        if let Some(rewards) = &a.rewards {
+            rules.push((Vec::new(), rewards.all_item_ids()));
+        }
+    }
+    for d in catalog.dungeons.values() {
+        rules.push((Vec::new(), d.rewards.all_item_ids()));
+    }
+    for q in catalog.quests.values() {
+        let prods = q.rewards.items.iter().map(|i| i.item_id.clone()).collect();
+        rules.push((Vec::new(), prods));
+    }
+    for b in catalog.mastery_guild_bonuses.values() {
+        let prods = b.rewards.items.iter().map(|i| i.item_id.clone()).collect();
+        rules.push((Vec::new(), prods));
+    }
+
+    // Input-dependent producers
+    for r in catalog.artisan_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
+        rules.push((reqs, prods));
+    }
+    for r in catalog.cooking_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
+        rules.push((reqs, prods));
+    }
+    for r in catalog.herblore_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
+        rules.push((reqs, prods));
+    }
+    for r in catalog.firemaking_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        let prods = r.products.iter().map(|p| p.item_id.clone()).collect();
+        rules.push((reqs, prods));
+    }
+    for r in catalog.farming_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        rules.push((reqs, vec![r.product.item_id.clone()]));
+    }
+    for r in catalog.grain_mill_recipes.values() {
+        let reqs = r
+            .ingredients
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        rules.push((reqs, vec![r.product.item_id.clone()]));
+    }
+    for a in catalog.ranching_animals.values() {
+        let reqs = a
+            .purchase_costs
+            .items
+            .iter()
+            .map(|i| i.item_id.clone())
+            .collect();
+        let prods = a.products.iter().map(|p| p.item_id.clone()).collect();
+        rules.push((reqs, prods));
+    }
+    for c in catalog.agility_courses.values() {
+        let reqs = c
+            .entry_cost
+            .as_ref()
+            .map(|ec| ec.items.iter().map(|i| i.item_id.clone()).collect())
+            .unwrap_or_default();
+        let mut prods = Vec::new();
+        if let Some(rewards) = &c.completion_rewards {
+            prods.extend(rewards.items.iter().map(|i| i.item_id.clone()));
+        }
+        for timed in &c.timed_completion_rewards {
+            prods.extend(timed.items.iter().map(|i| i.item_id.clone()));
+        }
+        for path_id in &c.paths {
+            if let Some(path) = catalog.agility_course_paths.get(path_id) {
+                prods.extend(
+                    path.random_obstacle_products
+                        .iter()
+                        .map(|p| p.item_id.clone()),
+                );
+            }
+        }
+        rules.push((reqs, prods));
+    }
+    for s in catalog.shop_purchases.values() {
+        if !s.provides.items.is_empty() {
+            let reqs = s.costs.items.iter().map(|i| i.item_id.clone()).collect();
+            let prods = s.provides.items.iter().map(|i| i.item_id.clone()).collect();
+            rules.push((reqs, prods));
+        }
+    }
+    for u in catalog.item_upgrades.values() {
+        if has_impossible_level(&u.requirements) || has_impossible_level(&u.display_requirements) {
+            continue;
+        }
+        let reqs = u.costs.items.iter().map(|i| i.item_id.clone()).collect();
+        rules.push((reqs, vec![u.upgraded_item.clone()]));
+    }
+    for (item_id, item) in &catalog.items {
+        if let Some(openable) = &item.capabilities.openable {
+            if has_impossible_level(&openable.requirements) {
+                continue;
+            }
+            let mut prods: Vec<String> = openable
+                .always_drops
+                .iter()
+                .map(|d| d.item_id.clone())
+                .collect();
+            prods.extend(openable.drop_table.iter().map(|d| d.item_id.clone()));
+            rules.push((vec![item_id.clone()], prods));
+        }
+    }
+
+    // Iterate to fixed point.
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut iterations = 0usize;
+    loop {
+        iterations += 1;
+        let before = reachable.len();
+        for (reqs, prods) in &rules {
+            if reqs.iter().all(|r| reachable.contains(r)) {
+                for p in prods {
+                    if catalog.items.contains_key(p) {
+                        reachable.insert(p.clone());
+                    }
+                }
+            }
+        }
+        if reachable.len() == before {
+            break;
+        }
+    }
+
+    // Strip unreachable items (and record stripped IDs for diagnostics).
+    let mut stripped_items = Vec::new();
+    catalog.items.retain(|id, _| {
+        let keep = reachable.contains(id);
+        if !keep {
+            stripped_items.push(id.clone());
+        }
+        keep
+    });
+
+    // Clean dependent registries so no Tier-1 stripped item leaks into upgrades or recipes.
+    catalog.item_upgrades.retain(|_, u| {
+        !has_impossible_level(&u.requirements)
+            && !has_impossible_level(&u.display_requirements)
+            && catalog.items.contains_key(&u.upgraded_item)
+            && u.costs
+                .items
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.artisan_recipes.retain(|_, r| {
+        r.ingredients
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.cooking_recipes.retain(|_, r| {
+        r.ingredients
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.herblore_recipes.retain(|_, r| {
+        r.ingredients
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.firemaking_recipes.retain(|_, r| {
+        r.ingredients
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.farming_recipes.retain(|_, r| {
+        catalog.items.contains_key(&r.product.item_id)
+            && r.ingredients
+                .items
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.grain_mill_recipes.retain(|_, r| {
+        catalog.items.contains_key(&r.product.item_id)
+            && r.ingredients
+                .items
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.shop_purchases.retain(|_, sp| {
+        sp.costs
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+            && sp
+                .provides
+                .items
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.ranching_animals.retain(|_, a| {
+        a.purchase_costs
+            .items
+            .iter()
+            .all(|i| catalog.items.contains_key(&i.item_id))
+    });
+    catalog.agility_courses.retain(|_, c| {
+        c.entry_cost.as_ref().is_none_or(|ec| {
+            ec.items
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
+        })
+    });
+    for set_bonus in catalog.equipment_set_bonuses.values_mut() {
+        set_bonus
+            .items
+            .retain(|item_id| catalog.items.contains_key(item_id));
+    }
+    catalog
+        .equipment_set_bonuses
+        .retain(|_, sb| !sb.items.is_empty());
+
+    stats.live_items = catalog.items.len();
+    stats.stripped_items = stripped_items;
+    stats.reachability_iterations = iterations;
+    stats.live_shop_purchases = catalog.shop_purchases.len();
+    stats.live_enemies = catalog.enemies.len();
+    stats.live_combat_areas = catalog.combat_areas.len();
+    stats.live_dungeons = catalog.dungeons.len();
+    stats.live_quests = catalog.quests.len();
+    stats.live_pets = catalog.pets.len();
+    stats.live_imbuements = catalog.imbuements.len();
+    stats.live_artisan_recipes = catalog.artisan_recipes.len();
+    stats.live_equipment_slots = catalog.equipment_slots.len();
+    stats.live_prayer_slots = catalog.prayer_slots.len();
+    stats.live_farming_categories = catalog.farming_categories.len();
+
+    catalog.tier1_stats = stats;
+}

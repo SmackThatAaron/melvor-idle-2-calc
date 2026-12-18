@@ -1,0 +1,1066 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::profile::PlayerProfile;
+use crate::raw::RawTypedData;
+use crate::{GameCatalog, SchemaWarning, SchemaWarningKind};
+
+/// Maximum live skill level ceiling for Tier-1 gating (`Level > 120` is hard-disabled in Melvor Idle 2 v0.11.9).
+pub const MAX_LIVE_SKILL_LEVEL: u32 = 120;
+
+/// A single condition inside a Melvor Idle 2 `ConditionGroup`.
+///
+/// Mirrors `GamesByMalcs.Melvor2.Conditions.ConditionGroup`:
+/// - When `reqs[i + 1].is_or == true`, `reqs[i]` starts an OR group spanning all contiguous
+///   following entries with `is_or == true` (satisfied when ANY entry in the group is met).
+/// - All remaining entries are AND conditions (every one must be met).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Requirement {
+    #[serde(default)]
+    pub is_or: bool,
+    pub kind: RequirementKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RequirementKind {
+    Level {
+        skill_id: String,
+        level: u32,
+    },
+    ShopPurchase {
+        purchase_id: String,
+        amount: u32,
+    },
+    QuestComplete {
+        quest_id: String,
+    },
+    QuestStepActive {
+        quest_id: String,
+        step: u32,
+        task: Option<u32>,
+        goal_id_incomplete: Option<String>,
+    },
+    QuestTaskGoalActive {
+        quest_id: String,
+        step: u32,
+        task: u32,
+        goal_id: String,
+    },
+    MasteryGuildRank {
+        skill_id: String,
+        rank_id: String,
+    },
+    AstrologyMajorNodeUnlocked {
+        major_node_id: String,
+    },
+    AgilityTechniqueLevel {
+        technique_id: String,
+        level: u32,
+    },
+    AgilityNumTechniquesLevel {
+        num_techniques: u32,
+        level: u32,
+    },
+    EquipmentItemEquipped {
+        item_id: String,
+        quantity: u32,
+    },
+    ToolbeltItemEquipped {
+        skill_id: String,
+        item_id: String,
+        quantity: u32,
+    },
+    ItemStatistic {
+        statistic_id: String,
+        item_id: String,
+        value: f64,
+    },
+    EnemyStatistic {
+        statistic_id: String,
+        enemy_id: String,
+        value: f64,
+    },
+    DungeonStatistic {
+        statistic_id: String,
+        dungeon_id: String,
+        value: f64,
+    },
+    SlayerMasterStatistic {
+        statistic_id: String,
+        master_id: String,
+        value: f64,
+    },
+    AgilityCourseStatistic {
+        statistic_id: String,
+        course_id: String,
+        value: f64,
+    },
+    AstrologyEventStatistic {
+        statistic_id: String,
+        event_id: String,
+        value: f64,
+    },
+    HuntingAnimalStatistic {
+        statistic_id: String,
+        animal_id: String,
+        value: f64,
+    },
+    HuntingAnimalSpecies {
+        statistic_id: String,
+        species_id: String,
+        value: f64,
+    },
+    FarmingRecipeStatistic {
+        statistic_id: String,
+        recipe_id: String,
+        value: f64,
+    },
+    CurrencyStatistic {
+        statistic_id: String,
+        currency_id: String,
+        value: f64,
+    },
+    DemoLocked,
+    /// Dynamic runtime/action state requirements (e.g., active combat stance/prayer/slayer task).
+    RuntimeState {
+        state_type: String,
+        data: serde_json::Value,
+    },
+    /// Patch-resilient fallback for future Early Access requirement types.
+    Unknown {
+        raw_type: String,
+        data: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnmetRequirement {
+    pub kind: String,
+    pub description: String,
+    pub target_id: Option<String>,
+    pub required: Option<f64>,
+    pub current: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RequirementStatus {
+    Unlocked,
+    Locked(Vec<UnmetRequirement>),
+}
+
+impl RequirementStatus {
+    pub fn is_unlocked(&self) -> bool {
+        matches!(self, Self::Unlocked)
+    }
+
+    pub fn unmet(&self) -> &[UnmetRequirement] {
+        match self {
+            Self::Unlocked => &[],
+            Self::Locked(unmet) => unmet,
+        }
+    }
+}
+
+/// Lightweight read-only lookup metadata extracted from [`GameCatalog`] for requirement
+/// evaluation and readable badge descriptions (stored inside [`crate::acquisition::AcquisitionIndex`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequirementLookup {
+    /// Localized display names for skills, items, shops, quests, ranks, enemies, dungeons, etc.
+    pub display_names: HashMap<String, String>,
+    /// Mastery guild rank ID -> `(skill_id, point_percent_required)`.
+    pub mastery_rank_thresholds: HashMap<String, (String, f64)>,
+}
+
+impl RequirementLookup {
+    pub fn from_catalog(catalog: &GameCatalog) -> Self {
+        let mut display_names = HashMap::new();
+        for (id, skill) in &catalog.skills {
+            display_names.insert(id.clone(), skill.display_name.clone());
+        }
+        for (id, item) in &catalog.items {
+            display_names.insert(id.clone(), item.display_name.clone());
+        }
+        for (id, shop) in &catalog.shop_purchases {
+            display_names.insert(id.clone(), shop.display_name.clone());
+        }
+        for (id, quest) in &catalog.quests {
+            display_names.insert(id.clone(), quest.display_name.clone());
+        }
+        for (id, rank) in &catalog.mastery_guild_ranks {
+            display_names.insert(id.clone(), rank.display_name.clone());
+        }
+        for (id, enemy) in &catalog.enemies {
+            display_names.insert(id.clone(), enemy.display_name.clone());
+        }
+        for (id, dungeon) in &catalog.dungeons {
+            display_names.insert(id.clone(), dungeon.display_name.clone());
+        }
+        for (id, master) in &catalog.slayer_masters {
+            display_names.insert(id.clone(), master.display_name.clone());
+        }
+        for (id, tech) in &catalog.agility_techniques {
+            display_names.insert(id.clone(), tech.display_name.clone());
+        }
+        for (id, course) in &catalog.agility_courses {
+            display_names.insert(id.clone(), course.display_name.clone());
+        }
+        for (id, node) in &catalog.astrology_nodes {
+            display_names.insert(id.clone(), node.display_name.clone());
+        }
+        for (id, animal) in &catalog.hunting_animals {
+            display_names.insert(id.clone(), animal.display_name.clone());
+        }
+        for (id, species) in &catalog.hunting_animal_species {
+            display_names.insert(id.clone(), species.display_name.clone());
+        }
+        for (id, crop) in &catalog.farming_recipes {
+            display_names.insert(id.clone(), crop.display_name.clone());
+        }
+        for (id, currency) in &catalog.currencies {
+            display_names.insert(id.clone(), currency.display_name.clone());
+        }
+
+        let mut mastery_rank_thresholds = HashMap::new();
+        for (rank_id, rank) in &catalog.mastery_guild_ranks {
+            if let Some(skill_id) = &rank.skill_id {
+                mastery_rank_thresholds.insert(
+                    rank_id.clone(),
+                    (skill_id.clone(), rank.point_percent_required),
+                );
+            }
+        }
+
+        Self {
+            display_names,
+            mastery_rank_thresholds,
+        }
+    }
+
+    fn label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.display_names
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or_else(|| id.rsplit_once(':').map_or(id, |(_, local)| local))
+    }
+}
+
+/// Parses a list of raw JSON requirements into strongly typed [`Requirement`] entries,
+/// recording [`SchemaWarningKind::UnknownRequirement`] for any future unmodeled types.
+pub fn parse_requirements(
+    raw_reqs: &[RawTypedData],
+    path: &str,
+    warnings: &mut Vec<SchemaWarning>,
+) -> Vec<Requirement> {
+    raw_reqs
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| parse_single_requirement(raw, &format!("{path}[{idx}]"), warnings))
+        .collect()
+}
+
+fn parse_single_requirement(
+    raw: &RawTypedData,
+    path: &str,
+    warnings: &mut Vec<SchemaWarning>,
+) -> Requirement {
+    for extra_key in raw.extra.keys() {
+        warnings.push(SchemaWarning {
+            kind: SchemaWarningKind::UnknownField,
+            path: path.to_string(),
+            key: extra_key.clone(),
+            detail: format!("Unknown field `{extra_key}` on requirement `{}`", raw.kind),
+        });
+    }
+
+    let data = &raw.data;
+    let is_or = data
+        .get("IsOr")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let str_field = |k: &str| -> String {
+        data.get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let entity_field = || -> String {
+        data.get("Component")
+            .and_then(|c| c.get("Entity"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let u32_field = |k: &str, default: u32| -> u32 {
+        data.get(k)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(default)
+    };
+    let f64_field = |k: &str| -> f64 {
+        data.get(k)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+    };
+
+    let kind = match raw.kind.as_str() {
+        "MelvorBase:Level" => RequirementKind::Level {
+            skill_id: entity_field(),
+            level: u32_field("Level", 1),
+        },
+        "MelvorBase:ShopPurchase" => RequirementKind::ShopPurchase {
+            purchase_id: str_field("ShopPurchase"),
+            amount: u32_field("Amount", 1),
+        },
+        "MelvorBase:QuestComplete" => RequirementKind::QuestComplete {
+            quest_id: str_field("Quest"),
+        },
+        "MelvorBase:QuestStepActive" => RequirementKind::QuestStepActive {
+            quest_id: str_field("Quest"),
+            step: u32_field("Step", 0),
+            task: data
+                .get("Task")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            goal_id_incomplete: data
+                .get("GoalIdIncomplete")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+        },
+        "MelvorBase:QuestTaskGoalActive" => RequirementKind::QuestTaskGoalActive {
+            quest_id: str_field("Quest"),
+            step: u32_field("Step", 0),
+            task: u32_field("Task", 0),
+            goal_id: str_field("GoalId"),
+        },
+        "MelvorBase:MasteryGuildRank" => RequirementKind::MasteryGuildRank {
+            skill_id: entity_field(),
+            rank_id: str_field("Rank"),
+        },
+        "MelvorBase:AstrologyMajorNodeUnlocked" => RequirementKind::AstrologyMajorNodeUnlocked {
+            major_node_id: str_field("MajorNode"),
+        },
+        "MelvorBase:AgilityTechniqueLevel" => RequirementKind::AgilityTechniqueLevel {
+            technique_id: str_field("Technique"),
+            level: u32_field("Level", 1),
+        },
+        "MelvorBase:AgilityNumTechniquesLevel" => RequirementKind::AgilityNumTechniquesLevel {
+            num_techniques: u32_field("NumTechniques", 1),
+            level: u32_field("Level", 1),
+        },
+        "MelvorBase:EquipmentItemEquipped" => RequirementKind::EquipmentItemEquipped {
+            item_id: str_field("Item"),
+            quantity: u32_field("Quantity", 1),
+        },
+        "MelvorBase:ToolbeltItemEquipped" => RequirementKind::ToolbeltItemEquipped {
+            skill_id: entity_field(),
+            item_id: str_field("Item"),
+            quantity: u32_field("Quantity", 1),
+        },
+        "MelvorBase:ItemStatistic" => RequirementKind::ItemStatistic {
+            statistic_id: str_field("Statistic"),
+            item_id: str_field("Item"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:EnemyStatistic" => RequirementKind::EnemyStatistic {
+            statistic_id: str_field("Statistic"),
+            enemy_id: str_field("Enemy"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:DungeonStatistic" => RequirementKind::DungeonStatistic {
+            statistic_id: str_field("Statistic"),
+            dungeon_id: str_field("Dungeon"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:SlayerMasterStatistic" => RequirementKind::SlayerMasterStatistic {
+            statistic_id: str_field("Statistic"),
+            master_id: str_field("Master"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:AgilityCourseStatistic" => RequirementKind::AgilityCourseStatistic {
+            statistic_id: str_field("Statistic"),
+            course_id: str_field("Course"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:AstrologyEventStatistic" => RequirementKind::AstrologyEventStatistic {
+            statistic_id: str_field("Statistic"),
+            event_id: str_field("Event"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:HuntingAnimalStatistic" => RequirementKind::HuntingAnimalStatistic {
+            statistic_id: str_field("Statistic"),
+            animal_id: str_field("Animal"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:HuntingAnimalSpecies" => RequirementKind::HuntingAnimalSpecies {
+            statistic_id: str_field("Statistic"),
+            species_id: str_field("Species"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:FarmingRecipe" => RequirementKind::FarmingRecipeStatistic {
+            statistic_id: str_field("Statistic"),
+            recipe_id: str_field("Recipe"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:CurrencyStatistic" => RequirementKind::CurrencyStatistic {
+            statistic_id: str_field("Statistic"),
+            currency_id: str_field("Currency"),
+            value: f64_field("Value"),
+        },
+        "MelvorBase:DemoLocked" => RequirementKind::DemoLocked,
+        "MelvorBase:ActionIsActive"
+        | "MelvorBase:CharacterUsingCombatStyle"
+        | "MelvorBase:CharacterUsingStance"
+        | "MelvorBase:FightingSlayerTask"
+        | "MelvorBase:PrayerActive" => RequirementKind::RuntimeState {
+            state_type: raw.kind.clone(),
+            data: data.clone(),
+        },
+        other => {
+            warnings.push(SchemaWarning {
+                kind: SchemaWarningKind::UnknownRequirement,
+                path: path.to_string(),
+                key: other.to_string(),
+                detail: format!("Unmodeled requirement type `{other}` retained conservatively"),
+            });
+            RequirementKind::Unknown {
+                raw_type: other.to_string(),
+                data: data.clone(),
+            }
+        }
+    };
+
+    Requirement { is_or, kind }
+}
+
+/// Returns `true` if any requirement is an impossible level gate (`Level > 120`).
+pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
+    reqs.iter().any(|req| {
+        matches!(
+            req.kind,
+            RequirementKind::Level { level, .. } if level > MAX_LIVE_SKILL_LEVEL
+        )
+    })
+}
+
+/// Evaluates a Melvor Idle 2 `ConditionGroup` against `profile` and `catalog`.
+pub fn evaluate_requirements(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    catalog: &GameCatalog,
+) -> RequirementStatus {
+    let lookup = RequirementLookup::from_catalog(catalog);
+    evaluate_requirements_with_lookup(reqs, profile, &lookup)
+}
+
+/// Evaluates a `ConditionGroup` using a pre-built [`RequirementLookup`].
+pub fn evaluate_requirements_with_lookup(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    lookup: &RequirementLookup,
+) -> RequirementStatus {
+    if reqs.is_empty() {
+        return RequirementStatus::Unlocked;
+    }
+
+    // Partition into AND entries and contiguous OR groups matching
+    // `GamesByMalcs.Melvor2.Conditions.ConditionGroup` constructor verbatim.
+    let mut and_entries: Vec<&Requirement> = Vec::new();
+    let mut or_groups: Vec<Vec<&Requirement>> = Vec::new();
+    let mut current_or: Option<Vec<&Requirement>> = None;
+
+    for (i, req) in reqs.iter().enumerate() {
+        if req.is_or
+            && let Some(group) = current_or.as_mut()
+        {
+            group.push(req);
+            continue;
+        }
+        if let Some(group) = current_or.take() {
+            or_groups.push(group);
+        }
+        if i + 1 < reqs.len() && reqs[i + 1].is_or {
+            current_or = Some(vec![req]);
+        } else {
+            and_entries.push(req);
+        }
+    }
+    if let Some(group) = current_or {
+        or_groups.push(group);
+    }
+
+    let mut unmet = Vec::new();
+
+    for req in and_entries {
+        if let Some(reason) = eval_single(req, profile, lookup) {
+            unmet.push(reason);
+        }
+    }
+
+    for group in or_groups {
+        let mut group_unmet = Vec::new();
+        let mut any_met = false;
+        for req in group {
+            match eval_single(req, profile, lookup) {
+                None => {
+                    any_met = true;
+                    break;
+                }
+                Some(reason) => group_unmet.push(reason),
+            }
+        }
+        if !any_met {
+            if group_unmet.len() == 1 {
+                unmet.extend(group_unmet);
+            } else {
+                let joined = group_unmet
+                    .iter()
+                    .map(|u| u.description.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                unmet.push(UnmetRequirement {
+                    kind: "OrGroup".to_string(),
+                    description: format!("Requires any of: {joined}"),
+                    target_id: None,
+                    required: None,
+                    current: None,
+                });
+            }
+        }
+    }
+
+    if unmet.is_empty() {
+        RequirementStatus::Unlocked
+    } else {
+        RequirementStatus::Locked(unmet)
+    }
+}
+
+fn eval_single(
+    req: &Requirement,
+    profile: &PlayerProfile,
+    lookup: &RequirementLookup,
+) -> Option<UnmetRequirement> {
+    match &req.kind {
+        RequirementKind::Level { skill_id, level } => {
+            let cur = profile.skill_level(skill_id);
+            if cur >= *level {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "Level".to_string(),
+                    description: format!(
+                        "{} Level {} (current: {})",
+                        lookup.label(skill_id),
+                        level,
+                        cur
+                    ),
+                    target_id: Some(skill_id.clone()),
+                    required: Some(f64::from(*level)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::ShopPurchase {
+            purchase_id,
+            amount,
+        } => {
+            let cur = profile.shop_purchase_count(purchase_id);
+            if cur >= *amount {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "ShopPurchase".to_string(),
+                    description: format!(
+                        "Shop purchase {} x{} (owned: {})",
+                        lookup.label(purchase_id),
+                        amount,
+                        cur
+                    ),
+                    target_id: Some(purchase_id.clone()),
+                    required: Some(f64::from(*amount)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::QuestComplete { quest_id } => {
+            if profile.has_completed_quest(quest_id) {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "QuestComplete".to_string(),
+                    description: format!("Complete quest {}", lookup.label(quest_id)),
+                    target_id: Some(quest_id.clone()),
+                    required: Some(1.0),
+                    current: Some(0.0),
+                })
+            }
+        }
+        RequirementKind::QuestStepActive { quest_id, step, .. } => {
+            let active_matches = profile
+                .active_quest_steps
+                .get(quest_id)
+                .is_some_and(|s| s == step);
+            if active_matches {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "QuestStepActive".to_string(),
+                    description: format!(
+                        "Active quest {} step {}",
+                        lookup.label(quest_id),
+                        step + 1
+                    ),
+                    target_id: Some(quest_id.clone()),
+                    required: Some(f64::from(*step)),
+                    current: profile
+                        .active_quest_steps
+                        .get(quest_id)
+                        .map(|&s| f64::from(s)),
+                })
+            }
+        }
+        RequirementKind::QuestTaskGoalActive {
+            quest_id,
+            step,
+            task,
+            ..
+        } => {
+            let active_matches = profile
+                .active_quest_steps
+                .get(quest_id)
+                .is_some_and(|s| s == step);
+            if active_matches {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "QuestTaskGoalActive".to_string(),
+                    description: format!(
+                        "Active quest {} step {} task {}",
+                        lookup.label(quest_id),
+                        step + 1,
+                        task + 1
+                    ),
+                    target_id: Some(quest_id.clone()),
+                    required: Some(f64::from(*step)),
+                    current: profile
+                        .active_quest_steps
+                        .get(quest_id)
+                        .map(|&s| f64::from(s)),
+                })
+            }
+        }
+        RequirementKind::MasteryGuildRank { skill_id, rank_id } => {
+            let met = is_mastery_rank_met(profile, lookup, skill_id, rank_id);
+            if met {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "MasteryGuildRank".to_string(),
+                    description: format!(
+                        "{} Mastery Guild Rank: {}",
+                        lookup.label(skill_id),
+                        lookup.label(rank_id)
+                    ),
+                    target_id: Some(rank_id.clone()),
+                    required: None,
+                    current: None,
+                })
+            }
+        }
+        RequirementKind::AstrologyMajorNodeUnlocked { major_node_id } => {
+            if profile.has_astrology_major_node(major_node_id) {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AstrologyMajorNodeUnlocked".to_string(),
+                    description: format!("Unlock Astrology node {}", lookup.label(major_node_id)),
+                    target_id: Some(major_node_id.clone()),
+                    required: Some(1.0),
+                    current: Some(0.0),
+                })
+            }
+        }
+        RequirementKind::AgilityTechniqueLevel {
+            technique_id,
+            level,
+        } => {
+            let cur = profile.agility_technique_level(technique_id);
+            if cur >= *level {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AgilityTechniqueLevel".to_string(),
+                    description: format!(
+                        "{} Technique Level {} (current: {})",
+                        lookup.label(technique_id),
+                        level,
+                        cur
+                    ),
+                    target_id: Some(technique_id.clone()),
+                    required: Some(f64::from(*level)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::AgilityNumTechniquesLevel {
+            num_techniques,
+            level,
+        } => {
+            let count = profile
+                .agility_techniques
+                .values()
+                .filter(|t| t.level >= *level)
+                .count() as u32;
+            if count >= *num_techniques {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AgilityNumTechniquesLevel".to_string(),
+                    description: format!(
+                        "{num_techniques} Agility Techniques at Level {level} (current: {count})"
+                    ),
+                    target_id: None,
+                    required: Some(f64::from(*num_techniques)),
+                    current: Some(f64::from(count)),
+                })
+            }
+        }
+        RequirementKind::EquipmentItemEquipped { item_id, quantity } => {
+            let cur = profile.equipped_items.get(item_id).copied().unwrap_or(0);
+            if cur >= *quantity {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "EquipmentItemEquipped".to_string(),
+                    description: format!("Equip {} x{}", lookup.label(item_id), quantity),
+                    target_id: Some(item_id.clone()),
+                    required: Some(f64::from(*quantity)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::ToolbeltItemEquipped {
+            skill_id,
+            item_id,
+            quantity,
+        } => {
+            let cur = profile
+                .equipped_toolbelt_items
+                .get(item_id)
+                .copied()
+                .unwrap_or(0);
+            if cur >= *quantity {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "ToolbeltItemEquipped".to_string(),
+                    description: format!(
+                        "Equip {} x{} on {} toolbelt",
+                        lookup.label(item_id),
+                        quantity,
+                        lookup.label(skill_id)
+                    ),
+                    target_id: Some(item_id.clone()),
+                    required: Some(f64::from(*quantity)),
+                    current: Some(f64::from(cur)),
+                })
+            }
+        }
+        RequirementKind::ItemStatistic {
+            statistic_id,
+            item_id,
+            value,
+        } => {
+            let cur = profile.item_statistic(statistic_id, item_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "ItemStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(item_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(item_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::EnemyStatistic {
+            statistic_id,
+            enemy_id,
+            value,
+        } => {
+            let cur = profile.enemy_statistic(statistic_id, enemy_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "EnemyStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(enemy_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(enemy_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::DungeonStatistic {
+            statistic_id,
+            dungeon_id,
+            value,
+        } => {
+            let cur = profile.dungeon_statistic(statistic_id, dungeon_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "DungeonStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(dungeon_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(dungeon_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::SlayerMasterStatistic {
+            statistic_id,
+            master_id,
+            value,
+        } => {
+            let cur = profile.slayer_master_statistic(statistic_id, master_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "SlayerMasterStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(master_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(master_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::AgilityCourseStatistic {
+            statistic_id,
+            course_id,
+            value,
+        } => {
+            let cur = profile.agility_course_statistic(statistic_id, course_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AgilityCourseStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(course_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(course_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::AstrologyEventStatistic {
+            statistic_id,
+            event_id,
+            value,
+        } => {
+            let cur = profile.astrology_event_statistic(statistic_id, event_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "AstrologyEventStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(event_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(event_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::HuntingAnimalStatistic {
+            statistic_id,
+            animal_id,
+            value,
+        } => {
+            let cur = profile.hunting_animal_statistic(statistic_id, animal_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "HuntingAnimalStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(animal_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(animal_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::HuntingAnimalSpecies {
+            statistic_id,
+            species_id,
+            value,
+        } => {
+            let cur = profile.hunting_species_statistic(statistic_id, species_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "HuntingAnimalSpecies".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(species_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(species_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::FarmingRecipeStatistic {
+            statistic_id,
+            recipe_id,
+            value,
+        } => {
+            let cur = profile.farming_recipe_statistic(statistic_id, recipe_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "FarmingRecipe".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(recipe_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(recipe_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::CurrencyStatistic {
+            statistic_id,
+            currency_id,
+            value,
+        } => {
+            let cur = profile.currency_statistic(statistic_id, currency_id);
+            if cur >= *value {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "CurrencyStatistic".to_string(),
+                    description: format!(
+                        "{}: {} >= {} (current: {})",
+                        lookup.label(statistic_id),
+                        lookup.label(currency_id),
+                        value,
+                        cur
+                    ),
+                    target_id: Some(currency_id.clone()),
+                    required: Some(*value),
+                    current: Some(cur),
+                })
+            }
+        }
+        RequirementKind::DemoLocked => {
+            if !profile.is_demo {
+                None
+            } else {
+                Some(UnmetRequirement {
+                    kind: "DemoLocked".to_string(),
+                    description: "Requires full game (locked in demo mode)".to_string(),
+                    target_id: None,
+                    required: None,
+                    current: None,
+                })
+            }
+        }
+        RequirementKind::RuntimeState { state_type, .. } => {
+            // Runtime-state checks (e.g. sidebar highlight or combat-only active stance)
+            // do not represent static progression locks on unlock lists.
+            let _ = state_type;
+            None
+        }
+        RequirementKind::Unknown { raw_type, .. } => Some(UnmetRequirement {
+            kind: "Unknown".to_string(),
+            description: format!("Unmodeled requirement `{raw_type}`"),
+            target_id: Some(raw_type.clone()),
+            required: None,
+            current: None,
+        }),
+    }
+}
+
+fn is_mastery_rank_met(
+    profile: &PlayerProfile,
+    lookup: &RequirementLookup,
+    skill_id: &str,
+    required_rank_id: &str,
+) -> bool {
+    if profile.has_mastery_guild_rank(skill_id, required_rank_id) {
+        return true;
+    }
+    let Some((req_skill, req_pct)) = lookup.mastery_rank_thresholds.get(required_rank_id) else {
+        return false;
+    };
+    if *req_pct <= 0.0 {
+        return true;
+    }
+    let Some(unlocked_ranks) = profile.mastery_guild_ranks.get(skill_id) else {
+        return false;
+    };
+    unlocked_ranks.iter().any(|owned_rank_id| {
+        lookup
+            .mastery_rank_thresholds
+            .get(owned_rank_id)
+            .is_some_and(|(owned_skill, owned_pct)| {
+                owned_skill == req_skill && *owned_pct >= *req_pct
+            })
+    })
+}

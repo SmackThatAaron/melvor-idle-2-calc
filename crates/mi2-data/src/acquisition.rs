@@ -1,0 +1,1317 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+use crate::GameCatalog;
+use crate::profile::PlayerProfile;
+use crate::requirements::{
+    Requirement, RequirementLookup, RequirementStatus, UnmetRequirement,
+    evaluate_requirements_with_lookup,
+};
+
+/// Discriminant identifying how an item or currency can be obtained.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceKind {
+    Gathering {
+        skill_id: String,
+        recipe_id: String,
+    },
+    Recipe {
+        skill_id: String,
+        recipe_id: String,
+    },
+    Passive {
+        skill_id: String,
+        recipe_id: String,
+    },
+    CombatDrop {
+        enemy_id: String,
+        area_ids: Vec<String>,
+    },
+    DungeonReward {
+        dungeon_id: String,
+    },
+    CombatAreaReward {
+        area_id: String,
+    },
+    Openable {
+        container_item_id: String,
+    },
+    ShopPurchase {
+        purchase_id: String,
+    },
+    AgilityReward {
+        course_id: String,
+        path_id: Option<String>,
+    },
+    QuestReward {
+        quest_id: String,
+    },
+    MasteryGuildReward {
+        skill_id: String,
+        bonus_id: String,
+    },
+    SlayerMaster {
+        master_id: String,
+    },
+    BuryItem {
+        item_id: String,
+    },
+    RewardMode {
+        skill_id: String,
+        reward_mode_id: String,
+    },
+    UseBankStock,
+}
+
+/// A live acquisition option returned by [`AcquisitionIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateSource {
+    /// Stable canonical identifier usable as a value in `PlayerProfile.preferred_sources`.
+    pub source_id: String,
+    pub kind: SourceKind,
+    pub label: String,
+    pub skill_id: Option<String>,
+    pub expected_quantity_per_action: Option<f64>,
+    pub status: RequirementStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct IndexedSource {
+    source_id: String,
+    kind: SourceKind,
+    label: String,
+    skill_id: Option<String>,
+    expected_quantity_per_action: Option<f64>,
+    /// Static AND/OR requirements that must be satisfied directly.
+    requirements: Vec<Requirement>,
+    /// Alternative unlock requirement lists (at least ONE must be unlocked — e.g. any live
+    /// CombatArea or Dungeon hosting an enemy). Empty means no additional gate.
+    any_of_requirement_groups: Vec<(String, Vec<Requirement>)>,
+}
+
+/// Pre-computed acquisition DAG index built strictly from a Tier-1-filtered [`GameCatalog`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcquisitionIndex {
+    live_items: BTreeSet<String>,
+    live_currencies: BTreeSet<String>,
+    item_sources: BTreeMap<String, Vec<IndexedSource>>,
+    currency_sources: BTreeMap<String, Vec<IndexedSource>>,
+    lookup: RequirementLookup,
+}
+
+impl AcquisitionIndex {
+    /// Builds the complete acquisition index strictly from the post-Tier-1 live registries in `catalog`.
+    pub fn build(catalog: &GameCatalog) -> Self {
+        let lookup = RequirementLookup::from_catalog(catalog);
+        let live_items: BTreeSet<String> = catalog.items.keys().cloned().collect();
+        let live_currencies: BTreeSet<String> = catalog.currencies.keys().cloned().collect();
+
+        let mut item_sources: BTreeMap<String, Vec<IndexedSource>> = BTreeMap::new();
+        let mut currency_sources: BTreeMap<String, Vec<IndexedSource>> = BTreeMap::new();
+
+        let mut push_item = |item_id: &str, src: IndexedSource| {
+            if !live_items.contains(item_id) {
+                return;
+            }
+            let entry = item_sources.entry(item_id.to_string()).or_default();
+            if let Some(existing) = entry.iter_mut().find(|s| s.source_id == src.source_id) {
+                if let (Some(a), Some(b)) = (
+                    existing.expected_quantity_per_action,
+                    src.expected_quantity_per_action,
+                ) {
+                    existing.expected_quantity_per_action = Some(a + b);
+                }
+            } else {
+                entry.push(src);
+            }
+        };
+
+        let mut push_currency = |currency_id: &str, src: IndexedSource| {
+            if !live_currencies.contains(currency_id) {
+                return;
+            }
+            let entry = currency_sources.entry(currency_id.to_string()).or_default();
+            if !entry.iter().any(|s| s.source_id == src.source_id) {
+                entry.push(src);
+            }
+        };
+
+        // 1. Woodcutting
+        for (id, r) in &catalog.woodcutting_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat_id) = &r.category
+                && let Some(cat) = catalog.recipe_categories.get(cat_id)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            let make_src = |qty: f64| IndexedSource {
+                source_id: format!("gather:MelvorBase:Woodcutting:{id}"),
+                kind: SourceKind::Gathering {
+                    skill_id: "MelvorBase:Woodcutting".to_string(),
+                    recipe_id: id.clone(),
+                },
+                label: format!("Woodcutting: {}", r.display_name),
+                skill_id: Some("MelvorBase:Woodcutting".to_string()),
+                expected_quantity_per_action: Some(qty),
+                requirements: reqs.clone(),
+                any_of_requirement_groups: Vec::new(),
+            };
+            push_item(&r.product.item_id, make_src(r.product.quantity as f64));
+            for extra in r
+                .random_products_per_hit
+                .iter()
+                .chain(r.random_products_per_cut.iter())
+            {
+                push_item(
+                    &extra.item_id,
+                    make_src(extra.quantity as f64 * extra.chance),
+                );
+            }
+        }
+
+        // 2. Mining
+        for (id, r) in &catalog.mining_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat_id) = &r.category
+                && let Some(cat) = catalog.recipe_categories.get(cat_id)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            let make_src = |qty: Option<f64>| IndexedSource {
+                source_id: format!("gather:MelvorBase:Mining:{id}"),
+                kind: SourceKind::Gathering {
+                    skill_id: "MelvorBase:Mining".to_string(),
+                    recipe_id: id.clone(),
+                },
+                label: format!("Mining: {}", r.display_name),
+                skill_id: Some("MelvorBase:Mining".to_string()),
+                expected_quantity_per_action: qty,
+                requirements: reqs.clone(),
+                any_of_requirement_groups: Vec::new(),
+            };
+            push_item(
+                &r.product.item_id,
+                make_src(Some(r.product.quantity as f64)),
+            );
+            for extra in &r.random_products_per_hit {
+                push_item(
+                    &extra.item_id,
+                    make_src(Some(extra.quantity as f64 * extra.chance)),
+                );
+            }
+            if let Some(bar) = &r.bar_item {
+                push_item(bar, make_src(None));
+            }
+            if let Some(stone) = &r.stone_item {
+                push_item(stone, make_src(None));
+            }
+            if let Some(ess) = &r.essence_item {
+                push_item(ess, make_src(None));
+            }
+        }
+        // Global Mining bonus drops (StoneItemChance / EssenceItemChance).
+        for item_id in catalog
+            .mining_stone_items
+            .iter()
+            .chain(catalog.mining_essence_items.iter())
+        {
+            push_item(
+                item_id,
+                IndexedSource {
+                    source_id: format!("gather:MelvorBase:Mining:GlobalBonus:{item_id}"),
+                    kind: SourceKind::Gathering {
+                        skill_id: "MelvorBase:Mining".to_string(),
+                        recipe_id: "MelvorBase:MiningGlobalBonus".to_string(),
+                    },
+                    label: "Mining (Bonus Proc)".to_string(),
+                    skill_id: Some("MelvorBase:Mining".to_string()),
+                    expected_quantity_per_action: None,
+                    requirements: Vec::new(),
+                    any_of_requirement_groups: Vec::new(),
+                },
+            );
+        }
+
+        // 3. Fishing
+        for (id, r) in &catalog.fishing_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(loc) = catalog.fishing_locations.get(&r.location) {
+                reqs.extend(loc.requirements.iter().cloned());
+            }
+            let total_weight: f64 = r.random_products.iter().map(|p| p.weight).sum();
+            let make_src = |qty: Option<f64>| IndexedSource {
+                source_id: format!("gather:MelvorBase:Fishing:{id}"),
+                kind: SourceKind::Gathering {
+                    skill_id: "MelvorBase:Fishing".to_string(),
+                    recipe_id: id.clone(),
+                },
+                label: format!("Fishing: {}", r.display_name),
+                skill_id: Some("MelvorBase:Fishing".to_string()),
+                expected_quantity_per_action: qty,
+                requirements: reqs.clone(),
+                any_of_requirement_groups: Vec::new(),
+            };
+            for prod in &r.random_products {
+                let p_drop = if total_weight > 0.0 {
+                    r.fish_chance * (prod.weight / total_weight)
+                } else {
+                    0.0
+                };
+                let avg_qty = 0.5 * (prod.min_quantity + prod.max_quantity) as f64;
+                push_item(&prod.item_id, make_src(Some(p_drop * avg_qty)));
+            }
+            for sp in &r.special_products {
+                push_item(&sp.item_id, make_src(Some(sp.quantity as f64 * sp.chance)));
+            }
+            if let Some(junk) = &r.junk_item {
+                push_item(junk, make_src(Some((1.0 - r.fish_chance).max(0.0))));
+            }
+        }
+
+        // 4. Artisan (Smithing, Fletching, Crafting, Runecrafting, Beastcrafting)
+        for (id, r) in &catalog.artisan_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat_id) = &r.category
+                && let Some(cat) = catalog.recipe_categories.get(cat_id)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            let skill_label = lookup
+                .display_names
+                .get(&r.skill_id)
+                .map(String::as_str)
+                .unwrap_or(&r.skill_id);
+            for prod in &r.products {
+                push_item(
+                    &prod.item_id,
+                    IndexedSource {
+                        source_id: format!("recipe:{}:{id}", r.skill_id),
+                        kind: SourceKind::Recipe {
+                            skill_id: r.skill_id.clone(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("{skill_label}: {}", r.display_name),
+                        skill_id: Some(r.skill_id.clone()),
+                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 5. Cooking
+        for (id, r) in &catalog.cooking_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat_id) = &r.category
+                && let Some(cat) = catalog.recipe_categories.get(cat_id)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            for prod in &r.products {
+                push_item(
+                    &prod.item_id,
+                    IndexedSource {
+                        source_id: format!("recipe:MelvorBase:Cooking:{id}"),
+                        kind: SourceKind::Recipe {
+                            skill_id: "MelvorBase:Cooking".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Cooking: {}", r.display_name),
+                        skill_id: Some("MelvorBase:Cooking".to_string()),
+                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 6. Herblore
+        for (id, r) in &catalog.herblore_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(group_id) = &r.potion_group
+                && let Some(group) = catalog.herblore_potion_groups.get(group_id)
+            {
+                reqs.extend(group.requirements.iter().cloned());
+            }
+            for prod in &r.products {
+                push_item(
+                    &prod.item_id,
+                    IndexedSource {
+                        source_id: format!("recipe:MelvorBase:Herblore:{id}"),
+                        kind: SourceKind::Recipe {
+                            skill_id: "MelvorBase:Herblore".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Herblore: {}", r.display_name),
+                        skill_id: Some("MelvorBase:Herblore".to_string()),
+                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 7. Firemaking & Firemaking Events
+        for (id, r) in &catalog.firemaking_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat_id) = &r.category
+                && let Some(cat) = catalog.recipe_categories.get(cat_id)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            for prod in &r.products {
+                push_item(
+                    &prod.item_id,
+                    IndexedSource {
+                        source_id: format!("recipe:MelvorBase:Firemaking:{id}"),
+                        kind: SourceKind::Recipe {
+                            skill_id: "MelvorBase:Firemaking".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Firemaking: {}", r.display_name),
+                        skill_id: Some("MelvorBase:Firemaking".to_string()),
+                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+            if let Some(curr) = &r.currency_reward {
+                push_currency(
+                    &curr.currency_id,
+                    IndexedSource {
+                        source_id: format!("recipe:MelvorBase:Firemaking:{id}"),
+                        kind: SourceKind::Recipe {
+                            skill_id: "MelvorBase:Firemaking".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Firemaking: {}", r.display_name),
+                        skill_id: Some("MelvorBase:Firemaking".to_string()),
+                        expected_quantity_per_action: Some(curr.quantity as f64),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+        for (id, ev) in &catalog.firemaking_events {
+            if let Some(reward) = &ev.reward {
+                push_item(
+                    &reward.item_id,
+                    IndexedSource {
+                        source_id: format!("event:MelvorBase:Firemaking:{id}"),
+                        kind: SourceKind::Recipe {
+                            skill_id: "MelvorBase:Firemaking".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Firemaking Event: {}", ev.display_name),
+                        skill_id: Some("MelvorBase:Firemaking".to_string()),
+                        expected_quantity_per_action: Some(reward.quantity as f64 * ev.chance),
+                        requirements: ev.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 8. Alternative Reward Modes (SacrificialAnvil, AstralOfferings)
+        for (id, rm) in &catalog.sacrificial_anvil_reward_modes {
+            let total_w: f64 = rm.collectables.iter().map(|c| c.weight).sum();
+            let total_mode_w =
+                rm.bonus_xp_weight + rm.bonus_sale_value_weight + rm.collectable_weight;
+            let coll_prob = if total_mode_w > 0.0 {
+                rm.collectable_weight / total_mode_w
+            } else {
+                0.0
+            };
+            for c in &rm.collectables {
+                let p = if total_w > 0.0 {
+                    coll_prob * (c.weight / total_w)
+                } else {
+                    0.0
+                };
+                let avg = 0.5 * (c.min_quantity + c.max_quantity) as f64;
+                push_item(
+                    &c.item_id,
+                    IndexedSource {
+                        source_id: format!("reward_mode:MelvorBase:Smithing:{id}"),
+                        kind: SourceKind::RewardMode {
+                            skill_id: "MelvorBase:Smithing".to_string(),
+                            reward_mode_id: id.clone(),
+                        },
+                        label: format!("Reward Mode: {}", rm.display_name),
+                        skill_id: Some("MelvorBase:Smithing".to_string()),
+                        expected_quantity_per_action: Some(p * avg),
+                        requirements: rm.unlock_requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+        for (id, rm) in &catalog.astral_offerings_reward_modes {
+            for r in &rm.rewards {
+                push_item(
+                    &r.item_id,
+                    IndexedSource {
+                        source_id: format!("reward_mode:MelvorBase:Beastcrafting:{id}"),
+                        kind: SourceKind::RewardMode {
+                            skill_id: "MelvorBase:Beastcrafting".to_string(),
+                            reward_mode_id: id.clone(),
+                        },
+                        label: format!("Reward Mode: {}", rm.display_name),
+                        skill_id: Some("MelvorBase:Beastcrafting".to_string()),
+                        expected_quantity_per_action: Some(r.quantity as f64),
+                        requirements: rm.unlock_requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 9. Hunting
+        for (id, a) in &catalog.hunting_animals {
+            let mut reqs = a.requirements.clone();
+            if let Some(loc) = catalog.hunting_locations.get(&a.location) {
+                reqs.extend(loc.requirements.iter().cloned());
+            }
+            let make_src = |qty: f64| IndexedSource {
+                source_id: format!("gather:MelvorBase:Hunting:{id}"),
+                kind: SourceKind::Gathering {
+                    skill_id: "MelvorBase:Hunting".to_string(),
+                    recipe_id: id.clone(),
+                },
+                label: format!("Hunting: {}", a.display_name),
+                skill_id: Some("MelvorBase:Hunting".to_string()),
+                expected_quantity_per_action: Some(qty),
+                requirements: reqs.clone(),
+                any_of_requirement_groups: Vec::new(),
+            };
+            for p in a.products.iter().chain(a.surveying_products.iter()) {
+                push_item(&p.item_id, make_src(p.quantity as f64 * p.chance));
+            }
+            let total_sp_w: f64 = a.rare_species.iter().map(|s| s.weight).sum();
+            for sp_ref in &a.rare_species {
+                if let Some(sp) = catalog.hunting_animal_species.get(&sp_ref.species_id) {
+                    let sp_prob = if total_sp_w > 0.0 {
+                        a.base_rare_species_chance * (sp_ref.weight / total_sp_w)
+                    } else {
+                        0.0
+                    };
+                    for ep in &sp.extra_products {
+                        push_item(
+                            &ep.item_id,
+                            make_src(sp_prob * ep.chance * ep.quantity as f64),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 10. Agility
+        for (id, c) in &catalog.agility_courses {
+            let mut reqs = c.requirements.clone();
+            if let Some(loc) = catalog.agility_locations.get(&c.location) {
+                reqs.extend(loc.requirements.iter().cloned());
+            }
+            if let Some(rewards) = &c.completion_rewards {
+                for item in &rewards.items {
+                    push_item(
+                        &item.item_id,
+                        IndexedSource {
+                            source_id: format!("agility:{id}"),
+                            kind: SourceKind::AgilityReward {
+                                course_id: id.clone(),
+                                path_id: None,
+                            },
+                            label: format!("Agility Course: {}", c.display_name),
+                            skill_id: Some("MelvorBase:Agility".to_string()),
+                            expected_quantity_per_action: Some(item.quantity as f64),
+                            requirements: reqs.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+                for curr in &rewards.currencies {
+                    push_currency(
+                        &curr.currency_id,
+                        IndexedSource {
+                            source_id: format!("agility:{id}"),
+                            kind: SourceKind::AgilityReward {
+                                course_id: id.clone(),
+                                path_id: None,
+                            },
+                            label: format!("Agility Course: {}", c.display_name),
+                            skill_id: Some("MelvorBase:Agility".to_string()),
+                            expected_quantity_per_action: Some(curr.quantity as f64),
+                            requirements: reqs.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+            }
+            for timed in &c.timed_completion_rewards {
+                for item in &timed.items {
+                    push_item(
+                        &item.item_id,
+                        IndexedSource {
+                            source_id: format!("agility:{id}:timed"),
+                            kind: SourceKind::AgilityReward {
+                                course_id: id.clone(),
+                                path_id: None,
+                            },
+                            label: format!("Agility Timed Reward: {}", c.display_name),
+                            skill_id: Some("MelvorBase:Agility".to_string()),
+                            expected_quantity_per_action: Some(item.quantity as f64 * timed.chance),
+                            requirements: reqs.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+            }
+            for path_id in &c.paths {
+                if let Some(path) = catalog.agility_course_paths.get(path_id) {
+                    for prod in &path.random_obstacle_products {
+                        push_item(
+                            &prod.item_id,
+                            IndexedSource {
+                                source_id: format!("agility:{id}:{path_id}"),
+                                kind: SourceKind::AgilityReward {
+                                    course_id: id.clone(),
+                                    path_id: Some(path_id.clone()),
+                                },
+                                label: format!(
+                                    "Agility: {} ({})",
+                                    c.display_name, path.display_name
+                                ),
+                                skill_id: Some("MelvorBase:Agility".to_string()),
+                                expected_quantity_per_action: Some(
+                                    prod.quantity as f64 * prod.chance,
+                                ),
+                                requirements: reqs.clone(),
+                                any_of_requirement_groups: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 11. Thieving
+        for (id, r) in &catalog.thieving_recipes {
+            let mut reqs = r.requirements.clone();
+            reqs.extend(r.access_requirements.iter().cloned());
+            if let Some(loc) = catalog.thieving_locations.get(&r.category) {
+                reqs.extend(loc.requirements.iter().cloned());
+            }
+            let make_src = |qty: Option<f64>| IndexedSource {
+                source_id: format!("gather:MelvorBase:Thieving:{id}"),
+                kind: SourceKind::Gathering {
+                    skill_id: "MelvorBase:Thieving".to_string(),
+                    recipe_id: id.clone(),
+                },
+                label: format!("Thieving: {}", r.display_name),
+                skill_id: Some("MelvorBase:Thieving".to_string()),
+                expected_quantity_per_action: qty,
+                requirements: reqs.clone(),
+                any_of_requirement_groups: Vec::new(),
+            };
+            let add_weighted_table =
+                |table: &[crate::WeightedItemDrop],
+                 table_chance: f64,
+                 push: &mut dyn FnMut(&str, IndexedSource)| {
+                    let total_w: f64 = table.iter().map(|d| d.weight).sum();
+                    for row in table {
+                        let p = if total_w > 0.0 {
+                            table_chance * (row.weight / total_w)
+                        } else {
+                            0.0
+                        };
+                        let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                        push(&row.item_id, make_src(Some(p * avg)));
+                    }
+                };
+            add_weighted_table(
+                &r.common_drop_table,
+                r.base_common_loot_chance,
+                &mut push_item,
+            );
+            add_weighted_table(&r.rare_drop_table, r.base_rare_loot_chance, &mut push_item);
+            add_weighted_table(&r.completion_drop_table, 1.0, &mut push_item);
+            if let Some(curr) = &r.currency_reward {
+                let avg = 0.5 * (curr.min_quantity + curr.max_quantity) as f64;
+                push_currency(
+                    &curr.currency_id,
+                    make_src(Some(r.base_currency_loot_chance * avg)),
+                );
+            }
+        }
+
+        // 12. Astrology Item Events
+        let mut event_constellations: HashMap<String, Vec<String>> = HashMap::new();
+        let all_constellation_ids: Vec<String> =
+            catalog.astrology_constellations.keys().cloned().collect();
+        for global_ev in &catalog.astrology_global_events {
+            let mut stack = vec![global_ev.clone()];
+            let mut visited = BTreeSet::new();
+            while let Some(eid) = stack.pop() {
+                if !visited.insert(eid.clone()) {
+                    continue;
+                }
+                event_constellations
+                    .entry(eid.clone())
+                    .or_default()
+                    .extend(all_constellation_ids.iter().cloned());
+                if let Some(table) = catalog.astrology_table_events.get(&eid) {
+                    for row in &table.events {
+                        stack.push(row.event_id.clone());
+                    }
+                }
+            }
+        }
+        for (cid, c) in &catalog.astrology_constellations {
+            let mut stack = c.events.clone();
+            let mut visited = BTreeSet::new();
+            while let Some(eid) = stack.pop() {
+                if !visited.insert(eid.clone()) {
+                    continue;
+                }
+                event_constellations
+                    .entry(eid.clone())
+                    .or_default()
+                    .push(cid.clone());
+                if let Some(table) = catalog.astrology_table_events.get(&eid) {
+                    for row in &table.events {
+                        stack.push(row.event_id.clone());
+                    }
+                }
+            }
+        }
+        for (ev_id, ev) in &catalog.astrology_item_events {
+            let mut any_of = Vec::new();
+            if let Some(cids) = event_constellations.get(ev_id) {
+                let unique: BTreeSet<&String> = cids.iter().collect();
+                for cid in unique {
+                    if let Some(c) = catalog.astrology_constellations.get(cid) {
+                        let mut c_reqs = c.requirements.clone();
+                        c_reqs.extend(c.secondary_requirements.iter().cloned());
+                        any_of.push((c.display_name.clone(), c_reqs));
+                    }
+                }
+            }
+            push_item(
+                &ev.item_id,
+                IndexedSource {
+                    source_id: format!("gather:MelvorBase:Astrology:{ev_id}"),
+                    kind: SourceKind::Gathering {
+                        skill_id: "MelvorBase:Astrology".to_string(),
+                        recipe_id: ev_id.clone(),
+                    },
+                    label: format!("Astrology Event: {}", ev.display_name),
+                    skill_id: Some("MelvorBase:Astrology".to_string()),
+                    expected_quantity_per_action: Some(ev.base_quantity as f64 * ev.chance),
+                    requirements: ev.requirements.clone(),
+                    any_of_requirement_groups: any_of,
+                },
+            );
+        }
+
+        // 13. Farming & Grain Mill
+        for (id, r) in &catalog.farming_recipes {
+            let mut reqs = r.requirements.clone();
+            if let Some(cat) = catalog.farming_categories.get(&r.category) {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            push_item(
+                &r.product.item_id,
+                IndexedSource {
+                    source_id: format!("passive:MelvorBase:Farming:{id}"),
+                    kind: SourceKind::Passive {
+                        skill_id: "MelvorBase:Farming".to_string(),
+                        recipe_id: id.clone(),
+                    },
+                    label: format!("Farming: {}", r.display_name),
+                    skill_id: Some("MelvorBase:Farming".to_string()),
+                    expected_quantity_per_action: Some(r.product.quantity as f64),
+                    requirements: reqs,
+                    any_of_requirement_groups: Vec::new(),
+                },
+            );
+        }
+        let grain_mill_reqs: Vec<Requirement> = catalog
+            .grain_mills
+            .values()
+            .flat_map(|m| m.requirements.iter().cloned())
+            .collect();
+        for (id, r) in &catalog.grain_mill_recipes {
+            let mut reqs = r.requirements.clone();
+            reqs.extend(grain_mill_reqs.iter().cloned());
+            push_item(
+                &r.product.item_id,
+                IndexedSource {
+                    source_id: format!("recipe:MelvorBase:Farming:GrainMill:{id}"),
+                    kind: SourceKind::Recipe {
+                        skill_id: "MelvorBase:Farming".to_string(),
+                        recipe_id: id.clone(),
+                    },
+                    label: format!("Grain Mill: {}", r.display_name),
+                    skill_id: Some("MelvorBase:Farming".to_string()),
+                    expected_quantity_per_action: Some(r.product.quantity as f64),
+                    requirements: reqs,
+                    any_of_requirement_groups: Vec::new(),
+                },
+            );
+        }
+
+        // 14. Ranching
+        for (id, a) in &catalog.ranching_animals {
+            for p in &a.products {
+                push_item(
+                    &p.item_id,
+                    IndexedSource {
+                        source_id: format!("passive:MelvorBase:Ranching:{id}"),
+                        kind: SourceKind::Passive {
+                            skill_id: "MelvorBase:Ranching".to_string(),
+                            recipe_id: id.clone(),
+                        },
+                        label: format!("Ranching: {}", a.display_name),
+                        skill_id: Some("MelvorBase:Ranching".to_string()),
+                        expected_quantity_per_action: Some(p.quantity as f64),
+                        requirements: a.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 15. Combat Enemies, Combat Areas, Dungeons
+        let mut enemy_areas: HashMap<String, Vec<(String, String, Vec<Requirement>)>> =
+            HashMap::new();
+        for (area_id, area) in &catalog.combat_areas {
+            for enemy_id in &area.enemies {
+                enemy_areas.entry(enemy_id.clone()).or_default().push((
+                    area_id.clone(),
+                    area.display_name.clone(),
+                    area.unlock_requirements.clone(),
+                ));
+            }
+            if let Some(rewards) = &area.rewards {
+                for fi in &rewards.fixed_items {
+                    let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                    push_item(
+                        &fi.item_id,
+                        IndexedSource {
+                            source_id: format!("combat_area:{area_id}"),
+                            kind: SourceKind::CombatAreaReward {
+                                area_id: area_id.clone(),
+                            },
+                            label: format!("Combat Area: {}", area.display_name),
+                            skill_id: Some("MelvorBase:Combat".to_string()),
+                            expected_quantity_per_action: Some(avg),
+                            requirements: area.unlock_requirements.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+                for tb in &rewards.item_tables {
+                    let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                    for row in &tb.table {
+                        let p = if total_w > 0.0 {
+                            tb.chance * (row.weight / total_w)
+                        } else {
+                            0.0
+                        };
+                        let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                        push_item(
+                            &row.item_id,
+                            IndexedSource {
+                                source_id: format!("combat_area:{area_id}"),
+                                kind: SourceKind::CombatAreaReward {
+                                    area_id: area_id.clone(),
+                                },
+                                label: format!("Combat Area: {}", area.display_name),
+                                skill_id: Some("MelvorBase:Combat".to_string()),
+                                expected_quantity_per_action: Some(p * avg),
+                                requirements: area.unlock_requirements.clone(),
+                                any_of_requirement_groups: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                for fc in &rewards.fixed_currencies {
+                    let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                    push_currency(
+                        &fc.currency_id,
+                        IndexedSource {
+                            source_id: format!("combat_area:{area_id}"),
+                            kind: SourceKind::CombatAreaReward {
+                                area_id: area_id.clone(),
+                            },
+                            label: format!("Combat Area: {}", area.display_name),
+                            skill_id: Some("MelvorBase:Combat".to_string()),
+                            expected_quantity_per_action: Some(avg),
+                            requirements: area.unlock_requirements.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        for (dungeon_id, dungeon) in &catalog.dungeons {
+            let mut seen_in_dungeon = BTreeSet::new();
+            for wave in &dungeon.waves {
+                for entry in &wave.enemies {
+                    if seen_in_dungeon.insert(entry.enemy_id.clone()) {
+                        enemy_areas
+                            .entry(entry.enemy_id.clone())
+                            .or_default()
+                            .push((
+                                dungeon_id.clone(),
+                                dungeon.display_name.clone(),
+                                dungeon.unlock_requirements.clone(),
+                            ));
+                    }
+                }
+            }
+            for fi in &dungeon.rewards.fixed_items {
+                let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                push_item(
+                    &fi.item_id,
+                    IndexedSource {
+                        source_id: format!("dungeon:{dungeon_id}"),
+                        kind: SourceKind::DungeonReward {
+                            dungeon_id: dungeon_id.clone(),
+                        },
+                        label: format!("Dungeon: {}", dungeon.display_name),
+                        skill_id: Some("MelvorBase:Combat".to_string()),
+                        expected_quantity_per_action: Some(avg),
+                        requirements: dungeon.unlock_requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+            for tb in &dungeon.rewards.item_tables {
+                let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                for row in &tb.table {
+                    let p = if total_w > 0.0 {
+                        tb.chance * (row.weight / total_w)
+                    } else {
+                        0.0
+                    };
+                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    push_item(
+                        &row.item_id,
+                        IndexedSource {
+                            source_id: format!("dungeon:{dungeon_id}"),
+                            kind: SourceKind::DungeonReward {
+                                dungeon_id: dungeon_id.clone(),
+                            },
+                            label: format!("Dungeon: {}", dungeon.display_name),
+                            skill_id: Some("MelvorBase:Combat".to_string()),
+                            expected_quantity_per_action: Some(p * avg),
+                            requirements: dungeon.unlock_requirements.clone(),
+                            any_of_requirement_groups: Vec::new(),
+                        },
+                    );
+                }
+            }
+            for fc in &dungeon.rewards.fixed_currencies {
+                let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                push_currency(
+                    &fc.currency_id,
+                    IndexedSource {
+                        source_id: format!("dungeon:{dungeon_id}"),
+                        kind: SourceKind::DungeonReward {
+                            dungeon_id: dungeon_id.clone(),
+                        },
+                        label: format!("Dungeon: {}", dungeon.display_name),
+                        skill_id: Some("MelvorBase:Combat".to_string()),
+                        expected_quantity_per_action: Some(avg),
+                        requirements: dungeon.unlock_requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+        for (enemy_id, enemy) in &catalog.enemies {
+            let hosting = enemy_areas.get(enemy_id).cloned().unwrap_or_default();
+            let area_ids: Vec<String> = hosting.iter().map(|(id, _, _)| id.clone()).collect();
+            let any_of: Vec<(String, Vec<Requirement>)> = hosting
+                .into_iter()
+                .map(|(_, label, reqs)| (label, reqs))
+                .collect();
+
+            let make_src = |qty: f64| IndexedSource {
+                source_id: format!("enemy:{enemy_id}"),
+                kind: SourceKind::CombatDrop {
+                    enemy_id: enemy_id.clone(),
+                    area_ids: area_ids.clone(),
+                },
+                label: format!("Combat Drop: {}", enemy.display_name),
+                skill_id: Some("MelvorBase:Combat".to_string()),
+                expected_quantity_per_action: Some(qty),
+                requirements: enemy.requirements.clone(),
+                any_of_requirement_groups: any_of.clone(),
+            };
+            for fi in &enemy.drops.fixed_items {
+                let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                push_item(&fi.item_id, make_src(avg));
+            }
+            for tb in &enemy.drops.item_tables {
+                let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                for row in &tb.table {
+                    let p = if total_w > 0.0 {
+                        tb.chance * (row.weight / total_w)
+                    } else {
+                        0.0
+                    };
+                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    push_item(&row.item_id, make_src(p * avg));
+                }
+            }
+            for fc in &enemy.drops.fixed_currencies {
+                let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                push_currency(&fc.currency_id, make_src(avg));
+            }
+        }
+
+        // 16. Shop Purchases
+        for (id, shop) in &catalog.shop_purchases {
+            let mut reqs = shop.requirements.clone();
+            if let Some(sub) = catalog.shop_subcategories.get(&shop.subcategory)
+                && let Some(cat) = catalog.shop_categories.get(&sub.category)
+            {
+                reqs.extend(cat.requirements.iter().cloned());
+            }
+            for item in &shop.provides.items {
+                push_item(
+                    &item.item_id,
+                    IndexedSource {
+                        source_id: format!("shop:{id}"),
+                        kind: SourceKind::ShopPurchase {
+                            purchase_id: id.clone(),
+                        },
+                        label: format!("Shop: {}", shop.display_name),
+                        skill_id: None,
+                        expected_quantity_per_action: Some(item.quantity as f64),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+            for curr in &shop.provides.currencies {
+                push_currency(
+                    &curr.currency_id,
+                    IndexedSource {
+                        source_id: format!("shop:{id}"),
+                        kind: SourceKind::ShopPurchase {
+                            purchase_id: id.clone(),
+                        },
+                        label: format!("Shop: {}", shop.display_name),
+                        skill_id: None,
+                        expected_quantity_per_action: Some(curr.quantity as f64),
+                        requirements: reqs.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 17. Item Upgrades
+        for (id, up) in &catalog.item_upgrades {
+            let label = catalog
+                .items
+                .get(&up.upgraded_item)
+                .map_or(id.as_str(), |it| it.display_name.as_str());
+            push_item(
+                &up.upgraded_item,
+                IndexedSource {
+                    source_id: format!("upgrade:{id}"),
+                    kind: SourceKind::Recipe {
+                        skill_id: "MelvorBase:ItemUpgrade".to_string(),
+                        recipe_id: id.clone(),
+                    },
+                    label: format!("Item Upgrade: {label}"),
+                    skill_id: None,
+                    expected_quantity_per_action: Some(up.quantity_per_upgrade as f64),
+                    requirements: up.requirements.clone(),
+                    any_of_requirement_groups: Vec::new(),
+                },
+            );
+        }
+
+        // 18. Openables & Bury items
+        for (item_id, item) in &catalog.items {
+            if let Some(openable) = &item.capabilities.openable {
+                let make_src = |qty: f64| IndexedSource {
+                    source_id: format!("openable:{item_id}"),
+                    kind: SourceKind::Openable {
+                        container_item_id: item_id.clone(),
+                    },
+                    label: format!("Open: {}", item.display_name),
+                    skill_id: None,
+                    expected_quantity_per_action: Some(qty),
+                    requirements: openable.requirements.clone(),
+                    any_of_requirement_groups: Vec::new(),
+                };
+                for always in &openable.always_drops {
+                    push_item(&always.item_id, make_src(always.quantity as f64));
+                }
+                let total_w: f64 = openable.drop_table.iter().map(|d| d.weight).sum();
+                for row in &openable.drop_table {
+                    let p = if total_w > 0.0 {
+                        row.weight / total_w
+                    } else {
+                        0.0
+                    };
+                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    push_item(&row.item_id, make_src(p * avg));
+                }
+            }
+            if let Some(bury) = &item.capabilities.bury {
+                push_currency(
+                    &bury.currency_gain.currency_id,
+                    IndexedSource {
+                        source_id: format!("bury:{item_id}"),
+                        kind: SourceKind::BuryItem {
+                            item_id: item_id.clone(),
+                        },
+                        label: format!("Bury: {}", item.display_name),
+                        skill_id: Some("MelvorBase:Prayer".to_string()),
+                        expected_quantity_per_action: Some(bury.currency_gain.quantity as f64),
+                        requirements: Vec::new(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 19. Quests
+        for (id, q) in &catalog.quests {
+            for item in &q.rewards.items {
+                push_item(
+                    &item.item_id,
+                    IndexedSource {
+                        source_id: format!("quest:{id}"),
+                        kind: SourceKind::QuestReward {
+                            quest_id: id.clone(),
+                        },
+                        label: format!("Quest Reward: {}", q.display_name),
+                        skill_id: None,
+                        expected_quantity_per_action: Some(item.quantity as f64),
+                        requirements: q.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+            for curr in &q.rewards.currencies {
+                push_currency(
+                    &curr.currency_id,
+                    IndexedSource {
+                        source_id: format!("quest:{id}"),
+                        kind: SourceKind::QuestReward {
+                            quest_id: id.clone(),
+                        },
+                        label: format!("Quest Reward: {}", q.display_name),
+                        skill_id: None,
+                        expected_quantity_per_action: Some(curr.quantity as f64),
+                        requirements: q.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 20. Mastery Guild Bonuses
+        for (id, b) in &catalog.mastery_guild_bonuses {
+            let skill_id = b
+                .skill_id
+                .clone()
+                .unwrap_or_else(|| "MelvorBase:MasteryGuild".to_string());
+            for item in &b.rewards.items {
+                push_item(
+                    &item.item_id,
+                    IndexedSource {
+                        source_id: format!("mastery_guild:{id}"),
+                        kind: SourceKind::MasteryGuildReward {
+                            skill_id: skill_id.clone(),
+                            bonus_id: id.clone(),
+                        },
+                        label: format!("Mastery Guild: {}", b.display_name),
+                        skill_id: Some(skill_id.clone()),
+                        expected_quantity_per_action: Some(item.quantity as f64),
+                        requirements: b.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+            for curr in &b.rewards.currencies {
+                push_currency(
+                    &curr.currency_id,
+                    IndexedSource {
+                        source_id: format!("mastery_guild:{id}"),
+                        kind: SourceKind::MasteryGuildReward {
+                            skill_id: skill_id.clone(),
+                            bonus_id: id.clone(),
+                        },
+                        label: format!("Mastery Guild: {}", b.display_name),
+                        skill_id: Some(skill_id.clone()),
+                        expected_quantity_per_action: Some(curr.quantity as f64),
+                        requirements: b.requirements.clone(),
+                        any_of_requirement_groups: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 21. Slayer Masters (Slayer Coins)
+        for (id, master) in &catalog.slayer_masters {
+            push_currency(
+                &master.reward_currency,
+                IndexedSource {
+                    source_id: format!("slayer:{id}"),
+                    kind: SourceKind::SlayerMaster {
+                        master_id: id.clone(),
+                    },
+                    label: format!("Slayer Master: {}", master.display_name),
+                    skill_id: Some("MelvorBase:Slayer".to_string()),
+                    expected_quantity_per_action: None,
+                    requirements: master.unlock_requirements.clone(),
+                    any_of_requirement_groups: Vec::new(),
+                },
+            );
+        }
+
+        Self {
+            live_items,
+            live_currencies,
+            item_sources,
+            currency_sources,
+            lookup,
+        }
+    }
+
+    /// Returns all valid acquisition sources for `item_id` (plus `UseBankStock` for live items).
+    ///
+    /// - Tier-1 stripped or nonexistent items ALWAYS return an empty `Vec`, even when `preview_locked = true`.
+    /// - When `preview_locked = false`, only `Unlocked` Tier-2 sources are returned.
+    /// - When `preview_locked = true`, locked Tier-2 sources are also returned with
+    ///   `status: RequirementStatus::Locked(unmet)` for UI badging.
+    pub fn sources_for_item(
+        &self,
+        item_id: &str,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Vec<CandidateSource> {
+        if !self.live_items.contains(item_id) {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        if let Some(indexed) = self.item_sources.get(item_id) {
+            for src in indexed {
+                let status = self.evaluate_source(src, profile);
+                if preview_locked || status.is_unlocked() {
+                    results.push(CandidateSource {
+                        source_id: src.source_id.clone(),
+                        kind: src.kind.clone(),
+                        label: src.label.clone(),
+                        skill_id: src.skill_id.clone(),
+                        expected_quantity_per_action: src.expected_quantity_per_action,
+                        status,
+                    });
+                }
+            }
+        }
+
+        results.push(CandidateSource {
+            source_id: "bank_stock".to_string(),
+            kind: SourceKind::UseBankStock,
+            label: "Use Bank Stock".to_string(),
+            skill_id: None,
+            expected_quantity_per_action: Some(1.0),
+            status: RequirementStatus::Unlocked,
+        });
+
+        results
+    }
+
+    /// Returns all valid acquisition sources for `currency_id` (e.g. `MelvorBase:SlayerCoins`,
+    /// `MelvorBase:PrayerPoints`, `MelvorBase:GoldPieces`).
+    pub fn sources_for_currency(
+        &self,
+        currency_id: &str,
+        profile: &PlayerProfile,
+        preview_locked: bool,
+    ) -> Vec<CandidateSource> {
+        if !self.live_currencies.contains(currency_id) {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        if let Some(indexed) = self.currency_sources.get(currency_id) {
+            for src in indexed {
+                let status = self.evaluate_source(src, profile);
+                if preview_locked || status.is_unlocked() {
+                    results.push(CandidateSource {
+                        source_id: src.source_id.clone(),
+                        kind: src.kind.clone(),
+                        label: src.label.clone(),
+                        skill_id: src.skill_id.clone(),
+                        expected_quantity_per_action: src.expected_quantity_per_action,
+                        status,
+                    });
+                }
+            }
+        }
+        results
+    }
+
+    fn evaluate_source(&self, src: &IndexedSource, profile: &PlayerProfile) -> RequirementStatus {
+        let mut unmet = Vec::new();
+        if let RequirementStatus::Locked(mut direct_unmet) =
+            evaluate_requirements_with_lookup(&src.requirements, profile, &self.lookup)
+        {
+            unmet.append(&mut direct_unmet);
+        }
+
+        if !src.any_of_requirement_groups.is_empty() {
+            let mut any_unlocked = false;
+            let mut area_descriptions = Vec::new();
+            for (area_label, area_reqs) in &src.any_of_requirement_groups {
+                match evaluate_requirements_with_lookup(area_reqs, profile, &self.lookup) {
+                    RequirementStatus::Unlocked => {
+                        any_unlocked = true;
+                        break;
+                    }
+                    RequirementStatus::Locked(area_unmet) => {
+                        let details = area_unmet
+                            .iter()
+                            .map(|u| u.description.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        area_descriptions.push(format!("{area_label} ({details})"));
+                    }
+                }
+            }
+            if !any_unlocked {
+                unmet.push(UnmetRequirement {
+                    kind: "AreaUnlock".to_string(),
+                    description: format!("Unlock access to: {}", area_descriptions.join(" OR ")),
+                    target_id: None,
+                    required: None,
+                    current: None,
+                });
+            }
+        }
+
+        if unmet.is_empty() {
+            RequirementStatus::Unlocked
+        } else {
+            RequirementStatus::Locked(unmet)
+        }
+    }
+}

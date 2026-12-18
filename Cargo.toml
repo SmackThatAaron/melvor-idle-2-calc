@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/mi2-pck",
+    "crates/mi2-data",
 ]
 
 [workspace.package]
