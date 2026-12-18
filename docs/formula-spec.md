@@ -548,7 +548,7 @@
 ### 7.5 Combat Tick Ordering, Status Effects & Passives
 - **Source:** `CombatEntity.Tick()`, `CharacterComponent.Tick()`, `CombatEffectsComponent`, `CombatPassivesComponent`
 - **Exact per-tick order (every `16.667 ms` while `!Action.IsPaused`):**
-  1. `CombatEffects.Tick()` — ticks all active `TickTimer`s (e.g. `ActiveDamageOverTimeEffect` procs every `ProcInterval` ms for `ProcCount` procs using `ModifyEffectDamage`, which applies `PercentDamageDealt`, `PercentDamageTaken + EffectStats.PercentDamageTaken + PercentDamageTakenFrom`, `Resistance`, and `Armour`, **bypassing Ward**).
+  1. `CombatEffects.Tick()` — ticks all active `TickTimer`s (e.g. `ActiveDamageOverTimeEffect` procs every `ProcInterval` ms for `ProcCount` procs via `ActiveCombatEffect.Damage`). Per `ActiveCombatEffect.Damage`, **all CombatEffect damage is blocked while `Target.Ward.Current > 0`** (`if (Target.Ward.Current <= 0)`). Once `Target.Ward.Current <= 0`, `ModifyEffectDamage` applies `PercentDamageDealt`, `PercentDamageTaken + EffectStats.PercentDamageTaken + PercentDamageTakenFrom`, `DefenderResistances[damageType]`, and `Armour` (with `wardReduction = 0`), then triggers `Stats.EffectLifesteal` if `> 0`.
   2. `Player.Tick()` — ticks `TurnTimer` (duration `AttackInterval`) and multi-hit `HitTimer` (`attack.Hits[i].Interval`).
   3. `Enemy.Tick()` — ticks Enemy `TurnTimer` and `HitTimer`.
   4. `Player.DeathTick()` — if `Player.IsDying`, clears effects, fires `Died`, resets HP to `Max`.

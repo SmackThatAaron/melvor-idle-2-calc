@@ -83,8 +83,11 @@ pub enum CombatStopCondition {
 pub enum SlayerStopCondition {
     DurationHours(f64),
     Tasks(u64),
+    Kills(u64),
+    TargetItemQty { item_id: String, quantity: u64 },
     TargetSlayerCoins(u64),
     TargetSlayerLevel(u32),
+    TargetSkillLevel { skill_id: String, target_level: u32 },
 }
 
 /// Reason a combat or Slayer trial terminated.
@@ -601,32 +604,30 @@ fn simulate_slayer_via_combat_target(
     cfg: &CombatSimConfig,
     rng: &mut Xoshiro256PlusPlus,
 ) -> CombatTrialOutcome {
+    // Always honor caller's explicit `loadout` as the default fallback combat loadout,
+    // even when `profile.skill_loadouts` already contains `"MelvorBase:Combat"`.
     let mut prof_with_loadout = profile.clone();
-    if !prof_with_loadout
+    prof_with_loadout
         .skill_loadouts
-        .contains_key("MelvorBase:Combat")
-    {
-        prof_with_loadout
-            .skill_loadouts
-            .insert("MelvorBase:Combat".to_string(), loadout.clone());
-    }
+        .insert("MelvorBase:Combat".to_string(), loadout.clone());
 
     let slayer_stop = match &stop {
         CombatStopCondition::DurationHours(h) => SlayerStopCondition::DurationHours(*h),
-        CombatStopCondition::Kills(k) => {
-            let base_len = catalog
-                .slayer_masters
-                .get(master_id)
-                .map_or(10, |m| u64::from(m.base_task_length.max(1)));
-            SlayerStopCondition::Tasks((*k).div_ceil(base_len).max(1))
-        }
+        CombatStopCondition::Kills(k) => SlayerStopCondition::Kills(*k),
         CombatStopCondition::DungeonClears(c) => SlayerStopCondition::Tasks(*c),
-        CombatStopCondition::TargetItemQty { .. } => {
-            SlayerStopCondition::DurationHours(cfg.max_duration_hours.min(100.0))
+        CombatStopCondition::TargetItemQty { item_id, quantity } => {
+            SlayerStopCondition::TargetItemQty {
+                item_id: item_id.clone(),
+                quantity: *quantity,
+            }
         }
-        CombatStopCondition::TargetLevel { target_level, .. } => {
-            SlayerStopCondition::TargetSlayerLevel(*target_level)
-        }
+        CombatStopCondition::TargetLevel {
+            skill_id,
+            target_level,
+        } => SlayerStopCondition::TargetSkillLevel {
+            skill_id: skill_id.clone(),
+            target_level: *target_level,
+        },
     };
 
     let sl = run_slayer_master_trial(

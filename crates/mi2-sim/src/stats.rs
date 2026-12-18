@@ -326,6 +326,16 @@ pub struct ModifierContext {
     // Combat context
     pub combat_style: Option<String>,
     pub attack_stance: Option<String>,
+    /// Optional `LocalContext` overrides for EvasionRating / `TargetCharacterStats` defending
+    /// queries so the subject's own `combat_style`/`attack_stance`/`element` stay intact for
+    /// `AttackStance.bonuses`, Combat Triangle / Elemental bonuses, and `CharacterUsing*`
+    /// conditions while `LocalContext` matches against the incoming attacker's style/stance/element.
+    #[serde(default)]
+    pub local_combat_style: Option<String>,
+    #[serde(default)]
+    pub local_attack_stance: Option<String>,
+    #[serde(default)]
+    pub local_element: Option<String>,
     pub combat_level: Option<String>,
     pub combat_stat: Option<String>,
     pub damage_type: Option<String>,
@@ -769,6 +779,9 @@ struct ResolvedContext<'a> {
 
     combat_style: Option<String>,
     attack_stance: Option<String>,
+    local_combat_style: Option<String>,
+    local_attack_stance: Option<String>,
+    local_element: Option<String>,
     combat_level: Option<String>,
     combat_stat: Option<String>,
     damage_type: Option<String>,
@@ -1158,6 +1171,9 @@ fn build_resolved_context<'a>(
         slot_category: ctx.slot_category.clone(),
         combat_style,
         attack_stance,
+        local_combat_style: ctx.local_combat_style.clone(),
+        local_attack_stance: ctx.local_attack_stance.clone(),
+        local_element: ctx.local_element.clone(),
         combat_level: ctx.combat_level.clone(),
         combat_stat: ctx.combat_stat.clone(),
         damage_type,
@@ -1366,6 +1382,7 @@ impl ResolvedContext<'_> {
         stats_type: &str,
         obj: &serde_json::Map<String, serde_json::Value>,
         binding: &TemplateBinding<'_>,
+        is_local_context: bool,
     ) -> bool {
         for (key, val) in obj {
             if val.is_null() {
@@ -1502,12 +1519,26 @@ impl ResolvedContext<'_> {
                     }
                 }
                 "CombatStyle" => {
-                    if !matches_opt(val, self.combat_style.as_deref()) {
+                    let active = if is_local_context {
+                        self.local_combat_style
+                            .as_deref()
+                            .or(self.combat_style.as_deref())
+                    } else {
+                        self.combat_style.as_deref()
+                    };
+                    if !matches_opt(val, active) {
                         return false;
                     }
                 }
                 "AttackStance" => {
-                    if !matches_opt(val, self.attack_stance.as_deref()) {
+                    let active = if is_local_context {
+                        self.local_attack_stance
+                            .as_deref()
+                            .or(self.attack_stance.as_deref())
+                    } else {
+                        self.attack_stance.as_deref()
+                    };
+                    if !matches_opt(val, active) {
                         return false;
                     }
                 }
@@ -1530,7 +1561,11 @@ impl ResolvedContext<'_> {
                     let Some(s) = val.as_str() else {
                         return false;
                     };
-                    if !self.elements.contains(s) {
+                    if is_local_context && let Some(loc_el) = self.local_element.as_deref() {
+                        if loc_el != s {
+                            return false;
+                        }
+                    } else if !self.elements.contains(s) {
                         return false;
                     }
                 }
@@ -1651,7 +1686,7 @@ impl ResolvedContext<'_> {
     ) -> bool {
         if let Some(lc) = &modifier.local_context
             && let Some(obj) = lc.as_object()
-            && !self.matches_context_object(&modifier.stat.stats_type, obj, binding)
+            && !self.matches_context_object(&modifier.stat.stats_type, obj, binding, true)
         {
             return false;
         }
@@ -1659,11 +1694,11 @@ impl ResolvedContext<'_> {
             && let Some(fc_obj) = fc.as_object()
         {
             if let Some(data_obj) = fc_obj.get("Data").and_then(serde_json::Value::as_object)
-                && !self.matches_context_object(&modifier.stat.stats_type, data_obj, binding)
+                && !self.matches_context_object(&modifier.stat.stats_type, data_obj, binding, false)
             {
                 return false;
             }
-            if !self.matches_context_object(&modifier.stat.stats_type, fc_obj, binding) {
+            if !self.matches_context_object(&modifier.stat.stats_type, fc_obj, binding, false) {
                 return false;
             }
         }

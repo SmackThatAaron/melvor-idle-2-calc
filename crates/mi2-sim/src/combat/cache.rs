@@ -226,22 +226,21 @@ impl MicroBracketCache {
 }
 
 /// Returns `true` iff it is mathematically safe to bootstrap the next encounter from `entry`
-/// without crossing any finite consumable depletion boundary (food, ammo, runes, prayer points,
-/// potions, toolbelt/equipment charges). When `false`, the caller drops down to literal 60 Hz
-/// tick simulation for exact depletion & death fidelity.
+/// without crossing any death, non-stationary HP drain, or finite consumable depletion boundary
+/// (food, ammo, runes, prayer points, potions, toolbelt/equipment charges). When `false`, the
+/// caller drops down to literal 60 Hz tick simulation for exact depletion & death fidelity.
 pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBracketEntry) -> bool {
-    if entry.samples.is_empty() {
+    if entry.samples.is_empty() || entry.has_any_deaths {
         return false;
     }
 
+    // Without enabled food, Player HP monotonically drains with no Auto-Eat equilibrium -> drop to direct tick!
+    let Some(food) = session.base_loadout.food.as_ref().filter(|f| f.enabled) else {
+        return false;
+    };
+
     // Check finite food depletion margin
-    if let Some(food) = &session.base_loadout.food
-        && food.enabled
-        && food.depletion_mode == DepletionMode::Deplete
-    {
-        if entry.has_any_deaths {
-            return false;
-        }
+    if food.depletion_mode == DepletionMode::Deplete {
         let margin = entry.max_food_consumed.saturating_mul(2).max(1);
         if session.auto_eat.food_remaining <= margin {
             return false;
@@ -255,6 +254,32 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
         let margin = entry.max_prayer_consumed.saturating_mul(2).max(1);
         if session.prayer_points_remaining <= margin {
             return false;
+        }
+    }
+
+    // Guard 0-ammo / 0-rune start under `Deplete` EVEN when preservation chance == 1.0!
+    if let Some(snap) = &entry.snapshot {
+        if snap.player_required_ammo_type.is_some()
+            && snap.player_ammo_depletion_mode == DepletionMode::Deplete
+        {
+            match snap.player_ammo_item_id.as_deref() {
+                Some(ammo_id) if session.stock_of(ammo_id) > 0 => {}
+                _ => return false,
+            }
+        }
+        if session.base_loadout.rune_depletion_mode == DepletionMode::Deplete {
+            for rc in &snap.player_spell_rune_costs {
+                if session.stock_of(&rc.item_id) < rc.quantity.max(1) as u64 {
+                    return false;
+                }
+            }
+            if snap.player_imbuement_id.is_some() {
+                for rc in &snap.player_imbuement_rune_costs {
+                    if session.stock_of(&rc.item_id) < rc.quantity.max(1) as u64 {
+                        return false;
+                    }
+                }
+            }
         }
     }
 
@@ -318,19 +343,20 @@ pub fn apply_bootstrapped_sample_to_session(
     session.elapsed_ticks += sample.elapsed_ticks;
     session.kills_so_far += sample.kills;
 
-    // Deduct finite food stock
+    // Deduct finite food stock (syncing authoritative item_stocks & bank_quantities too)
     if sample.food_consumed > 0
-        && let Some(food) = &session.base_loadout.food
-        && food.depletion_mode == DepletionMode::Deplete
+        && let Some(food_id) = session
+            .base_loadout
+            .food
+            .as_ref()
+            .filter(|f| f.depletion_mode == DepletionMode::Deplete)
+            .map(|f| f.item_id.clone())
     {
         session.auto_eat.food_remaining = session
             .auto_eat
             .food_remaining
             .saturating_sub(sample.food_consumed);
-        session
-            .profile
-            .owned_pool
-            .set_consumable_quantity(&food.item_id, session.auto_eat.food_remaining);
+        session.sync_pool_stock(&food_id, session.auto_eat.food_remaining);
     }
 
     // Deduct finite prayer points
@@ -558,37 +584,47 @@ pub fn build_bracket_key(
     }
 }
 
-fn hash_loadout(loadout: &SkillLoadout, mask: &ActiveConsumableMask) -> u64 {
-    let mut h = FnvHasher::new();
+fn hash_skill_loadout_fields(loadout: &SkillLoadout, h: &mut FnvHasher) {
     for (k, v) in &loadout.equipment {
-        k.hash(&mut h);
-        v.hash(&mut h);
+        k.hash(h);
+        v.hash(h);
     }
-    0xFFu8.hash(&mut h);
+    0xFFu8.hash(h);
     for (k, v) in &loadout.toolbelt {
-        k.hash(&mut h);
-        v.hash(&mut h);
+        k.hash(h);
+        v.hash(h);
     }
-    0xFEu8.hash(&mut h);
+    0xFEu8.hash(h);
     if let Some(f) = &loadout.food {
-        f.item_id.hash(&mut h);
-        f.enabled.hash(&mut h);
+        f.item_id.hash(h);
+        f.enabled.hash(h);
     }
     if let Some(p) = &loadout.potion {
-        p.item_id.hash(&mut h);
-        p.enabled.hash(&mut h);
+        p.item_id.hash(h);
+        p.enabled.hash(h);
     }
     if let Some(a) = &loadout.ammo {
-        a.item_id.hash(&mut h);
-        a.enabled.hash(&mut h);
+        a.item_id.hash(h);
+        a.enabled.hash(h);
     }
-    loadout.attack_stance.hash(&mut h);
-    loadout.magic_spell.hash(&mut h);
-    loadout.magic_imbuement.hash(&mut h);
+    0xFDu8.hash(h);
+    for (slot_id, c) in &loadout.extra_consumables {
+        slot_id.hash(h);
+        c.item_id.hash(h);
+        c.enabled.hash(h);
+    }
+    loadout.attack_stance.hash(h);
+    loadout.magic_spell.hash(h);
+    loadout.magic_imbuement.hash(h);
     for (k, v) in &loadout.prayers {
-        k.hash(&mut h);
-        v.hash(&mut h);
+        k.hash(h);
+        v.hash(h);
     }
+}
+
+fn hash_loadout(loadout: &SkillLoadout, mask: &ActiveConsumableMask) -> u64 {
+    let mut h = FnvHasher::new();
+    hash_skill_loadout_fields(loadout, &mut h);
     mask.hash(&mut h);
     h.finish()
 }
@@ -597,6 +633,15 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
     let mut h = FnvHasher::new();
     profile.is_demo.hash(&mut h);
     cfg.ignore_unlock_requirements.hash(&mut h);
+
+    // Hash ALL skill levels (non-combat levels can unlock equipment/prayers/toolbelt/conditions!)
+    let mut skills: Vec<(&String, u32)> =
+        profile.skills.iter().map(|(k, v)| (k, v.level)).collect();
+    skills.sort_by(|a, b| a.0.cmp(b.0));
+    for (sid, lvl) in skills {
+        sid.hash(&mut h);
+        lvl.hash(&mut h);
+    }
 
     // Deterministic sorted order for HashMap fields on PlayerProfile
     let mut shops: Vec<(&String, &u32)> = profile.shop_purchases.iter().collect();
@@ -633,21 +678,52 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
             mj.hash(&mut h);
         }
     }
+
+    // Farming global buffs (plots, assignments, compost, auto_water, Farming skill loadout)
     profile.farming.displace_global_buffs.hash(&mut h);
+    profile.farming.default_compost_item.hash(&mut h);
+    profile.farming.default_water_plots.hash(&mut h);
+    for pid in &profile.farming.unlocked_plots {
+        pid.hash(&mut h);
+    }
+    for pid in &profile.unlocked_farming_plots {
+        pid.hash(&mut h);
+    }
     for (pid, a) in &profile.farming.plot_assignments {
         pid.hash(&mut h);
         a.recipe_id.hash(&mut h);
         a.providing_bonuses.hash(&mut h);
+        a.compost_item_id.hash(&mut h);
+        a.auto_water.hash(&mut h);
     }
+    if let Some(farm_loadout) = profile.skill_loadouts.get("MelvorBase:Farming") {
+        1u8.hash(&mut h);
+        hash_skill_loadout_fields(farm_loadout, &mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+
+    // Ranching global buffs (unlocked lands, enclosures, upgrades, animals)
     profile.ranching.displace_global_buffs.hash(&mut h);
+    for lid in &profile.ranching.unlocked_lands {
+        lid.hash(&mut h);
+    }
+    for lid in &profile.unlocked_ranching_lands {
+        lid.hash(&mut h);
+    }
     for (lid, enc) in &profile.ranching.enclosures {
         lid.hash(&mut h);
+        enc.enclosure_id.hash(&mut h);
+        for upg in &enc.active_upgrades {
+            upg.hash(&mut h);
+        }
         for slot in &enc.animals {
             slot.animal_id.hash(&mut h);
             slot.variant_id.hash(&mut h);
             slot.count.hash(&mut h);
         }
     }
+
     let tw = cfg.time_weather.as_ref().unwrap_or(&profile.time_weather);
     match tw {
         TimeWeatherConfig::AverageFullCycle => 0u8.hash(&mut h),

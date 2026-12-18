@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use mi2_data::profile::PlayerProfile;
-use mi2_data::requirements::{Requirement, RequirementKind};
+use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout};
+use mi2_data::requirements::{Requirement, RequirementKind, evaluate_requirements};
 use mi2_data::{GameCatalog, SlayerMaster};
 use rand_core::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -19,20 +19,62 @@ use crate::combat::{
 use crate::skills::{next_inclusive_i64, roll_chance};
 use crate::stats::{ModifierContext, TICKS_PER_SECOND, aggregate_stats};
 
-/// Computes Slayer task stat values (`MinTaskLength`, `MaxTaskLength`, `RerollCost`,
-/// `ExtensionCost`, `TaskDoublingChance`, `PercentRewardCurrency`, `FlatRewardCurrency`,
-/// Slayer XP flat/pct) from `aggregate_stats` matching `SlayerTasksStats` (`docs/formula-spec.md` §7.6).
+/// Per-task Slayer kill reward stats evaluated against the active per-monster loadout,
+/// `combat_style`, `attack_stance`, `combat_area_id`, and `enemy_id`.
+#[derive(Debug, Clone)]
+struct SlayerKillRewardStats {
+    task_doubling_chance: f64,
+    pct_reward_currency: f64,
+    flat_reward_currency: f64,
+    slayer_xp_flat: f64,
+    slayer_xp_pct: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_slayer_kill_reward_stats(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    base_loadout: &SkillLoadout,
+    mask: &ActiveConsumableMask,
+    master: &SlayerMaster,
+    enemy_id: &str,
+    area_id: &str,
+    combat_style: &str,
+    attack_stance: &str,
+    cfg: &CombatSimConfig,
+) -> SlayerKillRewardStats {
+    let eff_loadout = mask.effective_loadout(base_loadout);
+    let mut ctx = ModifierContext::for_skill("MelvorBase:Slayer");
+    ctx.slayer_master_id = Some(master.id.clone());
+    ctx.currency_id = Some(master.reward_currency.clone());
+    ctx.fighting_slayer_task = true;
+    ctx.experience_skill_id = Some("MelvorBase:Slayer".to_string());
+    ctx.combat_style = Some(combat_style.to_string());
+    ctx.attack_stance = Some(attack_stance.to_string());
+    ctx.combat_area_id = Some(area_id.to_string());
+    ctx.enemy_id = Some(enemy_id.to_string());
+    ctx.time_weather = cfg.time_weather.clone();
+    ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
+
+    let agg = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
+
+    SlayerKillRewardStats {
+        task_doubling_chance: agg.component_value("MelvorBase:SlayerTasks", "TaskDoublingChance"),
+        pct_reward_currency: agg.component_value("MelvorBase:SlayerTasks", "PercentRewardCurrency"),
+        flat_reward_currency: agg.component_value("MelvorBase:SlayerTasks", "FlatRewardCurrency"),
+        slayer_xp_flat: agg.component_value("MelvorBase:Experience", "FlatXPGained"),
+        slayer_xp_pct: agg.component_value("MelvorBase:Experience", "PercentXPGained"),
+    }
+}
+
+/// Computes Slayer master-level task stats (`MinTaskLength`, `MaxTaskLength`, `RerollCost`,
+/// `ExtensionCost`) from `aggregate_stats` matching `SlayerTasksStats` (`docs/formula-spec.md` §7.6).
 #[derive(Debug, Clone)]
 struct SlayerMasterRuntimeStats {
     min_task_length: i64,
     max_task_length: i64,
     reroll_cost: i64,
     extension_cost: i64,
-    task_doubling_chance: f64,
-    pct_reward_currency: f64,
-    flat_reward_currency: f64,
-    slayer_xp_flat: f64,
-    slayer_xp_pct: f64,
 }
 
 fn compute_slayer_master_stats(
@@ -55,11 +97,6 @@ fn compute_slayer_master_stats(
     let pct_len = agg.component_value("MelvorBase:SlayerTasks", "PercentTaskLength");
     let pct_reroll = agg.component_value("MelvorBase:SlayerTasks", "PercentRerollCost");
     let pct_ext = agg.component_value("MelvorBase:SlayerTasks", "PercentExtensionCost");
-    let doubling = agg.component_value("MelvorBase:SlayerTasks", "TaskDoublingChance");
-    let pct_rew = agg.component_value("MelvorBase:SlayerTasks", "PercentRewardCurrency");
-    let flat_rew = agg.component_value("MelvorBase:SlayerTasks", "FlatRewardCurrency");
-    let xp_flat = agg.component_value("MelvorBase:Experience", "FlatXPGained");
-    let xp_pct = agg.component_value("MelvorBase:Experience", "PercentXPGained");
 
     let slayer_level = i64::from(profile.skill_level("MelvorBase:Slayer"));
     let base_len = i64::from(master.base_task_length);
@@ -76,11 +113,6 @@ fn compute_slayer_master_stats(
         max_task_length,
         reroll_cost,
         extension_cost,
-        task_doubling_chance: doubling,
-        pct_reward_currency: pct_rew,
-        flat_reward_currency: flat_rew,
-        slayer_xp_flat: xp_flat,
-        slayer_xp_pct: xp_pct,
     }
 }
 
@@ -135,11 +167,21 @@ pub fn run_slayer_master_trial(
         .cloned()
         .unwrap_or_default();
 
-    // Respect blocked enemies (capped at block_slots.len() when block slots are defined)
+    // Respect unlocked block slots (checking `slot.unlock_requirements` unless ignored)
     let max_blocks = if master.block_slots.is_empty() {
         master_cfg.blocked_enemies.len()
-    } else {
+    } else if cfg.ignore_unlock_requirements {
         master.block_slots.len()
+    } else {
+        master
+            .block_slots
+            .iter()
+            .filter(|slot| {
+                slot.unlock_requirements.is_empty()
+                    || evaluate_requirements(&slot.unlock_requirements, profile, catalog)
+                        .is_unlocked()
+            })
+            .count()
     };
     let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
     for eid in &master_cfg.blocked_enemies {
@@ -297,6 +339,20 @@ pub fn run_slayer_master_trial(
         if summary.lethal_oneshot_warning {
             out.lethal_oneshot_warning = true;
         }
+        // Compute per-task Slayer XP/Coins/TaskDoubling using the ACTIVE per-monster loadout +
+        // style, stance, combat_area_id, and enemy_id!
+        let kill_sl_stats = compute_slayer_kill_reward_stats(
+            catalog,
+            &session.profile,
+            &session.base_loadout,
+            &session.mask,
+            master,
+            &assigned_enemy_id,
+            &assigned_area_id,
+            &check_snap.player_style,
+            &check_snap.player_stance,
+            &task_cfg,
+        );
         let enemy_base_hp = i64::from(
             enemy
                 .levels
@@ -410,19 +466,20 @@ pub fn run_slayer_master_trial(
 
             // Kill succeeded -> ProgressTask()
             out.total_kills += 1;
-            let doubled = roll_chance(rng, sl_stats.task_doubling_chance);
+            let doubled = roll_chance(rng, kill_sl_stats.task_doubling_chance);
             let step = if doubled { 2u64 } else { 1u64 };
             task_progress += step;
 
             let base_sl_xp = compute_slayer_base_xp_per_kill(enemy_base_hp);
-            let single_sl_xp =
-                ((base_sl_xp + sl_stats.slayer_xp_flat) * (1.0 + sl_stats.slayer_xp_pct)).max(0.0);
+            let single_sl_xp = ((base_sl_xp + kill_sl_stats.slayer_xp_flat)
+                * (1.0 + kill_sl_stats.slayer_xp_pct))
+                .max(0.0);
             let total_sl_xp = single_sl_xp * (step as f64);
 
             let single_coins = compute_slayer_coins_per_kill(
                 enemy_base_hp,
-                sl_stats.pct_reward_currency,
-                sl_stats.flat_reward_currency,
+                kill_sl_stats.pct_reward_currency,
+                kill_sl_stats.flat_reward_currency,
             );
             let total_coins = single_coins * step;
 
@@ -493,25 +550,50 @@ pub fn run_slayer_master_trial(
 fn switch_session_loadout(
     catalog: &GameCatalog,
     session: &mut CombatSessionState,
-    new_loadout: &mi2_data::profile::SkillLoadout,
+    new_loadout: &SkillLoadout,
     cfg: &CombatSimConfig,
 ) {
     if &session.base_loadout == new_loadout {
         return;
     }
-    session.base_loadout = new_loadout.clone();
-    session.mask = ActiveConsumableMask::initial(catalog, &session.profile, new_loadout, cfg);
-    if let Some(food) = &new_loadout.food {
-        let stock = food.quantity_override.unwrap_or_else(|| {
-            session
-                .profile
-                .owned_pool
-                .consumable_quantity(&food.item_id)
-        });
-        session.auto_eat.food_remaining = stock;
-    } else {
-        session.auto_eat.food_remaining = 0;
+    // Persist current food remaining into authoritative `item_stocks` before switching away
+    if let Some(old_food_id) = session
+        .base_loadout
+        .food
+        .as_ref()
+        .filter(|f| f.depletion_mode == DepletionMode::Deplete)
+        .map(|f| f.item_id.clone())
+    {
+        session.sync_pool_stock(&old_food_id, session.auto_eat.food_remaining);
     }
+
+    // Seed any explicit quantity_overrides on the new loadout AT MOST ONCE per session
+    if let Some(f) = &new_loadout.food {
+        session.seed_override_stock_once(f);
+    }
+    if let Some(a) = &new_loadout.ammo {
+        session.seed_override_stock_once(a);
+    }
+    if let Some(p) = &new_loadout.potion {
+        session.seed_override_stock_once(p);
+    }
+    for c in new_loadout.extra_consumables.values() {
+        session.seed_override_stock_once(c);
+    }
+
+    session.base_loadout = new_loadout.clone();
+    session.auto_eat.food_remaining = new_loadout
+        .food
+        .as_ref()
+        .map_or(0, |f| session.stock_of(&f.item_id));
+    session.mask = ActiveConsumableMask::initial_from_stocks(
+        catalog,
+        &session.profile,
+        new_loadout,
+        &session.item_stocks,
+        session.prayer_points_remaining,
+        cfg,
+    );
     session.invalidate_snapshots();
 }
 
@@ -540,6 +622,20 @@ fn check_slayer_stop(
                 None
             }
         }
+        SlayerStopCondition::Kills(k) => {
+            if out.total_kills >= *k {
+                Some(CombatStopReason::KillsReached)
+            } else {
+                None
+            }
+        }
+        SlayerStopCondition::TargetItemQty { item_id, quantity } => {
+            if out.items_looted.get(item_id).copied().unwrap_or(0) >= *quantity {
+                Some(CombatStopReason::TargetItemReached)
+            } else {
+                None
+            }
+        }
         SlayerStopCondition::TargetSlayerCoins(c) => {
             let net = out.slayer_coins_gross as i64
                 - out.slayer_coins_spent_rerolls as i64
@@ -552,6 +648,16 @@ fn check_slayer_stop(
         }
         SlayerStopCondition::TargetSlayerLevel(lvl) => {
             if session.profile.skill_level("MelvorBase:Slayer") >= *lvl {
+                Some(CombatStopReason::TargetLevelReached)
+            } else {
+                None
+            }
+        }
+        SlayerStopCondition::TargetSkillLevel {
+            skill_id,
+            target_level,
+        } => {
+            if session.profile.skill_level(skill_id) >= *target_level {
                 Some(CombatStopReason::TargetLevelReached)
             } else {
                 None
