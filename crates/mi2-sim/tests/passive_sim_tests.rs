@@ -1053,7 +1053,12 @@ fn test_ranching_enclosures_variants_feed_and_pack_satisfaction() {
     let eggs_small = out_small.products["MelvorBase:Egg"];
     let eggs_large = out_large.products["MelvorBase:Egg"];
     let feathers_large = out_large.byproducts["MelvorBase:Feathers"];
-    assert!(eggs_small > 0);
+    // Exact DLL `OnTick()` ordering: `_productTimer` runs BEFORE `TickVariant`, so each 6h lifespan
+    // produces 2 hours as `ChickenChild` (-50%) + 4 hours as `StandardHen` (100%):
+    //   Small (2 animals, happiness 1.16): 2 * (floor(2*5.8)*2 + floor(2*11.6)*4) = 2 * (22 + 92) = 228 Eggs
+    //   Large (4 animals, happiness 1.36): 2 * (floor(4*6.8)*2 + floor(4*13.6)*4) = 2 * (54 + 216) = 540 Eggs
+    assert_eq!(eggs_small, 228);
+    assert_eq!(eggs_large, 540);
     assert!(
         feathers_large > 0,
         "co-products must be recorded in byproducts"
@@ -1259,12 +1264,35 @@ fn test_multi_crop_slot_partitioning_minimizes_max_passive_time() {
     }
     assert_eq!(all_plot_ids.len(), 6);
 
-    // Simulate trial and verify actual passive_wall_hours == 4.0h
+    // Simulate trial and verify actual passive_wall_hours == 4.0h AND exact multi-plot planting/automation costs
+    // (batch-harvest at t=4.0h must NOT replant N-1 sibling plots at completion!)
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(301);
     let out = simulate_passive_trial(&catalog, &profile, &plan, &mut rng);
     assert!((out.passive_wall_hours - 4.0).abs() < 1e-6);
     assert_eq!(out.products.get("MelvorBase:Potato").copied(), Some(400));
     assert_eq!(out.products.get("MelvorBase:Onion").copied(), Some(200));
+    // Potato: 4 plots * 2 waves = 8 plantings exact (NOT 11!) -> 24 PotatoSeed & 80 GP
+    assert_eq!(
+        out.ingredients_consumed
+            .get("MelvorBase:PotatoSeed")
+            .copied(),
+        Some(24)
+    );
+    // Onion: 2 plots * 2 waves = 4 plantings exact (NOT 5!) -> 12 OnionSeed
+    assert_eq!(
+        out.ingredients_consumed
+            .get("MelvorBase:OnionSeed")
+            .copied(),
+        Some(12)
+    );
+    assert_eq!(out.direct_gp_cost, 80);
+    // Wine: Potato = (4 wave-1 auto_plant + 8 auto_harvest) * 2 = 24; Onion = (2 wave-1 auto_plant + 4 auto_harvest) * 2 = 12 -> 36 exact!
+    assert_eq!(
+        out.automation_items_consumed
+            .get("MelvorBase:Wine")
+            .copied(),
+        Some(36)
+    );
 
     // Plateau test: Potato needs 250 (5 harvests), Onion needs 50 (1 harvest) across 6 plots -> must split (5, 1) for 2.0h!
     let demands_plateau = vec![
@@ -1845,6 +1873,983 @@ fn test_global_buff_displacement_flag() {
     assert!(
         plan_prefer_free.displaced_global_bonuses.is_empty(),
         "free non-buff slots must be allocated before displacing global-buff slots"
+    );
+
+    // 4. Regression for profile.{farming,ranching}.displace_global_buffs = true with partial displacement:
+    //    Add an UNDISPLACED Flower plot (Sunflower +0.07) and UNDISPLACED Land3 (GoldenSheep +0.03),
+    //    set profile.{farming,ranching}.displace_global_buffs = true, and assert only the actually
+    //    displaced slots (Allotment1 +0.10, Land1 +0.05) are removed while Flower1 (+0.07) & Land3 (+0.03) stay active!
+    catalog.farming_categories.insert(
+        "MelvorBase:Flowers".to_string(),
+        FarmingCategory {
+            id: "MelvorBase:Flowers".to_string(),
+            display_name: "Flowers".to_string(),
+            icon: String::new(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            can_water: false,
+            can_compost: false,
+            attracts_disease: false,
+            attracts_pests: false,
+            watering_modifier_template: Vec::new(),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.farming_plots.insert(
+        "MelvorBase:Flower1".to_string(),
+        make_plot("MelvorBase:Flower1", "MelvorBase:Flowers"),
+    );
+    catalog.farming_recipes.insert(
+        "MelvorBase:Sunflower".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:Sunflower".to_string(),
+            display_name: "Sunflower".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Flowers".to_string(),
+            base_experience: 10.0,
+            base_interval: 86_400_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Potato".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 172_800_000.0,
+            bonuses_when_grown: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "GlobalPercentXpGained".to_string(),
+                    value: 0.07,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: Vec::new(),
+                combat_effect: Vec::new(),
+            }),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_enclosures.insert(
+        "MelvorBase:SheepPen".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:SheepPen".to_string(),
+            display_name: "Sheep Pen".to_string(),
+            icon: String::new(),
+            animals: vec!["MelvorBase:Sheep".to_string()],
+            animal_limit: 2,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.ranching_animal_variants.insert(
+        "MelvorBase:GoldenSheep".to_string(),
+        RanchingAnimalVariant {
+            id: "MelvorBase:GoldenSheep".to_string(),
+            display_name: "Golden Sheep".to_string(),
+            icon: String::new(),
+            requirements: Vec::new(),
+            self_bonuses: Vec::new(),
+            global_bonuses: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "GlobalPercentXpGained".to_string(),
+                    value: 0.03,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: Vec::new(),
+                combat_effect: Vec::new(),
+            }),
+        },
+    );
+
+    let mut partial_profile = profile.clone();
+    partial_profile.farming.displace_global_buffs = true;
+    partial_profile.ranching.displace_global_buffs = true;
+    partial_profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Flower1".to_string());
+    partial_profile.farming.plot_assignments.insert(
+        "MelvorBase:Flower1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: Some("MelvorBase:Sunflower".to_string()),
+            providing_bonuses: true,
+            ..FarmingPlotAssignment::default()
+        },
+    );
+    partial_profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land3".to_string());
+    partial_profile.ranching.enclosures.insert(
+        "MelvorBase:Land3".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:SheepPen".to_string(),
+            active_upgrades: BTreeSet::new(),
+            animals: vec![RanchingAnimalSlot {
+                animal_id: "MelvorBase:Sheep".to_string(),
+                variant_id: Some("MelvorBase:GoldenSheep".to_string()),
+                count: 1,
+            }],
+            auto_buy_animals: BTreeSet::new(),
+        },
+    );
+
+    let plan_partial = partition_passive_slots(
+        &catalog,
+        &partial_profile,
+        &demands,
+        &AfkSchedule::Continuous,
+        true,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(503);
+    let out_partial = simulate_passive_trial(&catalog, &partial_profile, &plan_partial, &mut rng);
+    let mut wc_ctx_partial = ModifierContext::for_skill("MelvorBase:Woodcutting");
+    out_partial.apply_displacements_to_context(&mut wc_ctx_partial);
+    let wc_stats_partial = aggregate_stats(
+        &catalog,
+        &partial_profile,
+        &SkillLoadout::default(),
+        &wc_ctx_partial,
+    );
+    // Only Allotment1 (+0.10) & Land1 (+0.05) were displaced; Flower1 (+0.07) & Land3 (+0.03) MUST remain!
+    assert!(
+        (wc_stats_partial.global("GlobalPercentXpGained").final_value - 0.10).abs() < 1e-9,
+        "partial displacement must keep undisplaced Flower1 (+0.07) + Land3 (+0.03) = 0.10 even when profile.displace_global_buffs=true, got {}",
+        wc_stats_partial.global("GlobalPercentXpGained").final_value
+    );
+
+    // Zero-displacement override with profile.displace_global_buffs=true keeps ALL 0.25!
+    let plan_zero_disp = partition_passive_slots(
+        &catalog,
+        &partial_profile,
+        &demands_one,
+        &AfkSchedule::Continuous,
+        true,
+    );
+    let mut wc_ctx_zero = ModifierContext::for_skill("MelvorBase:Woodcutting");
+    plan_zero_disp.apply_displacements_to_context(&mut wc_ctx_zero);
+    let wc_stats_zero = aggregate_stats(
+        &catalog,
+        &partial_profile,
+        &SkillLoadout::default(),
+        &wc_ctx_zero,
+    );
+    assert!(
+        (wc_stats_zero.global("GlobalPercentXpGained").final_value - 0.25).abs() < 1e-9,
+        "0 displaced slots must retain all 0.25 GlobalPercentXpGained, got {}",
+        wc_stats_zero.global("GlobalPercentXpGained").final_value
+    );
+}
+
+#[test]
+fn test_saved_plot_compost_suppression_compost_first_order_and_manual_overhead() {
+    let mut catalog = base_farming_catalog();
+
+    // Add a compost that ALSO cuts seed cost by 50% (3 -> 1 seed) to verify compost-first ordering!
+    catalog.items.insert(
+        "MelvorBase:SeedSaverCompost".to_string(),
+        make_compost_item(
+            "MelvorBase:SeedSaverCompost",
+            "Seed Saver Compost",
+            vec![
+                farming_plot_mod("MelvorBase:FarmingAction", "FlatDiseaseProtection", 20.0),
+                farming_plot_mod("MelvorBase:FarmingAction", "FlatPestProtection", 35.0),
+                farming_plot_mod("MelvorBase:FarmingAction", "PercentProductQuantity", 0.40),
+                farming_plot_mod("MelvorBase:FarmingAction", "PercentIngredientCost", -0.50),
+            ],
+        ),
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.set_shop_purchase("MelvorBase:FarmhandI", 1);
+    profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    // Saved plot has ProtectiveCompost assigned!
+    profile.farming.plot_assignments.insert(
+        "MelvorBase:Allotment1".to_string(),
+        FarmingPlotAssignment {
+            recipe_id: None,
+            providing_bonuses: false,
+            compost_item_id: Some("MelvorBase:ProtectiveCompost".to_string()),
+            auto_plant: true,
+            auto_harvest: true,
+            auto_compost: false,
+            auto_water: false,
+        },
+    );
+
+    // 1a. Explicit `with_compost(None)` MUST NOT inherit saved ProtectiveCompost (yields 15, NOT 70)
+    let plan_none = partition_passive_slots(
+        &catalog,
+        &profile,
+        &[PassiveDemand::farming("MelvorBase:Cabbage", 15)
+            .with_water(false)
+            .with_compost(None)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(601);
+    let out_none = simulate_passive_trial(&catalog, &profile, &plan_none, &mut rng);
+    assert_eq!(
+        out_none.products.get("MelvorBase:Cabbage").copied(),
+        Some(15)
+    );
+    assert!(out_none.compost_consumed.is_empty());
+
+    // 1b. Partial automation (`auto_plant: true, auto_compost: false`) with saved compost:
+    //     Harvest 1 (initial manual plant with compost + water) = 70;
+    //     Harvest 2 (auto-replanted without compost & without water) = 15 -> total 85 (NOT 140!)
+    let plan_partial = partition_passive_slots(
+        &catalog,
+        &profile,
+        &[PassiveDemand::farming("MelvorBase:Cabbage", 0)
+            .with_water(true)
+            .with_duration_hours(8.0)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(602);
+    let out_partial = simulate_passive_trial(&catalog, &profile, &plan_partial, &mut rng);
+    assert_eq!(
+        out_partial.products.get("MelvorBase:Cabbage").copied(),
+        Some(85),
+        "auto_plant && !auto_compost must yield 70 (cycle 1) + 15 (cycle 2) = 85"
+    );
+    assert_eq!(
+        out_partial
+            .compost_consumed
+            .get("MelvorBase:ProtectiveCompost")
+            .copied(),
+        Some(1)
+    );
+
+    // 1c. Finite compost exhaustion with SeedSaverCompost (-50% seed cost: 1 seed with compost, 3 seeds without):
+    //     Bank has 4 CabbageSeed + 1 SeedSaverCompost.
+    //     Cycle 1 consumes 1 compost + 1 seed -> yields 70 Cabbage;
+    //     Cycle 2 has 0 compost left -> evaluates uncomposted stats FIRST -> consumes 3 seeds -> yields 22 Cabbage (watered)!
+    let mut finite_profile = profile.clone();
+    finite_profile
+        .farming
+        .plot_assignments
+        .get_mut("MelvorBase:Allotment1")
+        .unwrap()
+        .compost_item_id = Some("MelvorBase:SeedSaverCompost".to_string());
+    finite_profile
+        .farming
+        .plot_assignments
+        .get_mut("MelvorBase:Allotment1")
+        .unwrap()
+        .auto_compost = true;
+    finite_profile
+        .farming
+        .plot_assignments
+        .get_mut("MelvorBase:Allotment1")
+        .unwrap()
+        .auto_water = true;
+    finite_profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:CabbageSeed", 4);
+    finite_profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:SeedSaverCompost", 1);
+
+    let plan_finite = partition_passive_slots(
+        &catalog,
+        &finite_profile,
+        &[PassiveDemand::farming("MelvorBase:Cabbage", 0)
+            .with_water(true)
+            .with_duration_hours(8.0)
+            .with_assume_infinite_inputs(false)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(603);
+    let out_finite = simulate_passive_trial(&catalog, &finite_profile, &plan_finite, &mut rng);
+    assert_eq!(
+        out_finite
+            .compost_consumed
+            .get("MelvorBase:SeedSaverCompost")
+            .copied(),
+        Some(1)
+    );
+    assert_eq!(
+        out_finite
+            .ingredients_consumed
+            .get("MelvorBase:CabbageSeed")
+            .copied(),
+        Some(4),
+        "cycle 1 must consume 1 composted seed and cycle 2 must consume 3 uncomposted seeds"
+    );
+    // Cycle 1: 70 Cabbage; Cycle 2 (watered +15 disease prot, no compost): 50 * (1 - (20+35)/100) = floor(22.5) = 22 -> 92 total!
+    assert_eq!(
+        out_finite.products.get("MelvorBase:Cabbage").copied(),
+        Some(92)
+    );
+
+    // 1d. Manual plot (`!auto_harvest && !auto_plant`) WITH paid `auto_water` still records initial manual planting overhead!
+    let mut manual_water_profile = PlayerProfile::default();
+    manual_water_profile.set_shop_purchase("MelvorBase:FarmhandI", 1);
+    manual_water_profile
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:Allotment1".to_string());
+    manual_water_profile.farming.plot_assignments.insert(
+        "MelvorBase:Allotment1".to_string(),
+        FarmingPlotAssignment {
+            auto_water: true,
+            ..FarmingPlotAssignment::default()
+        },
+    );
+    let plan_mw = partition_passive_slots(
+        &catalog,
+        &manual_water_profile,
+        &[PassiveDemand::farming("MelvorBase:Potato", 50).with_water(true)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(604);
+    let out_mw = simulate_passive_trial(&catalog, &manual_water_profile, &plan_mw, &mut rng);
+    assert_eq!(
+        out_mw
+            .automation_items_consumed
+            .get("MelvorBase:Wine")
+            .copied(),
+        Some(2)
+    );
+    // Must record BOTH initial manual plant overhead AND manual harvest overhead (2 * 2/3600 hours)!
+    assert!(
+        (out_mw.active_overhead_hours - 4.0 / 3600.0).abs() < 1e-9,
+        "paid auto_water must NOT skip initial manual planting overhead: got {}",
+        out_mw.active_overhead_hours
+    );
+
+    // 1e. Category with `can_compost == false` MUST NOT inherit saved `plot_assignments[plot_id].compost_item_id`!
+    let mut no_compost_cat = make_allotment_category();
+    no_compost_cat.id = "MelvorBase:NoCompostCat".to_string();
+    no_compost_cat.display_name = "No Compost Cat".to_string();
+    no_compost_cat.can_compost = false;
+    no_compost_cat.can_water = false;
+    catalog
+        .farming_categories
+        .insert(no_compost_cat.id.clone(), no_compost_cat);
+    catalog.farming_plots.insert(
+        "MelvorBase:NoCompostPlot1".to_string(),
+        make_plot("MelvorBase:NoCompostPlot1", "MelvorBase:NoCompostCat"),
+    );
+    let mut no_compost_cabbage = catalog.farming_recipes["MelvorBase:Cabbage"].clone();
+    no_compost_cabbage.id = "MelvorBase:NoCompostCabbage".to_string();
+    no_compost_cabbage.category = "MelvorBase:NoCompostCat".to_string();
+    catalog
+        .farming_recipes
+        .insert(no_compost_cabbage.id.clone(), no_compost_cabbage);
+
+    let mut no_compost_prof = PlayerProfile::default();
+    no_compost_prof
+        .farming
+        .unlocked_plots
+        .insert("MelvorBase:NoCompostPlot1".to_string());
+    no_compost_prof.farming.plot_assignments.insert(
+        "MelvorBase:NoCompostPlot1".to_string(),
+        FarmingPlotAssignment {
+            compost_item_id: Some("MelvorBase:ProtectiveCompost".to_string()),
+            ..FarmingPlotAssignment::default()
+        },
+    );
+    let plan_nc = partition_passive_slots(
+        &catalog,
+        &no_compost_prof,
+        &[PassiveDemand::farming("MelvorBase:NoCompostCabbage", 15)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(605);
+    let out_nc = simulate_passive_trial(&catalog, &no_compost_prof, &plan_nc, &mut rng);
+    assert_eq!(
+        out_nc.products.get("MelvorBase:Cabbage").copied(),
+        Some(15),
+        "can_compost==false category must NOT inherit saved plot compost (expected 15, not 70)"
+    );
+    assert!(out_nc.compost_consumed.is_empty());
+}
+
+#[test]
+fn test_ranching_continuous_petting_unvariated_enclosure_stats_and_per_slot_waves() {
+    let mut catalog = base_ranching_catalog();
+
+    // 1. Unvariated enclosure stats (`variant_id = None`) vs `ChickenChild` (`BaseVariant`) `SelfBonuses`:
+    //    Give `ChickenChild` custom modifiers on Purchase cost (-50%), MaintenanceSkip (1.0), and FoodInterval (+100%).
+    //    Per DLL, NONE of these three may affect purchase GP cost, enclosure maintenance decay, or food interval!
+    let child = catalog
+        .ranching_animal_variants
+        .get_mut("MelvorBase:ChickenChild")
+        .unwrap();
+    child.self_bonuses.push(ComponentModifier {
+        stat: StatKey {
+            stats_type: "MelvorBase:RanchingAction".to_string(),
+            name: "PercentIngredientCost".to_string(),
+        },
+        value: -0.50,
+        local_context: Some(json!({
+            "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" }
+        })),
+        from_context: None,
+        condition: None,
+        scaling: None,
+    });
+    child.self_bonuses.push(ComponentModifier {
+        stat: StatKey {
+            stats_type: "MelvorBase:RanchingAction".to_string(),
+            name: "EnclosureMaintenanceSkipChance".to_string(),
+        },
+        value: 1.0,
+        local_context: Some(json!({
+            "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" }
+        })),
+        from_context: None,
+        condition: None,
+        scaling: None,
+    });
+    child.self_bonuses.push(ComponentModifier {
+        stat: StatKey {
+            stats_type: "MelvorBase:RanchingAction".to_string(),
+            name: "PercentFoodConsumptionInterval".to_string(),
+        },
+        value: 1.0,
+        local_context: Some(json!({
+            "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" }
+        })),
+        from_context: None,
+        condition: None,
+        scaling: None,
+    });
+
+    // Enable `requires_pets = true` on Chicken and use deterministic StandardHen
+    let chicken = catalog
+        .ranching_animals
+        .get_mut("MelvorBase:Chicken")
+        .unwrap();
+    chicken.requires_pets = true;
+    chicken.variants = vec![RanchingVariantRef {
+        variant_id: "MelvorBase:StandardHen".to_string(),
+        weight: 1.0,
+    }];
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    // No PerfectSupport upgrade -> maintenance MUST decay and trigger repair at t=26h!
+    profile.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:ChickenCoopSmall".to_string(),
+            active_upgrades: BTreeSet::new(),
+            animals: Vec::new(),
+            auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+        },
+    );
+
+    let demand_30h =
+        PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+            .with_duration_hours(30.0);
+    let plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        std::slice::from_ref(&demand_30h),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(701);
+    let out = simulate_passive_trial(&catalog, &profile, &plan, &mut rng);
+
+    // 5 generations (t=0, 6, 12, 18, 24) * 2 chickens * 500 GP = 5000 GP (NOT 2500 GP!)
+    assert_eq!(
+        out.direct_gp_cost, 5000,
+        "purchase GP must use unvariated enclosure_stats, not ChickenChild SelfBonuses"
+    );
+    // 30 hourly food ticks * 2 chickens * 10 Grain = 600 Grain (NOT 300 from ChickenChild +100% food interval!)
+    assert_eq!(
+        out.ingredients_consumed.get("MelvorBase:Grain").copied(),
+        Some(600),
+        "food interval must use unvariated enclosure_stats"
+    );
+    // Maintenance decayed 25 times -> repaired at t=25/26h, consuming NormalLog repair items!
+    assert!(
+        out.ingredients_consumed
+            .get("MelvorBase:NormalLog")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "maintenance skip must NOT inherit ChickenChild SelfBonuses"
+    );
+
+    // 2. Auto-bought pet-requiring animals in Continuous mode (lag=0 vs lag=1 vs 24h schedule):
+    //    With lag=0, auto-bought Gen 2..5 are petted immediately -> strictly higher Egg yield & XP than 24h schedule!
+    let mut lag_profile = profile.clone();
+    lag_profile.ranching.manual_checkin_lag_hours = 1.0;
+    let plan_lag = partition_passive_slots(
+        &catalog,
+        &lag_profile,
+        std::slice::from_ref(&demand_30h),
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let plan_sched = partition_passive_slots(
+        &catalog,
+        &profile,
+        std::slice::from_ref(&demand_30h),
+        &AfkSchedule::SingleWindow {
+            hours: 24.0,
+            offline_cap_hours: None,
+        },
+        false,
+    );
+    let mut rng_lag = Xoshiro256PlusPlus::seed_from_u64(702);
+    let out_lag = simulate_passive_trial(&catalog, &lag_profile, &plan_lag, &mut rng_lag);
+    let mut rng_sched = Xoshiro256PlusPlus::seed_from_u64(702);
+    let out_sched = simulate_passive_trial(&catalog, &profile, &plan_sched, &mut rng_sched);
+    // Gen 1 (t=0, 2 chickens) + Gen 2..5 auto-bought (8 chickens):
+    // Continuous lag=0 pets all 10 chickens (+100 pet XP), lag=1 pets all 10 chickens (+100 pet XP),
+    // whereas 24h schedule never pets Gen 2/3/4 (died at 12h/18h/24h before next check-in)!
+    assert!(
+        out.xp_by_skill["MelvorBase:Ranching"]
+            > out_sched.xp_by_skill["MelvorBase:Ranching"] + 40.0,
+        "Continuous lag=0 must pet auto-bought animals: cont={} vs sched={}",
+        out.xp_by_skill["MelvorBase:Ranching"],
+        out_sched.xp_by_skill["MelvorBase:Ranching"]
+    );
+    assert!(
+        out_lag.xp_by_skill["MelvorBase:Ranching"]
+            > out_sched.xp_by_skill["MelvorBase:Ranching"] + 30.0,
+        "Continuous lag=1 must schedule petting for auto-bought animals: lag={} vs sched={}",
+        out_lag.xp_by_skill["MelvorBase:Ranching"],
+        out_sched.xp_by_skill["MelvorBase:Ranching"]
+    );
+
+    // 3. Per-concrete-slot wave scheduling:
+    //    Land1 (`CowSheepEnc`) runs Sheep (Wave 0, ~4h) -> Cow (Wave 1, ~4h) = ~8h sequential on Land1.
+    //    Land2 (`ChickenCoopLarge`) runs Chicken (Wave 0, ~20h) independently!
+    //    Total passive_wall_hours MUST be ~20h (`max(8h, 20h)`), NOT 24h (`20h + 4h`)!
+    let mut wave_cat = base_ranching_catalog();
+    wave_cat.ranching_enclosures.insert(
+        "MelvorBase:CowSheepEnc".to_string(),
+        RanchingEnclosure {
+            id: "MelvorBase:CowSheepEnc".to_string(),
+            display_name: "Cow & Sheep".to_string(),
+            icon: String::new(),
+            animals: vec!["MelvorBase:Sheep".to_string(), "MelvorBase:Cow".to_string()],
+            animal_limit: 2,
+            costs: CostBundle::default(),
+            upgrades_to: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    for (aid, prod) in [
+        ("MelvorBase:Sheep", "MelvorBase:Wool"),
+        ("MelvorBase:Cow", "MelvorBase:Milk"),
+    ] {
+        wave_cat.ranching_animals.insert(
+            aid.to_string(),
+            RanchingAnimal {
+                id: aid.to_string(),
+                display_name: aid.to_string(),
+                display_name_plural: None,
+                icon: String::new(),
+                base_experience: 10.0,
+                purchase_costs: CostBundle::default(),
+                base_variant_interval: 0.0,
+                lifespan_interval: 86_400_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: None,
+                variants: Vec::new(),
+                products: vec![ItemQty {
+                    item_id: prod.to_string(),
+                    quantity: 10,
+                }],
+                eats: Vec::new(),
+                treats: Vec::new(),
+                requires_pets: false,
+                pack_satisfaction_bonuses: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+    }
+    wave_cat
+        .ranching_animals
+        .get_mut("MelvorBase:Chicken")
+        .unwrap()
+        .variants = vec![RanchingVariantRef {
+        variant_id: "MelvorBase:StandardHen".to_string(),
+        weight: 1.0,
+    }];
+    let mut wave_prof = PlayerProfile::default();
+    wave_prof
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    wave_prof
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land2".to_string());
+    wave_prof.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:CowSheepEnc".to_string(),
+            active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                .into_iter()
+                .collect(),
+            animals: Vec::new(),
+            auto_buy_animals: ["MelvorBase:Sheep".to_string(), "MelvorBase:Cow".to_string()]
+                .into_iter()
+                .collect(),
+        },
+    );
+    wave_prof.ranching.enclosures.insert(
+        "MelvorBase:Land2".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:ChickenCoopLarge".to_string(),
+            active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                .into_iter()
+                .collect(),
+            animals: Vec::new(),
+            auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+        },
+    );
+    let wave_demands = vec![
+        PassiveDemand::ranching("MelvorBase:Sheep", Some("MelvorBase:Wool".to_string()), 80)
+            .with_demand_id("sheep"),
+        PassiveDemand::ranching("MelvorBase:Cow", Some("MelvorBase:Milk".to_string()), 80)
+            .with_demand_id("cow"),
+        PassiveDemand::ranching("MelvorBase:Chicken", Some("MelvorBase:Egg".to_string()), 0)
+            .with_demand_id("chicken_20h")
+            .with_duration_hours(20.0),
+    ];
+    let wave_plan = partition_passive_slots(
+        &wave_cat,
+        &wave_prof,
+        &wave_demands,
+        &AfkSchedule::Continuous,
+        false,
+    );
+    assert!(
+        (wave_plan.estimated_passive_wall_hours - 20.0).abs() < 1e-6,
+        "independent Land2 (20h) must run concurrently with Land1 Wave0+Wave1 (~8h), got est {}",
+        wave_plan.estimated_passive_wall_hours
+    );
+    let mut rng_w = Xoshiro256PlusPlus::seed_from_u64(703);
+    let wave_out = simulate_passive_trial(&wave_cat, &wave_prof, &wave_plan, &mut rng_w);
+    assert!(
+        (wave_out.passive_wall_hours - 20.0).abs() < 1e-6,
+        "independent Ranching lands must not serialize across waves: got {}",
+        wave_out.passive_wall_hours
+    );
+}
+
+#[test]
+fn test_finite_stock_exhaustion_grain_mill_and_ranching() {
+    // 1. Grain Mill finite bank stock exhaustion under 24h AFK schedule:
+    //    20 Wheat in bank = 2 crafts of Flour (100 Flour in 10 min = 1/6 h).
+    //    Must halt at 1/6 h with warning, NOT jump to t=24.0h or charge refill overhead!
+    let f_cat = base_farming_catalog();
+    let mut f_prof = PlayerProfile::default();
+    f_prof.set_shop_purchase("MelvorBase:GrainMill", 1);
+    f_prof.owned_pool.set_bank_quantity("MelvorBase:Wheat", 20);
+
+    let gm_plan = partition_passive_slots(
+        &f_cat,
+        &f_prof,
+        &[PassiveDemand::grain_mill("MelvorBase:Flour", 500).with_assume_infinite_inputs(false)],
+        &AfkSchedule::SingleWindow {
+            hours: 24.0,
+            offline_cap_hours: None,
+        },
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(801);
+    let gm_out = simulate_passive_trial(&f_cat, &f_prof, &gm_plan, &mut rng);
+    assert_eq!(gm_out.products.get("MelvorBase:Flour").copied(), Some(100));
+    assert!(
+        (gm_out.passive_wall_hours - (10.0 / 60.0)).abs() < 1e-6,
+        "Grain Mill must halt cleanly at 1/6 h without advancing to 24h check-in, got {}",
+        gm_out.passive_wall_hours
+    );
+    assert_eq!(gm_out.active_overhead_hours, 0.0);
+    assert!(!gm_out.warnings.is_empty());
+
+    // 2. Ranching finite feed exhaustion: 0 Grain in bank, long lifespan, target=5000 Eggs (no duration cap):
+    //    Starves from hunger=1.0 -> 0.0 over 10h and halts cleanly around 10h (NOT 100_000h!) with warning!
+    let mut r_cat = base_ranching_catalog();
+    r_cat
+        .ranching_animals
+        .get_mut("MelvorBase:Chicken")
+        .unwrap()
+        .lifespan_interval = 360_000_000.0; // 100h
+    let mut r_prof = PlayerProfile::default();
+    r_prof
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    r_prof.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:ChickenCoopSmall".to_string(),
+            active_upgrades: ["MelvorBase:PerfectSupport".to_string()]
+                .into_iter()
+                .collect(),
+            animals: Vec::new(),
+            auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+        },
+    );
+    let r_plan = partition_passive_slots(
+        &r_cat,
+        &r_prof,
+        &[PassiveDemand::ranching(
+            "MelvorBase:Chicken",
+            Some("MelvorBase:Egg".to_string()),
+            5000,
+        )
+        .with_assume_infinite_inputs(false)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(802);
+    let r_out = simulate_passive_trial(&r_cat, &r_prof, &r_plan, &mut rng);
+    assert!(
+        r_out.passive_wall_hours < 20.0,
+        "starved Ranching must halt cleanly instead of spinning to 100,000h: got {}",
+        r_out.passive_wall_hours
+    );
+    assert!(!r_out.warnings.is_empty());
+
+    // 3. Ranching enclosure repair stock validation (`assume_infinite_inputs = false`, 0 NormalLog in bank):
+    //    Without PerfectSupport and 0 NormalLog, repair MUST NOT occur or consume phantom NormalLog!
+    let mut rep_cat = base_ranching_catalog();
+    rep_cat
+        .ranching_animals
+        .get_mut("MelvorBase:Chicken")
+        .unwrap()
+        .eats
+        .clear();
+    let mut rep_prof = PlayerProfile::default();
+    rep_prof
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".to_string());
+    rep_prof.ranching.enclosures.insert(
+        "MelvorBase:Land1".to_string(),
+        RanchingEnclosureAssignment {
+            enclosure_id: "MelvorBase:ChickenCoopSmall".to_string(),
+            active_upgrades: BTreeSet::new(),
+            animals: Vec::new(),
+            auto_buy_animals: ["MelvorBase:Chicken".to_string()].into_iter().collect(),
+        },
+    );
+    let rep_plan = partition_passive_slots(
+        &rep_cat,
+        &rep_prof,
+        &[PassiveDemand::ranching(
+            "MelvorBase:Chicken",
+            Some("MelvorBase:Egg".to_string()),
+            100_000,
+        )
+        .with_assume_infinite_inputs(false)],
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(803);
+    let rep_out = simulate_passive_trial(&rep_cat, &rep_prof, &rep_plan, &mut rng);
+    assert_eq!(
+        rep_out
+            .ingredients_consumed
+            .get("MelvorBase:NormalLog")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "finite stock with 0 NormalLog must NOT repair enclosure"
+    );
+    assert!(
+        rep_out.passive_wall_hours <= 105.0,
+        "unrepairable broken enclosure must halt cleanly around t=100h, got {}",
+        rep_out.passive_wall_hours
+    );
+    assert!(!rep_out.warnings.is_empty());
+}
+
+#[test]
+fn test_minimax_unreserved_plots_and_infinite_row_slack() {
+    let mut catalog = base_farming_catalog();
+
+    // Add a BonusesWhenGrown recipe in Allotments (0 harvestable yield -> f64::INFINITY row when target_quantity > 0!)
+    catalog.farming_recipes.insert(
+        "MelvorBase:Marigold".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:Marigold".to_string(),
+            display_name: "Marigold".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 10.0,
+            base_interval: 86_400_000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:Potato".to_string(),
+                quantity: 0,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 172_800_000.0,
+            bonuses_when_grown: Some(ModifierBundle::default()),
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+
+    // 1. Unreserved plots after manual override:
+    //    Allotment1 is automated (FarmhandI), Allotment2..6 are manual.
+    //    Demand 0 pins 1 plot via slot_override (claiming automated Allotment1).
+    //    Demands 1 (Potato, 4h/2h) & 2 (Onion, 2h) must be partitioned using the remaining 5 MANUAL plots
+    //    under SingleWindow(24h), NOT assuming Allotment1's automation!
+    let mut profile = PlayerProfile::default();
+    profile.set_shop_purchase("MelvorBase:FarmhandI", 1);
+    for i in 1..=6 {
+        let pid = format!("MelvorBase:Allotment{i}");
+        profile.farming.unlocked_plots.insert(pid.clone());
+        if i == 1 {
+            profile.farming.plot_assignments.insert(
+                pid,
+                FarmingPlotAssignment {
+                    auto_plant: true,
+                    auto_harvest: true,
+                    ..FarmingPlotAssignment::default()
+                },
+            );
+        }
+    }
+
+    let demands = vec![
+        PassiveDemand::farming("MelvorBase:Cabbage", 50)
+            .with_demand_id("pinned_auto")
+            .with_slot_override(1),
+        PassiveDemand::farming("MelvorBase:Potato", 200).with_demand_id("potato_manual"),
+        PassiveDemand::farming("MelvorBase:Onion", 50).with_demand_id("onion_manual"),
+    ];
+    let plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        &demands,
+        &AfkSchedule::SingleWindow {
+            hours: 24.0,
+            offline_cap_hours: None,
+        },
+        false,
+    );
+    // Pinned demand got Allotment1 (automated); remaining 5 manual plots split (4, 1) so Potato finishes in 24h (4*50=200)
+    // and Onion finishes in 24h (1*50=50) -> estimated_passive_wall_hours == 24.0h!
+    assert_eq!(
+        plan.allocation_for("pinned_auto")
+            .unwrap()
+            .assigned_slots
+            .len(),
+        1
+    );
+    assert!(
+        plan.allocation_for("pinned_auto").unwrap().assigned_slots[0].auto_harvest,
+        "manual slot_override must claim top automated Allotment1"
+    );
+    assert_eq!(
+        plan.allocation_for("potato_manual")
+            .unwrap()
+            .assigned_slots
+            .len(),
+        4
+    );
+    assert_eq!(
+        plan.allocation_for("onion_manual")
+            .unwrap()
+            .assigned_slots
+            .len(),
+        1
+    );
+    assert!((plan.estimated_passive_wall_hours - 24.0).abs() < 1e-6);
+
+    // 2. Slack distribution skips f64::INFINITY rows:
+    //    Demand A (BonusesWhenGrown Marigold with target_quantity=100 -> unsatisfiable/0-yield -> f64::INFINITY?
+    //    Wait: also test a zero-yield crop with `bonuses_when_grown: None` and impossible growth vs finite Potato!)
+    //    Inject a crop whose interval exceeds MAX_PASSIVE_WALL_HOURS so its row is all f64::INFINITY:
+    catalog.farming_recipes.insert(
+        "MelvorBase:ImpossibleCrop".to_string(),
+        FarmingRecipe {
+            id: "MelvorBase:ImpossibleCrop".to_string(),
+            display_name: "Impossible Crop".to_string(),
+            icon: String::new(),
+            category: "MelvorBase:Allotments".to_string(),
+            base_experience: 1.0,
+            base_interval: 500_000.0 * 3_600_000.0, // > MAX_PASSIVE_WALL_HOURS -> f64::INFINITY
+            product: ItemQty {
+                item_id: "MelvorBase:Potato".to_string(),
+                quantity: 1,
+            },
+            ingredients: CostBundle::default(),
+            disease_value_adjuster: 0.0,
+            pest_value_adjuster: 0.0,
+            automation_costs: CostBundle::default(),
+            automation_requirements: Vec::new(),
+            free_auto_watering_requirements: Vec::new(),
+            regrows: 0,
+            regrow_interval: 0.0,
+            grown_interval: 0.0,
+            bonuses_when_grown: None,
+            requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    let slack_demands = vec![
+        PassiveDemand::farming("MelvorBase:ImpossibleCrop", 10).with_demand_id("impossible"),
+        PassiveDemand::farming("MelvorBase:Potato", 200).with_demand_id("finite_potato"),
+    ];
+    let slack_plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        &slack_demands,
+        &AfkSchedule::Continuous,
+        false,
+    );
+    assert_eq!(
+        slack_plan
+            .allocation_for("impossible")
+            .unwrap()
+            .assigned_slots
+            .len(),
+        1,
+        "unsatisfiable f64::INFINITY row must NOT steal slack plots"
+    );
+    assert_eq!(
+        slack_plan
+            .allocation_for("finite_potato")
+            .unwrap()
+            .assigned_slots
+            .len(),
+        5,
+        "all remaining slack plots must go to finite demands"
     );
 }
 

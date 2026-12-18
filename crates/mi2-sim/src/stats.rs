@@ -362,6 +362,10 @@ pub struct ModifierContext {
     pub farming_plot_id: Option<String>,
     pub farming_watered: bool,
     pub farming_compost_item_id: Option<String>,
+    /// When `true` and `farming_compost_item_id` is `None`, suppresses fallback to
+    /// `profile.farming.plot_assignments[plot_id].compost_item_id`.
+    #[serde(default)]
+    pub suppress_profile_compost: bool,
 
     pub ranching_land_id: Option<String>,
     pub ranching_animal_id: Option<String>,
@@ -2686,11 +2690,15 @@ pub fn aggregate_stats(
             );
         }
         let compost_id = ctx.farming_compost_item_id.as_deref().or_else(|| {
-            profile
-                .farming
-                .plot_assignments
-                .get(plot_id)
-                .and_then(|a| a.compost_item_id.as_deref())
+            if ctx.suppress_profile_compost {
+                None
+            } else {
+                profile
+                    .farming
+                    .plot_assignments
+                    .get(plot_id)
+                    .and_then(|a| a.compost_item_id.as_deref())
+            }
         });
         if let Some(cid) = compost_id
             && let Some(item) = catalog.items.get(cid)
