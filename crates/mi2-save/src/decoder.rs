@@ -1215,11 +1215,12 @@ fn decode_farming_passive(
                 (Some(recipe), false)
             }
             3 => {
+                // FarmingPlotState::Grown — harvestable crop ready for harvest; does NOT provide bonuses.
                 let recipe = p_cursor.read_string("FarmingGrown.Recipe")?;
                 let _qty = p_cursor.read_i32("FarmingGrown.ProductQty")?;
                 let _item = p_cursor.read_string("FarmingGrown.ProductItem")?;
                 let _regrows = p_cursor.read_i32("FarmingGrown.Regrows")?;
-                (Some(recipe), true)
+                (Some(recipe), false)
             }
             4 => {
                 let recipe = p_cursor.read_string("FarmingRegrowing.Recipe")?;

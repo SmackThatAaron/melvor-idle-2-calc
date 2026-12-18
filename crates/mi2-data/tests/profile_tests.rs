@@ -394,6 +394,15 @@ fn test_profile_id_rejects_path_traversal_and_invalid_names() {
         "a\\b",
         ".hidden",
         "has space",
+        "CON",
+        "con",
+        "Prn",
+        "AUX",
+        "nul",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
     ] {
         let profile = PlayerProfile {
             id: bad_id.to_string(),
@@ -415,6 +424,218 @@ fn test_profile_id_rejects_path_traversal_and_invalid_names() {
             Err(ProfileError::InvalidProfileId(_))
         ));
     }
+
+    // Non-reserved lookalikes remain valid cross-platform profile IDs
+    for good_id in ["console", "com10", "nul_profile"] {
+        let profile = PlayerProfile {
+            id: good_id.to_string(),
+            name: good_id.to_string(),
+            ..PlayerProfile::default()
+        };
+        save_profile_atomic(dir.path(), &profile).expect("valid lookalike id");
+        delete_profile(dir.path(), good_id).expect("cleanup valid lookalike");
+    }
+}
+
+#[test]
+fn test_equipped_and_toolbelt_quantity_strict_loadout_overrides_and_no_bank_inflation() {
+    let lookup = RequirementLookup {
+        display_names: HashMap::from([
+            (
+                "MelvorBase:BronzeSword".to_string(),
+                "Bronze Sword".to_string(),
+            ),
+            ("MelvorBase:IronSword".to_string(), "Iron Sword".to_string()),
+            (
+                "MelvorBase:BronzeArrow".to_string(),
+                "Bronze Arrow".to_string(),
+            ),
+            ("MelvorBase:SteelAxe".to_string(), "Steel Axe".to_string()),
+            (
+                "MelvorBase:WoodcuttingPotion1".to_string(),
+                "Woodcutting Potion I".to_string(),
+            ),
+            (
+                "MelvorBase:Woodcutting".to_string(),
+                "Woodcutting".to_string(),
+            ),
+        ]),
+        mastery_rank_thresholds: HashMap::new(),
+    };
+
+    // 1. Stale equipped_items must NOT satisfy EquipmentItemEquipped once Combat loadout exists
+    let mut profile = PlayerProfile::default();
+    profile
+        .equipped_items
+        .insert("MelvorBase:BronzeSword".to_string(), 1);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:IronSword", 7);
+    profile.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        SkillLoadout {
+            equipment: BTreeMap::from([(
+                "MelvorBase:WeaponSlot".to_string(),
+                "MelvorBase:IronSword".to_string(),
+            )]),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:BronzeSword"), 0);
+    // Non-stackable equipped weapon reports 1 (NOT inflated to bank stock of 7)
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:IronSword"), 1);
+
+    let bronze_req = vec![Requirement {
+        is_or: false,
+        kind: RequirementKind::EquipmentItemEquipped {
+            item_id: "MelvorBase:BronzeSword".to_string(),
+            quantity: 1,
+        },
+    }];
+    assert!(!evaluate_requirements_with_lookup(&bronze_req, &profile, &lookup).is_unlocked());
+
+    // Unequipping everything from Combat loadout still yields 0 despite stale equipped_items
+    profile
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .equipment
+        .clear();
+    assert_eq!(profile.equipped_item_quantity("MelvorBase:BronzeSword"), 0);
+
+    // 2. Legacy fallback still works when no Combat loadout entry exists
+    let mut legacy = PlayerProfile::default();
+    legacy
+        .equipped_items
+        .insert("MelvorBase:BronzeSword".to_string(), 1);
+    assert_eq!(legacy.equipped_item_quantity("MelvorBase:BronzeSword"), 1);
+    assert!(evaluate_requirements_with_lookup(&bronze_req, &legacy, &lookup).is_unlocked());
+
+    // 3. Explicit quantity_override (Some(0) and Some(u64::MAX)) on ammo & toolbelt consumables
+    let mut overrides = PlayerProfile::default();
+    overrides
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:BronzeArrow", 500);
+    overrides
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:WoodcuttingPotion1", 300);
+    overrides
+        .owned_pool
+        .set_bank_quantity("MelvorBase:SteelAxe", 9);
+    overrides
+        .equipped_toolbelt_items
+        .insert("MelvorBase:SteelAxe".to_string(), 5);
+    overrides
+        .equipped_toolbelt_items
+        .insert("MelvorBase:WoodcuttingPotion1".to_string(), 40);
+
+    // Some(0) explicitly overrides pool/flat quantities to 0
+    overrides.skill_loadouts.insert(
+        "MelvorBase:Combat".to_string(),
+        SkillLoadout {
+            equipment: BTreeMap::from([(
+                "MelvorBase:AmmoSlot".to_string(),
+                "MelvorBase:BronzeArrow".to_string(),
+            )]),
+            ammo: Some(ConsumableSlotConfig {
+                item_id: "MelvorBase:BronzeArrow".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(0),
+                enabled: true,
+            }),
+            ..SkillLoadout::default()
+        },
+    );
+    overrides.skill_loadouts.insert(
+        "MelvorBase:Woodcutting".to_string(),
+        SkillLoadout {
+            toolbelt: BTreeMap::from([
+                (
+                    "MelvorBase:WoodcuttingAxeSlot".to_string(),
+                    "MelvorBase:SteelAxe".to_string(),
+                ),
+                (
+                    "MelvorBase:WoodcuttingPotionSlot".to_string(),
+                    "MelvorBase:WoodcuttingPotion1".to_string(),
+                ),
+            ]),
+            potion: Some(ConsumableSlotConfig {
+                item_id: "MelvorBase:WoodcuttingPotion1".to_string(),
+                depletion_mode: DepletionMode::Deplete,
+                quantity_override: Some(0),
+                enabled: true,
+            }),
+            ..SkillLoadout::default()
+        },
+    );
+    assert_eq!(
+        overrides.equipped_item_quantity("MelvorBase:BronzeArrow"),
+        0
+    );
+    assert_eq!(
+        overrides
+            .toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:WoodcuttingPotion1"),
+        0
+    );
+    // Non-stackable toolbelt axe reports 1 (NOT inflated by bank=9 or stale flat=5)
+    assert_eq!(
+        overrides.toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:SteelAxe"),
+        1
+    );
+
+    // Some(u64::MAX) saturates to u32::MAX consistently (never silently returns 0)
+    overrides
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .ammo
+        .as_mut()
+        .unwrap()
+        .quantity_override = Some(u64::MAX);
+    overrides
+        .skill_loadouts
+        .get_mut("MelvorBase:Woodcutting")
+        .unwrap()
+        .potion
+        .as_mut()
+        .unwrap()
+        .quantity_override = Some(u64::MAX);
+    assert_eq!(
+        overrides.equipped_item_quantity("MelvorBase:BronzeArrow"),
+        u32::MAX
+    );
+    assert_eq!(
+        overrides
+            .toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:WoodcuttingPotion1"),
+        u32::MAX
+    );
+
+    // quantity_override: None uses owned_pool.consumable_quantity
+    overrides
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .ammo
+        .as_mut()
+        .unwrap()
+        .quantity_override = None;
+    overrides
+        .skill_loadouts
+        .get_mut("MelvorBase:Woodcutting")
+        .unwrap()
+        .potion
+        .as_mut()
+        .unwrap()
+        .quantity_override = None;
+    assert_eq!(
+        overrides.equipped_item_quantity("MelvorBase:BronzeArrow"),
+        500
+    );
+    assert_eq!(
+        overrides
+            .toolbelt_equipped_quantity("MelvorBase:Woodcutting", "MelvorBase:WoodcuttingPotion1"),
+        300
+    );
 }
 
 #[test]

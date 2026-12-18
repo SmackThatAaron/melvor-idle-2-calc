@@ -416,10 +416,11 @@ fn map_decoded_save_to_profile(
                 .and_then(|i| i.capabilities.equipment.as_ref())
                 .is_some_and(|e| e.ammo_type.is_some() || e.can_equip_quantity);
             if is_ammo {
-                let bank_qty = profile.owned_pool.bank_quantity(&eq.item_id);
-                profile
-                    .owned_pool
-                    .set_consumable_quantity(eq.item_id.clone(), bank_qty + u64::from(eq.quantity));
+                let current_qty = profile.owned_pool.consumable_quantity(&eq.item_id);
+                profile.owned_pool.set_consumable_quantity(
+                    eq.item_id.clone(),
+                    current_qty.saturating_add(u64::from(eq.quantity)),
+                );
                 combat_loadout.ammo = Some(ConsumableSlotConfig::new(
                     eq.item_id.clone(),
                     DepletionMode::Deplete,
@@ -513,10 +514,11 @@ fn map_decoded_save_to_profile(
                 .and_then(|i| i.capabilities.toolbelt.as_ref())
                 .is_some_and(|tb| tb.can_equip_quantity || !tb.consumes_on.is_empty());
             if stackable_tb {
-                let bank_qty = profile.owned_pool.bank_quantity(&eq.item_id);
-                profile
-                    .owned_pool
-                    .set_consumable_quantity(eq.item_id.clone(), bank_qty + u64::from(eq.quantity));
+                let current_qty = profile.owned_pool.consumable_quantity(&eq.item_id);
+                profile.owned_pool.set_consumable_quantity(
+                    eq.item_id.clone(),
+                    current_qty.saturating_add(u64::from(eq.quantity)),
+                );
                 if is_potion_item(&eq.item_id, slot_id, catalog) {
                     potion_cfg = Some(ConsumableSlotConfig::new(
                         eq.item_id.clone(),

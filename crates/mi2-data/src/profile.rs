@@ -791,50 +791,61 @@ impl PlayerProfile {
             .unwrap_or_else(|| self.loadout_for_skill("MelvorBase:Combat"))
     }
 
-    /// Returns the equipped quantity of `item_id` in combat equipment slots, combining
-    /// `skill_loadouts["MelvorBase:Combat"].equipment` and the legacy `equipped_items` map.
+    /// Returns the equipped quantity of `item_id` in combat equipment slots.
+    ///
+    /// When `skill_loadouts` contains `"MelvorBase:Combat"`, evaluates strictly from that
+    /// loadout (preventing stale `equipped_items` entries from satisfying requirements after
+    /// unequipping or swapping gear). Non-stackable equipment reports exact equipped slot count
+    /// without inflating from bank stock; stackable ammo honors `quantity_override` explicitly
+    /// (with saturating `u64 -> u32` conversion). Falls back to legacy `equipped_items` only
+    /// when no Combat loadout exists.
     pub fn equipped_item_quantity(&self, item_id: &str) -> u32 {
-        let flat = self.equipped_items.get(item_id).copied().unwrap_or(0);
-        let loadout_qty = self
-            .skill_loadouts
-            .get("MelvorBase:Combat")
-            .map_or(0, |loadout| {
-                let slots_equipped = loadout
-                    .equipment
-                    .values()
-                    .filter(|id| id.as_str() == item_id)
-                    .count() as u32;
-                if slots_equipped == 0 {
-                    0
-                } else {
-                    let ammo_override = loadout
-                        .ammo
-                        .as_ref()
-                        .filter(|c| c.enabled && c.item_id == item_id)
-                        .and_then(|c| c.quantity_override)
-                        .and_then(|q| u32::try_from(q).ok())
-                        .unwrap_or(0);
-                    let pool_qty = u32::try_from(self.owned_pool.consumable_quantity(item_id))
-                        .unwrap_or(u32::MAX);
-                    slots_equipped.max(ammo_override).max(pool_qty)
-                }
-            });
-        flat.max(loadout_qty)
+        let Some(loadout) = self.skill_loadouts.get("MelvorBase:Combat") else {
+            return self.equipped_items.get(item_id).copied().unwrap_or(0);
+        };
+
+        let slots_equipped = loadout
+            .equipment
+            .values()
+            .filter(|id| id.as_str() == item_id)
+            .count() as u32;
+        if slots_equipped == 0 {
+            return 0;
+        }
+
+        if let Some(ammo) = loadout.ammo.as_ref().filter(|c| c.item_id == item_id) {
+            if !ammo.enabled {
+                return 0;
+            }
+            if let Some(override_qty) = ammo.quantity_override {
+                return u32::try_from(override_qty).unwrap_or(u32::MAX);
+            }
+            let pool_qty =
+                u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
+            return if pool_qty > 0 {
+                pool_qty
+            } else {
+                slots_equipped
+            };
+        }
+
+        slots_equipped
     }
 
     /// Returns the equipped quantity of `item_id` on `skill_id`'s toolbelt.
     ///
-    /// When per-skill toolbelt loadouts exist in `skill_loadouts`, evaluates strictly within
-    /// `skill_loadouts[skill_id]` so items equipped on one skill's toolbelt do not satisfy
-    /// another skill's `ToolbeltItemEquipped` requirement. Falls back to the flat
-    /// `equipped_toolbelt_items` map when no per-skill toolbelt loadouts are configured.
+    /// When per-skill toolbelt loadouts exist in `skill_loadouts` (or a loadout entry exists for
+    /// `skill_id`), evaluates strictly within `skill_loadouts[skill_id]` without falling back to
+    /// flat `equipped_toolbelt_items` or inflating non-stackable tools with bank stock. Stackable
+    /// potion / `extra_consumables` slots honor `quantity_override` explicitly (with saturating
+    /// `u64 -> u32` conversion). Falls back to `equipped_toolbelt_items` only when no per-skill
+    /// toolbelt loadouts exist.
     pub fn toolbelt_equipped_quantity(&self, skill_id: &str, item_id: &str) -> u32 {
-        let has_skill_toolbelts = self
-            .skill_loadouts
-            .values()
-            .any(|l| !l.toolbelt.is_empty() || l.potion.is_some());
+        let has_skill_toolbelts = self.skill_loadouts.values().any(|l| {
+            !l.toolbelt.is_empty() || l.potion.is_some() || !l.extra_consumables.is_empty()
+        });
 
-        if !has_skill_toolbelts {
+        if !has_skill_toolbelts && !self.skill_loadouts.contains_key(skill_id) {
             return self
                 .equipped_toolbelt_items
                 .get(item_id)
@@ -846,49 +857,40 @@ impl PlayerProfile {
             return 0;
         };
 
-        let mut slots_equipped = loadout
+        let slots_equipped = loadout
             .toolbelt
             .values()
             .filter(|id| id.as_str() == item_id)
             .count() as u32;
 
-        if slots_equipped == 0
-            && loadout
-                .potion
-                .as_ref()
-                .is_some_and(|p| p.enabled && p.item_id == item_id)
-        {
-            slots_equipped = 1;
-        }
-
-        if slots_equipped == 0 {
-            return 0;
-        }
-
-        let override_qty = loadout
+        let matching_consumable = loadout
             .potion
             .as_ref()
-            .filter(|p| p.enabled && p.item_id == item_id)
-            .and_then(|p| p.quantity_override)
+            .filter(|p| p.item_id == item_id)
             .or_else(|| {
                 loadout
                     .extra_consumables
                     .values()
-                    .find(|c| c.enabled && c.item_id == item_id)
-                    .and_then(|c| c.quantity_override)
-            })
-            .map(|q| u32::try_from(q).unwrap_or(u32::MAX))
-            .unwrap_or(0);
+                    .find(|c| c.item_id == item_id)
+            });
 
-        let pool_qty =
-            u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
-        let flat_qty = self
-            .equipped_toolbelt_items
-            .get(item_id)
-            .copied()
-            .unwrap_or(0);
+        if let Some(cfg) = matching_consumable {
+            if !cfg.enabled {
+                return 0;
+            }
+            if let Some(override_qty) = cfg.quantity_override {
+                return u32::try_from(override_qty).unwrap_or(u32::MAX);
+            }
+            let pool_qty =
+                u32::try_from(self.owned_pool.consumable_quantity(item_id)).unwrap_or(u32::MAX);
+            return if pool_qty > 0 {
+                pool_qty
+            } else {
+                slots_equipped.max(1)
+            };
+        }
 
-        slots_equipped.max(override_qty).max(pool_qty).max(flat_qty)
+        slots_equipped
     }
 
     pub fn is_farming_plot_unlocked(&self, plot_id: &str) -> bool {
@@ -1053,7 +1055,37 @@ pub fn default_profiles_dir() -> Result<PathBuf, ProfileError> {
     Ok(base.join("melvor-idle-2-calc").join("profiles"))
 }
 
-/// Validates that a profile ID is a safe single-segment filename stem (no path traversal).
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates that a profile ID is a safe cross-platform single-segment filename stem
+/// (no path traversal and no Windows reserved device names).
 pub fn validate_profile_id(profile_id: &str) -> Result<(), ProfileError> {
     if profile_id.is_empty() || profile_id.len() > 128 {
         return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
@@ -1066,6 +1098,9 @@ pub fn validate_profile_id(profile_id: &str) -> Result<(), ProfileError> {
         return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
+    }
+    if is_windows_reserved_device_name(profile_id) {
         return Err(ProfileError::InvalidProfileId(profile_id.to_string()));
     }
     Ok(())

@@ -2,8 +2,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mi2_data::GameCatalog;
 use mi2_data::profile::{load_profile, save_profile_atomic};
+use mi2_data::{
+    CombatStatsBlock, CurrencyQty, EquipmentCapability, EquipmentSlot, GameCatalog, Item,
+    ItemCapabilities, Skill, ToolbeltCapability, ToolbeltSlot,
+};
 use mi2_save::{
     MAX_SUPPORTED_SAVE_VERSION, SaveError, SaveImportResult, discover_local_saves,
     discover_local_saves_in_roots, import_save_bytes, import_save_file,
@@ -694,4 +697,338 @@ fn test_import_real_local_save() {
     );
 
     let _unused: PathBuf = save.path.clone();
+}
+
+#[test]
+fn test_import_accumulates_stackable_consumables_across_bank_and_multiple_loadouts() {
+    let mut catalog = GameCatalog::default();
+    for skill_id in ["MelvorBase:Woodcutting", "MelvorBase:Mining"] {
+        catalog.skills.insert(
+            skill_id.to_string(),
+            Skill {
+                id: skill_id.to_string(),
+                display_name: skill_id.to_string(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: Vec::new(),
+            },
+        );
+    }
+    catalog.equipment_slots.insert(
+        "MelvorBase:AmmoSlot".to_string(),
+        EquipmentSlot {
+            id: "MelvorBase:AmmoSlot".to_string(),
+            display_name: "Ammo".to_string(),
+            fits_type: "Ammo".to_string(),
+            unlock_requirements: Vec::new(),
+        },
+    );
+    for (slot_id, skill_id) in [
+        ("MelvorBase:WcUtilitySlot", "MelvorBase:Woodcutting"),
+        ("MelvorBase:MiningUtilitySlot", "MelvorBase:Mining"),
+    ] {
+        catalog.toolbelt_slots.insert(
+            slot_id.to_string(),
+            ToolbeltSlot {
+                id: slot_id.to_string(),
+                display_name: slot_id.to_string(),
+                skill_id: Some(skill_id.to_string()),
+                fits_type: "Utility".to_string(),
+                unlock_requirements: Vec::new(),
+            },
+        );
+    }
+    catalog.items.insert(
+        "MelvorBase:SharedCharge".to_string(),
+        Item {
+            id: "MelvorBase:SharedCharge".to_string(),
+            display_name: "Shared Charge".to_string(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GP".to_string(),
+                quantity: 10,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "Ammo".to_string(),
+                    occupies_slots: vec!["MelvorBase:AmmoSlot".to_string()],
+                    requirements: Vec::new(),
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    can_equip_quantity: true,
+                    attacks: Vec::new(),
+                    ammo_type: Some("Arrow".to_string()),
+                    consumes_on: Vec::new(),
+                }),
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "Utility".to_string(),
+                    requirements: Vec::new(),
+                    bonuses: None,
+                    can_equip_quantity: true,
+                    consumes_on: Vec::new(),
+                }),
+                ..ItemCapabilities::default()
+            },
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        },
+    );
+
+    let mut raw = build_synthetic_header(34, "MultiSlotHero", 2, 0);
+    let mut entities: Vec<(&str, Vec<u8>)> = Vec::new();
+
+    // Bank: 100 SharedCharge
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Inventory");
+        let mut inv = Vec::new();
+        inv.extend_from_slice(&0i32.to_le_bytes()); // defaultNewItemTab
+        inv.extend_from_slice(&1i32.to_le_bytes()); // tabCount
+        inv.extend_from_slice(&100i32.to_le_bytes());
+        inv.extend_from_slice(&0i32.to_le_bytes());
+        inv.extend_from_slice(&i32::MAX.to_le_bytes());
+        inv.push(1u8);
+        inv.push(0u8);
+        inv.extend_from_slice(&1i32.to_le_bytes()); // stackCount = 1
+        inv.extend_from_slice(&100i32.to_le_bytes()); // qty = 100
+        inv.push(0u8); // isPlaceholder
+        inv.push(0u8); // isLocked
+        write_dotnet_string(&mut inv, "MelvorBase:SharedCharge");
+        write_dotnet_string(&mut inv, "Main");
+        inv.extend_from_slice(&0i32.to_le_bytes()); // tagCount
+        inv.push(0u8); // hasIcon
+        write_region(&mut ent, &inv);
+        entities.push(("MelvorBase:Bank", ent));
+    }
+
+    // Combat Equipment: 15 SharedCharge in AmmoSlot
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Equipment");
+        let mut eq = Vec::new();
+        eq.extend_from_slice(&1i32.to_le_bytes()); // slotCount
+        write_dotnet_string(&mut eq, "MelvorBase:AmmoSlot");
+        let mut slot = Vec::new();
+        slot.extend_from_slice(&15i32.to_le_bytes()); // qty = 15
+        slot.push(0u8); // isOccupied = false
+        slot.push(1u8); // hasEquipped = true
+        write_dotnet_string(&mut slot, "MelvorBase:SharedCharge");
+        write_region(&mut eq, &slot);
+        eq.extend_from_slice(&0i32.to_le_bytes()); // loadoutCount
+        write_region(&mut ent, &eq);
+        entities.push(("MelvorBase:Combat", ent));
+    }
+
+    // Woodcutting Toolbelt: 25 SharedCharge
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Toolbelt");
+        let mut tb = Vec::new();
+        tb.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut tb, "MelvorBase:WcUtilitySlot");
+        let mut slot = Vec::new();
+        slot.extend_from_slice(&25i32.to_le_bytes()); // qty = 25
+        slot.push(1u8);
+        write_dotnet_string(&mut slot, "MelvorBase:SharedCharge");
+        write_region(&mut tb, &slot);
+        tb.extend_from_slice(&0i32.to_le_bytes());
+        write_region(&mut ent, &tb);
+        entities.push(("MelvorBase:Woodcutting", ent));
+    }
+
+    // Mining Toolbelt: 40 SharedCharge
+    {
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut ent, "Toolbelt");
+        let mut tb = Vec::new();
+        tb.extend_from_slice(&1i32.to_le_bytes());
+        write_dotnet_string(&mut tb, "MelvorBase:MiningUtilitySlot");
+        let mut slot = Vec::new();
+        slot.extend_from_slice(&40i32.to_le_bytes()); // qty = 40
+        slot.push(1u8);
+        write_dotnet_string(&mut slot, "MelvorBase:SharedCharge");
+        write_region(&mut tb, &slot);
+        tb.extend_from_slice(&0i32.to_le_bytes());
+        write_region(&mut ent, &tb);
+        entities.push(("MelvorBase:Mining", ent));
+    }
+
+    raw.extend_from_slice(&(entities.len() as i32).to_le_bytes());
+    for (id, body) in entities {
+        write_dotnet_string(&mut raw, id);
+        write_region(&mut raw, &body);
+    }
+
+    let compressed = brotli_compress(&raw);
+    let SaveImportResult { profile, warnings } =
+        import_save_bytes(&compressed, &catalog).expect("import multi-slot save");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(
+        profile.owned_pool.bank_quantity("MelvorBase:SharedCharge"),
+        100
+    );
+    // Bank (100) + Combat Ammo (15) + Woodcutting Toolbelt (25) + Mining Toolbelt (40) = 180
+    assert_eq!(
+        profile
+            .owned_pool
+            .consumable_quantity("MelvorBase:SharedCharge"),
+        180
+    );
+}
+
+#[test]
+fn test_import_farming_plot_states_only_providing_bonus_sets_flag() {
+    let catalog = GameCatalog::default();
+    let mut raw = build_synthetic_header(34, "FarmerHero", 1, 0);
+
+    let mut ent = Vec::new();
+    ent.extend_from_slice(&1i32.to_le_bytes());
+    write_dotnet_string(&mut ent, "Passive");
+
+    let mut passive = Vec::new();
+    passive.push(0u8); // hasSelectedCategory = false
+    passive.extend_from_slice(&0i64.to_le_bytes()); // PlotTimerQueue (v >= 21)
+    passive.extend_from_slice(&6i32.to_le_bytes()); // 6 plots covering states 0..=5
+
+    let write_plot_prefix = |buf: &mut Vec<u8>| {
+        buf.extend_from_slice(&[0u8, 0u8, 0u8, 0u8, 0u8]); // isWatered, autoPlant/Harvest/Compost/Water
+        buf.push(0u8); // hasSelectedRecipe
+        buf.push(0u8); // hasSelectedCompost
+        buf.push(0u8); // hasCurrentCompost
+    };
+    let write_queued_timer_v34 = |buf: &mut Vec<u8>| {
+        buf.extend_from_slice(&[0u8; 21]);
+    };
+
+    // Plot 0: Locked (0)
+    write_dotnet_string(&mut passive, "MelvorBase:PlotLocked");
+    let mut p0 = Vec::new();
+    write_plot_prefix(&mut p0);
+    p0.extend_from_slice(&0i32.to_le_bytes());
+    write_region(&mut passive, &p0);
+
+    // Plot 1: Empty (1)
+    write_dotnet_string(&mut passive, "MelvorBase:PlotEmpty");
+    let mut p1 = Vec::new();
+    write_plot_prefix(&mut p1);
+    p1.extend_from_slice(&1i32.to_le_bytes());
+    write_region(&mut passive, &p1);
+
+    // Plot 2: Growing (2)
+    write_dotnet_string(&mut passive, "MelvorBase:PlotGrowing");
+    let mut p2 = Vec::new();
+    write_plot_prefix(&mut p2);
+    p2.extend_from_slice(&2i32.to_le_bytes());
+    write_dotnet_string(&mut p2, "MelvorBase:Potato");
+    write_queued_timer_v34(&mut p2);
+    write_region(&mut passive, &p2);
+
+    // Plot 3: Grown (3) — harvestable crop, MUST have providing_bonuses == false
+    write_dotnet_string(&mut passive, "MelvorBase:PlotGrown");
+    let mut p3 = Vec::new();
+    write_plot_prefix(&mut p3);
+    p3.extend_from_slice(&3i32.to_le_bytes());
+    write_dotnet_string(&mut p3, "MelvorBase:Sugarcane");
+    p3.extend_from_slice(&12i32.to_le_bytes()); // product qty
+    write_dotnet_string(&mut p3, "MelvorBase:SugarcaneItem");
+    p3.extend_from_slice(&0i32.to_le_bytes()); // regrows remaining
+    write_region(&mut passive, &p3);
+
+    // Plot 4: Regrowing (4)
+    write_dotnet_string(&mut passive, "MelvorBase:PlotRegrowing");
+    let mut p4 = Vec::new();
+    write_plot_prefix(&mut p4);
+    p4.extend_from_slice(&4i32.to_le_bytes());
+    write_dotnet_string(&mut p4, "MelvorBase:BerryBush");
+    write_queued_timer_v34(&mut p4);
+    p4.extend_from_slice(&2i32.to_le_bytes()); // regrows remaining
+    write_region(&mut passive, &p4);
+
+    // Plot 5: ProvidingBonus (5) — global-buff crop, MUST have providing_bonuses == true
+    write_dotnet_string(&mut passive, "MelvorBase:PlotBonus");
+    let mut p5 = Vec::new();
+    write_plot_prefix(&mut p5);
+    p5.extend_from_slice(&5i32.to_le_bytes());
+    write_dotnet_string(&mut p5, "MelvorBase:Sunflower");
+    write_queued_timer_v34(&mut p5);
+    write_region(&mut passive, &p5);
+
+    write_region(&mut ent, &passive);
+
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    write_dotnet_string(&mut raw, "MelvorBase:Farming");
+    write_region(&mut raw, &ent);
+
+    let compressed = brotli_compress(&raw);
+    let SaveImportResult { profile, warnings } =
+        import_save_bytes(&compressed, &catalog).expect("import farming states");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    assert!(
+        !profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotLocked")
+    );
+    assert!(
+        profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotEmpty")
+    );
+    assert!(
+        profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotGrowing")
+    );
+    assert!(
+        profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotGrown")
+    );
+    assert!(
+        profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotRegrowing")
+    );
+    assert!(
+        profile
+            .farming
+            .unlocked_plots
+            .contains("MelvorBase:PlotBonus")
+    );
+
+    assert!(!profile.farming.plot_assignments["MelvorBase:PlotEmpty"].providing_bonuses);
+    assert!(!profile.farming.plot_assignments["MelvorBase:PlotGrowing"].providing_bonuses);
+    assert_eq!(
+        profile.farming.plot_assignments["MelvorBase:PlotGrown"]
+            .recipe_id
+            .as_deref(),
+        Some("MelvorBase:Sugarcane")
+    );
+    assert!(
+        !profile.farming.plot_assignments["MelvorBase:PlotGrown"].providing_bonuses,
+        "FarmingPlotState::Grown (3) must NOT set providing_bonuses = true"
+    );
+    assert!(!profile.farming.plot_assignments["MelvorBase:PlotRegrowing"].providing_bonuses);
+    assert_eq!(
+        profile.farming.plot_assignments["MelvorBase:PlotBonus"]
+            .recipe_id
+            .as_deref(),
+        Some("MelvorBase:Sunflower")
+    );
+    assert!(
+        profile.farming.plot_assignments["MelvorBase:PlotBonus"].providing_bonuses,
+        "FarmingPlotState::ProvidingBonus (5) must set providing_bonuses = true"
+    );
 }
