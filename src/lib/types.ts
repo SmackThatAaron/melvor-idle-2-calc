@@ -1231,6 +1231,7 @@ export interface MasteryRushTaskRow {
   best_activity_name?: string | null;
   best_activity_icon?: string | null;
   best_activity_target?: ChainTarget | null;
+  priority_fish_name?: string | null;
   progress_per_hour: number;
   estimated_hours: number;
   incremental_hours: number;

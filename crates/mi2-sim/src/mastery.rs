@@ -88,6 +88,9 @@ pub struct MasteryRushTaskRow {
     pub best_activity_icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_activity_target: Option<ChainTarget>,
+    /// Recommended Priority Fish display name when Fishing Priority is unlocked for this spot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_fish_name: Option<String>,
     /// Rate of progress per wall-clock hour for this task (e.g. trees/hr, items/hr, kills/hr).
     pub progress_per_hour: f64,
     /// Total estimated hours from current progress to complete this task standalone.
@@ -134,6 +137,7 @@ struct ActivityRate {
     target: ChainTarget,
     target_id: String,
     display_name: String,
+    priority_fish_name: Option<String>,
     icon: String,
     category: Option<String>,
     subcategory: Option<String>,
@@ -787,6 +791,7 @@ fn precompute_skill_activity_rates(
         target: ChainTarget,
         target_id: String,
         display_name: String,
+        priority_fish_name: Option<String>,
         icon: String,
         category: Option<String>,
         subcategory: Option<String>,
@@ -813,6 +818,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -836,6 +842,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -852,7 +859,49 @@ fn precompute_skill_activity_rates(
     } else if skill_id == "MelvorBase:Fishing" {
         for r in catalog.fishing_recipes.values() {
             let reqs = catalog.effective_fishing_recipe_requirements(r);
-            if evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked() {
+            if !evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked() {
+                continue;
+            }
+            let priority_unlocked = catalog
+                .fishing_locations
+                .get(&r.location)
+                .is_none_or(|loc| {
+                    loc.priority_requirements.is_empty()
+                        || evaluate_requirements_with_lookup(
+                            &loc.priority_requirements,
+                            profile,
+                            lookup,
+                        )
+                        .is_unlocked()
+                });
+            if priority_unlocked && !r.random_products.is_empty() {
+                let mut seen_fish: BTreeSet<&str> = BTreeSet::new();
+                for prod in &r.random_products {
+                    if !seen_fish.insert(prod.item_id.as_str()) {
+                        continue;
+                    }
+                    let fish_name = item_name(catalog, &prod.item_id);
+                    specs.push(CandSpec {
+                        target: ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                            recipe_id: r.id.clone(),
+                            priority_product_id: Some(prod.item_id.clone()),
+                        }),
+                        target_id: r.id.clone(),
+                        display_name: r.display_name.clone(),
+                        priority_fish_name: Some(fish_name),
+                        icon: r.icon.clone(),
+                        category: Some(r.location.clone()),
+                        subcategory: r.subcategory.clone(),
+                        goal_categories: Vec::new(),
+                        potion_group: None,
+                        potency_id: None,
+                        location_id: None,
+                        thieving_target_type: None,
+                        enemy_combat_level: 0,
+                        needs_chain_eval: false,
+                    });
+                }
+            } else {
                 specs.push(CandSpec {
                     target: ChainTarget::SkillAction(SkillActionTarget::Fishing {
                         recipe_id: r.id.clone(),
@@ -860,6 +909,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: Some(r.location.clone()),
                     subcategory: r.subcategory.clone(),
@@ -883,6 +933,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -906,6 +957,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -929,6 +981,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -952,6 +1005,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: a.id.clone(),
                     display_name: a.display_name.clone(),
+                    priority_fish_name: None,
                     icon: a.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -977,6 +1031,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: c.id.clone(),
                     display_name: c.display_name.clone(),
+                    priority_fish_name: None,
                     icon: c.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -1000,6 +1055,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: Some(r.category.clone()),
                     subcategory: None,
@@ -1022,6 +1078,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: c.id.clone(),
                     display_name: c.display_name.clone(),
+                    priority_fish_name: None,
                     icon: c.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -1045,6 +1102,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: Some(r.category.clone()),
                     subcategory: None,
@@ -1069,6 +1127,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: a.id.clone(),
                     display_name: a.display_name.clone(),
+                    priority_fish_name: None,
                     icon: a.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -1091,6 +1150,7 @@ fn precompute_skill_activity_rates(
                     target: ChainTarget::Combat(CombatTarget::SlayerMaster(m.id.clone())),
                     target_id: m.id.clone(),
                     display_name: m.display_name.clone(),
+                    priority_fish_name: None,
                     icon: m.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -1131,6 +1191,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: eid.clone(),
                     display_name: enemy.display_name.clone(),
+                    priority_fish_name: None,
                     icon: enemy.icon.clone(),
                     category: None,
                     subcategory: None,
@@ -1160,6 +1221,7 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: r.id.clone(),
                     display_name: r.display_name.clone(),
+                    priority_fish_name: None,
                     icon: r.icon.clone(),
                     category: r.category.clone(),
                     subcategory: r.subcategory.clone(),
@@ -1177,13 +1239,18 @@ fn precompute_skill_activity_rates(
 
     let results: Result<Vec<Option<ActivityRate>>, SimError> = specs
         .par_iter()
-        .enumerate()
-        .map(|(idx, spec)| {
+        .map(|spec| {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            let seed =
-                0x51A7_E910_u64.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            // Common random numbers per `target_id` so Fishing priority fish variants at the same
+            // spot experience identical catch intervals and tie-break cleanly on GP/hr!
+            let mut h: u64 = 0x51A7_E910_9E37_79B9;
+            for b in spec.target_id.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x1000_0000_01B3);
+            }
+            let seed = h;
             match &spec.target {
                 ChainTarget::SkillAction(sa) => {
                     let loadout = profile.loadout_for_skill(sa.skill_id());
@@ -1287,6 +1354,7 @@ fn precompute_skill_activity_rates(
                         target: spec.target.clone(),
                         target_id: spec.target_id.clone(),
                         display_name: spec.display_name.clone(),
+                        priority_fish_name: spec.priority_fish_name.clone(),
                         icon: spec.icon.clone(),
                         category: spec.category.clone(),
                         subcategory: spec.subcategory.clone(),
@@ -1355,6 +1423,7 @@ fn precompute_skill_activity_rates(
                         target: spec.target.clone(),
                         target_id: spec.target_id.clone(),
                         display_name: spec.display_name.clone(),
+                        priority_fish_name: spec.priority_fish_name.clone(),
                         icon: spec.icon.clone(),
                         category: spec.category.clone(),
                         subcategory: None,
@@ -1454,6 +1523,7 @@ fn precompute_skill_activity_rates(
                                 target: spec.target.clone(),
                                 target_id: spec.target_id.clone(),
                                 display_name: spec.display_name.clone(),
+                                priority_fish_name: spec.priority_fish_name.clone(),
                                 icon: spec.icon.clone(),
                                 category: None,
                                 subcategory: None,
@@ -1504,6 +1574,7 @@ fn precompute_skill_activity_rates(
                                 target: spec.target.clone(),
                                 target_id: spec.target_id.clone(),
                                 display_name: spec.display_name.clone(),
+                                priority_fish_name: spec.priority_fish_name.clone(),
                                 icon: spec.icon.clone(),
                                 category: None,
                                 subcategory: None,
@@ -1563,12 +1634,39 @@ fn match_task_to_best_activity<'a>(
     String,
 ) {
     let pick_fastest = |iter: Vec<(&'a ActivityRate, f64)>| -> Option<(&'a ActivityRate, f64)> {
-        iter.into_iter()
-            .filter(|(_, rate)| rate.is_finite() && *rate > 1e-6)
-            .max_by(|a, b| {
-                a.1.total_cmp(&b.1)
-                    .then_with(|| a.0.display_name.cmp(&b.0.display_name))
-            })
+        let mut best: Option<(&'a ActivityRate, f64)> = None;
+        for (cand, rate) in iter.into_iter().filter(|(_, r)| r.is_finite() && *r > 1e-6) {
+            best = match best {
+                None => Some((cand, rate)),
+                Some((cur, cur_rate)) => {
+                    let rel_diff = (rate - cur_rate).abs() / cur_rate.max(rate).max(1e-9);
+                    let better = if rel_diff <= 0.005 {
+                        // Effectively tied on task completion speed (e.g. two Priority Fish at the
+                        // same Fishing spot for a spot-action task): prefer highest GP/hr fish!
+                        cand.value_per_hr
+                            .total_cmp(&cur.value_per_hr)
+                            .then_with(|| rate.total_cmp(&cur_rate))
+                            .then_with(|| cand.display_name.cmp(&cur.display_name))
+                            .is_gt()
+                    } else {
+                        rate > cur_rate
+                    };
+                    if better {
+                        Some((cand, rate))
+                    } else {
+                        Some((cur, cur_rate))
+                    }
+                }
+            };
+        }
+        best
+    };
+
+    let format_activity_label = |act: &ActivityRate| -> String {
+        match act.priority_fish_name.as_deref() {
+            Some(fish) => format!("{} · Priority: {fish}", act.display_name),
+            None => act.display_name.clone(),
+        }
     };
 
     if task.has_trigger_goal && task.goal.is_none() && task.condition_goal.is_none() {
@@ -1779,7 +1877,7 @@ fn match_task_to_best_activity<'a>(
             .collect();
 
         if let Some((best, rate)) = pick_fastest(scored) {
-            let detail = format!("{} ({:.0}/hr)", best.display_name, rate);
+            let detail = format!("{} ({:.0}/hr)", format_activity_label(best), rate);
             return (rate, Some(best), MasteryTaskStatus::Ready, None, detail);
         }
 
@@ -1850,7 +1948,7 @@ fn match_task_to_best_activity<'a>(
                     if let Some((best, rate)) = pick_fastest(scored) {
                         let detail = format!(
                             "{} ({:.1} {}/hr)",
-                            best.display_name,
+                            format_activity_label(best),
                             rate,
                             item_name(catalog, iid)
                         );
@@ -2345,6 +2443,7 @@ pub fn plan_mastery_rush(
             best_activity_name: best_act.map(|a| a.display_name.clone()),
             best_activity_icon: best_act.map(|a| a.icon.clone()),
             best_activity_target: best_act.map(|a| a.target.clone()),
+            priority_fish_name: best_act.and_then(|a| a.priority_fish_name.clone()),
             progress_per_hour: rate_hr,
             estimated_hours: if estimated_hours.is_finite() {
                 estimated_hours
@@ -2387,13 +2486,20 @@ pub fn plan_mastery_rush(
             if r.status != MasteryTaskStatus::Ready || r.estimated_hours < 0.0 {
                 continue;
             }
-            let gk = r
-                .best_activity_target
-                .as_ref()
-                .and_then(|t| serde_json::to_string(t).ok())
-                .map(|k| format!("act:{k}"))
-                .or_else(|| r.linked_chain_root_id.clone())
-                .unwrap_or_else(|| r.task_id.clone());
+            let gk = match r.best_activity_target.as_ref() {
+                Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                    recipe_id, ..
+                })) => {
+                    format!("act:Fishing:{recipe_id}")
+                }
+                Some(other) => serde_json::to_string(other)
+                    .map(|k| format!("act:{k}"))
+                    .unwrap_or_else(|_| r.task_id.clone()),
+                None => r
+                    .linked_chain_root_id
+                    .clone()
+                    .unwrap_or_else(|| r.task_id.clone()),
+            };
             groups.entry(gk).or_default().push(idx);
         }
 
@@ -2485,7 +2591,51 @@ pub fn plan_mastery_rush(
         let mut cum_h = 0.0;
         let mut cum_pts: i64 = 0;
         for (_, group_steps) in chosen_groups {
+            // If this Fishing spot bundle includes a specific fish-obtain task (e.g. "Obtain 500
+            // Raw Sardine") alongside a generic spot task ("Fish 200x at Calm Shallows"), align
+            // the generic task's recommended priority fish to match the specific fish!
+            let specific_fish_override: Option<(String, String)> =
+                group_steps.iter().find_map(|(ridx, _)| {
+                    let row = &rows[*ridx];
+                    if row.title.starts_with("Obtain ")
+                        && let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                            priority_product_id: Some(pid),
+                            ..
+                        })) = &row.best_activity_target
+                        && let Some(fname) = &row.priority_fish_name
+                        && row.title.contains(fname.as_str())
+                    {
+                        Some((pid.clone(), fname.clone()))
+                    } else {
+                        None
+                    }
+                });
             for (ridx, inc_h) in group_steps {
+                if let Some((ref pid, ref fname)) = specific_fish_override
+                    && !rows[ridx].title.starts_with("Obtain ")
+                {
+                    let mut updated = false;
+                    if let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                        priority_product_id,
+                        ..
+                    })) = rows[ridx].best_activity_target.as_mut()
+                    {
+                        *priority_product_id = Some(pid.clone());
+                        updated = true;
+                    }
+                    if updated {
+                        let old_name = rows[ridx].priority_fish_name.clone();
+                        rows[ridx].priority_fish_name = Some(fname.clone());
+                        if let Some(old) = old_name
+                            && old != *fname
+                        {
+                            rows[ridx].detail = rows[ridx].detail.replace(
+                                &format!("Priority: {old}"),
+                                &format!("Priority: {fname}"),
+                            );
+                        }
+                    }
+                }
                 cum_h += inc_h;
                 cum_pts += rows[ridx].points;
                 rows[ridx].in_recommended_plan = true;

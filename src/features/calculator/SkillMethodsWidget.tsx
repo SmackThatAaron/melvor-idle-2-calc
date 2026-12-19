@@ -57,6 +57,7 @@ interface SkillMethodRow {
   baseSellGp: number;
   dropCount: number;
   ingredientCount: number;
+  priorityFishName?: string | null;
 }
 
 function extractSkillReqLevel(reqs: Requirement[], skillId: string): number {
@@ -288,11 +289,54 @@ export function SkillMethodsWidget({
       return out.sort((a, b) => a.reqLevel - b.reqLevel || a.name.localeCompare(b.name));
     }
 
+    const fishingLocById = new Map(
+      (catalog.fishing_locations ?? []).map((loc) => [loc.id, loc]),
+    );
+
     for (const r of catalog.recipes) {
       if (r.skill_id !== effectiveSkillId) continue;
       if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
       const evalReq = evaluateRequirementsLocal(r.requirements, profile, catalog);
       if (!includeLockedRows && !evalReq.unlocked) continue;
+
+      let rowTarget = r.target;
+      let priorityFishName: string | null = null;
+      if (
+        r.kind === "fishing" &&
+        "SkillAction" in r.target &&
+        "Fishing" in r.target.SkillAction
+      ) {
+        const loc = r.category ? fishingLocById.get(r.category) : undefined;
+        const prioUnlocked =
+          !loc ||
+          loc.priority_requirements.length === 0 ||
+          evaluateRequirementsLocal(loc.priority_requirements, profile, catalog).unlocked;
+        const prioCandidates = catalog.fishing_priority_items?.[r.id] ?? [];
+        if (prioUnlocked && prioCandidates.length > 0) {
+          let bestFishId: string | null = null;
+          let bestFishGp = -1;
+          for (const fid of prioCandidates) {
+            const it = itemById.get(fid);
+            const gp = it?.sells_for.quantity ?? 0;
+            if (bestFishId === null || gp > bestFishGp) {
+              bestFishId = fid;
+              bestFishGp = gp;
+            }
+          }
+          if (bestFishId) {
+            const bestItem = itemById.get(bestFishId);
+            priorityFishName = bestItem?.display_name ?? bestFishId.replace(/^[^:]+:/, "");
+            rowTarget = {
+              SkillAction: {
+                Fishing: {
+                  recipe_id: r.target.SkillAction.Fishing.recipe_id,
+                  priority_product_id: bestFishId,
+                },
+              },
+            };
+          }
+        }
+      }
 
       const primaryProduct = r.product_item_ids[0] ? itemById.get(r.product_item_ids[0]) : undefined;
       const isMultiDropActivity =
@@ -310,8 +354,8 @@ export function SkillMethodsWidget({
 
       out.push({
         key: `${r.skill_id}:${r.id}`,
-        target: r.target,
-        targetKey: chainTargetKey(r.target),
+        target: rowTarget,
+        targetKey: chainTargetKey(rowTarget),
         name: r.display_name,
         iconUrl: r.icon_url ?? primaryProduct?.icon_url ?? null,
         category: cleanCategoryLabel(r.category, skillSummary?.display_name ?? r.kind),
@@ -323,6 +367,7 @@ export function SkillMethodsWidget({
         baseSellGp,
         dropCount: r.product_item_ids.length,
         ingredientCount: r.ingredient_item_ids.length,
+        priorityFishName,
       });
     }
 
@@ -753,7 +798,15 @@ export function SkillMethodsWidget({
             </thead>
             <tbody>
               {filteredRows.map((row) => {
-                const isSelected = selectedKey === row.targetKey;
+                const isSelected =
+                  selectedKey === row.targetKey ||
+                  (selectedTarget !== null &&
+                    "SkillAction" in selectedTarget &&
+                    "Fishing" in selectedTarget.SkillAction &&
+                    "SkillAction" in row.target &&
+                    "Fishing" in row.target.SkillAction &&
+                    selectedTarget.SkillAction.Fishing.recipe_id ===
+                      row.target.SkillAction.Fishing.recipe_id);
                 const liveReport = isSelected ? report : null;
                 const estActions =
                   row.baseXp > 0 && xpRemaining > 0 ? Math.ceil(xpRemaining / row.baseXp) : null;
@@ -802,6 +855,11 @@ export function SkillMethodsWidget({
                               <span className="inline-flex items-center gap-0.5 rounded bg-[var(--mi2-gold)]/20 px-1.5 py-0.2 text-[9.5px] font-semibold text-[#f5d388]">
                                 <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
                                 Active
+                              </span>
+                            )}
+                            {row.priorityFishName && (
+                              <span className="inline-flex items-center rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-sky-200">
+                                Priority: {row.priorityFishName}
                               </span>
                             )}
                             {!row.unlocked && (

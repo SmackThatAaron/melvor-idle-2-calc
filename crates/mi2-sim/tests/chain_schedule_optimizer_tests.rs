@@ -10163,4 +10163,50 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
             assert!(rep.total_rush_hours > 0.0);
         }
     }
+
+    // Verify Priority Fish recommendations once Skilled Angler (Priority Fishing) is unlocked!
+    let mut prio_profile = profile.clone();
+    prio_profile
+        .mastery_guild_ranks
+        .entry("MelvorBase:Fishing".to_string())
+        .or_default()
+        .insert("MelvorBase:SkilledAngler".to_string());
+    let fish_rep = mi2_sim::mastery::plan_mastery_rush(
+        &catalog,
+        &mi2_sim::mastery::MasteryRushRequest {
+            profile: prio_profile,
+            skill_id: "MelvorBase:Fishing".to_string(),
+            target_rank_id: None,
+            use_bank_stock: true,
+            include_locked: true,
+        },
+        None,
+        &token,
+    )
+    .expect("fishing priority rush succeeds");
+    println!(
+        "\n=== FISHING WITH PRIORITY FISH UNLOCKED (Next Rank: {:?}, need {} pts) ===",
+        fish_rep.target_rank.as_ref().map(|r| &r.display_name),
+        fish_rep.points_needed
+    );
+    let mut prio_count = 0usize;
+    for (i, s) in fish_rep.recommended_steps.iter().take(8).enumerate() {
+        println!(
+            "  {}. [{}] {} (+{} pts) | Priority: {:?} | {} -> +{:.2}h",
+            i + 1,
+            s.category_name,
+            s.title,
+            s.points,
+            s.priority_fish_name,
+            s.detail,
+            s.incremental_hours
+        );
+        if s.priority_fish_name.is_some() {
+            prio_count += 1;
+        }
+    }
+    assert!(
+        prio_count > 0,
+        "when Skilled Angler is unlocked, Fishing Mastery Rush must recommend Priority Fish!"
+    );
 }

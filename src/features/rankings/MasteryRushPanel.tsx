@@ -337,27 +337,43 @@ export function MasteryRushPanel({
       activityName: string;
       activityIcon: string | null;
       activityTarget: ChainTarget | null;
+      sharedPriorityFish: string | null;
+      hasMixedPriorityFish: boolean;
       totalSpotHours: number;
       totalSpotPoints: number;
       startIndex: number;
       steps: MasteryRushTaskRow[];
     }> = [];
+    const spotKeyOf = (s: MasteryRushTaskRow): string => {
+      const tgt = s.best_activity_target;
+      if (tgt && "SkillAction" in tgt && "Fishing" in tgt.SkillAction) {
+        return `Fishing:${tgt.SkillAction.Fishing.recipe_id}`;
+      }
+      return tgt ? JSON.stringify(tgt) : (s.best_activity_name ?? s.task_id);
+    };
     for (let i = 0; i < steps.length; i += 1) {
       const s = steps[i];
-      const actKey = s.best_activity_target
-        ? JSON.stringify(s.best_activity_target)
-        : s.best_activity_name ?? s.task_id;
+      const actKey = spotKeyOf(s);
       const last = bundles[bundles.length - 1];
       if (last && last.key === actKey) {
         last.steps.push(s);
         last.totalSpotHours += s.incremental_hours;
         last.totalSpotPoints += s.points;
+        const fish = s.priority_fish_name ?? null;
+        if (fish && last.sharedPriorityFish && fish !== last.sharedPriorityFish) {
+          last.hasMixedPriorityFish = true;
+          last.sharedPriorityFish = null;
+        } else if (fish && !last.sharedPriorityFish && !last.hasMixedPriorityFish) {
+          last.sharedPriorityFish = fish;
+        }
       } else {
         bundles.push({
           key: actKey,
           activityName: s.best_activity_name ?? s.title,
           activityIcon: s.best_activity_icon ?? null,
           activityTarget: s.best_activity_target ?? null,
+          sharedPriorityFish: s.priority_fish_name ?? null,
+          hasMixedPriorityFish: false,
           totalSpotHours: s.incremental_hours,
           totalSpotPoints: s.points,
           startIndex: i,
@@ -678,6 +694,14 @@ export function MasteryRushPanel({
                                 {step.category_name} · +{step.points} pt
                                 {step.points === 1 ? "" : "s"}
                               </span>
+                              {step.priority_fish_name && (
+                                <span
+                                  data-testid={`mastery-priority-fish-${bundle.startIndex + 1}`}
+                                  className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                                >
+                                  Priority Fish: {step.priority_fish_name}
+                                </span>
+                              )}
                               {step.includes_upstream_crafting && (
                                 <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
                                   incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
@@ -754,6 +778,14 @@ export function MasteryRushPanel({
                                 Same spot · {bundle.steps.length} simultaneous tasks · +
                                 {bundle.totalSpotPoints} pts
                               </span>
+                              {bundle.sharedPriorityFish && (
+                                <span
+                                  data-testid={`mastery-bundle-priority-fish-${bundleIdx + 1}`}
+                                  className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200"
+                                >
+                                  Priority Fish: {bundle.sharedPriorityFish}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -807,6 +839,11 @@ export function MasteryRushPanel({
                                     {step.category_name} · +{step.points} pt
                                     {step.points === 1 ? "" : "s"}
                                   </span>
+                                  {bundle.hasMixedPriorityFish && step.priority_fish_name && (
+                                    <span className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
+                                      Priority Fish: {step.priority_fish_name}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="mt-0.5 flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--mi2-text-muted)]">
                                   <span>{step.detail}</span>
