@@ -1,0 +1,59 @@
+name: Build Signed Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref/branch/tag to build (defaults to current branch)"
+        required: false
+        default: ""
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build signed Windows NSIS installer (.exe + .sig)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --bundles nsis
+
+      - name: Stage signed installer artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          $nsisDir = "target\release\bundle\nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*-setup.exe*" | Copy-Item -Destination dist-win\
+          Get-ChildItem -Path dist-win | Format-Table Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis-installer
+          path: dist-win/*
+          if-no-files-found: error
+          retention-days: 14
