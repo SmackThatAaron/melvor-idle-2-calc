@@ -24,9 +24,11 @@ import {
   buildMasteryRushCacheKey,
   formatCacheAge,
   getCachedMasteryRush,
+  getCachedOrPriorMasteryRush,
   setCachedMasteryRush,
   subscribeSimCache,
 } from "../../lib/simCache";
+import { acquireForegroundSim, isKeyComputingInBackground } from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -234,19 +236,31 @@ export function MasteryRushPanel({
   const runPlanner = useCallback(
     async (forceRefresh = false) => {
       if (!catalog || !currentRequest || !currentCacheKey) return;
-      if (!forceRefresh) {
-        const hit = getCachedMasteryRush(currentCacheKey);
-        if (hit) {
-          reqSeqRef.current += 1;
-          setReport(hit.value);
-          setCachedAtMs(hit.savedAtMs);
-          setError(null);
-          setLoading(false);
-          return;
-        }
+      const lookup = getCachedOrPriorMasteryRush(currentCacheKey, profile.id);
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        const hit = lookup.entry;
+        reqSeqRef.current += 1;
+        setReport(hit.value);
+        setCachedAtMs(hit.savedAtMs);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+
+      if (lookup) {
+        // Keep prior cached Mastery Rush plan visible until fresh computation replaces it.
+        setReport(lookup.entry.value);
+        setCachedAtMs(lookup.entry.savedAtMs);
+      }
+
+      if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        setLoading(true);
+        setError(null);
+        return;
       }
 
       const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
       setLoading(true);
       setError(null);
       try {
@@ -262,6 +276,7 @@ export function MasteryRushPanel({
           setError(msg);
         }
       } finally {
+        release();
         if (isMountedRef.current && seq === reqSeqRef.current) {
           setLoading(false);
         }
@@ -458,6 +473,11 @@ export function MasteryRushPanel({
                 title="Precomputed & cached for your current character stats"
               >
                 Cached · {formatCacheAge(cachedAtMs)}
+              </span>
+            )}
+            {cachedAtMs !== null && loading && (
+              <span className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-200">
+                Updating cached…
               </span>
             )}
 

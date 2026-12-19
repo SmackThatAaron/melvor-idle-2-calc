@@ -1,3 +1,4 @@
+import { goalOutputSummary } from "./goalOutputSummary";
 import {
   Activity,
   AlertTriangle,
@@ -161,7 +162,7 @@ export function KpiStrip({
               Active &amp; Passive Time
             </span>
             <span className="rounded bg-[var(--mi2-sky)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#9ec5fc] tabular-nums">
-              Out: {formatCompact(report.output_quantity)}
+              {goalOutputSummary(report) ?? `Out: ${formatCompact(report.output_quantity)}`}
             </span>
           </div>
           <div className="mi2-mono mt-1.5 flex items-baseline gap-2.5">

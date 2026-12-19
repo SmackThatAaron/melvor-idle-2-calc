@@ -159,6 +159,16 @@ export interface Requirement {
   kind: RequirementKind;
 }
 
+export function skillRequirementLevel(reqs: Requirement[], skillId: string): number {
+  let level = 1;
+  for (const {kind} of reqs) {
+    if (kind && typeof kind === "object" && "Level" in kind && kind.Level.skill_id === skillId) {
+      level = Math.max(level,kind.Level.level);
+    }
+  }
+  return level;
+}
+
 export interface UnmetRequirement {
   kind: string;
   description: string;
@@ -521,6 +531,7 @@ export interface ChainRequest {
   steady_state_hours?: number;
   target_skill_id?: string | null;
   use_bank_for_submaterials?: boolean;
+  self_supply_quantity?: boolean;
 }
 
 export interface HistogramBin {
@@ -867,6 +878,7 @@ export interface SkillRankingRow {
   step_only_xp_per_hr: number;
   step_only_gp_per_hr: number;
   kills_per_hr?: number | null;
+  actions_per_hr?: number | null;
   death_probability: number;
   lethal_oneshot_warning: boolean;
   active_hours: number;
@@ -877,6 +889,7 @@ export interface SkillRankingRow {
   afk_stall_warning: boolean;
   is_endless?: boolean;
   sustainable_hours?: number | null;
+  bank_limited_actions?: number | null;
   uses_bank_stock?: boolean;
   drops?: ActivityDropSummary[];
   active_buffs?: ActiveBuffSummary[];
@@ -1036,6 +1049,7 @@ export interface CombatLabRequest {
 export interface CombatLabReport {
   target: CombatTarget;
   trials_completed: number;
+  window?: CombatLabWindowSummary;
   loadout_used: SkillLoadout;
   encounter_summary?: CombatEncounterSummary | null;
   dungeon_waves: DungeonWaveSummary[];
@@ -1069,6 +1083,18 @@ export interface CombatLabReport {
   slayer_effective_extension_cost?: number | null;
   slayer_min_task_length?: number | null;
   slayer_max_task_length?: number | null;
+}
+
+export interface CombatLabWindowSummary {
+  duration_hours: number;
+  average_kills: number;
+  average_clears: number;
+  average_food_consumed: number;
+  average_death_hours: number | null;
+  hit_death_trials: number;
+  stalled_trials: number;
+  food_starting_quantity: number | null;
+  food_depleted_trials: number;
 }
 
 export interface RankingRequest {
@@ -1519,6 +1545,7 @@ export interface RecipeSummaryDto {
   target: ChainTarget;
   product_item_ids: string[];
   ingredient_item_ids: string[];
+  ingredients?: ItemQty[];
   base_experience: number;
   base_interval: number;
   requirements: Requirement[];
@@ -1907,7 +1934,7 @@ export interface CatalogIndexDto {
 
 // ==================== Shared Frontend Shell Contracts (Tasks 10–12) ====================
 
-export type WorkspaceTab = "calculator" | "rankings" | "quests" | "profile" | "combat";
+export type WorkspaceTab = "calculator" | "rankings" | "quests" | "seeds" | "profile" | "combat";
 
 export type TrialDepth = 2000 | 10000;
 
@@ -2655,6 +2682,85 @@ function evaluateSingleRequirement(
     };
   }
   return { met: false, reason: "Requirement unmet" };
+}
+
+export interface SeedCatalogEntry {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  category_id: string;
+  category_name: string;
+  farming_level: number;
+  crop_name: string;
+  seeds_per_plant: number;
+  bank_quantity: number;
+  shop_gp_per_seed?: number | null;
+}
+
+export interface SeedTargetQty {
+  item_id: string;
+  quantity: number;
+}
+
+export interface SeedFinderRequest {
+  profile: PlayerProfile;
+  targets: SeedTargetQty[];
+  use_bank_stock?: boolean;
+  allow_shop_purchases?: boolean;
+  include_locked?: boolean;
+  min_thieving_success_chance?: number | null;
+}
+
+export interface SeedYieldDetail {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  rate_per_hr: number;
+  expected_quantity: number;
+  via_container?: string | null;
+}
+
+export interface SeedPlanStep {
+  activity_id: string;
+  activity_name: string;
+  skill_id: string;
+  skill_name: string;
+  icon: string;
+  target?: ChainTarget | null;
+  combat_target?: CombatTarget | null;
+  hours: number;
+  is_shop_purchase: boolean;
+  shop_gp_cost: number;
+  shop_purchases_count: number;
+  is_unlocked: boolean;
+  lock_reason?: string | null;
+  safety_warning?: string | null;
+  thieving_advisory?: ThievingSafetyAdvisory | null;
+  yields: SeedYieldDetail[];
+}
+
+export interface SeedGoalSummary {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  requested_quantity: number;
+  bank_quantity: number;
+  needed_quantity: number;
+  expected_obtained: number;
+  best_single_source_name?: string | null;
+  best_single_source_rate_per_hr: number;
+  best_single_source_hours?: number | null;
+  unobtainable_reason?: string | null;
+}
+
+export interface SeedFinderReport {
+  total_hours: number;
+  naive_separate_hours: number;
+  hours_saved_by_bundling: number;
+  total_shop_gp_cost: number;
+  steps: SeedPlanStep[];
+  seed_summaries: SeedGoalSummary[];
+  alternative_sources: SeedPlanStep[];
 }
 
 /**

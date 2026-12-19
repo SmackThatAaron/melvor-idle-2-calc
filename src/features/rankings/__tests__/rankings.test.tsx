@@ -995,7 +995,7 @@ describe("RankingsView", () => {
 
     await waitFor(() => {
       expect(within(header).queryByText(/50%/)).not.toBeInTheDocument();
-      expect(screen.getByText(/85\.0K GP\/hr/i)).toBeInTheDocument();
+      expect(screen.getByText("Net GP / hr").parentElement).toHaveTextContent("85,000");
     });
   });
 

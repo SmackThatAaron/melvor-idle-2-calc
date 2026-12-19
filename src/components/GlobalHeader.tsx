@@ -1,10 +1,16 @@
 import {
   AlertTriangle,
+  Anvil,
+  Coins,
+  ScrollText,
+  Sprout,
+  Swords,
+  UserRound,
   Check,
   Clock,
   CloudSun,
   CopyPlus,
-  Download,
+  Search,
   FileUp,
   FolderSearch,
   LayoutGrid,
@@ -46,7 +52,8 @@ import {
   UI_ZOOM_STEP,
   clampUiZoom,
 } from "../lib/uiLayout";
-import { OTA_UPDATE_SERVER_LABEL, type AppUpdateState } from "../lib/updater";
+import brand from "../../src-tauri/icons/128x128.png";
+import { type AppUpdateState } from "../lib/updater";
 import { GameIcon } from "./GameIcon";
 
 export interface GlobalHeaderProps {
@@ -79,7 +86,7 @@ export interface GlobalHeaderProps {
   onOpenAfkSchedule: () => void;
   onChangeTimeWeather: (next: TimeWeatherConfig) => void;
   // Optional App-shell topbar integration props
-  layout?: "standalone" | "topbar";
+  layout?: "standalone" | "topbar" | "companion";
   sidebarCollapsed?: boolean;
   onExpandSidebar?: () => void;
   activeSkillId?: string | null;
@@ -87,6 +94,7 @@ export interface GlobalHeaderProps {
   onToggleEditWidgets?: () => void;
   activeWidgetPreset?: WidgetPresetId;
   onSelectWidgetPreset?: (preset: Exclude<WidgetPresetId, "custom">) => void;
+  onRestoreCustomLayout?: () => void;
   steamModalOpen?: boolean;
   onSteamModalOpenChange?: (open: boolean) => void;
   deleteDialogOpen?: boolean;
@@ -97,8 +105,8 @@ export interface GlobalHeaderProps {
   onToggleFullWidthLayout?: () => void;
   onResetLayoutAndZoom?: () => void;
   updateState?: AppUpdateState;
-  onCheckForUpdates?: () => void;
-  onInstallUpdate?: () => void;
+  onReviewUpdate?: () => void;
+  onSearch?: () => void;
   onOpenWhatsNew?: () => void;
 }
 
@@ -116,11 +124,17 @@ const STANDALONE_TABS: Array<{
     iconKey: "gp",
   },
   { id: "quests", label: "Quests", accessibleName: "Quests & Progression Guide", iconKey: "quests" },
+  { id: "seeds", label: "Seed Finder", accessibleName: "Seed Finder", iconKey: "farming" },
   { id: "profile", label: "Profile & Loadouts", accessibleName: "Profile & Loadouts", iconKey: "bank" },
   { id: "combat", label: "Combat Lab", accessibleName: "Combat Lab", iconKey: "combat" },
 ];
 
+const TAB_FALLBACKS = {calculator: Anvil, rankings: Coins, combat: Swords, seeds: Sprout, quests: ScrollText, profile: UserRound};
+const COMPANION_TABS = (["calculator", "rankings", "combat", "seeds", "quests", "profile"] as const)
+  .map(id => STANDALONE_TABS.find(tab => tab.id === id)!);
+
 const PRESET_PILLS: Array<{ id: Exclude<WidgetPresetId, "custom">; label: string }> = [
+  { id: "companion", label: "Companion" },
   { id: "osrsSplit", label: "Table + Chain" },
   { id: "tableOnly", label: "Full Table" },
   { id: "afkFocus", label: "AFK Focus" },
@@ -164,6 +178,7 @@ export function GlobalHeader({
   onToggleEditWidgets,
   activeWidgetPreset = "osrsSplit",
   onSelectWidgetPreset,
+  onRestoreCustomLayout,
   steamModalOpen: controlledSteamOpen,
   onSteamModalOpenChange,
   deleteDialogOpen: controlledDeleteOpen,
@@ -174,8 +189,8 @@ export function GlobalHeader({
   onToggleFullWidthLayout,
   onResetLayoutAndZoom,
   updateState,
-  onCheckForUpdates,
-  onInstallUpdate,
+  onReviewUpdate,
+  onSearch,
   onOpenWhatsNew,
 }: GlobalHeaderProps) {
   const [internalSteamOpen, setInternalSteamOpen] = useState(false);
@@ -364,20 +379,21 @@ export function GlobalHeader({
     }
   };
 
+  const tabs = layout === "companion" ? COMPANION_TABS : STANDALONE_TABS;
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
     let nextIdx: number | null = null;
     if (e.key === "ArrowRight") {
-      nextIdx = (idx + 1) % STANDALONE_TABS.length;
+      nextIdx = (idx + 1) % tabs.length;
     } else if (e.key === "ArrowLeft") {
-      nextIdx = (idx - 1 + STANDALONE_TABS.length) % STANDALONE_TABS.length;
+      nextIdx = (idx - 1 + tabs.length) % tabs.length;
     } else if (e.key === "Home") {
       nextIdx = 0;
     } else if (e.key === "End") {
-      nextIdx = STANDALONE_TABS.length - 1;
+      nextIdx = tabs.length - 1;
     }
     if (nextIdx !== null) {
       e.preventDefault();
-      const nextTab = STANDALONE_TABS[nextIdx].id;
+      const nextTab = tabs[nextIdx].id;
       onSelectTab(nextTab);
       const nextEl =
         tabButtonRefs.current[nextTab] ?? document.getElementById(`workspace-tab-${nextTab}`);
@@ -415,6 +431,7 @@ export function GlobalHeader({
         aria-expanded={settingsOpen}
         aria-haspopup="dialog"
         aria-label="Simulation Settings"
+        title="Simulation settings, layout and updates"
         onClick={() => setSettingsOpen((o) => !o)}
         className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
           settingsOpen || nonDefaultSettingCount > 0
@@ -435,7 +452,7 @@ export function GlobalHeader({
         <div
           role="dialog"
           aria-label="Simulation Settings"
-          className="mi2-popover mi2-pop-in absolute right-0 top-full z-50 mt-2 w-[320px] space-y-3.5 p-4 text-xs"
+          className="mi2-popover mi2-pop-in absolute right-0 top-full z-50 mt-2 max-h-[calc(100dvh-105px)] w-[340px] overflow-y-auto space-y-3.5 p-4 text-xs"
         >
           <div className="flex items-center justify-between border-b border-[var(--mi2-border)] pb-2.5">
             <span className="text-[12.5px] font-semibold text-[var(--mi2-text)]">
@@ -702,121 +719,31 @@ export function GlobalHeader({
           )}
 
           {/* OTA App Updates */}
-          {updateState && onCheckForUpdates && (
-            <div className="space-y-2 border-t border-[var(--mi2-border)] pt-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-medium text-[var(--mi2-text-muted)]">App Updates (OTA)</div>
-                  <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
-                    v{updateState.currentVersion} · {OTA_UPDATE_SERVER_LABEL}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {onOpenWhatsNew && (
-                    <button
-                      type="button"
-                      onClick={onOpenWhatsNew}
-                      className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text-muted)] hover:border-[var(--mi2-gold-border)] hover:text-[var(--mi2-text)]"
-                    >
-                      Patch Notes
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={
-                      updateState.status === "checking" ||
-                      updateState.status === "downloading" ||
-                      updateState.status === "installing"
-                    }
-                    onClick={onCheckForUpdates}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3 w-3 ${updateState.status === "checking" ? "animate-spin" : ""}`}
-                      aria-hidden="true"
-                    />
-                    <span>{updateState.status === "checking" ? "Checking…" : "Check"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {updateState.status === "available" && onInstallUpdate && (
-                <div className="space-y-2 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] p-2.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#f5d388]">
-                    <span>
-                      Update v{updateState.version} ready
-                      {updateState.releaseNotes.length > 1
-                        ? ` (${updateState.releaseNotes.length} releases since v${updateState.currentVersion})`
-                        : ""}
-                    </span>
-                  </div>
-                  {updateState.releaseNotes.length > 0 ? (
-                    <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1 text-[10.5px] text-[var(--mi2-text-muted)]">
-                      {updateState.releaseNotes.map((rel) => (
-                        <div key={rel.version}>
-                          <div className="font-semibold text-slate-200">
-                            v{rel.version} — {rel.title}
-                          </div>
-                          {rel.highlights.map((h, i) => (
-                            <div key={i} className="pl-2 text-[10px] leading-snug">
-                              • {h}
-                            </div>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    updateState.notes && (
-                      <p className="line-clamp-3 text-[10.5px] text-[var(--mi2-text-muted)]">
-                        {updateState.notes}
-                      </p>
-                    )
-                  )}
-                  <button
-                    type="button"
-                    onClick={onInstallUpdate}
-                    className="mi2-btn-gold inline-flex w-full items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-semibold"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Download &amp; Restart</span>
-                  </button>
-                </div>
-              )}
-
-              {updateState.status === "downloading" && (
-                <div className="space-y-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-bg)] p-2.5">
-                  <div className="flex items-center justify-between text-[11px] text-[#f5d388]">
-                    <span>Downloading v{updateState.version}…</span>
-                    <span className="mi2-mono font-semibold">{updateState.percent}%</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
-                    <div
-                      className="h-full rounded-full bg-[var(--mi2-gold)] transition-[width] duration-150"
-                      style={{ width: `${Math.max(4, updateState.percent)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {updateState.status === "installing" && (
-                <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1.5 text-[11px] text-emerald-200">
-                  Installing v{updateState.version} &amp; restarting…
-                </div>
-              )}
-
-              {updateState.status === "up-to-date" && (
-                <div className="text-[10.5px] text-[var(--mi2-emerald)]">
-                  Up to date (v{updateState.currentVersion}).
-                </div>
-              )}
-
-              {updateState.status === "error" && (
-                <div className="text-[10.5px] text-[var(--mi2-crimson)]">
-                  Update check failed: {updateState.message}
-                </div>
-              )}
+          {layout !== "standalone" && (
+            <div className="settings-row">
+              {onSelectWidgetPreset && <label>Calculator layout
+                <select value={activeWidgetPreset} onChange={e => {
+                  if (e.target.value === "custom") onRestoreCustomLayout?.();
+                  else onSelectWidgetPreset(e.target.value as Exclude<WidgetPresetId, "custom">);
+                  setSettingsOpen(false);
+                }}>
+                  {(activeWidgetPreset === "custom" || onRestoreCustomLayout) &&
+                    <option value="custom">Custom</option>}
+                  {PRESET_PILLS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+                </select>
+              </label>}
+              {layout === "companion" && onRefreshAllSims && catalog && <button className="forge-btn" disabled={prewarmStatus?.running}
+                onClick={() => {setSettingsOpen(false); onRefreshAllSims()}}>Refresh all simulations</button>}
             </div>
           )}
+          {updateState && onReviewUpdate && (
+            <div className="settings-row">
+              <span>Calculator v{updateState.currentVersion}</span>
+              <button className="forge-btn" onClick={() => { setSettingsOpen(false); onReviewUpdate() }}>App updates</button>
+              <button className="forge-link" onClick={() => { setSettingsOpen(false); onOpenWhatsNew?.() }}>Release history</button>
+            </div>
+          )}
+
 
           {/* AFK Schedule quick link */}
           <div className="flex items-center justify-between border-t border-[var(--mi2-border)] pt-2.5">
@@ -865,6 +792,20 @@ export function GlobalHeader({
         badge: "True Net GP/hr",
       };
     }
+    if (activeTab === "quests") {
+      return {
+        iconUrl: getGameUiIcon(catalog, "quests"),
+        title: "Quests & Progression Guide",
+        badge: null,
+      };
+    }
+    if (activeTab === "seeds") {
+      return {
+        iconUrl: getGameUiIcon(catalog, "farming"),
+        title: "Seed Finder",
+        badge: "Multi-Seed LP",
+      };
+    }
     if (activeTab === "combat") {
       return {
         iconUrl: getGameUiIcon(catalog, "combat"),
@@ -881,7 +822,94 @@ export function GlobalHeader({
 
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--mi2-border)] bg-[var(--mi2-bg)]/92 backdrop-blur-md">
-      {layout === "topbar" ? (
+      {layout === "companion" ? (
+        <>
+          <div className="game-header">
+            <div className="game-brand"><img src={brand} alt="" /><strong>Melvor Idle 2<small>Calculator</small></strong></div>
+            <div role="tablist" aria-label="Workspace" className="game-tabs">
+              {tabs.map((tab, idx) => {
+                const Fallback = TAB_FALLBACKS[tab.id];
+                const icon = getGameUiIcon(catalog, tab.id === "calculator" ? "smithing" : tab.iconKey);
+                return (
+                <button key={tab.id} role="tab" type="button" id={`workspace-tab-${tab.id}`}
+                  ref={el => { tabButtonRefs.current[tab.id] = el; }}
+                  aria-controls={`workspace-panel-${tab.id}`} aria-label={tab.accessibleName}
+                  title={tab.id === "profile" ? activeProfile.name + " · Profile & Loadouts" : tab.label}
+                  aria-selected={activeTab === tab.id} tabIndex={activeTab === tab.id ? 0 : -1}
+                  onKeyDown={e => handleTabKeyDown(e, idx)} onClick={() => onSelectTab(tab.id)}>
+                  {icon ? <GameIcon iconUrl={icon} label={tab.label} size={30} decorative className="mi2-sprite" />
+                    : <Fallback size={23} strokeWidth={1.75} aria-hidden="true" />}
+                  <span>{tab.id === "profile" ? activeProfile.name + (isProfileDirty ? " *" : "") :
+                    tab.label.replace(" Guide", " guide").replace(" Lab", " lab").replace(" Finder", " finder")}</span>
+                </button>
+              )})}
+            </div>
+            <div className="game-tools">
+              <button type="button" onClick={onSearch} title="Search all targets (Ctrl+K)" aria-label="Search all targets">
+                <Search size={18} />
+              </button>
+              {renderSettingsPopover()}
+            </div>
+          </div>
+          {activeTab === "profile" && <div className="profile-tools">
+            <label htmlFor="global-profile-select" className="visually-hidden">
+              Profile
+            </label>
+            <select
+              id="global-profile-select"
+              value={activeProfile.id}
+              onChange={(e) => onSelectProfile(e.target.value)}
+              className="max-w-[160px] rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text)]"
+            >
+              {!isSavedInList && (
+                <option value={activeProfile.id}>{activeProfile.name} (Unsaved)</option>
+              )}
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} (Lv {p.total_level})
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={onOpenCreateClone}
+              aria-label="New or clone profile"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text-muted)]"
+            >
+              <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New / Clone</span>
+            </button>
+
+            {isSavedInList && (
+              <button
+                type="button"
+                onClick={() => setDeleteDialogOpen(true)}
+                aria-label={`Delete profile ${activeProfile.name}`}
+                className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] p-1 text-[var(--mi2-text-muted)] hover:text-[var(--mi2-crimson)]"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenAfkSchedule}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-xs text-[var(--mi2-text)]"
+            >
+              <Clock className="h-3.5 w-3.5 text-[var(--mi2-gold)]" aria-hidden="true" />
+              <span>
+                AFK:{" "}
+                {formatAfkScheduleSummary(activeProfile.afk_schedule, activeProfile.offline_cap_hours)}
+              </span>
+            </button>
+          </div>}
+          {simProgress && <div role="status" className="job-line">
+            {simProgress.label} {Math.round(simProgress.fraction * 100)}% ({formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
+            <button aria-label="Cancel active simulation" onClick={onCancelSim}><XCircle size={16} /></button>
+          </div>}
+        </>
+      ) : layout === "topbar" ? (
         <div className="flex h-12 items-center justify-between gap-3 px-4">
           {/* Left: Sidebar expand + Active Context */}
           <div className="flex min-w-0 items-center gap-2.5">
@@ -1035,42 +1063,6 @@ export function GlobalHeader({
               </span>
             )}
 
-            {/* OTA Update Available / Downloading Pill */}
-            {updateState?.status === "available" && onInstallUpdate && (
-              <button
-                type="button"
-                onClick={onInstallUpdate}
-                title={
-                  updateState.notes
-                    ? `Update to v${updateState.version}: ${updateState.notes}`
-                    : `Download & install v${updateState.version} from ${OTA_UPDATE_SERVER_LABEL}`
-                }
-                className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold"
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Update v{updateState.version}</span>
-              </button>
-            )}
-            {updateState?.status === "downloading" && (
-              <div
-                role="status"
-                className="mi2-mono inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1 text-[11px] font-semibold text-[#f5d388]"
-              >
-                <Download className="h-3.5 w-3.5 animate-bounce" aria-hidden="true" />
-                <span>
-                  Updating v{updateState.version} ({updateState.percent}%)
-                </span>
-              </div>
-            )}
-            {updateState?.status === "installing" && (
-              <div
-                role="status"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-200"
-              >
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                <span>Restarting…</span>
-              </div>
-            )}
 
             {/* Quick UI Zoom Stepper (- 100% +) */}
             {onChangeUiZoom && (
@@ -1387,7 +1379,7 @@ export function GlobalHeader({
       {prewarmStatus?.running && (
         <div className="h-[2.5px] w-full overflow-hidden bg-slate-900/80">
           <div
-            className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-amber-300 transition-[width] duration-150"
+            className="h-full bg-teal-500 transition-[width] duration-150"
             style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
           />
         </div>

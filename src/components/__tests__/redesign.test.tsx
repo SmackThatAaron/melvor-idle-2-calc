@@ -4,8 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { SkillMethodsWidget } from "../../features/calculator/SkillMethodsWidget";
+import { readPlan, writePlan, type SavedPlan } from "../../features/calculator/savedPlan";
 import { RankingsView } from "../../features/rankings/RankingsView";
 import { createDefaultProfile, type CatalogIndexDto, type SkillRankingRow, type SyncStatusDto } from "../../lib/types";
+import { loadCustomWidgetLayout, loadWidgetLayout, saveWidgetLayout } from "../../lib/widgetLayout";
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
@@ -261,6 +263,8 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
     if (typeof window !== "undefined" && typeof window.localStorage?.removeItem === "function") {
       window.localStorage.removeItem("mi2.calc.widgetLayout.v1");
+      window.localStorage.removeItem("mi2.calc.widgetLayout.v2");
+      window.localStorage.removeItem("mi2.calc.customWidgetLayout.v1");
       window.localStorage.removeItem("mi2.ui.displayPrefs.v1");
     }
     document.documentElement.style.removeProperty("zoom");
@@ -295,6 +299,8 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
 
     render(<App />);
+    await user.click(screen.getByRole("button", {name: "Simulation Settings"}));
+    await user.selectOptions(screen.getByLabelText("Calculator layout"), "osrsSplit");
 
     // Wait for Skill Directory rail to populate and click Smithing
     const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
@@ -682,6 +688,8 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
 
     render(<App />);
+    await user.click(screen.getByRole("button", {name: "Simulation Settings"}));
+    await user.selectOptions(screen.getByLabelText("Calculator layout"), "osrsSplit");
     const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
     await user.click(smithingRailBtn);
 
@@ -729,5 +737,152 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(goalLevelInput).toHaveValue("75");
     await user.keyboard("{Enter}");
     expect(goalLevelInput).toHaveValue("75");
+  });
+  it("starts with a real recipe and sends the edited quantity and supply policy to the simulator", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    let jobId = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "start_chain_sim") return { job_id: ++jobId };
+      return null;
+    });
+    render(<App />);
+    const quantity = await screen.findByRole("textbox", { name: "Target quantity" });
+    await user.clear(quantity);
+    await user.type(quantity, "47{Enter}");
+    await user.selectOptions(screen.getByLabelText("Ingredient supply"), "self");
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+        req: expect.objectContaining({
+          mode: { TargetQuantity: 47 },
+          self_supply_quantity: true,
+          target: catalog.recipes[0].target,
+        }),
+      }),
+    );
+    await user.keyboard("{Control>}k{/Control}");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Search target" })).toHaveFocus());
+    await user.type(screen.getByLabelText("Filter recipes"), "copper");
+    expect(screen.getByRole("button", { name: /Mine Copper Ore/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Smelt Bronze Bar/ })).not.toBeInTheDocument();
+  });
+
+  it("upgrades the old default without overriding a later choice of Table + Chain", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    try {
+      const original = loadWidgetLayout("osrsSplit");
+      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(original));
+      expect(loadWidgetLayout("companion").preset).toBe("companion");
+      saveWidgetLayout(original);
+      expect(loadWidgetLayout("companion")).toEqual(original);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves a returning player's custom widgets when trying Companion", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    try {
+      const companion = loadWidgetLayout("companion");
+      const custom = { preset: "custom", widgets: [{ id: "gear", span: 8, heightPx: 490 }] } as const;
+      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(custom));
+      expect(loadWidgetLayout("companion")).toEqual(custom);
+      saveWidgetLayout(companion);
+      expect(loadWidgetLayout()).toEqual(companion);
+      expect(loadCustomWidgetLayout()).toEqual(custom);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores a goal per profile and clears stale sources when the game catalog changes", () => {
+    const catalog = buildCatalog();
+    if (!catalog.fingerprint) throw new Error("Missing catalog fixture fingerprint");
+    const plan: SavedPlan = {
+      fingerprint: catalog.fingerprint.melvor_base_md5,
+      target: catalog.recipes[0].target,
+      mode: { TargetQuantity: 47 },
+      selfSupply: true,
+      objective: "FastestTime",
+      progressionMode: "Dynamic",
+      nodeOverrides: { ore: { use_bank_first: true } },
+      keepByproducts: ["ore"],
+      denominator: "ActiveTime",
+      view: "afk",
+      previewLocked: false,
+      trialDepth: 2000,
+      baseline: null,
+    };
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: storage.get.bind(storage),
+      setItem: storage.set.bind(storage),
+    });
+    try {
+      writePlan("first", plan);
+      expect(readPlan("other", catalog)).toBeNull();
+      expect(readPlan("first", catalog)).toEqual(plan);
+      catalog.fingerprint.melvor_base_md5 = "next-patch";
+      expect(readPlan("first", catalog)).toEqual({ ...plan, nodeOverrides: {}, keepByproducts: [] });
+      catalog.recipes = [];
+      expect(readPlan("first", catalog)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("requires an explicit review and a successful save before installing", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const updates = await import("../../lib/updater");
+    const check = vi.spyOn(updates, "checkForOtaUpdate").mockResolvedValue({
+      status: "available",
+      version: "0.1.10",
+      currentVersion: "0.1.9",
+      notes: "Improved navigation",
+      releaseNotes: [],
+      pubDate: null,
+    });
+    const install = vi.spyOn(updates, "downloadAndInstallOtaUpdate").mockResolvedValue({
+      status: "error",
+      phase: "download",
+      version: "0.1.10",
+      currentVersion: "0.1.9",
+      message: "Download interrupted",
+    });
+    let failSave = true;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "save_profile" && failSave) throw new Error("Unable to save");
+      if (cmd === "start_chain_sim") return { job_id: 1 };
+      return null;
+    });
+    render(<App />);
+    await user.click(screen.getByRole("tab", { name: /Profile & Loadouts/ }));
+    await user.type(await screen.findByLabelText("Profile Name"), " edits");
+    await user.click(screen.getByRole("button", { name: /App updates/ }));
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(check).toHaveBeenCalledOnce();
+    expect(screen.getByText("Improved navigation")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: /Update available/ }));
+    expect(install).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Save & restart" }));
+    await screen.findByText("Profile save failed");
+    expect(install).not.toHaveBeenCalled();
+    failSave = false;
+    await user.click(screen.getByRole("button", { name: "Save & restart" }));
+    await screen.findByText("Download interrupted");
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Retry & restart" })).toBeEnabled();
+    check.mockRestore();
+    install.mockRestore();
   });
 });

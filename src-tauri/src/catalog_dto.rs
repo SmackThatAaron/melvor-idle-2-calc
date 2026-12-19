@@ -105,6 +105,8 @@ pub struct RecipeSummaryDto {
     pub target: ChainTarget,
     pub product_item_ids: Vec<String>,
     pub ingredient_item_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingredients: Vec<ItemQty>,
     pub base_experience: f64,
     pub base_interval: f64,
     pub requirements: Vec<Requirement>,
@@ -743,6 +745,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_woodcutting_recipe_requirements(r),
@@ -773,6 +776,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_mining_recipe_requirements(r),
@@ -802,6 +806,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: (r.base_min_interval + r.base_max_interval) * 0.5,
             requirements: catalog.effective_fishing_recipe_requirements(r),
@@ -825,6 +830,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.steps.max(1) as f64,
             requirements: catalog.effective_artisan_recipe_requirements(r),
@@ -846,6 +852,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_cooking_recipe_requirements(r),
@@ -867,6 +874,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_preparing_interval
                 + r.base_heating_interval
@@ -892,6 +900,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_firemaking_recipe_requirements(r),
@@ -919,6 +928,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: a.base_experience,
             base_interval: avg_steps * avg_track + avg_trap,
             requirements: catalog.effective_hunting_animal_requirements(a),
@@ -933,6 +943,11 @@ pub fn build_catalog_index(
                 .iter()
                 .flat_map(|ec| ec.items.iter().map(|i| i.item_id.clone())),
         );
+        let ingredient_qtys: Vec<ItemQty> = c
+            .entry_cost
+            .iter()
+            .flat_map(|ec| ec.items.iter().cloned())
+            .collect();
         for path_id in &c.paths {
             let path_obj = catalog.agility_course_paths.get(path_id);
             let path_name = path_obj
@@ -977,6 +992,7 @@ pub fn build_catalog_index(
                 }),
                 product_item_ids: dedup_sorted(products),
                 ingredient_item_ids: ingredients.clone(),
+                ingredients: ingredient_qtys.clone(),
                 base_experience,
                 base_interval,
                 requirements: eff_reqs.clone(),
@@ -1003,6 +1019,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.stages.max(1) as f64,
             requirements: catalog.effective_thieving_recipe_requirements(r),
@@ -1022,6 +1039,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: Vec::new(),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: c.base_experience,
             base_interval: c.base_interval,
             requirements: catalog.effective_astrology_constellation_requirements(c),
@@ -1046,6 +1064,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_farming_recipe_requirements(r),
@@ -1067,6 +1086,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: BASE_GRAIN_MILL_INTERVAL_MS,
             requirements: catalog.effective_grain_mill_recipe_requirements(r),
@@ -1087,6 +1107,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(a.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(a.eats.iter().map(|e| e.item_id.clone())),
+            ingredients: a.eats.clone(),
             base_experience: a.base_experience,
             base_interval: a.product_interval,
             requirements: catalog.effective_ranching_animal_requirements(a),

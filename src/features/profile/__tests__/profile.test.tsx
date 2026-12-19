@@ -20,6 +20,7 @@ import type {
   PlayerProfile,
   SaveImportDto,
   SyncStatusDto,
+  WorkspaceTab,
 } from "../../../lib/types";
 import {
   agilityTechniqueXpForLevel,
@@ -1688,6 +1689,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     );
 
     // Wait for initial catalog & profile bootstrap
+    await user.click(screen.getByRole("tab", {name: /Profile & Loadouts/i}));
     expect(await screen.findByDisplayValue("Existing Hero")).toBeInTheDocument();
 
     // 1. Open Save Import modal, uncheck immediate persistence, and import
@@ -1715,7 +1717,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
 
     // Imported profile is active AND marked dirty ("Save*" / "Save Profile*")!
     expect(screen.getByDisplayValue("Unsaved Import")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save*" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unsaved changes" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save Profile*" })).toBeInTheDocument();
 
     // 2. Open New / Clone modal and attempt to collide with "existing_hero" in both Clone (dirty) and Fresh modes
@@ -1969,6 +1971,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     });
 
     const { unmount } = render(<App />);
+    await user.click(screen.getByRole("tab", {name: /Profile & Loadouts/i}));
     await waitFor(() => {
       expect(screen.getByText(/Total Lv/i)).toHaveTextContent(
         `Total Lv ${expectedStarterTotal}`,
@@ -2929,9 +2932,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     let latestProfile = initialProfile;
     function Harness() {
       const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
-      const [tab, setTab] = useState<
-        "calculator" | "rankings" | "quests" | "profile" | "combat"
-      >("profile");
+      const [tab, setTab] = useState<WorkspaceTab>("profile");
       return (
         <StrictMode>
           <GlobalHeader

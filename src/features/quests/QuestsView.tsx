@@ -11,22 +11,25 @@ import {
   Sparkles,
   Swords,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
   ThievingAdvisoryBadge,
   ThievingMinSuccessFilterBar,
 } from "../../components/ThievingAdvisoryCard";
-import { formatCompact, formatHours } from "../../lib/format";
+import { formatCompact, formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
 import { planQuestProgression } from "../../lib/ipc";
 import {
   buildQuestProgressionCacheKey,
+  formatCacheAge,
+  getCachedOrPriorQuestProgression,
   getCachedQuestProgression,
   setCachedQuestProgression,
   subscribeSimCache,
 } from "../../lib/simCache";
+import { acquireForegroundSim, isKeyComputingInBackground } from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -40,7 +43,7 @@ import type {
 export interface QuestsViewProps {
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
-  onOpenTargetInCalculator: (target: ChainTarget) => void;
+  onOpenTargetInCalculator: (target: ChainTarget, quantity?: number) => void;
   onOpenCombatTarget: (target: CombatTarget) => void;
 }
 
@@ -81,9 +84,21 @@ export function QuestsView({
   const [minThievingSuccess, setMinThievingSuccess] = useState(0.85);
   const [filter, setFilter] = useState<QuestFilter>("all");
   const [report, setReport] = useState<QuestProgressionReport | null>(null);
+  const [cachedAtMs, setCachedAtMs] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
+
+  const isMountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   const cacheKey = useMemo(
     () =>
@@ -98,14 +113,26 @@ export function QuestsView({
 
   const loadQuests = useCallback(
     async (forceRefresh = false) => {
-      if (!forceRefresh) {
-        const cached = getCachedQuestProgression(cacheKey);
-        if (cached) {
-          setReport(cached.value);
-          setError(null);
-          return;
-        }
+      const lookup = getCachedOrPriorQuestProgression(cacheKey, profile.id);
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        reqSeqRef.current += 1;
+        setReport(lookup.entry.value);
+        setCachedAtMs(lookup.entry.savedAtMs);
+        setError(null);
+        setLoading(false);
+        return;
       }
+      if (lookup) {
+        setReport(lookup.entry.value);
+        setCachedAtMs(lookup.entry.savedAtMs);
+      }
+      if (!forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        setLoading(true);
+        setError(null);
+        return;
+      }
+      const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
       setLoading(true);
       setError(null);
       try {
@@ -114,12 +141,18 @@ export function QuestsView({
           use_bank_stock: useBankStock,
           min_thieving_success_chance: minThievingSuccess,
         });
-        setCachedQuestProgression(cacheKey, profile.id, res);
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const stored = setCachedQuestProgression(cacheKey, profile.id, res);
         setReport(res);
+        setCachedAtMs(stored.savedAtMs);
       } catch (err) {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        release();
+        if (isMountedRef.current && seq === reqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [cacheKey, profile, useBankStock, minThievingSuccess],
@@ -130,10 +163,15 @@ export function QuestsView({
   }, [loadQuests]);
 
   useEffect(() => {
-    return subscribeSimCache(() => {
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "quests" || key !== cacheKey) return;
       const cached = getCachedQuestProgression(cacheKey);
-      if (cached) {
+      if (cached && isMountedRef.current) {
+        reqSeqRef.current += 1;
         setReport(cached.value);
+        setCachedAtMs(cached.savedAtMs);
+        setLoading(false);
+        setError(null);
       }
     });
   }, [cacheKey]);
@@ -195,11 +233,10 @@ export function QuestsView({
             </div>
             <div>
               <h1 className="text-lg font-semibold text-slate-100">
-                Questing &amp; Fast Progression Guide
+                Quests
               </h1>
               <p className="text-xs text-slate-400">
-                Live step tracking from your save · fastest skill leveling paths, Combat &amp;
-                Auto-Eat gear prep, bank turn-ins, and Thieving stealth checks
+                Check your next objective and plan what’s missing.
               </p>
             </div>
           </div>
@@ -214,6 +251,19 @@ export function QuestsView({
               />
               Use Bank Stock
             </label>
+            {cachedAtMs !== null && !loading && (
+              <span
+                data-testid="quests-cache-badge"
+                className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-200"
+              >
+                Cached · {formatCacheAge(cachedAtMs)}
+              </span>
+            )}
+            {cachedAtMs !== null && loading && (
+              <span className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10.5px] font-medium text-sky-200">
+                Updating cached…
+              </span>
+            )}
             <button
               type="button"
               onClick={() => void loadQuests(true)}
@@ -742,11 +792,11 @@ export function QuestsView({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        onOpenTargetInCalculator(obj.calculator_target!)
+                                        onOpenTargetInCalculator(obj.calculator_target!, obj.kind==="Provide" && !obj.is_satisfied ? obj.remaining_quantity : undefined)
                                       }
                                       className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
                                     >
-                                      Calculator
+                                      {obj.kind==="Provide" && !obj.is_satisfied ? `Plan ${formatNumber(obj.remaining_quantity)} more` : "Calculator"}
                                     </button>
                                   )
                                 )}

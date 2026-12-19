@@ -79,6 +79,12 @@ const WORKSPACE_NAV: Array<{
     iconKey: "quests",
   },
   {
+    id: "seeds",
+    label: "Seed Finder",
+    accessibleName: "Seed Finder",
+    iconKey: "farming",
+  },
+  {
     id: "combat",
     label: "Combat Lab",
     accessibleName: "Combat Lab",

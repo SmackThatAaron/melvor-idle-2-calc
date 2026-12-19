@@ -23,6 +23,12 @@ import {
   shortEntityId,
 } from "../../lib/format";
 import { cancelSim, optimizeAfkSchedule } from "../../lib/ipc";
+import {
+  buildAfkScheduleCacheKey,
+  formatCacheAge,
+  getCachedOrPriorAfkSchedule,
+  setCachedAfkSchedule,
+} from "../../lib/simCache";
 import type {
   AfkSchedule,
   AfkScheduleReport,
@@ -57,6 +63,7 @@ export function AfkTimelineTab({
     report: AfkScheduleReport;
   } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [balanceView, setBalanceView] = useState<"balanced" | "baseline">("balanced");
 
@@ -87,38 +94,72 @@ export function AfkTimelineTab({
 
   const activeAfkReport = matchedFetchedReport ?? report?.afk_schedule_report ?? null;
 
-  const runOptimize = useCallback(async () => {
-    if (!chainRequest) return;
-    const seq = ++reqSeqRef.current;
-    const reqSnapshot = chainRequest;
-    const schedSnapshot = profile.afk_schedule;
-    loadingRef.current = true;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await optimizeAfkSchedule({
-        chain_request: reqSnapshot,
-        schedule: schedSnapshot,
-      });
-      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-      loadingRef.current = false;
-      setFetchedBundle({
-        request: reqSnapshot,
-        schedule: schedSnapshot,
-        report: res,
-      });
-      setLoading(false);
-    } catch (err) {
-      if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-      loadingRef.current = false;
-      setLoading(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/cancelled/i.test(msg)) {
+  const runOptimize = useCallback(
+    async (forceRefresh = false) => {
+      if (!chainRequest) return;
+      const reqSnapshot = chainRequest;
+      const schedSnapshot = profile.afk_schedule;
+      const cacheKey = buildAfkScheduleCacheKey(reqSnapshot, schedSnapshot, catalog);
+      const lookup = getCachedOrPriorAfkSchedule(cacheKey, reqSnapshot.profile.id);
+
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        reqSeqRef.current += 1;
+        loadingRef.current = false;
+        setFetchedBundle({
+          request: reqSnapshot,
+          schedule: schedSnapshot,
+          report: lookup.entry.value,
+        });
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+        setLoading(false);
+        setError(null);
         return;
       }
-      setError(msg);
-    }
-  }, [chainRequest, profile.afk_schedule]);
+
+      if (lookup) {
+        // Keep prior cached AFK schedule visible until replaced.
+        setFetchedBundle({
+          request: reqSnapshot,
+          schedule: schedSnapshot,
+          report: lookup.entry.value,
+        });
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+      } else {
+        setCachedFromAtMs(null);
+      }
+
+      const seq = ++reqSeqRef.current;
+      loadingRef.current = true;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await optimizeAfkSchedule({
+          chain_request: reqSnapshot,
+          schedule: schedSnapshot,
+        });
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
+        setCachedAfkSchedule(cacheKey, reqSnapshot.profile.id, res);
+        setCachedFromAtMs(null);
+        setFetchedBundle({
+          request: reqSnapshot,
+          schedule: schedSnapshot,
+          report: res,
+        });
+        setLoading(false);
+      } catch (err) {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
+        setLoading(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancelled/i.test(msg)) {
+          return;
+        }
+        setError(msg);
+      }
+    },
+    [chainRequest, profile.afk_schedule, catalog],
+  );
 
   // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it
   useEffect(() => {
@@ -274,10 +315,18 @@ export function AfkTimelineTab({
             </div>
           )}
 
+          {cachedFromAtMs !== null && !loading && (
+            <span
+              data-testid="afk-cache-badge"
+              className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-200"
+            >
+              Cached · {formatCacheAge(cachedFromAtMs)}
+            </span>
+          )}
           <button
             type="button"
             disabled={loading || !chainRequest}
-            onClick={() => void runOptimize()}
+            onClick={() => void runOptimize(true)}
             className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             <RefreshCw

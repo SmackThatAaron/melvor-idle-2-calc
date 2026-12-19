@@ -151,6 +151,19 @@ export function chainTargetKey(target: ChainTarget): string {
   return `Passive:Ranching:${pa.Ranching.animal_id}:${pa.Ranching.target_item_id ?? ""}`;
 }
 
+export function artisanModesForRecipe(catalog: CatalogIndexDto, skillId: string, recipeId: string) {
+  const recipe = catalog.recipes.find(
+    (r) => r.kind === "artisan" && r.skill_id === skillId && r.id === recipeId,
+  );
+  if (!recipe || isTier1DisabledEntity(recipe.id, recipe.display_name, recipe.category)) return [];
+  const category = recipe.category;
+  return (catalog.artisan_reward_modes ?? []).filter((mode) => {
+    if (mode.skill_id !== skillId) return false;
+    if (category && mode.disallowed_categories.includes(category)) return false;
+    return !mode.allowed_categories.length || (category != null && mode.allowed_categories.includes(category));
+  });
+}
+
 function baseActivityKey(target: ChainTarget): string | null {
   if ("SkillAction" in target) {
     const sa = target.SkillAction;
@@ -173,6 +186,15 @@ function baseActivityKey(target: ChainTarget): string | null {
     return `pa:Ranching:${pa.Ranching.animal_id}`;
   }
   return null;
+}
+
+export function recipeForTarget(target: ChainTarget | null, catalog: CatalogIndexDto | null) {
+  if (!catalog || !target) return undefined;
+  const baseKey = baseActivityKey(target);
+  if (!baseKey) return undefined;
+  const exactKey = chainTargetKey(target);
+  return catalog.recipes.find((r) => chainTargetKey(r.target) === exactKey)
+    ?? catalog.recipes.find((r) => baseActivityKey(r.target) === baseKey);
 }
 
 function fallbackDescribeActivityTarget(
@@ -395,13 +417,7 @@ export function describeChainTarget(
     };
   }
   if ("SkillAction" in target || "Passive" in target) {
-    const exactKey = chainTargetKey(target);
-    const baseKey = baseActivityKey(target);
-    const matchingRecipe =
-      catalog?.recipes.find((r) => chainTargetKey(r.target) === exactKey) ??
-      (baseKey
-        ? catalog?.recipes.find((r) => baseActivityKey(r.target) === baseKey)
-        : undefined);
+    const matchingRecipe = recipeForTarget(target, catalog);
     if (matchingRecipe) {
       const skillName =
         catalog?.skills.find((s) => s.id === matchingRecipe.skill_id)?.display_name ??

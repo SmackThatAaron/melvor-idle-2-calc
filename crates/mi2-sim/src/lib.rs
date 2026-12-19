@@ -6,6 +6,7 @@ pub mod passive;
 pub mod quests;
 pub mod runner;
 pub mod schedule;
+pub mod seeds;
 pub mod skills;
 pub mod stats;
 pub mod thieving_advisor;

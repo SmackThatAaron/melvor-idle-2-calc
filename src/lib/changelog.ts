@@ -15,6 +15,18 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.10",
+    date: "2026-12-19",
+    title: "Companion layout and update review",
+    highlights: [
+      "Choose a recipe from your Steam catalog or press Ctrl+K to search. See time, net GP, XP and ingredient sources together.",
+      "Compare Bank first with Self-supply for a quantity goal. Pin a plan, try a different route and restore the original. Each profile remembers its own plan.",
+      "Use Seed Finder to plan several seeds together, or open a quest requirement to plan just the missing items.",
+      "Review changes before installing an update. Save pending profile edits, track the download in the footer and retry an interrupted transfer.",
+      "Companion replaces the original default grid. Customized layouts stay selected. Choose Settings → Calculator layout to switch.",
+    ],
+  },
+  {
     version: "0.1.9",
     date: "2026-12-19",
     title: "Questing Planner, Thieving Stealth Filter & Patch Notes",
@@ -140,7 +152,7 @@ export function getReleaseNotesSince(
     return true;
   });
 
-  if (filtered.length === 0 && fallbackLatestNotes?.trim()) {
+  if ((!from || compareSemver(target, from) > 0) && !filtered.some(entry => entry.version === target) && fallbackLatestNotes?.trim()) {
     return [
       {
         version: target,
@@ -148,6 +160,7 @@ export function getReleaseNotesSince(
         title: `Update v${target}`,
         highlights: [fallbackLatestNotes.trim()],
       },
+      ...filtered,
     ];
   }
   return filtered;
@@ -155,11 +168,14 @@ export function getReleaseNotesSince(
 
 export async function fetchRemoteChangelog(): Promise<ReleaseNoteEntry[] | null> {
   try {
-    const resp = await fetch(REMOTE_CHANGELOG_URL, { cache: "no-store" });
+    const resp = await fetch(REMOTE_CHANGELOG_URL, { cache: "no-store", signal: AbortSignal.timeout(4000) });
     if (!resp.ok) return null;
     const data = (await resp.json()) as { releases?: ReleaseNoteEntry[] } | ReleaseNoteEntry[];
-    if (Array.isArray(data)) return data;
-    if (data && Array.isArray(data.releases)) return data.releases;
+    const releases = Array.isArray(data) ? data : data?.releases;
+    if (Array.isArray(releases)) return releases.filter(entry =>
+      typeof entry?.version === "string" && typeof entry.title === "string" &&
+      typeof entry.date === "string" && Array.isArray(entry.highlights) &&
+      entry.highlights.every(line => typeof line === "string"));
     return null;
   } catch {
     return null;

@@ -1996,3 +1996,40 @@ fn test_wave_d_atomic_catalog_channels_dto_requirements_multipath_and_items() {
         "Superseded CombatLab token must fail immediately with cancellation"
     );
 }
+
+#[test]
+fn sim_cache_disk_bucket_persistence_roundtrips_and_rejects_invalid_names() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(temp_app_paths(&tmp));
+
+    assert_eq!(state.load_sim_cache_bucket_core("v10_rankings").unwrap(), None);
+
+    let payload = r#"[{"key":"rk:fp1:sig1","slotKey":"rk:hero:sig1","value":[1,2,3]}]"#;
+    state
+        .save_sim_cache_bucket_core("v10_rankings", payload)
+        .unwrap();
+    assert_eq!(
+        state.load_sim_cache_bucket_core("v10_rankings").unwrap().as_deref(),
+        Some(payload)
+    );
+
+    // Overwrite atomically with replaced info
+    let payload2 = r#"[{"key":"rk:fp2:sig1","slotKey":"rk:hero:sig1","value":[4,5]}]"#;
+    state
+        .save_sim_cache_bucket_core("v10_rankings", payload2)
+        .unwrap();
+    assert_eq!(
+        state.load_sim_cache_bucket_core("v10_rankings").unwrap().as_deref(),
+        Some(payload2)
+    );
+
+    // Delete cleanly (and deleting missing bucket is a no-op)
+    state.delete_sim_cache_bucket_core("v10_rankings").unwrap();
+    assert_eq!(state.load_sim_cache_bucket_core("v10_rankings").unwrap(), None);
+    state.delete_sim_cache_bucket_core("v10_rankings").unwrap();
+
+    // Reject path traversal / uppercase / empty names
+    assert!(state.save_sim_cache_bucket_core("../escape", "{}").is_err());
+    assert!(state.load_sim_cache_bucket_core("bad/name").is_err());
+    assert!(state.delete_sim_cache_bucket_core("").is_err());
+}

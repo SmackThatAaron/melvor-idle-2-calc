@@ -417,7 +417,7 @@ fn accumulate_astrology_event_analytical(
 /// and `aggregate_stats`, eliminating 1-hour Monte Carlo integer quantization for rare drops
 /// (e.g., Thieving Lemon `1/8,696`, Woodcutting tree seeds, Fishing specials, Mining geodes,
 /// Hunting rare species drops, Firemaking/Astrology rare events).
-fn compute_analytical_skill_rates(
+pub(crate) fn compute_analytical_skill_rates(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
@@ -1394,7 +1394,7 @@ fn compute_analytical_skill_rates(
 /// Computes exact 1:1 analytical expected `items_per_hr` for a Combat enemy in an area,
 /// matching `combat/tick.rs::roll_drop_pool` (including `ItemDoublingChance` &
 /// `BuriableDoublingChance`).
-fn compute_analytical_combat_drops(
+pub(crate) fn compute_analytical_combat_drops(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
@@ -2573,6 +2573,7 @@ fn precompute_skill_activity_rates(
                             stage1_trials: 4,
                             stage2_trials: 4,
                             use_bank_for_submaterials: use_bank_stock,
+                            self_supply_quantity: false,
                             displace_global_buffs: Some(false),
                             afk_schedule: None,
                             time_weather: Some(profile.time_weather.clone()),

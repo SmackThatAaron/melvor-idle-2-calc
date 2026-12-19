@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { getGameUiIcon } from "../../lib/gameIcons";
 import { GameIcon } from "../../components/GameIcon";
 import {
   formatCompact,
@@ -31,6 +32,13 @@ import {
   shortEntityId,
 } from "../../lib/format";
 import { cancelSim, runAutoEquip, runCombatLab } from "../../lib/ipc";
+import {
+  buildCombatLabCacheKey,
+  formatCacheAge,
+  getCachedOrPriorCombatLab,
+  setCachedCombatLab,
+} from "../../lib/simCache";
+import { acquireForegroundSim } from "../../lib/simScheduler";
 import {
   evaluateRequirementsLocal,
   type AutoEquipResult,
@@ -222,6 +230,7 @@ export function CombatLabView({
     message: string;
   } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
   const [isAutoEquipping, setIsAutoEquipping] = useState(false);
   const [savingAutoEquip, setSavingAutoEquip] = useState(false);
   const [selectedWaveIndex, setSelectedWaveIndex] = useState<number | null>(null);
@@ -242,6 +251,8 @@ export function CombatLabView({
   const autoEquipSeqRef = useRef(0);
   const isRunningRef = useRef(false);
   const isAutoEquippingRef = useRef(false);
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
   const prevCancelGenRef = useRef(cancelGeneration);
 
   const waveCaptionId = useId();
@@ -320,34 +331,75 @@ export function CombatLabView({
     fightingSlayerTask,
   ]);
 
-  const executeCombatLab = useCallback(async (req: CombatLabRequest) => {
-    const seq = ++runSeqRef.current;
-    const reqKey = combatTargetKey(req.target);
-    const reqDuration = req.duration_hours ?? 1;
-    isRunningRef.current = true;
-    setIsRunning(true);
-    setErrorBundle(null);
+  const executeCombatLab = useCallback(
+    async (req: CombatLabRequest, opts?: { forceRefresh?: boolean }) => {
+      const reqKey = combatTargetKey(req.target);
+      const reqDuration = req.duration_hours ?? 1;
+      const cacheKey = buildCombatLabCacheKey(req, catalogRef.current);
+      const lookup = getCachedOrPriorCombatLab(cacheKey, req.profile.id);
 
-    try {
-      const res = await runCombatLab(req);
-      if (!isMountedRef.current || seq !== runSeqRef.current) return;
-      isRunningRef.current = false;
-      setIsRunning(false);
-      setReportBundle({ targetKey: reqKey, durationHours: reqDuration, report: res });
-    } catch (err) {
-      if (!isMountedRef.current || seq !== runSeqRef.current) return;
-      isRunningRef.current = false;
-      setIsRunning(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/cancelled/i.test(msg)) {
+      if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
+        const wasRunning = isRunningRef.current;
+        runSeqRef.current += 1;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        setErrorBundle(null);
+        setReportBundle({
+          targetKey: reqKey,
+          durationHours: reqDuration,
+          report: lookup.entry.value,
+        });
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+        if (wasRunning) {
+          void cancelSim("combat_lab").catch(() => {});
+        }
         return;
       }
-      setErrorBundle({
-        targetKey: reqKey,
-        message: msg,
-      });
-    }
-  }, []);
+
+      // Keep prior computed combat report visible while updating!
+      if (lookup) {
+        setReportBundle({
+          targetKey: reqKey,
+          durationHours: reqDuration,
+          report: lookup.entry.value,
+        });
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+      } else {
+        setCachedFromAtMs(null);
+      }
+
+      const seq = ++runSeqRef.current;
+      const release = acquireForegroundSim();
+      isRunningRef.current = true;
+      setIsRunning(true);
+      setErrorBundle(null);
+
+      try {
+        const res = await runCombatLab(req);
+        if (!isMountedRef.current || seq !== runSeqRef.current) return;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        setCachedCombatLab(cacheKey, req.profile.id, res);
+        setCachedFromAtMs(null);
+        setReportBundle({ targetKey: reqKey, durationHours: reqDuration, report: res });
+      } catch (err) {
+        if (!isMountedRef.current || seq !== runSeqRef.current) return;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancelled/i.test(msg)) {
+          return;
+        }
+        setErrorBundle({
+          targetKey: reqKey,
+          message: msg,
+        });
+      } finally {
+        release();
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!combatRequest) {
@@ -784,6 +836,21 @@ export function CombatLabView({
 
   return (
     <div className="space-y-3">
+      <section className="combat-title mi2-card">
+        <GameIcon iconUrl={targetMeta.iconUrl ?? getGameUiIcon(catalog,"combat")} label={targetMeta.label} size={48} decorative className="mi2-sprite"/>
+        <div>
+          <h1>{selectedTarget ? targetMeta.label : "Combat lab"}</h1>
+          <p>{selectedTarget ? "Combat lab · " + profile.name : "Check Auto-Eat, food use and survival before starting a fight."}</p>
+        </div>
+        {gaugeEncounter && report && <div className="combat-limit">
+          <strong className={gaugeEncounter.lethal_oneshot_warning ? "loss" : ""}>
+            Worst hit · {formatNumber(gaugeEncounter.enemy_worst_case_hit)} HP
+          </strong>
+          <p>{gaugeEncounter.auto_eat_safe_max_hit > 0
+            ? `Auto-Eat limit · ${formatNumber(gaugeEncounter.auto_eat_safe_max_hit)} HP`
+            : "Auto-Eat inactive"}</p>
+        </div>}
+      </section>
       {/* Top Target Picker & Combat Controls */}
       <section
         aria-label="Combat Lab target and simulation controls"
@@ -968,21 +1035,36 @@ export function CombatLabView({
           </div>
 
           {/* Simulate Button */}
-          <button
-            type="button"
-            disabled={!combatRequest || isRunning}
-            onClick={() => {
-              if (combatRequest) void executeCombatLab(combatRequest);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {isRunning ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+          <div className="flex items-center gap-2">
+            {cachedFromAtMs !== null && !isRunning && (
+              <span
+                data-testid="combat-cache-badge"
+                className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-200"
+              >
+                Cached · {formatCacheAge(cachedFromAtMs)}
+              </span>
             )}
-            {isRunning ? "Simulating…" : "Simulate"}
-          </button>
+            {cachedFromAtMs !== null && isRunning && (
+              <span className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10.5px] font-medium text-sky-200">
+                Updating cached…
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={!combatRequest || isRunning}
+              onClick={() => {
+                if (combatRequest) void executeCombatLab(combatRequest, { forceRefresh: true });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isRunning ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {isRunning ? "Simulating…" : "Simulate"}
+            </button>
+          </div>
         </div>
 
         {/* Action Row: Progression, Slayer Task Toggle, Auto-Equip Safe Combat, Calculator Link, Stat Inspector */}

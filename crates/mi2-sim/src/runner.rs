@@ -259,6 +259,9 @@ pub struct SkillRankingRow {
     pub step_only_gp_per_hr: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kills_per_hr: Option<f64>,
+    /// Simulated root actions/crafts completed per hour for non-combat activities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_per_hr: Option<f64>,
     pub death_probability: f64,
     pub lethal_oneshot_warning: bool,
     pub active_hours: f64,
@@ -276,6 +279,10 @@ pub struct SkillRankingRow {
     /// Estimated hours before bank stock or finite consumables run out (`None` when endless).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sustainable_hours: Option<f64>,
+    /// Estimated total root crafts/actions that will be completed before bank stock runs out
+    /// (including preservation / resource-save chance; `None` when endless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_limited_actions: Option<u64>,
     /// `true` when the evaluated rate draws sub-materials from existing bank stock.
     #[serde(default)]
     pub uses_bank_stock: bool,
@@ -3968,8 +3975,9 @@ impl SimRunner {
         // non-shop direct ingredients, evaluate bank-processing throughput capped strictly within
         // actual bank stock (and record exact bank-limited duration).
         let mut direct_bank_max_outputs: Option<u64> = None;
+        let mut direct_bank_max_crafts: Option<f64> = None;
         if use_bank_stock
-            && let Some((max_outputs, _max_crafts)) = estimate_direct_bank_craft_limit(
+            && let Some((max_outputs, max_crafts)) = estimate_direct_bank_craft_limit(
                 &self.catalog,
                 &eval_profile,
                 &plan,
@@ -3977,6 +3985,7 @@ impl SimRunner {
             )
         {
             direct_bank_max_outputs = Some(max_outputs);
+            direct_bank_max_crafts = Some(max_crafts);
             req.use_bank_for_submaterials = true;
             req.mode = CalcMode::TargetQuantity(max_outputs.clamp(1, 500));
             plan = resolve_dag_plan(&self.catalog, &req, Some(&self.cache))
@@ -4023,6 +4032,33 @@ impl SimRunner {
         let is_endless = sustain.is_endless;
         let sustainable_hours = sustain.sustainable_hours;
         let uses_bank_stock = sustain.uses_bank_stock;
+
+        let actions_per_hr = if !unobtainable
+            && !matches!(cand.target, ChainTarget::Combat(_))
+            && rep.denominator_hours > 1e-9
+            && rep.root.actions_completed > 0.0
+        {
+            Some(rep.root.actions_completed / rep.denominator_hours)
+        } else {
+            None
+        };
+
+        let bank_limited_actions = if !is_endless && !matches!(cand.target, ChainTarget::Combat(_))
+        {
+            let from_rate = match (actions_per_hr, sustainable_hours) {
+                (Some(aph), Some(h)) if h.is_finite() && h >= 0.0 => Some(aph * h),
+                _ => None,
+            };
+            let est = match (direct_bank_max_crafts, from_rate) {
+                (Some(direct), Some(rate)) => Some(direct.min(rate)),
+                (Some(direct), None) => Some(direct),
+                (None, Some(rate)) => Some(rate),
+                (None, None) => None,
+            };
+            est.map(|v| v.floor().max(0.0) as u64)
+        } else {
+            None
+        };
 
         let true_net_gp_per_hr = if unobtainable {
             0.0
@@ -4174,6 +4210,7 @@ impl SimRunner {
             step_only_xp_per_hr,
             step_only_gp_per_hr,
             kills_per_hr,
+            actions_per_hr,
             death_probability: eff_death_prob,
             lethal_oneshot_warning: rep.lethal_oneshot_warning,
             active_hours: rep.active_hours,
@@ -4184,6 +4221,7 @@ impl SimRunner {
             afk_stall_warning,
             is_endless,
             sustainable_hours,
+            bank_limited_actions,
             uses_bank_stock,
             drops: if unobtainable {
                 Vec::new()
@@ -4297,6 +4335,7 @@ impl SimRunner {
                 step_only_xp_per_hr: 0.0,
                 step_only_gp_per_hr: 0.0,
                 kills_per_hr: Some(0.0),
+                actions_per_hr: None,
                 death_probability: 1.0,
                 lethal_oneshot_warning: true,
                 active_hours: 0.0,
@@ -4307,6 +4346,7 @@ impl SimRunner {
                 afk_stall_warning: false,
                 is_endless: false,
                 sustainable_hours: Some(0.0),
+                bank_limited_actions: None,
                 uses_bank_stock: false,
                 drops: Vec::new(),
                 active_buffs: Vec::new(),
@@ -4482,6 +4522,7 @@ impl SimRunner {
             step_only_xp_per_hr: xp_hr,
             step_only_gp_per_hr: net_gp_hr,
             kills_per_hr: Some(kph),
+            actions_per_hr: None,
             death_probability: death_prob,
             lethal_oneshot_warning: lethal,
             active_hours: 1.0,
@@ -4492,6 +4533,7 @@ impl SimRunner {
             afk_stall_warning: false,
             is_endless: true,
             sustainable_hours: None,
+            bank_limited_actions: None,
             uses_bank_stock: false,
             drops: Vec::new(),
             active_buffs: Vec::new(),

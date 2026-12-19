@@ -239,6 +239,10 @@ pub struct ChainRequest {
     /// When `true`, sub-material nodes draw from existing bank stock first even in `SteadyState`.
     #[serde(default)]
     pub use_bank_for_submaterials: bool,
+    /// For quantity goals only, obtain ingredients without spending existing stock.
+    /// Explicit per-node decisions still take priority.
+    #[serde(default)]
+    pub self_supply_quantity: bool,
 }
 
 impl ChainRequest {
@@ -262,6 +266,7 @@ impl ChainRequest {
             steady_state_hours: DEFAULT_STEADY_STATE_HOURS,
             target_skill_id: None,
             use_bank_for_submaterials: false,
+            self_supply_quantity: false,
         }
     }
 
@@ -3091,11 +3096,10 @@ fn bank_stock_fallback() -> CandidateSource {
 }
 
 fn should_use_bank_first(
-    mode: &CalcMode,
+    req: &ChainRequest,
     is_root: bool,
     override_cfg: Option<&ChainNodeOverride>,
     source_kind: &SourceKind,
-    use_bank_for_submaterials: bool,
 ) -> bool {
     if matches!(source_kind, SourceKind::UseBankStock) {
         return true;
@@ -3106,7 +3110,11 @@ fn should_use_bank_first(
     if is_root {
         return false;
     }
-    use_bank_for_submaterials || !matches!(mode, CalcMode::SteadyState)
+    match req.mode {
+        CalcMode::SteadyState => req.use_bank_for_submaterials,
+        CalcMode::TargetQuantity(_) => !req.self_supply_quantity,
+        _ => true,
+    }
 }
 
 fn activity_display_name_for_target(catalog: &GameCatalog, target: &ChainTarget) -> Option<String> {
@@ -4202,13 +4210,7 @@ fn expand_dag_node(
         req.use_bank_for_submaterials,
         req.preview_locked,
     );
-    let use_bank_first = should_use_bank_first(
-        &req.mode,
-        is_root,
-        ov.as_ref(),
-        &cand.kind,
-        req.use_bank_for_submaterials,
-    );
+    let use_bank_first = should_use_bank_first(req, is_root, ov.as_ref(), &cand.kind);
     let (ss_items, ss_currencies) = collect_self_sustain_consumables(catalog, &loadout, &cand.kind);
     let mut self_sustain_set: BTreeSet<String> = ss_items.iter().cloned().collect();
     self_sustain_set.extend(ss_currencies.iter().cloned());

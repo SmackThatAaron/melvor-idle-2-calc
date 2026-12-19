@@ -7,9 +7,12 @@ import { evaluateUpgradeRoi } from "../../lib/ipc";
 import {
   buildRoiCacheKey,
   formatCacheAge,
+  getCachedOrPriorUpgradeRoi,
   getCachedUpgradeRoi,
   setCachedUpgradeRoi,
+  subscribeSimCache,
 } from "../../lib/simCache";
+import { acquireForegroundSim, isKeyComputingInBackground } from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -90,9 +93,24 @@ export function UpgradeRoiWidget({
   const reqSeqRef = useRef(0);
   const targetKey = target ? chainTargetKey(target) : null;
 
+  const currentCacheKey = useMemo(() => {
+    if (!target || !catalog) return null;
+    return buildRoiCacheKey(
+      {
+        profile,
+        target,
+        objective,
+        use_bank_stock: useBankStock,
+        include_unaffordable: true,
+        max_results: compact ? 12 : 20,
+      },
+      catalog,
+    );
+  }, [catalog, profile, target, objective, useBankStock, compact]);
+
   const runEval = useCallback(
     async (forceRefresh = false) => {
-      if (!target || !catalog) {
+      if (!target || !catalog || !currentCacheKey) {
         setReport(null);
         setCachedFromAtMs(null);
         setLoading(false);
@@ -106,37 +124,50 @@ export function UpgradeRoiWidget({
         include_unaffordable: true,
         max_results: compact ? 12 : 20,
       };
-      const cacheKey = buildRoiCacheKey(req, catalog);
-      if (!forceRefresh) {
-        const hit = getCachedUpgradeRoi(cacheKey);
-        if (hit) {
-          reqSeqRef.current += 1;
-          setReport(hit.value);
-          setCachedFromAtMs(hit.savedAtMs);
-          setError(null);
-          setLoading(false);
-          return;
-        }
+      const lookup = getCachedOrPriorUpgradeRoi(currentCacheKey, profile.id);
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        reqSeqRef.current += 1;
+        setReport(lookup.entry.value);
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+
+      if (lookup) {
+        // Keep prior cached Upgrade ROI visible until fresh results replace it.
+        setReport(lookup.entry.value);
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+      } else {
+        setCachedFromAtMs(null);
+      }
+
+      if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        setLoading(true);
+        setError(null);
+        return;
       }
 
       const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
       setLoading(true);
       setError(null);
-      setCachedFromAtMs(null);
       try {
         const res = await evaluateUpgradeRoi(req);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-        setCachedUpgradeRoi(cacheKey, profile.id, res);
+        const stored = setCachedUpgradeRoi(currentCacheKey, profile.id, res);
         setReport(res);
-        setCachedFromAtMs(null);
+        setCachedFromAtMs(stored.savedAtMs);
         setLoading(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
         setLoading(false);
+      } finally {
+        release();
       }
     },
-    [catalog, profile, target, objective, useBankStock, compact],
+    [catalog, currentCacheKey, profile, target, objective, useBankStock, compact],
   );
 
   useEffect(() => {
@@ -147,6 +178,22 @@ export function UpgradeRoiWidget({
       reqSeqRef.current += 1;
     };
   }, [runEval, targetKey]);
+
+  // Live-hydrate if background prewarm populates this ROI key while mounted
+  useEffect(() => {
+    if (!currentCacheKey) return;
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "roi" || key !== currentCacheKey) return;
+      const hit = getCachedUpgradeRoi(currentCacheKey);
+      if (hit && isMountedRef.current) {
+        reqSeqRef.current += 1;
+        setReport(hit.value);
+        setCachedFromAtMs(hit.savedAtMs);
+        setLoading(false);
+        setError(null);
+      }
+    });
+  }, [currentCacheKey]);
 
   const visibleEntries = useMemo(() => {
     const entries = report?.entries ?? [];
@@ -181,6 +228,11 @@ export function UpgradeRoiWidget({
                 className="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
               >
                 Cached · {formatCacheAge(cachedFromAtMs)}
+              </span>
+            )}
+            {cachedFromAtMs !== null && loading && (
+              <span className="shrink-0 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                Updating cached…
               </span>
             )}
           </div>

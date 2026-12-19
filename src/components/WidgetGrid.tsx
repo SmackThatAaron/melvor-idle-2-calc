@@ -42,6 +42,7 @@ const SPAN_CHOICES: Array<{ span: WidgetSpan; label: string }> = [
 ];
 
 const PRESET_CHOICES: Array<{ id: Exclude<WidgetPresetId, "custom">; label: string }> = [
+  { id: "companion", label: "Companion" },
   { id: "osrsSplit", label: "Table + Chain" },
   { id: "tableOnly", label: "Full Table" },
   { id: "afkFocus", label: "AFK Focus" },

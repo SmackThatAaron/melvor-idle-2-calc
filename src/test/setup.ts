@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach } from "vitest";
 import { clearSimCache } from "../lib/simCache";
+import { resetSimScheduler } from "../lib/simScheduler";
 
 // jsdom does not implement HTMLDialogElement.prototype.showModal / close natively.
 if (typeof HTMLDialogElement !== "undefined") {
@@ -41,6 +42,7 @@ if (typeof globalThis.DOMMatrixReadOnly === "undefined") {
 
 beforeEach(() => {
   clearSimCache();
+  resetSimScheduler();
   try {
     window.localStorage?.removeItem("mi2.rankings.excludedMobs.v1");
   } catch {
@@ -51,6 +53,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearSimCache();
+  resetSimScheduler();
   try {
     window.localStorage?.removeItem("mi2.rankings.excludedMobs.v1");
   } catch {

@@ -434,7 +434,7 @@ export function SupplyTreeTable({
                 keptByproductCount > 0 && keptByproductCount < byproductIds.length;
 
               const isUseBankStock = node.source_kind === "UseBankStock";
-              const bankFirstDefault = report.mode !== "SteadyState" && depth > 0;
+              const bankFirstDefault = report.mode !== "SteadyState" && !chainRequest.self_supply_quantity && depth > 0;
               const bankFirstActive = isUseBankStock
                 ? true
                 : (override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault));

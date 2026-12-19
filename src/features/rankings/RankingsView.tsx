@@ -47,10 +47,17 @@ import {
 import {
   buildRankingsCacheKey,
   formatCacheAge,
+  getCachedOrPriorRankings,
   getCachedRankings,
   setCachedRankings,
   subscribeSimCache,
 } from "../../lib/simCache";
+import {
+  acquireForegroundSim,
+  isKeyComputingInBackground,
+  subscribeBackgroundSimKey,
+  type ForegroundReleaseFn,
+} from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -406,6 +413,8 @@ export function RankingsView({
   const [backendObjective, setBackendObjective] = useState<ObjectiveMetric>(initialMapped);
   const [sortColumn, setSortColumn] = useState<RankingSortColumn>(initialMapped);
   const [sortDirection, setSortDirection] = useState<SortDirection>("descending");
+  const [extraMetrics, setExtraMetrics] = useState(false);
+  const expandedMetrics = extraMetrics || ["StepOnlyXpPerHr","SafeCombatKph","BestAfkSchedule"].includes(sortColumn);
   const [sortAnnouncement, setSortAnnouncement] = useState<string>("");
 
   const lastNavNonceRef = useRef(navigationNonce);
@@ -478,7 +487,15 @@ export function RankingsView({
   catalogRef.current = catalog;
   const activeCacheKeyRef = useRef<string | null>(null);
   const activeProfileIdRef = useRef<string>(profile.id);
+  const showingPriorRowsRef = useRef(false);
+  const attachedToBackgroundKeyRef = useRef<string | null>(null);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const prevCancelGenRef = useRef(cancelGeneration);
+
+  const releaseForegroundSlot = useCallback(() => {
+    foregroundReleaseRef.current?.();
+    foregroundReleaseRef.current = null;
+  }, []);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
 
@@ -500,7 +517,9 @@ export function RankingsView({
           addedAny = true;
         }
         const merged = Array.from(rowMapRef.current.values());
-        if (addedAny || merged.length > 0) {
+        // If we are already displaying prior cached rows while updating, keep them intact
+        // until the complete replacement arrives so the table never flickers or blanks out.
+        if (!showingPriorRowsRef.current && (addedAny || merged.length > 0)) {
           setRows(merged);
         }
         setBatchesReceived((n) => n + 1);
@@ -522,10 +541,13 @@ export function RankingsView({
         }
         const finalRows = Array.from(finalMap.values());
         rowMapRef.current = finalMap;
+        showingPriorRowsRef.current = false;
+        attachedToBackgroundKeyRef.current = null;
         isScanningRef.current = false;
         if (activeCacheKeyRef.current) {
           setCachedRankings(activeCacheKeyRef.current, activeProfileIdRef.current, finalRows);
         }
+        releaseForegroundSlot();
         setRows(finalRows);
         setIsScanning(false);
         setRankError(null);
@@ -533,13 +555,16 @@ export function RankingsView({
         onSimProgressChangeRef.current?.(null);
         return "terminal";
       }
+      showingPriorRowsRef.current = false;
+      attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
+      releaseForegroundSlot();
       setIsScanning(false);
       setRankError(ev.payload.message);
       onSimProgressChangeRef.current?.(null);
       return "terminal";
     },
-    [],
+    [releaseForegroundSlot],
   );
 
   // Bind all 3 Tauri ranking listeners concurrently BEFORE calling startSkillRankings,
@@ -598,8 +623,10 @@ export function RankingsView({
         );
       }
       activeJobIdRef.current = null;
+      attachedToBackgroundKeyRef.current = null;
       eventBufferRef.current.clear();
       launchSeqRef.current += 1;
+      releaseForegroundSlot();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -609,7 +636,7 @@ export function RankingsView({
         void cancelSim("rankings").catch(() => {});
       }
     };
-  }, [applyRankingEvent]);
+  }, [applyRankingEvent, releaseForegroundSlot]);
 
   const effectiveScheduleAware = scheduleAware || backendObjective === "BestAfkSchedule";
   const normalizedSkillId = useMemo(
@@ -649,41 +676,43 @@ export function RankingsView({
   const launchRankings = useCallback(
     async (req: RankingRequest, opts?: { forceRefresh?: boolean }) => {
       const cacheKey = buildRankingsCacheKey(req, catalogRef.current);
-      if (!opts?.forceRefresh) {
-        const hit = getCachedRankings(cacheKey);
-        if (hit) {
-          const wasScanning = isScanningRef.current || pendingLaunchRef.current;
-          launchSeqRef.current += 1;
-          pendingLaunchRef.current = false;
-          eventBufferRef.current.clear();
-          if (activeJobIdRef.current !== null) {
-            maxRetiredJobIdRef.current = Math.max(
-              maxRetiredJobIdRef.current,
-              activeJobIdRef.current,
-            );
-          }
-          activeJobIdRef.current = null;
-          activeCacheKeyRef.current = cacheKey;
-          activeProfileIdRef.current = req.profile.id;
-          isScanningRef.current = false;
-          const nextMap = new Map<string, SkillRankingRow>();
-          for (const r of hit.value) {
-            if (isTier1ForbiddenRow(r)) continue;
-            nextMap.set(rankingRowKey(r), r);
-          }
-          rowMapRef.current = nextMap;
-          setRows(Array.from(nextMap.values()));
-          setIsScanning(false);
-          setWasCancelled(false);
-          setBatchesReceived(0);
-          setRankError(null);
-          setCachedFromAtMs(hit.savedAtMs);
-          onSimProgressChangeRef.current?.(null);
-          if (wasScanning) {
-            void cancelSim("rankings").catch(() => {});
-          }
-          return;
+      const lookup = getCachedOrPriorRankings(cacheKey, req.profile.id);
+      if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
+        const hit = lookup.entry;
+        const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+        launchSeqRef.current += 1;
+        pendingLaunchRef.current = false;
+        eventBufferRef.current.clear();
+        if (activeJobIdRef.current !== null) {
+          maxRetiredJobIdRef.current = Math.max(
+            maxRetiredJobIdRef.current,
+            activeJobIdRef.current,
+          );
         }
+        activeJobIdRef.current = null;
+        activeCacheKeyRef.current = cacheKey;
+        activeProfileIdRef.current = req.profile.id;
+        showingPriorRowsRef.current = false;
+        attachedToBackgroundKeyRef.current = null;
+        isScanningRef.current = false;
+        releaseForegroundSlot();
+        const nextMap = new Map<string, SkillRankingRow>();
+        for (const r of hit.value) {
+          if (isTier1ForbiddenRow(r)) continue;
+          nextMap.set(rankingRowKey(r), r);
+        }
+        rowMapRef.current = nextMap;
+        setRows(Array.from(nextMap.values()));
+        setIsScanning(false);
+        setWasCancelled(false);
+        setBatchesReceived(0);
+        setRankError(null);
+        setCachedFromAtMs(hit.savedAtMs);
+        onSimProgressChangeRef.current?.(null);
+        if (wasScanning) {
+          void cancelSim("rankings").catch(() => {});
+        }
+        return;
       }
 
       const seq = ++launchSeqRef.current;
@@ -697,7 +726,6 @@ export function RankingsView({
       activeJobIdRef.current = null;
       activeCacheKeyRef.current = cacheKey;
       activeProfileIdRef.current = req.profile.id;
-      pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       rowMapRef.current = new Map();
       isScanningRef.current = true;
@@ -705,9 +733,37 @@ export function RankingsView({
       setWasCancelled(false);
       setBatchesReceived(0);
       setRankError(null);
-      setCachedFromAtMs(null);
-      setRows([]);
+      if (lookup) {
+        // Keep prior computed items displayed while fresh results compute and replace them!
+        const priorRows: SkillRankingRow[] = [];
+        for (const r of lookup.entry.value) {
+          if (!isTier1ForbiddenRow(r)) priorRows.push(r);
+        }
+        showingPriorRowsRef.current = priorRows.length > 0;
+        setRows(priorRows);
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+      } else {
+        showingPriorRowsRef.current = false;
+        setCachedFromAtMs(null);
+        setRows([]);
+      }
       onSimProgressChangeRef.current?.(null);
+
+      // Single-stream deduplication: if background prewarm is ALREADY computing this exact key,
+      // attach to it instead of launching a duplicate competing backend job!
+      if (!opts?.forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        pendingLaunchRef.current = false;
+        attachedToBackgroundKeyRef.current = cacheKey;
+        releaseForegroundSlot();
+        return;
+      }
+
+      // Acquire foreground priority so any lower-priority background prewarm yields immediately
+      // and only ONE simulation runs on the CPU at a time.
+      attachedToBackgroundKeyRef.current = null;
+      releaseForegroundSlot();
+      foregroundReleaseRef.current = acquireForegroundSim();
+      pendingLaunchRef.current = true;
 
       try {
         const started = await startSkillRankings(req);
@@ -750,12 +806,13 @@ export function RankingsView({
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
         isScanningRef.current = false;
+        releaseForegroundSlot();
         setIsScanning(false);
         onSimProgressChangeRef.current?.(null);
         setRankError(err instanceof Error ? err.message : String(err));
       }
     },
-    [applyRankingEvent],
+    [applyRankingEvent, releaseForegroundSlot],
   );
 
   useEffect(() => {
@@ -783,7 +840,10 @@ export function RankingsView({
         );
       }
       activeJobIdRef.current = null;
+      showingPriorRowsRef.current = false;
+      attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
+      releaseForegroundSlot();
       const nextMap = new Map<string, SkillRankingRow>();
       for (const r of hit.value) {
         if (isTier1ForbiddenRow(r)) continue;
@@ -801,12 +861,38 @@ export function RankingsView({
         void cancelSim("rankings").catch(() => {});
       }
     });
-  }, [catalog, rankingRequest]);
+  }, [catalog, rankingRequest, releaseForegroundSlot]);
+
+  // If we were attached to a background prewarm job and it cancelled/stopped without populating
+  // our key (e.g. user clicked Cancel on prewarm), launch it cleanly in the foreground or settle.
+  useEffect(() => {
+    if (!catalog) return;
+    const expectedKey = buildRankingsCacheKey(rankingRequest, catalog);
+    return subscribeBackgroundSimKey((activeBgKey) => {
+      if (
+        attachedToBackgroundKeyRef.current === expectedKey &&
+        activeBgKey !== expectedKey &&
+        isScanningRef.current
+      ) {
+        attachedToBackgroundKeyRef.current = null;
+        queueMicrotask(() => {
+          if (
+            isMountedRef.current &&
+            isScanningRef.current &&
+            getCachedRankings(expectedKey) === null
+          ) {
+            void launchRankings(rankingRequest);
+          }
+        });
+      }
+    });
+  }, [catalog, rankingRequest, launchRankings]);
 
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;
     cancelOrUnmountSeqRef.current += 1;
     pendingLaunchRef.current = false;
+    attachedToBackgroundKeyRef.current = null;
     eventBufferRef.current.clear();
     if (activeJobIdRef.current !== null) {
       maxRetiredJobIdRef.current = Math.max(
@@ -817,12 +903,13 @@ export function RankingsView({
     activeJobIdRef.current = null;
     const hadActiveScan = isScanningRef.current;
     isScanningRef.current = false;
+    releaseForegroundSlot();
     setIsScanning(false);
     if (hadActiveScan) {
       setWasCancelled(true);
     }
     onSimProgressChangeRef.current?.(null);
-  }, []);
+  }, [releaseForegroundSlot]);
 
   // Respond immediately when GlobalHeader's Cancel button is clicked
   useEffect(() => {
@@ -1139,11 +1226,10 @@ export function RankingsView({
           </div>
           <div>
             <h2 className="text-[14.5px] font-semibold tracking-tight text-[var(--mi2-text)]">
-              Money Making Guide &amp; Skill Rankings
+              Money guide
             </h2>
             <p className="text-[11.5px] text-[var(--mi2-text-muted)]">
-              True recursive net GP/hr &amp; XP/hr across your unlocked skills, accounting for raw
-              sub-components, consumables, and AFK check-ins.
+              Compare hourly gains after ingredients and consumables. Select a method to plan it.
             </p>
           </div>
         </div>
@@ -1171,7 +1257,7 @@ export function RankingsView({
               aria-label="Inspect top ranked method"
               className="ml-1 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
             >
-              Inspect #1
+              Open method
             </button>
           </div>
         )}
@@ -1188,9 +1274,7 @@ export function RankingsView({
           aria-label="Quick ranking presets"
           className="mb-2.5 flex flex-wrap items-center gap-1.5 border-b border-[var(--mi2-border)] pb-2.5"
         >
-          <span className="mr-1 text-[10.5px] font-semibold tracking-wider text-slate-400 uppercase">
-            Quick View:
-          </span>
+
           <button
             type="button"
             onClick={() => {
@@ -1689,7 +1773,9 @@ export function RankingsView({
                 className="inline-flex items-center gap-1.5 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-sky-200"
               >
                 <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                Scanning methods{batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}
+                {cachedFromAtMs !== null
+                  ? "Updating cached methods…"
+                  : `Scanning methods${batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}`}
               </span>
             )}
             {wasCancelled && !isScanning && rows.length > 0 && (
@@ -1715,9 +1801,15 @@ export function RankingsView({
               </span>
             )}
           </div>
-          <span className="text-slate-500">
-            Click any row to open its full supply chain in Calculator
-          </span>
+          <button className="forge-link" aria-pressed={expandedMetrics}
+            onClick={() => {
+              if (expandedMetrics && ["StepOnlyXpPerHr","SafeCombatKph","BestAfkSchedule"].includes(sortColumn)) {
+                handleSelectSortMetric("TrueNetGpPerHr");
+              }
+              setExtraMetrics(!expandedMetrics);
+            }}>
+            {expandedMetrics ? "Show core rates" : "Show step, combat and AFK rates"}
+          </button>
         </div>
       </section>
 
@@ -1752,7 +1844,7 @@ export function RankingsView({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
-        className="mi2-table-wrapper mi2-card overflow-hidden"
+        className="mi2-table-wrapper mi2-card guide-table" data-expanded={expandedMetrics}
       >
         <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
           <caption id={captionId} className="visually-hidden">
@@ -2098,9 +2190,27 @@ export function RankingsView({
                                 )}
                                 <span>
                                   {row.uses_bank_stock ? "Bank-Limited" : "Finite"}
-                                  {row.sustainable_hours != null && Number.isFinite(row.sustainable_hours)
-                                    ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
-                                    : ""}
+                                  {(() => {
+                                    const bankCrafts =
+                                      row.bank_limited_actions ??
+                                      (row.actions_per_hr != null &&
+                                      row.sustainable_hours != null &&
+                                      Number.isFinite(row.sustainable_hours)
+                                        ? Math.floor(row.actions_per_hr * row.sustainable_hours)
+                                        : null);
+                                    const fmtCrafts = (n: number) =>
+                                      n < 10_000 ? formatNumber(Math.round(n), 0) : formatCompact(n);
+                                    const craftsPart =
+                                      bankCrafts != null && bankCrafts > 0
+                                        ? ` · ${fmtCrafts(bankCrafts)} crafts`
+                                        : "";
+                                    const hoursPart =
+                                      row.sustainable_hours != null &&
+                                      Number.isFinite(row.sustainable_hours)
+                                        ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
+                                        : "";
+                                    return `${craftsPart}${hoursPart}`;
+                                  })()}
                                 </span>
                               </span>
                             ) : (
@@ -2232,6 +2342,33 @@ export function RankingsView({
                       <span className="font-semibold text-sky-200">
                         {formatCompact(row.effective_target_xp_per_hr)} XP/hr
                       </span>
+                      {row.is_endless === false &&
+                        row.uses_bank_stock &&
+                        row.sustainable_hours != null &&
+                        row.sustainable_hours > 1e-4 &&
+                        (() => {
+                          const bankCrafts =
+                            row.bank_limited_actions ??
+                            (row.actions_per_hr != null
+                              ? Math.floor(row.actions_per_hr * row.sustainable_hours)
+                              : null);
+                          if (!bankCrafts || bankCrafts <= 0) return null;
+                          const bankTotalXp =
+                            row.effective_target_xp_per_hr * row.sustainable_hours;
+                          const craftsLabel =
+                            bankCrafts < 10_000
+                              ? formatNumber(Math.round(bankCrafts), 0)
+                              : formatCompact(bankCrafts);
+                          return (
+                            <div
+                              data-testid={`ranking-bank-crafts-${row.target_id}`}
+                              className="mi2-mono text-[10px] text-amber-200/85"
+                              title={`Your current bank stock covers ~${formatNumber(bankCrafts)} crafts for ~${formatNumber(Math.round(bankTotalXp))} total XP`}
+                            >
+                              {craftsLabel} crafts · +{formatCompact(bankTotalXp)} XP
+                            </div>
+                          );
+                        })()}
                     </td>
 
                     {/* Total XP/hr */}
@@ -2246,7 +2383,11 @@ export function RankingsView({
 
                     {/* Safe Combat KPH / Death Risk */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
-                      {isCombat ? (
+                      {isCombat && row.active_hours === 0 && row.lethal_oneshot_warning ? (
+                        <span className="text-[10px] text-rose-200" title="The maximum hit exceeds the Auto-Eat safety limit. No combat trials ran.">
+                          Hit risk · unsimulated
+                        </span>
+                      ) : isCombat ? (
                         <div className="flex flex-col items-end gap-0.5">
                           <span className="font-semibold text-slate-100">
                             {formatCompact(row.kills_per_hr ?? 0)} KPH
@@ -2254,7 +2395,7 @@ export function RankingsView({
                           {isSafeCombat ? (
                             <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                               <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
-                              0% death
+                              No deaths sampled
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-0.5 rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">

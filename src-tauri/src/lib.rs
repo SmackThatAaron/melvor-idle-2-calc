@@ -57,12 +57,17 @@ pub fn run() {
             commands::plan_mastery_rush,
             commands::plan_quest_progression,
             commands::prewarm_quest_progression,
+            commands::list_farming_seeds,
+            commands::plan_seed_finder,
             commands::get_thieving_advisories,
             commands::run_auto_equip,
             commands::run_combat_lab,
             commands::optimize_afk_schedule,
             commands::cancel_sim,
             commands::set_webview_zoom,
+            commands::load_sim_cache_bucket,
+            commands::save_sim_cache_bucket,
+            commands::delete_sim_cache_bucket,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Melvor Idle 2 Calculator");

@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   GitFork,
   ListTree,
+  Pin,
+  SlidersHorizontal,
   RefreshCw,
   Save,
   Sparkles,
@@ -30,9 +32,10 @@ import {
 import {
   buildChainCacheKey,
   formatCacheAge,
-  getCachedChainReport,
+  getCachedOrPriorChainReport,
   setCachedChainReport,
 } from "../../lib/simCache";
+import { acquireForegroundSim, type ForegroundReleaseFn } from "../../lib/simScheduler";
 import {
   loadWidgetLayout,
   saveWidgetLayout,
@@ -41,6 +44,7 @@ import {
 } from "../../lib/widgetLayout";
 import {
   evaluateRequirementsLocal,
+  skillRequirementLevel,
   type AutoEquipGoal,
   type AutoEquipResult,
   type CalcMode,
@@ -66,10 +70,14 @@ import {
 } from "../../lib/types";
 import { AfkTimelineTab } from "./AfkTimelineTab";
 import { DagGraphTab } from "./DagGraphTab";
+import { CompanionGoal, RecipeRail, sceneUrl } from "./CompanionGoal";
+import { readPlan, writePlan, type PlanOptions, type SavedPlan } from "./savedPlan";
+import { PlanComparison } from "./PlanComparison";
+import { PlanTable } from "./PlanTable";
 import { GearBuffsWidget } from "./GearBuffsWidget";
 import { HistogramDrawer } from "./HistogramDrawer";
 import { KpiStrip } from "./KpiStrip";
-import { PinBaselineBar, type PinnedBaseline } from "./PinBaselineBar";
+import { PinBaselineBar } from "./PinBaselineBar";
 import { SkillMethodsWidget } from "./SkillMethodsWidget";
 import { MasteryRushPanel } from "../rankings/MasteryRushPanel";
 import { StatInspectorDrawer } from "./StatInspectorDrawer";
@@ -81,6 +89,8 @@ import {
 } from "./SupplyTreeTable";
 import {
   TargetPicker,
+  artisanModesForRecipe,
+  recipeForTarget,
   chainTargetKey,
   describeChainTarget,
   isTier1DisabledEntity,
@@ -88,6 +98,9 @@ import {
 import { UpgradeRoiWidget } from "./UpgradeRoiWidget";
 
 export interface CalculatorViewProps {
+  searchRequest?: number;
+  onSearchHandled?: () => void;
+  rememberPlan?: boolean;
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
   syncStatus: SyncStatusDto | null;
@@ -96,7 +109,7 @@ export interface CalculatorViewProps {
   trialDepth: TrialDepth;
   selectedTarget: ChainTarget | null;
   activeSkillId?: string | null;
-  onSelectSkillId?: (skillId: string) => void;
+  onSelectSkillId?: (skillId: string | null) => void;
   widgetLayout?: PersistedWidgetLayout;
   editWidgetsMode?: boolean;
   onChangeWidgetLayout?: (next: PersistedWidgetLayout) => void;
@@ -108,6 +121,7 @@ export interface CalculatorViewProps {
   onToggleGlobalKeepItem?: (itemId: string) => void;
   onOpenAfkSchedule: () => void;
   onOpenCombatLab: (target: CombatTarget) => void;
+  onOpenSeedFinder?: () => void;
   onOpenRankingsForSkill?: (skillId: string, objective: ObjectiveMetric) => void;
   initialMode?: CalcMode;
   onModeChange?: (mode: CalcMode) => void;
@@ -117,7 +131,7 @@ export interface CalculatorViewProps {
   onSimCancelled?: () => void;
 }
 
-type CalculatorSubTab = "tree" | "dag" | "afk" | "roi";
+type CalculatorSubTab = NonNullable<SavedPlan["view"]>;
 
 type BufferedSimEvent =
   | { kind: "stage1"; payload: SimStage1Payload }
@@ -133,6 +147,9 @@ const SUB_TABS: Array<{ id: CalculatorSubTab; label: string; icon: typeof ListTr
 ];
 
 export function CalculatorView({
+  searchRequest,
+  onSearchHandled,
+  rememberPlan,
   catalog,
   profile,
   syncStatus,
@@ -153,6 +170,7 @@ export function CalculatorView({
   onToggleGlobalKeepItem,
   onOpenAfkSchedule,
   onOpenCombatLab,
+  onOpenSeedFinder,
   onOpenRankingsForSkill,
   initialMode,
   onModeChange,
@@ -161,11 +179,39 @@ export function CalculatorView({
   onSimProgressChange,
   onSimCancelled,
 }: CalculatorViewProps) {
-  const [subTab, setSubTab] = useState<CalculatorSubTab>("tree");
   const [internalWidgetLayout, setInternalWidgetLayout] = useState<PersistedWidgetLayout>(() =>
     loadWidgetLayout(),
   );
   const effectiveWidgetLayout = controlledWidgetLayout ?? internalWidgetLayout;
+  const companion = effectiveWidgetLayout.preset === "companion" && !!catalog;
+  const [showOptions, setShowOptions] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [showMethods, setShowMethods] = useState(false);
+  const [saved] = useState(() => {
+    const found = rememberPlan && catalog ? readPlan(profile.id, catalog) : null;
+    return found && selectedTarget && chainTargetKey(found.target)===chainTargetKey(selectedTarget) ? found : null;
+  });
+  const [subTab, setSubTab] = useState<CalculatorSubTab>(saved?.view ?? "tree");
+  const [selfSupply, setSelfSupply] = useState(saved?.selfSupply ?? false);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const [focusSearch, setFocusSearch] = useState(false);
+  const search = useCallback(() => {
+    setShowOptions(true);
+    setFocusSearch(true);
+  }, []);
+  useEffect(() => {
+    if (searchRequest) {
+      search();
+      onSearchHandled?.();
+    }
+  }, [searchRequest, onSearchHandled, search]);
+  useEffect(() => {
+    if (!focusSearch) return;
+    const input = optionsRef.current?.querySelector<HTMLInputElement>('input[role="combobox"]');
+    input?.focus();
+    input?.select();
+    setFocusSearch(false);
+  }, [focusSearch]);
   const handleWidgetLayoutChange = useCallback(
     (next: PersistedWidgetLayout) => {
       if (onChangeWidgetLayout) {
@@ -179,7 +225,7 @@ export function CalculatorView({
   );
   const [mode, setMode] = useState<CalcMode>(initialMode ?? "SteadyState");
   const [progressionMode, setProgressionMode] = useState<ProgressionMode>(
-    (initialMode ?? "SteadyState") === "SteadyState" ? "FrozenSnapshot" : "Dynamic",
+    saved?.progressionMode ?? ((initialMode ?? "SteadyState") === "SteadyState" ? "FrozenSnapshot" : "Dynamic"),
   );
   const userTouchedProgressionRef = useRef(false);
   const [objective, setObjective] = useState<ObjectiveMetric>(
@@ -217,9 +263,9 @@ export function CalculatorView({
     nodeOverrides: Record<string, ChainNodeOverride>;
     keepByproducts: string[];
   }>({
-    targetKey: currentTargetKey,
-    nodeOverrides: {},
-    keepByproducts: [],
+    targetKey: saved ? chainTargetKey(saved.target) : currentTargetKey,
+    nodeOverrides: saved?.nodeOverrides ?? {},
+    keepByproducts: saved?.keepByproducts ?? [],
   });
 
   const nodeOverrides = useMemo(
@@ -259,7 +305,7 @@ export function CalculatorView({
       ? simErrorBundle.message
       : null;
 
-  const [pinnedBaseline, setPinnedBaseline] = useState<PinnedBaseline | null>(null);
+  const [pinnedBaseline, setPinnedBaseline] = useState<SavedPlan["baseline"]>(saved?.baseline ?? null);
   const [histogramOpen, setHistogramOpen] = useState(false);
   const [statInspectorOpen, setStatInspectorOpen] = useState(false);
   const [inspectedNodePathKey, setInspectedNodePathKey] = useState<string | null>(null);
@@ -292,7 +338,13 @@ export function CalculatorView({
   const eventBufferRef = useRef<Map<number, BufferedSimEvent[]>>(new Map());
   const launchSeqRef = useRef(0);
   const autoEquipSeqRef = useRef(0);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const prevCancelGenRef = useRef(cancelGeneration);
+
+  const releaseForegroundSlot = useCallback(() => {
+    foregroundReleaseRef.current?.();
+    foregroundReleaseRef.current = null;
+  }, []);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
   const subTabRefs = useRef<Partial<Record<CalculatorSubTab, HTMLButtonElement | null>>>({});
@@ -344,6 +396,7 @@ export function CalculatorView({
       }
       if (ev.kind === "complete") {
         isRunningRef.current = false;
+        releaseForegroundSlot();
         if (request) {
           const cacheKey = buildChainCacheKey(request, catalogRef.current);
           setCachedChainReport(cacheKey, request.profile.id, ev.payload.report);
@@ -362,13 +415,14 @@ export function CalculatorView({
         return "terminal";
       }
       isRunningRef.current = false;
+      releaseForegroundSlot();
       setIsRunning(false);
       setSimErrorBundle({ targetKey, message: ev.payload.message });
       setLocalProgress(null);
       onSimProgressChangeRef.current?.(null);
       return "terminal";
     },
-    [],
+    [releaseForegroundSlot],
   );
 
   // Subscribe to all 4 streaming simulation events concurrently before launching any job,
@@ -433,6 +487,7 @@ export function CalculatorView({
       eventBufferRef.current.clear();
       launchSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
+      releaseForegroundSlot();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -442,13 +497,14 @@ export function CalculatorView({
         void cancelSim("chain").catch(() => {});
       }
     };
-  }, [applySimEvent]);
+  }, [applySimEvent, releaseForegroundSlot]);
 
   const chainRequest = useMemo<ChainRequest | null>(() => {
     if (!selectedTarget) return null;
     return {
       profile,
       target: selectedTarget,
+      self_supply_quantity: selfSupply && typeof mode === "object" && "TargetQuantity" in mode,
       mode,
       denominator,
       objective,
@@ -464,6 +520,7 @@ export function CalculatorView({
   }, [
     selectedTarget,
     profile,
+    selfSupply,
     mode,
     denominator,
     objective,
@@ -473,6 +530,16 @@ export function CalculatorView({
     keepByproducts,
     trialDepth,
   ]);
+
+  const options = useMemo<PlanOptions | null>(() => selectedTarget && ({
+    target: selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts
+  }), [selectedTarget, mode, progressionMode, objective, selfSupply, nodeOverrides, keepByproducts]);
+  useEffect(() => {
+    if (rememberPlan && options && catalog) writePlan(profile.id, {
+      ...options, view: subTab, baseline:pinnedBaseline, fingerprint:catalog.fingerprint?.melvor_base_md5 ?? "",
+      denominator, previewLocked, trialDepth,
+    });
+  }, [rememberPlan, options, catalog, profile.id, pinnedBaseline, denominator, previewLocked, trialDepth, subTab]);
 
   const reportMatchesRequest = Boolean(
     reportBundle &&
@@ -496,34 +563,44 @@ export function CalculatorView({
     activeJobIdRef.current = null;
     activeLaunchReqRef.current = null;
     isRunningRef.current = false;
+    releaseForegroundSlot();
     setIsRunning(false);
     setLocalProgress(null);
     onSimProgressChangeRef.current?.(null);
-  }, []);
+  }, [releaseForegroundSlot]);
 
   const launchChainSim = useCallback(
     async (req: ChainRequest, opts?: { forceRefresh?: boolean }) => {
       const reqTargetKey = chainTargetKey(req.target);
       const forceRefresh = Boolean(opts?.forceRefresh);
-      if (!forceRefresh) {
-        const cacheKey = buildChainCacheKey(req, catalogRef.current);
-        const hit = getCachedChainReport(cacheKey);
-        if (hit) {
-          const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
-          stopLocalSimState();
-          setReportBundle({
-            targetKey: reqTargetKey,
-            request: req,
-            report: hit.value,
-            isStage1Preview: false,
-          });
-          setCachedFromAtMs(hit.savedAtMs);
-          setSimErrorBundle(null);
-          if (wasRunning) {
-            void cancelSim("chain").catch(() => {});
-          }
-          return;
+      const cacheKey = buildChainCacheKey(req, catalogRef.current);
+      const lookup = getCachedOrPriorChainReport(cacheKey, req.profile.id);
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        const hit = lookup.entry;
+        const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
+        stopLocalSimState();
+        setReportBundle({
+          targetKey: reqTargetKey,
+          request: req,
+          report: hit.value,
+          isStage1Preview: false,
+        });
+        setCachedFromAtMs(hit.savedAtMs);
+        setSimErrorBundle(null);
+        if (wasRunning) {
+          void cancelSim("chain").catch(() => {});
         }
+        return;
+      }
+
+      // If a prior cached result exists for this target/mode slot, keep it visible until replaced!
+      if (lookup) {
+        setReportBundle({
+          targetKey: reqTargetKey,
+          request: req,
+          report: lookup.entry.value,
+          isStage1Preview: false,
+        });
       }
 
       // Serialize overlapping startChainSim IPC invokes through a single-slot queue
@@ -535,7 +612,7 @@ export function CalculatorView({
         activeLaunchReqRef.current = req;
         isRunningRef.current = true;
         setIsRunning(true);
-        setCachedFromAtMs(null);
+        setCachedFromAtMs(lookup ? lookup.entry.savedAtMs : null);
         setSimErrorBundle(null);
         setLocalProgress(null);
         onSimProgressChangeRef.current?.(null);
@@ -559,8 +636,11 @@ export function CalculatorView({
       pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       isRunningRef.current = true;
+      if (!foregroundReleaseRef.current) {
+        foregroundReleaseRef.current = acquireForegroundSim();
+      }
       setIsRunning(true);
-      setCachedFromAtMs(null);
+      setCachedFromAtMs(lookup ? lookup.entry.savedAtMs : null);
       setSimErrorBundle(null);
       setLocalProgress(null);
       onSimProgressChangeRef.current?.(null);
@@ -636,6 +716,7 @@ export function CalculatorView({
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
         isRunningRef.current = false;
+        releaseForegroundSlot();
         setIsRunning(false);
         setLocalProgress(null);
         onSimProgressChangeRef.current?.(null);
@@ -649,9 +730,8 @@ export function CalculatorView({
   );
 
   const catalogMd5 = catalog?.fingerprint?.melvor_base_md5 ?? null;
-  const syncedAtEpochMs = syncStatus?.synced_at_epoch_ms ?? null;
 
-  // Automatically simulate once Tauri listeners are bound and whenever chainRequest or catalog sync changes
+  // Automatically simulate once Tauri listeners are bound and whenever chainRequest or catalog content changes
   useEffect(() => {
     if (!chainRequest) {
       const wasRunning = isRunningRef.current || inFlightLaunchRef.current;
@@ -669,7 +749,6 @@ export function CalculatorView({
     listenersReady,
     chainRequest,
     catalogMd5,
-    syncedAtEpochMs,
     launchChainSim,
     stopLocalSimState,
   ]);
@@ -1008,15 +1087,7 @@ export function CalculatorView({
     }
     const { skill_id, recipe_id, alternative_reward_mode_id } =
       selectedTarget.SkillAction.Artisan;
-    const recipe = catalog.recipes.find((r) => r.kind === "artisan" && r.id === recipe_id);
-    const matchingModes = (catalog.artisan_reward_modes ?? []).filter((m) => {
-      if (m.skill_id !== skill_id) return false;
-      const cat = recipe?.category ?? null;
-      if (cat && m.disallowed_categories.includes(cat)) return false;
-      return (
-        m.allowed_categories.length === 0 || (cat != null && m.allowed_categories.includes(cat))
-      );
-    });
+    const matchingModes = artisanModesForRecipe(catalog, skill_id, recipe_id);
     if (matchingModes.length === 0) return null;
     return {
       skillId: skill_id,
@@ -1225,25 +1296,6 @@ export function CalculatorView({
       skillId: string;
     };
 
-    const extractReqLevel = (
-      reqs: CatalogIndexDto["recipes"][number]["requirements"],
-      preferredSkillId: string,
-    ): number => {
-      let best = 0;
-      for (const req of reqs) {
-        if (req && typeof req === "object" && "SkillLevel" in req) {
-          const sl = req.SkillLevel as { skill_id?: string; level?: number } | null | undefined;
-          const lvl = typeof sl?.level === "number" ? sl.level : 0;
-          if (sl?.skill_id === preferredSkillId) {
-            best = Math.max(best, lvl);
-          } else if (best === 0) {
-            best = Math.max(best, lvl);
-          }
-        }
-      }
-      return best;
-    };
-
     if (activeModeSkillId) {
       const skillDto = catalog.skills.find((s) => s.id === activeModeSkillId);
       if (activeModeSkillId === "MelvorBase:Slayer") {
@@ -1258,7 +1310,7 @@ export function CalculatorView({
             subtitle: "Slayer Master",
             iconUrl: m.icon_url,
             target: { Combat: { SlayerMaster: m.id } },
-            reqLevel: extractReqLevel(m.unlock_requirements, activeModeSkillId),
+            reqLevel: skillRequirementLevel(m.unlock_requirements, activeModeSkillId),
             skillId: activeModeSkillId,
           });
         }
@@ -1291,7 +1343,7 @@ export function CalculatorView({
         if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
         const evalReq = evaluateRequirementsLocal(r.requirements, profile, catalog);
         if (!previewLocked && !evalReq.unlocked) continue;
-        const reqLevel = extractReqLevel(r.requirements, activeModeSkillId);
+        const reqLevel = skillRequirementLevel(r.requirements, activeModeSkillId);
         matching.push({
           key: `${r.skill_id}:${r.id}`,
           label: r.display_name,
@@ -1313,7 +1365,7 @@ export function CalculatorView({
       if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
       const evalReq = evaluateRequirementsLocal(r.requirements, profile, catalog);
       if (!previewLocked && !evalReq.unlocked) continue;
-      const reqLevel = extractReqLevel(r.requirements, r.skill_id);
+      const reqLevel = skillRequirementLevel(r.requirements, r.skill_id);
       const existing = bestBySkill.get(r.skill_id);
       if (!existing || reqLevel > existing.reqLevel) {
         const skillName =
@@ -1356,8 +1408,466 @@ export function CalculatorView({
     [selectedTarget, catalog],
   );
 
+  const pin = () => {
+    if (report && options && reportMatchesRequest) setPinnedBaseline({label:targetMeta.label, report, options});
+  };
+  const restore = (prev: PlanOptions) => {
+    onSelectSkillId?.(null);
+    onSelectTarget(prev.target);
+    handleChangeMode(prev.mode);
+    handleChangeObjective(prev.objective);
+    setSelfSupply(prev.selfSupply);
+    setProgressionMode(prev.progressionMode);
+    setOverrideBundle({targetKey:chainTargetKey(prev.target), nodeOverrides:prev.nodeOverrides, keepByproducts:prev.keepByproducts});
+    setPinnedBaseline(null);
+  };
+  const selectRecipe = useCallback((next: ChainTarget) => {
+    setAutoEquipBanner(null);
+    setShowOptions(false);
+    setShowMethods(false);
+    setShowDetails(false);
+    setSubTab("tree");
+    if (chainTargetKey(next)!==currentTargetKey) onSelectTarget(next);
+  }, [currentTargetKey, onSelectTarget]);
+  const Table = companion && !showDetails ? PlanTable : SupplyTreeTable;
+  const recipeSkill = recipeForTarget(selectedTarget, catalog)?.skill_id;
+  const currentSkill = report?.root.skill_id ?? recipeSkill ?? null;
+  const titles = {tree:"Supply chain",dag:"Flow map",afk:"AFK schedule",roi:"Upgrades"};
+  const renderWidget = (widgetId: CalcWidgetId) => {
+
+    if (widgetId === "methods") {
+      return (
+        <SkillMethodsWidget
+          catalog={catalog}
+          profile={profile}
+          previewLocked={previewLocked}
+          activeSkillId={activeSkillId ?? (companion ? currentSkill : null)}
+          onSelectSkillId={onSelectSkillId}
+          selectedTarget={selectedTarget}
+          onSelectTarget={(nextTarget) => {
+            setAutoEquipBanner(null);
+            onSelectTarget(nextTarget);
+          }}
+          mode={mode}
+          onChangeMode={handleChangeMode}
+          objective={objective}
+          report={report}
+          onOpenRankingsForSkill={onOpenRankingsForSkill}
+          onOpenSeedFinder={onOpenSeedFinder}
+        />
+      );
+    }
+
+    if (widgetId === "mastery") {
+      return (
+        <MasteryRushPanel
+          catalog={catalog}
+          profile={profile}
+          lockedSkillId={activeSkillId ?? activeModeSkillId}
+          compact
+          onOpenTargetInCalculator={(nextTarget) => {
+            setAutoEquipBanner(null);
+            onSelectTarget(nextTarget);
+          }}
+        />
+      );
+    }
+
+    if (widgetId === "chain") {
+      if (!selectedTarget) {
+        return (
+          <div className="p-6 text-center">
+            <Target
+              className="mx-auto mb-3 h-8 w-8 text-[var(--mi2-gold)]"
+              aria-hidden="true"
+            />
+            <h2 className="text-base font-bold text-[var(--mi2-text)]">
+              Choose a Supply-Chain Target to Simulate
+            </h2>
+            <p className="mx-auto mt-1.5 max-w-md text-xs text-[var(--mi2-text-muted)]">
+              Click any method in the Skill Methods table or search above to solve its full
+              recursive supply chain, compare alternative sources with live deltas, and
+              optimize AFK check-in blocks.
+            </p>
+
+            {activeModeSkillId && activeModeSkillName && onOpenRankingsForSkill && (
+              <div className="mt-4 flex flex-col items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onOpenRankingsForSkill(activeModeSkillId, objective)}
+                  className="mi2-btn-gold inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold shadow-sm"
+                >
+                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                  Find Best {activeModeSkillName} Method in Rankings
+                </button>
+                <p className="text-[11px] text-[var(--mi2-text-muted)]">
+                  Or pick an unlocked {activeModeSkillName} activity below:
+                </p>
+              </div>
+            )}
+
+            {quickPickTargets.length > 0 && (
+              <div className="mx-auto mt-4 max-w-2xl">
+                <div className="mb-2 text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
+                  {activeModeSkillName
+                    ? `Quick-Start Unlocked ${activeModeSkillName} Activities`
+                    : "Quick-Start Unlocked Activities"}
+                </div>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {quickPickTargets.map((pick) => (
+                    <button
+                      key={pick.key}
+                      type="button"
+                      onClick={() => onSelectTarget(pick.target)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
+                    >
+                      <GameIcon
+                        iconUrl={pick.iconUrl}
+                        label={pick.label}
+                        size={18}
+                        decorative
+                        className="mi2-sprite"
+                      />
+                      <span>{pick.label}</span>
+                      <span className="text-[10px] text-[var(--mi2-text-dim)]">
+                        ({pick.subtitle})
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      return (
+        <div className="flex flex-col">
+          {/* Sub-View Tabs (Supply Tree | DAG Graph | AFK Timeline) */}
+          <div className="chain-nav flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)]/70 px-3 pt-2">
+            <div
+              role="tablist"
+              aria-label="Supply-chain workspace views"
+              className="flex items-center gap-1 overflow-x-auto"
+            >
+              {SUB_TABS.map((tab, idx) => {
+                const Icon = tab.icon;
+                const selected = subTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    ref={(el) => {
+                      subTabRefs.current[tab.id] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`calc-subtab-${tab.id}`}
+                    tabIndex={selected ? 0 : -1}
+                    aria-selected={selected}
+                    onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+                    onClick={() => setSubTab(tab.id)}
+                    className={`mi2-subtab relative inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
+                      selected
+                        ? "text-[#f5d388]"
+                        : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                    }`}
+                  >
+                    {!companion && <Icon className="h-3.5 w-3.5" aria-hidden="true" />}
+                    <span>{companion ? titles[tab.id] : tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {companion ? <div className="chain-actions">
+              <button disabled={!report} onClick={()=>setHistogramOpen(true)}>Outcomes</button>
+              <button className="forge-btn" disabled={!reportMatchesRequest} onClick={pin}><Pin size={14}/>{pinnedBaseline ? "Replace baseline" : "Pin baseline"}</button>
+            </div> : <div className="flex items-center gap-1.5 pb-1.5 text-[11px] text-[var(--mi2-text-muted)]">
+              <GameIcon
+                iconUrl={targetMeta.iconUrl}
+                label={targetMeta.label}
+                size={16}
+                decorative
+                className="mi2-sprite"
+              />
+              <span className="max-w-[180px] truncate font-medium text-[var(--mi2-text)]">
+                {targetMeta.label}
+              </span>
+            </div>}
+          </div>
+
+          <div className={companion && subTab==="tree" && !showDetails ? "" : "p-3.5"}>
+            {companion && isRunning && !report && <p className="plan-warning">Calculating supply chain…</p>}
+            {!report && !isRunning && !simError && (
+              <div className="rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60 p-8 text-center text-xs text-[var(--mi2-text-muted)]">
+                <Sparkles
+                  className="mx-auto mb-2 h-6 w-6 text-[var(--mi2-gold)]"
+                  aria-hidden="true"
+                />
+                Click Simulate to evaluate this supply chain.
+              </div>
+            )}
+
+            {subTab === "tree" && report && chainRequest && (
+              <div role="tabpanel" aria-labelledby="calc-subtab-tree">
+                <Table
+                  report={report}
+                  chainRequest={chainRequest}
+                  catalog={catalog}
+                  profile={profile}
+                  previewLocked={previewLocked}
+                  reportMatchesRequest={reportMatchesRequest}
+                  nodeOverrides={nodeOverrides}
+                  keepByproducts={keepByproducts}
+                  autoEquippingPathKey={autoEquippingPathKey}
+                  onSwapSource={(node,id)=>{ if (companion && !pinnedBaseline) pin(); handleSwapSource(node,id); }}
+                  onResetSourceOverride={handleResetSourceOverride}
+                  onSavePreferredSource={handleSavePreferredSource}
+                  onToggleBankFirst={(node,use)=>{ if (companion && !pinnedBaseline) pin(); handleToggleBankFirst(node,use); }}
+                  onChangeConsumableMode={handleChangeConsumableMode}
+                  onToggleKeepByproduct={handleToggleKeepByproduct}
+                  onToggleDropKeep={handleToggleDropKeep}
+                  onToggleGlobalKeepItem={onToggleGlobalKeepItem}
+                  onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
+                  onInspectNodeStats={handleInspectNodeStats}
+                  onOpenCombatLab={onOpenCombatLab}
+                />
+              </div>
+            )}
+
+            {subTab === "dag" && report && chainRequest && (
+              <div role="tabpanel" aria-labelledby="calc-subtab-dag">
+                <DagGraphTab
+                  report={report}
+                  chainRequest={chainRequest}
+                  catalog={catalog}
+                  profile={profile}
+                  previewLocked={previewLocked}
+                  onSwapSource={(node,id)=>{ if (companion && !pinnedBaseline) pin(); handleSwapSource(node,id); }}
+                  onResetSourceOverride={handleResetSourceOverride}
+                  onSavePreferredSource={handleSavePreferredSource}
+                  onInspectNodeStats={handleInspectNodeStats}
+                  onOpenCombatLab={onOpenCombatLab}
+                />
+              </div>
+            )}
+
+            {subTab === "afk" && (
+              <div role="tabpanel" aria-labelledby="calc-subtab-afk">
+                <AfkTimelineTab
+                  chainRequest={chainRequest}
+                  report={report}
+                  profile={profile}
+                  catalog={catalog}
+                  isChainRunning={isRunning}
+                  onOpenAfkScheduleModal={onOpenAfkSchedule}
+                />
+              </div>
+            )}
+
+            {subTab === "roi" && (
+              <div role="tabpanel" aria-labelledby="calc-subtab-roi">
+                <UpgradeRoiWidget
+                  catalog={catalog}
+                  profile={profile}
+                  target={selectedTarget}
+                  objective={objective}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (widgetId === "roi") {
+      return (
+        <UpgradeRoiWidget
+          catalog={catalog}
+          profile={profile}
+          target={selectedTarget}
+          objective={objective}
+        />
+      );
+    }
+
+    if (widgetId === "afk") {
+      return (
+        <div className="p-3.5">
+          <div className="mb-3 flex items-center justify-between border-b border-[var(--mi2-border)] pb-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+              <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+                24h AFK Cycle
+              </h2>
+            </div>
+          </div>
+          {selectedTarget ? (
+            <AfkTimelineTab
+              chainRequest={chainRequest}
+              report={report}
+              profile={profile}
+              catalog={catalog}
+              isChainRunning={isRunning}
+              onOpenAfkScheduleModal={onOpenAfkSchedule}
+            />
+          ) : (
+            <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
+              Select any method to auto-balance its 24h AFK check-in schedule.
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (widgetId === "gear") {
+      return (
+        <GearBuffsWidget
+          catalog={catalog}
+          profile={profile}
+          activeSkillId={activeSkillId ?? (companion ? currentSkill : null)}
+          report={report}
+          autoEquippingPathKey={autoEquippingPathKey}
+          onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
+          onInspectNodeStats={handleInspectNodeStats}
+        />
+      );
+    }
+
+    if (widgetId === "dag") {
+      return (
+        <div className="p-3.5">
+          <div className="mb-3 flex items-center gap-2 border-b border-[var(--mi2-border)] pb-2">
+            <GitFork className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
+            <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+              Supply-Chain DAG Graph
+            </h2>
+          </div>
+          {report && chainRequest ? (
+            <DagGraphTab
+              report={report}
+              chainRequest={chainRequest}
+              catalog={catalog}
+              profile={profile}
+              previewLocked={previewLocked}
+              onSwapSource={(node,id)=>{ if (companion && !pinnedBaseline) pin(); handleSwapSource(node,id); }}
+              onResetSourceOverride={handleResetSourceOverride}
+              onSavePreferredSource={handleSavePreferredSource}
+              onInspectNodeStats={handleInspectNodeStats}
+              onOpenCombatLab={onOpenCombatLab}
+            />
+          ) : (
+            <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
+              Select any method to inspect its interactive dependency graph.
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (widgetId === "histogram") {
+      return (
+        <div className="p-4 space-y-3">
+          <div className="flex items-center justify-between border-b border-[var(--mi2-border)] pb-2.5">
+            <div className="flex items-center gap-2">
+              <GameIcon
+                iconUrl={getGameUiIcon(catalog, "completion")}
+                label="Monte Carlo Spread"
+                size={20}
+                decorative
+                className="mi2-sprite"
+              />
+              <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
+                Monte Carlo Spread (P10 / P50 / P90)
+              </h2>
+            </div>
+            {report && (
+              <button
+                type="button"
+                onClick={() => setHistogramOpen(true)}
+                className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
+              >
+                Full Ledger
+              </button>
+            )}
+          </div>
+          {report ? (
+            <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
+                <div className="text-[10px] text-[var(--mi2-text-dim)]">P10 (Lucky)</div>
+                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-emerald)]">
+                  {formatCompact(report.target_xp_per_hr_dist.p10)} XP/hr
+                </div>
+                <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                  {formatGp(report.net_gp_per_hr_dist.p10)}/hr
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--mi2-gold-border)]/50 bg-[var(--mi2-bg)]/70 p-2.5">
+                <div className="text-[10px] text-[#f5d388]">P50 (Median)</div>
+                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text)]">
+                  {formatCompact(report.target_xp_per_hr_dist.p50)} XP/hr
+                </div>
+                <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                  {formatGp(report.net_gp_per_hr_dist.p50)}/hr
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
+                <div className="text-[10px] text-[var(--mi2-text-dim)]">P90 (Unlucky)</div>
+                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text-muted)]">
+                  {formatCompact(report.target_xp_per_hr_dist.p90)} XP/hr
+                </div>
+                <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
+                  {formatGp(report.net_gp_per_hr_dist.p90)}/hr
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="py-5 text-center text-xs text-[var(--mi2-text-muted)]">
+              Simulate a target to view P10 / P50 / P90 variance bounds.
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="p-3">
+        <PinBaselineBar
+          currentReport={report}
+          pinnedBaseline={pinnedBaseline}
+          onPinBaseline={() => {
+            if (!report) return;
+            setPinnedBaseline({
+              label: targetMeta.label,
+              report,
+            });
+          }}
+          onClearBaseline={() => setPinnedBaseline(null)}
+          onOpenHistogram={() => setHistogramOpen(true)}
+          onOpenStatInspector={() => {
+            if (report) setInspectedNodePathKey(report.root.node_path_key);
+            setStatInspectorOpen(true);
+          }}
+          warningCount={warningCount}
+        />
+      </div>
+    );
+  };
+
   return (
-    <div className="space-y-3">
+    <div className={companion ? "workbench" : ""}>
+      {companion && <>
+        <div className="game-scene" style={{backgroundImage:sceneUrl(catalog,currentSkill)}} />
+        <RecipeRail catalog={catalog} profile={profile} target={selectedTarget} skill={activeSkillId}
+          onSkill={onSelectSkillId} previewLocked={previewLocked} onSelect={selectRecipe} onSearch={search}/>
+      </>}
+      <div className={companion ? "plan-area" : "space-y-3"}>
+      {companion && <CompanionGoal catalog={catalog} profile={profile} target={selectedTarget} report={report}
+        mode={mode} onMode={handleChangeMode} selfSupply={selfSupply}
+        onSupply={value=>{ if (!pinnedBaseline) pin(); setSelfSupply(value); }}
+        onOptions={()=>setShowOptions(v=>!v)} steps={allNodes.length} stale={!reportMatchesRequest}/>}
+      <div ref={optionsRef} hidden={companion && !!selectedTarget && !showOptions}>
+      {companion && selectedTarget && <button className="close-options forge-link" onClick={()=>setShowOptions(false)}>Close settings <X size={14}/></button>}
       {/* Target Search & Calculation Mode Controls */}
       <TargetPicker
         catalog={catalog}
@@ -1365,8 +1875,13 @@ export function CalculatorView({
         previewLocked={previewLocked}
         selectedTarget={selectedTarget}
         onSelectTarget={(nextTarget) => {
-          setAutoEquipBanner(null);
-          onSelectTarget(nextTarget);
+          if (companion && nextTarget) {
+            onSelectSkillId?.(null);
+            selectRecipe(nextTarget);
+          } else {
+            setAutoEquipBanner(null);
+            onSelectTarget(nextTarget);
+          }
         }}
         mode={mode}
         onChangeMode={handleChangeMode}
@@ -1387,6 +1902,7 @@ export function CalculatorView({
         isRunning={isRunning}
       />
 
+      </div>
       {/* Fishing Priority Fish / Hunting Trap & Trapless Quick Controls */}
       {fishingActivityControls && fishingActivityControls.fishOptions.length > 0 && (
         <div
@@ -1509,7 +2025,7 @@ export function CalculatorView({
         </div>
       )}
 
-      {artisanRewardModeControls && (
+      {artisanRewardModeControls && (!companion || showOptions || artisanRewardModeControls.activeModeId) && (
         <div
           data-testid="artisan-reward-mode-bar"
           className="mi2-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
@@ -1586,7 +2102,7 @@ export function CalculatorView({
       )}
 
       {/* Cached Result Indicator Banner */}
-      {!isRunning && cachedFromAtMs !== null && reportMatchesRequest && chainRequest && (
+      {!companion && !isRunning && cachedFromAtMs !== null && reportMatchesRequest && chainRequest && (
         <div
           data-testid="calculator-cache-banner"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-1.5 text-xs text-emerald-200 tabular-nums"
@@ -1612,7 +2128,7 @@ export function CalculatorView({
       )}
 
       {/* Running Progress Banner */}
-      {isRunning && (
+      {!companion && isRunning && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-3.5 py-2 text-xs text-[#b5d4ff] tabular-nums"
@@ -1700,7 +2216,7 @@ export function CalculatorView({
           role="status"
           className="flex items-center justify-between rounded-xl border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-3.5 py-1.5 text-xs text-[#b5d4ff]"
         >
-          <span>{preferredNotice} (Click Save in the sidebar to persist to disk.)</span>
+          <span>{preferredNotice} Save the profile to keep this preference.</span>
           <button
             type="button"
             aria-label="Dismiss preferred source notice"
@@ -1713,9 +2229,9 @@ export function CalculatorView({
       )}
 
       {/* Active KPI + Baseline Bar */}
-      {selectedTarget && (
+      {selectedTarget && (!companion || showDetails) && (
         <>
-          {!effectiveWidgetLayout.widgets.some((w) => w.id === "baseline") && (
+          {!companion && !effectiveWidgetLayout.widgets.some((w) => w.id === "baseline") && (
             <PinBaselineBar
               currentReport={report}
               pinnedBaseline={pinnedBaseline}
@@ -1748,428 +2264,31 @@ export function CalculatorView({
           />
         </>
       )}
-
-      {/* Customizable Apple Widget Grid */}
+      {companion ? <>
+        {showMethods && <div className="stone">{renderWidget("methods")}</div>}
+        {selectedTarget && <section className="stone chain-section" data-testid="calc-widget-chain">
+          {pinnedBaseline && <PlanComparison baseline={pinnedBaseline} report={reportMatchesRequest ? report : null}
+            onRestore={restore} onClear={()=>setPinnedBaseline(null)}/>}
+          {renderWidget("chain")}
+        </section>}
+        <div className="plan-tools">
+          <span>{formatNumber(reportMatchesRequest && report ? report.trials_completed : trialDepth)} trials · {denominator==="ActiveTime"?"Active time":"Wall-clock"} · {progressionMode==="Dynamic"?"Dynamic levels":"Frozen snapshot"}{previewLocked?" · What-if":""}{cachedFromAtMs && reportMatchesRequest ? " · Cached " + formatCacheAge(cachedFromAtMs) : ""}</span>
+          <button onClick={()=>setShowMethods(v=>!v)} aria-expanded={showMethods}>Methods</button>
+          {selectedTarget && <button aria-expanded={showDetails} onClick={()=>{ setShowDetails(v=>!v); setSubTab("tree"); }}>Step details{warningCount ? " ("+warningCount+")":""}</button>}
+          {selectedTarget && !showOptions && <button disabled={isRunning} onClick={()=>{if (chainRequest && listenersReady) void launchChainSim(chainRequest,{forceRefresh:true})}}>
+            <RefreshCw size={13} className={isRunning ? "animate-spin":""}/>{isRunning?"Simulating…":"Simulate"}</button>}
+          {selectedTarget && <button aria-expanded={showOptions} onClick={()=>{setShowOptions(v=>!v);if(!showOptions) requestAnimationFrame(()=> optionsRef.current?.scrollIntoView?.({block:"nearest"}))}}><SlidersHorizontal size={14}/>Plan settings</button>}
+        </div>
+      </> :
       <WidgetGrid
         layout={effectiveWidgetLayout}
         editMode={editWidgetsMode}
         onChangeLayout={handleWidgetLayoutChange}
         onDoneEdit={() => onDoneEditWidgets?.()}
-        renderWidget={(widgetId: CalcWidgetId) => {
-          if (widgetId === "methods") {
-            return (
-              <SkillMethodsWidget
-                catalog={catalog}
-                profile={profile}
-                previewLocked={previewLocked}
-                activeSkillId={activeSkillId}
-                onSelectSkillId={onSelectSkillId}
-                selectedTarget={selectedTarget}
-                onSelectTarget={(nextTarget) => {
-                  setAutoEquipBanner(null);
-                  onSelectTarget(nextTarget);
-                }}
-                mode={mode}
-                onChangeMode={handleChangeMode}
-                objective={objective}
-                report={report}
-                onOpenRankingsForSkill={onOpenRankingsForSkill}
-              />
-            );
-          }
+        renderWidget={renderWidget}
+      />}
+      </div>
 
-          if (widgetId === "mastery") {
-            return (
-              <MasteryRushPanel
-                catalog={catalog}
-                profile={profile}
-                lockedSkillId={activeSkillId ?? activeModeSkillId}
-                compact
-                onOpenTargetInCalculator={(nextTarget) => {
-                  setAutoEquipBanner(null);
-                  onSelectTarget(nextTarget);
-                }}
-              />
-            );
-          }
-
-          if (widgetId === "chain") {
-            if (!selectedTarget) {
-              return (
-                <div className="p-6 text-center">
-                  <Target
-                    className="mx-auto mb-3 h-8 w-8 text-[var(--mi2-gold)]"
-                    aria-hidden="true"
-                  />
-                  <h2 className="text-base font-bold text-[var(--mi2-text)]">
-                    Choose a Supply-Chain Target to Simulate
-                  </h2>
-                  <p className="mx-auto mt-1.5 max-w-md text-xs text-[var(--mi2-text-muted)]">
-                    Click any method in the Skill Methods table or search above to solve its full
-                    recursive supply chain, compare alternative sources with live deltas, and
-                    optimize AFK check-in blocks.
-                  </p>
-
-                  {activeModeSkillId && activeModeSkillName && onOpenRankingsForSkill && (
-                    <div className="mt-4 flex flex-col items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onOpenRankingsForSkill(activeModeSkillId, objective)}
-                        className="mi2-btn-gold inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold shadow-sm"
-                      >
-                        <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                        Find Best {activeModeSkillName} Method in Rankings
-                      </button>
-                      <p className="text-[11px] text-[var(--mi2-text-muted)]">
-                        Or pick an unlocked {activeModeSkillName} activity below:
-                      </p>
-                    </div>
-                  )}
-
-                  {quickPickTargets.length > 0 && (
-                    <div className="mx-auto mt-4 max-w-2xl">
-                      <div className="mb-2 text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
-                        {activeModeSkillName
-                          ? `Quick-Start Unlocked ${activeModeSkillName} Activities`
-                          : "Quick-Start Unlocked Activities"}
-                      </div>
-                      <div className="flex flex-wrap justify-center gap-2">
-                        {quickPickTargets.map((pick) => (
-                          <button
-                            key={pick.key}
-                            type="button"
-                            onClick={() => onSelectTarget(pick.target)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
-                          >
-                            <GameIcon
-                              iconUrl={pick.iconUrl}
-                              label={pick.label}
-                              size={18}
-                              decorative
-                              className="mi2-sprite"
-                            />
-                            <span>{pick.label}</span>
-                            <span className="text-[10px] text-[var(--mi2-text-dim)]">
-                              ({pick.subtitle})
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            return (
-              <div className="flex flex-col">
-                {/* Sub-View Tabs (Supply Tree | DAG Graph | AFK Timeline) */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)]/70 px-3 pt-2">
-                  <div
-                    role="tablist"
-                    aria-label="Supply-chain workspace views"
-                    className="flex items-center gap-1 overflow-x-auto"
-                  >
-                    {SUB_TABS.map((tab, idx) => {
-                      const Icon = tab.icon;
-                      const selected = subTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          ref={(el) => {
-                            subTabRefs.current[tab.id] = el;
-                          }}
-                          type="button"
-                          role="tab"
-                          id={`calc-subtab-${tab.id}`}
-                          tabIndex={selected ? 0 : -1}
-                          aria-selected={selected}
-                          onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
-                          onClick={() => setSubTab(tab.id)}
-                          className={`mi2-subtab relative inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-xs font-semibold transition ${
-                            selected
-                              ? "text-[#f5d388]"
-                              : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>{tab.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex items-center gap-1.5 pb-1.5 text-[11px] text-[var(--mi2-text-muted)]">
-                    <GameIcon
-                      iconUrl={targetMeta.iconUrl}
-                      label={targetMeta.label}
-                      size={16}
-                      decorative
-                      className="mi2-sprite"
-                    />
-                    <span className="max-w-[180px] truncate font-medium text-[var(--mi2-text)]">
-                      {targetMeta.label}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="p-3.5">
-                  {!report && !isRunning && !simError && (
-                    <div className="rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60 p-8 text-center text-xs text-[var(--mi2-text-muted)]">
-                      <Sparkles
-                        className="mx-auto mb-2 h-6 w-6 text-[var(--mi2-gold)]"
-                        aria-hidden="true"
-                      />
-                      Click Simulate to evaluate this supply chain.
-                    </div>
-                  )}
-
-                  {subTab === "tree" && report && chainRequest && (
-                    <div role="tabpanel" aria-labelledby="calc-subtab-tree">
-                      <SupplyTreeTable
-                        report={report}
-                        chainRequest={chainRequest}
-                        catalog={catalog}
-                        profile={profile}
-                        previewLocked={previewLocked}
-                        reportMatchesRequest={reportMatchesRequest}
-                        nodeOverrides={nodeOverrides}
-                        keepByproducts={keepByproducts}
-                        autoEquippingPathKey={autoEquippingPathKey}
-                        onSwapSource={handleSwapSource}
-                        onResetSourceOverride={handleResetSourceOverride}
-                        onSavePreferredSource={handleSavePreferredSource}
-                        onToggleBankFirst={handleToggleBankFirst}
-                        onChangeConsumableMode={handleChangeConsumableMode}
-                        onToggleKeepByproduct={handleToggleKeepByproduct}
-                        onToggleDropKeep={handleToggleDropKeep}
-                        onToggleGlobalKeepItem={onToggleGlobalKeepItem}
-                        onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
-                        onInspectNodeStats={handleInspectNodeStats}
-                        onOpenCombatLab={onOpenCombatLab}
-                      />
-                    </div>
-                  )}
-
-                  {subTab === "dag" && report && chainRequest && (
-                    <div role="tabpanel" aria-labelledby="calc-subtab-dag">
-                      <DagGraphTab
-                        report={report}
-                        chainRequest={chainRequest}
-                        catalog={catalog}
-                        profile={profile}
-                        previewLocked={previewLocked}
-                        onSwapSource={handleSwapSource}
-                        onResetSourceOverride={handleResetSourceOverride}
-                        onSavePreferredSource={handleSavePreferredSource}
-                        onInspectNodeStats={handleInspectNodeStats}
-                        onOpenCombatLab={onOpenCombatLab}
-                      />
-                    </div>
-                  )}
-
-                  {subTab === "afk" && (
-                    <div role="tabpanel" aria-labelledby="calc-subtab-afk">
-                      <AfkTimelineTab
-                        chainRequest={chainRequest}
-                        report={report}
-                        profile={profile}
-                        catalog={catalog}
-                        isChainRunning={isRunning}
-                        onOpenAfkScheduleModal={onOpenAfkSchedule}
-                      />
-                    </div>
-                  )}
-
-                  {subTab === "roi" && (
-                    <div role="tabpanel" aria-labelledby="calc-subtab-roi">
-                      <UpgradeRoiWidget
-                        catalog={catalog}
-                        profile={profile}
-                        target={selectedTarget}
-                        objective={objective}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          }
-
-          if (widgetId === "roi") {
-            return (
-              <UpgradeRoiWidget
-                catalog={catalog}
-                profile={profile}
-                target={selectedTarget}
-                objective={objective}
-              />
-            );
-          }
-
-          if (widgetId === "afk") {
-            return (
-              <div className="p-3.5">
-                <div className="mb-3 flex items-center justify-between border-b border-[var(--mi2-border)] pb-2">
-                  <div className="flex items-center gap-2">
-                    <CalendarClock className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
-                    <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
-                      24h AFK Cycle
-                    </h2>
-                  </div>
-                </div>
-                {selectedTarget ? (
-                  <AfkTimelineTab
-                    chainRequest={chainRequest}
-                    report={report}
-                    profile={profile}
-                    catalog={catalog}
-                    isChainRunning={isRunning}
-                    onOpenAfkScheduleModal={onOpenAfkSchedule}
-                  />
-                ) : (
-                  <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
-                    Select any method to auto-balance its 24h AFK check-in schedule.
-                  </div>
-                )}
-              </div>
-            );
-          }
-
-          if (widgetId === "gear") {
-            return (
-              <GearBuffsWidget
-                catalog={catalog}
-                profile={profile}
-                activeSkillId={activeSkillId}
-                report={report}
-                autoEquippingPathKey={autoEquippingPathKey}
-                onAutoEquipNode={(node) => void handleAutoEquipNode(node)}
-                onInspectNodeStats={handleInspectNodeStats}
-              />
-            );
-          }
-
-          if (widgetId === "dag") {
-            return (
-              <div className="p-3.5">
-                <div className="mb-3 flex items-center gap-2 border-b border-[var(--mi2-border)] pb-2">
-                  <GitFork className="h-4 w-4 text-[var(--mi2-gold)]" aria-hidden="true" />
-                  <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
-                    Supply-Chain DAG Graph
-                  </h2>
-                </div>
-                {report && chainRequest ? (
-                  <DagGraphTab
-                    report={report}
-                    chainRequest={chainRequest}
-                    catalog={catalog}
-                    profile={profile}
-                    previewLocked={previewLocked}
-                    onSwapSource={handleSwapSource}
-                    onResetSourceOverride={handleResetSourceOverride}
-                    onSavePreferredSource={handleSavePreferredSource}
-                    onInspectNodeStats={handleInspectNodeStats}
-                    onOpenCombatLab={onOpenCombatLab}
-                  />
-                ) : (
-                  <div className="py-6 text-center text-xs text-[var(--mi2-text-muted)]">
-                    Select any method to inspect its interactive dependency graph.
-                  </div>
-                )}
-              </div>
-            );
-          }
-
-          if (widgetId === "histogram") {
-            return (
-              <div className="p-4 space-y-3">
-                <div className="flex items-center justify-between border-b border-[var(--mi2-border)] pb-2.5">
-                  <div className="flex items-center gap-2">
-                    <GameIcon
-                      iconUrl={getGameUiIcon(catalog, "completion")}
-                      label="Monte Carlo Spread"
-                      size={20}
-                      decorative
-                      className="mi2-sprite"
-                    />
-                    <h2 className="text-[13.5px] font-semibold text-[var(--mi2-text)]">
-                      Monte Carlo Spread (P10 / P50 / P90)
-                    </h2>
-                  </div>
-                  {report && (
-                    <button
-                      type="button"
-                      onClick={() => setHistogramOpen(true)}
-                      className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:bg-[var(--mi2-surface-hover)]"
-                    >
-                      Full Ledger
-                    </button>
-                  )}
-                </div>
-                {report ? (
-                  <div className="grid grid-cols-3 gap-2 text-xs">
-                    <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
-                      <div className="text-[10px] text-[var(--mi2-text-dim)]">P10 (Lucky)</div>
-                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-emerald)]">
-                        {formatCompact(report.target_xp_per_hr_dist.p10)} XP/hr
-                      </div>
-                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
-                        {formatGp(report.net_gp_per_hr_dist.p10)}/hr
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[var(--mi2-gold-border)]/50 bg-[var(--mi2-bg)]/70 p-2.5">
-                      <div className="text-[10px] text-[#f5d388]">P50 (Median)</div>
-                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text)]">
-                        {formatCompact(report.target_xp_per_hr_dist.p50)} XP/hr
-                      </div>
-                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
-                        {formatGp(report.net_gp_per_hr_dist.p50)}/hr
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
-                      <div className="text-[10px] text-[var(--mi2-text-dim)]">P90 (Unlucky)</div>
-                      <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text-muted)]">
-                        {formatCompact(report.target_xp_per_hr_dist.p90)} XP/hr
-                      </div>
-                      <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
-                        {formatGp(report.net_gp_per_hr_dist.p90)}/hr
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="py-5 text-center text-xs text-[var(--mi2-text-muted)]">
-                    Simulate a target to view P10 / P50 / P90 variance bounds.
-                  </div>
-                )}
-              </div>
-            );
-          }
-
-          return (
-            <div className="p-3">
-              <PinBaselineBar
-                currentReport={report}
-                pinnedBaseline={pinnedBaseline}
-                onPinBaseline={() => {
-                  if (!report) return;
-                  setPinnedBaseline({
-                    label: targetMeta.label,
-                    report,
-                  });
-                }}
-                onClearBaseline={() => setPinnedBaseline(null)}
-                onOpenHistogram={() => setHistogramOpen(true)}
-                onOpenStatInspector={() => {
-                  if (report) setInspectedNodePathKey(report.root.node_path_key);
-                  setStatInspectorOpen(true);
-                }}
-                warningCount={warningCount}
-              />
-            </div>
-          );
-        }}
-      />
 
       {/* Slide-Over Drawers (native <dialog>) */}
       <HistogramDrawer

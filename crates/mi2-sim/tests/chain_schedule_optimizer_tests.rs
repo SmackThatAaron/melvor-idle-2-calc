@@ -1325,6 +1325,15 @@ fn test_shared_stock_upstream_order_and_no_double_counting() {
     assert!(approx_eq(ore_goal.qty_farmed, 40.0, 1e-6));
     assert!(approx_eq(rep_goal.banked_gp, 600.0, 1e-6)); // 60 * 10 GP
 
+    req_goal.self_supply_quantity = true;
+    let self_supplied = runner
+        .run_chain_two_stage(&req_goal, &token, |_| {})
+        .expect("self-supplied quantity succeeds");
+    let ore = find_node(&self_supplied.root, "MelvorBase:CopperOre").expect("CopperOre node");
+    assert!(approx_eq(ore.qty_from_bank, 0.0, 1e-6));
+    assert!(approx_eq(ore.qty_farmed, 100.0, 1e-6));
+    assert!(approx_eq(self_supplied.banked_gp, 0.0, 1e-6));
+
     // Part 3: Potion switched to SelfSustain attaches child DAG node & contributes 0 to gp_non_self_farmed_consumables
     let mut self_profile = default_test_profile();
     let smith_loadout = SkillLoadout {
@@ -9484,12 +9493,20 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
             .expect("load live catalog from cache"),
     );
     let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
-    let profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+    let mut profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+
+    // The local character may already have progressed beyond the unlock under test.
+    profile
+        .mastery_guild_ranks
+        .entry("MelvorBase:Fishing".to_string())
+        .or_default()
+        .remove("MelvorBase:SkilledAngler");
+    profile.mastery_guild_bonuses.remove("MelvorBase:FishingRank4");
 
     let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
     let token = SimJobToken::new();
 
-    // 1. Fishing: Eclipse has Rank 3 (JourneymanAngler) — NOT SkilledAngler (Rank 4).
+    // 1. Fishing without SkilledAngler (Rank 4).
     //    So Priority Fishing MUST NOT be applied, Gusty Cliffside must show its whole spot name
     //    and multiple drops, and rankings must emit 1 row per spot with auto_selected_badge = None!
     let fish_rows = runner

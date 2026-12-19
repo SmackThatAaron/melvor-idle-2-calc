@@ -30,6 +30,9 @@ import {
 } from "./TargetPicker";
 
 export interface SourceDropdownProps {
+  compactLabel?: string;
+  disabled?: boolean;
+  compare?: boolean;
   node: NodeReport;
   chainRequest: ChainRequest;
   catalog: CatalogIndexDto | null;
@@ -68,6 +71,9 @@ function lockDescriptions(alt: AlternativePreview): string[] {
 }
 
 export function SourceDropdown({
+  compactLabel,
+  disabled,
+  compare,
   node,
   chainRequest,
   catalog,
@@ -269,11 +275,16 @@ export function SourceDropdown({
       ref={panelRef}
       id={panelId}
       data-testid={`source-dropdown-panel-${node.node_path_key}`}
-      style={fixedStyle ?? undefined}
+      style={fixedStyle && compactLabel ? {
+        ...fixedStyle,
+        maxHeight: fixedStyle.bottom != null ? window.innerHeight - Number(fixedStyle.bottom) - 8 : window.innerHeight - Number(fixedStyle.top) - 8,
+        overflowY:"auto",
+      } : fixedStyle ?? undefined}
       className={`${
         fixedStyle ? "z-50" : "fixed left-2 top-2 z-50 w-[440px] max-w-[92vw]"
       } mi2-popover overflow-hidden`}
     >
+      {compactLabel && <h3 className="source-heading">{node.display_name} · Compare sources</h3>}
       {/* Header + Filter Input */}
       <div className="flex items-center gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)] px-3 py-2">
         <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
@@ -312,7 +323,7 @@ export function SourceDropdown({
       </div>
 
       {/* Body */}
-      <div className="max-h-80 overflow-y-auto p-1.5">
+      <div className="max-h-[min(40vh,20rem)] overflow-y-auto p-1.5">
         {loading && !alternatives && (
           <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
             <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
@@ -387,6 +398,7 @@ export function SourceDropdown({
                     )}
                   </div>
 
+                  {compactLabel && <div className="source-total">{formatCompact(alt.true_net_gp_per_hr * alt.denominator_hours)} GP total · {formatCompact(alt.true_net_gp_per_hr)} GP/hr</div>}
                   {/* Inline Live Delta Pills */}
                   {alt.is_current_selection ? (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
@@ -474,13 +486,16 @@ export function SourceDropdown({
     <div ref={containerRef} className="relative inline-block max-w-full">
       <button
         ref={triggerRef}
+        disabled={disabled}
+        title={compactLabel ? node.source_label + " · " + reasonBadge.text : undefined}
+        data-compare={compare}
         type="button"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={handleToggle}
         className="group inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1 text-left text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
       >
-        {triggerIconUrl && (
+        {!compare && triggerIconUrl && (
           <GameIcon
             iconUrl={triggerIconUrl}
             label={node.source_label}
@@ -489,10 +504,10 @@ export function SourceDropdown({
             className="mi2-sprite"
           />
         )}
-        <span className="truncate">{node.source_label}</span>
-        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
+        <span className="truncate">{compare ? "Compare sources" : compactLabel || node.source_label}</span>
+        {!compactLabel && <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
           {reasonBadge.text}
-        </span>
+        </span>}
         {isCurrentPreferred && (
           <Star
             className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"

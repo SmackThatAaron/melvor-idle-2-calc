@@ -26,6 +26,9 @@ import type {
   RankingsBatchPayload,
   RankingsCompletePayload,
   SaveImportDto,
+  SeedCatalogEntry,
+  SeedFinderReport,
+  SeedFinderRequest,
   SimChannel,
   SimCompletePayload,
   SimErrorPayload,
@@ -301,6 +304,14 @@ export function prewarmQuestProgression(
   return invoke<QuestProgressionReport>("prewarm_quest_progression", { req });
 }
 
+export function listFarmingSeeds(profile: PlayerProfile): Promise<SeedCatalogEntry[]> {
+  return invoke<SeedCatalogEntry[]>("list_farming_seeds", { profile });
+}
+
+export function planSeedFinder(req: SeedFinderRequest): Promise<SeedFinderReport> {
+  return invoke<SeedFinderReport>("plan_seed_finder", { req });
+}
+
 export function getThievingAdvisories(
   profile: PlayerProfile,
   minSuccessChance?: number | null,
@@ -309,4 +320,18 @@ export function getThievingAdvisories(
     profile,
     min_success_chance: minSuccessChance ?? 0,
   });
+}
+
+// ==================== Persistent Disk Simulation Cache Commands ====================
+
+export function loadSimCacheBucket(bucket: string): Promise<string | null> {
+  return invoke<string | null>("load_sim_cache_bucket", { bucket });
+}
+
+export function saveSimCacheBucket(bucket: string, payload: string): Promise<void> {
+  return invoke<void>("save_sim_cache_bucket", { bucket, payload });
+}
+
+export function deleteSimCacheBucket(bucket: string): Promise<void> {
+  return invoke<void>("delete_sim_cache_bucket", { bucket });
 }
