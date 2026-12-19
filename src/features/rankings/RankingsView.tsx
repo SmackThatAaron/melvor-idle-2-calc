@@ -4,7 +4,6 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowUpDown,
-  Award,
   Calculator,
   ChevronDown,
   ChevronRight,
@@ -67,7 +66,6 @@ import {
   resolveIconForEntity,
 } from "../calculator/TargetPicker";
 import { UpgradeRoiWidget } from "../calculator/UpgradeRoiWidget";
-import { MasteryRushPanel } from "./MasteryRushPanel";
 
 export interface RankingsViewProps {
   catalog: CatalogIndexDto | null;
@@ -396,7 +394,6 @@ export function RankingsView({
   const [combatAreaFilter, setCombatAreaFilter] = useState<string>("");
   const [excludedMobIds, setExcludedMobIds] = useState<string[]>(() => loadExcludedMobs());
   const [showRoiDrawer, setShowRoiDrawer] = useState<boolean>(false);
-  const [masteryRushMode, setMasteryRushMode] = useState<boolean>(false);
   const [sustainabilityFilter, setSustainabilityFilter] = useState<SustainabilityFilter>("All");
   const [scheduleAware, setScheduleAware] = useState<boolean>(
     initialObjective === "BestAfkSchedule",
@@ -1182,7 +1179,6 @@ export function RankingsView({
           <button
             type="button"
             onClick={() => {
-              setMasteryRushMode(false);
               setSelectedSkillFilter("");
               setCategoryFilter("All");
               setBackendObjective("TrueNetGpPerHr");
@@ -1190,7 +1186,7 @@ export function RankingsView({
               setSortDirection("descending");
             }}
             className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-              !masteryRushMode && selectedSkillFilter === "" && categoryFilter === "All" && sortColumn === "TrueNetGpPerHr"
+              selectedSkillFilter === "" && categoryFilter === "All" && sortColumn === "TrueNetGpPerHr"
                 ? "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]"
                 : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-600"
             }`}
@@ -1200,7 +1196,6 @@ export function RankingsView({
           <button
             type="button"
             onClick={() => {
-              setMasteryRushMode(false);
               setSelectedSkillFilter("MelvorBase:Combat");
               setCategoryFilter("Combat");
               setBackendObjective("EffectiveTargetXpPerHr");
@@ -1208,7 +1203,6 @@ export function RankingsView({
               setSortDirection("descending");
             }}
             className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-              !masteryRushMode &&
               normalizedSkillId === "MelvorBase:Combat" &&
               (sortColumn === "EffectiveTargetXpPerHr" || sortColumn === "TotalXpPerHr")
                 ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
@@ -1221,7 +1215,6 @@ export function RankingsView({
           <button
             type="button"
             onClick={() => {
-              setMasteryRushMode(false);
               setSelectedSkillFilter("MelvorBase:Combat");
               setCategoryFilter("Combat");
               setBackendObjective("TrueNetGpPerHr");
@@ -1229,7 +1222,6 @@ export function RankingsView({
               setSortDirection("descending");
             }}
             className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-              !masteryRushMode &&
               normalizedSkillId === "MelvorBase:Combat" &&
               sortColumn === "TrueNetGpPerHr"
                 ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
@@ -1242,7 +1234,6 @@ export function RankingsView({
           <button
             type="button"
             onClick={() => {
-              setMasteryRushMode(false);
               setSelectedSkillFilter("");
               setCategoryFilter("All");
               setBackendObjective("EffectiveTargetXpPerHr");
@@ -1250,30 +1241,14 @@ export function RankingsView({
               setSortDirection("descending");
             }}
             className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-              !masteryRushMode && selectedSkillFilter === "" && sortColumn === "EffectiveTargetXpPerHr"
+              selectedSkillFilter === "" && sortColumn === "EffectiveTargetXpPerHr"
                 ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
                 : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-600"
             }`}
           >
             All Skills XP/hr
           </button>
-          <button
-            type="button"
-            aria-pressed={masteryRushMode}
-            onClick={() => setMasteryRushMode((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-              masteryRushMode
-                ? "border-amber-400/60 bg-amber-400/20 text-amber-200"
-                : "border-amber-500/35 bg-amber-500/10 text-amber-300 hover:border-amber-400/55 hover:bg-amber-500/15"
-            }`}
-          >
-            <Award className="h-3 w-3" aria-hidden="true" />
-            Next Mastery Unlock (Fastest)
-          </button>
         </div>
-
-        {!masteryRushMode && (
-          <>
 
         {/* OSRS Wiki Category Pills + Use Bank / Sustainability Controls */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] pb-2.5">
@@ -1720,21 +1695,7 @@ export function RankingsView({
             Click any row to open its full supply chain in Calculator
           </span>
         </div>
-          </>
-        )}
       </section>
-
-      {masteryRushMode ? (
-        <MasteryRushPanel
-          catalog={catalog}
-          profile={profile}
-          initialSkillId={normalizedSkillId}
-          useBankStock={useBankStock}
-          onChangeUseBankStock={setUseBankStock}
-          onOpenTargetInCalculator={(target) => onSelectTarget(target)}
-        />
-      ) : (
-        <>
 
       {/* Error Banner */}
       {rankError && (
@@ -2540,8 +2501,6 @@ export function RankingsView({
           </tbody>
         </table>
       </div>
-        </>
-      )}
     </div>
   );
 }

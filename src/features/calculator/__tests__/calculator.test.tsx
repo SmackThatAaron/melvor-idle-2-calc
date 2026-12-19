@@ -24,6 +24,7 @@ import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/type
 import { AfkTimelineTab } from "../AfkTimelineTab";
 import { CalculatorView } from "../CalculatorView";
 import { HistogramDrawer } from "../HistogramDrawer";
+import { SkillMethodsWidget } from "../SkillMethodsWidget";
 import { sourceKindToAutoEquipTarget } from "../SupplyTreeTable";
 
 const mockInvoke = vi.fn();
@@ -2772,5 +2773,158 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       name: /True Net GP\/hr Monte Carlo distribution histogram/i,
     });
     expect(svg.querySelectorAll("rect")).toHaveLength(2);
+  });
+
+  it("shows Next Mastery Tier inside the per-skill view, locks to the active skill, and opens any step directly in Calculator", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const onSelectTarget = vi.fn();
+
+    const seenMasterySkillIds: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "plan_mastery_rush") {
+        const req = (args as { req: { skill_id: string } }).req;
+        seenMasterySkillIds.push(req.skill_id);
+        return {
+          skill_id: req.skill_id,
+          skill_name: "Mining",
+          total_points: 341,
+          earned_points: 42,
+          earned_percent: 12.3,
+          completed_task_count: 24,
+          total_task_count: 98,
+          has_saved_task_progress: true,
+          current_rank: {
+            id: "MelvorBase:JourneymanMiner",
+            display_name: "Journeyman Miner",
+            point_percent_required: 0.1,
+            required_points: 35,
+            unlocked: true,
+            reward_summaries: ["+5% Mining Interval"],
+          },
+          target_rank: {
+            id: "MelvorBase:SkilledMiner",
+            display_name: "Skilled Miner",
+            point_percent_required: 0.2,
+            required_points: 69,
+            unlocked: false,
+            reward_summaries: ["+10% Ore Doubling"],
+          },
+          all_ranks: [
+            {
+              id: "MelvorBase:JourneymanMiner",
+              display_name: "Journeyman Miner",
+              point_percent_required: 0.1,
+              required_points: 35,
+              unlocked: true,
+              reward_summaries: ["+5% Mining Interval"],
+            },
+            {
+              id: "MelvorBase:SkilledMiner",
+              display_name: "Skilled Miner",
+              point_percent_required: 0.2,
+              required_points: 69,
+              unlocked: false,
+              reward_summaries: ["+10% Ore Doubling"],
+            },
+          ],
+          points_needed: 27,
+          can_reach_target: true,
+          total_rush_hours: 1.5,
+          rush_points_gained: 27,
+          recommended_steps: [
+            {
+              task_id: "MelvorBase:MiningTask1",
+              category_id: "MelvorBase:Novice",
+              category_name: "Novice",
+              points: 27,
+              title: "Mine 250 Clay",
+              detail: "Clay (1939/hr)",
+              current_progress: 100,
+              target_progress: 250,
+              remaining_progress: 150,
+              status: "Ready",
+              lock_reason: null,
+              linked_chain_root_id: null,
+              best_activity_name: "Clay",
+              best_activity_icon: null,
+              best_activity_target: {
+                SkillAction: { Mining: { recipe_id: "MelvorBase:Clay" } },
+              },
+              progress_per_hour: 1939,
+              estimated_hours: 1.5,
+              incremental_hours: 1.5,
+              points_per_hour: 18,
+              hours_per_point: 1.5 / 27,
+              upstream_time_share: 0,
+              in_recommended_plan: true,
+              cumulative_hours: 1.5,
+              cumulative_points: 27,
+            },
+          ],
+          all_tasks: [
+            {
+              task_id: "MelvorBase:MiningTask1",
+              category_id: "MelvorBase:Novice",
+              category_name: "Novice",
+              points: 27,
+              title: "Mine 250 Clay",
+              detail: "Clay (1939/hr)",
+              current_progress: 100,
+              target_progress: 250,
+              remaining_progress: 150,
+              status: "Ready",
+              lock_reason: null,
+              linked_chain_root_id: null,
+              best_activity_name: "Clay",
+              best_activity_icon: null,
+              best_activity_target: {
+                SkillAction: { Mining: { recipe_id: "MelvorBase:Clay" } },
+              },
+              progress_per_hour: 1939,
+              estimated_hours: 1.5,
+              incremental_hours: 1.5,
+              points_per_hour: 18,
+              hours_per_point: 1.5 / 27,
+              upstream_time_share: 0,
+              in_recommended_plan: true,
+              cumulative_hours: 1.5,
+              cumulative_points: 27,
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    render(
+      <SkillMethodsWidget
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        activeSkillId="MelvorBase:Mining"
+        selectedTarget={null}
+        onSelectTarget={onSelectTarget}
+        mode="SteadyState"
+        onChangeMode={vi.fn()}
+        objective="TrueNetGpPerHr"
+        report={null}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Next Mastery Tier/i }));
+    expect(await screen.findByText(/Fastest Path to Skilled Miner/i)).toBeInTheDocument();
+    expect(screen.getAllByText("Mine 250 Clay").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/\+10% Ore Doubling/i)).toBeInTheDocument();
+    expect(seenMasterySkillIds).toContain("MelvorBase:Mining");
+    // Redundant skill dropdown must be hidden when locked inside the per-skill view
+    expect(screen.queryByLabelText(/Mastery rush skill/i)).not.toBeInTheDocument();
+
+    const openButtons = screen.getAllByRole("button", { name: /^Open$/i });
+    await user.click(openButtons[0]);
+    expect(onSelectTarget).toHaveBeenCalledWith({
+      SkillAction: { Mining: { recipe_id: "MelvorBase:Clay" } },
+    });
   });
 });

@@ -36,9 +36,34 @@ export interface MasteryRushPanelProps {
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
   initialSkillId?: string | null;
-  useBankStock: boolean;
-  onChangeUseBankStock: (useBank: boolean) => void;
+  /** When set (e.g. inside the per-skill Calculator view), locks the panel to this skill and hides the skill picker. */
+  lockedSkillId?: string | null;
+  /** Compact embedded styling without redundant outer card chrome. */
+  compact?: boolean;
+  useBankStock?: boolean;
+  onChangeUseBankStock?: (useBank: boolean) => void;
   onOpenTargetInCalculator?: (target: ChainTarget) => void;
+}
+
+/**
+ * Resolves a sidebar skill ID to its corresponding Mastery Guild skill ID.
+ * Individual combat skills (Attack, Strength, Defence, etc.) map to `MelvorBase:Combat`
+ * when they don't have their own separate Mastery Guild ranks.
+ */
+export function resolveMasterySkillId(
+  catalog: CatalogIndexDto | null,
+  skillId: string | null | undefined,
+): string | null {
+  if (!skillId) return null;
+  const ranks = catalog?.mastery_guild_ranks ?? [];
+  if (ranks.length > 0) {
+    if (ranks.some((r) => r.skill_id === skillId)) return skillId;
+    const summary = catalog?.skills.find((s) => s.id === skillId);
+    if (summary?.is_combat && ranks.some((r) => r.skill_id === "MelvorBase:Combat")) {
+      return "MelvorBase:Combat";
+    }
+  }
+  return skillId;
 }
 
 type TaskSortKey = "eta" | "ptsPerHr" | "points" | "progressPct";
@@ -67,10 +92,24 @@ export function MasteryRushPanel({
   catalog,
   profile,
   initialSkillId = null,
-  useBankStock,
+  lockedSkillId = null,
+  compact = false,
+  useBankStock: controlledUseBankStock,
   onChangeUseBankStock,
   onOpenTargetInCalculator,
 }: MasteryRushPanelProps) {
+  const [localUseBankStock, setLocalUseBankStock] = useState(true);
+  const useBankStock = controlledUseBankStock ?? localUseBankStock;
+  const handleSetUseBankStock = useCallback(
+    (next: boolean) => {
+      if (onChangeUseBankStock) {
+        onChangeUseBankStock(next);
+      } else {
+        setLocalUseBankStock(next);
+      }
+    },
+    [onChangeUseBankStock],
+  );
   const masterySkills = useMemo(() => {
     const skills = catalog?.skills ?? [];
     const rankSkillIds = new Set<string>();
@@ -114,10 +153,17 @@ export function MasteryRushPanel({
     return list;
   }, [catalog]);
 
+  const resolvedLockedSkillId = useMemo(
+    () => resolveMasterySkillId(catalog, lockedSkillId),
+    [catalog, lockedSkillId],
+  );
+
   const [selectedSkillId, setSelectedSkillId] = useState<string>(() => {
+    if (resolvedLockedSkillId) return resolvedLockedSkillId;
     if (initialSkillId && initialSkillId !== "") return initialSkillId;
     return masterySkills[0]?.id ?? "MelvorBase:Woodcutting";
   });
+  const effectiveSkillId = resolvedLockedSkillId ?? selectedSkillId;
   const [targetRankId, setTargetRankId] = useState<string>("");
   const [includeLocked, setIncludeLocked] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -140,24 +186,36 @@ export function MasteryRushPanel({
   }, []);
 
   useEffect(() => {
-    if (initialSkillId && initialSkillId !== "" && initialSkillId !== selectedSkillId) {
+    if (resolvedLockedSkillId) {
+      setSelectedSkillId(resolvedLockedSkillId);
+      setTargetRankId("");
+    }
+  }, [resolvedLockedSkillId]);
+
+  useEffect(() => {
+    if (
+      !resolvedLockedSkillId &&
+      initialSkillId &&
+      initialSkillId !== "" &&
+      initialSkillId !== selectedSkillId
+    ) {
       setSelectedSkillId(initialSkillId);
       setTargetRankId("");
     }
-  }, [initialSkillId]);
+  }, [initialSkillId, resolvedLockedSkillId]);
 
   const currentRequest = useMemo<MasteryRushRequest | null>(() => {
-    if (!selectedSkillId) return null;
+    if (!effectiveSkillId) return null;
     // Always fetch with include_locked=true so toggling "Show locked tasks" is instant
     // and shares the exact prewarmed cache key for every skill!
     return {
       profile,
-      skill_id: selectedSkillId,
+      skill_id: effectiveSkillId,
       target_rank_id: targetRankId || null,
       use_bank_stock: useBankStock,
       include_locked: true,
     };
-  }, [profile, selectedSkillId, targetRankId, useBankStock]);
+  }, [profile, effectiveSkillId, targetRankId, useBankStock]);
 
   const currentCacheKey = useMemo(() => {
     if (!catalog || !currentRequest) return null;
@@ -263,7 +321,7 @@ export function MasteryRushPanel({
   }, [report?.all_tasks, includeLocked, searchQuery, sortBy]);
 
   const masteryIconUrl = getGameUiIcon(catalog, "mastery");
-  const skillIconUrl = getSkillIconUrl(catalog, selectedSkillId);
+  const skillIconUrl = getSkillIconUrl(catalog, effectiveSkillId);
 
   const progressPct =
     report && report.target_rank && report.target_rank.required_points > 0
@@ -271,25 +329,27 @@ export function MasteryRushPanel({
       : 100;
 
   return (
-    <div className="space-y-4" data-testid="mastery-rush-panel">
+    <div className={compact ? "space-y-3 p-3.5" : "space-y-4"} data-testid="mastery-rush-panel">
       {/* Control Bar */}
-      <div className="mi2-card space-y-3 p-4">
+      <div className={compact ? "space-y-2.5 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/60 p-3" : "mi2-card space-y-3 p-4"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <GameIcon
               iconUrl={skillIconUrl ?? masteryIconUrl}
               label={report?.skill_name ?? "Mastery Rush"}
-              size={26}
+              size={compact ? 22 : 26}
               decorative
               className="mi2-sprite"
             />
             <div>
               <h2 className="text-sm font-bold text-[var(--mi2-text)]">
-                Next Mastery Unlock Rush Planner
+                {report?.skill_name
+                  ? `${report.skill_name} · Next Mastery Tier`
+                  : "Next Mastery Unlock Rush Planner"}
               </h2>
               <p className="text-[11px] text-[var(--mi2-text-muted)]">
-                Exact 1:1 simulation + linked-task DP solver — finds the mathematically fastest way
-                to hit your next Mastery Guild rank with what you have unlocked.
+                Exact 1:1 math + linked-task solver — shows which masteries to do for the fastest
+                next tier unlock with what you have unlocked.
               </p>
             </div>
           </div>
@@ -303,7 +363,7 @@ export function MasteryRushPanel({
               <button
                 type="button"
                 aria-pressed={useBankStock}
-                onClick={() => onChangeUseBankStock(true)}
+                onClick={() => handleSetUseBankStock(true)}
                 className={`rounded-md px-2.5 py-1 font-semibold transition ${
                   useBankStock
                     ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
@@ -315,7 +375,7 @@ export function MasteryRushPanel({
               <button
                 type="button"
                 aria-pressed={!useBankStock}
-                onClick={() => onChangeUseBankStock(false)}
+                onClick={() => handleSetUseBankStock(false)}
                 className={`rounded-md px-2.5 py-1 font-semibold transition ${
                   !useBankStock
                     ? "bg-[var(--mi2-emerald-soft)] text-[var(--mi2-emerald)]"
@@ -349,24 +409,26 @@ export function MasteryRushPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-xs text-[var(--mi2-text-muted)]">
-            <span className="font-medium">Skill</span>
-            <select
-              aria-label="Mastery rush skill"
-              value={selectedSkillId}
-              onChange={(e) => {
-                setSelectedSkillId(e.target.value);
-                setTargetRankId("");
-              }}
-              className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
-            >
-              {masterySkills.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.display_name}
-                </option>
-              ))}
-            </select>
-          </label>
+          {!resolvedLockedSkillId && (
+            <label className="flex items-center gap-2 text-xs text-[var(--mi2-text-muted)]">
+              <span className="font-medium">Skill</span>
+              <select
+                aria-label="Mastery rush skill"
+                value={effectiveSkillId}
+                onChange={(e) => {
+                  setSelectedSkillId(e.target.value);
+                  setTargetRankId("");
+                }}
+                className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
+              >
+                {masterySkills.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.display_name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
 
           {report && report.all_ranks.length > 0 && (
             <label className="flex items-center gap-2 text-xs text-[var(--mi2-text-muted)]">

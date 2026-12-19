@@ -71,6 +71,7 @@ import { HistogramDrawer } from "./HistogramDrawer";
 import { KpiStrip } from "./KpiStrip";
 import { PinBaselineBar, type PinnedBaseline } from "./PinBaselineBar";
 import { SkillMethodsWidget } from "./SkillMethodsWidget";
+import { MasteryRushPanel } from "../rankings/MasteryRushPanel";
 import { StatInspectorDrawer } from "./StatInspectorDrawer";
 import {
   SupplyTreeTable,
@@ -1773,6 +1774,21 @@ export function CalculatorView({
                 objective={objective}
                 report={report}
                 onOpenRankingsForSkill={onOpenRankingsForSkill}
+              />
+            );
+          }
+
+          if (widgetId === "mastery") {
+            return (
+              <MasteryRushPanel
+                catalog={catalog}
+                profile={profile}
+                lockedSkillId={activeSkillId ?? activeModeSkillId}
+                compact
+                onOpenTargetInCalculator={(nextTarget) => {
+                  setAutoEquipBanner(null);
+                  onSelectTarget(nextTarget);
+                }}
               />
             );
           }

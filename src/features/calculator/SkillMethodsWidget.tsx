@@ -1,9 +1,14 @@
-import { ArrowRight, Lock, Search, Sparkles, Trophy } from "lucide-react";
+import { ArrowRight, Award, Lock, Search, Sparkles, Trophy } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatGp, formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
+import {
+  buildMasteryRushCacheKey,
+  getCachedMasteryRush,
+  subscribeSimCache,
+} from "../../lib/simCache";
 import {
   evaluateRequirementsLocal,
   standardXpForLevel,
@@ -11,10 +16,15 @@ import {
   type CatalogIndexDto,
   type ChainSimulationReport,
   type ChainTarget,
+  type MasteryRushReport,
   type ObjectiveMetric,
   type PlayerProfile,
   type Requirement,
 } from "../../lib/types";
+import {
+  MasteryRushPanel,
+  resolveMasterySkillId,
+} from "../rankings/MasteryRushPanel";
 import { chainTargetKey, fuzzyScore, isTier1DisabledEntity } from "./TargetPicker";
 
 export interface SkillMethodsWidgetProps {
@@ -104,6 +114,8 @@ export function SkillMethodsWidget({
   const [showLockedInTable, setShowLockedInTable] = useState(false);
   const [customTargetLevel, setCustomTargetLevel] = useState<number | null>(null);
   const [levelDraft, setLevelDraft] = useState<string | null>(null);
+  const [activeSubTab, setActiveSubTab] = useState<"methods" | "mastery">("methods");
+  const [cachedMasteryPreview, setCachedMasteryPreview] = useState<MasteryRushReport | null>(null);
   const includeLockedRows = previewLocked && showLockedInTable;
 
   const effectiveSkillId = useMemo(() => {
@@ -151,6 +163,35 @@ export function SkillMethodsWidget({
     setLevelDraft(null);
     setCustomTargetLevel(null);
   }, [effectiveSkillId]);
+
+  const masterySkillId = useMemo(
+    () => resolveMasterySkillId(catalog, effectiveSkillId),
+    [catalog, effectiveSkillId],
+  );
+
+  // Pull precomputed Mastery Rush summary from cache (0ms) for the live tab pill badge
+  useEffect(() => {
+    if (!catalog || !masterySkillId) {
+      setCachedMasteryPreview(null);
+      return;
+    }
+    const cacheKey = buildMasteryRushCacheKey(
+      {
+        profile,
+        skill_id: masterySkillId,
+        target_rank_id: null,
+        use_bank_stock: true,
+        include_locked: true,
+      },
+      catalog,
+    );
+    setCachedMasteryPreview(getCachedMasteryRush(cacheKey)?.value ?? null);
+    return subscribeSimCache((bucket, key) => {
+      if (bucket === "mastery" && key === cacheKey) {
+        setCachedMasteryPreview(getCachedMasteryRush(cacheKey)?.value ?? null);
+      }
+    });
+  }, [catalog, profile, masterySkillId]);
 
   const targetXp = standardXpForLevel(targetLevel);
   const currentLevelStartXp = standardXpForLevel(currentLevel);
@@ -371,6 +412,47 @@ export function SkillMethodsWidget({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Per-skill workspace mode"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] p-0.5 text-[11.5px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSubTab === "methods"}
+                onClick={() => setActiveSubTab("methods")}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  activeSubTab === "methods"
+                    ? "bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)] shadow-sm"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Methods
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSubTab === "mastery"}
+                onClick={() => setActiveSubTab("mastery")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
+                  activeSubTab === "mastery"
+                    ? "bg-[var(--mi2-gold-soft)] text-[#f5d388] shadow-sm"
+                    : "text-amber-300/85 hover:text-[#f5d388]"
+                }`}
+              >
+                <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Next Mastery Tier</span>
+                {cachedMasteryPreview &&
+                  cachedMasteryPreview.points_needed > 0 &&
+                  cachedMasteryPreview.can_reach_target && (
+                    <span className="mi2-mono rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] leading-none text-amber-200">
+                      {formatHours(cachedMasteryPreview.total_rush_hours)}
+                    </span>
+                  )}
+              </button>
+            </div>
+
             {onSelectSkillId && catalog.skills.length > 1 && (
               <select
                 aria-label="Select skill calculator"
@@ -426,7 +508,9 @@ export function SkillMethodsWidget({
         </div>
 
         {/* Live Current -> Target XP Bar (oldschool.tools / RuneHQ style) */}
-        {isAggregateCombat ? (
+        {activeSubTab === "methods" && (
+          <>
+            {isAggregateCombat ? (
           <div className="mt-3 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/75 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2">
@@ -622,9 +706,20 @@ export function SkillMethodsWidget({
             </div>
           </div>
         </div>
+          </>
+        )}
       </div>
 
-      {/* Methods Table */}
+      {activeSubTab === "mastery" ? (
+        <MasteryRushPanel
+          catalog={catalog}
+          profile={profile}
+          lockedSkillId={effectiveSkillId}
+          compact
+          onOpenTargetInCalculator={(target) => onSelectTarget(target)}
+        />
+      ) : (
+      /* Methods Table */
       <div className="mi2-table-wrapper max-h-[540px] overflow-y-auto">
         {filteredRows.length === 0 ? (
           <div className="p-6 text-center text-xs text-[var(--mi2-text-muted)]">
@@ -818,6 +913,7 @@ export function SkillMethodsWidget({
           </table>
         )}
       </div>
+      )}
     </div>
   );
 }

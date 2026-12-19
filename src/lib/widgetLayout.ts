@@ -1,5 +1,6 @@
 export type CalcWidgetId =
   | "methods"
+  | "mastery"
   | "chain"
   | "roi"
   | "afk"
@@ -37,6 +38,12 @@ export const ALL_CALC_WIDGETS: WidgetMeta[] = [
     label: "Skill Methods Table",
     defaultSpan: 7,
     description: "Every unlocked method for the selected skill with live XP, Actions, Time & GP/hr",
+  },
+  {
+    id: "mastery",
+    label: "Next Mastery Tier",
+    defaultSpan: 6,
+    description: "Fastest unlocked Mastery Guild tasks to reach the next Mastery tier for the active skill",
   },
   {
     id: "chain",
