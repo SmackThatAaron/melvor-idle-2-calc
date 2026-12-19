@@ -25,6 +25,10 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 
 import { GameIcon } from "../../components/GameIcon";
 import {
+  ThievingAdvisoryBadge,
+  ThievingMinSuccessFilterBar,
+} from "../../components/ThievingAdvisoryCard";
+import {
   formatAfkScheduleSummary,
   formatCompact,
   formatHours,
@@ -384,6 +388,7 @@ export function RankingsView({
   const [selectedSkillFilter, setSelectedSkillFilter] = useState<string>(
     initialSkillFilter ?? "",
   );
+  const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
   const [useBankStock, setUseBankStock] = useState<boolean>(true);
@@ -978,6 +983,15 @@ export function RankingsView({
         }
       }
 
+      if (
+        minThievingSuccess > 0 &&
+        row.skill_id === "MelvorBase:Thieving" &&
+        row.thieving_advisory &&
+        row.thieving_advisory.success_chance + 1e-6 < minThievingSuccess
+      ) {
+        return false;
+      }
+
       if (!q) return true;
       const skillLabel = (skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id)).toLowerCase();
       const areaId =
@@ -1018,6 +1032,7 @@ export function RankingsView({
     combatSubtypeFilter,
     combatAreaFilter,
     combatSkillIds,
+    minThievingSuccess,
     previewLocked,
     isSingleSkillXpSort,
     normalizedSkillId,
@@ -1448,6 +1463,15 @@ export function RankingsView({
               ))}
             </select>
           </div>
+
+          {(normalizedSkillId === "MelvorBase:Thieving" ||
+            rows.some((r) => r.skill_id === "MelvorBase:Thieving")) && (
+            <ThievingMinSuccessFilterBar
+              value={minThievingSuccess}
+              onChange={setMinThievingSuccess}
+              compact
+            />
+          )}
 
           {/* Text Search */}
           <div className="flex min-w-[210px] flex-1 items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 focus-within:border-amber-500/70">
@@ -2022,6 +2046,15 @@ export function RankingsView({
                                 <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
                                 AFK Stall
                               </span>
+                            )}
+                            {row.thieving_advisory && (
+                              <div
+                                className="w-full pt-1"
+                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => e.stopPropagation()}
+                              >
+                                <ThievingAdvisoryBadge advisory={row.thieving_advisory} />
+                              </div>
                             )}
                             {row.is_best_stop && (rowCraftUps.length > 0 || rowSteps.length > 1) && (
                               <span

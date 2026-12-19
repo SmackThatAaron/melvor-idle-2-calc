@@ -2,8 +2,13 @@ import { ArrowRight, Award, Lock, Search, Sparkles, Trophy } from "lucide-react"
 import { useEffect, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
+import {
+  ThievingAdvisoryBadge,
+  ThievingMinSuccessFilterBar,
+} from "../../components/ThievingAdvisoryCard";
 import { formatCompact, formatGp, formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
+import { getThievingAdvisories } from "../../lib/ipc";
 import {
   buildMasteryRushCacheKey,
   getCachedMasteryRush,
@@ -20,6 +25,7 @@ import {
   type ObjectiveMetric,
   type PlayerProfile,
   type Requirement,
+  type ThievingSafetyAdvisory,
 } from "../../lib/types";
 import {
   MasteryRushPanel,
@@ -117,6 +123,11 @@ export function SkillMethodsWidget({
   const [levelDraft, setLevelDraft] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<"methods" | "mastery">("methods");
   const [cachedMasteryPreview, setCachedMasteryPreview] = useState<MasteryRushReport | null>(null);
+  const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
+  const [showBelowThresholdThieving, setShowBelowThresholdThieving] = useState(false);
+  const [thievingAdvisories, setThievingAdvisories] = useState<
+    Record<string, ThievingSafetyAdvisory>
+  >({});
   const includeLockedRows = previewLocked && showLockedInTable;
 
   const effectiveSkillId = useMemo(() => {
@@ -383,15 +394,55 @@ export function SkillMethodsWidget({
   }, [allRows]);
 
   const activeCategory = categories.includes(categoryFilter) ? categoryFilter : "All";
+  const isThievingView = effectiveSkillId === "MelvorBase:Thieving";
+
+  useEffect(() => {
+    if (!isThievingView || !catalog) {
+      setThievingAdvisories({});
+      return;
+    }
+    let active = true;
+    void getThievingAdvisories(profile, minThievingSuccess)
+      .then((res) => {
+        if (active && res) setThievingAdvisories(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isThievingView, catalog, profile, minThievingSuccess]);
+
+  const thievingHiddenCount = useMemo(() => {
+    if (!isThievingView || minThievingSuccess <= 0) return 0;
+    let hidden = 0;
+    for (const row of allRows) {
+      if (activeCategory !== "All" && row.category !== activeCategory) continue;
+      const adv = thievingAdvisories[row.key];
+      if (adv && !adv.meets_threshold) hidden += 1;
+    }
+    return hidden;
+  }, [isThievingView, minThievingSuccess, allRows, activeCategory, thievingAdvisories]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim();
     return allRows.filter((row) => {
       if (activeCategory !== "All" && row.category !== activeCategory) return false;
       if (q && fuzzyScore(q, `${row.name} ${row.category}`) <= 0) return false;
+      if (isThievingView && minThievingSuccess > 0 && !showBelowThresholdThieving) {
+        const adv = thievingAdvisories[row.key];
+        if (adv && !adv.meets_threshold) return false;
+      }
       return true;
     });
-  }, [allRows, activeCategory, searchQuery]);
+  }, [
+    allRows,
+    activeCategory,
+    searchQuery,
+    isThievingView,
+    minThievingSuccess,
+    showBelowThresholdThieving,
+    thievingAdvisories,
+  ]);
 
   const selectedKey = selectedTarget ? chainTargetKey(selectedTarget) : null;
   const gpIconUrl = getGameUiIcon(catalog, "gp");
@@ -751,6 +802,29 @@ export function SkillMethodsWidget({
             </div>
           </div>
         </div>
+          {isThievingView && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--mi2-border)] pt-2">
+              <ThievingMinSuccessFilterBar
+                value={minThievingSuccess}
+                onChange={setMinThievingSuccess}
+                compact
+              />
+              {thievingHiddenCount > 0 && (
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-amber-200">
+                  <input
+                    type="checkbox"
+                    checked={showBelowThresholdThieving}
+                    onChange={(e) => setShowBelowThresholdThieving(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  <span>
+                    Show {thievingHiddenCount} below {Math.round(minThievingSuccess * 100)}% (with
+                    stealth tips)
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
           </>
         )}
       </div>
@@ -872,6 +946,15 @@ export function SkillMethodsWidget({
                               </span>
                             )}
                           </div>
+                          {isThievingView && thievingAdvisories[row.key] && (
+                            <div
+                              className="mt-1"
+                              onClick={(e) => e.stopPropagation()}
+                              onKeyDown={(e) => e.stopPropagation()}
+                            >
+                              <ThievingAdvisoryBadge advisory={thievingAdvisories[row.key]} />
+                            </div>
+                          )}
                           <div className="text-[10.5px] text-[var(--mi2-text-dim)]">
                             {row.category}
                             {row.ingredientCount > 0

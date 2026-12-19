@@ -99,6 +99,7 @@ export interface GlobalHeaderProps {
   updateState?: AppUpdateState;
   onCheckForUpdates?: () => void;
   onInstallUpdate?: () => void;
+  onOpenWhatsNew?: () => void;
 }
 
 const STANDALONE_TABS: Array<{
@@ -114,6 +115,7 @@ const STANDALONE_TABS: Array<{
     accessibleName: "Money Guide & Rankings",
     iconKey: "gp",
   },
+  { id: "quests", label: "Quests", accessibleName: "Quests & Progression Guide", iconKey: "quests" },
   { id: "profile", label: "Profile & Loadouts", accessibleName: "Profile & Loadouts", iconKey: "bank" },
   { id: "combat", label: "Combat Lab", accessibleName: "Combat Lab", iconKey: "combat" },
 ];
@@ -174,6 +176,7 @@ export function GlobalHeader({
   updateState,
   onCheckForUpdates,
   onInstallUpdate,
+  onOpenWhatsNew,
 }: GlobalHeaderProps) {
   const [internalSteamOpen, setInternalSteamOpen] = useState(false);
   const [steamPathInput, setSteamPathInput] = useState("");
@@ -708,33 +711,66 @@ export function GlobalHeader({
                     v{updateState.currentVersion} · {OTA_UPDATE_SERVER_LABEL}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={
-                    updateState.status === "checking" ||
-                    updateState.status === "downloading" ||
-                    updateState.status === "installing"
-                  }
-                  onClick={onCheckForUpdates}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${updateState.status === "checking" ? "animate-spin" : ""}`}
-                    aria-hidden="true"
-                  />
-                  <span>{updateState.status === "checking" ? "Checking…" : "Check"}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {onOpenWhatsNew && (
+                    <button
+                      type="button"
+                      onClick={onOpenWhatsNew}
+                      className="rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text-muted)] hover:border-[var(--mi2-gold-border)] hover:text-[var(--mi2-text)]"
+                    >
+                      Patch Notes
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      updateState.status === "checking" ||
+                      updateState.status === "downloading" ||
+                      updateState.status === "installing"
+                    }
+                    onClick={onCheckForUpdates}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${updateState.status === "checking" ? "animate-spin" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span>{updateState.status === "checking" ? "Checking…" : "Check"}</span>
+                  </button>
+                </div>
               </div>
 
               {updateState.status === "available" && onInstallUpdate && (
                 <div className="space-y-2 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] p-2.5">
                   <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#f5d388]">
-                    <span>Update v{updateState.version} ready</span>
+                    <span>
+                      Update v{updateState.version} ready
+                      {updateState.releaseNotes.length > 1
+                        ? ` (${updateState.releaseNotes.length} releases since v${updateState.currentVersion})`
+                        : ""}
+                    </span>
                   </div>
-                  {updateState.notes && (
-                    <p className="line-clamp-3 text-[10.5px] text-[var(--mi2-text-muted)]">
-                      {updateState.notes}
-                    </p>
+                  {updateState.releaseNotes.length > 0 ? (
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto pr-1 text-[10.5px] text-[var(--mi2-text-muted)]">
+                      {updateState.releaseNotes.map((rel) => (
+                        <div key={rel.version}>
+                          <div className="font-semibold text-slate-200">
+                            v{rel.version} — {rel.title}
+                          </div>
+                          {rel.highlights.map((h, i) => (
+                            <div key={i} className="pl-2 text-[10px] leading-snug">
+                              • {h}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    updateState.notes && (
+                      <p className="line-clamp-3 text-[10.5px] text-[var(--mi2-text-muted)]">
+                        {updateState.notes}
+                      </p>
+                    )
                   )}
                   <button
                     type="button"

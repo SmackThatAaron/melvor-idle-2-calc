@@ -2,6 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 
+import {
+  fetchRemoteChangelog,
+  getReleaseNotesSince,
+  type ReleaseNoteEntry,
+} from "./changelog";
 import { isTauriRuntime } from "./ipc";
 
 export const OTA_UPDATE_SERVER_LABEL = "melvor.ardynt.net";
@@ -16,6 +21,7 @@ export type AppUpdateState =
       version: string;
       notes: string | null;
       pubDate: string | null;
+      releaseNotes: ReleaseNoteEntry[];
     }
   | {
       status: "downloading";
@@ -63,12 +69,21 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
       };
     }
     pendingUpdateHandle = update;
+    const resolvedCurrent = update.currentVersion || currentVersion;
+    const remoteChangelog = await fetchRemoteChangelog();
+    const releaseNotes = getReleaseNotesSince(
+      resolvedCurrent,
+      update.version,
+      remoteChangelog,
+      update.body ?? null,
+    );
     return {
       status: "available",
-      currentVersion: update.currentVersion || currentVersion,
+      currentVersion: resolvedCurrent,
       version: update.version,
       notes: update.body ?? null,
       pubDate: update.date ?? null,
+      releaseNotes,
     };
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);

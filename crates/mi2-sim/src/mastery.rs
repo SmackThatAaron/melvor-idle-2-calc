@@ -31,6 +31,7 @@ use crate::stats::{
     ModifierContext, TICK_INTERVAL_MS, aggregate_stats, combine_group_a, combine_group_b,
     combine_group_c, ms_to_ticks, ticks_to_ms,
 };
+use crate::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 
 /// Request for [`plan_mastery_rush`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +48,9 @@ pub struct MasteryRushRequest {
     /// Include locked tasks in `all_tasks` (never selected into `recommended_steps`).
     #[serde(default)]
     pub include_locked: bool,
+    /// Optional minimum Thieving success chance filter (`0.0..=1.0`, e.g. `0.85` for 85%).
+    #[serde(default)]
+    pub min_thieving_success_chance: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -118,6 +122,9 @@ pub struct MasteryRushTaskRow {
     /// Estimated skill XP gained during this step's incremental duration.
     #[serde(default)]
     pub xp_gained_during_step: f64,
+    /// Thieving success %, food/Auto-Eat safety, stealth deficit & gear/potion/food advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thieving_advisory: Option<ThievingSafetyAdvisory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +194,7 @@ struct ActivityRate {
     astrology_events_per_hr: HashMap<String, f64>,
     agility_technique_xp_per_hr: HashMap<String, f64>,
     upstream_time_share: f64,
+    thieving_advisory: Option<ThievingSafetyAdvisory>,
 }
 
 fn short_id(id: &str) -> &str {
@@ -2058,6 +2066,7 @@ fn precompute_skill_activity_rates(
     profile: &PlayerProfile,
     skill_id: &str,
     use_bank_stock: bool,
+    min_thieving_success_chance: f64,
     cache: Option<&MicroBracketCache>,
     token: &SimJobToken,
 ) -> Result<Vec<ActivityRate>, SimError> {
@@ -2627,6 +2636,20 @@ fn precompute_skill_activity_rates(
                         .iter()
                         .map(|(k, &v)| (k.clone(), (v / h) * time_scale))
                         .collect();
+                    let thieving_advisory = match sa {
+                        SkillActionTarget::Thieving { recipe_id } => {
+                            catalog.thieving_recipes.get(recipe_id).map(|r| {
+                                evaluate_thieving_advisory(
+                                    catalog,
+                                    profile,
+                                    &loadout,
+                                    r,
+                                    min_thieving_success_chance,
+                                )
+                            })
+                        }
+                        _ => None,
+                    };
 
                     Ok(Some(ActivityRate {
                         target: spec.target.clone(),
@@ -2663,6 +2686,7 @@ fn precompute_skill_activity_rates(
                         astrology_events_per_hr,
                         agility_technique_xp_per_hr,
                         upstream_time_share: upstream_share,
+                        thieving_advisory,
                     }))
                 }
                 ChainTarget::Passive(pt) => {
@@ -2734,6 +2758,7 @@ fn precompute_skill_activity_rates(
                         astrology_events_per_hr: HashMap::new(),
                         agility_technique_xp_per_hr: HashMap::new(),
                         upstream_time_share: 0.0,
+                        thieving_advisory: None,
                     }))
                 }
                 ChainTarget::Combat(ct) => {
@@ -2848,6 +2873,7 @@ fn precompute_skill_activity_rates(
                                 astrology_events_per_hr: HashMap::new(),
                                 agility_technique_xp_per_hr: HashMap::new(),
                                 upstream_time_share: 0.0,
+                                thieving_advisory: None,
                             }))
                         }
                         CombatTarget::SlayerMaster(_) => {
@@ -2899,6 +2925,7 @@ fn precompute_skill_activity_rates(
                                 astrology_events_per_hr: HashMap::new(),
                                 agility_technique_xp_per_hr: HashMap::new(),
                                 upstream_time_share: 0.0,
+                                thieving_advisory: None,
                             }))
                         }
                         _ => Ok(None),
@@ -3050,7 +3077,7 @@ fn match_task_to_best_activity<'a>(
         };
 
         let use_output_qty = goal_bool(goal, "UseOutputQuantity");
-        let scored: Vec<(&ActivityRate, f64)> = rates
+        let scored_all: Vec<(&ActivityRate, f64)> = rates
             .iter()
             .filter(|a| matches_filters(a))
             .filter_map(|a| {
@@ -3169,9 +3196,41 @@ fn match_task_to_best_activity<'a>(
             })
             .collect();
 
-        if let Some((best, rate)) = pick_fastest(scored) {
+        let scored_ok: Vec<(&ActivityRate, f64)> = scored_all
+            .iter()
+            .copied()
+            .filter(|(a, _)| {
+                a.thieving_advisory
+                    .as_ref()
+                    .is_none_or(|adv| adv.meets_threshold)
+            })
+            .collect();
+
+        if let Some((best, rate)) = pick_fastest(scored_ok) {
             let detail = format!("{} ({:.0}/hr)", format_activity_label(best), rate);
             return (rate, Some(best), MasteryTaskStatus::Ready, None, detail);
+        }
+
+        // If an unlocked Thieving activity matches this task but falls below the user's
+        // `min_thieving_success_chance` threshold, return it with its full stealth advisory!
+        if let Some((best_below, _)) = pick_fastest(scored_all)
+            && let Some(adv) = best_below.thieving_advisory.as_ref()
+            && !adv.meets_threshold
+        {
+            let reason = format!(
+                "{} is {:.0}% success (< {:.0}% min) — need +{} Stealth (equip gear/potions/food or level Thieving)",
+                best_below.display_name,
+                adv.success_chance * 100.0,
+                adv.min_success_threshold * 100.0,
+                adv.stealth_needed_for_threshold
+            );
+            return (
+                0.0,
+                Some(best_below),
+                MasteryTaskStatus::Locked,
+                Some(reason.clone()),
+                reason,
+            );
         }
 
         // Not matched by any unlocked activity: classify as Locked vs ManualOrRng
@@ -3228,7 +3287,7 @@ fn match_task_to_best_activity<'a>(
         match ctype {
             "MelvorBase:ItemStatistic" => {
                 if let Some(iid) = d_str("Item") {
-                    let scored: Vec<(&ActivityRate, f64)> = rates
+                    let scored_all: Vec<(&ActivityRate, f64)> = rates
                         .iter()
                         .filter(|a| a.is_safe_combat)
                         .filter_map(|a| {
@@ -3239,7 +3298,16 @@ fn match_task_to_best_activity<'a>(
                                 .map(|r| (a, r))
                         })
                         .collect();
-                    if let Some((best, rate)) = pick_fastest(scored) {
+                    let scored_ok: Vec<(&ActivityRate, f64)> = scored_all
+                        .iter()
+                        .copied()
+                        .filter(|(a, _)| {
+                            a.thieving_advisory
+                                .as_ref()
+                                .is_none_or(|adv| adv.meets_threshold)
+                        })
+                        .collect();
+                    if let Some((best, rate)) = pick_fastest(scored_ok) {
                         let detail = format!(
                             "{} ({} {}/hr)",
                             format_activity_label(best),
@@ -3247,6 +3315,26 @@ fn match_task_to_best_activity<'a>(
                             item_name(catalog, iid)
                         );
                         return (rate, Some(best), MasteryTaskStatus::Ready, None, detail);
+                    }
+                    if let Some((best_below, _)) = pick_fastest(scored_all)
+                        && let Some(adv) = best_below.thieving_advisory.as_ref()
+                        && !adv.meets_threshold
+                    {
+                        let reason = format!(
+                            "{} drops {} at {:.0}% success (< {:.0}% min) — need +{} Stealth",
+                            best_below.display_name,
+                            item_name(catalog, iid),
+                            adv.success_chance * 100.0,
+                            adv.min_success_threshold * 100.0,
+                            adv.stealth_needed_for_threshold
+                        );
+                        return (
+                            0.0,
+                            Some(best_below),
+                            MasteryTaskStatus::Locked,
+                            Some(reason.clone()),
+                            reason,
+                        );
                     }
                     let reason = format!(
                         "No currently unlocked {} source drops {}",
@@ -3727,11 +3815,16 @@ pub fn plan_mastery_rush(
         .map_or(0, |tr| (tr.required_points - earned_points).max(0));
 
     // 2. Precompute real 1:1 activity rates for all unlocked activities in this skill
+    let min_thieving_success = req
+        .min_thieving_success_chance
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
     let rates = precompute_skill_activity_rates(
         catalog,
         &req.profile,
         skill_id,
         req.use_bank_stock,
+        min_thieving_success,
         cache,
         token,
     )?;
@@ -3887,6 +3980,7 @@ pub fn plan_mastery_rush(
                 unlocked_at_level: None,
                 level_after_step: None,
                 xp_gained_during_step: 0.0,
+                thieving_advisory: best_act.and_then(|a| a.thieving_advisory.clone()),
             });
         }
         (out_rows, out_xp)
@@ -4116,6 +4210,7 @@ pub fn plan_mastery_rush(
                                 unlocked_at_level: Some(working_level),
                                 level_after_step: Some(working_level),
                                 xp_gained_during_step: 0.0,
+                                thieving_advisory: None,
                             });
                         }
                     }
@@ -4289,15 +4384,33 @@ pub fn plan_mastery_rush(
                     // Check immediately so we don't spend hours on slower tasks when a brand-new
                     // Novice/Easy spot just became unlocked!
                     if working_level > prev_step_lvl {
+                        let prev_eligible_count = working_rates
+                            .iter()
+                            .filter(|a| {
+                                a.thieving_advisory
+                                    .as_ref()
+                                    .is_none_or(|adv| adv.meets_threshold)
+                            })
+                            .count();
                         let next_rates = precompute_skill_activity_rates(
                             catalog,
                             &working_profile,
                             skill_id,
                             req.use_bank_stock,
+                            min_thieving_success,
                             cache,
                             token,
                         )?;
-                        let unlocked_new_activity = next_rates.len() > working_activity_count;
+                        let next_eligible_count = next_rates
+                            .iter()
+                            .filter(|a| {
+                                a.thieving_advisory
+                                    .as_ref()
+                                    .is_none_or(|adv| adv.meets_threshold)
+                            })
+                            .count();
+                        let unlocked_new_activity = next_rates.len() > working_activity_count
+                            || next_eligible_count > prev_eligible_count;
                         let unlocked_level_task = tasks.iter().any(|t| {
                             !completed_in_plan.contains(&t.id)
                                 && !goal_prog.get(t.id.as_str()).is_some_and(|&(_, _, c)| c)
@@ -4338,7 +4451,13 @@ pub fn plan_mastery_rush(
                     find_next_skill_unlock_level(catalog, skill_id, working_level);
                 let best_xp_act = working_rates
                     .iter()
-                    .filter(|a| a.xp_per_hr > 1e-6 && a.is_safe_combat)
+                    .filter(|a| {
+                        a.xp_per_hr > 1e-6
+                            && a.is_safe_combat
+                            && a.thieving_advisory
+                                .as_ref()
+                                .is_none_or(|adv| adv.meets_threshold)
+                    })
                     .max_by(|a, b| a.xp_per_hr.total_cmp(&b.xp_per_hr));
                 if let (Some(target_lvl), Some(xp_act)) = (next_unlock_lvl, best_xp_act)
                     && skill_id != "MelvorBase:Combat"
@@ -4389,12 +4508,14 @@ pub fn plan_mastery_rush(
                             unlocked_at_level: None,
                             level_after_step: Some(target_lvl),
                             xp_gained_during_step: xp_needed,
+                            thieving_advisory: xp_act.thieving_advisory.clone(),
                         });
                         working_rates = precompute_skill_activity_rates(
                             catalog,
                             &working_profile,
                             skill_id,
                             req.use_bank_stock,
+                            min_thieving_success,
                             cache,
                             token,
                         )?;

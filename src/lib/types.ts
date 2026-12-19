@@ -888,6 +888,7 @@ export interface SkillRankingRow {
   best_stop_label?: string | null;
   best_stop_delta_gp_per_hr?: number | null;
   best_stop_target?: ChainTarget | null;
+  thieving_advisory?: ThievingSafetyAdvisory | null;
   rank_score: number;
 }
 
@@ -1196,12 +1197,54 @@ export interface MasteryTaskProgress {
   trigger_met: boolean;
 }
 
+export interface ThievingStealthSuggestion {
+  kind: "Gear" | "Potion" | "Food" | "Distraction" | "Shop" | "Level" | string;
+  id: string;
+  display_name: string;
+  icon?: string | null;
+  flat_stealth: number;
+  percent_stealth: number;
+  damage_avoidance: number;
+  stun_avoidance: number;
+  estimated_stealth_gain: number;
+  owned: boolean;
+  bank_quantity: number;
+  currently_equipped: boolean;
+  status_label: string;
+}
+
+export interface ThievingSafetyAdvisory {
+  recipe_id: string;
+  stealth: number;
+  perception: number;
+  success_chance: number;
+  min_success_threshold: number;
+  meets_threshold: boolean;
+  stealth_needed_for_threshold: number;
+  stealth_needed_for_100: number;
+  levels_needed_for_threshold: number;
+  levels_needed_for_100: number;
+  max_damage: number;
+  damage_avoidance_chance: number;
+  stun_avoidance_chance: number;
+  max_hitpoints: number;
+  auto_eat_threshold_hp: number;
+  needs_food: boolean;
+  lethal_oneshot_warning: boolean;
+  food_equipped_name?: string | null;
+  estimated_food_per_hr: number;
+  damage_per_hr: number;
+  summary_badge: string;
+  suggestions: ThievingStealthSuggestion[];
+}
+
 export interface MasteryRushRequest {
   profile: PlayerProfile;
   skill_id: string;
   target_rank_id?: string | null;
   use_bank_stock?: boolean;
   include_locked?: boolean;
+  min_thieving_success_chance?: number | null;
 }
 
 export type MasteryTaskStatus = "Ready" | "Locked" | "ManualOrRng";
@@ -1245,6 +1288,124 @@ export interface MasteryRushTaskRow {
   unlocked_at_level?: number | null;
   level_after_step?: number | null;
   xp_gained_during_step?: number;
+  thieving_advisory?: ThievingSafetyAdvisory | null;
+}
+
+export type QuestStatus = "Completed" | "InProgress" | "Available" | "Locked";
+
+export interface QuestProgressionRequest {
+  profile: PlayerProfile;
+  use_bank_stock?: boolean;
+  min_thieving_success_chance?: number | null;
+}
+
+export interface QuestRewardItem {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  quantity: number;
+}
+
+export interface QuestRewardCurrency {
+  currency_id: string;
+  display_name: string;
+  quantity: number;
+}
+
+export interface QuestSkillRequirement {
+  skill_id: string;
+  skill_name: string;
+  current_level: number;
+  required_level: number;
+  is_required: boolean;
+  is_met: boolean;
+  xp_needed: number;
+  best_method_name?: string | null;
+  best_method_icon?: string | null;
+  best_method_xp_per_hr: number;
+  estimated_hours: number;
+  best_method_target?: ChainTarget | null;
+}
+
+export interface QuestCombatAdvisory {
+  enemy_id: string;
+  enemy_name: string;
+  enemy_icon: string;
+  area_id?: string | null;
+  area_name?: string | null;
+  enemy_combat_level: number;
+  enemy_style: string;
+  required_player_style?: string | null;
+  recommended_player_style: string;
+  safe_in_current_gear: boolean;
+  lethal_oneshot_warning: boolean;
+  enemy_max_hit: number;
+  auto_eat_threshold_hp: number;
+  estimated_kill_time_s: number;
+  kills_required: number;
+  estimated_total_hours: number;
+  gear_tips: string[];
+  combat_target?: CombatTarget | null;
+}
+
+export interface QuestObjectivePlan {
+  kind: string;
+  title: string;
+  detail: string;
+  icon?: string | null;
+  target_quantity: number;
+  owned_in_bank: number;
+  remaining_quantity: number;
+  is_satisfied: boolean;
+  estimated_hours: number;
+  calculator_target?: ChainTarget | null;
+  combat_advisory?: QuestCombatAdvisory | null;
+  thieving_advisory?: ThievingSafetyAdvisory | null;
+}
+
+export interface QuestStepPlan {
+  step_index: number;
+  step_id: string;
+  description: string;
+  completed: boolean;
+  is_current: boolean;
+  estimated_hours: number;
+  objectives: QuestObjectivePlan[];
+}
+
+export interface QuestPlanSummary {
+  quest_id: string;
+  display_name: string;
+  category_id: string;
+  category_name: string;
+  description: string;
+  status: QuestStatus;
+  current_step_index: number;
+  total_steps: number;
+  prerequisite_quests: string[];
+  unmet_prerequisites: string[];
+  skill_requirements: QuestSkillRequirement[];
+  custom_requirements: string[];
+  combat_advisories: QuestCombatAdvisory[];
+  thieving_advisories: ThievingSafetyAdvisory[];
+  steps: QuestStepPlan[];
+  reward_items: QuestRewardItem[];
+  reward_currencies: QuestRewardCurrency[];
+  custom_rewards?: string | null;
+  skill_prep_hours: number;
+  execution_hours: number;
+  total_estimated_hours: number;
+  ready_to_start: boolean;
+  fast_path_tips: string[];
+}
+
+export interface QuestProgressionReport {
+  total_quests: number;
+  completed_quests: number;
+  in_progress_quests: number;
+  available_quests: number;
+  next_recommended_quest_id?: string | null;
+  quests: QuestPlanSummary[];
 }
 
 export interface MasteryRushReport {
@@ -1746,7 +1907,7 @@ export interface CatalogIndexDto {
 
 // ==================== Shared Frontend Shell Contracts (Tasks 10–12) ====================
 
-export type WorkspaceTab = "calculator" | "rankings" | "profile" | "combat";
+export type WorkspaceTab = "calculator" | "rankings" | "quests" | "profile" | "combat";
 
 export type TrialDepth = 2000 | 10000;
 

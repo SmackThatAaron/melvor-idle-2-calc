@@ -1,17 +1,21 @@
 import {
   onPrewarmProgress,
   prewarmMasteryRush,
+  prewarmQuestProgression,
   prewarmSkillRankings,
   prewarmUpgradeRoi,
 } from "./ipc";
 import {
   buildMasteryRushCacheKey,
+  buildQuestProgressionCacheKey,
   buildRankingsCacheKey,
   buildRoiCacheKey,
   getCachedMasteryRush,
+  getCachedQuestProgression,
   getCachedRankings,
   getCachedUpgradeRoi,
   setCachedMasteryRush,
+  setCachedQuestProgression,
   setCachedRankings,
   setCachedUpgradeRoi,
 } from "./simCache";
@@ -409,6 +413,28 @@ export async function prewarmProfileCache(opts: {
         }
         completedSteps += 1;
         completedWeight += MASTERY_STEP_WEIGHT;
+      }
+    }
+
+    // Step 7: Prewarm Quest Progression Planner (fast ~30ms pass)
+    if (!isCancelled()) {
+      const questCacheKey = buildQuestProgressionCacheKey(profile, catalog, true, 0.85);
+      if (forceRefresh || getCachedQuestProgression(questCacheKey) === null) {
+        try {
+          const qRep = await prewarmQuestProgression({
+            profile,
+            use_bank_stock: true,
+            min_thieving_success_chance: 0.85,
+          });
+          if (!isCancelled() && qRep && Array.isArray(qRep.quests)) {
+            setCachedQuestProgression(questCacheKey, profile.id, qRep);
+            populated += 1;
+          }
+        } catch {
+          // Non-fatal prewarm error
+        }
+      } else {
+        skippedCached += 1;
       }
     }
   } finally {

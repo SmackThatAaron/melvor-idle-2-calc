@@ -20,6 +20,8 @@ import type {
   PlayerProfile,
   PrewarmProgressPayload,
   ProfileSummary,
+  QuestProgressionReport,
+  QuestProgressionRequest,
   RankingRequest,
   RankingsBatchPayload,
   RankingsCompletePayload,
@@ -32,6 +34,7 @@ import type {
   SkillRankingRow,
   SteamInstallDto,
   SyncStatusDto,
+  ThievingSafetyAdvisory,
   UpgradeRoiReport,
   UpgradeRoiRequest,
 } from "./types";
@@ -284,4 +287,26 @@ export function setWebviewZoom(scale: number): Promise<number> {
 
 export function planMasteryRush(req: MasteryRushRequest): Promise<MasteryRushReport> {
   return invoke<MasteryRushReport>("plan_mastery_rush", { req });
+}
+
+export function planQuestProgression(
+  req: QuestProgressionRequest,
+): Promise<QuestProgressionReport> {
+  return invoke<QuestProgressionReport>("plan_quest_progression", { req });
+}
+
+export function prewarmQuestProgression(
+  req: QuestProgressionRequest,
+): Promise<QuestProgressionReport> {
+  return invoke<QuestProgressionReport>("prewarm_quest_progression", { req });
+}
+
+export function getThievingAdvisories(
+  profile: PlayerProfile,
+  minSuccessChance?: number | null,
+): Promise<Record<string, ThievingSafetyAdvisory>> {
+  return invoke<Record<string, ThievingSafetyAdvisory>>("get_thieving_advisories", {
+    profile,
+    min_success_chance: minSuccessChance ?? 0,
+  });
 }

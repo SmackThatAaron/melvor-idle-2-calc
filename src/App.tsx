@@ -4,11 +4,22 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AfkScheduleModal } from "./components/AfkScheduleModal";
 import { AppSidebar } from "./components/AppSidebar";
 import { GlobalHeader } from "./components/GlobalHeader";
+import { WhatsNewModal } from "./components/WhatsNewModal";
 import { CalculatorView } from "./features/calculator/CalculatorView";
 import { CombatLabView } from "./features/combat/CombatLabView";
 import { ProfileView } from "./features/profile/ProfileView";
 import { SaveImportModal } from "./features/profile/SaveImportModal";
+import { QuestsView } from "./features/quests/QuestsView";
 import { RankingsView } from "./features/rankings/RankingsView";
+import {
+  compareSemver,
+  fetchRemoteChangelog,
+  getLastSeenAppVersion,
+  getReleaseNotesSince,
+  markAppVersionSeen,
+  mergeReleaseNotes,
+  type ReleaseNoteEntry,
+} from "./lib/changelog";
 import {
   slugifyProfileId,
   validateProfileIdClient,
@@ -79,6 +90,7 @@ import {
 const TAB_TITLES: Record<WorkspaceTab, string> = {
   calculator: "Skill & Supply-Chain Calculator | Melvor Idle 2 Calculator",
   rankings: "Money Making Guide & Rankings | Melvor Idle 2 Calculator",
+  quests: "Questing & Fast Progression Guide | Melvor Idle 2 Calculator",
   profile: "Profile & Loadouts | Melvor Idle 2 Calculator",
   combat: "Combat & Auto-Eat Lab | Melvor Idle 2 Calculator",
 };
@@ -118,6 +130,12 @@ export function App() {
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
   const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
+  const [whatsNewModal, setWhatsNewModal] = useState<{
+    open: boolean;
+    fromVersion: string | null;
+    toVersion: string;
+    entries: ReleaseNoteEntry[];
+  }>({ open: false, fromVersion: null, toVersion: "0.1.9", entries: [] });
   const [prewarmTriggerTick, setPrewarmTriggerTick] = useState(0);
   const [initialProfileReady, setInitialProfileReady] = useState(false);
 
@@ -1020,12 +1038,29 @@ export function App() {
     }
   }, []);
 
-  // Load installed app version & silently check .34 OTA update server on startup (Tauri desktop only)
+  // Load installed app version, show cumulative patch notes if updated since last run,
+  // & silently check .34 OTA update server on startup (Tauri desktop only)
   useEffect(() => {
     let active = true;
-    void getInstalledAppVersion().then((v) => {
-      if (active) {
-        setUpdateState((prev) => ({ ...prev, currentVersion: v }));
+    void getInstalledAppVersion().then(async (v) => {
+      if (!active) return;
+      setUpdateState((prev) => ({ ...prev, currentVersion: v }));
+      const lastSeen = getLastSeenAppVersion();
+      if (!lastSeen) {
+        markAppVersionSeen(v);
+      } else if (compareSemver(v, lastSeen) > 0) {
+        const remote = await fetchRemoteChangelog();
+        if (!active) return;
+        const entries = getReleaseNotesSince(lastSeen, v, remote);
+        if (entries.length > 0) {
+          setWhatsNewModal({
+            open: true,
+            fromVersion: lastSeen,
+            toVersion: v,
+            entries,
+          });
+        }
+        markAppVersionSeen(v);
       }
     });
     if (
@@ -1158,6 +1193,15 @@ export function App() {
           updateState={updateState}
           onCheckForUpdates={() => void handleCheckForUpdates()}
           onInstallUpdate={() => void handleInstallUpdate()}
+          onOpenWhatsNew={() => {
+            const v = updateState.currentVersion || "0.1.9";
+            setWhatsNewModal({
+              open: true,
+              fromVersion: null,
+              toVersion: v,
+              entries: mergeReleaseNotes(null),
+            });
+          }}
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
           profiles={profiles}
@@ -1334,6 +1378,24 @@ export function App() {
                     simProgress?.channel === "rankings" ? simProgress.jobId : 0,
                   ) + 1;
                 setSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
+              }}
+            />
+          </div>
+        )}
+
+        {activeTab === "quests" && (
+          <div
+            role="tabpanel"
+            id="workspace-panel-quests"
+            aria-labelledby="workspace-tab-quests"
+          >
+            <QuestsView
+              catalog={catalog}
+              profile={activeProfile}
+              onOpenTargetInCalculator={(target) => handleNavigateCalculator(target)}
+              onOpenCombatTarget={(ct) => {
+                setSelectedCombatTarget(ct);
+                setActiveTab("combat");
               }}
             />
           </div>
@@ -1522,6 +1584,14 @@ export function App() {
           </div>
         </form>
       </dialog>
+
+      <WhatsNewModal
+        open={whatsNewModal.open}
+        fromVersion={whatsNewModal.fromVersion}
+        toVersion={whatsNewModal.toVersion}
+        entries={whatsNewModal.entries}
+        onClose={() => setWhatsNewModal((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }

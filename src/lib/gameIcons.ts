@@ -2,6 +2,7 @@ import type { CatalogIndexDto, SourceKind } from "./types";
 
 export type GameUiIconKey =
   | "mastery"
+  | "quests"
   | "bank"
   | "completion"
   | "gp"
@@ -24,6 +25,11 @@ export type GameUiIconKey =
 
 const UI_ICON_PATHS: Record<GameUiIconKey, string[]> = {
   mastery: ["res://Assets/Icons/Mastery_Icon.png", "res://Assets/Icons/Mastery_Icon_48.png"],
+  quests: [
+    "res://Assets/Icons/Quests.png",
+    "res://Assets/Icons/Quest.png",
+    "res://Assets/Icons/CompletionLog.png",
+  ],
   bank: ["res://Assets/Icons/Bank.png", "res://Assets/Icons/Bank_64.png"],
   completion: ["res://Assets/Icons/CompletionLog.png", "res://Assets/Icons/Completion_64.png"],
   gp: ["res://Assets/Currencies/GoldPieces.svg"],

@@ -73,6 +73,12 @@ const WORKSPACE_NAV: Array<{
     iconKey: "gp",
   },
   {
+    id: "quests",
+    label: "Quests",
+    accessibleName: "Quests & Progression Guide",
+    iconKey: "quests",
+  },
+  {
     id: "combat",
     label: "Combat Lab",
     accessibleName: "Combat Lab",

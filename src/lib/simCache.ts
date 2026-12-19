@@ -5,19 +5,21 @@ import type {
   MasteryRushReport,
   MasteryRushRequest,
   PlayerProfile,
+  QuestProgressionReport,
   RankingRequest,
   SkillRankingRow,
   UpgradeRoiReport,
   UpgradeRoiRequest,
 } from "./types";
 
-const CACHE_VERSION = 8;
+const CACHE_VERSION = 9;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 
 const MAX_RANKINGS_ENTRIES = 20;
 const MAX_CHAIN_ENTRIES = 60;
 const MAX_ROI_ENTRIES = 40;
 const MAX_MASTERY_ENTRIES = 80;
+const MAX_QUESTS_ENTRIES = 12;
 
 export interface CachedEntry<T> {
   key: string;
@@ -26,13 +28,14 @@ export interface CachedEntry<T> {
   value: T;
 }
 
-type CacheBucketName = "rankings" | "chain" | "roi" | "mastery";
+type CacheBucketName = "rankings" | "chain" | "roi" | "mastery" | "quests";
 
 const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> = {
   rankings: new Map(),
   chain: new Map(),
   roi: new Map(),
   mastery: new Map(),
+  quests: new Map(),
 };
 
 const hydratedBuckets = new Set<CacheBucketName>();
@@ -231,9 +234,29 @@ export function buildMasteryRushCacheKey(
       target_rank_id: req.target_rank_id ?? null,
       use_bank_stock: req.use_bank_stock !== false,
       include_locked: req.include_locked !== false,
+      min_thieving_success_chance:
+        req.skill_id === "MelvorBase:Thieving"
+          ? Math.round((req.min_thieving_success_chance ?? 0) * 1000)
+          : 0,
     }),
   );
   return `mr:${pf}:${reqSig}`;
+}
+
+export function buildQuestProgressionCacheKey(
+  profile: PlayerProfile,
+  catalog: CatalogIndexDto | null,
+  useBankStock = true,
+  minThievingSuccessChance = 0.85,
+): string {
+  const pf = buildProfileCatalogFingerprint(profile, catalog);
+  const reqSig = fastHash(
+    stableStringify({
+      use_bank_stock: useBankStock,
+      min_thieving_success_chance: Math.round(minThievingSuccessChance * 1000),
+    }),
+  );
+  return `qp:${pf}:${reqSig}`;
 }
 
 function hydrateBucket(bucket: CacheBucketName) {
@@ -362,6 +385,20 @@ export function setCachedMasteryRush(
   return setInBucket("mastery", key, profileId, report, MAX_MASTERY_ENTRIES);
 }
 
+export function getCachedQuestProgression(
+  key: string,
+): CachedEntry<QuestProgressionReport> | null {
+  return getFromBucket<QuestProgressionReport>("quests", key);
+}
+
+export function setCachedQuestProgression(
+  key: string,
+  profileId: string,
+  report: QuestProgressionReport,
+): CachedEntry<QuestProgressionReport> {
+  return setInBucket("quests", key, profileId, report, MAX_QUESTS_ENTRIES);
+}
+
 /** Removes all cached results associated with `profileId` (e.g. upon re-importing a save). */
 export function invalidateSimCacheForProfile(profileId: string): void {
   const buckets: Array<[CacheBucketName, number]> = [
@@ -369,6 +406,7 @@ export function invalidateSimCacheForProfile(profileId: string): void {
     ["chain", MAX_CHAIN_ENTRIES],
     ["roi", MAX_ROI_ENTRIES],
     ["mastery", MAX_MASTERY_ENTRIES],
+    ["quests", MAX_QUESTS_ENTRIES],
   ];
   for (const [bucket, maxEntries] of buckets) {
     hydrateBucket(bucket);
@@ -389,7 +427,7 @@ export function invalidateSimCacheForProfile(profileId: string): void {
 /** Clears every cached simulation result across memory and localStorage. */
 export function clearSimCache(): void {
   const storage = getStorage();
-  for (const bucket of ["rankings", "chain", "roi", "mastery"] as CacheBucketName[]) {
+  for (const bucket of ["rankings", "chain", "roi", "mastery", "quests"] as CacheBucketName[]) {
     memoryBuckets[bucket].clear();
     hydratedBuckets.delete(bucket);
     try {

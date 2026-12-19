@@ -532,8 +532,44 @@ if [[ -n "$WIN_ARTIFACT" ]]; then
 fi
 scp -q "${UPLOAD_FILES[@]}" "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/releases/v${VERSION}/"
 
+# 3b. Generate cumulative changelog.json from src/lib/changelog.ts so OTA clients see all patch notes since their last installed version
+python3 - "$REPO_ROOT/src/lib/changelog.ts" "$TMP_DIR/changelog.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" <<'PY'
+import json, pathlib, re, sys
+ts_path, out_path, version, notes, pub_date = sys.argv[1:]
+src = pathlib.Path(ts_path).read_text(encoding="utf-8")
+m = re.search(r"BUILTIN_RELEASE_NOTES\s*:\s*ReleaseNoteEntry\[\]\s*=\s*(\[[\s\S]*?\n\]);", src)
+releases = []
+if m:
+    block = m.group(1)
+    # Extract entries cleanly via regex matching version/date/title/highlights
+    for em in re.finditer(r"\{([\s\S]*?)\n\s*\}", block):
+        body = em.group(1)
+        vm = re.search(r'version:\s*"([^"]+)"', body)
+        dm = re.search(r'date:\s*"([^"]*)"', body)
+        tm = re.search(r'title:\s*"([^"]*)"', body)
+        hm = re.search(r'highlights:\s*\[([\s\S]*?)\]', body)
+        if not vm:
+            continue
+        highlights = re.findall(r'"((?:[^"\\]|\\.)*)"', hm.group(1)) if hm else []
+        releases.append({
+            "version": vm.group(1),
+            "date": dm.group(1) if dm else "",
+            "title": tm.group(1) if tm else f"v{vm.group(1)}",
+            "highlights": [h.replace('\\"', '"') for h in highlights],
+        })
+if not any(r["version"] == version for r in releases):
+    releases.insert(0, {
+        "version": version,
+        "date": pub_date[:10],
+        "title": f"Release v{version}",
+        "highlights": [notes] if notes else [],
+    })
+pathlib.Path(out_path).write_text(json.dumps({"latest": version, "releases": releases}, indent=2) + "\n")
+PY
+
 ROOT_FILES=(
   "$TMP_DIR/latest.json"
+  "$TMP_DIR/changelog.json"
   "$TMP_DIR/index.html"
   "$TMP_DIR/download-linux.conf"
 )
@@ -546,6 +582,7 @@ ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "
   chmod 644 '${OTA_REMOTE_DIR}/assets/icon.png' \
             '${OTA_REMOTE_DIR}/index.html' \
             '${OTA_REMOTE_DIR}/latest.json' \
+            '${OTA_REMOTE_DIR}/changelog.json' \
             '${OTA_REMOTE_DIR}/download-linux.conf' \
             '${OTA_REMOTE_DIR}/releases/v${VERSION}/'*
   if [[ -f '${OTA_REMOTE_DIR}/download-windows.conf' ]]; then

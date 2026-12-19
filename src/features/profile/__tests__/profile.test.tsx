@@ -2929,7 +2929,9 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     let latestProfile = initialProfile;
     function Harness() {
       const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
-      const [tab, setTab] = useState<"calculator" | "rankings" | "profile" | "combat">("profile");
+      const [tab, setTab] = useState<
+        "calculator" | "rankings" | "quests" | "profile" | "combat"
+      >("profile");
       return (
         <StrictMode>
           <GlobalHeader

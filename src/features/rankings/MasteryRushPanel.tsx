@@ -13,6 +13,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
+import {
+  ThievingAdvisoryBadge,
+  ThievingMinSuccessFilterBar,
+} from "../../components/ThievingAdvisoryCard";
 import { formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
 import { planMasteryRush } from "../../lib/ipc";
@@ -166,6 +170,7 @@ export function MasteryRushPanel({
   const effectiveSkillId = resolvedLockedSkillId ?? selectedSkillId;
   const [targetRankId, setTargetRankId] = useState<string>("");
   const [includeLocked, setIncludeLocked] = useState(false);
+  const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
 
@@ -214,8 +219,12 @@ export function MasteryRushPanel({
       target_rank_id: targetRankId || null,
       use_bank_stock: useBankStock,
       include_locked: true,
+      min_thieving_success_chance:
+        effectiveSkillId === "MelvorBase:Thieving" && minThievingSuccess > 0
+          ? minThievingSuccess
+          : null,
     };
-  }, [profile, effectiveSkillId, targetRankId, useBankStock]);
+  }, [profile, effectiveSkillId, targetRankId, useBankStock, minThievingSuccess]);
 
   const currentCacheKey = useMemo(() => {
     if (!catalog || !currentRequest) return null;
@@ -516,6 +525,14 @@ export function MasteryRushPanel({
             />
             <span>Show locked tasks</span>
           </label>
+
+          {effectiveSkillId === "MelvorBase:Thieving" && (
+            <ThievingMinSuccessFilterBar
+              value={minThievingSuccess}
+              onChange={setMinThievingSuccess}
+              compact
+            />
+          )}
         </div>
 
         {report && !report.has_saved_task_progress && (
@@ -750,6 +767,11 @@ export function MasteryRushPanel({
                                 {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
                               </span>
                             </div>
+                            {step.thieving_advisory && (
+                              <div className="mt-1.5">
+                                <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -1010,27 +1032,32 @@ export function MasteryRushPanel({
                         </div>
                       </td>
                       <td className="px-3 py-2 text-[11px] text-[var(--mi2-text-muted)]">
-                        {row.status === "Ready" ? (
-                          <div className="flex items-center gap-1.5">
-                            {row.best_activity_icon && (
-                              <GameIcon
-                                iconUrl={row.best_activity_icon}
-                                label={row.best_activity_name ?? ""}
-                                size={16}
-                                decorative
-                                className="mi2-sprite"
-                              />
-                            )}
-                            <span>{row.detail}</span>
-                          </div>
-                        ) : row.status === "Locked" ? (
-                          <span className="inline-flex items-center gap-1 text-rose-300">
-                            <Lock className="h-3 w-3" aria-hidden="true" />
-                            {row.lock_reason ?? "Locked"}
-                          </span>
-                        ) : (
-                          <span className="text-[var(--mi2-text-dim)]">{row.detail}</span>
-                        )}
+                        <div className="space-y-1">
+                          {row.status === "Ready" ? (
+                            <div className="flex items-center gap-1.5">
+                              {row.best_activity_icon && (
+                                <GameIcon
+                                  iconUrl={row.best_activity_icon}
+                                  label={row.best_activity_name ?? ""}
+                                  size={16}
+                                  decorative
+                                  className="mi2-sprite"
+                                />
+                              )}
+                              <span>{row.detail}</span>
+                            </div>
+                          ) : row.status === "Locked" ? (
+                            <span className="inline-flex items-center gap-1 text-rose-300">
+                              <Lock className="h-3 w-3" aria-hidden="true" />
+                              {row.lock_reason ?? "Locked"}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--mi2-text-dim)]">{row.detail}</span>
+                          )}
+                          {row.thieving_advisory && (
+                            <ThievingAdvisoryBadge advisory={row.thieving_advisory} />
+                          )}
+                        </div>
                       </td>
                       <td className="mi2-mono px-3 py-2 text-right text-[11px] text-[var(--mi2-text-muted)]">
                         {formatNumber(Math.ceil(row.remaining_progress))} /{" "}

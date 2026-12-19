@@ -46,6 +46,7 @@ use crate::skills::{ProgressionMode, SkillActionTarget};
 use crate::stats::{
     AggregatedStats, ModifierContext, aggregate_stats, populate_profile_bonus_events,
 };
+use crate::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 
 const MAX_SIM_TRIALS: usize = 100_000;
 
@@ -310,6 +311,9 @@ pub struct SkillRankingRow {
     /// When a downstream craft-up beats stopping here, holds its `ChainTarget` for 1-click jump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_stop_target: Option<ChainTarget>,
+    /// Thieving success %, food/Auto-Eat safety, stealth deficit & gear/potion/food advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thieving_advisory: Option<ThievingSafetyAdvisory>,
     pub rank_score: f64,
 }
 
@@ -4147,6 +4151,16 @@ impl SimRunner {
             )
         };
 
+        let thieving_advisory = match &target {
+            ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id }) => {
+                self.catalog.thieving_recipes.get(recipe_id).map(|r| {
+                    let loadout = eval_profile.loadout_for_skill("MelvorBase:Thieving");
+                    evaluate_thieving_advisory(&self.catalog, &eval_profile, &loadout, r, 0.0)
+                })
+            }
+            _ => None,
+        };
+
         Ok(SkillRankingRow {
             target,
             skill_id: cand.skill_id.clone(),
@@ -4185,6 +4199,7 @@ impl SimRunner {
             best_stop_label: None,
             best_stop_delta_gp_per_hr: None,
             best_stop_target: None,
+            thieving_advisory,
             rank_score,
         })
     }
@@ -4303,6 +4318,7 @@ impl SimRunner {
                 best_stop_label: None,
                 best_stop_delta_gp_per_hr: None,
                 best_stop_target: None,
+                thieving_advisory: None,
                 rank_score: -1e12,
             });
         }
@@ -4491,6 +4507,7 @@ impl SimRunner {
             best_stop_label: None,
             best_stop_delta_gp_per_hr: None,
             best_stop_target: None,
+            thieving_advisory: None,
             rank_score,
         })
     }

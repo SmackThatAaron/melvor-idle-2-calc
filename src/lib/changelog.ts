@@ -1,0 +1,185 @@
+export interface ReleaseNoteEntry {
+  version: string;
+  date: string;
+  title: string;
+  highlights: string[];
+}
+
+export const REMOTE_CHANGELOG_URL = "https://melvor.ardynt.net/changelog.json";
+const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
+
+/**
+ * Built-in release history (newest first). Kept in sync with OTA releases so
+ * users updating across multiple versions always see EVERY change since their
+ * previous installed version — even offline!
+ */
+export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
+  {
+    version: "0.1.9",
+    date: "2026-12-19",
+    title: "Questing Planner, Thieving Stealth Filter & Patch Notes",
+    highlights: [
+      "Added a dedicated Quests section tracking all 17 live Act 1 & Act 2 main quests from your .sav with step-by-step pathing, bank turn-in checks, fastest skill leveling recommendations, and Combat/Gear Auto-Eat readiness.",
+      "Added a Thieving Min Success % filter across Methods, Next Mastery Tier, and Money Guide, plus an inline Stealth / Food / Potions / Gear advisory showing exact stealth deficits and owned/obtainable upgrades.",
+      "Added automatic cumulative 'What's New' patch notes showing every update since the last version you ran.",
+    ],
+  },
+  {
+    version: "0.1.8",
+    date: "2026-12-19",
+    title: "Exact Analytical Drop & Event Rates Audit",
+    highlights: [
+      "Replaced 1-hour Monte Carlo item/event sampling in Mastery Rush with exact 1:1 analytical drop-table formulas aligned directly with MelvorBase.json across all skills (fixing Lemon and other rare item/event ETAs).",
+      "Added exact analytical Combat drop pools for Prayer/Combat Mastery item tasks, plus exact Woodcutting tree damage and Instant Cut / Early Break / Skip Step rates.",
+    ],
+  },
+  {
+    version: "0.1.7",
+    date: "2026-12-19",
+    title: "Dynamic Level-Progression Mastery Rush",
+    highlights: [
+      "Mastery Rush now simulates live skill XP & level-ups mid-plan, automatically unlocking higher-tier tasks, crediting Level milestones, and inserting XP bridges when faster.",
+    ],
+  },
+  {
+    version: "0.1.6",
+    date: "2026-12-19",
+    title: "Fishing Priority Fish Recommendations",
+    highlights: [
+      "Mastery Rush now recommends the highest-value Priority Fish at each Fishing spot whenever Skilled Angler is unlocked.",
+    ],
+  },
+  {
+    version: "0.1.5",
+    date: "2026-12-19",
+    title: "Same-Spot Mastery Task Bundling",
+    highlights: [
+      "Bundled simultaneous Mastery tasks at the same spot/target next to each other and timed them in parallel rather than double-counting hours.",
+    ],
+  },
+  {
+    version: "0.1.4",
+    date: "2026-12-18",
+    title: "Per-Skill Mastery Tab & Widget",
+    highlights: [
+      "Moved Next Mastery Tier directly into each skill's view alongside Methods and added it as a customizable Calculator widget.",
+    ],
+  },
+  {
+    version: "0.1.3",
+    date: "2026-12-18",
+    title: "Mastery Rush Planner & Auto-Sync on Startup",
+    highlights: [
+      "Added the Next Mastery Unlock Rush Planner with precomputed background caching and automatic read-only local .sav re-import on launch.",
+    ],
+  },
+  {
+    version: "0.1.2",
+    date: "2026-12-18",
+    title: "Windows Auto-Detection & Public OTA Installer",
+    highlights: [
+      "Fixed Windows Steam & Melvor Idle 2 auto-detection and launched signed dual-platform OTA updates + first-time downloads at melvor.ardynt.net.",
+    ],
+  },
+];
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+export function mergeReleaseNotes(
+  remote?: ReleaseNoteEntry[] | null,
+): ReleaseNoteEntry[] {
+  const byVer = new Map<string, ReleaseNoteEntry>();
+  for (const entry of BUILTIN_RELEASE_NOTES) {
+    byVer.set(entry.version.replace(/^v/i, ""), {
+      ...entry,
+      version: entry.version.replace(/^v/i, ""),
+    });
+  }
+  if (Array.isArray(remote)) {
+    for (const entry of remote) {
+      if (!entry?.version) continue;
+      const v = entry.version.replace(/^v/i, "");
+      byVer.set(v, {
+        version: v,
+        date: entry.date || "",
+        title: entry.title || `v${v}`,
+        highlights: Array.isArray(entry.highlights) ? entry.highlights : [],
+      });
+    }
+  }
+  return Array.from(byVer.values()).sort((a, b) => compareSemver(b.version, a.version));
+}
+
+/**
+ * Returns every release entry strictly newer than `fromVersion` and up to `toVersion`
+ * (inclusive), ordered newest first.
+ */
+export function getReleaseNotesSince(
+  fromVersion: string | null | undefined,
+  toVersion: string,
+  remote?: ReleaseNoteEntry[] | null,
+  fallbackLatestNotes?: string | null,
+): ReleaseNoteEntry[] {
+  const all = mergeReleaseNotes(remote);
+  const target = toVersion.replace(/^v/i, "");
+  const from = fromVersion ? fromVersion.replace(/^v/i, "") : null;
+
+  const filtered = all.filter((entry) => {
+    if (compareSemver(entry.version, target) > 0) return false;
+    if (from && compareSemver(entry.version, from) <= 0) return false;
+    return true;
+  });
+
+  if (filtered.length === 0 && fallbackLatestNotes?.trim()) {
+    return [
+      {
+        version: target,
+        date: "",
+        title: `Update v${target}`,
+        highlights: [fallbackLatestNotes.trim()],
+      },
+    ];
+  }
+  return filtered;
+}
+
+export async function fetchRemoteChangelog(): Promise<ReleaseNoteEntry[] | null> {
+  try {
+    const resp = await fetch(REMOTE_CHANGELOG_URL, { cache: "no-store" });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { releases?: ReleaseNoteEntry[] } | ReleaseNoteEntry[];
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.releases)) return data.releases;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function getLastSeenAppVersion(): string | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    return window.localStorage.getItem(LAST_SEEN_VERSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function markAppVersionSeen(version: string): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(LAST_SEEN_VERSION_KEY, version.replace(/^v/i, ""));
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+}

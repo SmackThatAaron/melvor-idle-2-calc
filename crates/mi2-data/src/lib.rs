@@ -1147,6 +1147,38 @@ pub struct QuestRewards {
     pub custom_rewards: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestStepTask {
+    pub id: String,
+    #[serde(default)]
+    pub goals: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub condition_goals: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub cost_items: Vec<ItemQty>,
+    #[serde(default)]
+    pub cost_currencies: Vec<CurrencyQty>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestStep {
+    pub id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub completed_description: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<QuestStepTask>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QuestVisualRequirements {
+    #[serde(default)]
+    pub conditions: Vec<Requirement>,
+    #[serde(default)]
+    pub custom_conditions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Quest {
     pub id: String,
@@ -1154,6 +1186,14 @@ pub struct Quest {
     pub description: Option<String>,
     pub category: Option<String>,
     pub step_count: usize,
+    #[serde(default)]
+    pub ignore_completion: bool,
+    #[serde(default)]
+    pub steps: Vec<QuestStep>,
+    #[serde(default)]
+    pub visual_required: QuestVisualRequirements,
+    #[serde(default)]
+    pub visual_recommended: QuestVisualRequirements,
     pub rewards: QuestRewards,
     pub requirements: Vec<Requirement>,
     pub display_requirements: Vec<Requirement>,
@@ -4708,6 +4748,146 @@ pub fn load_catalog_from_str(
             .map(|c| normalize_currency_qty(c, &format!("{p}.Rewards"), &mut warnings))
             .collect();
         currencies.dedup();
+        let parse_visual_reqs =
+            |val: &Option<serde_json::Value>, label: &str, warnings: &mut Vec<SchemaWarning>| {
+                let Some(obj) = val.as_ref().and_then(serde_json::Value::as_object) else {
+                    return QuestVisualRequirements::default();
+                };
+                let conditions: Vec<Requirement> = obj
+                    .get("Conditions")
+                    .and_then(|v| serde_json::from_value::<Vec<RawTypedData>>(v.clone()).ok())
+                    .map(|raws| parse_requirements(&raws, label, warnings))
+                    .unwrap_or_default();
+                let custom_conditions: Vec<String> = obj
+                    .get("CustomConditions")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|s| resolve_po(&catalog.localization, s))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                QuestVisualRequirements {
+                    conditions,
+                    custom_conditions,
+                }
+            };
+        let visual_required = parse_visual_reqs(
+            &q.visual_only_required_requirements,
+            &format!("{p}.VisualOnlyRequiredRequirements"),
+            &mut warnings,
+        );
+        let visual_recommended = parse_visual_reqs(
+            &q.visual_only_recommended_requirements,
+            &format!("{p}.VisualOnlyRecommendedRequirements"),
+            &mut warnings,
+        );
+        let steps: Vec<QuestStep> = q
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(idx, step_val)| {
+                let step_id = step_val
+                    .get("Id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| idx.to_string());
+                let description = step_val
+                    .get("Description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|d| resolve_po(&catalog.localization, d));
+                let completed_description = step_val
+                    .get("CompletedDescription")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|d| resolve_po(&catalog.localization, d));
+                let tasks: Vec<QuestStepTask> = step_val
+                    .get("TasksInOrder")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(tidx, tv)| {
+                                let tid = tv
+                                    .get("Id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| tidx.to_string());
+                                let goals = tv
+                                    .get("Goals")
+                                    .and_then(serde_json::Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let condition_goals = tv
+                                    .get("ConditionGoals")
+                                    .and_then(serde_json::Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let cost_items = tv
+                                    .get("Costs")
+                                    .and_then(|c| c.get("Items"))
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(|iv| {
+                                                let item_id = iv
+                                                    .get("Item")
+                                                    .and_then(serde_json::Value::as_str)?;
+                                                let qty = iv
+                                                    .get("Quantity")
+                                                    .and_then(serde_json::Value::as_i64)
+                                                    .unwrap_or(1);
+                                                Some(ItemQty {
+                                                    item_id: item_id.to_string(),
+                                                    quantity: qty,
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let cost_currencies = tv
+                                    .get("Costs")
+                                    .and_then(|c| c.get("Currencies"))
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|currs| {
+                                        currs
+                                            .iter()
+                                            .filter_map(|cv| {
+                                                let currency_id = cv
+                                                    .get("Currency")
+                                                    .and_then(serde_json::Value::as_str)?;
+                                                let qty = cv
+                                                    .get("Quantity")
+                                                    .and_then(serde_json::Value::as_i64)
+                                                    .unwrap_or(1);
+                                                Some(CurrencyQty {
+                                                    currency_id: currency_id.to_string(),
+                                                    quantity: qty,
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                QuestStepTask {
+                                    id: tid,
+                                    goals,
+                                    condition_goals,
+                                    cost_items,
+                                    cost_currencies,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                QuestStep {
+                    id: step_id,
+                    description,
+                    completed_description,
+                    tasks,
+                }
+            })
+            .collect();
         catalog.quests.insert(
             id.clone(),
             Quest {
@@ -4718,7 +4898,11 @@ pub fn load_catalog_from_str(
                     .as_deref()
                     .map(|d| resolve_po(&catalog.localization, d)),
                 category: q.category.clone(),
-                step_count: q.steps.len(),
+                step_count: steps.len(),
+                ignore_completion: q.ignore_completion,
+                steps,
+                visual_required,
+                visual_recommended,
                 rewards: QuestRewards {
                     items: q
                         .rewards

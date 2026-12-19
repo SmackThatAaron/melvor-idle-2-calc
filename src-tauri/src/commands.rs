@@ -21,11 +21,16 @@ use mi2_sim::mastery::{
     MasteryRushReport, MasteryRushRequest, plan_mastery_rush as sim_plan_mastery_rush,
 };
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
+use mi2_sim::quests::{
+    QuestProgressionReport, QuestProgressionRequest,
+    plan_quest_progression as sim_plan_quest_progression,
+};
 use mi2_sim::runner::{
     AlternativePreview, CombatLabReport, CombatLabRequest, SimJobToken, SimRunner, SkillRankingRow,
     UpgradeRoiReport, UpgradeRoiRequest,
 };
 use mi2_sim::schedule::AfkScheduleReport;
+use mi2_sim::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 use serde::{Deserialize, Serialize};
 use tempfile::Builder as TempFileBuilder;
 
@@ -591,6 +596,16 @@ impl AppState {
         let (catalog, cache) = self.require_catalog()?;
         let mut rep = sim_plan_mastery_rush(&catalog, &req, Some(&cache), &token)
             .map_err(|e| e.to_string())?;
+        let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
+            for sug in &mut adv.suggestions {
+                if let Some(icon) = sug.icon.as_deref()
+                    && let Some(url) =
+                        crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
+                {
+                    sug.icon = Some(url);
+                }
+            }
+        };
         for row in rep
             .recommended_steps
             .iter_mut()
@@ -602,8 +617,88 @@ impl AppState {
             {
                 row.best_activity_icon = Some(url);
             }
+            if let Some(adv) = row.thieving_advisory.as_mut() {
+                resolve_thiev_icons(adv);
+            }
         }
         Ok(rep)
+    }
+
+    pub fn plan_quest_progression_with_token(
+        &self,
+        req: QuestProgressionRequest,
+        token: SimJobToken,
+    ) -> Result<QuestProgressionReport, String> {
+        let (catalog, _) = self.require_catalog()?;
+        let mut rep =
+            sim_plan_quest_progression(&catalog, &req, &token).map_err(|e| e.to_string())?;
+        let resolve_opt = |opt: &mut Option<String>| {
+            if let Some(icon) = opt.as_deref()
+                && let Some(url) =
+                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
+            {
+                *opt = Some(url);
+            }
+        };
+        let resolve_str = |s: &mut String| {
+            if let Some(url) = crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, s) {
+                *s = url;
+            }
+        };
+        for q in &mut rep.quests {
+            for sr in &mut q.skill_requirements {
+                resolve_opt(&mut sr.best_method_icon);
+            }
+            for ca in &mut q.combat_advisories {
+                resolve_str(&mut ca.enemy_icon);
+            }
+            for ta in &mut q.thieving_advisories {
+                for sug in &mut ta.suggestions {
+                    resolve_opt(&mut sug.icon);
+                }
+            }
+            for st in &mut q.steps {
+                for obj in &mut st.objectives {
+                    resolve_opt(&mut obj.icon);
+                    if let Some(ca) = obj.combat_advisory.as_mut() {
+                        resolve_str(&mut ca.enemy_icon);
+                    }
+                    if let Some(ta) = obj.thieving_advisory.as_mut() {
+                        for sug in &mut ta.suggestions {
+                            resolve_opt(&mut sug.icon);
+                        }
+                    }
+                }
+            }
+            for ri in &mut q.reward_items {
+                resolve_str(&mut ri.icon);
+            }
+        }
+        Ok(rep)
+    }
+
+    pub fn get_thieving_advisories_core(
+        &self,
+        profile: PlayerProfile,
+        min_success_chance: f64,
+    ) -> Result<std::collections::BTreeMap<String, ThievingSafetyAdvisory>, String> {
+        let (catalog, _) = self.require_catalog()?;
+        let loadout = profile.loadout_for_skill("MelvorBase:Thieving");
+        let mut out = std::collections::BTreeMap::new();
+        for r in catalog.thieving_recipes.values() {
+            let mut adv =
+                evaluate_thieving_advisory(&catalog, &profile, &loadout, r, min_success_chance);
+            for sug in &mut adv.suggestions {
+                if let Some(icon) = sug.icon.as_deref()
+                    && let Some(url) =
+                        crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
+                {
+                    sug.icon = Some(url);
+                }
+            }
+            out.insert(r.id.clone(), adv);
+        }
+        Ok(out)
     }
 
     pub fn run_auto_equip_core(&self, req: AutoEquipRequest) -> Result<AutoEquipResult, String> {
@@ -986,6 +1081,37 @@ pub async fn prewarm_mastery_rush(
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn plan_quest_progression(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: QuestProgressionRequest,
+) -> Result<QuestProgressionReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn prewarm_quest_progression(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: QuestProgressionRequest,
+) -> Result<QuestProgressionReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_thieving_advisories(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile: PlayerProfile,
+    min_success_chance: Option<f64>,
+) -> Result<std::collections::BTreeMap<String, ThievingSafetyAdvisory>, String> {
+    let st = Arc::clone(state.inner());
+    let thresh = min_success_chance.unwrap_or(0.0);
+    run_blocking(move || st.get_thieving_advisories_core(profile, thresh)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

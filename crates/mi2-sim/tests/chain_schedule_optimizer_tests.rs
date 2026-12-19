@@ -10116,6 +10116,7 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
             target_rank_id: None,
             use_bank_stock: true,
             include_locked: true,
+            min_thieving_success_chance: None,
         };
         let rep = mi2_sim::mastery::plan_mastery_rush(&catalog, &req, None, &token)
             .expect("mastery rush succeeds");
@@ -10179,6 +10180,7 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
             target_rank_id: None,
             use_bank_stock: true,
             include_locked: true,
+            min_thieving_success_chance: None,
         },
         None,
         &token,
@@ -10232,6 +10234,7 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
             target_rank_id: None,
             use_bank_stock: true,
             include_locked: true,
+            min_thieving_success_chance: None,
         },
         None,
         &token,
@@ -10293,6 +10296,7 @@ fn test_analytical_drop_rates_align_with_game_data_and_monte_carlo() {
             target_rank_id: None,
             use_bank_stock: true,
             include_locked: true,
+            min_thieving_success_chance: None,
         },
         None,
         &token,
@@ -10414,6 +10418,7 @@ fn test_analytical_drop_rates_align_with_game_data_and_monte_carlo() {
                 target_rank_id: None,
                 use_bank_stock: true,
                 include_locked: true,
+                min_thieving_success_chance: None,
             },
             None,
             &token,
@@ -10444,5 +10449,128 @@ fn test_analytical_drop_rates_align_with_game_data_and_monte_carlo() {
                 t.title, t.progress_per_hour, t.estimated_hours, t.detail
             );
         }
+    }
+}
+
+#[test]
+fn test_live_save_thieving_filter_and_quest_progression_planner() {
+    let Ok(install) = mi2_pck::steam::detect_melvor_install(None) else {
+        return;
+    };
+    let saves = mi2_save::discover_local_saves();
+    let Some(first_save) = saves.first() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).expect("extract");
+    let catalog = mi2_data::load_catalog(&bundle).expect("load catalog");
+    let imported = mi2_save::import_save_file(&first_save.path, &catalog).expect("import save");
+    let profile = imported.profile;
+    let token = SimJobToken::new();
+
+    // 1. Test Thieving min_success_chance filter (95%) + stealth/food/gear advisory
+    let rep_95 = mi2_sim::mastery::plan_mastery_rush(
+        &catalog,
+        &mi2_sim::mastery::MasteryRushRequest {
+            profile: profile.clone(),
+            skill_id: "MelvorBase:Thieving".to_string(),
+            target_rank_id: None,
+            use_bank_stock: true,
+            include_locked: true,
+            min_thieving_success_chance: Some(0.95),
+        },
+        None,
+        &token,
+    )
+    .expect("thieving rush with 95% min succeeds");
+
+    println!("\n=== THIEVING MIN-SUCCESS 95% FILTER ===");
+    for s in rep_95.recommended_steps.iter().take(6) {
+        if let Some(adv) = &s.thieving_advisory {
+            assert!(
+                adv.success_chance + 1e-6 >= 0.95,
+                "Recommended step {} has success {:.1}% < 95%!",
+                s.title,
+                adv.success_chance * 100.0
+            );
+            println!(
+                "  READY: {} | {} | suggestions={}",
+                s.title,
+                adv.summary_badge,
+                adv.suggestions.len()
+            );
+        }
+    }
+    let blocked_by_stealth: Vec<_> = rep_95
+        .all_tasks
+        .iter()
+        .filter(|t| {
+            t.status == mi2_sim::mastery::MasteryTaskStatus::Locked
+                && t.thieving_advisory
+                    .as_ref()
+                    .is_some_and(|a| !a.meets_threshold)
+        })
+        .collect();
+    println!(
+        "Blocked by <95% min success threshold: {} tasks",
+        blocked_by_stealth.len()
+    );
+    for t in blocked_by_stealth.iter().take(4) {
+        let adv = t.thieving_advisory.as_ref().unwrap();
+        println!(
+            "  BLOCKED: {} | {} | top suggestions: {:?}",
+            t.title,
+            adv.summary_badge,
+            adv.suggestions
+                .iter()
+                .take(3)
+                .map(|s| format!("{} [{}]", s.display_name, s.status_label))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Test Quest Progression Planner on live save
+    let t0 = std::time::Instant::now();
+    let qrep = mi2_sim::quests::plan_quest_progression(
+        &catalog,
+        &mi2_sim::quests::QuestProgressionRequest {
+            profile: profile.clone(),
+            use_bank_stock: true,
+            min_thieving_success_chance: Some(0.85),
+        },
+        &token,
+    )
+    .expect("quest progression plan succeeds");
+    println!(
+        "\n=== QUEST PROGRESSION PLANNER ({}ms) ===",
+        t0.elapsed().as_millis()
+    );
+    println!(
+        "Total: {} | Completed: {} | InProgress: {} | Available: {} | Next: {:?}",
+        qrep.total_quests,
+        qrep.completed_quests,
+        qrep.in_progress_quests,
+        qrep.available_quests,
+        qrep.next_recommended_quest_id
+    );
+    assert!(
+        qrep.total_quests >= 17,
+        "expected all 17 live Act 1 & Act 2 main quests, got {}",
+        qrep.total_quests
+    );
+    for q in &qrep.quests {
+        println!(
+            "  [{:?}] {} ({}) | step {}/{} | skills={} | combat={} | thiev={} | prep={:.1}h exec={:.1}h",
+            q.status,
+            q.display_name,
+            q.category_name,
+            q.current_step_index,
+            q.total_steps,
+            q.skill_requirements.len(),
+            q.combat_advisories.len(),
+            q.thieving_advisories.len(),
+            q.skill_prep_hours,
+            q.execution_hours
+        );
     }
 }
