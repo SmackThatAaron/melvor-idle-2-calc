@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a cryptographically signed Tauri v2 Linux AppImage and publish:
-#   - https://melvor.ardynt.net/                 (public download landing page)
-#   - https://melvor.ardynt.net/download/linux   (stable direct download redirect)
-#   - https://melvor.ardynt.net/latest.json      (Tauri v2 OTA manifest)
-#   - https://melvor.ardynt.net/releases/v<ver>/ (versioned signed artifacts)
-# to the Dockge OTA server on 192.168.1.34 (/opt/stacks/melvor-calc-updater).
+# Build & publish cryptographically signed Tauri v2 OTA + first-time download artifacts
+# for Windows (x86_64 NSIS .exe) and Linux (x86_64 .AppImage) to:
+#   - https://melvor.ardynt.net/                   (public download landing page)
+#   - https://melvor.ardynt.net/download/windows   (stable Windows installer redirect)
+#   - https://melvor.ardynt.net/download/linux     (stable Linux AppImage redirect)
+#   - https://melvor.ardynt.net/latest.json        (dual-platform Tauri v2 OTA manifest)
+#   - https://melvor.ardynt.net/releases/v<ver>/   (versioned signed artifacts + SHA-256)
 #
-# Zero personal saves or user profiles are ever bundled in the AppImage; each user
-# imports their own local Melvor Idle 2 Steam save after launching.
+# Zero personal saves or user profiles are ever bundled; each user syncs their own
+# Steam Melvor Idle 2 install and imports their own .sav file.
 #
 # Usage:
-#   ./scripts/publish-ota.sh                         # publishes current version
-#   ./scripts/publish-ota.sh 0.1.1 "Release notes"   # bumps version, builds, signs & publishes
+#   ./scripts/publish-ota.sh [options] [version] [release_notes]
+#
+# Options:
+#   --with-windows        Trigger & download Windows NSIS build via GitHub Actions (build-windows.yml)
+#   --windows-dir <dir>   Use pre-downloaded Windows *-setup.exe + .sig from <dir>
+#   --skip-linux-build    Reuse existing target/release/bundle/appimage/*.AppImage (skip rebuild)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KEY_PATH="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/melvor-idle-2-calc.key}"
@@ -22,12 +27,37 @@ OTA_REMOTE_DIR="${MI2_OTA_REMOTE_DIR:-/opt/stacks/melvor-calc-updater/releases}"
 OTA_BASE_URL="${MI2_OTA_BASE_URL:-https://melvor.ardynt.net}"
 OTA_CONTAINER="${MI2_OTA_CONTAINER:-melvor-calc-updater}"
 
-NEW_VERSION="${1:-}"
-RELEASE_NOTES="${2:-}"
+WITH_WINDOWS=0
+WINDOWS_DIR=""
+SKIP_LINUX_BUILD=0
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --with-windows)
+      WITH_WINDOWS=1
+      shift
+      ;;
+    --windows-dir)
+      WINDOWS_DIR="$2"
+      shift 2
+      ;;
+    --skip-linux-build)
+      SKIP_LINUX_BUILD=1
+      shift
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+NEW_VERSION="${POSITIONAL[0]:-}"
+RELEASE_NOTES="${POSITIONAL[1]:-}"
 
 if [[ ! -f "$KEY_PATH" ]]; then
   echo "ERROR: Tauri signing private key not found at $KEY_PATH" >&2
-  echo "Generate one with: npx tauri signer generate -w \"$KEY_PATH\"" >&2
   exit 1
 fi
 
@@ -35,7 +65,7 @@ cd "$REPO_ROOT"
 
 if [[ -n "$NEW_VERSION" ]]; then
   if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-    echo "ERROR: Invalid semver version '$NEW_VERSION' (expected e.g. 0.1.1)" >&2
+    echo "ERROR: Invalid semver version '$NEW_VERSION' (expected e.g. 0.1.2)" >&2
     exit 1
   fi
   echo "==> Bumping version to $NEW_VERSION across package.json, Cargo.toml, and tauri.conf.json"
@@ -74,75 +104,145 @@ if [[ -z "$RELEASE_NOTES" ]]; then
   RELEASE_NOTES="$(git log -1 --pretty=%s 2>/dev/null || echo "Melvor Idle 2 Calculator v${VERSION}")"
 fi
 
-echo "==> Building signed Linux AppImage for v${VERSION}..."
-# NO_STRIP=true avoids linuxdeploy strip errors on modern Arch/CachyOS glibc (.relr.dyn).
-export NO_STRIP=true
-export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_PATH")"
-export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
-
-npx tauri build --bundles appimage
-
-BUNDLE_DIR="$REPO_ROOT/target/release/bundle/appimage"
-APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name '*.AppImage' ! -name '*.sig' | head -n 1)"
-SIG_PATH="${APPIMAGE_PATH}.sig"
-
-if [[ -z "$APPIMAGE_PATH" || ! -f "$APPIMAGE_PATH" ]]; then
-  echo "ERROR: Built AppImage not found in $BUNDLE_DIR" >&2
-  exit 1
-fi
-if [[ ! -f "$SIG_PATH" ]]; then
-  echo "ERROR: Signature file not found at $SIG_PATH" >&2
-  exit 1
-fi
-
-SAFE_ARTIFACT="MelvorIdle2Calculator_${VERSION}_amd64.AppImage"
-PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-cp "$APPIMAGE_PATH" "$TMP_DIR/$SAFE_ARTIFACT"
-cp "$SIG_PATH" "$TMP_DIR/${SAFE_ARTIFACT}.sig"
-SHA256="$(sha256sum "$TMP_DIR/$SAFE_ARTIFACT" | awk '{print $1}')"
-echo "${SHA256}  ${SAFE_ARTIFACT}" > "$TMP_DIR/${SAFE_ARTIFACT}.sha256"
-SIZE_BYTES="$(stat -c%s "$TMP_DIR/$SAFE_ARTIFACT")"
-SIZE_MIB="$(python3 -c "print(f'{${SIZE_BYTES} / (1024*1024):.1f} MiB')")"
+# 1. Linux AppImage (signed)
+if [[ "$SKIP_LINUX_BUILD" -eq 0 ]]; then
+  echo "==> Building signed Linux AppImage for v${VERSION}..."
+  export NO_STRIP=true
+  export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_PATH")"
+  export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+  npx tauri build --bundles appimage
+fi
 
-REL_ARTIFACT_PATH="/releases/v${VERSION}/${SAFE_ARTIFACT}"
-ARTIFACT_URL="${OTA_BASE_URL}${REL_ARTIFACT_PATH}"
+BUNDLE_DIR="$REPO_ROOT/target/release/bundle/appimage"
+APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name '*.AppImage' ! -name '*.sig' | head -n 1)"
+APPIMAGE_SIG_PATH="${APPIMAGE_PATH}.sig"
+if [[ -z "$APPIMAGE_PATH" || ! -f "$APPIMAGE_PATH" || ! -f "$APPIMAGE_SIG_PATH" ]]; then
+  echo "ERROR: Signed Linux AppImage (.AppImage + .sig) not found in $BUNDLE_DIR" >&2
+  exit 1
+fi
 
-# 1. Generate Tauri v2 OTA manifest (latest.json)
-python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$ARTIFACT_URL" "$SIG_PATH" <<'PY'
+LINUX_ARTIFACT="MelvorIdle2Calculator_${VERSION}_amd64.AppImage"
+cp "$APPIMAGE_PATH" "$TMP_DIR/$LINUX_ARTIFACT"
+cp "$APPIMAGE_SIG_PATH" "$TMP_DIR/${LINUX_ARTIFACT}.sig"
+LINUX_SHA256="$(sha256sum "$TMP_DIR/$LINUX_ARTIFACT" | awk '{print $1}')"
+echo "${LINUX_SHA256}  ${LINUX_ARTIFACT}" > "$TMP_DIR/${LINUX_ARTIFACT}.sha256"
+LINUX_SIZE_MIB="$(python3 -c "import os; print(f'{os.path.getsize(\"$TMP_DIR/$LINUX_ARTIFACT\") / (1024*1024):.1f} MiB')")"
+LINUX_REL_PATH="/releases/v${VERSION}/${LINUX_ARTIFACT}"
+LINUX_URL="${OTA_BASE_URL}${LINUX_REL_PATH}"
+
+# 2. Windows NSIS Installer (optional via --with-windows or --windows-dir)
+WIN_ARTIFACT=""
+WIN_SIG_PATH=""
+WIN_SHA256=""
+WIN_SIZE_MIB=""
+WIN_REL_PATH=""
+WIN_URL=""
+
+if [[ "$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR" ]]; then
+  echo "==> Triggering GitHub Actions build-windows.yml for v${VERSION}..."
+  gh workflow run build-windows.yml --ref "$(git rev-parse --abbrev-ref HEAD)"
+  sleep 4
+  RUN_ID="$(gh run list --workflow=build-windows.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+  echo "==> Watching GitHub Actions run #${RUN_ID}..."
+  gh run watch "$RUN_ID" --exit-status
+  WINDOWS_DIR="$TMP_DIR/gh-win"
+  mkdir -p "$WINDOWS_DIR"
+  gh run download "$RUN_ID" -n windows-nsis-installer -D "$WINDOWS_DIR"
+fi
+
+if [[ -n "$WINDOWS_DIR" ]]; then
+  WIN_EXE_SRC="$(find "$WINDOWS_DIR" -maxdepth 2 -type f -name '*-setup.exe' ! -name '*.sig' | head -n 1)"
+  WIN_SIG_SRC="${WIN_EXE_SRC}.sig"
+  if [[ -z "$WIN_EXE_SRC" || ! -f "$WIN_EXE_SRC" || ! -f "$WIN_SIG_SRC" ]]; then
+    echo "ERROR: Signed Windows installer (*-setup.exe + .sig) not found in $WINDOWS_DIR" >&2
+    exit 1
+  fi
+  WIN_ARTIFACT="MelvorIdle2Calculator_${VERSION}_x64-setup.exe"
+  cp "$WIN_EXE_SRC" "$TMP_DIR/$WIN_ARTIFACT"
+  cp "$WIN_SIG_SRC" "$TMP_DIR/${WIN_ARTIFACT}.sig"
+  WIN_SIG_PATH="$TMP_DIR/${WIN_ARTIFACT}.sig"
+  WIN_SHA256="$(sha256sum "$TMP_DIR/$WIN_ARTIFACT" | awk '{print $1}')"
+  echo "${WIN_SHA256}  ${WIN_ARTIFACT}" > "$TMP_DIR/${WIN_ARTIFACT}.sha256"
+  WIN_SIZE_MIB="$(python3 -c "import os; print(f'{os.path.getsize(\"$TMP_DIR/$WIN_ARTIFACT\") / (1024*1024):.1f} MiB')")"
+  WIN_REL_PATH="/releases/v${VERSION}/${WIN_ARTIFACT}"
+  WIN_URL="${OTA_BASE_URL}${WIN_REL_PATH}"
+fi
+
+PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+# 3. Generate Tauri v2 dual-platform OTA manifest (latest.json)
+python3 - "$TMP_DIR/latest.json" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$LINUX_URL" "$TMP_DIR/${LINUX_ARTIFACT}.sig" "$WIN_URL" "$WIN_SIG_PATH" <<'PY'
 import json, pathlib, sys
-out_path, version, notes, pub_date, url, sig_path = sys.argv[1:]
-signature = pathlib.Path(sig_path).read_text().strip()
+out_path, version, notes, pub_date, linux_url, linux_sig_path, win_url, win_sig_path = sys.argv[1:]
+platforms = {
+    "linux-x86_64": {
+        "signature": pathlib.Path(linux_sig_path).read_text().strip(),
+        "url": linux_url,
+    }
+}
+if win_url and win_sig_path:
+    platforms["windows-x86_64"] = {
+        "signature": pathlib.Path(win_sig_path).read_text().strip(),
+        "url": win_url,
+    }
 manifest = {
     "version": version,
     "notes": notes,
     "pub_date": pub_date,
-    "platforms": {
-        "linux-x86_64": {
-            "signature": signature,
-            "url": url,
-        }
-    },
+    "platforms": platforms,
 }
 pathlib.Path(out_path).write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
-# 2. Generate direct download redirect snippet for nginx (/download/linux)
-echo "return 302 ${ARTIFACT_URL};" > "$TMP_DIR/download-redirects.conf"
+# 4. Generate direct download redirect files for nginx (/download/linux and /download/windows)
+echo "return 302 ${LINUX_URL};" > "$TMP_DIR/download-linux.conf"
+if [[ -n "$WIN_URL" ]]; then
+  echo "return 302 ${WIN_URL};" > "$TMP_DIR/download-windows.conf"
+fi
 
-# 3. Generate sleek public Download Landing Page (index.html)
-python3 - "$TMP_DIR/index.html" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" "$SAFE_ARTIFACT" "$REL_ARTIFACT_PATH" "$SIZE_MIB" "$SHA256" <<'PY'
+# 5. Generate public Download Landing Page (index.html)
+python3 - "$TMP_DIR/index.html" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" \
+  "$LINUX_ARTIFACT" "$LINUX_REL_PATH" "$LINUX_SIZE_MIB" "$LINUX_SHA256" \
+  "$WIN_ARTIFACT" "$WIN_REL_PATH" "$WIN_SIZE_MIB" "$WIN_SHA256" <<'PY'
 import html, pathlib, sys
-out_path, version, notes, pub_date, artifact, rel_path, size_mib, sha256 = sys.argv[1:]
+(
+    out_path, version, notes, pub_date,
+    linux_art, linux_rel, linux_size, linux_sha,
+    win_art, win_rel, win_size, win_sha,
+) = sys.argv[1:]
+
 v_esc = html.escape(version)
 notes_esc = html.escape(notes)
 date_esc = html.escape(pub_date.replace("T", " ").replace("Z", " UTC"))
-art_esc = html.escape(artifact)
-rel_esc = html.escape(rel_path)
-size_esc = html.escape(size_mib)
-sha_esc = html.escape(sha256)
+la_esc, lr_esc, ls_esc, lsha_esc = map(html.escape, (linux_art, linux_rel, linux_size, linux_sha))
+wa_esc, wr_esc, ws_esc, wsha_esc = map(html.escape, (win_art, win_rel, win_size, win_sha))
+
+win_card = ""
+if win_art:
+    win_card = f"""
+    <section class="card primary-card" aria-label="Download for Windows">
+      <div class="download-row">
+        <div>
+          <div class="card-title">Windows (64-bit Installer)</div>
+          <div class="meta mono">{wa_esc} &middot; {ws_esc} &middot; {date_esc}</div>
+        </div>
+        <a class="btn-gold" href="/download/windows" download="{wa_esc}">
+          Download for Windows (.exe)
+        </a>
+      </div>
+      <div class="notes">
+        <strong>First-time setup:</strong> Run the installer (if Windows SmartScreen prompts for an indie app, click <em>More info &rarr; Run anyway</em>). It auto-detects your Steam Melvor Idle 2 install and imports your own local save file. Future updates install automatically in-app.
+      </div>
+      <div class="checksum mono">SHA-256: {wsha_esc}</div>
+      <div class="links">
+        <a href="{wr_esc}.sig">Windows Minisign Signature (.sig)</a>
+        <a href="{wr_esc}.sha256">Windows SHA-256</a>
+      </div>
+    </section>
+"""
 
 page = f"""<!doctype html>
 <html lang="en">
@@ -164,7 +264,7 @@ page = f"""<!doctype html>
       --dim: #747c8c;
       --gold: #e0ad48;
       --gold-soft: rgb(224 173 72 / 0.14);
-      --gold-border: rgb(224 173 72 / 0.42);
+      --gold-border: rgb(224 173 72 / 0.44);
       --emerald: #3ecf8e;
     }}
     *, *::before, *::after {{ box-sizing: border-box; }}
@@ -180,15 +280,15 @@ page = f"""<!doctype html>
       line-height: 1.5;
     }}
     main {{
-      max-width: 780px;
+      max-width: 820px;
       margin: 0 auto;
-      padding: clamp(2rem, 5vw, 3.75rem) 1.25rem 4rem;
+      padding: clamp(2rem, 5vw, 3.5rem) 1.25rem 4rem;
     }}
     .hero {{
       display: flex;
       align-items: center;
       gap: 1rem;
-      margin-bottom: 1.5rem;
+      margin-bottom: 1.25rem;
     }}
     .hero img {{
       width: 64px;
@@ -220,7 +320,6 @@ page = f"""<!doctype html>
     .badge {{
       display: inline-flex;
       align-items: center;
-      gap: 0.35rem;
       padding: 0.25rem 0.65rem;
       border-radius: 999px;
       font-size: 0.78rem;
@@ -247,6 +346,14 @@ page = f"""<!doctype html>
       box-shadow: 0 12px 32px rgb(0 0 0 / 0.28);
       margin-bottom: 1rem;
     }}
+    .primary-card {{
+      border-color: var(--gold-border);
+      background: linear-gradient(180deg, rgb(224 173 72 / 0.06) 0%, var(--surface) 45%);
+    }}
+    .card-title {{
+      font-weight: 700;
+      font-size: 1.06rem;
+    }}
     .download-row {{
       display: flex;
       flex-wrap: wrap;
@@ -254,23 +361,30 @@ page = f"""<!doctype html>
       justify-content: space-between;
       gap: 1rem;
     }}
-    .btn-gold {{
+    .btn-gold, .btn-secondary {{
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 0.55rem;
-      padding: 0.8rem 1.4rem;
+      padding: 0.78rem 1.35rem;
       border-radius: 11px;
+      font-weight: 700;
+      font-size: 0.94rem;
+      text-decoration: none;
+      transition: filter 120ms ease-out, transform 100ms ease-out, border-color 120ms ease-out;
+    }}
+    .btn-gold {{
       background: linear-gradient(180deg, #e7ba5c 0%, #cf9938 100%);
       color: #16120b;
-      font-weight: 700;
-      font-size: 0.96rem;
-      text-decoration: none;
       box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.35), 0 8px 20px rgb(224 173 72 / 0.22);
-      transition: filter 120ms ease-out, transform 100ms ease-out;
     }}
     .btn-gold:hover {{ filter: brightness(1.07); }}
-    .btn-gold:active {{ transform: scale(0.985); }}
+    .btn-secondary {{
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+    }}
+    .btn-secondary:hover {{ border-color: var(--gold-border); color: #f5d388; }}
+    .btn-gold:active, .btn-secondary:active {{ transform: scale(0.985); }}
     .meta {{
       font-size: 0.82rem;
       color: var(--muted);
@@ -280,23 +394,23 @@ page = f"""<!doctype html>
       font-variant-numeric: tabular-nums;
     }}
     .notes {{
-      margin: 1rem 0 0;
-      padding-top: 0.9rem;
+      margin: 0.9rem 0 0;
+      padding-top: 0.85rem;
       border-top: 1px solid var(--border);
-      font-size: 0.88rem;
+      font-size: 0.87rem;
       color: var(--muted);
     }}
     .notes strong {{ color: var(--text); }}
     h2 {{
-      margin: 0 0 0.65rem;
-      font-size: 0.98rem;
+      margin: 0 0 0.6rem;
+      font-size: 0.96rem;
       color: var(--text);
     }}
     ol {{
       margin: 0;
       padding-left: 1.25rem;
       color: var(--muted);
-      font-size: 0.88rem;
+      font-size: 0.87rem;
     }}
     ol li {{ margin-bottom: 0.45rem; }}
     code {{
@@ -304,17 +418,17 @@ page = f"""<!doctype html>
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 0.12rem 0.4rem;
-      font-size: 0.82rem;
+      font-size: 0.81rem;
       color: #f5d388;
       word-break: break-all;
     }}
     .checksum {{
-      margin-top: 0.85rem;
-      padding: 0.65rem 0.8rem;
+      margin-top: 0.8rem;
+      padding: 0.6rem 0.8rem;
       border-radius: 10px;
       background: var(--bg);
       border: 1px solid var(--border);
-      font-size: 0.76rem;
+      font-size: 0.75rem;
       color: var(--dim);
       word-break: break-all;
     }}
@@ -322,8 +436,8 @@ page = f"""<!doctype html>
       display: flex;
       flex-wrap: wrap;
       gap: 0.9rem;
-      margin-top: 1.25rem;
-      font-size: 0.82rem;
+      margin-top: 0.85rem;
+      font-size: 0.81rem;
     }}
     .links a {{
       color: var(--gold);
@@ -348,43 +462,49 @@ page = f"""<!doctype html>
     <div class="badge-row">
       <span class="badge gold mono">v{v_esc}</span>
       <span class="badge emerald">Auto-Updates OTA</span>
-      <span class="badge">Linux x86_64 AppImage</span>
-      <span class="badge">Clean Build · No Personal Saves Bundled</span>
+      <span class="badge">Windows &amp; Linux</span>
+      <span class="badge">Clean Build &middot; Import Your Own Save</span>
     </div>
 
-    <section class="card" aria-label="Download latest release">
-      <div class="download-row">
-        <div>
-          <div style="font-weight:700;font-size:1.05rem;">Download for Linux (x86_64)</div>
-          <div class="meta mono">{art_esc} · {size_esc} · {date_esc}</div>
-        </div>
-        <a class="btn-gold" href="/download/linux" download="{art_esc}">
-          Download v{v_esc} (.AppImage)
-        </a>
-      </div>
-      <div class="notes">
-        <strong>What&apos;s new:</strong> {notes_esc}
-      </div>
-      <div class="checksum mono">
-        SHA-256: {sha_esc}
+    <section class="card" aria-label="Release notes">
+      <div style="font-size:0.88rem;color:var(--muted);">
+        <strong style="color:var(--text);">Release v{v_esc} ({date_esc}):</strong> {notes_esc}
       </div>
     </section>
 
-    <section class="card" aria-label="Quick start instructions">
-      <h2>Quick Start (Linux)</h2>
+    {win_card}
+
+    <section class="card" aria-label="Download for Linux">
+      <div class="download-row">
+        <div>
+          <div class="card-title">Linux (x86_64 AppImage)</div>
+          <div class="meta mono">{la_esc} &middot; {ls_esc} &middot; {date_esc}</div>
+        </div>
+        <a class="btn-secondary" href="/download/linux" download="{la_esc}">
+          Download for Linux (.AppImage)
+        </a>
+      </div>
+      <div class="notes">
+        Run: <code>chmod +x {la_esc} &amp;&amp; WEBKIT_DISABLE_DMABUF_RENDERER=1 ./{la_esc}</code>
+      </div>
+      <div class="checksum mono">SHA-256: {lsha_esc}</div>
+      <div class="links">
+        <a href="{lr_esc}.sig">Linux Minisign Signature (.sig)</a>
+        <a href="{lr_esc}.sha256">Linux SHA-256</a>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Getting started">
+      <h2>Getting Started</h2>
       <ol>
-        <li>Make the AppImage executable and run it:
-          <code>chmod +x {art_esc} &amp;&amp; WEBKIT_DISABLE_DMABUF_RENDERER=1 ./{art_esc}</code>
-        </li>
-        <li>On first launch, click <strong>Sync from Steam</strong> to read your local Melvor Idle 2 game data (strictly read-only).</li>
-        <li>Click <strong>Import .sav</strong> in the sidebar to import your own Melvor Idle 2 save file — no personal save data is included with this download.</li>
-        <li>Future updates are checked automatically against <span class="mono">melvor.ardynt.net</span> and signed cryptographically before installing.</li>
+        <li>Install and launch <strong>Melvor Idle 2 Calculator</strong>.</li>
+        <li>Click <strong>Sync from Steam</strong> to read your local Melvor Idle 2 game files (strictly read-only &mdash; never modifies game files).</li>
+        <li>Click <strong>Import .sav</strong> in the sidebar to import your own Melvor Idle 2 character save. No personal saves are bundled with the download.</li>
+        <li>Future releases are signed cryptographically and delivered automatically over HTTPS from <span class="mono">melvor.ardynt.net</span>.</li>
       </ol>
       <div class="links">
-        <a href="{rel_esc}.sig">Minisign Signature (.sig)</a>
-        <a href="{rel_esc}.sha256">SHA-256 File</a>
         <a href="/latest.json">OTA Manifest (latest.json)</a>
-        <a href="/releases/">All Releases</a>
+        <a href="/releases/">All Releases Archive</a>
       </div>
     </section>
   </main>
@@ -397,31 +517,45 @@ PY
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
 ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets'"
 scp -q "$REPO_ROOT/src-tauri/icons/128x128@2x.png" "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/assets/icon.png"
-scp -q \
-  "$TMP_DIR/$SAFE_ARTIFACT" \
-  "$TMP_DIR/${SAFE_ARTIFACT}.sig" \
-  "$TMP_DIR/${SAFE_ARTIFACT}.sha256" \
-  "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/releases/v${VERSION}/"
-scp -q \
-  "$TMP_DIR/latest.json" \
-  "$TMP_DIR/index.html" \
-  "$TMP_DIR/download-redirects.conf" \
-  "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/"
+
+UPLOAD_FILES=(
+  "$TMP_DIR/$LINUX_ARTIFACT"
+  "$TMP_DIR/${LINUX_ARTIFACT}.sig"
+  "$TMP_DIR/${LINUX_ARTIFACT}.sha256"
+)
+if [[ -n "$WIN_ARTIFACT" ]]; then
+  UPLOAD_FILES+=(
+    "$TMP_DIR/$WIN_ARTIFACT"
+    "$TMP_DIR/${WIN_ARTIFACT}.sig"
+    "$TMP_DIR/${WIN_ARTIFACT}.sha256"
+  )
+fi
+scp -q "${UPLOAD_FILES[@]}" "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/releases/v${VERSION}/"
+
+ROOT_FILES=(
+  "$TMP_DIR/latest.json"
+  "$TMP_DIR/index.html"
+  "$TMP_DIR/download-linux.conf"
+)
+if [[ -f "$TMP_DIR/download-windows.conf" ]]; then
+  ROOT_FILES+=("$TMP_DIR/download-windows.conf")
+fi
+scp -q "${ROOT_FILES[@]}" "${OTA_SSH_HOST}:${OTA_REMOTE_DIR}/"
+
 ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "
   chmod 644 '${OTA_REMOTE_DIR}/assets/icon.png' \
             '${OTA_REMOTE_DIR}/index.html' \
             '${OTA_REMOTE_DIR}/latest.json' \
-            '${OTA_REMOTE_DIR}/download-redirects.conf' \
-            '${OTA_REMOTE_DIR}/releases/v${VERSION}/${SAFE_ARTIFACT}' \
-            '${OTA_REMOTE_DIR}/releases/v${VERSION}/${SAFE_ARTIFACT}.sig' \
-            '${OTA_REMOTE_DIR}/releases/v${VERSION}/${SAFE_ARTIFACT}.sha256'
+            '${OTA_REMOTE_DIR}/download-linux.conf' \
+            '${OTA_REMOTE_DIR}/releases/v${VERSION}/'*
+  if [[ -f '${OTA_REMOTE_DIR}/download-windows.conf' ]]; then
+    chmod 644 '${OTA_REMOTE_DIR}/download-windows.conf'
+  fi
   docker exec '${OTA_CONTAINER}' nginx -s reload
 "
 
-echo "==> Verifying live public HTTPS OTA manifest at ${OTA_BASE_URL}/latest.json..."
-curl -fsS "${OTA_BASE_URL}/latest.json"
-echo
-echo "==> Verifying public download page & direct redirect..."
-curl -fsSI "${OTA_BASE_URL}/" | head -n 5
-curl -fsSI "${OTA_BASE_URL}/download/linux" | head -n 6
-echo "==> Published Melvor Idle 2 Calculator v${VERSION} to ${OTA_BASE_URL} successfully!"
+echo "==> Published v${VERSION} to ${OTA_BASE_URL}!"
+echo "    Linux:   ${LINUX_URL}"
+if [[ -n "$WIN_URL" ]]; then
+  echo "    Windows: ${WIN_URL}"
+fi
