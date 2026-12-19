@@ -2370,8 +2370,12 @@ pub fn plan_mastery_rush(
         });
     }
 
-    // 4. Exact Multiple-Choice DP Knapsack over Linked-Chain Milestones to minimize total hours
+    // 4. Exact Multiple-Choice DP Knapsack over Activity/Spot Groups to minimize total hours
     //    needed to reach `points_needed`!
+    //    Any ready tasks whose fastest activity is the exact same spot/recipe (e.g. "Fish 100x at
+    //    Windswept Shores" + "Obtain 1 Steadfast Net" at Windswept Shores, or LinkedTask ladders)
+    //    progress simultaneously while doing that single activity, so staying for `max(hours)`
+    //    completes all of them without leaving and returning or double-counting time.
     let mut recommended_steps: Vec<MasteryRushTaskRow> = Vec::new();
     let mut total_rush_hours = 0.0_f64;
     let mut rush_points_gained: i64 = 0;
@@ -2384,13 +2388,16 @@ pub fn plan_mastery_rush(
                 continue;
             }
             let gk = r
-                .linked_chain_root_id
-                .clone()
+                .best_activity_target
+                .as_ref()
+                .and_then(|t| serde_json::to_string(t).ok())
+                .map(|k| format!("act:{k}"))
+                .or_else(|| r.linked_chain_root_id.clone())
                 .unwrap_or_else(|| r.task_id.clone());
             groups.entry(gk).or_default().push(idx);
         }
 
-        // For each chain group, sort milestones by `estimated_hours` ascending and build
+        // For each activity/spot group, sort tasks by `estimated_hours` ascending and build
         // mutually-exclusive stopping options `(cum_points, total_hours, included_row_indices)`.
         let mut chain_options: Vec<Vec<(usize, f64, Vec<usize>)>> =
             Vec::with_capacity(groups.len());
@@ -2407,8 +2414,9 @@ pub fn plan_mastery_rush(
             for ridx in member_indices {
                 cum_pts += rows[ridx].points.max(0) as usize;
                 included.push(ridx);
-                // Because all tasks in a LinkedTask chain share progress on the same activity,
-                // total time to finish up to `ridx` is `rows[ridx].estimated_hours` (NOT the sum!).
+                // Because all tasks in this activity group progress simultaneously at the same
+                // spot/recipe, total time to finish up to `ridx` is `rows[ridx].estimated_hours`
+                // (NOT the sum!).
                 opts.push((cum_pts, rows[ridx].estimated_hours, included.clone()));
             }
             chain_options.push(opts);
@@ -2446,42 +2454,46 @@ pub fn plan_mastery_rush(
             (0..=need).rev().find(|&p| dp[p].is_finite()).unwrap_or(0)
         };
 
-        let mut chosen_groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut chosen_groups: Vec<(f64, Vec<(usize, f64)>)> = Vec::new();
         let mut cur_p = target_p;
         for g_idx in (0..chain_options.len()).rev() {
             if let Some((prev_p, opt_idx)) = parent[g_idx][cur_p] {
-                chosen_groups.push((g_idx, chain_options[g_idx][opt_idx].2.clone()));
+                let indices = &chain_options[g_idx][opt_idx].2;
+                let mut prev_h = 0.0_f64;
+                let mut group_steps: Vec<(usize, f64)> = Vec::with_capacity(indices.len());
+                for &ridx in indices {
+                    let h = rows[ridx].estimated_hours.max(prev_h);
+                    let inc = (h - prev_h).max(0.0);
+                    prev_h = h;
+                    group_steps.push((ridx, inc));
+                }
+                // Keep every task at the same spot bundled together; sort spots by total spot time
+                chosen_groups.push((prev_h, group_steps));
                 cur_p = prev_p;
             }
         }
 
-        // Compute incremental hours inside each chosen chain and sort groups quickest-first
-        let mut flat_selected: Vec<(f64, usize, f64)> = Vec::new();
-        for (_, indices) in chosen_groups {
-            let mut prev_h = 0.0_f64;
-            for ridx in indices {
-                let h = rows[ridx].estimated_hours.max(prev_h);
-                let inc = (h - prev_h).max(0.0);
-                prev_h = h;
-                flat_selected.push((h, ridx, inc));
-            }
-        }
-        flat_selected.sort_by(|a, b| {
-            a.2.total_cmp(&b.2)
-                .then_with(|| a.0.total_cmp(&b.0))
-                .then_with(|| rows[a.1].task_id.cmp(&rows[b.1].task_id))
+        // Sort spot bundles quickest-stop-first so you finish each spot cleanly without backtracking
+        chosen_groups.sort_by(|a, b| {
+            a.0.total_cmp(&b.0).then_with(|| {
+                let ak = a.1.first().map_or("", |(i, _)| rows[*i].task_id.as_str());
+                let bk = b.1.first().map_or("", |(i, _)| rows[*i].task_id.as_str());
+                ak.cmp(bk)
+            })
         });
 
         let mut cum_h = 0.0;
         let mut cum_pts: i64 = 0;
-        for (_, ridx, inc_h) in flat_selected {
-            cum_h += inc_h;
-            cum_pts += rows[ridx].points;
-            rows[ridx].in_recommended_plan = true;
-            rows[ridx].incremental_hours = inc_h;
-            rows[ridx].cumulative_hours = cum_h;
-            rows[ridx].cumulative_points = cum_pts;
-            recommended_steps.push(rows[ridx].clone());
+        for (_, group_steps) in chosen_groups {
+            for (ridx, inc_h) in group_steps {
+                cum_h += inc_h;
+                cum_pts += rows[ridx].points;
+                rows[ridx].in_recommended_plan = true;
+                rows[ridx].incremental_hours = inc_h;
+                rows[ridx].cumulative_hours = cum_h;
+                rows[ridx].cumulative_points = cum_pts;
+                recommended_steps.push(rows[ridx].clone());
+            }
         }
         total_rush_hours = cum_h;
         rush_points_gained = cum_pts;

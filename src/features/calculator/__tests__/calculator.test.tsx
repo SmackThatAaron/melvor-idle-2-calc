@@ -2860,6 +2860,34 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
               upstream_time_share: 0,
               in_recommended_plan: true,
               cumulative_hours: 1.5,
+              cumulative_points: 15,
+            },
+            {
+              task_id: "MelvorBase:MiningTask2",
+              category_id: "MelvorBase:Easy",
+              category_name: "Easy",
+              points: 12,
+              title: "Obtain 1 Clay Shard",
+              detail: "Clay (0.5 Clay Shard/hr)",
+              current_progress: 0,
+              target_progress: 1,
+              remaining_progress: 1,
+              status: "Ready",
+              lock_reason: null,
+              linked_chain_root_id: null,
+              best_activity_name: "Clay",
+              best_activity_icon: null,
+              best_activity_target: {
+                SkillAction: { Mining: { recipe_id: "MelvorBase:Clay" } },
+              },
+              progress_per_hour: 0.5,
+              estimated_hours: 2.0,
+              incremental_hours: 0.5,
+              points_per_hour: 6,
+              hours_per_point: 2.0 / 12,
+              upstream_time_share: 0,
+              in_recommended_plan: true,
+              cumulative_hours: 2.0,
               cumulative_points: 27,
             },
           ],
@@ -2915,7 +2943,11 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
 
     await user.click(screen.getByRole("tab", { name: /Next Mastery Tier/i }));
     expect(await screen.findByText(/Fastest Path to Skilled Miner/i)).toBeInTheDocument();
+    expect(screen.getByTestId("mastery-rush-bundle-1")).toHaveTextContent(
+      /Same spot · 2 simultaneous tasks/i,
+    );
     expect(screen.getAllByText("Mine 250 Clay").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Obtain 1 Clay Shard")).toBeInTheDocument();
     expect(screen.getByText(/\+10% Ore Doubling/i)).toBeInTheDocument();
     expect(seenMasterySkillIds).toContain("MelvorBase:Mining");
     // Redundant skill dropdown must be hidden when locked inside the per-skill view

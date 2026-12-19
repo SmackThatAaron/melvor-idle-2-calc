@@ -11,7 +11,7 @@ import type {
   UpgradeRoiRequest,
 } from "./types";
 
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 
 const MAX_RANKINGS_ENTRIES = 20;

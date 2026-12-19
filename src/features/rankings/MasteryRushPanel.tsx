@@ -328,6 +328,46 @@ export function MasteryRushPanel({
       ? Math.min(100, (report.earned_points / report.target_rank.required_points) * 100)
       : 100;
 
+  // Group consecutive recommended steps that share the same activity/spot so they render
+  // bundled cleanly together with zero unnecessary backtracking.
+  const spotBundles = useMemo(() => {
+    const steps = report?.recommended_steps ?? [];
+    const bundles: Array<{
+      key: string;
+      activityName: string;
+      activityIcon: string | null;
+      activityTarget: ChainTarget | null;
+      totalSpotHours: number;
+      totalSpotPoints: number;
+      startIndex: number;
+      steps: MasteryRushTaskRow[];
+    }> = [];
+    for (let i = 0; i < steps.length; i += 1) {
+      const s = steps[i];
+      const actKey = s.best_activity_target
+        ? JSON.stringify(s.best_activity_target)
+        : s.best_activity_name ?? s.task_id;
+      const last = bundles[bundles.length - 1];
+      if (last && last.key === actKey) {
+        last.steps.push(s);
+        last.totalSpotHours += s.incremental_hours;
+        last.totalSpotPoints += s.points;
+      } else {
+        bundles.push({
+          key: actKey,
+          activityName: s.best_activity_name ?? s.title,
+          activityIcon: s.best_activity_icon ?? null,
+          activityTarget: s.best_activity_target ?? null,
+          totalSpotHours: s.incremental_hours,
+          totalSpotPoints: s.points,
+          startIndex: i,
+          steps: [s],
+        });
+      }
+    }
+    return bundles;
+  }, [report?.recommended_steps]);
+
   return (
     <div className={compact ? "space-y-3 p-3.5" : "space-y-4"} data-testid="mastery-rush-panel">
       {/* Control Bar */}
@@ -586,94 +626,209 @@ export function MasteryRushPanel({
                 <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
                   <span>
-                    Fastest Path to {report.target_rank?.display_name} ({report.recommended_steps.length}{" "}
-                    steps · {formatHours(report.total_rush_hours)} total)
+                    Fastest Path to {report.target_rank?.display_name} ({spotBundles.length}{" "}
+                    {spotBundles.length === 1 ? "spot" : "spots"} · {report.recommended_steps.length}{" "}
+                    {report.recommended_steps.length === 1 ? "task" : "tasks"} ·{" "}
+                    {formatHours(report.total_rush_hours)} total)
                   </span>
                 </div>
                 <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
-                  Linked tasks share progress automatically
+                  Same-spot tasks bundled &amp; timed simultaneously
                 </span>
               </div>
 
               <div className="divide-y divide-[var(--mi2-border)]">
-                {report.recommended_steps.map((step, idx) => {
-                  const pct =
-                    step.target_progress > 0
-                      ? Math.min(100, (step.current_progress / step.target_progress) * 100)
-                      : 0;
+                {spotBundles.map((bundle, bundleIdx) => {
+                  const isMulti = bundle.steps.length > 1;
+                  if (!isMulti) {
+                    const step = bundle.steps[0];
+                    const pct =
+                      step.target_progress > 0
+                        ? Math.min(100, (step.current_progress / step.target_progress) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={step.task_id}
+                        data-testid={`mastery-rush-step-${bundle.startIndex + 1}`}
+                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
+                            {bundleIdx + 1}
+                          </span>
+                          {step.best_activity_icon && (
+                            <GameIcon
+                              iconUrl={step.best_activity_icon}
+                              label={step.best_activity_name ?? step.title}
+                              size={24}
+                              decorative
+                              className="mi2-sprite shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-semibold text-[var(--mi2-text)]">
+                                {step.title}
+                              </span>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
+                                  step.category_name,
+                                )}`}
+                              >
+                                {step.category_name} · +{step.points} pt
+                                {step.points === 1 ? "" : "s"}
+                              </span>
+                              {step.includes_upstream_crafting && (
+                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+                                  incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
+                              <span>
+                                Best method:{" "}
+                                <strong className="text-[var(--mi2-text)]">{step.detail}</strong>
+                              </span>
+                              <span className="mi2-mono text-[10.5px]">
+                                {formatNumber(Math.floor(step.current_progress))} /{" "}
+                                {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-4">
+                          <div className="text-right tabular-nums">
+                            <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
+                              <Clock className="h-3 w-3" aria-hidden="true" />
+                              <span>+{formatHours(step.incremental_hours)}</span>
+                            </div>
+                            <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                              Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
+                              pts
+                            </div>
+                          </div>
+
+                          {step.best_activity_target && onOpenTargetInCalculator && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenTargetInCalculator(step.best_activity_target!)}
+                              className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
+                            >
+                              Open
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  // Bundled multi-task spot card (simultaneous progress at one spot!)
+                  const lastStep = bundle.steps[bundle.steps.length - 1];
                   return (
                     <div
-                      key={step.task_id}
-                      data-testid={`mastery-rush-step-${idx + 1}`}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
+                      key={`bundle-${bundle.key}`}
+                      data-testid={`mastery-rush-bundle-${bundleIdx + 1}`}
+                      className="border-l-2 border-l-[var(--mi2-gold)] bg-[var(--mi2-gold-soft)]/15 px-4 py-2.5"
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
-                          {idx + 1}
-                        </span>
-                        {step.best_activity_icon && (
-                          <GameIcon
-                            iconUrl={step.best_activity_icon}
-                            label={step.best_activity_name ?? step.title}
-                            size={24}
-                            decorative
-                            className="mi2-sprite shrink-0"
-                          />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-[var(--mi2-text)] text-xs">
-                              {step.title}
-                            </span>
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
-                                step.category_name,
-                              )}`}
-                            >
-                              {step.category_name} · +{step.points} pt{step.points === 1 ? "" : "s"}
-                            </span>
-                            {step.includes_upstream_crafting && (
-                              <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
-                                incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
+                            {bundleIdx + 1}
+                          </span>
+                          {bundle.activityIcon && (
+                            <GameIcon
+                              iconUrl={bundle.activityIcon}
+                              label={bundle.activityName}
+                              size={24}
+                              decorative
+                              className="mi2-sprite shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-bold text-[#f5d388]">
+                                {bundle.activityName}
                               </span>
-                            )}
+                              <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                Same spot · {bundle.steps.length} simultaneous tasks · +
+                                {bundle.totalSpotPoints} pts
+                              </span>
+                            </div>
                           </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
-                            <span>
-                              Best method:{" "}
-                              <strong className="text-[var(--mi2-text)]">
-                                {step.detail}
-                              </strong>
-                            </span>
-                            <span className="mi2-mono text-[10.5px]">
-                              {formatNumber(Math.floor(step.current_progress))} /{" "}
-                              {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
-                            </span>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-4">
+                          <div className="text-right tabular-nums">
+                            <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
+                              <Clock className="h-3 w-3" aria-hidden="true" />
+                              <span>{formatHours(bundle.totalSpotHours)} at spot</span>
+                            </div>
+                            <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                              Cumul: {formatHours(lastStep.cumulative_hours)} · +
+                              {lastStep.cumulative_points} pts
+                            </div>
                           </div>
+
+                          {bundle.activityTarget && onOpenTargetInCalculator && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenTargetInCalculator(bundle.activityTarget!)}
+                              className="rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
+                            >
+                              Open
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-4">
-                        <div className="text-right tabular-nums">
-                          <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
-                            <Clock className="h-3 w-3" aria-hidden="true" />
-                            <span>+{formatHours(step.incremental_hours)}</span>
-                          </div>
-                          <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
-                            Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
-                            pts
-                          </div>
-                        </div>
-
-                        {step.best_activity_target && onOpenTargetInCalculator && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenTargetInCalculator(step.best_activity_target!)}
-                            className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
-                          >
-                            Open
-                          </button>
-                        )}
+                      <div className="mt-2 ml-9 space-y-1.5 border-l border-[var(--mi2-border-strong)] pl-3">
+                        {bundle.steps.map((step, subIdx) => {
+                          const pct =
+                            step.target_progress > 0
+                              ? Math.min(100, (step.current_progress / step.target_progress) * 100)
+                              : 0;
+                          return (
+                            <div
+                              key={step.task_id}
+                              data-testid={`mastery-rush-step-${bundle.startIndex + subIdx + 1}`}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--mi2-bg)]/55 px-2.5 py-1.5"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-[var(--mi2-text)]">
+                                    {step.title}
+                                  </span>
+                                  <span
+                                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
+                                      step.category_name,
+                                    )}`}
+                                  >
+                                    {step.category_name} · +{step.points} pt
+                                    {step.points === 1 ? "" : "s"}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-3 text-[10.5px] text-[var(--mi2-text-muted)]">
+                                  <span>{step.detail}</span>
+                                  <span className="mi2-mono">
+                                    {formatNumber(Math.floor(step.current_progress))} /{" "}
+                                    {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="mi2-mono shrink-0 text-right text-[11px] tabular-nums">
+                                <span className="font-semibold text-[var(--mi2-emerald)]">
+                                  {subIdx === 0
+                                    ? formatHours(step.incremental_hours)
+                                    : `+${formatHours(step.incremental_hours)} more`}
+                                </span>
+                                <div className="text-[10px] text-[var(--mi2-text-dim)]">
+                                  at {formatHours(step.estimated_hours)} total here
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );
