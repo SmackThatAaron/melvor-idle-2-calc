@@ -611,6 +611,12 @@ export function RankingsView({
     () => normalizeRankingSkillId(selectedSkillFilter, catalog),
     [selectedSkillFilter, catalog],
   );
+  // Cross-skill Craft-Up Chains (e.g. Hunting drops -> Crafting traps) must never pollute
+  // single-skill XP/hr rankings where the user wants XP strictly for the selected skill.
+  const isSingleSkillXpSort =
+    normalizedSkillId !== null &&
+    (sortColumn === "EffectiveTargetXpPerHr" || sortColumn === "StepOnlyXpPerHr");
+  const effectiveIncludeCraftUps = includeCraftUps && !isSingleSkillXpSort;
 
   const rankingRequest = useMemo<RankingRequest>(
     () => ({
@@ -621,7 +627,7 @@ export function RankingsView({
       preview_locked: previewLocked,
       use_bank_stock: useBankStock,
       optimize_owned_gear: optimizeOwnedGear,
-      include_craft_ups: includeCraftUps,
+      include_craft_ups: effectiveIncludeCraftUps,
     }),
     [
       profile,
@@ -631,7 +637,7 @@ export function RankingsView({
       previewLocked,
       useBankStock,
       optimizeOwnedGear,
-      includeCraftUps,
+      effectiveIncludeCraftUps,
     ],
   );
 
@@ -927,6 +933,19 @@ export function RankingsView({
     const filtered = rows.filter((row) => {
       if (isTier1ForbiddenRow(row)) return false;
       if (!previewLocked && row.requirement_status !== "Unlocked") return false;
+      if (isSingleSkillXpSort && normalizedSkillId) {
+        if (normalizedSkillId === "MelvorBase:Combat") {
+          if (
+            row.skill_id !== "MelvorBase:Combat" &&
+            row.skill_id !== "MelvorBase:Slayer" &&
+            !combatSkillIds.has(row.skill_id)
+          ) {
+            return false;
+          }
+        } else if (row.skill_id !== normalizedSkillId) {
+          return false;
+        }
+      }
       if (!matchesMoneyGuideCategory(row, categoryFilter, combatSkillIds)) return false;
       const isEndless = row.is_endless !== false;
       if (sustainabilityFilter === "Endless" && !isEndless) return false;
@@ -1000,6 +1019,8 @@ export function RankingsView({
     combatAreaFilter,
     combatSkillIds,
     previewLocked,
+    isSingleSkillXpSort,
+    normalizedSkillId,
     skillNameMap,
     areaNameMap,
     sortColumn,
@@ -1350,16 +1371,27 @@ export function RankingsView({
             {selectedSkillFilter !== "" && (
               <button
                 type="button"
-                aria-pressed={includeCraftUps}
+                disabled={isSingleSkillXpSort}
+                aria-pressed={effectiveIncludeCraftUps}
                 onClick={() => setIncludeCraftUps((v) => !v)}
-                title="Include downstream recipes you can craft from this skill's raw drops (accounting for all sub-material gathering and crafting times)"
+                title={
+                  isSingleSkillXpSort
+                    ? "Craft-Up Chains include other processing skills (e.g. Crafting/Smithing) and are automatically excluded when ranking single-skill XP/hr"
+                    : "Include downstream recipes you can craft from this skill's raw drops (accounting for all sub-material gathering and crafting times)"
+                }
                 className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                  includeCraftUps
-                    ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
-                    : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+                  isSingleSkillXpSort
+                    ? "cursor-not-allowed border-slate-800 bg-slate-950/60 text-slate-500 opacity-75"
+                    : effectiveIncludeCraftUps
+                      ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                      : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {includeCraftUps ? "+ Craft-Up Chains" : "Raw Only"}
+                {isSingleSkillXpSort
+                  ? "Same-Skill XP Only"
+                  : effectiveIncludeCraftUps
+                    ? "+ Craft-Up Chains"
+                    : "Raw Only"}
               </button>
             )}
 

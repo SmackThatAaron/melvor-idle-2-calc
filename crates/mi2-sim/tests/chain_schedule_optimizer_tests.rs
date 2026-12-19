@@ -9902,6 +9902,36 @@ fn live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi() {
         );
     }
 
+    // 1b. Single-skill XP ranking (Hunting + EffectiveTargetXpPerHr) must NEVER include cross-skill
+    //     downstream craft-up recipes (e.g. Crafting traps) even if include_craft_ups == true!
+    let xp_rows = runner
+        .rank_skill_methods_with_config(
+            &profile,
+            Some("MelvorBase:Hunting"),
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                use_bank_stock: true,
+                optimize_owned_gear: false,
+                include_craft_ups: true,
+                trials: 8,
+                steady_state_hours: 4.0,
+                ..mi2_sim::runner::RankingSimOptions::default()
+            },
+            &token,
+            |_| {},
+        )
+        .expect("Hunting XP rankings succeed");
+    assert!(!xp_rows.is_empty(), "expected Hunting XP rows");
+    assert!(
+        xp_rows.iter().all(|r| r.skill_id == "MelvorBase:Hunting"),
+        "Hunting EffectiveTargetXpPerHr must strictly contain MelvorBase:Hunting rows, found: {:?}",
+        xp_rows
+            .iter()
+            .filter(|r| r.skill_id != "MelvorBase:Hunting")
+            .map(|r| (&r.display_name, &r.skill_id))
+            .collect::<Vec<_>>()
+    );
+
     // 2. Expanded Upgrade ROI on a Thieving or Agility activity must evaluate non-Shop/Astrology
     //    upgrades (Agility Shortcuts/Techniques, Thieving Distractions/Heists, Gear, Mastery, Pets)!
     if let Some(course) = catalog

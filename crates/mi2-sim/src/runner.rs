@@ -1096,11 +1096,14 @@ impl SimRunner {
             return Err(SimError::Cancelled);
         }
 
+        let effective_include_craft_ups = options.include_craft_ups
+            && !(skill_id.is_some()
+                && matches!(objective, ObjectiveMetric::EffectiveTargetXpPerHr));
         let candidates = self.enumerate_ranking_candidates(
             profile,
             skill_id,
             options.preview_locked,
-            options.include_craft_ups,
+            effective_include_craft_ups,
         );
         let mut non_combat_candidates: Vec<RankingCandidate> = Vec::new();
         let mut combat_candidates: Vec<RankingCandidate> = Vec::new();
@@ -5087,14 +5090,13 @@ fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
         })
         .collect();
 
+    // Track which downstream craft-up rows actually beat at least one upstream step on GP/hr
+    let mut best_gp_craft_up_indices: BTreeSet<usize> = BTreeSet::new();
+
     for (idx, row) in rows.iter_mut().enumerate() {
         let key = (row.skill_id.clone(), row.target_id.clone());
         let Some(down_indices) = downstream_by_step.get(&key) else {
-            // If this row is itself a multi-step craft-up with no further downstream craft-ups,
-            // it is a terminal craft-up stopping point.
-            if row.chain_steps.len() > 1 && row.rank_score > -1e11 {
-                row.is_best_stop = true;
-            }
+            row.is_best_stop = false;
             continue;
         };
 
@@ -5106,21 +5108,18 @@ fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
             continue;
         }
 
+        // Best-stop craft-up comparison is strictly about True Net GP/hr (never cross-skill XP).
         unique_down.sort_by(|&a, &b| {
             snaps[b]
-                .rank_score
-                .total_cmp(&snaps[a].rank_score)
-                .then_with(|| {
-                    snaps[b]
-                        .true_net_gp_per_hr
-                        .total_cmp(&snaps[a].true_net_gp_per_hr)
-                })
+                .true_net_gp_per_hr
+                .total_cmp(&snaps[a].true_net_gp_per_hr)
+                .then_with(|| snaps[b].rank_score.total_cmp(&snaps[a].rank_score))
                 .then_with(|| snaps[a].display_name.cmp(&snaps[b].display_name))
         });
 
         let best_down_idx = unique_down[0];
         let best_down = &snaps[best_down_idx];
-        let downstream_beats_here = best_down.rank_score > row.rank_score + 0.5;
+        let downstream_beats_here = best_down.true_net_gp_per_hr > row.true_net_gp_per_hr + 0.5;
 
         if downstream_beats_here {
             row.is_best_stop = false;
@@ -5128,6 +5127,7 @@ fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
             row.best_stop_delta_gp_per_hr =
                 Some(best_down.true_net_gp_per_hr - row.true_net_gp_per_hr);
             row.best_stop_target = Some(best_down.target.clone());
+            best_gp_craft_up_indices.insert(best_down_idx);
         } else {
             row.is_best_stop = true;
             row.best_stop_label = None;
@@ -5157,6 +5157,15 @@ fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
                 }
             })
             .collect();
+    }
+
+    // Mark terminal craft-up rows as `★ Best Stop` ONLY if they actually beat an upstream step on GP/hr
+    for winning_idx in best_gp_craft_up_indices {
+        if let Some(row) = rows.get_mut(winning_idx)
+            && row.best_stop_label.is_none()
+        {
+            row.is_best_stop = true;
+        }
     }
 }
 
