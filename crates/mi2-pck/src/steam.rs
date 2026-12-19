@@ -4,12 +4,17 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::PckError;
+use crate::{PckArchive, PckError};
 
-const MELVOR_APP_FOLDER: &str = "Melvor Idle 2";
-const LINUX_BINARY_NAME: &str = "MelvorIdle2.x86_64";
-const WINDOWS_BINARY_NAME: &str = "MelvorIdle2.exe";
-const SIBLING_PCK_NAME: &str = "MelvorIdle2.pck";
+const MELVOR_APP_ID: &str = "3218350";
+const MELVOR_APP_FOLDERS: &[&str] = &["Melvor Idle 2", "MelvorIdle2", "Melvor Idle 2 Playtest"];
+const LINUX_BINARY_NAMES: &[&str] = &["MelvorIdle2.x86_64", "Melvor Idle 2.x86_64"];
+const WINDOWS_BINARY_NAMES: &[&str] = &[
+    "MelvorIdle2.exe",
+    "Melvor Idle 2.exe",
+    "MelvorIdle2.windows.x86_64.exe",
+];
+const SIBLING_PCK_NAMES: &[&str] = &["MelvorIdle2.pck", "Melvor Idle 2.pck"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteamPlatform {
@@ -47,6 +52,24 @@ pub fn parse_library_folders_vdf(contents: &str) -> Vec<PathBuf> {
     }
 
     paths
+}
+
+/// Extracts `"installdir"` from a Steam `appmanifest_<appid>.acf` file.
+pub fn parse_appmanifest_installdir(contents: &str) -> Option<String> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let tokens = parse_vdf_quoted_tokens(line);
+        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("installdir") {
+            let dir = unescape_vdf_string(&tokens[1]);
+            if !dir.is_empty() {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
 fn parse_vdf_quoted_tokens(line: &str) -> Vec<String> {
@@ -103,75 +126,197 @@ fn unescape_vdf_string(raw: &str) -> String {
 
 /// Detects a local Melvor Idle 2 Steam installation (strictly read-only).
 ///
-/// If `custom_dir` is provided, checks that directory (or binary file path directly) for
-/// `MelvorIdle2.x86_64` or `MelvorIdle2.exe`. Otherwise, scans standard platform Steam roots
-/// and all library folders listed in `steamapps/libraryfolders.vdf`.
+/// If `custom_dir` is provided, accepts:
+/// - the game executable or `.pck` file directly,
+/// - the `Melvor Idle 2` game folder, or
+/// - a Steam root / SteamLibrary / `steamapps` / `common` folder (scanning `libraryfolders.vdf`
+///   and `appmanifest_3218350.acf` inside it).
+///
+/// Otherwise, scans standard platform Steam roots, Windows registry keys, `libraryfolders.vdf`,
+/// `appmanifest_3218350.acf`, and common secondary library drives.
 pub fn detect_melvor_install(custom_dir: Option<&Path>) -> Result<MelvorInstall, PckError> {
     if let Some(dir) = custom_dir {
-        return resolve_install_from_path(dir).ok_or_else(|| {
-            PckError::InstallNotFound(format!(
-                "Melvor Idle 2 binary ({LINUX_BINARY_NAME}, {WINDOWS_BINARY_NAME}, or {SIBLING_PCK_NAME}) not found at {}",
-                dir.display()
-            ))
-        });
+        if let Some(install) = resolve_install_from_path(dir) {
+            return Ok(install);
+        }
+        // User may have picked their Steam root, SteamLibrary, `steamapps`, or `common` folder.
+        let mut custom_libs = Vec::new();
+        let mut seen = HashSet::new();
+        collect_steam_libraries(dir, &mut custom_libs, &mut seen);
+        for lib in &custom_libs {
+            if let Some(install) = find_install_in_library(lib) {
+                return Ok(install);
+            }
+        }
+        // Also check direct child folders if user selected `steamapps/common` or `steamapps`.
+        for folder in MELVOR_APP_FOLDERS {
+            if let Some(install) = resolve_install_from_path(&dir.join(folder)) {
+                return Ok(install);
+            }
+            if let Some(install) = resolve_install_from_path(&dir.join("common").join(folder)) {
+                return Ok(install);
+            }
+        }
+        if let Ok(acf) = fs::read_to_string(dir.join(format!("appmanifest_{MELVOR_APP_ID}.acf")))
+            && let Some(installdir) = parse_appmanifest_installdir(&acf)
+            && let Some(install) = resolve_install_from_path(&dir.join("common").join(installdir))
+        {
+            return Ok(install);
+        }
+
+        return Err(PckError::InstallNotFound(format!(
+            "Melvor Idle 2 executable or .pck not found at {}",
+            dir.display()
+        )));
     }
 
     let mut candidate_libraries = Vec::new();
     let mut seen_libs = HashSet::new();
 
     for steam_root in platform_steam_roots() {
-        if seen_libs.insert(steam_root.clone()) {
-            candidate_libraries.push(steam_root.clone());
-        }
-        let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(vdf_contents) = fs::read_to_string(&vdf_path) {
-            for lib in parse_library_folders_vdf(&vdf_contents) {
-                if seen_libs.insert(lib.clone()) {
-                    candidate_libraries.push(lib);
-                }
-            }
-        }
+        collect_steam_libraries(&steam_root, &mut candidate_libraries, &mut seen_libs);
     }
 
     for lib in &candidate_libraries {
-        let game_dir = lib.join("steamapps").join("common").join(MELVOR_APP_FOLDER);
-        if let Some(install) = resolve_install_from_path(&game_dir) {
+        if let Some(install) = find_install_in_library(lib) {
             return Ok(install);
         }
     }
 
+    let searched_preview = candidate_libraries
+        .iter()
+        .take(6)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(PckError::InstallNotFound(format!(
-        "Could not locate Melvor Idle 2 across {} Steam library path(s)",
-        candidate_libraries.len()
+        "Could not locate Melvor Idle 2 across {} Steam library path(s) [{}]. Click 'Steam Folder' and select your Steam or Melvor Idle 2 install directory.",
+        candidate_libraries.len(),
+        searched_preview
     )))
+}
+
+fn collect_steam_libraries(steam_root: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    if seen.insert(steam_root.to_path_buf()) {
+        out.push(steam_root.to_path_buf());
+    }
+    for vdf_rel in [
+        Path::new("steamapps").join("libraryfolders.vdf"),
+        Path::new("config").join("libraryfolders.vdf"),
+        PathBuf::from("libraryfolders.vdf"),
+    ] {
+        let vdf_path = steam_root.join(vdf_rel);
+        if let Ok(vdf_contents) = fs::read_to_string(&vdf_path) {
+            for lib in parse_library_folders_vdf(&vdf_contents) {
+                if seen.insert(lib.clone()) {
+                    out.push(lib);
+                }
+            }
+        }
+    }
+}
+
+fn find_install_in_library(lib: &Path) -> Option<MelvorInstall> {
+    let steamapps = lib.join("steamapps");
+    let manifest_path = steamapps.join(format!("appmanifest_{MELVOR_APP_ID}.acf"));
+    if let Ok(acf) = fs::read_to_string(&manifest_path)
+        && let Some(installdir) = parse_appmanifest_installdir(&acf)
+        && let Some(install) = resolve_install_from_path(&steamapps.join("common").join(installdir))
+    {
+        return Some(install);
+    }
+
+    for folder in MELVOR_APP_FOLDERS {
+        let game_dir = steamapps.join("common").join(folder);
+        if let Some(install) = resolve_install_from_path(&game_dir) {
+            return Some(install);
+        }
+    }
+    None
+}
+
+fn find_sibling_pck(dir: &Path, stem: Option<&str>) -> Option<PathBuf> {
+    if let Some(s) = stem {
+        let exact = dir.join(format!("{s}.pck"));
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    for name in SIBLING_PCK_NAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Fallback: any `.pck` file in the directory (largest first)
+    let mut pcks: Vec<(u64, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pck"))
+        })
+        .map(|p| {
+            let len = fs::metadata(&p).map_or(0, |m| m.len());
+            (len, p)
+        })
+        .collect();
+    pcks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, p) in &pcks {
+        if PckArchive::open(p).is_ok() {
+            return Some(p.clone());
+        }
+    }
+    pcks.into_iter().next().map(|(_, p)| p)
+}
+
+fn is_ignored_helper_exe(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains("unins")
+        || lower.contains("crash")
+        || lower.contains("redist")
+        || lower.contains("dxsetup")
+        || lower.contains("vcredist")
+        || lower.contains("dotnet")
+        || lower.contains("console")
 }
 
 fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
     if path.is_file() {
         let name = path.file_name()?.to_string_lossy();
         let root_dir = path.parent()?.to_path_buf();
-        let platform = if name.eq_ignore_ascii_case(WINDOWS_BINARY_NAME) {
-            SteamPlatform::Windows
-        } else if name.eq_ignore_ascii_case(LINUX_BINARY_NAME) {
-            SteamPlatform::Linux
-        } else if path
+        let ext = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pck"))
-        {
-            infer_platform_in_dir(&root_dir)
-        } else {
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+
+        let is_pck = ext.eq_ignore_ascii_case("pck");
+        let is_exe = ext.eq_ignore_ascii_case("exe");
+        let is_linux_bin = ext.eq_ignore_ascii_case("x86_64")
+            || LINUX_BINARY_NAMES
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n));
+
+        if !is_pck && !is_exe && !is_linux_bin {
             return None;
+        }
+
+        let platform = if is_exe {
+            SteamPlatform::Windows
+        } else if is_linux_bin {
+            SteamPlatform::Linux
+        } else {
+            infer_platform_in_dir(&root_dir)
         };
 
-        // For non-embedded Godot exports where a sibling `MelvorIdle2.pck` holds the pack data
-        // next to the executable, point directly at the sibling `.pck`.
-        let binary_path = if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pck"))
-        {
-            let sibling_pck = root_dir.join(SIBLING_PCK_NAME);
-            if sibling_pck.is_file() {
-                sibling_pck
+        // For non-embedded Godot exports where a sibling `.pck` holds the pack data next to the
+        // executable, prefer the sibling `.pck` when present.
+        let binary_path = if !is_pck {
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            if let Some(pck) = find_sibling_pck(&root_dir, stem) {
+                pck
             } else {
                 path.to_path_buf()
             }
@@ -190,29 +335,34 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
         return None;
     }
 
-    // Prefer a sibling `MelvorIdle2.pck` when present (non-embedded Godot export).
-    let sibling_pck = path.join(SIBLING_PCK_NAME);
-    if sibling_pck.is_file() {
+    // 1. Prefer a sibling `.pck` when present (non-embedded Godot export).
+    if let Some(pck) = find_sibling_pck(path, None) {
         return Some(MelvorInstall {
             root_dir: path.to_path_buf(),
-            binary_path: sibling_pck,
+            binary_path: pck,
             platform: infer_platform_in_dir(path),
         });
     }
 
-    let checks: &[(&str, SteamPlatform)] = if cfg!(windows) {
-        &[
-            (WINDOWS_BINARY_NAME, SteamPlatform::Windows),
-            (LINUX_BINARY_NAME, SteamPlatform::Linux),
-        ]
+    // 2. Check known executable names on the current platform first, then cross-platform.
+    let mut known_checks: Vec<(&str, SteamPlatform)> = Vec::new();
+    if cfg!(windows) {
+        for &n in WINDOWS_BINARY_NAMES {
+            known_checks.push((n, SteamPlatform::Windows));
+        }
+        for &n in LINUX_BINARY_NAMES {
+            known_checks.push((n, SteamPlatform::Linux));
+        }
     } else {
-        &[
-            (LINUX_BINARY_NAME, SteamPlatform::Linux),
-            (WINDOWS_BINARY_NAME, SteamPlatform::Windows),
-        ]
-    };
+        for &n in LINUX_BINARY_NAMES {
+            known_checks.push((n, SteamPlatform::Linux));
+        }
+        for &n in WINDOWS_BINARY_NAMES {
+            known_checks.push((n, SteamPlatform::Windows));
+        }
+    }
 
-    for &(binary_name, platform) in checks {
+    for (binary_name, platform) in known_checks {
         let candidate = path.join(binary_name);
         if candidate.is_file() {
             return Some(MelvorInstall {
@@ -223,15 +373,60 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
         }
     }
 
+    // 3. Dynamic scan: find any `.exe` or `.x86_64` in `path` containing a valid Godot PCK
+    //    (largest file first so the main game executable is checked first regardless of filename).
+    let mut dynamic_candidates: Vec<(u64, PathBuf, SteamPlatform)> = fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            if !p.is_file() {
+                return None;
+            }
+            let fname = p.file_name()?.to_string_lossy();
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            let platform = if ext.eq_ignore_ascii_case("exe") && !is_ignored_helper_exe(&fname) {
+                SteamPlatform::Windows
+            } else if ext.eq_ignore_ascii_case("x86_64") {
+                SteamPlatform::Linux
+            } else {
+                return None;
+            };
+            let len = fs::metadata(&p).map_or(0, |m| m.len());
+            Some((len, p, platform))
+        })
+        .collect();
+    dynamic_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, candidate, platform) in &dynamic_candidates {
+        if PckArchive::open(candidate).is_ok() {
+            return Some(MelvorInstall {
+                root_dir: path.to_path_buf(),
+                binary_path: candidate.clone(),
+                platform: *platform,
+            });
+        }
+    }
+
     None
 }
 
 fn infer_platform_in_dir(dir: &Path) -> SteamPlatform {
-    if dir.join(WINDOWS_BINARY_NAME).is_file() {
+    let has_any_exe = || {
+        fs::read_dir(dir).ok().is_some_and(|rd| {
+            rd.flatten().any(|e| {
+                e.path().is_file()
+                    && e.path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            })
+        })
+    };
+    if WINDOWS_BINARY_NAMES.iter().any(|n| dir.join(n).is_file()) {
         SteamPlatform::Windows
-    } else if dir.join(LINUX_BINARY_NAME).is_file() {
+    } else if LINUX_BINARY_NAMES.iter().any(|n| dir.join(n).is_file()) {
         SteamPlatform::Linux
-    } else if cfg!(windows) {
+    } else if cfg!(windows) || has_any_exe() {
         SteamPlatform::Windows
     } else {
         SteamPlatform::Linux
@@ -262,10 +457,15 @@ fn platform_steam_roots() -> Vec<PathBuf> {
         use winreg::RegKey;
         use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam")
-            && let Ok(path) = key.get_value::<String, _>("SteamPath")
-        {
-            roots.push(PathBuf::from(path));
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam") {
+            if let Ok(path) = key.get_value::<String, _>("SteamPath") {
+                roots.push(PathBuf::from(path));
+            }
+            if let Ok(exe) = key.get_value::<String, _>("SteamExe")
+                && let Some(parent) = Path::new(&exe).parent()
+            {
+                roots.push(parent.to_path_buf());
+            }
         }
         if let Ok(key) =
             RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey("SOFTWARE\\WOW6432Node\\Valve\\Steam")
@@ -278,8 +478,24 @@ fn platform_steam_roots() -> Vec<PathBuf> {
         {
             roots.push(PathBuf::from(path));
         }
-        roots.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
-        roots.push(PathBuf::from(r"C:\Program Files\Steam"));
+
+        // Standard Windows Steam & SteamLibrary fallback locations across common drives
+        for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+            let candidates = [
+                format!(r"{drive}:\Program Files (x86)\Steam"),
+                format!(r"{drive}:\Program Files\Steam"),
+                format!(r"{drive}:\Steam"),
+                format!(r"{drive}:\SteamLibrary"),
+                format!(r"{drive}:\Games\Steam"),
+                format!(r"{drive}:\Games\SteamLibrary"),
+            ];
+            for c in candidates {
+                let p = PathBuf::from(c);
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+        }
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]

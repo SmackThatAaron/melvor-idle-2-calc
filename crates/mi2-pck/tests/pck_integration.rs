@@ -729,3 +729,45 @@ fn test_svg_icon_extraction_and_manifest_path_validation() {
         .expect("re-extracted GoldPieces.svg");
     assert!(fixed_gold.starts_with(cache.path().join("icons")));
 }
+
+#[test]
+fn test_windows_steam_root_appmanifest_and_dynamic_exe_detection() {
+    let base_json = br#"{"Objects":[{"Id":"MelvorBase:Test"}]}"#;
+    let po_bytes = b"msgid \"Test\"\nmsgstr \"Test\"\n";
+    let pck_bytes = make_synthetic_pck_v4(&[
+        ("Data/Packages/MelvorBase.json", base_json, 0),
+        ("Locale/en_GB.po", po_bytes, 0),
+    ]);
+
+    // Build an appended-PCK fake Windows `.exe` with a non-default name (`GamesByMalcs.Melvor2.exe`)
+    let mut fake_exe = vec![b'M', b'Z'];
+    fake_exe.resize(512, 0);
+    fake_exe.extend_from_slice(&pck_bytes);
+    fake_exe.extend_from_slice(&(pck_bytes.len() as u64).to_le_bytes());
+    fake_exe.extend_from_slice(b"GDPC");
+
+    let steam_root = tempfile::tempdir().expect("steam_root");
+    let steamapps = steam_root.path().join("steamapps");
+    let custom_dir = steamapps.join("common").join("Melvor Idle 2 Custom");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(
+        steamapps.join("appmanifest_3218350.acf"),
+        "\"AppState\"\n{\n\t\"appid\"\t\t\"3218350\"\n\t\"installdir\"\t\t\"Melvor Idle 2 Custom\"\n}\n",
+    )
+    .unwrap();
+    let exe_path = custom_dir.join("GamesByMalcs.Melvor2.exe");
+    fs::write(&exe_path, &fake_exe).unwrap();
+
+    // Selecting the Steam root folder itself resolves via appmanifest_3218350.acf + dynamic PCK scan
+    let install = detect_melvor_install(Some(steam_root.path())).expect("detect via Steam root");
+    assert_eq!(install.binary_path, exe_path);
+    assert_eq!(install.platform, mi2_pck::steam::SteamPlatform::Windows);
+
+    // Selecting the game folder directly also works for `Melvor Idle 2.exe` (with spaces)
+    let dir2 = tempfile::tempdir().expect("dir2");
+    let spaced_exe = dir2.path().join("Melvor Idle 2.exe");
+    fs::write(&spaced_exe, &fake_exe).unwrap();
+    let install2 = detect_melvor_install(Some(dir2.path())).expect("detect spaced exe");
+    assert_eq!(install2.binary_path, spaced_exe);
+    assert_eq!(install2.platform, mi2_pck::steam::SteamPlatform::Windows);
+}

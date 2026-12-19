@@ -42,15 +42,31 @@ pub struct DiscoveredSave {
 /// Discovers local Melvor Idle 2 `.sav` files strictly read-only across platform locations:
 /// - Linux: `~/.local/share/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav`
 /// - Windows: `%APPDATA%\Games By Malcs\Melvor Idle 2\steam\<steamId>\saves\*.sav`
+///   (plus `%LOCALAPPDATA%` and `Godot\app_userdata\Melvor Idle 2` fallbacks)
 pub fn discover_local_saves() -> Vec<DiscoveredSave> {
     let mut roots = Vec::new();
-    if let Some(local_data) = dirs::data_local_dir() {
+    if let Some(roaming_data) = dirs::data_dir() {
+        roots.push(roaming_data);
+    }
+    if let Some(local_data) = dirs::data_local_dir()
+        && !roots.contains(&local_data)
+    {
         roots.push(local_data);
     }
-    if let Some(roaming_data) = dirs::data_dir()
-        && !roots.contains(&roaming_data)
+    #[cfg(windows)]
     {
-        roots.push(roaming_data);
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let p = PathBuf::from(appdata);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_appdata);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
     }
     discover_local_saves_in_roots(&roots)
 }
@@ -64,18 +80,7 @@ pub fn discover_local_saves_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSave> {
     let mut discovered = Vec::new();
 
     for root in roots {
-        let steam_dir = resolve_steam_saves_parent(root);
-        let Ok(steam_entries) = fs::read_dir(&steam_dir) else {
-            continue;
-        };
-
-        for steam_entry in steam_entries.flatten() {
-            let steam_path = steam_entry.path();
-            if !steam_path.is_dir() {
-                continue;
-            }
-            let steam_id = steam_entry.file_name().to_string_lossy().to_string();
-            let saves_dir = steam_path.join("saves");
+        for (steam_id, saves_dir) in resolve_candidate_save_dirs(root) {
             let Ok(save_entries) = fs::read_dir(&saves_dir) else {
                 continue;
             };
@@ -152,19 +157,46 @@ pub fn discover_local_saves_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSave> {
     discovered
 }
 
-fn resolve_steam_saves_parent(root: &Path) -> PathBuf {
-    let nested = root
-        .join("Games By Malcs")
-        .join("Melvor Idle 2")
-        .join("steam");
-    if nested.is_dir() {
-        return nested;
+fn resolve_candidate_save_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut dirs_out = Vec::new();
+    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let app_bases = [
+        root.join("Games By Malcs").join("Melvor Idle 2"),
+        root.join("Godot")
+            .join("app_userdata")
+            .join("Melvor Idle 2"),
+        root.to_path_buf(),
+    ];
+
+    for base in app_bases {
+        let steam_dir = base.join("steam");
+        if let Ok(steam_entries) = fs::read_dir(&steam_dir) {
+            for steam_entry in steam_entries.flatten() {
+                let steam_path = steam_entry.path();
+                if !steam_path.is_dir() {
+                    continue;
+                }
+                let steam_id = steam_entry.file_name().to_string_lossy().to_string();
+                let saves_dir = steam_path.join("saves");
+                if saves_dir.is_dir() && seen_dirs.insert(saves_dir.clone()) {
+                    dirs_out.push((steam_id, saves_dir));
+                }
+            }
+        }
+
+        for (label, rel) in [
+            ("local", Path::new("local").join("saves")),
+            ("local", PathBuf::from("saves")),
+        ] {
+            let saves_dir = base.join(rel);
+            if saves_dir.is_dir() && seen_dirs.insert(saves_dir.clone()) {
+                dirs_out.push((label.to_string(), saves_dir));
+            }
+        }
     }
-    let direct_steam = root.join("steam");
-    if direct_steam.is_dir() {
-        return direct_steam;
-    }
-    nested
+
+    dirs_out
 }
 
 /// Imports a local Melvor Idle 2 `.sav` file strictly read-only into a [`PlayerProfile`].

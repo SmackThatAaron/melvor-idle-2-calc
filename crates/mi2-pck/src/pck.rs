@@ -457,11 +457,51 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
                             return Ok(Some(pck_start));
                         }
                     }
+                    if let Some(pck_start) = scan_trailing_gdpc_footer(file, cert_offset, file_len)?
+                    {
+                        return Ok(Some(pck_start));
+                    }
                 }
             }
         }
     }
 
+    // 2c. Broad Windows PE fallback: scan the last 64 KiB before `file_len` (or Authenticode cert
+    //     table) for a valid `<Q4s` `GDPC` footer in case SteamStub or Authenticode appended
+    //     non-standard alignment padding.
+    if let Some(pck_start) = scan_trailing_gdpc_footer(file, file_len, file_len)? {
+        return Ok(Some(pck_start));
+    }
+
+    Ok(None)
+}
+
+fn scan_trailing_gdpc_footer(
+    file: &mut File,
+    end_offset: u64,
+    file_len: u64,
+) -> Result<Option<u64>, PckError> {
+    let clamped_end = end_offset.min(file_len);
+    if clamped_end < 12 {
+        return Ok(None);
+    }
+    let window_len = clamped_end.min(65_536) as usize;
+    let window_start = clamped_end - window_len as u64;
+    file.seek(SeekFrom::Start(window_start))?;
+    let mut buf = vec![0u8; window_len];
+    file.read_exact(&mut buf)?;
+
+    // Search backwards for `GDPC` footer magic.
+    let mut pos = buf.len();
+    while pos >= 12 {
+        pos -= 1;
+        if pos + 4 <= buf.len() && &buf[pos..pos + 4] == PCK_MAGIC {
+            let candidate_end = window_start + (pos as u64) + 4;
+            if let Ok(Some(pck_start)) = try_read_footer_before(file, candidate_end, file_len) {
+                return Ok(Some(pck_start));
+            }
+        }
+    }
     Ok(None)
 }
 
