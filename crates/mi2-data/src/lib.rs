@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::acquisition::AcquisitionIndex;
 use crate::availability::{Tier1FilterStats, apply_tier1_availability_gate};
 pub use crate::profile::{
-    AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingProfileState, OwnedPool,
-    PlayerProfile, RanchingProfileState, SkillLoadout, SkillProgress, SlayerPreferences,
+    AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingProfileState, MasteryTaskProgress,
+    OwnedPool, PlayerProfile, RanchingProfileState, SkillLoadout, SkillProgress, SlayerPreferences,
     TimeWeatherConfig,
 };
 use crate::raw::{

@@ -1,0 +1,762 @@
+import {
+  AlertTriangle,
+  ArrowRight,
+  Award,
+  CheckCircle2,
+  Clock,
+  Lock,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { GameIcon } from "../../components/GameIcon";
+import { formatHours, formatNumber } from "../../lib/format";
+import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
+import { planMasteryRush } from "../../lib/ipc";
+import {
+  buildMasteryRushCacheKey,
+  formatCacheAge,
+  getCachedMasteryRush,
+  setCachedMasteryRush,
+  subscribeSimCache,
+} from "../../lib/simCache";
+import type {
+  CatalogIndexDto,
+  ChainTarget,
+  MasteryRushReport,
+  MasteryRushRequest,
+  MasteryRushTaskRow,
+  PlayerProfile,
+} from "../../lib/types";
+
+export interface MasteryRushPanelProps {
+  catalog: CatalogIndexDto | null;
+  profile: PlayerProfile;
+  initialSkillId?: string | null;
+  useBankStock: boolean;
+  onChangeUseBankStock: (useBank: boolean) => void;
+  onOpenTargetInCalculator?: (target: ChainTarget) => void;
+}
+
+type TaskSortKey = "eta" | "ptsPerHr" | "points" | "progressPct";
+
+function categoryBadgeClass(catName: string): string {
+  const lower = catName.toLowerCase();
+  if (lower.includes("novice")) {
+    return "border-slate-600/60 bg-slate-800/70 text-slate-200";
+  }
+  if (lower.includes("easy")) {
+    return "border-emerald-500/45 bg-emerald-500/15 text-emerald-200";
+  }
+  if (lower.includes("adept")) {
+    return "border-sky-500/45 bg-sky-500/15 text-sky-200";
+  }
+  if (lower.includes("intermediate")) {
+    return "border-indigo-500/45 bg-indigo-500/15 text-indigo-200";
+  }
+  if (lower.includes("hard")) {
+    return "border-amber-500/45 bg-amber-500/15 text-amber-200";
+  }
+  return "border-rose-500/45 bg-rose-500/15 text-rose-200";
+}
+
+export function MasteryRushPanel({
+  catalog,
+  profile,
+  initialSkillId = null,
+  useBankStock,
+  onChangeUseBankStock,
+  onOpenTargetInCalculator,
+}: MasteryRushPanelProps) {
+  const masterySkills = useMemo(() => {
+    const skills = catalog?.skills ?? [];
+    const rankSkillIds = new Set<string>();
+    for (const r of catalog?.mastery_guild_ranks ?? []) {
+      if (r.skill_id) rankSkillIds.add(r.skill_id);
+    }
+    const seen = new Set<string>();
+    const list: Array<{ id: string; display_name: string; icon_url: string | null }> = [];
+    if (rankSkillIds.size > 0) {
+      for (const s of skills) {
+        if (rankSkillIds.has(s.id) && !seen.has(s.id)) {
+          seen.add(s.id);
+          list.push({ id: s.id, display_name: s.display_name, icon_url: s.icon_url });
+        }
+      }
+      for (const id of rankSkillIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          list.push({
+            id,
+            display_name: id.split(":").pop() ?? id,
+            icon_url: getSkillIconUrl(catalog, id) ?? getGameUiIcon(catalog, "combat"),
+          });
+        }
+      }
+      return list;
+    }
+    for (const s of skills) {
+      if (!seen.has(s.id)) {
+        seen.add(s.id);
+        list.push({ id: s.id, display_name: s.display_name, icon_url: s.icon_url });
+      }
+    }
+    if (!seen.has("MelvorBase:Combat")) {
+      list.push({
+        id: "MelvorBase:Combat",
+        display_name: "Combat",
+        icon_url: getGameUiIcon(catalog, "combat"),
+      });
+    }
+    return list;
+  }, [catalog]);
+
+  const [selectedSkillId, setSelectedSkillId] = useState<string>(() => {
+    if (initialSkillId && initialSkillId !== "") return initialSkillId;
+    return masterySkills[0]?.id ?? "MelvorBase:Woodcutting";
+  });
+  const [targetRankId, setTargetRankId] = useState<string>("");
+  const [includeLocked, setIncludeLocked] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
+
+  const [report, setReport] = useState<MasteryRushReport | null>(null);
+  const [cachedAtMs, setCachedAtMs] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const reqSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (initialSkillId && initialSkillId !== "" && initialSkillId !== selectedSkillId) {
+      setSelectedSkillId(initialSkillId);
+      setTargetRankId("");
+    }
+  }, [initialSkillId]);
+
+  const currentRequest = useMemo<MasteryRushRequest | null>(() => {
+    if (!selectedSkillId) return null;
+    // Always fetch with include_locked=true so toggling "Show locked tasks" is instant
+    // and shares the exact prewarmed cache key for every skill!
+    return {
+      profile,
+      skill_id: selectedSkillId,
+      target_rank_id: targetRankId || null,
+      use_bank_stock: useBankStock,
+      include_locked: true,
+    };
+  }, [profile, selectedSkillId, targetRankId, useBankStock]);
+
+  const currentCacheKey = useMemo(() => {
+    if (!catalog || !currentRequest) return null;
+    return buildMasteryRushCacheKey(currentRequest, catalog);
+  }, [catalog, currentRequest]);
+
+  const runPlanner = useCallback(
+    async (forceRefresh = false) => {
+      if (!catalog || !currentRequest || !currentCacheKey) return;
+      if (!forceRefresh) {
+        const hit = getCachedMasteryRush(currentCacheKey);
+        if (hit) {
+          reqSeqRef.current += 1;
+          setReport(hit.value);
+          setCachedAtMs(hit.savedAtMs);
+          setError(null);
+          setLoading(false);
+          return;
+        }
+      }
+
+      const seq = ++reqSeqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await planMasteryRush(currentRequest);
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const stored = setCachedMasteryRush(currentCacheKey, profile.id, res);
+        setReport(res);
+        setCachedAtMs(stored.savedAtMs);
+      } catch (err) {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.toLowerCase().includes("cancel")) {
+          setError(msg);
+        }
+      } finally {
+        if (isMountedRef.current && seq === reqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [catalog, currentRequest, currentCacheKey, profile.id],
+  );
+
+  useEffect(() => {
+    void runPlanner(false);
+  }, [runPlanner]);
+
+  // Live-hydrate the panel if background startup prewarm finishes this skill while mounted
+  useEffect(() => {
+    if (!currentCacheKey) return;
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "mastery" || key !== currentCacheKey) return;
+      const hit = getCachedMasteryRush(currentCacheKey);
+      if (hit && isMountedRef.current) {
+        setReport(hit.value);
+        setCachedAtMs(hit.savedAtMs);
+        setLoading(false);
+        setError(null);
+      }
+    });
+  }, [currentCacheKey]);
+
+  const filteredTasks = useMemo(() => {
+    const list = (report?.all_tasks ?? []).filter(
+      (t) => includeLocked || t.status !== "Locked",
+    );
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? list.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.detail.toLowerCase().includes(q) ||
+            t.category_name.toLowerCase().includes(q) ||
+            (t.best_activity_name ?? "").toLowerCase().includes(q),
+        )
+      : list;
+
+    return [...filtered].sort((a, b) => {
+      const statusOrder = (r: MasteryRushTaskRow) =>
+        r.status === "Ready" ? 0 : r.status === "ManualOrRng" ? 1 : 2;
+      const so = statusOrder(a) - statusOrder(b);
+      if (so !== 0) return so;
+
+      if (sortBy === "eta") {
+        const ah = a.estimated_hours >= 0 ? a.estimated_hours : Number.POSITIVE_INFINITY;
+        const bh = b.estimated_hours >= 0 ? b.estimated_hours : Number.POSITIVE_INFINITY;
+        return ah - bh || b.points - a.points;
+      }
+      if (sortBy === "ptsPerHr") {
+        return b.points_per_hour - a.points_per_hour || b.points - a.points;
+      }
+      if (sortBy === "points") {
+        const ah = a.estimated_hours >= 0 ? a.estimated_hours : Number.POSITIVE_INFINITY;
+        const bh = b.estimated_hours >= 0 ? b.estimated_hours : Number.POSITIVE_INFINITY;
+        return b.points - a.points || ah - bh;
+      }
+      const ap = a.target_progress > 0 ? a.current_progress / a.target_progress : 0;
+      const bp = b.target_progress > 0 ? b.current_progress / b.target_progress : 0;
+      return bp - ap;
+    });
+  }, [report?.all_tasks, includeLocked, searchQuery, sortBy]);
+
+  const masteryIconUrl = getGameUiIcon(catalog, "mastery");
+  const skillIconUrl = getSkillIconUrl(catalog, selectedSkillId);
+
+  const progressPct =
+    report && report.target_rank && report.target_rank.required_points > 0
+      ? Math.min(100, (report.earned_points / report.target_rank.required_points) * 100)
+      : 100;
+
+  return (
+    <div className="space-y-4" data-testid="mastery-rush-panel">
+      {/* Control Bar */}
+      <div className="mi2-card space-y-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <GameIcon
+              iconUrl={skillIconUrl ?? masteryIconUrl}
+              label={report?.skill_name ?? "Mastery Rush"}
+              size={26}
+              decorative
+              className="mi2-sprite"
+            />
+            <div>
+              <h2 className="text-sm font-bold text-[var(--mi2-text)]">
+                Next Mastery Unlock Rush Planner
+              </h2>
+              <p className="text-[11px] text-[var(--mi2-text-muted)]">
+                Exact 1:1 simulation + linked-task DP solver — finds the mathematically fastest way
+                to hit your next Mastery Guild rank with what you have unlocked.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Mastery rush bank sourcing"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                aria-pressed={useBankStock}
+                onClick={() => onChangeUseBankStock(true)}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  useBankStock
+                    ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                Use Bank
+              </button>
+              <button
+                type="button"
+                aria-pressed={!useBankStock}
+                onClick={() => onChangeUseBankStock(false)}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  !useBankStock
+                    ? "bg-[var(--mi2-emerald-soft)] text-[var(--mi2-emerald)]"
+                    : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                }`}
+              >
+                No Bank
+              </button>
+            </div>
+
+            {cachedAtMs !== null && !loading && (
+              <span
+                data-testid="mastery-rush-cache-badge"
+                className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-300"
+                title="Precomputed & cached for your current character stats"
+              >
+                Cached · {formatCacheAge(cachedAtMs)}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void runPlanner(true)}
+              disabled={loading}
+              className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+              {loading ? "Solving…" : "Recalculate"}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-[var(--mi2-text-muted)]">
+            <span className="font-medium">Skill</span>
+            <select
+              aria-label="Mastery rush skill"
+              value={selectedSkillId}
+              onChange={(e) => {
+                setSelectedSkillId(e.target.value);
+                setTargetRankId("");
+              }}
+              className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
+            >
+              {masterySkills.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.display_name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {report && report.all_ranks.length > 0 && (
+            <label className="flex items-center gap-2 text-xs text-[var(--mi2-text-muted)]">
+              <span className="font-medium">Target Mastery Rank</span>
+              <select
+                aria-label="Target Mastery rank"
+                value={targetRankId || report.target_rank?.id || ""}
+                onChange={(e) => setTargetRankId(e.target.value)}
+                className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text)]"
+              >
+                {report.all_ranks
+                  .filter((r) => !r.unlocked || r.id === report.target_rank?.id)
+                  .map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.display_name} ({Math.round(r.point_percent_required * 100)}% ·{" "}
+                      {r.required_points} pts)
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
+
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--mi2-text-muted)]">
+            <input
+              type="checkbox"
+              checked={includeLocked}
+              onChange={(e) => setIncludeLocked(e.target.checked)}
+              className="rounded border-slate-700 accent-[var(--mi2-gold)]"
+            />
+            <span>Show locked tasks</span>
+          </label>
+        </div>
+
+        {report && !report.has_saved_task_progress && (
+          <div className="flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              Tip: Re-import your latest <strong>.sav</strong> file once to load your exact partial
+              progress on every individual Mastery Guild task (until then, incomplete tasks assume 0
+              partial progress).
+            </span>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+        >
+          Failed to plan Mastery rush: {error}
+        </div>
+      )}
+
+      {report && (
+        <>
+          {/* Hero Summary Card */}
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="mi2-card p-4">
+              <div className="flex items-center justify-between text-[11px] text-[var(--mi2-text-dim)]">
+                <span className="font-semibold uppercase tracking-wide">Mastery Progress</span>
+                <span className="mi2-mono text-[var(--mi2-gold)]">
+                  {report.earned_percent.toFixed(1)}%
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-baseline gap-2">
+                <span className="mi2-mono text-xl font-bold text-[var(--mi2-text)]">
+                  {report.earned_points}
+                </span>
+                <span className="text-xs text-[var(--mi2-text-muted)]">
+                  / {report.target_rank?.required_points ?? report.total_points} pts
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--mi2-bg)]">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[var(--mi2-gold)] to-[var(--mi2-emerald)] transition-[width] duration-200"
+                  style={{ width: `${Math.max(2, progressPct)}%` }}
+                />
+              </div>
+              <div className="mt-2 flex items-center justify-between text-[11px] text-[var(--mi2-text-muted)]">
+                <span>{report.current_rank?.display_name ?? "No Rank"}</span>
+                <ArrowRight className="h-3 w-3 text-[var(--mi2-text-dim)]" aria-hidden="true" />
+                <span className="font-semibold text-[#f5d388]">
+                  {report.target_rank?.display_name ?? "Maxed"}
+                </span>
+              </div>
+            </div>
+
+            <div className="mi2-card p-4">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--mi2-text-dim)]">
+                <Zap className="h-3.5 w-3.5 text-[var(--mi2-emerald)]" aria-hidden="true" />
+                <span>Fastest Time to Next Unlock</span>
+              </div>
+              {report.points_needed <= 0 ? (
+                <div className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--mi2-emerald)]">
+                  <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
+                  <span>Target Rank Already Unlocked!</span>
+                </div>
+              ) : report.recommended_steps.length === 0 ? (
+                <div className="mt-2 text-xs text-amber-200">
+                  No currently unlocked automatable tasks found for this skill.
+                </div>
+              ) : (
+                <>
+                  <div className="mi2-mono mt-1.5 text-2xl font-bold text-[var(--mi2-emerald)]">
+                    {formatHours(report.total_rush_hours)}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[var(--mi2-text-muted)]">
+                    <strong>{report.recommended_steps.length}</strong> task
+                    {report.recommended_steps.length === 1 ? "" : "s"} &rarr;{" "}
+                    <strong className="text-[#f5d388]">+{report.rush_points_gained} pts</strong>{" "}
+                    (need {report.points_needed} pts)
+                    {!report.can_reach_target && (
+                      <span className="ml-1 text-amber-300">
+                        · unlock more recipes for remaining{" "}
+                        {report.points_needed - report.rush_points_gained} pts
+                      </span>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="mi2-card p-4">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--mi2-text-dim)]">
+                <Award className="h-3.5 w-3.5 text-[var(--mi2-gold)]" aria-hidden="true" />
+                <span>Next Unlock Rewards</span>
+              </div>
+              <div className="mt-1.5 text-xs font-semibold text-[#f5d388]">
+                {report.target_rank?.display_name ?? "All Ranks Unlocked"}
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {(report.target_rank?.reward_summaries ?? []).length > 0 ? (
+                  report.target_rank!.reward_summaries.map((rew, i) => (
+                    <span
+                      key={i}
+                      className="rounded-md border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-0.5 text-[11px] font-medium text-[#f5d388]"
+                    >
+                      {rew}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-[11px] text-[var(--mi2-text-dim)]">
+                    Rank milestone progression
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Optimal Fastest Sequence Card */}
+          {report.recommended_steps.length > 0 && (
+            <section className="mi2-card overflow-hidden" aria-label="Optimal fastest mastery path">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-gold-soft)]/50 px-4 py-2.5">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    Fastest Path to {report.target_rank?.display_name} ({report.recommended_steps.length}{" "}
+                    steps · {formatHours(report.total_rush_hours)} total)
+                  </span>
+                </div>
+                <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
+                  Linked tasks share progress automatically
+                </span>
+              </div>
+
+              <div className="divide-y divide-[var(--mi2-border)]">
+                {report.recommended_steps.map((step, idx) => {
+                  const pct =
+                    step.target_progress > 0
+                      ? Math.min(100, (step.current_progress / step.target_progress) * 100)
+                      : 0;
+                  return (
+                    <div
+                      key={step.task_id}
+                      data-testid={`mastery-rush-step-${idx + 1}`}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--mi2-surface-hover)]/45"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <span className="mi2-mono flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[11px] font-bold text-[#f5d388]">
+                          {idx + 1}
+                        </span>
+                        {step.best_activity_icon && (
+                          <GameIcon
+                            iconUrl={step.best_activity_icon}
+                            label={step.best_activity_name ?? step.title}
+                            size={24}
+                            decorative
+                            className="mi2-sprite shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[var(--mi2-text)] text-xs">
+                              {step.title}
+                            </span>
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${categoryBadgeClass(
+                                step.category_name,
+                              )}`}
+                            >
+                              {step.category_name} · +{step.points} pt{step.points === 1 ? "" : "s"}
+                            </span>
+                            {step.includes_upstream_crafting && (
+                              <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+                                incl. {Math.round(step.upstream_time_share * 100)}% gather/craft
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
+                            <span>
+                              Best method:{" "}
+                              <strong className="text-[var(--mi2-text)]">
+                                {step.detail}
+                              </strong>
+                            </span>
+                            <span className="mi2-mono text-[10.5px]">
+                              {formatNumber(Math.floor(step.current_progress))} /{" "}
+                              {formatNumber(Math.ceil(step.target_progress))} ({pct.toFixed(0)}%)
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-4">
+                        <div className="text-right tabular-nums">
+                          <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
+                            <Clock className="h-3 w-3" aria-hidden="true" />
+                            <span>+{formatHours(step.incremental_hours)}</span>
+                          </div>
+                          <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                            Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
+                            pts
+                          </div>
+                        </div>
+
+                        {step.best_activity_target && onOpenTargetInCalculator && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenTargetInCalculator(step.best_activity_target!)}
+                            className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] hover:text-[#f5d388]"
+                          >
+                            Open
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Full Incomplete Tasks Comparison Table */}
+          <section className="mi2-card overflow-hidden" aria-label="All incomplete mastery tasks">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] px-4 py-2.5">
+              <div className="text-xs font-semibold text-[var(--mi2-text)]">
+                All Incomplete Tasks ({filteredTasks.length})
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mi2-text-dim)]"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filter tasks or activities…"
+                    aria-label="Filter mastery tasks"
+                    className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] py-1 pr-2.5 pl-8 text-xs text-[var(--mi2-text)] placeholder:text-[var(--mi2-text-dim)]"
+                  />
+                </div>
+                <select
+                  aria-label="Sort mastery tasks"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as TaskSortKey)}
+                  className="rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2 py-1 text-xs text-[var(--mi2-text)]"
+                >
+                  <option value="eta">Fastest Time (ETA)</option>
+                  <option value="ptsPerHr">Best Points / hr</option>
+                  <option value="points">Most Points</option>
+                  <option value="progressPct">Closest to Done (%)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="mi2-table-wrapper">
+              <table className="w-full border-separate border-spacing-0 text-left text-xs tabular-nums">
+                <thead className="bg-[var(--mi2-bg)]/80 text-[10.5px] font-semibold uppercase tracking-wide text-[var(--mi2-text-dim)]">
+                  <tr>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2">
+                      Mastery Task
+                    </th>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2">
+                      Best Unlocked Method
+                    </th>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
+                      Remaining
+                    </th>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
+                      Points
+                    </th>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
+                      Est. Time
+                    </th>
+                    <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
+                      Pts / hr
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--mi2-border)]">
+                  {filteredTasks.slice(0, 120).map((row) => (
+                    <tr
+                      key={row.task_id}
+                      onClick={() => {
+                        if (row.best_activity_target && onOpenTargetInCalculator) {
+                          onOpenTargetInCalculator(row.best_activity_target);
+                        }
+                      }}
+                      className={`${
+                        row.best_activity_target && onOpenTargetInCalculator ? "cursor-pointer" : ""
+                      } ${
+                        row.in_recommended_plan
+                          ? "bg-[var(--mi2-gold-soft)]/35 hover:bg-[var(--mi2-gold-soft)]/55"
+                          : "hover:bg-[var(--mi2-surface-hover)]/45"
+                      }`}
+                    >
+                      <td className="px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-[var(--mi2-text)]">{row.title}</span>
+                          {row.in_recommended_plan && (
+                            <span className="rounded border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-1.5 py-0.5 text-[9.5px] font-bold text-[#f5d388]">
+                              ★ Optimal
+                            </span>
+                          )}
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${categoryBadgeClass(
+                              row.category_name,
+                            )}`}
+                          >
+                            {row.category_name}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-[var(--mi2-text-muted)]">
+                        {row.status === "Ready" ? (
+                          <div className="flex items-center gap-1.5">
+                            {row.best_activity_icon && (
+                              <GameIcon
+                                iconUrl={row.best_activity_icon}
+                                label={row.best_activity_name ?? ""}
+                                size={16}
+                                decorative
+                                className="mi2-sprite"
+                              />
+                            )}
+                            <span>{row.detail}</span>
+                          </div>
+                        ) : row.status === "Locked" ? (
+                          <span className="inline-flex items-center gap-1 text-rose-300">
+                            <Lock className="h-3 w-3" aria-hidden="true" />
+                            {row.lock_reason ?? "Locked"}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--mi2-text-dim)]">{row.detail}</span>
+                        )}
+                      </td>
+                      <td className="mi2-mono px-3 py-2 text-right text-[11px] text-[var(--mi2-text-muted)]">
+                        {formatNumber(Math.ceil(row.remaining_progress))} /{" "}
+                        {formatNumber(Math.ceil(row.target_progress))}
+                      </td>
+                      <td className="mi2-mono px-3 py-2 text-right font-semibold text-[#f5d388]">
+                        +{row.points}
+                      </td>
+                      <td className="mi2-mono px-3 py-2 text-right font-semibold text-[var(--mi2-emerald)]">
+                        {row.estimated_hours >= 0 ? formatHours(row.estimated_hours) : "—"}
+                      </td>
+                      <td className="mi2-mono px-3 py-2 text-right text-[var(--mi2-text-muted)]">
+                        {row.points_per_hour > 0 ? row.points_per_hour.toFixed(2) : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

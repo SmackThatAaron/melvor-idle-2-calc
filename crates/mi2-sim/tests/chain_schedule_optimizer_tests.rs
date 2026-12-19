@@ -10077,3 +10077,90 @@ fn test_live_save_two_stage_combat_rankings_speed_and_accuracy() {
     assert!(!combat_xp_rows.is_empty());
     assert!(!combat_gp_rows.is_empty());
 }
+
+#[test]
+fn test_live_save_mastery_rush_next_unlock_optimizer() {
+    let Ok(install) = mi2_pck::steam::detect_melvor_install(None) else {
+        eprintln!("skipping test_live_save_mastery_rush_next_unlock_optimizer (Steam not found)");
+        return;
+    };
+    let saves = mi2_save::discover_local_saves();
+    let Some(first_save) = saves.first() else {
+        eprintln!("skipping test_live_save_mastery_rush_next_unlock_optimizer (no local save)");
+        return;
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).expect("extract");
+    let catalog = Arc::new(mi2_data::load_catalog(&bundle).expect("load catalog"));
+    let imported = mi2_save::import_save_file(&first_save.path, &catalog).expect("import save");
+    let profile = imported.profile;
+    assert!(
+        !profile.mastery_guild_task_progress.is_empty(),
+        "imported save must populate per-task mastery_guild_task_progress"
+    );
+
+    let token = mi2_sim::runner::SimJobToken::new();
+    for skill_id in [
+        "MelvorBase:Woodcutting",
+        "MelvorBase:Mining",
+        "MelvorBase:Hunting",
+        "MelvorBase:Fishing",
+        "MelvorBase:Smithing",
+        "MelvorBase:Cooking",
+    ] {
+        let t0 = std::time::Instant::now();
+        let req = mi2_sim::mastery::MasteryRushRequest {
+            profile: profile.clone(),
+            skill_id: skill_id.to_string(),
+            target_rank_id: None,
+            use_bank_stock: true,
+            include_locked: true,
+        };
+        let rep = mi2_sim::mastery::plan_mastery_rush(&catalog, &req, None, &token)
+            .expect("mastery rush succeeds");
+        let elapsed_ms = t0.elapsed().as_millis();
+        println!(
+            "\n=== MASTERY RUSH: {} ({elapsed_ms}ms) ===",
+            rep.skill_name
+        );
+        println!(
+            "Points: {}/{} ({:.1}%) | Completed: {}/{} | Next Rank: {:?} (need {} pts)",
+            rep.earned_points,
+            rep.total_points,
+            rep.earned_percent,
+            rep.completed_task_count,
+            rep.total_task_count,
+            rep.target_rank.as_ref().map(|r| &r.display_name),
+            rep.points_needed
+        );
+        println!(
+            "Optimal Plan: {} steps -> +{} pts in {:.2}h (reachable={})",
+            rep.recommended_steps.len(),
+            rep.rush_points_gained,
+            rep.total_rush_hours,
+            rep.can_reach_target
+        );
+        for (i, s) in rep.recommended_steps.iter().take(6).enumerate() {
+            println!(
+                "  {}. [{}] {} (+{} pts) via {} -> +{:.2}h (cumul {:.2}h, +{} pts)",
+                i + 1,
+                s.category_name,
+                s.title,
+                s.points,
+                s.detail,
+                s.incremental_hours,
+                s.cumulative_hours,
+                s.cumulative_points
+            );
+            assert_eq!(s.status, mi2_sim::mastery::MasteryTaskStatus::Ready);
+            assert!(s.in_recommended_plan);
+        }
+        assert!(rep.total_points > 0);
+        assert!(rep.has_saved_task_progress);
+        if rep.points_needed > 0 && rep.can_reach_target {
+            assert!(rep.rush_points_gained >= rep.points_needed);
+            assert!(rep.total_rush_hours > 0.0);
+        }
+    }
+}

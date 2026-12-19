@@ -675,13 +675,14 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     await waitFor(() => expect(roiCalls).toBe(2));
   });
 
-  it("prewarmProfileCache populates all ranking + ROI buckets on load, skips 0ms when already cached, and force-refreshes on save import", async () => {
+  it("prewarmProfileCache populates all ranking, ROI, and Mastery Rush buckets on load, skips 0ms when already cached, and force-refreshes on save import", async () => {
     const catalog = buildCatalog();
     const profile = createDefaultProfile("hero", "Hero", catalog);
     let prewarmRankCalls = 0;
     let prewarmRoiCalls = 0;
+    let prewarmMasteryCalls = 0;
 
-    mockInvoke.mockImplementation(async (cmd: string) => {
+    mockInvoke.mockImplementation(async (cmd: string, args: unknown) => {
       if (cmd === "prewarm_skill_rankings") {
         prewarmRankCalls += 1;
         return buildRows();
@@ -695,6 +696,29 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
           candidates_evaluated: 5,
           entries: [],
         } satisfies UpgradeRoiReport;
+      }
+      if (cmd === "prewarm_mastery_rush") {
+        prewarmMasteryCalls += 1;
+        const skillId = (args as { req?: { skill_id?: string } })?.req?.skill_id ?? "MelvorBase:Hunting";
+        return {
+          skill_id: skillId,
+          skill_name: skillId.split(":").pop() ?? skillId,
+          total_points: 100,
+          earned_points: 10,
+          earned_percent: 10,
+          completed_task_count: 4,
+          total_task_count: 20,
+          has_saved_task_progress: true,
+          current_rank: null,
+          target_rank: null,
+          all_ranks: [],
+          points_needed: 10,
+          can_reach_target: true,
+          total_rush_hours: 1.2,
+          rush_points_gained: 10,
+          recommended_steps: [],
+          all_tasks: [],
+        };
       }
       return null;
     });
@@ -710,7 +734,8 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
 
     expect(prewarmRankCalls).toBe(4);
     expect(prewarmRoiCalls).toBe(1);
-    expect(first.populated).toBe(5);
+    expect(prewarmMasteryCalls).toBe(3); // Hunting, Crafting, Attack in mock catalog
+    expect(first.populated).toBe(8);
     expect(statuses.some((s) => s?.running === true)).toBe(true);
     expect(statuses[statuses.length - 1]).toBeNull();
 
@@ -724,6 +749,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     });
     expect(prewarmRankCalls).toBe(4);
     expect(prewarmRoiCalls).toBe(1);
+    expect(prewarmMasteryCalls).toBe(3);
     expect(second.populated).toBe(0);
 
     // Force refresh (on save import or Refresh All Sims button) -> recalculates all buckets fresh
@@ -737,6 +763,7 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     });
     expect(prewarmRankCalls).toBe(8);
     expect(prewarmRoiCalls).toBe(2);
-    expect(third.populated).toBe(5);
+    expect(prewarmMasteryCalls).toBe(6);
+    expect(third.populated).toBe(8);
   });
 });

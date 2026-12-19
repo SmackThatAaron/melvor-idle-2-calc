@@ -73,6 +73,17 @@ impl Default for SkillProgress {
     }
 }
 
+/// Per-task Mastery Guild progress imported from `.sav` (`ActiveMasteryGuildTask`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MasteryTaskProgress {
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub trigger_met: bool,
+}
+
 /// Per-animal Hunting Journal progress (levels 1..=25).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HuntingAnimalProgress {
@@ -562,6 +573,9 @@ pub struct PlayerProfile {
     /// Skill entity ID -> set of unlocked Mastery Guild rank IDs.
     #[serde(default)]
     pub mastery_guild_ranks: HashMap<String, BTreeSet<String>>,
+    /// Skill entity ID -> task ID -> saved progress & completion state (from `.sav` import).
+    #[serde(default)]
+    pub mastery_guild_task_progress: HashMap<String, BTreeMap<String, MasteryTaskProgress>>,
     /// Unlocked Mastery Guild bonus IDs.
     #[serde(default)]
     pub mastery_guild_bonuses: BTreeSet<String>,
@@ -701,6 +715,7 @@ impl Default for PlayerProfile {
             completed_quests: BTreeSet::new(),
             active_quest_steps: HashMap::new(),
             mastery_guild_ranks: HashMap::new(),
+            mastery_guild_task_progress: HashMap::new(),
             mastery_guild_bonuses: BTreeSet::new(),
             owned_pets: BTreeSet::new(),
             equipped_items: HashMap::new(),

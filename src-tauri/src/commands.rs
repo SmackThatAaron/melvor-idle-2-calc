@@ -17,6 +17,9 @@ use mi2_pck::{PckError, extract_game_bundle};
 use mi2_save::{DiscoveredSave, discover_local_saves as scan_local_saves, import_save_file};
 use mi2_sim::chain::{ChainRequest, ChainSimulationReport};
 use mi2_sim::combat::MicroBracketCache;
+use mi2_sim::mastery::{
+    MasteryRushReport, MasteryRushRequest, plan_mastery_rush as sim_plan_mastery_rush,
+};
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
 use mi2_sim::runner::{
     AlternativePreview, CombatLabReport, CombatLabRequest, SimJobToken, SimRunner, SkillRankingRow,
@@ -570,6 +573,29 @@ impl AppState {
         Ok(rep)
     }
 
+    pub fn plan_mastery_rush_with_token(
+        &self,
+        req: MasteryRushRequest,
+        token: SimJobToken,
+    ) -> Result<MasteryRushReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let mut rep = sim_plan_mastery_rush(&catalog, &req, Some(&cache), &token)
+            .map_err(|e| e.to_string())?;
+        for row in rep
+            .recommended_steps
+            .iter_mut()
+            .chain(rep.all_tasks.iter_mut())
+        {
+            if let Some(icon) = row.best_activity_icon.as_deref()
+                && let Some(url) =
+                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
+            {
+                row.best_activity_icon = Some(url);
+            }
+        }
+        Ok(rep)
+    }
+
     pub fn run_auto_equip_core(&self, req: AutoEquipRequest) -> Result<AutoEquipResult, String> {
         let token = self.jobs.next_token(SimChannel::AutoEquip);
         self.run_auto_equip_with_token(req, token)
@@ -930,6 +956,26 @@ pub async fn prewarm_upgrade_roi(
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn plan_mastery_rush(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: MasteryRushRequest,
+) -> Result<MasteryRushReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn prewarm_mastery_rush(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: MasteryRushRequest,
+) -> Result<MasteryRushReport, String> {
+    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

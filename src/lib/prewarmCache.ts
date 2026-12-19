@@ -1,15 +1,24 @@
-import { onPrewarmProgress, prewarmSkillRankings, prewarmUpgradeRoi } from "./ipc";
 import {
+  onPrewarmProgress,
+  prewarmMasteryRush,
+  prewarmSkillRankings,
+  prewarmUpgradeRoi,
+} from "./ipc";
+import {
+  buildMasteryRushCacheKey,
   buildRankingsCacheKey,
   buildRoiCacheKey,
+  getCachedMasteryRush,
   getCachedRankings,
   getCachedUpgradeRoi,
+  setCachedMasteryRush,
   setCachedRankings,
   setCachedUpgradeRoi,
 } from "./simCache";
 import type {
   CatalogIndexDto,
   ChainTarget,
+  MasteryRushRequest,
   ObjectiveMetric,
   PlayerProfile,
   RankingRequest,
@@ -48,32 +57,78 @@ const RANKING_PREWARM_SPECS: RankingPrewarmSpec[] = [
     skill_id: "MelvorBase:Combat",
     objective: "EffectiveTargetXpPerHr",
     use_bank_stock: true,
-    weight: 0.12,
+    weight: 0.11,
   },
   {
     label: "Combat Money (GP/hr)",
     skill_id: "MelvorBase:Combat",
     objective: "TrueNetGpPerHr",
     use_bank_stock: true,
-    weight: 0.12,
+    weight: 0.11,
   },
   {
     label: "Money Guide (Use Bank)",
     skill_id: null,
     objective: "TrueNetGpPerHr",
     use_bank_stock: true,
-    weight: 0.36,
+    weight: 0.34,
   },
   {
     label: "Money Guide (No Bank)",
     skill_id: null,
     objective: "TrueNetGpPerHr",
     use_bank_stock: false,
-    weight: 0.36,
+    weight: 0.34,
   },
 ];
 
 const ROI_STEP_WEIGHT = 0.04;
+const MASTERY_STEP_WEIGHT = 0.06;
+
+/** Resolves the exact list of skills that have Mastery Guild ranks in the synced catalog. */
+function collectMasteryPrewarmSkills(
+  catalog: CatalogIndexDto,
+): Array<{ id: string; display_name: string }> {
+  const rankSkillIds = new Set<string>();
+  for (const r of catalog.mastery_guild_ranks ?? []) {
+    if (r.skill_id) rankSkillIds.add(r.skill_id);
+  }
+  const skillNameById = new Map<string, string>();
+  for (const s of catalog.skills ?? []) {
+    skillNameById.set(s.id, s.display_name);
+  }
+  const list: Array<{ id: string; display_name: string }> = [];
+  const seen = new Set<string>();
+
+  if (rankSkillIds.size > 0) {
+    // Preserve catalog skill ordering first, then any additional rank skills (e.g. MelvorBase:Combat)
+    for (const s of catalog.skills ?? []) {
+      if (rankSkillIds.has(s.id) && !seen.has(s.id)) {
+        seen.add(s.id);
+        list.push({ id: s.id, display_name: s.display_name });
+      }
+    }
+    for (const id of rankSkillIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        list.push({
+          id,
+          display_name:
+            skillNameById.get(id) ?? id.split(":").pop() ?? id,
+        });
+      }
+    }
+    return list;
+  }
+
+  for (const s of catalog.skills ?? []) {
+    if (!seen.has(s.id)) {
+      seen.add(s.id);
+      list.push({ id: s.id, display_name: s.display_name });
+    }
+  }
+  return list;
+}
 
 function pickTopRow(rows: SkillRankingRow[]): SkillRankingRow | null {
   let best: SkillRankingRow | null = null;
@@ -116,10 +171,25 @@ export async function prewarmProfileCache(opts: {
     return { spec, req, cacheKey };
   });
 
-  // Check if all ranking buckets + their top ROI entries are already cached -> exit silently in 0ms
+  const builtMasterySpecs = collectMasteryPrewarmSkills(catalog).map((skill) => {
+    const req: MasteryRushRequest = {
+      profile,
+      skill_id: skill.id,
+      target_rank_id: null,
+      use_bank_stock: true,
+      include_locked: true,
+    };
+    const cacheKey = buildMasteryRushCacheKey(req, catalog);
+    return { skill, req, cacheKey };
+  });
+
+  // Check if all ranking buckets + their top ROI entries + all Mastery Rush skills are already cached -> exit silently in 0ms
   if (!forceRefresh) {
     const allRankingsCached = builtRankingSpecs.every((s) => getCachedRankings(s.cacheKey) !== null);
-    if (allRankingsCached) {
+    const allMasteryCached = builtMasterySpecs.every(
+      (m) => getCachedMasteryRush(m.cacheKey) !== null,
+    );
+    if (allRankingsCached && allMasteryCached) {
       const bankRows = getCachedRankings(builtRankingSpecs[2].cacheKey)?.value ?? [];
       const topBank = pickTopRow(bankRows);
       const bankRoiCached =
@@ -139,17 +209,26 @@ export async function prewarmProfileCache(opts: {
         ) !== null;
       if (bankRoiCached) {
         onStatus(null);
-        return { populated: 0, skippedCached: builtRankingSpecs.length + 1 };
+        return {
+          populated: 0,
+          skippedCached: builtRankingSpecs.length + 1 + builtMasterySpecs.length,
+        };
       }
     }
   }
 
-  const totalSteps = builtRankingSpecs.length + 1;
+  const hasMasteryStep = builtMasterySpecs.length > 0;
+  const masteryUncachedCount = forceRefresh
+    ? builtMasterySpecs.length
+    : builtMasterySpecs.filter((m) => getCachedMasteryRush(m.cacheKey) === null).length;
+  const totalSteps = builtRankingSpecs.length + 1 + (hasMasteryStep ? 1 : 0);
   const uncachedWeightTotal =
     builtRankingSpecs.reduce((acc, s) => {
       const cached = !forceRefresh && getCachedRankings(s.cacheKey) !== null;
       return acc + (cached ? 0 : s.spec.weight);
-    }, 0) + ROI_STEP_WEIGHT;
+    }, 0) +
+    ROI_STEP_WEIGHT +
+    (masteryUncachedCount > 0 ? MASTERY_STEP_WEIGHT : 0);
   const totalWeight = Math.max(0.01, uncachedWeightTotal);
 
   let completedSteps = 0;
@@ -293,6 +372,43 @@ export async function prewarmProfileCache(opts: {
             break;
           }
         }
+        completedSteps += 1;
+        completedWeight += ROI_STEP_WEIGHT;
+      } else {
+        completedSteps += 1;
+        completedWeight += ROI_STEP_WEIGHT;
+      }
+    }
+
+    // Step 6: Prewarm Next Mastery Unlock Rush plans across every skill
+    if (!isCancelled() && hasMasteryStep) {
+      if (masteryUncachedCount === 0) {
+        skippedCached += builtMasterySpecs.length;
+        completedSteps += 1;
+      } else {
+        activeLabel = "Mastery Rush (All Skills)";
+        activeStepWeight = MASTERY_STEP_WEIGHT;
+        for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
+          if (isCancelled()) break;
+          const m = builtMasterySpecs[idx];
+          if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
+            skippedCached += 1;
+            continue;
+          }
+          emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
+          try {
+            const report = await prewarmMasteryRush(m.req);
+            if (isCancelled()) break;
+            if (report && typeof report.skill_id === "string") {
+              setCachedMasteryRush(m.cacheKey, profile.id, report);
+              populated += 1;
+            }
+          } catch {
+            // Keep prewarming remaining skills even if one skill fails
+          }
+        }
+        completedSteps += 1;
+        completedWeight += MASTERY_STEP_WEIGHT;
       }
     }
   } finally {

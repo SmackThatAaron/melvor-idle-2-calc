@@ -1,5 +1,6 @@
 pub mod chain;
 pub mod combat;
+pub mod mastery;
 pub mod optimizer;
 pub mod passive;
 pub mod runner;

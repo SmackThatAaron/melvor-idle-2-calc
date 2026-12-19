@@ -331,6 +331,7 @@ export interface PlayerProfile {
   completed_quests: string[];
   active_quest_steps: Record<string, number>;
   mastery_guild_ranks: Record<string, string[]>;
+  mastery_guild_task_progress?: Record<string, Record<string, MasteryTaskProgress>>;
   mastery_guild_bonuses: string[];
   owned_pets: string[];
   equipped_items: Record<string, number>;
@@ -1187,6 +1188,79 @@ export interface RankingsCompletePayload {
   job_id: number;
   total_rows: number;
   rows: SkillRankingRow[];
+}
+
+export interface MasteryTaskProgress {
+  progress: number;
+  completed: boolean;
+  trigger_met: boolean;
+}
+
+export interface MasteryRushRequest {
+  profile: PlayerProfile;
+  skill_id: string;
+  target_rank_id?: string | null;
+  use_bank_stock?: boolean;
+  include_locked?: boolean;
+}
+
+export type MasteryTaskStatus = "Ready" | "Locked" | "ManualOrRng";
+
+export interface MasteryRankSummary {
+  id: string;
+  display_name: string;
+  point_percent_required: number;
+  required_points: number;
+  unlocked: boolean;
+  reward_summaries: string[];
+}
+
+export interface MasteryRushTaskRow {
+  task_id: string;
+  category_id: string;
+  category_name: string;
+  points: number;
+  title: string;
+  detail: string;
+  current_progress: number;
+  target_progress: number;
+  remaining_progress: number;
+  status: MasteryTaskStatus;
+  lock_reason?: string | null;
+  linked_chain_root_id?: string | null;
+  best_activity_name?: string | null;
+  best_activity_icon?: string | null;
+  best_activity_target?: ChainTarget | null;
+  progress_per_hour: number;
+  estimated_hours: number;
+  incremental_hours: number;
+  points_per_hour: number;
+  hours_per_point: number;
+  includes_upstream_crafting: boolean;
+  upstream_time_share: number;
+  in_recommended_plan: boolean;
+  cumulative_hours: number;
+  cumulative_points: number;
+}
+
+export interface MasteryRushReport {
+  skill_id: string;
+  skill_name: string;
+  total_points: number;
+  earned_points: number;
+  earned_percent: number;
+  completed_task_count: number;
+  total_task_count: number;
+  has_saved_task_progress: boolean;
+  current_rank?: MasteryRankSummary | null;
+  target_rank?: MasteryRankSummary | null;
+  all_ranks: MasteryRankSummary[];
+  points_needed: number;
+  can_reach_target: boolean;
+  total_rush_hours: number;
+  rush_points_gained: number;
+  recommended_steps: MasteryRushTaskRow[];
+  all_tasks: MasteryRushTaskRow[];
 }
 
 export interface PrewarmProgressPayload {

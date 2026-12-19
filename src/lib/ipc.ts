@@ -15,6 +15,8 @@ import type {
   CombatLabRequest,
   DiscoveredSave,
   JobStartedDto,
+  MasteryRushReport,
+  MasteryRushRequest,
   PlayerProfile,
   PrewarmProgressPayload,
   ProfileSummary,
@@ -152,6 +154,10 @@ export function prewarmUpgradeRoi(req: UpgradeRoiRequest): Promise<UpgradeRoiRep
   return invoke<UpgradeRoiReport>("prewarm_upgrade_roi", { req });
 }
 
+export function prewarmMasteryRush(req: MasteryRushRequest): Promise<MasteryRushReport> {
+  return invoke<MasteryRushReport>("prewarm_mastery_rush", { req });
+}
+
 export function runAutoEquip(req: AutoEquipRequest): Promise<AutoEquipResult> {
   return invoke<AutoEquipResult>("run_auto_equip", { req });
 }
@@ -274,4 +280,8 @@ export function onPrewarmProgress(
 
 export function setWebviewZoom(scale: number): Promise<number> {
   return invoke<number>("set_webview_zoom", { scale });
+}
+
+export function planMasteryRush(req: MasteryRushRequest): Promise<MasteryRushReport> {
+  return invoke<MasteryRushReport>("plan_mastery_rush", { req });
 }

@@ -1142,7 +1142,23 @@ fn derive_mastery_guild_unlocks(
                 true
             };
 
-            if active_goal_ok && trigger_goal_ok && condition_goal_ok {
+            let is_completed = active_goal_ok && trigger_goal_ok && condition_goal_ok;
+            let current_prog = goal_state.get(task.id.as_str()).map_or(0.0, |&(p, _)| p);
+            if is_completed || current_prog > 0.0 || (task.has_trigger_goal && trigger_goal_ok) {
+                profile
+                    .mastery_guild_task_progress
+                    .entry((*skill_id).to_string())
+                    .or_default()
+                    .insert(
+                        task.id.clone(),
+                        mi2_data::MasteryTaskProgress {
+                            progress: current_prog,
+                            completed: is_completed,
+                            trigger_met: trigger_goal_ok,
+                        },
+                    );
+            }
+            if is_completed {
                 earned_points += pts;
             }
         }

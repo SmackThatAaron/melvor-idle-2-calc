@@ -2,6 +2,8 @@ import type {
   CatalogIndexDto,
   ChainRequest,
   ChainSimulationReport,
+  MasteryRushReport,
+  MasteryRushRequest,
   PlayerProfile,
   RankingRequest,
   SkillRankingRow,
@@ -9,12 +11,13 @@ import type {
   UpgradeRoiRequest,
 } from "./types";
 
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 
 const MAX_RANKINGS_ENTRIES = 20;
 const MAX_CHAIN_ENTRIES = 60;
 const MAX_ROI_ENTRIES = 40;
+const MAX_MASTERY_ENTRIES = 80;
 
 export interface CachedEntry<T> {
   key: string;
@@ -23,12 +26,13 @@ export interface CachedEntry<T> {
   value: T;
 }
 
-type CacheBucketName = "rankings" | "chain" | "roi";
+type CacheBucketName = "rankings" | "chain" | "roi" | "mastery";
 
 const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> = {
   rankings: new Map(),
   chain: new Map(),
   roi: new Map(),
+  mastery: new Map(),
 };
 
 const hydratedBuckets = new Set<CacheBucketName>();
@@ -122,6 +126,7 @@ export function buildProfileCatalogFingerprint(
       quests: profile.completed_quests,
       questSteps: profile.active_quest_steps,
       mgRanks: profile.mastery_guild_ranks,
+      mgTasks: profile.mastery_guild_task_progress ?? null,
       mgBonuses: profile.mastery_guild_bonuses,
       pets: profile.owned_pets,
       eq: profile.equipped_items,
@@ -213,6 +218,22 @@ export function buildRoiCacheKey(
     }),
   );
   return `roi:${pf}:${reqSig}`;
+}
+
+export function buildMasteryRushCacheKey(
+  req: MasteryRushRequest,
+  catalog: CatalogIndexDto | null,
+): string {
+  const pf = buildProfileCatalogFingerprint(req.profile, catalog);
+  const reqSig = fastHash(
+    stableStringify({
+      skill_id: req.skill_id,
+      target_rank_id: req.target_rank_id ?? null,
+      use_bank_stock: req.use_bank_stock !== false,
+      include_locked: req.include_locked !== false,
+    }),
+  );
+  return `mr:${pf}:${reqSig}`;
 }
 
 function hydrateBucket(bucket: CacheBucketName) {
@@ -329,12 +350,25 @@ export function setCachedUpgradeRoi(
   return setInBucket("roi", key, profileId, report, MAX_ROI_ENTRIES);
 }
 
+export function getCachedMasteryRush(key: string): CachedEntry<MasteryRushReport> | null {
+  return getFromBucket<MasteryRushReport>("mastery", key);
+}
+
+export function setCachedMasteryRush(
+  key: string,
+  profileId: string,
+  report: MasteryRushReport,
+): CachedEntry<MasteryRushReport> {
+  return setInBucket("mastery", key, profileId, report, MAX_MASTERY_ENTRIES);
+}
+
 /** Removes all cached results associated with `profileId` (e.g. upon re-importing a save). */
 export function invalidateSimCacheForProfile(profileId: string): void {
   const buckets: Array<[CacheBucketName, number]> = [
     ["rankings", MAX_RANKINGS_ENTRIES],
     ["chain", MAX_CHAIN_ENTRIES],
     ["roi", MAX_ROI_ENTRIES],
+    ["mastery", MAX_MASTERY_ENTRIES],
   ];
   for (const [bucket, maxEntries] of buckets) {
     hydrateBucket(bucket);
@@ -355,7 +389,7 @@ export function invalidateSimCacheForProfile(profileId: string): void {
 /** Clears every cached simulation result across memory and localStorage. */
 export function clearSimCache(): void {
   const storage = getStorage();
-  for (const bucket of ["rankings", "chain", "roi"] as CacheBucketName[]) {
+  for (const bucket of ["rankings", "chain", "roi", "mastery"] as CacheBucketName[]) {
     memoryBuckets[bucket].clear();
     hydratedBuckets.delete(bucket);
     try {
