@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mi2_data::profile::PlayerProfile;
 use mi2_data::raw::RawTypedData;
@@ -25,7 +25,7 @@ use crate::passive::{
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
-    standard_xp_for_level,
+    standard_level_from_xp, standard_xp_for_level,
 };
 
 /// Request for [`plan_mastery_rush`].
@@ -105,6 +105,15 @@ pub struct MasteryRushTaskRow {
     /// Cumulative hours/points along `recommended_steps`.
     pub cumulative_hours: f64,
     pub cumulative_points: i64,
+    /// When `Some(lvl)`, this task was locked at starting level and unlocks mid-plan upon reaching `lvl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlocked_at_level: Option<u32>,
+    /// Projected skill level after finishing this step (when leveling occurs during the plan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_after_step: Option<u32>,
+    /// Estimated skill XP gained during this step's incremental duration.
+    #[serde(default)]
+    pub xp_gained_during_step: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +135,12 @@ pub struct MasteryRushReport {
     pub can_reach_target: bool,
     pub total_rush_hours: f64,
     pub rush_points_gained: i64,
+    #[serde(default)]
+    pub starting_skill_level: u32,
+    #[serde(default)]
+    pub projected_skill_level: u32,
+    #[serde(default)]
+    pub mid_plan_unlocks_count: usize,
     pub recommended_steps: Vec<MasteryRushTaskRow>,
     pub all_tasks: Vec<MasteryRushTaskRow>,
 }
@@ -2161,8 +2176,104 @@ fn match_task_to_best_activity<'a>(
     )
 }
 
+/// Finds the lowest skill level strictly above `current_level` that unlocks a new recipe/spot/course
+/// in `skill_id`, used by the dynamic level-progression Mastery Rush solver.
+fn find_next_skill_unlock_level(
+    catalog: &GameCatalog,
+    skill_id: &str,
+    current_level: u32,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    let mut consider = |reqs: &[mi2_data::requirements::Requirement]| {
+        for r in reqs {
+            if let RequirementKind::Level {
+                skill_id: sid,
+                level,
+            } = &r.kind
+                && sid == skill_id
+                && *level > current_level
+                && *level <= 120
+            {
+                best = Some(best.map_or(*level, |b| b.min(*level)));
+            }
+        }
+    };
+
+    match skill_id {
+        "MelvorBase:Woodcutting" => {
+            for r in catalog.woodcutting_recipes.values() {
+                consider(&catalog.effective_woodcutting_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Mining" => {
+            for r in catalog.mining_recipes.values() {
+                consider(&catalog.effective_mining_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Fishing" => {
+            for r in catalog.fishing_recipes.values() {
+                consider(&catalog.effective_fishing_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Cooking" => {
+            for r in catalog.cooking_recipes.values() {
+                consider(&catalog.effective_cooking_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Herblore" => {
+            for r in catalog.herblore_recipes.values() {
+                consider(&catalog.effective_herblore_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Firemaking" => {
+            for r in catalog.firemaking_recipes.values() {
+                consider(&catalog.effective_firemaking_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Hunting" => {
+            for a in catalog.hunting_animals.values() {
+                consider(&catalog.effective_hunting_animal_requirements(a));
+            }
+        }
+        "MelvorBase:Agility" => {
+            for c in catalog.agility_courses.values() {
+                consider(&c.requirements);
+            }
+        }
+        "MelvorBase:Thieving" => {
+            for r in catalog.thieving_recipes.values() {
+                consider(&catalog.effective_thieving_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Astrology" => {
+            for c in catalog.astrology_constellations.values() {
+                consider(&c.requirements);
+            }
+        }
+        "MelvorBase:Farming" => {
+            for r in catalog.farming_recipes.values() {
+                consider(&catalog.effective_farming_recipe_requirements(r));
+            }
+        }
+        "MelvorBase:Ranching" => {
+            for a in catalog.ranching_animals.values() {
+                consider(&a.requirements);
+            }
+        }
+        _ => {
+            for r in catalog.artisan_recipes.values() {
+                if r.skill_id == skill_id {
+                    consider(&catalog.effective_artisan_recipe_requirements(r));
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Solves the exact fastest combination of unlocked Mastery Guild tasks (respecting shared
-/// `LinkedTask` chains so time is never double-counted) to earn at least `points_needed`.
+/// same-spot progress and dynamic level-ups that unlock new tasks mid-path) to earn at least
+/// `points_needed`.
 pub fn plan_mastery_rush(
     catalog: &GameCatalog,
     req: &MasteryRushRequest,
@@ -2363,29 +2474,49 @@ pub fn plan_mastery_rush(
         cur.to_string()
     };
 
-    // 3. Score every incomplete Mastery Guild task
-    let mut rows: Vec<MasteryRushTaskRow> = Vec::new();
-    for task in &tasks {
-        let (cur_prog, max_prog, is_comp) = goal_prog
-            .get(task.id.as_str())
-            .copied()
-            .unwrap_or((0.0, 1.0, false));
-        if is_comp {
-            continue;
-        }
-        let remaining = (max_prog - cur_prog).max(0.0);
-        let cat = catalog.mastery_guild_categories.get(&task.category);
-        let cat_name = cat.map_or_else(
-            || short_id(&task.category).to_string(),
-            |c| c.display_name.clone(),
-        );
-        let points = cat.map_or(1, |c| c.base_points);
+    // Helper: score every incomplete (not yet committed) task at `eval_profile` using `eval_rates`.
+    // Returns `(rows, xp_per_hr_per_row)`.
+    let score_tasks_at_state = |eval_profile: &PlayerProfile,
+                                eval_rates: &[ActivityRate],
+                                cur_goal_prog: &HashMap<&str, (f64, f64, bool)>,
+                                done_ids: &HashSet<String>,
+                                include_locked_rows: bool|
+     -> (Vec<MasteryRushTaskRow>, Vec<f64>) {
+        let mut out_rows: Vec<MasteryRushTaskRow> = Vec::new();
+        let mut out_xp: Vec<f64> = Vec::new();
+        for task in &tasks {
+            if done_ids.contains(&task.id) {
+                continue;
+            }
+            let (cur_prog, max_prog, is_comp) = if let Some(cond) = &task.condition_goal {
+                let (c, m, ok, _) = evaluate_condition_goal_progress(catalog, eval_profile, cond);
+                let prev_entry = cur_goal_prog.get(task.id.as_str()).copied();
+                let prev_prog = prev_entry.map_or(0.0, |(p, _, _)| p);
+                let prev_comp = prev_entry.is_some_and(|(_, _, pc)| pc);
+                let eff_prog = c.max(prev_prog).min(m);
+                let comp = ok || prev_comp || eff_prog >= m;
+                (if comp { m } else { eff_prog }, m, comp)
+            } else {
+                cur_goal_prog
+                    .get(task.id.as_str())
+                    .copied()
+                    .unwrap_or((0.0, 1.0, false))
+            };
+            if is_comp {
+                continue;
+            }
+            let remaining = (max_prog - cur_prog).max(0.0);
+            let cat = catalog.mastery_guild_categories.get(&task.category);
+            let cat_name = cat.map_or_else(
+                || short_id(&task.category).to_string(),
+                |c| c.display_name.clone(),
+            );
+            let points = cat.map_or(1, |c| c.base_points);
 
-        let title =
-            if let Some(goal) = &task.goal {
+            let title = if let Some(goal) = &task.goal {
                 describe_active_goal(catalog, goal)
             } else if let Some(cond) = &task.condition_goal {
-                evaluate_condition_goal_progress(catalog, &req.profile, cond).3
+                evaluate_condition_goal_progress(catalog, eval_profile, cond).3
             } else if let Some(desc) = task.custom_description.as_deref().filter(|d| {
                 !d.trim().is_empty() && !d.contains("custom description for a custom task")
             }) {
@@ -2394,104 +2525,111 @@ pub fn plan_mastery_rush(
                 short_id(&task.id).to_string()
             };
 
-        let (rate_hr, best_act, status, lock_reason, detail) =
-            match_task_to_best_activity(catalog, &req.profile, skill_id, task, remaining, &rates);
+            let (rate_hr, best_act, status, lock_reason, detail) = match_task_to_best_activity(
+                catalog,
+                eval_profile,
+                skill_id,
+                task,
+                remaining,
+                eval_rates,
+            );
 
-        if status == MasteryTaskStatus::Locked && !req.include_locked {
-            continue;
+            if status == MasteryTaskStatus::Locked && !include_locked_rows {
+                continue;
+            }
+
+            let estimated_hours = if status == MasteryTaskStatus::Ready && rate_hr > 1e-6 {
+                remaining / rate_hr
+            } else {
+                f64::INFINITY
+            };
+            let points_per_hour = if estimated_hours.is_finite() && estimated_hours > 1e-9 {
+                points as f64 / estimated_hours
+            } else {
+                0.0
+            };
+            let hours_per_point = if estimated_hours.is_finite() && points > 0 {
+                estimated_hours / points as f64
+            } else {
+                f64::INFINITY
+            };
+
+            let chain_root = if task.linked_task.is_some()
+                || tasks
+                    .iter()
+                    .any(|other| other.linked_task.as_deref() == Some(task.id.as_str()))
+            {
+                Some(resolve_chain_root(&task.id))
+            } else {
+                None
+            };
+
+            out_xp.push(best_act.map_or(0.0, |a| a.xp_per_hr));
+            out_rows.push(MasteryRushTaskRow {
+                task_id: task.id.clone(),
+                category_id: task.category.clone(),
+                category_name: cat_name,
+                points,
+                title,
+                detail,
+                current_progress: cur_prog,
+                target_progress: max_prog,
+                remaining_progress: remaining,
+                status,
+                lock_reason,
+                linked_chain_root_id: chain_root,
+                best_activity_name: best_act.map(|a| a.display_name.clone()),
+                best_activity_icon: best_act.map(|a| a.icon.clone()),
+                best_activity_target: best_act.map(|a| a.target.clone()),
+                priority_fish_name: best_act.and_then(|a| a.priority_fish_name.clone()),
+                progress_per_hour: rate_hr,
+                estimated_hours: if estimated_hours.is_finite() {
+                    estimated_hours
+                } else {
+                    -1.0
+                },
+                incremental_hours: if estimated_hours.is_finite() {
+                    estimated_hours
+                } else {
+                    -1.0
+                },
+                points_per_hour,
+                hours_per_point: if hours_per_point.is_finite() {
+                    hours_per_point
+                } else {
+                    -1.0
+                },
+                includes_upstream_crafting: best_act.is_some_and(|a| a.upstream_time_share > 0.01),
+                upstream_time_share: best_act.map_or(0.0, |a| a.upstream_time_share),
+                in_recommended_plan: false,
+                cumulative_hours: 0.0,
+                cumulative_points: 0,
+                unlocked_at_level: None,
+                level_after_step: None,
+                xp_gained_during_step: 0.0,
+            });
         }
+        (out_rows, out_xp)
+    };
 
-        let estimated_hours = if status == MasteryTaskStatus::Ready && rate_hr > 1e-6 {
-            remaining / rate_hr
-        } else {
-            f64::INFINITY
-        };
-        let points_per_hour = if estimated_hours.is_finite() && estimated_hours > 1e-9 {
-            points as f64 / estimated_hours
-        } else {
-            0.0
-        };
-        let hours_per_point = if estimated_hours.is_finite() && points > 0 {
-            estimated_hours / points as f64
-        } else {
-            f64::INFINITY
-        };
-
-        let chain_root = if task.linked_task.is_some()
-            || tasks
-                .iter()
-                .any(|other| other.linked_task.as_deref() == Some(task.id.as_str()))
-        {
-            Some(resolve_chain_root(&task.id))
-        } else {
-            None
-        };
-
-        rows.push(MasteryRushTaskRow {
-            task_id: task.id.clone(),
-            category_id: task.category.clone(),
-            category_name: cat_name,
-            points,
-            title,
-            detail,
-            current_progress: cur_prog,
-            target_progress: max_prog,
-            remaining_progress: remaining,
-            status,
-            lock_reason,
-            linked_chain_root_id: chain_root,
-            best_activity_name: best_act.map(|a| a.display_name.clone()),
-            best_activity_icon: best_act.map(|a| a.icon.clone()),
-            best_activity_target: best_act.map(|a| a.target.clone()),
-            priority_fish_name: best_act.and_then(|a| a.priority_fish_name.clone()),
-            progress_per_hour: rate_hr,
-            estimated_hours: if estimated_hours.is_finite() {
-                estimated_hours
-            } else {
-                -1.0
-            },
-            incremental_hours: if estimated_hours.is_finite() {
-                estimated_hours
-            } else {
-                -1.0
-            },
-            points_per_hour,
-            hours_per_point: if hours_per_point.is_finite() {
-                hours_per_point
-            } else {
-                -1.0
-            },
-            includes_upstream_crafting: best_act.is_some_and(|a| a.upstream_time_share > 0.01),
-            upstream_time_share: best_act.map_or(0.0, |a| a.upstream_time_share),
-            in_recommended_plan: false,
-            cumulative_hours: 0.0,
-            cumulative_points: 0,
-        });
-    }
-
-    // 4. Exact Multiple-Choice DP Knapsack over Activity/Spot Groups to minimize total hours
-    //    needed to reach `points_needed`!
-    //    Any ready tasks whose fastest activity is the exact same spot/recipe (e.g. "Fish 100x at
-    //    Windswept Shores" + "Obtain 1 Steadfast Net" at Windswept Shores, or LinkedTask ladders)
-    //    progress simultaneously while doing that single activity, so staying for `max(hours)`
-    //    completes all of them without leaving and returning or double-counting time.
-    let mut recommended_steps: Vec<MasteryRushTaskRow> = Vec::new();
-    let mut total_rush_hours = 0.0_f64;
-    let mut rush_points_gained: i64 = 0;
-    let mut can_reach_target = points_needed == 0;
-
-    if points_needed > 0 {
+    // Helper: run exact Multiple-Choice DP Knapsack over Same-Spot Simultaneous Activity Groups
+    // to minimize total hours needed to reach `need_pts`.
+    type SpotGroupSteps = (f64, Vec<(usize, f64)>);
+    let solve_spot_dp = |stage_rows: &[MasteryRushTaskRow],
+                         need_pts: i64|
+     -> (bool, Vec<SpotGroupSteps>) {
+        if need_pts <= 0 {
+            return (true, Vec::new());
+        }
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, r) in rows.iter().enumerate() {
+        for (idx, r) in stage_rows.iter().enumerate() {
             if r.status != MasteryTaskStatus::Ready || r.estimated_hours < 0.0 {
                 continue;
             }
             let gk = match r.best_activity_target.as_ref() {
                 Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
                     recipe_id, ..
-                })) => {
-                    format!("act:Fishing:{recipe_id}")
-                }
+                })) => format!("act:Fishing:{recipe_id}"),
                 Some(other) => serde_json::to_string(other)
                     .map(|k| format!("act:{k}"))
                     .unwrap_or_else(|_| r.task_id.clone()),
@@ -2503,35 +2641,29 @@ pub fn plan_mastery_rush(
             groups.entry(gk).or_default().push(idx);
         }
 
-        // For each activity/spot group, sort tasks by `estimated_hours` ascending and build
-        // mutually-exclusive stopping options `(cum_points, total_hours, included_row_indices)`.
         let mut chain_options: Vec<Vec<(usize, f64, Vec<usize>)>> =
             Vec::with_capacity(groups.len());
         for (_, mut member_indices) in groups {
             member_indices.sort_by(|&a, &b| {
-                rows[a]
+                stage_rows[a]
                     .estimated_hours
-                    .total_cmp(&rows[b].estimated_hours)
-                    .then_with(|| rows[a].task_id.cmp(&rows[b].task_id))
+                    .total_cmp(&stage_rows[b].estimated_hours)
+                    .then_with(|| stage_rows[a].task_id.cmp(&stage_rows[b].task_id))
             });
             let mut opts: Vec<(usize, f64, Vec<usize>)> = Vec::with_capacity(member_indices.len());
             let mut cum_pts = 0usize;
             let mut included = Vec::new();
             for ridx in member_indices {
-                cum_pts += rows[ridx].points.max(0) as usize;
+                cum_pts += stage_rows[ridx].points.max(0) as usize;
                 included.push(ridx);
-                // Because all tasks in this activity group progress simultaneously at the same
-                // spot/recipe, total time to finish up to `ridx` is `rows[ridx].estimated_hours`
-                // (NOT the sum!).
-                opts.push((cum_pts, rows[ridx].estimated_hours, included.clone()));
+                opts.push((cum_pts, stage_rows[ridx].estimated_hours, included.clone()));
             }
             chain_options.push(opts);
         }
 
-        let need = points_needed as usize;
+        let need = need_pts as usize;
         let mut dp = vec![f64::INFINITY; need + 1];
         dp[0] = 0.0;
-        // parent[group_idx][p] = Some((prev_p, opt_idx))
         let mut parent: Vec<Vec<Option<(usize, usize)>>> =
             vec![vec![None; need + 1]; chain_options.len()];
 
@@ -2552,9 +2684,8 @@ pub fn plan_mastery_rush(
             }
         }
 
-        // Backtrack either exact `need` (if reachable) or highest reachable points
-        let target_p = if dp[need].is_finite() {
-            can_reach_target = true;
+        let reachable = dp[need].is_finite();
+        let target_p = if reachable {
             need
         } else {
             (0..=need).rev().find(|&p| dp[p].is_finite()).unwrap_or(0)
@@ -2568,12 +2699,11 @@ pub fn plan_mastery_rush(
                 let mut prev_h = 0.0_f64;
                 let mut group_steps: Vec<(usize, f64)> = Vec::with_capacity(indices.len());
                 for &ridx in indices {
-                    let h = rows[ridx].estimated_hours.max(prev_h);
+                    let h = stage_rows[ridx].estimated_hours.max(prev_h);
                     let inc = (h - prev_h).max(0.0);
                     prev_h = h;
                     group_steps.push((ridx, inc));
                 }
-                // Keep every task at the same spot bundled together; sort spots by total spot time
                 chosen_groups.push((prev_h, group_steps));
                 cur_p = prev_p;
             }
@@ -2582,71 +2712,452 @@ pub fn plan_mastery_rush(
         // Sort spot bundles quickest-stop-first so you finish each spot cleanly without backtracking
         chosen_groups.sort_by(|a, b| {
             a.0.total_cmp(&b.0).then_with(|| {
-                let ak = a.1.first().map_or("", |(i, _)| rows[*i].task_id.as_str());
-                let bk = b.1.first().map_or("", |(i, _)| rows[*i].task_id.as_str());
+                let ak =
+                    a.1.first()
+                        .map_or("", |(i, _)| stage_rows[*i].task_id.as_str());
+                let bk =
+                    b.1.first()
+                        .map_or("", |(i, _)| stage_rows[*i].task_id.as_str());
                 ak.cmp(bk)
             })
         });
 
-        let mut cum_h = 0.0;
+        (reachable, chosen_groups)
+    };
+
+    // 3. Initial scoring at starting level (for `all_tasks` baseline + initially-ready tracking)
+    let starting_skill_level = req.profile.skills.get(skill_id).map_or(1, |s| s.level);
+    let starting_skill_xp = req
+        .profile
+        .skills
+        .get(skill_id)
+        .map_or(0.0, |s| s.xp.max(standard_xp_for_level(s.level)));
+
+    let empty_done: HashSet<String> = HashSet::new();
+    let (mut rows, initial_xp_rates) = score_tasks_at_state(
+        &req.profile,
+        &rates,
+        &goal_prog,
+        &empty_done,
+        req.include_locked,
+    );
+    let initially_ready_ids: HashSet<String> = rows
+        .iter()
+        .filter(|r| r.status == MasteryTaskStatus::Ready)
+        .map(|r| r.task_id.clone())
+        .collect();
+
+    // 4. Dynamic Level-Aware Multi-Stage Mastery Rush Solver:
+    //    As each spot bundle is completed, simulate the exact XP & skill level gained during that
+    //    step. Whenever leveling up unlocks new spots/recipes, unlocks new Mastery tasks, or
+    //    passively completes a `Level` Mastery task, immediately credit any bonus Level tasks and
+    //    re-solve the DP from the new higher level so faster newly-unlocked tasks jump into the
+    //    optimal path automatically!
+    let mut recommended_steps: Vec<MasteryRushTaskRow> = Vec::new();
+    let mut total_rush_hours = 0.0_f64;
+    let mut rush_points_gained: i64 = 0;
+    let mut can_reach_target = points_needed == 0;
+    let mut projected_skill_level = starting_skill_level;
+    let mut mid_plan_unlocks_count = 0usize;
+
+    if points_needed > 0 {
+        let mut working_profile = req.profile.clone();
+        let mut working_goal_prog = goal_prog.clone();
+        let mut working_xp = starting_skill_xp;
+        let mut working_level = starting_skill_level;
+        let mut working_rates = rates;
+        let mut working_activity_count = working_rates.len();
+        let mut completed_in_plan: HashSet<String> = HashSet::new();
+        let mut unlocked_at_level_map: HashMap<String, u32> = HashMap::new();
+        let mut remaining_need = points_needed;
+        let mut cum_h = 0.0_f64;
         let mut cum_pts: i64 = 0;
-        for (_, group_steps) in chosen_groups {
-            // If this Fishing spot bundle includes a specific fish-obtain task (e.g. "Obtain 500
-            // Raw Sardine") alongside a generic spot task ("Fish 200x at Calm Shallows"), align
-            // the generic task's recommended priority fish to match the specific fish!
-            let specific_fish_override: Option<(String, String)> =
-                group_steps.iter().find_map(|(ridx, _)| {
-                    let row = &rows[*ridx];
-                    if row.title.starts_with("Obtain ")
-                        && let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
-                            priority_product_id: Some(pid),
-                            ..
-                        })) = &row.best_activity_target
-                        && let Some(fname) = &row.priority_fish_name
-                        && row.title.contains(fname.as_str())
-                    {
-                        Some((pid.clone(), fname.clone()))
-                    } else {
-                        None
+
+        for stage in 0..16 {
+            if remaining_need <= 0 || token.is_cancelled() {
+                break;
+            }
+
+            // On stages > 0 (after a level-up), auto-credit any `Level` ConditionGoal tasks
+            // that were just satisfied passively by leveling up (0.0h bonus points!).
+            if stage > 0 {
+                for task in &tasks {
+                    if remaining_need <= 0 || completed_in_plan.contains(&task.id) {
+                        continue;
                     }
-                });
-            for (ridx, inc_h) in group_steps {
-                if let Some((ref pid, ref fname)) = specific_fish_override
-                    && !rows[ridx].title.starts_with("Obtain ")
-                {
-                    let mut updated = false;
-                    if let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
-                        priority_product_id,
-                        ..
-                    })) = rows[ridx].best_activity_target.as_mut()
-                    {
-                        *priority_product_id = Some(pid.clone());
-                        updated = true;
+                    if goal_prog.get(task.id.as_str()).is_some_and(|&(_, _, c)| c) {
+                        continue;
                     }
-                    if updated {
-                        let old_name = rows[ridx].priority_fish_name.clone();
-                        rows[ridx].priority_fish_name = Some(fname.clone());
-                        if let Some(old) = old_name
-                            && old != *fname
-                        {
-                            rows[ridx].detail = rows[ridx].detail.replace(
-                                &format!("Priority: {old}"),
-                                &format!("Priority: {fname}"),
+                    if let Some(cond) = &task.condition_goal
+                        && cond.get("Type").and_then(serde_json::Value::as_str)
+                            == Some("MelvorBase:Level")
+                    {
+                        let (_, max_p, ok, title) =
+                            evaluate_condition_goal_progress(catalog, &working_profile, cond);
+                        if ok {
+                            let cat = catalog.mastery_guild_categories.get(&task.category);
+                            let cat_name = cat.map_or_else(
+                                || short_id(&task.category).to_string(),
+                                |c| c.display_name.clone(),
                             );
+                            let pts = cat.map_or(1, |c| c.base_points);
+                            cum_pts += pts;
+                            remaining_need = (remaining_need - pts).max(0);
+                            completed_in_plan.insert(task.id.clone());
+                            recommended_steps.push(MasteryRushTaskRow {
+                                task_id: task.id.clone(),
+                                category_id: task.category.clone(),
+                                category_name: cat_name,
+                                points: pts,
+                                title,
+                                detail: format!(
+                                    "Reached Lv {working_level} passively while training"
+                                ),
+                                current_progress: max_p,
+                                target_progress: max_p,
+                                remaining_progress: 0.0,
+                                status: MasteryTaskStatus::Ready,
+                                lock_reason: None,
+                                linked_chain_root_id: None,
+                                best_activity_name: Some(format!("Level {working_level} Bonus")),
+                                best_activity_icon: None,
+                                best_activity_target: None,
+                                priority_fish_name: None,
+                                progress_per_hour: 0.0,
+                                estimated_hours: 0.0,
+                                incremental_hours: 0.0,
+                                points_per_hour: 0.0,
+                                hours_per_point: 0.0,
+                                includes_upstream_crafting: false,
+                                upstream_time_share: 0.0,
+                                in_recommended_plan: true,
+                                cumulative_hours: cum_h,
+                                cumulative_points: cum_pts,
+                                unlocked_at_level: Some(working_level),
+                                level_after_step: Some(working_level),
+                                xp_gained_during_step: 0.0,
+                            });
                         }
                     }
                 }
-                cum_h += inc_h;
-                cum_pts += rows[ridx].points;
-                rows[ridx].in_recommended_plan = true;
-                rows[ridx].incremental_hours = inc_h;
-                rows[ridx].cumulative_hours = cum_h;
-                rows[ridx].cumulative_points = cum_pts;
-                recommended_steps.push(rows[ridx].clone());
+                if remaining_need <= 0 {
+                    can_reach_target = true;
+                    break;
+                }
+            }
+
+            let (mut stage_rows, stage_xp_rates) = if stage == 0 {
+                (rows.clone(), initial_xp_rates.clone())
+            } else {
+                score_tasks_at_state(
+                    &working_profile,
+                    &working_rates,
+                    &working_goal_prog,
+                    &completed_in_plan,
+                    true,
+                )
+            };
+
+            if stage > 0 {
+                for r in &stage_rows {
+                    if r.status == MasteryTaskStatus::Ready
+                        && !initially_ready_ids.contains(&r.task_id)
+                    {
+                        unlocked_at_level_map
+                            .entry(r.task_id.clone())
+                            .or_insert(working_level);
+                    }
+                }
+            }
+
+            let (stage_reachable, chosen_groups) = solve_spot_dp(&stage_rows, remaining_need);
+            if chosen_groups.is_empty() {
+                break;
+            }
+
+            let mut replanned = false;
+            for (_bundle_h, group_steps) in chosen_groups {
+                // Align Fishing Priority Fish inside this spot bundle
+                let specific_fish_override: Option<(String, String)> =
+                    group_steps.iter().find_map(|(ridx, _)| {
+                        let row = &stage_rows[*ridx];
+                        if row.title.starts_with("Obtain ")
+                            && let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                                priority_product_id: Some(pid),
+                                ..
+                            })) = &row.best_activity_target
+                            && let Some(fname) = &row.priority_fish_name
+                            && row.title.contains(fname.as_str())
+                        {
+                            Some((pid.clone(), fname.clone()))
+                        } else {
+                            None
+                        }
+                    });
+
+                let spot_xp_per_hr = group_steps
+                    .iter()
+                    .map(|(ridx, _)| stage_xp_rates[*ridx])
+                    .fold(0.0_f64, f64::max);
+
+                for (ridx, inc_h) in &group_steps {
+                    let ridx = *ridx;
+                    let inc_h = *inc_h;
+                    if let Some((ref pid, ref fname)) = specific_fish_override
+                        && !stage_rows[ridx].title.starts_with("Obtain ")
+                    {
+                        let mut updated = false;
+                        if let Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                            priority_product_id,
+                            ..
+                        })) = stage_rows[ridx].best_activity_target.as_mut()
+                        {
+                            *priority_product_id = Some(pid.clone());
+                            updated = true;
+                        }
+                        if updated {
+                            let old_name = stage_rows[ridx].priority_fish_name.clone();
+                            stage_rows[ridx].priority_fish_name = Some(fname.clone());
+                            if let Some(old) = old_name
+                                && old != *fname
+                            {
+                                stage_rows[ridx].detail = stage_rows[ridx].detail.replace(
+                                    &format!("Priority: {old}"),
+                                    &format!("Priority: {fname}"),
+                                );
+                            }
+                        }
+                    }
+
+                    let prev_step_lvl = working_level;
+                    let step_xp_gain = if skill_id != "MelvorBase:Combat" && spot_xp_per_hr > 0.0 {
+                        inc_h * spot_xp_per_hr
+                    } else {
+                        0.0
+                    };
+                    if step_xp_gain > 0.0 {
+                        working_xp += step_xp_gain;
+                        working_level = standard_level_from_xp(working_xp, 120).max(working_level);
+                        if let Some(sp) = working_profile.skills.get_mut(skill_id) {
+                            sp.xp = working_xp;
+                            sp.level = working_level;
+                        }
+                    }
+
+                    cum_h += inc_h;
+                    cum_pts += stage_rows[ridx].points;
+                    remaining_need = (remaining_need - stage_rows[ridx].points).max(0);
+                    completed_in_plan.insert(stage_rows[ridx].task_id.clone());
+
+                    // Carry forward simultaneous progress earned during `inc_h` onto all other
+                    // incomplete tasks sharing this same activity/spot so pausing a bundle on a
+                    // level-up NEVER double-counts progress!
+                    if inc_h > 0.0
+                        && let Some(ref committed_tgt) = stage_rows[ridx].best_activity_target
+                    {
+                        let same_spot = |other: &Option<ChainTarget>| -> bool {
+                            match (committed_tgt, other.as_ref()) {
+                                (
+                                    ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                                        recipe_id: a,
+                                        ..
+                                    }),
+                                    Some(ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                                        recipe_id: b,
+                                        ..
+                                    })),
+                                ) => a == b,
+                                (a, Some(b)) => a == b,
+                                _ => false,
+                            }
+                        };
+                        for other_row in &stage_rows {
+                            if completed_in_plan.contains(&other_row.task_id)
+                                || other_row.progress_per_hour <= 1e-6
+                            {
+                                continue;
+                            }
+                            if same_spot(&other_row.best_activity_target)
+                                && let Some((prog, max_p, _)) =
+                                    working_goal_prog.get_mut(other_row.task_id.as_str())
+                            {
+                                *prog = (*prog + inc_h * other_row.progress_per_hour).min(*max_p);
+                            }
+                        }
+                    }
+
+                    let mut step_row = stage_rows[ridx].clone();
+                    step_row.in_recommended_plan = true;
+                    step_row.incremental_hours = inc_h;
+                    step_row.cumulative_hours = cum_h;
+                    step_row.cumulative_points = cum_pts;
+                    step_row.unlocked_at_level =
+                        unlocked_at_level_map.get(&step_row.task_id).copied();
+                    step_row.xp_gained_during_step = step_xp_gain;
+                    step_row.level_after_step = Some(working_level);
+                    if step_row.unlocked_at_level.is_some() {
+                        mid_plan_unlocks_count += 1;
+                    }
+                    recommended_steps.push(step_row);
+
+                    if remaining_need <= 0 {
+                        can_reach_target = true;
+                        break;
+                    }
+
+                    // Did leveling up on this task unlock new spots/recipes or Level tasks?
+                    // Check immediately so we don't spend hours on slower tasks when a brand-new
+                    // Novice/Easy spot just became unlocked!
+                    if working_level > prev_step_lvl {
+                        let next_rates = precompute_skill_activity_rates(
+                            catalog,
+                            &working_profile,
+                            skill_id,
+                            req.use_bank_stock,
+                            cache,
+                            token,
+                        )?;
+                        let unlocked_new_activity = next_rates.len() > working_activity_count;
+                        let unlocked_level_task = tasks.iter().any(|t| {
+                            !completed_in_plan.contains(&t.id)
+                                && !goal_prog.get(t.id.as_str()).is_some_and(|&(_, _, c)| c)
+                                && t.condition_goal.as_ref().is_some_and(|c| {
+                                    c.get("Type").and_then(serde_json::Value::as_str)
+                                        == Some("MelvorBase:Level")
+                                        && evaluate_condition_goal_progress(
+                                            catalog,
+                                            &working_profile,
+                                            c,
+                                        )
+                                        .2
+                                })
+                        });
+                        working_activity_count = next_rates.len();
+                        working_rates = next_rates;
+                        if unlocked_new_activity || unlocked_level_task {
+                            replanned = true;
+                            break;
+                        }
+                    }
+                }
+
+                if remaining_need <= 0 || replanned {
+                    break;
+                }
+            }
+
+            if remaining_need <= 0 {
+                can_reach_target = true;
+                break;
+            }
+            if !replanned {
+                // If we still need more points and exhausted currently unlocked tasks, check if
+                // training the fastest XP/hr activity to the next skill-unlock level opens new
+                // Mastery tasks!
+                let next_unlock_lvl =
+                    find_next_skill_unlock_level(catalog, skill_id, working_level);
+                let best_xp_act = working_rates
+                    .iter()
+                    .filter(|a| a.xp_per_hr > 1e-6 && a.is_safe_combat)
+                    .max_by(|a, b| a.xp_per_hr.total_cmp(&b.xp_per_hr));
+                if let (Some(target_lvl), Some(xp_act)) = (next_unlock_lvl, best_xp_act)
+                    && skill_id != "MelvorBase:Combat"
+                {
+                    let target_xp = standard_xp_for_level(target_lvl);
+                    let xp_needed = (target_xp - working_xp).max(0.0);
+                    let bridge_h = xp_needed / xp_act.xp_per_hr;
+                    if bridge_h.is_finite() && bridge_h > 0.0 && bridge_h <= 200.0 {
+                        cum_h += bridge_h;
+                        working_xp = target_xp;
+                        working_level = target_lvl;
+                        if let Some(sp) = working_profile.skills.get_mut(skill_id) {
+                            sp.xp = working_xp;
+                            sp.level = working_level;
+                        }
+                        recommended_steps.push(MasteryRushTaskRow {
+                            task_id: format!("level_bridge:{skill_id}:{target_lvl}"),
+                            category_id: "LevelBridge".to_string(),
+                            category_name: "Level Up".to_string(),
+                            points: 0,
+                            title: format!(
+                                "Train to {skill_name} Lv {target_lvl} (unlocks new tasks)"
+                            ),
+                            detail: format!(
+                                "{} ({:.0} XP/hr)",
+                                xp_act.display_name, xp_act.xp_per_hr
+                            ),
+                            current_progress: f64::from(working_level.saturating_sub(1)),
+                            target_progress: f64::from(target_lvl),
+                            remaining_progress: 1.0,
+                            status: MasteryTaskStatus::Ready,
+                            lock_reason: None,
+                            linked_chain_root_id: None,
+                            best_activity_name: Some(xp_act.display_name.clone()),
+                            best_activity_icon: Some(xp_act.icon.clone()),
+                            best_activity_target: Some(xp_act.target.clone()),
+                            priority_fish_name: xp_act.priority_fish_name.clone(),
+                            progress_per_hour: xp_act.xp_per_hr,
+                            estimated_hours: bridge_h,
+                            incremental_hours: bridge_h,
+                            points_per_hour: 0.0,
+                            hours_per_point: -1.0,
+                            includes_upstream_crafting: xp_act.upstream_time_share > 0.01,
+                            upstream_time_share: xp_act.upstream_time_share,
+                            in_recommended_plan: true,
+                            cumulative_hours: cum_h,
+                            cumulative_points: cum_pts,
+                            unlocked_at_level: None,
+                            level_after_step: Some(target_lvl),
+                            xp_gained_during_step: xp_needed,
+                        });
+                        working_rates = precompute_skill_activity_rates(
+                            catalog,
+                            &working_profile,
+                            skill_id,
+                            req.use_bank_stock,
+                            cache,
+                            token,
+                        )?;
+                        working_activity_count = working_rates.len();
+                        continue;
+                    }
+                }
+                can_reach_target = stage_reachable && remaining_need <= 0;
+                break;
             }
         }
+
+        projected_skill_level = working_level;
         total_rush_hours = cum_h;
         rush_points_gained = cum_pts;
+
+        // Sync recommended-plan flags & mid-plan unlock metadata back onto `rows` (`all_tasks`)
+        let step_by_id: HashMap<&str, &MasteryRushTaskRow> = recommended_steps
+            .iter()
+            .map(|s| (s.task_id.as_str(), s))
+            .collect();
+        for r in &mut rows {
+            if let Some(step) = step_by_id.get(r.task_id.as_str()) {
+                r.in_recommended_plan = true;
+                r.incremental_hours = step.incremental_hours;
+                r.cumulative_hours = step.cumulative_hours;
+                r.cumulative_points = step.cumulative_points;
+                r.unlocked_at_level = step.unlocked_at_level;
+                r.level_after_step = step.level_after_step;
+                r.xp_gained_during_step = step.xp_gained_during_step;
+                if r.status == MasteryTaskStatus::Locked && step.unlocked_at_level.is_some() {
+                    r.status = MasteryTaskStatus::Ready;
+                    r.estimated_hours = step.estimated_hours;
+                    r.points_per_hour = step.points_per_hour;
+                    r.hours_per_point = step.hours_per_point;
+                    r.detail = step.detail.clone();
+                    r.best_activity_name = step.best_activity_name.clone();
+                    r.best_activity_icon = step.best_activity_icon.clone();
+                    r.best_activity_target = step.best_activity_target.clone();
+                    r.priority_fish_name = step.priority_fish_name.clone();
+                }
+            }
+        }
     }
 
     // Sort `all_tasks`: Ready first (fastest ETA -> highest pts/hr), then ManualOrRng, then Locked
@@ -2697,6 +3208,9 @@ pub fn plan_mastery_rush(
         can_reach_target,
         total_rush_hours,
         rush_points_gained,
+        starting_skill_level,
+        projected_skill_level,
+        mid_plan_unlocks_count,
         recommended_steps,
         all_tasks: rows,
     })

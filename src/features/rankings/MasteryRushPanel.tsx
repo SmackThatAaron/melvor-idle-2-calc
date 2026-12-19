@@ -597,6 +597,13 @@ export function MasteryRushPanel({
                     {report.recommended_steps.length === 1 ? "" : "s"} &rarr;{" "}
                     <strong className="text-[#f5d388]">+{report.rush_points_gained} pts</strong>{" "}
                     (need {report.points_needed} pts)
+                    {(report.projected_skill_level ?? 0) > (report.starting_skill_level ?? 0) && (
+                      <span className="ml-1.5 inline-flex items-center rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-200">
+                        Lv {report.starting_skill_level} &rarr; Lv {report.projected_skill_level}
+                        {(report.mid_plan_unlocks_count ?? 0) > 0 &&
+                          ` · +${report.mid_plan_unlocks_count} unlocked mid-path`}
+                      </span>
+                    )}
                     {!report.can_reach_target && (
                       <span className="ml-1 text-amber-300">
                         · unlock more recipes for remaining{" "}
@@ -649,12 +656,27 @@ export function MasteryRushPanel({
                   </span>
                 </div>
                 <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
-                  Same-spot tasks bundled &amp; timed simultaneously
+                  Same-spot tasks bundled · dynamic level-up unlocks tracked
                 </span>
               </div>
 
               <div className="divide-y divide-[var(--mi2-border)]">
                 {spotBundles.map((bundle, bundleIdx) => {
+                  const prevBundleLastStep =
+                    bundleIdx > 0
+                      ? spotBundles[bundleIdx - 1].steps[
+                          spotBundles[bundleIdx - 1].steps.length - 1
+                        ]
+                      : null;
+                  const levelBeforeBundle =
+                    prevBundleLastStep?.level_after_step ??
+                    report.starting_skill_level ??
+                    0;
+                  const levelAfterBundle =
+                    bundle.steps[bundle.steps.length - 1]?.level_after_step ?? levelBeforeBundle;
+                  const leveledUpHere =
+                    levelBeforeBundle > 0 && levelAfterBundle > levelBeforeBundle;
+
                   const isMulti = bundle.steps.length > 1;
                   if (!isMulti) {
                     const step = bundle.steps[0];
@@ -694,6 +716,16 @@ export function MasteryRushPanel({
                                 {step.category_name} · +{step.points} pt
                                 {step.points === 1 ? "" : "s"}
                               </span>
+                              {step.unlocked_at_level != null && (
+                                <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                                  Unlocked at Lv {step.unlocked_at_level}
+                                </span>
+                              )}
+                              {leveledUpHere && (
+                                <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                  Levels to Lv {levelAfterBundle}
+                                </span>
+                              )}
                               {step.priority_fish_name && (
                                 <span
                                   data-testid={`mastery-priority-fish-${bundle.startIndex + 1}`}
@@ -778,6 +810,11 @@ export function MasteryRushPanel({
                                 Same spot · {bundle.steps.length} simultaneous tasks · +
                                 {bundle.totalSpotPoints} pts
                               </span>
+                              {leveledUpHere && (
+                                <span className="rounded border border-emerald-400/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                  Levels to Lv {levelAfterBundle}
+                                </span>
+                              )}
                               {bundle.sharedPriorityFish && (
                                 <span
                                   data-testid={`mastery-bundle-priority-fish-${bundleIdx + 1}`}
@@ -839,6 +876,11 @@ export function MasteryRushPanel({
                                     {step.category_name} · +{step.points} pt
                                     {step.points === 1 ? "" : "s"}
                                   </span>
+                                  {step.unlocked_at_level != null && (
+                                    <span className="rounded border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                                      Unlocked at Lv {step.unlocked_at_level}
+                                    </span>
+                                  )}
                                   {bundle.hasMixedPriorityFish && step.priority_fish_name && (
                                     <span className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200">
                                       Priority Fish: {step.priority_fish_name}

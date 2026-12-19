@@ -1242,6 +1242,9 @@ export interface MasteryRushTaskRow {
   in_recommended_plan: boolean;
   cumulative_hours: number;
   cumulative_points: number;
+  unlocked_at_level?: number | null;
+  level_after_step?: number | null;
+  xp_gained_during_step?: number;
 }
 
 export interface MasteryRushReport {
@@ -1260,6 +1263,9 @@ export interface MasteryRushReport {
   can_reach_target: boolean;
   total_rush_hours: number;
   rush_points_gained: number;
+  starting_skill_level?: number;
+  projected_skill_level?: number;
+  mid_plan_unlocks_count?: number;
   recommended_steps: MasteryRushTaskRow[];
   all_tasks: MasteryRushTaskRow[];
 }

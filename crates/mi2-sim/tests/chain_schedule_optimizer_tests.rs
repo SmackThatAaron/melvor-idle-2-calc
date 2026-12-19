@@ -10209,4 +10209,60 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
         prio_count > 0,
         "when Skilled Angler is unlocked, Fishing Mastery Rush must recommend Priority Fish!"
     );
+
+    // Verify dynamic mid-plan level-ups unlock new Mastery tasks!
+    // Simulate a Lv 10 Woodcutting character needing Skilled Woodcutter (28 pts):
+    // completing early tree tasks levels Woodcutting up and unlocks higher-tier trees mid-plan!
+    let mut low_wc_profile = profile.clone();
+    if let Some(wc) = low_wc_profile.skills.get_mut("MelvorBase:Woodcutting") {
+        wc.level = 10;
+        wc.xp = mi2_sim::skills::standard_xp_for_level(10);
+    }
+    low_wc_profile
+        .mastery_guild_task_progress
+        .remove("MelvorBase:Woodcutting");
+    low_wc_profile
+        .mastery_guild_ranks
+        .remove("MelvorBase:Woodcutting");
+    let dyn_rep = mi2_sim::mastery::plan_mastery_rush(
+        &catalog,
+        &mi2_sim::mastery::MasteryRushRequest {
+            profile: low_wc_profile,
+            skill_id: "MelvorBase:Woodcutting".to_string(),
+            target_rank_id: None,
+            use_bank_stock: true,
+            include_locked: true,
+        },
+        None,
+        &token,
+    )
+    .expect("dynamic low-level woodcutting rush succeeds");
+    println!(
+        "\n=== DYNAMIC LEVEL-UP MASTERY RUSH: Lv {} -> Lv {} ({} mid-plan unlocks, {} steps, {:.2}h) ===",
+        dyn_rep.starting_skill_level,
+        dyn_rep.projected_skill_level,
+        dyn_rep.mid_plan_unlocks_count,
+        dyn_rep.recommended_steps.len(),
+        dyn_rep.total_rush_hours
+    );
+    for (i, s) in dyn_rep.recommended_steps.iter().take(10).enumerate() {
+        println!(
+            "  {}. [{}] {} (+{} pts) | unlocked_at={:?} -> after_lv={:?} | +{:.2}h",
+            i + 1,
+            s.category_name,
+            s.title,
+            s.points,
+            s.unlocked_at_level,
+            s.level_after_step,
+            s.incremental_hours
+        );
+    }
+    assert!(
+        dyn_rep.projected_skill_level > dyn_rep.starting_skill_level,
+        "expected dynamic solver to project skill level-ups during mastery rush"
+    );
+    assert!(
+        dyn_rep.mid_plan_unlocks_count > 0,
+        "expected leveling up during early mastery tasks to unlock new tasks mid-plan"
+    );
 }
