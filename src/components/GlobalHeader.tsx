@@ -4,6 +4,7 @@ import {
   Clock,
   CloudSun,
   CopyPlus,
+  Download,
   FileUp,
   FolderSearch,
   LayoutGrid,
@@ -45,6 +46,7 @@ import {
   UI_ZOOM_STEP,
   clampUiZoom,
 } from "../lib/uiLayout";
+import { OTA_UPDATE_SERVER_LABEL, type AppUpdateState } from "../lib/updater";
 import { GameIcon } from "./GameIcon";
 
 export interface GlobalHeaderProps {
@@ -94,6 +96,9 @@ export interface GlobalHeaderProps {
   fullWidthLayout?: boolean;
   onToggleFullWidthLayout?: () => void;
   onResetLayoutAndZoom?: () => void;
+  updateState?: AppUpdateState;
+  onCheckForUpdates?: () => void;
+  onInstallUpdate?: () => void;
 }
 
 const STANDALONE_TABS: Array<{
@@ -166,6 +171,9 @@ export function GlobalHeader({
   fullWidthLayout = true,
   onToggleFullWidthLayout,
   onResetLayoutAndZoom,
+  updateState,
+  onCheckForUpdates,
+  onInstallUpdate,
 }: GlobalHeaderProps) {
   const [internalSteamOpen, setInternalSteamOpen] = useState(false);
   const [steamPathInput, setSteamPathInput] = useState("");
@@ -690,6 +698,90 @@ export function GlobalHeader({
             </div>
           )}
 
+          {/* OTA App Updates */}
+          {updateState && onCheckForUpdates && (
+            <div className="space-y-2 border-t border-[var(--mi2-border)] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium text-[var(--mi2-text-muted)]">App Updates (OTA)</div>
+                  <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
+                    v{updateState.currentVersion} · {OTA_UPDATE_SERVER_LABEL}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    updateState.status === "checking" ||
+                    updateState.status === "downloading" ||
+                    updateState.status === "installing"
+                  }
+                  onClick={onCheckForUpdates}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[11px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${updateState.status === "checking" ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>{updateState.status === "checking" ? "Checking…" : "Check"}</span>
+                </button>
+              </div>
+
+              {updateState.status === "available" && onInstallUpdate && (
+                <div className="space-y-2 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] p-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#f5d388]">
+                    <span>Update v{updateState.version} ready</span>
+                  </div>
+                  {updateState.notes && (
+                    <p className="line-clamp-3 text-[10.5px] text-[var(--mi2-text-muted)]">
+                      {updateState.notes}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onInstallUpdate}
+                    className="mi2-btn-gold inline-flex w-full items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-semibold"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download &amp; Restart</span>
+                  </button>
+                </div>
+              )}
+
+              {updateState.status === "downloading" && (
+                <div className="space-y-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-bg)] p-2.5">
+                  <div className="flex items-center justify-between text-[11px] text-[#f5d388]">
+                    <span>Downloading v{updateState.version}…</span>
+                    <span className="mi2-mono font-semibold">{updateState.percent}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                    <div
+                      className="h-full rounded-full bg-[var(--mi2-gold)] transition-[width] duration-150"
+                      style={{ width: `${Math.max(4, updateState.percent)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {updateState.status === "installing" && (
+                <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                  Installing v{updateState.version} &amp; restarting…
+                </div>
+              )}
+
+              {updateState.status === "up-to-date" && (
+                <div className="text-[10.5px] text-[var(--mi2-emerald)]">
+                  Up to date (v{updateState.currentVersion}).
+                </div>
+              )}
+
+              {updateState.status === "error" && (
+                <div className="text-[10.5px] text-[var(--mi2-crimson)]">
+                  Update check failed: {updateState.message}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* AFK Schedule quick link */}
           <div className="flex items-center justify-between border-t border-[var(--mi2-border)] pt-2.5">
             <span className="text-[11px] text-[var(--mi2-text-muted)]">
@@ -905,6 +997,43 @@ export function GlobalHeader({
               <span className="hidden rounded-md border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mi2-text-muted)] lg:inline-flex">
                 2k Fast
               </span>
+            )}
+
+            {/* OTA Update Available / Downloading Pill */}
+            {updateState?.status === "available" && onInstallUpdate && (
+              <button
+                type="button"
+                onClick={onInstallUpdate}
+                title={
+                  updateState.notes
+                    ? `Update to v${updateState.version}: ${updateState.notes}`
+                    : `Download & install v${updateState.version} from ${OTA_UPDATE_SERVER_LABEL}`
+                }
+                className="mi2-btn-gold inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Update v{updateState.version}</span>
+              </button>
+            )}
+            {updateState?.status === "downloading" && (
+              <div
+                role="status"
+                className="mi2-mono inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1 text-[11px] font-semibold text-[#f5d388]"
+              >
+                <Download className="h-3.5 w-3.5 animate-bounce" aria-hidden="true" />
+                <span>
+                  Updating v{updateState.version} ({updateState.percent}%)
+                </span>
+              </div>
+            )}
+            {updateState?.status === "installing" && (
+              <div
+                role="status"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-200"
+              >
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                <span>Restarting…</span>
+              </div>
             )}
 
             {/* Quick UI Zoom Stepper (- 100% +) */}

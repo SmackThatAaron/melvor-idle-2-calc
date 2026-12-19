@@ -24,6 +24,12 @@ import {
   type UiDisplayPreferences,
 } from "./lib/uiLayout";
 import {
+  checkForOtaUpdate,
+  downloadAndInstallOtaUpdate,
+  getInstalledAppVersion,
+  type AppUpdateState,
+} from "./lib/updater";
+import {
   WIDGET_PRESETS,
   loadWidgetLayout,
   saveWidgetLayout,
@@ -129,6 +135,10 @@ export function App() {
   const [uiDisplayPrefs, setUiDisplayPrefs] = useState<UiDisplayPreferences>(() =>
     loadUiDisplayPreferences(),
   );
+  const [updateState, setUpdateState] = useState<AppUpdateState>({
+    status: "idle",
+    currentVersion: "0.1.0",
+  });
   const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
   const [widgetLayout, setWidgetLayout] = useState<PersistedWidgetLayout>(() =>
     loadWidgetLayout(),
@@ -863,6 +873,63 @@ export function App() {
     saveWidgetLayout(resetWidgets);
   }, []);
 
+  const handleCheckForUpdates = useCallback(async () => {
+    const currentVersion = await getInstalledAppVersion();
+    if (!isMountedRef.current) return;
+    setUpdateState({ status: "checking", currentVersion });
+    const next = await checkForOtaUpdate();
+    if (isMountedRef.current) {
+      setUpdateState(next);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    const result = await downloadAndInstallOtaUpdate((progress) => {
+      if (isMountedRef.current) {
+        setUpdateState(progress);
+      }
+    });
+    if (isMountedRef.current) {
+      setUpdateState(result);
+      if (result.status === "error") {
+        setStatusNotice({ kind: "error", text: `OTA update error: ${result.message}` });
+      }
+    }
+  }, []);
+
+  // Load installed app version & silently check .34 OTA update server on startup (Tauri desktop only)
+  useEffect(() => {
+    let active = true;
+    void getInstalledAppVersion().then((v) => {
+      if (active) {
+        setUpdateState((prev) => ({ ...prev, currentVersion: v }));
+      }
+    });
+    if (
+      typeof window === "undefined" ||
+      !("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+    ) {
+      return () => {
+        active = false;
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void checkForOtaUpdate().then((res) => {
+        if (!active) return;
+        // Stay quiet on startup if server is unreachable; surface only when an update is actually available
+        if (res.status === "available") {
+          setUpdateState(res);
+        } else if (res.status === "up-to-date") {
+          setUpdateState(res);
+        }
+      });
+    }, 3000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   // Apply persisted UI zoom to Tauri WebView (or CSS zoom fallback) on load & change
   useEffect(() => {
     void applyUiZoom(uiDisplayPrefs.zoom);
@@ -965,6 +1032,9 @@ export function App() {
           fullWidthLayout={uiDisplayPrefs.fullWidth}
           onToggleFullWidthLayout={handleToggleFullWidth}
           onResetLayoutAndZoom={handleResetLayoutAndZoom}
+          updateState={updateState}
+          onCheckForUpdates={() => void handleCheckForUpdates()}
+          onInstallUpdate={() => void handleInstallUpdate()}
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
           profiles={profiles}
