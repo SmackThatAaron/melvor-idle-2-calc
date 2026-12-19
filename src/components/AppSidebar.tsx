@@ -483,7 +483,7 @@ export function AppSidebar({
               disabled={syncing}
               onClick={() => void onSyncSteam().catch(() => {})}
               aria-label="Sync from Steam"
-              title="Sync from Steam"
+              title="Sync Steam game data & re-import latest .sav"
               className="inline-flex items-center gap-1 rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--mi2-text)] hover:border-[var(--mi2-gold-border)] disabled:opacity-50"
             >
               <RefreshCw

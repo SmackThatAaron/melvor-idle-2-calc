@@ -480,8 +480,18 @@ impl AppState {
         let mut imported =
             import_save_file(Path::new(path), &catalog).map_err(|e| e.to_string())?;
         imported.profile.sync_unlock_mirrors();
+        let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(existing) = store_load_profile(&self.paths.profiles_dir, &imported.profile.id) {
+            imported.profile.afk_schedule = existing.afk_schedule;
+            imported.profile.offline_cap_hours = existing.offline_cap_hours;
+            imported.profile.keep_items = existing.keep_items;
+            imported.profile.preferred_sources = existing.preferred_sources;
+            imported.profile.time_weather = existing.time_weather;
+            imported.profile.farming.displace_global_buffs = existing.farming.displace_global_buffs;
+            imported.profile.ranching.displace_global_buffs =
+                existing.ranching.displace_global_buffs;
+        }
         if save_to_profiles {
-            let _profile_guard = self.profile_mutex.lock().unwrap_or_else(|e| e.into_inner());
             save_profile_atomic(&self.paths.profiles_dir, &imported.profile)
                 .map_err(|e| e.to_string())?;
         }

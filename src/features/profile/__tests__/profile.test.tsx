@@ -3013,4 +3013,121 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     await user.selectOptions(screen.getByLabelText(/Loadout skill/i), "MelvorBase:Woodcutting");
     expect(screen.getByText(/Master Logger Set \(2\/2\)/i)).toBeInTheDocument();
   });
+
+  it("auto-reimports latest local .sav on startup load and pulls newest save data on Sync from Steam", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const syncStatus = buildSyncStatus(catalog);
+    const staleProfile: PlayerProfile = {
+      ...createDefaultProfile("save_uuid-1", "Stale Eclipse", catalog),
+      source_save_path: "/saves/eclipse.sav",
+    };
+    let saveRevision = 1;
+    let importCalls = 0;
+    let syncCalls = 0;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return syncStatus;
+      if (cmd === "sync_steam_data") {
+        syncCalls += 1;
+        return syncStatus;
+      }
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") {
+        return [
+          {
+            id: "save_uuid-1",
+            name: saveRevision === 1 ? "Eclipse Fresh" : "Eclipse Updated",
+            gamemode: "Normal",
+            total_level: 100 + saveRevision * 10,
+            gp: 5000,
+          },
+        ];
+      }
+      if (cmd === "load_profile") return staleProfile;
+      if (cmd === "discover_local_saves") {
+        return [
+          {
+            path: "/saves/eclipse.sav",
+            steam_id: "76561198000000000",
+            file_name: "eclipse.sav",
+            is_backup: false,
+            modified_epoch_ms: 1797600000000 + saveRevision * 1000,
+            header: {
+              uuid: "uuid-1",
+              character_name: saveRevision === 1 ? "Eclipse Fresh" : "Eclipse Updated",
+              gamemode: "MelvorBase:Normal",
+              save_version: 20,
+              total_level: 100 + saveRevision * 10,
+              tick_timestamp: 100,
+            },
+          },
+        ];
+      }
+      if (cmd === "import_local_save") {
+        importCalls += 1;
+        const fresh: PlayerProfile = {
+          ...staleProfile,
+          name: saveRevision === 1 ? "Eclipse Fresh" : "Eclipse Updated",
+        };
+        return { profile: fresh, warnings: [] };
+      }
+      if (cmd === "prewarm_skill_rankings") return [];
+      if (cmd === "prewarm_upgrade_roi") {
+        return {
+          target_label: "",
+          baseline_gp_per_hr: 0,
+          baseline_xp_per_hr: 0,
+          candidates_evaluated: 0,
+          entries: [],
+        };
+      }
+      if (cmd === "prewarm_mastery_rush") {
+        return {
+          skill_id: "MelvorBase:Woodcutting",
+          skill_name: "Woodcutting",
+          total_points: 100,
+          earned_points: 10,
+          earned_percent: 10,
+          completed_task_count: 2,
+          total_task_count: 10,
+          has_saved_task_progress: true,
+          current_rank: null,
+          target_rank: null,
+          all_ranks: [],
+          points_needed: 10,
+          can_reach_target: true,
+          total_rush_hours: 1,
+          rush_points_gained: 10,
+          recommended_steps: [],
+          all_tasks: [],
+        };
+      }
+      if (cmd === "cancel_sim") return { channel: "all", new_generation: 1 };
+      return null;
+    });
+
+    render(<App />);
+
+    // 1. On startup load, App MUST auto-reimport the latest local .sav automatically
+    await waitFor(() => {
+      expect(importCalls).toBeGreaterThanOrEqual(1);
+    });
+    expect(await screen.findByText(/Auto-loaded latest save "Eclipse Fresh"/i)).toBeInTheDocument();
+
+    // 2. Advance the save on disk and click "Sync from Steam" -> MUST re-sync AND re-import!
+    saveRevision = 2;
+    const prevImports = importCalls;
+    await user.click(screen.getByRole("button", { name: /Sync from Steam/i }));
+
+    await waitFor(() => {
+      expect(syncCalls).toBe(1);
+      expect(importCalls).toBeGreaterThan(prevImports);
+    });
+    expect(
+      await screen.findByText(
+        /(Synced Steam data & refreshed "Eclipse Updated"|All simulations refreshed and cached for "Eclipse Updated")/i,
+      ),
+    ).toBeInTheDocument();
+  });
 });

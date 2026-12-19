@@ -40,8 +40,10 @@ import {
   cancelSim,
   cloneProfile,
   deleteProfile,
+  discoverLocalSaves,
   getCatalogIndex,
   getSyncStatus,
+  importLocalSave,
   listProfiles,
   loadProfile,
   onSyncStatus,
@@ -116,6 +118,7 @@ export function App() {
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
   const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
+  const [prewarmTriggerTick, setPrewarmTriggerTick] = useState(0);
   const [initialProfileReady, setInitialProfileReady] = useState(false);
 
   // Shared cross-tab navigation state reserved for Task 11 (Calculator) & Task 12 (Rankings/Combat Lab).
@@ -181,6 +184,8 @@ export function App() {
   const prewarmSeqRef = useRef(0);
   const prewarmRunningRef = useRef(false);
   const prewarmForceNextRef = useRef(false);
+  const startupAutoReimportedRef = useRef(false);
+  const startupAutoReimportInFlightRef = useRef(false);
   const createDialogRef = useRef<HTMLDialogElement | null>(null);
   const createPressedOutsideRef = useRef(false);
   const createTitleId = useId();
@@ -201,15 +206,17 @@ export function App() {
     setActiveProfile((prev) => mergeMissingCatalogSkills(prev, catalog));
   }, [catalog]);
 
-  const fetchCatalog = useCallback(async () => {
+  const fetchCatalog = useCallback(async (): Promise<CatalogIndexDto | null> => {
     const seq = ++catalogReqSeqRef.current;
     try {
       const idx = await getCatalogIndex();
-      if (!isMountedRef.current || seq !== catalogReqSeqRef.current) return;
+      if (!isMountedRef.current || seq !== catalogReqSeqRef.current) return null;
       setCatalog(idx);
       setActiveProfile((prev) => mergeMissingCatalogSkills(prev, idx));
+      return idx;
     } catch {
       // Catalog unavailable until synced.
+      return null;
     }
   }, []);
 
@@ -223,6 +230,48 @@ export function App() {
       return [];
     }
   }, []);
+
+  /**
+   * Discovers local Melvor Idle 2 `.sav` files read-only and re-imports the matching
+   * (or newest) save into the active profile while preserving calculator-only preferences.
+   */
+  const reimportLatestLocalSave = useCallback(
+    async (
+      baseProfile: PlayerProfile,
+      targetCatalog: CatalogIndexDto | null,
+    ): Promise<SaveImportDto | null> => {
+      try {
+        const saves = await discoverLocalSaves();
+        if (!isMountedRef.current || !Array.isArray(saves) || saves.length === 0) {
+          return null;
+        }
+        const preferred =
+          (baseProfile.source_save_path
+            ? saves.find((s) => s.path === baseProfile.source_save_path)
+            : undefined) ??
+          saves.find((s) => s.header?.uuid && `save_${s.header.uuid}` === baseProfile.id) ??
+          saves[0];
+        if (!preferred) return null;
+
+        const imported = await importLocalSave(preferred.path, true);
+        if (!isMountedRef.current || !imported?.profile) return null;
+
+        const mergedProfile = targetCatalog
+          ? mergeMissingCatalogSkills(imported.profile, targetCatalog)
+          : imported.profile;
+        profileLoadSeqRef.current += 1;
+        profileRevisionRef.current += 1;
+        activeProfileRef.current = mergedProfile;
+        setActiveProfile(mergedProfile);
+        setDirtyState(false);
+        await refreshProfileList();
+        return { ...imported, profile: mergedProfile };
+      } catch {
+        return null;
+      }
+    },
+    [refreshProfileList, setDirtyState],
+  );
 
   // StrictMode-safe startup bootstrap & Tauri event subscriptions.
   useEffect(() => {
@@ -250,14 +299,15 @@ export function App() {
 
     void bind();
 
-    // Load initial sync status, catalog, and profiles.
+    // Load initial sync status, catalog, and profiles — and auto-reimport the latest `.sav`.
     const bootstrap = async () => {
+      let syncedCatalog: CatalogIndexDto | null = null;
       try {
         const status = await getSyncStatus();
         if (!active || !isMountedRef.current) return;
         setSyncStatus((prev) => (prev?.synced && !status.synced ? prev : status));
         if (status.synced) {
-          await fetchCatalog();
+          syncedCatalog = await fetchCatalog();
           if (!active || !isMountedRef.current) return;
         }
       } catch {
@@ -266,6 +316,7 @@ export function App() {
 
       if (!active || !isMountedRef.current) return;
       const loadSeq = ++profileLoadSeqRef.current;
+      let loadedProfile: PlayerProfile = activeProfileRef.current;
       try {
         const list = await listProfiles();
         if (!active || !isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
@@ -280,16 +331,43 @@ export function App() {
           ) {
             return;
           }
+          loadedProfile = loaded;
           profileRevisionRef.current += 1;
           setActiveProfile(loaded);
           setDirtyState(false);
         }
       } catch {
         // Keep starter profile.
-      } finally {
-        if (active && isMountedRef.current) {
-          setInitialProfileReady(true);
+      }
+
+      // If catalog is already synced, auto-reimport the latest local `.sav` BEFORE prewarm starts
+      // so all precomputed Rankings, Upgrades ROI, and Mastery Rush plans use the newest save data!
+      if (
+        active &&
+        isMountedRef.current &&
+        syncedCatalog &&
+        !isProfileDirtyRef.current &&
+        !startupAutoReimportedRef.current
+      ) {
+        startupAutoReimportInFlightRef.current = true;
+        try {
+          const refreshed = await reimportLatestLocalSave(loadedProfile, syncedCatalog);
+          if (active && isMountedRef.current) {
+            startupAutoReimportedRef.current = true;
+            if (refreshed) {
+              setStatusNotice({
+                kind: "info",
+                text: `Auto-loaded latest save "${refreshed.profile.name}".`,
+              });
+            }
+          }
+        } finally {
+          startupAutoReimportInFlightRef.current = false;
         }
+      }
+
+      if (active && isMountedRef.current) {
+        setInitialProfileReady(true);
       }
     };
 
@@ -310,7 +388,39 @@ export function App() {
         unlisten();
       }
     };
-  }, [fetchCatalog, setDirtyState]);
+  }, [fetchCatalog, reimportLatestLocalSave, setDirtyState]);
+
+  // If startup Steam sync finished AFTER initial bootstrap, run the one-time auto-reimport now.
+  useEffect(() => {
+    if (
+      !catalog ||
+      !initialProfileReady ||
+      startupAutoReimportedRef.current ||
+      startupAutoReimportInFlightRef.current ||
+      isProfileDirtyRef.current
+    ) {
+      return;
+    }
+    let active = true;
+    startupAutoReimportInFlightRef.current = true;
+    void reimportLatestLocalSave(activeProfileRef.current, catalog)
+      .then((refreshed) => {
+        if (!active || !isMountedRef.current) return;
+        startupAutoReimportedRef.current = true;
+        if (refreshed) {
+          setStatusNotice({
+            kind: "info",
+            text: `Auto-loaded latest save "${refreshed.profile.name}".`,
+          });
+        }
+      })
+      .finally(() => {
+        startupAutoReimportInFlightRef.current = false;
+      });
+    return () => {
+      active = false;
+    };
+  }, [catalog, initialProfileReady, reimportLatestLocalSave]);
 
   // Synchronize Create/Clone native <dialog> & reset state cleanly on close.
   useEffect(() => {
@@ -380,11 +490,24 @@ export function App() {
         setSyncStatus(status);
         if (status.synced) {
           clearSimCache();
-          await fetchCatalog();
+          const freshCatalog = await fetchCatalog();
           if (!isMountedRef.current) return;
+          const refreshedSave = await reimportLatestLocalSave(
+            activeProfileRef.current,
+            freshCatalog,
+          );
+          if (!isMountedRef.current) return;
+          startupAutoReimportedRef.current = true;
+          prewarmForceNextRef.current = true;
+          setPrewarmTriggerTick((t) => t + 1);
           setSimProgress(null);
           setSimCancelGeneration((g) => g + 1);
-          setStatusNotice({ kind: "info", text: status.message });
+          setStatusNotice({
+            kind: "info",
+            text: refreshedSave
+              ? `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav.`
+              : status.message,
+          });
         }
       } catch (err) {
         if (!isMountedRef.current) return;
@@ -398,7 +521,7 @@ export function App() {
         }
       }
     },
-    [fetchCatalog],
+    [fetchCatalog, reimportLatestLocalSave],
   );
 
   const handleChangeProfile = useCallback(
@@ -682,7 +805,7 @@ export function App() {
   // Auto-populate all cached sims on startup, profile switch, save import, or stat/catalog update.
   const prewarmKey =
     initialProfileReady && catalog
-      ? `${buildProfileCatalogFingerprint(activeProfile, catalog)}:${previewLocked ? 1 : 0}`
+      ? `${buildProfileCatalogFingerprint(activeProfile, catalog)}:${previewLocked ? 1 : 0}:${prewarmTriggerTick}`
       : null;
 
   useEffect(() => {
