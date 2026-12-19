@@ -4,7 +4,7 @@ import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updat
 
 import { isTauriRuntime } from "./ipc";
 
-export const OTA_UPDATE_SERVER_LABEL = "192.168.1.34:8742";
+export const OTA_UPDATE_SERVER_LABEL = "melvor.ardynt.net";
 
 export type AppUpdateState =
   | { status: "idle"; currentVersion: string }
