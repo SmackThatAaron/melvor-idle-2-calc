@@ -341,6 +341,18 @@ pub struct SkillTrialOutcome {
     pub preservation_procs: u64,
     /// Doubling proc count.
     pub doubling_procs: u64,
+    /// Total Woodcutting damage dealt to trees during the trial.
+    #[serde(default)]
+    pub woodcutting_damage_dealt: u64,
+    /// Total Woodcutting instant tree cuts triggered during the trial.
+    #[serde(default)]
+    pub woodcutting_instant_cuts: u64,
+    /// Total Mining early rock breaks triggered during the trial.
+    #[serde(default)]
+    pub mining_early_breaks: u64,
+    /// Total Artisan crafting steps skipped during the trial.
+    #[serde(default)]
+    pub artisan_steps_skipped: u64,
     /// Final `AggregatedStats` provenance snapshot at trial end.
     pub final_stats: AggregatedStats,
 }
@@ -1674,6 +1686,10 @@ impl<'a> SimRuntime<'a> {
             failures: self.failures,
             preservation_procs: self.preservation_procs,
             doubling_procs: self.doubling_procs,
+            woodcutting_damage_dealt: self.woodcutting_damage_dealt,
+            woodcutting_instant_cuts: self.woodcutting_instant_cuts,
+            mining_early_breaks: self.mining_early_breaks,
+            artisan_steps_skipped: self.artisan_steps_skipped,
             final_stats,
         }
     }

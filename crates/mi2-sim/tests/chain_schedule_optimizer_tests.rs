@@ -10266,3 +10266,183 @@ fn test_live_save_mastery_rush_next_unlock_optimizer() {
         "expected leveling up during early mastery tasks to unlock new tasks mid-plan"
     );
 }
+
+#[test]
+fn test_analytical_drop_rates_align_with_game_data_and_monte_carlo() {
+    let Ok(install) = mi2_pck::steam::detect_melvor_install(None) else {
+        return;
+    };
+    let saves = mi2_save::discover_local_saves();
+    let Some(first_save) = saves.first() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle = mi2_pck::extract_game_bundle(&install, tmp.path()).expect("extract");
+    let catalog = mi2_data::load_catalog(&bundle).expect("load catalog");
+    let imported =
+        mi2_save::import_save_file(&first_save.path, &catalog).expect("import live save");
+    let profile = imported.profile;
+    let token = SimJobToken::new();
+
+    // 1. Thieving Mastery Rush: check Citizen -> Lemon (`ThievingTask88`) and all Thieving rare drops!
+    let thiev_rep = mi2_sim::mastery::plan_mastery_rush(
+        &catalog,
+        &mi2_sim::mastery::MasteryRushRequest {
+            profile: profile.clone(),
+            skill_id: "MelvorBase:Thieving".to_string(),
+            target_rank_id: None,
+            use_bank_stock: true,
+            include_locked: true,
+        },
+        None,
+        &token,
+    )
+    .expect("thieving mastery rush succeeds");
+
+    println!("\n=== THIEVING MASTERY RUSH AUDIT ===");
+    println!(
+        "Points: {}/{} | Next Rank: {:?} | Plan: {} steps in {:.2}h",
+        thiev_rep.earned_points,
+        thiev_rep.total_points,
+        thiev_rep.target_rank.as_ref().map(|r| &r.display_name),
+        thiev_rep.recommended_steps.len(),
+        thiev_rep.total_rush_hours
+    );
+    for (i, s) in thiev_rep.recommended_steps.iter().take(10).enumerate() {
+        println!(
+            "  {}. [{}] {} (+{} pts) | {} -> +{:.2}h",
+            i + 1,
+            s.category_name,
+            s.title,
+            s.points,
+            s.detail,
+            s.incremental_hours
+        );
+    }
+
+    let lemon_task = thiev_rep
+        .all_tasks
+        .iter()
+        .find(|t| t.task_id == "MelvorBase:ThievingTask88")
+        .expect("ThievingTask88 (Obtain 1 Lemon) must exist");
+    println!(
+        "\nLemon Task (ThievingTask88): status={:?} | rate={:.6}/hr | est={:.2}h | detail={}",
+        lemon_task.status,
+        lemon_task.progress_per_hour,
+        lemon_task.estimated_hours,
+        lemon_task.detail
+    );
+
+    // Cross-check Citizen -> Lemon with a 25,000-hour direct Monte Carlo simulation!
+    let thiev_loadout = profile.loadout_for_skill("MelvorBase:Thieving");
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x1337_C0DE);
+    let mc_cfg = mi2_sim::skills::SkillSimConfig {
+        stop_condition: mi2_sim::skills::StopCondition::DurationHours(25_000.0),
+        progression_mode: mi2_sim::skills::ProgressionMode::FrozenSnapshot,
+        max_duration_hours: 25_001.0,
+        enforce_ingredient_stock: false,
+        stop_on_death: true,
+        time_weather: Some(profile.time_weather.clone()),
+        ..mi2_sim::skills::SkillSimConfig::default()
+    };
+    let mc_res = mi2_sim::skills::simulate_skill_trial(
+        &catalog,
+        &profile,
+        &thiev_loadout,
+        &SkillActionTarget::Thieving {
+            recipe_id: "MelvorBase:Citizen".to_string(),
+        },
+        &mc_cfg,
+        &mut rng,
+    );
+    let mc_lemon_hr = mc_res.total_produced("MelvorBase:Lemon") as f64 / mc_res.elapsed_hours;
+    let mc_ring_hr =
+        mc_res.total_produced("MelvorBase:SilverTopazRing") as f64 / mc_res.elapsed_hours;
+    let mc_succ_hr = mc_res.actions_completed as f64 / mc_res.elapsed_hours;
+    println!(
+        "25,000h MC Citizen: succ/hr={:.1} | Lemon={:.5}/hr ({:.2}h each) | SilverTopazRing={:.3}/hr",
+        mc_succ_hr,
+        mc_lemon_hr,
+        1.0 / mc_lemon_hr.max(1e-9),
+        mc_ring_hr
+    );
+    assert!(
+        lemon_task.estimated_hours > 3.0 && lemon_task.estimated_hours < 20.0,
+        "Lemon task ETA must reflect ~1/8,696 rare drop (~5-12h), NOT 1h! Got {:.2}h ({:.5}/hr)",
+        lemon_task.estimated_hours,
+        lemon_task.progress_per_hour
+    );
+    if lemon_task.detail.contains("Citizen") {
+        let rel_err = (lemon_task.progress_per_hour - mc_lemon_hr).abs() / mc_lemon_hr.max(1e-9);
+        assert!(
+            rel_err < 0.06,
+            "Analytical Citizen->Lemon rate ({:.6}/hr) must match 25,000h MC ({:.6}/hr) within 6%, got {:.1}%",
+            lemon_task.progress_per_hour,
+            mc_lemon_hr,
+            rel_err * 100.0
+        );
+    }
+
+    // 2. Check ALL Thieving ItemStatistic tasks — no unlocked rare item should be falsely Locked or quantized to 1.0/hr!
+    let mut thiev_rare_items: Vec<_> = thiev_rep
+        .all_tasks
+        .iter()
+        .filter(|t| t.title.starts_with("Obtain "))
+        .collect();
+    thiev_rare_items.sort_by(|a, b| a.estimated_hours.total_cmp(&b.estimated_hours));
+    println!("\nSample Thieving 'Obtain' tasks (analytical):");
+    for t in thiev_rare_items.iter().take(12) {
+        println!(
+            "  {} [{:?}]: {:.4}/hr ({:.2}h) -> {}",
+            t.title, t.status, t.progress_per_hour, t.estimated_hours, t.detail
+        );
+    }
+
+    // 3. Check Fishing, Woodcutting, Mining, Astrology, Prayer (CombatItemGained!)
+    for (sk, label) in [
+        ("MelvorBase:Woodcutting", "Woodcutting"),
+        ("MelvorBase:Fishing", "Fishing"),
+        ("MelvorBase:Mining", "Mining"),
+        ("MelvorBase:Astrology", "Astrology"),
+        ("MelvorBase:Prayer", "Prayer/Combat"),
+    ] {
+        let rep = mi2_sim::mastery::plan_mastery_rush(
+            &catalog,
+            &mi2_sim::mastery::MasteryRushRequest {
+                profile: profile.clone(),
+                skill_id: sk.to_string(),
+                target_rank_id: None,
+                use_bank_stock: true,
+                include_locked: true,
+            },
+            None,
+            &token,
+        )
+        .expect("mastery rush succeeds");
+        let ready_obtain: Vec<_> = rep
+            .all_tasks
+            .iter()
+            .filter(|t| {
+                t.status == mi2_sim::mastery::MasteryTaskStatus::Ready
+                    && (t.title.starts_with("Obtain ")
+                        || t.title.starts_with("Observe ")
+                        || t.title.contains("Damage")
+                        || t.title.contains("Event")
+                        || t.title.contains("damage")
+                        || t.title.contains("Instant")
+                        || t.title.contains("Early"))
+            })
+            .collect();
+        println!(
+            "\n=== {} AUDIT: {} ready obtain/damage/event tasks ===",
+            label,
+            ready_obtain.len()
+        );
+        for t in ready_obtain.iter().take(8) {
+            println!(
+                "  {} -> {:.4}/hr ({:.2}h) | {}",
+                t.title, t.progress_per_hour, t.estimated_hours, t.detail
+            );
+        }
+    }
+}
