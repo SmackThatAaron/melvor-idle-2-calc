@@ -1,5 +1,13 @@
-import { CopyPlus, X } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { PlannerNavigation } from "./features/planner/PlannerLink";
+import { PlannerView } from "./features/planner/PlannerView";
+import type { PlannerGoal } from "./lib/planner";
+import "./features/planner/planner.css";
+import { version as bundledVersion } from "../package.json";
+import { UpdateCenter } from "./components/UpdateCenter";
+import { sceneUrl, defaultSkill } from "./features/calculator/CompanionGoal";
+import { readPlan } from "./features/calculator/savedPlan";
+import { CopyPlus, FolderSearch, RefreshCw, X } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { AfkScheduleModal } from "./components/AfkScheduleModal";
 import { AppSidebar } from "./components/AppSidebar";
@@ -10,14 +18,14 @@ import { CombatLabView } from "./features/combat/CombatLabView";
 import { ProfileView } from "./features/profile/ProfileView";
 import { SaveImportModal } from "./features/profile/SaveImportModal";
 import { QuestsView } from "./features/quests/QuestsView";
-import { RankingsView } from "./features/rankings/RankingsView";
+import { SeedFinderView } from "./features/seeds/SeedFinderView";
+import { RankingsView, type RankingSelection } from "./features/rankings/RankingsView";
 import {
   compareSemver,
   fetchRemoteChangelog,
   getLastSeenAppVersion,
   getReleaseNotesSince,
   markAppVersionSeen,
-  mergeReleaseNotes,
   type ReleaseNoteEntry,
 } from "./lib/changelog";
 import {
@@ -42,6 +50,7 @@ import {
 } from "./lib/updater";
 import {
   WIDGET_PRESETS,
+  loadCustomWidgetLayout,
   loadWidgetLayout,
   saveWidgetLayout,
   type PersistedWidgetLayout,
@@ -64,9 +73,13 @@ import {
 import { prewarmProfileCache, type PrewarmStatus } from "./lib/prewarmCache";
 import {
   buildProfileCatalogFingerprint,
-  clearSimCache,
+  initSimCachePersistence,
   invalidateSimCacheForProfile,
 } from "./lib/simCache";
+import {
+  hasActiveForegroundSim,
+  registerBackgroundPrewarmController,
+} from "./lib/simScheduler";
 import {
   buildDefaultSkills,
   createDefaultProfile,
@@ -88,9 +101,11 @@ import {
 } from "./lib/types";
 
 const TAB_TITLES: Record<WorkspaceTab, string> = {
-  calculator: "Skill & Supply-Chain Calculator | Melvor Idle 2 Calculator",
+  planner: "Route Planner | Melvor Idle 2 Calculator",
+  calculator: "XP Calculator | Melvor Idle 2 Calculator",
   rankings: "Money Making Guide & Rankings | Melvor Idle 2 Calculator",
   quests: "Questing & Fast Progression Guide | Melvor Idle 2 Calculator",
+  seeds: "Fastest Seed Finder | Melvor Idle 2 Calculator",
   profile: "Profile & Loadouts | Melvor Idle 2 Calculator",
   combat: "Combat & Auto-Eat Lab | Melvor Idle 2 Calculator",
 };
@@ -111,8 +126,35 @@ function mergeMissingCatalogSkills(
   return changed ? { ...prev, skills: nextSkills } : prev;
 }
 
+const RESUME_KEY = "mi2.resumeAfterUpdate.v1";
+function updateReturn() {
+  try {
+    const value = JSON.parse(localStorage.getItem(RESUME_KEY) || "null");
+    if (value?.version === bundledVersion && Object.hasOwn(TAB_TITLES, value.tab)) {
+      return value as {tab: WorkspaceTab; profileId: string};
+    }
+  } catch { /* Optional workspace preferences. */ }
+  return null;
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("profile");
+  const [resume] = useState(updateReturn);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(resume?.tab ?? "calculator");
+  const [searchRequest, setSearchRequest] = useState(0);
+  const searchTargets = useCallback(() => {
+    setActiveTab("calculator");
+    setSearchRequest(n => n + 1);
+  }, []);
+  useEffect(() => {
+    const handleSearch = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !document.querySelector("dialog[open]")) {
+        event.preventDefault();
+        searchTargets();
+      }
+    };
+    window.addEventListener("keydown", handleSearch);
+    return () => window.removeEventListener("keydown", handleSearch);
+  }, [searchTargets]);
   const [syncStatus, setSyncStatus] = useState<SyncStatusDto | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [catalog, setCatalog] = useState<CatalogIndexDto | null>(null);
@@ -124,7 +166,7 @@ export function App() {
   const [isProfileDirty, setIsProfileDirty] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
 
-  const [denominator, setDenominator] = useState<RateDenominator>("ActiveTime");
+  const [denominator, setDenominator] = useState<RateDenominator>("WallClockMax");
   const [previewLocked, setPreviewLocked] = useState(false);
   const [trialDepth, setTrialDepth] = useState<TrialDepth>(10000);
   const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
@@ -135,22 +177,44 @@ export function App() {
     fromVersion: string | null;
     toVersion: string;
     entries: ReleaseNoteEntry[];
-  }>({ open: false, fromVersion: null, toVersion: "0.1.9", entries: [] });
+  }>({ open: false, fromVersion: null, toVersion: bundledVersion, entries: [] });
   const [prewarmTriggerTick, setPrewarmTriggerTick] = useState(0);
   const [initialProfileReady, setInitialProfileReady] = useState(false);
+  const [cacheHydrated, setCacheHydrated] = useState(false);
+  const [startupSaveCheckDone, setStartupSaveCheckDone] = useState(false);
 
   // Shared cross-tab navigation state reserved for Task 11 (Calculator) & Task 12 (Rankings/Combat Lab).
   const [selectedCalculatorTarget, setSelectedCalculatorTarget] = useState<ChainTarget | null>(
     null,
   );
+  const profileFingerprint = useMemo(
+    () => buildProfileCatalogFingerprint(activeProfile, catalog),
+    [activeProfile, catalog],
+  );
+  const [rankingSelection, setRankingSelection] = useState<RankingSelection & {
+    fingerprint: string;
+    editedMode?: CalcMode;
+  }>();
+  const [calculatorRevision, setCalculatorRevision] = useState(0);
   const [calculatorMode, setCalculatorMode] = useState<CalcMode>("SteadyState");
   const [calculatorObjective, setCalculatorObjective] =
     useState<ObjectiveMetric>("TrueNetGpPerHr");
+  // Retire both the quote and the calculator's local copy of its loadout before
+  // any request or saved plan can combine them with a replacement profile.
+  if (rankingSelection && rankingSelection.fingerprint !== profileFingerprint) {
+    const mode = rankingSelection.editedMode ?? rankingSelection.settings.mode;
+    if (rankingSelection.editedMode || (typeof mode === "object" && "TargetQuantity" in mode)) {
+      setCalculatorMode(mode);
+    }
+    setRankingSelection(undefined);
+    setCalculatorRevision(calculatorRevision + 1);
+  }
   const [rankingsPreset, setRankingsPreset] = useState<{
     skillId: string;
     objective: ObjectiveMetric;
     nonce: number;
   } | null>(null);
+  const [routeGoal, setRouteGoal] = useState<{profile:string;goal:PlannerGoal}|null>(null);
   const [selectedCombatTarget, setSelectedCombatTarget] = useState<CombatTarget | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [uiDisplayPrefs, setUiDisplayPrefs] = useState<UiDisplayPreferences>(() =>
@@ -158,12 +222,14 @@ export function App() {
   );
   const [updateState, setUpdateState] = useState<AppUpdateState>({
     status: "idle",
-    currentVersion: "0.1.0",
+    currentVersion: bundledVersion,
   });
   const [activeSkillId, setActiveSkillId] = useState<string | null>(null);
   const [widgetLayout, setWidgetLayout] = useState<PersistedWidgetLayout>(() =>
-    loadWidgetLayout(),
+    loadWidgetLayout("companion"),
   );
+  const companion = widgetLayout.preset === "companion";
+  const [customLayout, setCustomLayout] = useState(loadCustomWidgetLayout);
   const [editWidgetsMode, setEditWidgetsMode] = useState(false);
   const [steamModalOpen, setSteamModalOpen] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -186,6 +252,12 @@ export function App() {
   const isProfileDirtyRef = useRef(false);
   const activeProfileRef = useRef(activeProfile);
   activeProfileRef.current = activeProfile;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const activeSkillIdRef = useRef(activeSkillId);
+  activeSkillIdRef.current = activeSkillId;
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const profileRevisionRef = useRef(0);
@@ -197,10 +269,17 @@ export function App() {
   const createModeRef = useRef(createMode);
   createModeRef.current = createMode;
   const manualSyncInFlightRef = useRef(false);
+  const bootstrapSeqRef = useRef(0);
+  const bootstrapInFlightRef = useRef(false);
+  const pendingSyncCatalogRef = useRef(false);
   const latestChainJobIdRef = useRef(0);
   const latestRankingsJobIdRef = useRef(0);
   const prewarmSeqRef = useRef(0);
   const prewarmRunningRef = useRef(false);
+  const prewarmActiveSeqRef = useRef<number | null>(null);
+  const prewarmPausedByForegroundRef = useRef(false);
+  const prewarmPausedSeqRef = useRef<number | null>(null);
+  const prewarmCancelPromiseRef = useRef<Promise<void> | null>(null);
   const prewarmForceNextRef = useRef(false);
   const startupAutoReimportedRef = useRef(false);
   const startupAutoReimportInFlightRef = useRef(false);
@@ -227,8 +306,13 @@ export function App() {
   const fetchCatalog = useCallback(async (): Promise<CatalogIndexDto | null> => {
     const seq = ++catalogReqSeqRef.current;
     try {
-      const idx = await getCatalogIndex();
+      const [idx] = await Promise.all([
+        getCatalogIndex(),
+        initSimCachePersistence().catch(() => {}),
+      ]);
       if (!isMountedRef.current || seq !== catalogReqSeqRef.current) return null;
+      setCacheHydrated(true);
+      catalogRef.current = idx;
       setCatalog(idx);
       setActiveProfile((prev) => mergeMissingCatalogSkills(prev, idx));
       return idx;
@@ -257,6 +341,7 @@ export function App() {
     async (
       baseProfile: PlayerProfile,
       targetCatalog: CatalogIndexDto | null,
+      opts?: { deferProfileCommit?: boolean },
     ): Promise<SaveImportDto | null> => {
       try {
         const saves = await discoverLocalSaves();
@@ -277,11 +362,13 @@ export function App() {
         const mergedProfile = targetCatalog
           ? mergeMissingCatalogSkills(imported.profile, targetCatalog)
           : imported.profile;
-        profileLoadSeqRef.current += 1;
-        profileRevisionRef.current += 1;
-        activeProfileRef.current = mergedProfile;
-        setActiveProfile(mergedProfile);
-        setDirtyState(false);
+        if (!opts?.deferProfileCommit) {
+          profileLoadSeqRef.current += 1;
+          profileRevisionRef.current += 1;
+          activeProfileRef.current = mergedProfile;
+          setActiveProfile(mergedProfile);
+          setDirtyState(false);
+        }
         await refreshProfileList();
         return { ...imported, profile: mergedProfile };
       } catch {
@@ -304,8 +391,12 @@ export function App() {
         if (!manualSyncInFlightRef.current) {
           setSyncing(false);
         }
-        if (status.synced) {
-          void fetchCatalog();
+        if (status.synced && !manualSyncInFlightRef.current) {
+          if (bootstrapInFlightRef.current) {
+            pendingSyncCatalogRef.current = true;
+          } else {
+            void fetchCatalog();
+          }
         }
       });
       if (!active) {
@@ -317,75 +408,143 @@ export function App() {
 
     void bind();
 
-    // Load initial sync status, catalog, and profiles — and auto-reimport the latest `.sav`.
+    // Load persistent disk cache, initial sync status, catalog, and profiles — and auto-reimport the latest `.sav`.
     const bootstrap = async () => {
-      let syncedCatalog: CatalogIndexDto | null = null;
+      const bootSeq = ++bootstrapSeqRef.current;
+      bootstrapInFlightRef.current = true;
       try {
-        const status = await getSyncStatus();
-        if (!active || !isMountedRef.current) return;
-        setSyncStatus((prev) => (prev?.synced && !status.synced ? prev : status));
-        if (status.synced) {
-          syncedCatalog = await fetchCatalog();
-          if (!active || !isMountedRef.current) return;
-        }
-      } catch {
-        // Non-Tauri browser preview without backend.
-      }
-
-      if (!active || !isMountedRef.current) return;
-      const loadSeq = ++profileLoadSeqRef.current;
-      let loadedProfile: PlayerProfile = activeProfileRef.current;
-      try {
-        const list = await listProfiles();
-        if (!active || !isMountedRef.current || loadSeq !== profileLoadSeqRef.current) return;
-        setProfiles(list);
-        if (list.length > 0 && !isProfileDirtyRef.current) {
-          const loaded = await loadProfile(list[0].id);
-          if (
-            !active ||
-            !isMountedRef.current ||
-            loadSeq !== profileLoadSeqRef.current ||
-            isProfileDirtyRef.current
-          ) {
-            return;
-          }
-          loadedProfile = loaded;
-          profileRevisionRef.current += 1;
-          setActiveProfile(loaded);
-          setDirtyState(false);
-        }
-      } catch {
-        // Keep starter profile.
-      }
-
-      // If catalog is already synced, auto-reimport the latest local `.sav` BEFORE prewarm starts
-      // so all precomputed Rankings, Upgrades ROI, and Mastery Rush plans use the newest save data!
-      if (
-        active &&
-        isMountedRef.current &&
-        syncedCatalog &&
-        !isProfileDirtyRef.current &&
-        !startupAutoReimportedRef.current
-      ) {
-        startupAutoReimportInFlightRef.current = true;
+        const cacheInitTask = initSimCachePersistence().catch(() => {});
+        let syncedCatalog: CatalogIndexDto | null = null;
+        let syncedCatalogSeq = 0;
         try {
-          const refreshed = await reimportLatestLocalSave(loadedProfile, syncedCatalog);
-          if (active && isMountedRef.current) {
-            startupAutoReimportedRef.current = true;
-            if (refreshed) {
-              setStatusNotice({
-                kind: "info",
-                text: `Auto-loaded latest save "${refreshed.profile.name}".`,
-              });
+          const status = await getSyncStatus();
+          if (!active || !isMountedRef.current) return;
+          setSyncStatus((prev) => (prev?.synced && !status.synced ? prev : status));
+          if (status.synced) {
+            syncedCatalogSeq = ++catalogReqSeqRef.current;
+            try {
+              const idx = await getCatalogIndex();
+              if (!active || !isMountedRef.current) return;
+              if (syncedCatalogSeq === catalogReqSeqRef.current) {
+                syncedCatalog = idx;
+              }
+            } catch {
+              // Catalog unavailable until synced.
             }
           }
-        } finally {
-          startupAutoReimportInFlightRef.current = false;
+        } catch {
+          // Non-Tauri browser preview without backend.
         }
-      }
 
-      if (active && isMountedRef.current) {
-        setInitialProfileReady(true);
+        if (!active || !isMountedRef.current) return;
+        const loadSeq = ++profileLoadSeqRef.current;
+        let loadedProfile: PlayerProfile = activeProfileRef.current;
+        let shouldCommitLoadedProfile = false;
+        try {
+          const list = await listProfiles();
+          if (!active || !isMountedRef.current) return;
+          if (loadSeq === profileLoadSeqRef.current) {
+            setProfiles(list);
+            if (list.length > 0 && !isProfileDirtyRef.current) {
+              const returning = list.find(p => p.id === resume?.profileId);
+              const loaded = await loadProfile(returning?.id ?? list[0].id);
+              // Keep a profile saved immediately before restart intact on the first launch.
+              if (returning) startupAutoReimportedRef.current = true;
+              if (!active || !isMountedRef.current) return;
+              if (loadSeq === profileLoadSeqRef.current && !isProfileDirtyRef.current) {
+                loadedProfile = syncedCatalog
+                  ? mergeMissingCatalogSkills(loaded, syncedCatalog)
+                  : loaded;
+                shouldCommitLoadedProfile = true;
+              }
+            }
+          }
+        } catch {
+          // Keep starter profile.
+        }
+
+        await cacheInitTask;
+        if (!active || !isMountedRef.current) return;
+
+        // If onSyncStatus fired synced=true while bootstrap was awaiting cache/profile, load catalog now.
+        if (!syncedCatalog && pendingSyncCatalogRef.current) {
+          pendingSyncCatalogRef.current = false;
+          syncedCatalogSeq = ++catalogReqSeqRef.current;
+          try {
+            const idx = await getCatalogIndex();
+            if (!active || !isMountedRef.current) return;
+            if (syncedCatalogSeq === catalogReqSeqRef.current) {
+              syncedCatalog = idx;
+              if (shouldCommitLoadedProfile) {
+                loadedProfile = mergeMissingCatalogSkills(loadedProfile, idx);
+              }
+            }
+          } catch {
+            // Catalog unavailable until synced.
+          }
+        }
+
+        if (
+          shouldCommitLoadedProfile &&
+          loadSeq === profileLoadSeqRef.current &&
+          !isProfileDirtyRef.current
+        ) {
+          profileRevisionRef.current += 1;
+          activeProfileRef.current = loadedProfile;
+          setActiveProfile(loadedProfile);
+          setDirtyState(false);
+        }
+
+        setCacheHydrated(true);
+
+        // If catalog is already synced, auto-reimport the latest local `.sav` BEFORE exposing catalog/prewarm
+        // so unchanged saves hit disk cache in 0ms and changed saves keep prior cached items while updating.
+        let startupReimported = false;
+        if (
+          active &&
+          isMountedRef.current &&
+          syncedCatalog &&
+          !isProfileDirtyRef.current &&
+          !startupAutoReimportedRef.current
+        ) {
+          startupAutoReimportInFlightRef.current = true;
+          try {
+            const refreshed = await reimportLatestLocalSave(loadedProfile, syncedCatalog);
+            if (active && isMountedRef.current) {
+              startupAutoReimportedRef.current = true;
+              startupReimported = true;
+              if (refreshed) {
+                setStatusNotice({
+                  kind: "info",
+                  text: `Auto-loaded latest save "${refreshed.profile.name}".`,
+                });
+              }
+            }
+          } finally {
+            startupAutoReimportInFlightRef.current = false;
+          }
+        }
+
+        if (active && isMountedRef.current) {
+          if (syncedCatalog && syncedCatalogSeq === catalogReqSeqRef.current) {
+            catalogRef.current = syncedCatalog;
+            setCatalog(syncedCatalog);
+            setActiveProfile((prev) => mergeMissingCatalogSkills(prev, syncedCatalog));
+          }
+          if (startupReimported || isProfileDirtyRef.current || startupAutoReimportedRef.current) {
+            setStartupSaveCheckDone(true);
+          }
+          try { localStorage.removeItem(RESUME_KEY); } catch { /* Storage unavailable. */ }
+          setInitialProfileReady(true);
+        }
+      } finally {
+        if (bootSeq === bootstrapSeqRef.current) {
+          bootstrapInFlightRef.current = false;
+        }
+        if (active && isMountedRef.current && pendingSyncCatalogRef.current) {
+          pendingSyncCatalogRef.current = false;
+          void fetchCatalog();
+        }
       }
     };
 
@@ -394,10 +553,16 @@ export function App() {
     return () => {
       active = false;
       isMountedRef.current = false;
+      bootstrapSeqRef.current += 1;
+      bootstrapInFlightRef.current = false;
+      pendingSyncCatalogRef.current = false;
       catalogReqSeqRef.current += 1;
       profileLoadSeqRef.current += 1;
       createSeqRef.current += 1;
       prewarmSeqRef.current += 1;
+      prewarmActiveSeqRef.current = null;
+      prewarmPausedByForegroundRef.current = false;
+      prewarmPausedSeqRef.current = null;
       if (prewarmRunningRef.current) {
         prewarmRunningRef.current = false;
         void cancelSim("prewarm").catch(() => {});
@@ -408,15 +573,15 @@ export function App() {
     };
   }, [fetchCatalog, reimportLatestLocalSave, setDirtyState]);
 
-  // If startup Steam sync finished AFTER initial bootstrap, run the one-time auto-reimport now.
+  // If startup Steam sync finished AFTER initial bootstrap, run the one-time auto-reimport now
+  // BEFORE unlocking background prewarm so we never double-compute on stale startup data.
   useEffect(() => {
-    if (
-      !catalog ||
-      !initialProfileReady ||
-      startupAutoReimportedRef.current ||
-      startupAutoReimportInFlightRef.current ||
-      isProfileDirtyRef.current
-    ) {
+    if (!catalog || !initialProfileReady) return;
+    if (startupAutoReimportedRef.current || isProfileDirtyRef.current) {
+      setStartupSaveCheckDone(true);
+      return;
+    }
+    if (startupAutoReimportInFlightRef.current) {
       return;
     }
     let active = true;
@@ -434,11 +599,34 @@ export function App() {
       })
       .finally(() => {
         startupAutoReimportInFlightRef.current = false;
+        if (active && isMountedRef.current) {
+          setStartupSaveCheckDone(true);
+        }
       });
     return () => {
       active = false;
     };
   }, [catalog, initialProfileReady, reimportLatestLocalSave]);
+
+  const [restoredProfile, setRestoredProfile] = useState<string | null>(null);
+  useEffect(() => {
+    if (!initialProfileReady || !catalog || restoredProfile === activeProfile.id) return;
+    const switching = restoredProfile !== null;
+    setRestoredProfile(activeProfile.id);
+    if (!switching && selectedCalculatorTarget) return;
+    const plan = readPlan(activeProfile.id, catalog, profileFingerprint);
+    // Enter the skill comparison first. Keep the last item plan available on demand.
+    setActiveSkillId(companion ? defaultSkill(catalog, activeProfile.id) : null);
+    setRankingSelection(undefined);
+    setSelectedCalculatorTarget(companion ? null : plan?.target ?? null);
+    setCalculatorMode(plan?.mode ?? (companion ? { TargetQuantity: 100 } : "SteadyState"));
+    setCalculatorObjective(plan?.objective ?? "TrueNetGpPerHr");
+    setDenominator(plan?.denominator ?? "WallClockMax");
+    if (plan) {
+      setPreviewLocked(plan.previewLocked);
+      setTrialDepth(plan.trialDepth);
+    }
+  }, [initialProfileReady, catalog, activeProfile.id, profileFingerprint, selectedCalculatorTarget, companion, restoredProfile]);
 
   // Synchronize Create/Clone native <dialog> & reset state cleanly on close.
   useEffect(() => {
@@ -502,29 +690,86 @@ export function App() {
       manualSyncInFlightRef.current = true;
       setSyncing(true);
       setStatusNotice(null);
+      const prevFp = buildProfileCatalogFingerprint(
+        activeProfileRef.current,
+        catalogRef.current,
+      );
       try {
         const status = await syncSteamData(customPath ?? null);
         if (!isMountedRef.current) return;
         setSyncStatus(status);
         if (status.synced) {
-          clearSimCache();
-          const freshCatalog = await fetchCatalog();
+          // Keep prior cached results intact — only recompute and replace slots if Steam data or save changed.
+          const catalogSeq = ++catalogReqSeqRef.current;
+          let freshCatalog: CatalogIndexDto | null = null;
+          try {
+            const [idx] = await Promise.all([
+              getCatalogIndex(),
+              initSimCachePersistence().catch(() => {}),
+            ]);
+            if (!isMountedRef.current) return;
+            if (catalogSeq === catalogReqSeqRef.current) {
+              freshCatalog = idx;
+            }
+          } catch {
+            // Catalog unavailable until synced.
+          }
           if (!isMountedRef.current) return;
+          setCacheHydrated(true);
+
+          const syncProfileSeq = profileLoadSeqRef.current;
           const refreshedSave = await reimportLatestLocalSave(
             activeProfileRef.current,
-            freshCatalog,
+            freshCatalog ?? catalogRef.current,
+            { deferProfileCommit: true },
           );
           if (!isMountedRef.current) return;
+
+          const profileUnchangedDuringSync = syncProfileSeq === profileLoadSeqRef.current;
+          if (freshCatalog && catalogSeq === catalogReqSeqRef.current) {
+            catalogRef.current = freshCatalog;
+            setCatalog(freshCatalog);
+          }
+          if (refreshedSave && profileUnchangedDuringSync) {
+            profileLoadSeqRef.current += 1;
+            profileRevisionRef.current += 1;
+            activeProfileRef.current = refreshedSave.profile;
+            setActiveProfile(refreshedSave.profile);
+            setDirtyState(false);
+          } else if (freshCatalog && catalogSeq === catalogReqSeqRef.current) {
+            const merged = mergeMissingCatalogSkills(activeProfileRef.current, freshCatalog);
+            activeProfileRef.current = merged;
+            setActiveProfile(merged);
+          }
           startupAutoReimportedRef.current = true;
-          prewarmForceNextRef.current = true;
-          setPrewarmTriggerTick((t) => t + 1);
-          setSimProgress(null);
-          setSimCancelGeneration((g) => g + 1);
+          setStartupSaveCheckDone(true);
+
+          const nextCatalog = freshCatalog ?? catalogRef.current;
+          const nextProfile = refreshedSave?.profile ?? activeProfileRef.current;
+          const nextFp = buildProfileCatalogFingerprint(nextProfile, nextCatalog);
+          const dataChanged = status.patch_updated || nextFp !== prevFp;
+
+          if (dataChanged) {
+            // Obsolete any pre-sync paused prewarm so post-sync foreground views render first
+            // and the updated prewarmKey effect schedules fresh prewarm cleanly.
+            prewarmPausedByForegroundRef.current = false;
+            prewarmPausedSeqRef.current = null;
+            if (nextFp === prevFp) {
+              // Patch flag changed without altering fingerprint hash -> force refresh while keeping prior cache visible
+              prewarmForceNextRef.current = true;
+              setPrewarmTriggerTick((t) => t + 1);
+            }
+          }
+
           setStatusNotice({
             kind: "info",
             text: refreshedSave
-              ? `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav.`
-              : status.message,
+              ? dataChanged
+                ? `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav.`
+                : `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav (no data changes — using cached calculations).`
+              : dataChanged
+                ? status.message
+                : `${status.message} (no changes — using cached calculations).`,
           });
         }
       } catch (err) {
@@ -536,10 +781,14 @@ export function App() {
         manualSyncInFlightRef.current = false;
         if (isMountedRef.current) {
           setSyncing(false);
+          if (prewarmPausedByForegroundRef.current && !hasActiveForegroundSim()) {
+            prewarmPausedByForegroundRef.current = false;
+            setPrewarmTriggerTick((t) => t + 1);
+          }
         }
       }
     },
-    [fetchCatalog, reimportLatestLocalSave],
+    [reimportLatestLocalSave, setDirtyState],
   );
 
   const handleChangeProfile = useCallback(
@@ -787,73 +1036,206 @@ export function App() {
     [setDirtyState],
   );
 
+  const resumeRecentPlanner = useCallback(() => {
+    // Leaving an unfinished goal hands it back to the shared prewarm queue.
+    if (activeTabRef.current !== "planner") prewarmPausedByForegroundRef.current = true;
+  }, []);
+
+  const requestCancelPrewarm = useCallback((channel: "prewarm" | "all" = "prewarm") => {
+    const prev = prewarmCancelPromiseRef.current;
+    const cancelOp = cancelSim(channel)
+      .catch(() => {})
+      .then(() => {});
+    const pending = prev ? Promise.all([prev, cancelOp]).then(() => {}) : cancelOp;
+    prewarmCancelPromiseRef.current = pending;
+    void pending.finally(() => {
+      if (prewarmCancelPromiseRef.current === pending) {
+        prewarmCancelPromiseRef.current = null;
+      }
+    });
+    return pending;
+  }, []);
+
   const runBackgroundPrewarm = useCallback(
     (targetProfile: PlayerProfile, targetCatalog: CatalogIndexDto, forceRefresh = false) => {
-      const seq = ++prewarmSeqRef.current;
-      if (prewarmRunningRef.current) {
-        void cancelSim("prewarm").catch(() => {});
-      }
-      prewarmRunningRef.current = true;
-      void prewarmProfileCache({
-        profile: targetProfile,
-        catalog: targetCatalog,
-        previewLocked,
-        forceRefresh,
-        isCancelled: () => !isMountedRef.current || seq !== prewarmSeqRef.current,
-        onStatus: (status) => {
-          if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
-          prewarmRunningRef.current = Boolean(status?.running);
-          setPrewarmStatus(status);
-        },
-      }).then((res) => {
-        if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
-        prewarmRunningRef.current = false;
-        setPrewarmStatus(null);
-        if (forceRefresh && res.populated > 0) {
-          setStatusNotice({
-            kind: "info",
-            text: `All simulations refreshed and cached for "${targetProfile.name}".`,
-          });
+      // Never compete with an active foreground user simulation — defer and resume once it finishes!
+      if (hasActiveForegroundSim()) {
+        prewarmPausedByForegroundRef.current = true;
+        if (forceRefresh) {
+          prewarmForceNextRef.current = true;
+          prewarmPausedSeqRef.current = null;
         }
-      });
+        return;
+      }
+
+      const seq = ++prewarmSeqRef.current;
+      const hadRunning = prewarmRunningRef.current;
+      prewarmPausedByForegroundRef.current = false;
+      prewarmPausedSeqRef.current = null;
+      prewarmActiveSeqRef.current = seq;
+      prewarmRunningRef.current = true;
+
+      const startPrewarm = () => {
+        if (!isMountedRef.current || seq !== prewarmSeqRef.current) {
+          if (forceRefresh && prewarmPausedSeqRef.current === seq) {
+            prewarmForceNextRef.current = true;
+          }
+          return;
+        }
+        if (hasActiveForegroundSim()) {
+          prewarmRunningRef.current = false;
+          if (prewarmActiveSeqRef.current === seq) {
+            prewarmActiveSeqRef.current = null;
+          }
+          prewarmPausedByForegroundRef.current = true;
+          if (forceRefresh) {
+            prewarmForceNextRef.current = true;
+          }
+          return;
+        }
+        void prewarmProfileCache({
+          profile: targetProfile,
+          catalog: targetCatalog,
+          previewLocked,
+          forceRefresh,
+          priority: {
+            activeTab: activeTabRef.current,
+            activeSkillId: activeSkillIdRef.current,
+          },
+          isCancelled: () => !isMountedRef.current || seq !== prewarmSeqRef.current,
+          canKeepResult: () =>
+            isMountedRef.current &&
+            activeProfileRef.current === targetProfile &&
+            catalogRef.current === targetCatalog &&
+            prewarmPausedSeqRef.current === seq,
+          onStatus: (status) => {
+            if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+            prewarmRunningRef.current = Boolean(status?.running);
+            setPrewarmStatus(status);
+          },
+        }).then((res) => {
+          if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
+          prewarmRunningRef.current = false;
+          if (prewarmActiveSeqRef.current === seq) {
+            prewarmActiveSeqRef.current = null;
+          }
+          setPrewarmStatus(null);
+          if (forceRefresh && res.populated > 0) {
+            setStatusNotice({
+              kind: "info",
+              text: `All simulations refreshed and cached for "${targetProfile.name}".`,
+            });
+          }
+        });
+      };
+
+      const pendingCancel = hadRunning
+        ? requestCancelPrewarm("prewarm")
+        : prewarmCancelPromiseRef.current;
+      if (pendingCancel) {
+        void pendingCancel.then(startPrewarm);
+      } else {
+        startPrewarm();
+      }
     },
-    [previewLocked],
+    [previewLocked, requestCancelPrewarm],
   );
 
-  // Auto-populate all cached sims on startup, profile switch, save import, or stat/catalog update.
+  // Coordinate single-active-simulation execution: pause background prewarm immediately whenever
+  // the user opens/triggers a foreground simulation, then resume remaining uncached steps after.
+  useEffect(() => {
+    return registerBackgroundPrewarmController({
+      onPause: () => {
+        if (!prewarmRunningRef.current) return;
+        const pausedSeq = prewarmActiveSeqRef.current;
+        prewarmSeqRef.current += 1;
+        prewarmRunningRef.current = false;
+        prewarmActiveSeqRef.current = null;
+        prewarmPausedByForegroundRef.current = true;
+        prewarmPausedSeqRef.current = pausedSeq;
+        setPrewarmStatus(null);
+        void requestCancelPrewarm("prewarm");
+      },
+      onResume: () => {
+        if (
+          !isMountedRef.current ||
+          !prewarmPausedByForegroundRef.current ||
+          manualSyncInFlightRef.current ||
+          bootstrapInFlightRef.current
+        ) {
+          return;
+        }
+        const cat = catalogRef.current;
+        if (!cat) return;
+        prewarmPausedByForegroundRef.current = false;
+        prewarmPausedSeqRef.current = null;
+        const force = prewarmForceNextRef.current;
+        prewarmForceNextRef.current = false;
+        runBackgroundPrewarm(activeProfileRef.current, cat, force);
+      },
+    });
+  }, [requestCancelPrewarm, runBackgroundPrewarm]);
+
+  // Auto-populate missing/stale cached sims ONLY after disk cache + startup save check settle,
+  // and ONLY when profile/catalog fingerprint actually changes (0ms no-op when already cached).
   const prewarmKey =
-    initialProfileReady && catalog
-      ? `${buildProfileCatalogFingerprint(activeProfile, catalog)}:${previewLocked ? 1 : 0}:${prewarmTriggerTick}`
+    initialProfileReady && cacheHydrated && startupSaveCheckDone && catalog
+      ? `${profileFingerprint}:${previewLocked ? 1 : 0}:${prewarmTriggerTick}`
       : null;
 
   useEffect(() => {
     if (!prewarmKey || !catalog) return;
     const force = prewarmForceNextRef.current;
     prewarmForceNextRef.current = false;
+    // Debounce rapid manual profile edits slightly so toggling several checkboxes/levels doesn't
+    // thrash CPU; startup, save imports, and explicit refreshes run immediately.
+    if (!force && isProfileDirtyRef.current) {
+      const timer = window.setTimeout(() => {
+        if (!isMountedRef.current) return;
+        runBackgroundPrewarm(activeProfileRef.current, catalog, false);
+      }, 350);
+      return () => {
+        window.clearTimeout(timer);
+      };
+    }
     runBackgroundPrewarm(activeProfileRef.current, catalog, force);
+    return undefined;
   }, [prewarmKey, catalog, runBackgroundPrewarm]);
 
   const handleRefreshAllSims = useCallback(() => {
     if (!catalog) return;
     const prof = activeProfileRef.current;
-    invalidateSimCacheForProfile(prof.id);
+    // Keep prior cached items visible while recomputing fresh results to replace them.
     runBackgroundPrewarm(prof, catalog, true);
   }, [catalog, runBackgroundPrewarm]);
 
   const handleCancelPrewarm = useCallback(() => {
     prewarmSeqRef.current += 1;
     prewarmRunningRef.current = false;
+    prewarmActiveSeqRef.current = null;
+    prewarmPausedByForegroundRef.current = false;
+    prewarmPausedSeqRef.current = null;
+    prewarmForceNextRef.current = false;
     setPrewarmStatus(null);
-    void cancelSim("prewarm").catch(() => {});
-  }, []);
+    void requestCancelPrewarm("prewarm");
+  }, [requestCancelPrewarm]);
 
   const handleImportedSave = useCallback(
     (result: SaveImportDto, savedToProfiles: boolean) => {
-      invalidateSimCacheForProfile(result.profile.id);
-      prewarmForceNextRef.current = true;
+      const targetCatalog = catalogRef.current;
+      const mergedProfile = targetCatalog
+        ? mergeMissingCatalogSkills(result.profile, targetCatalog)
+        : result.profile;
+      const prevFp = buildProfileCatalogFingerprint(activeProfileRef.current, targetCatalog);
+      const nextFp = buildProfileCatalogFingerprint(mergedProfile, targetCatalog);
+      const dataChanged = prevFp !== nextFp;
+
+      // Never wipe prior cached items up front — unchanged imports reuse 100% of cache, and
+      // changed imports keep prior results visible until fresh computations replace them!
       profileLoadSeqRef.current += 1;
       profileRevisionRef.current += 1;
-      setActiveProfile(result.profile);
+      activeProfileRef.current = mergedProfile;
+      setActiveProfile(mergedProfile);
       setDirtyState(!savedToProfiles);
       if (savedToProfiles) {
         void refreshProfileList();
@@ -862,8 +1244,10 @@ export function App() {
         kind: "info",
         text:
           result.warnings.length > 0
-            ? `Imported "${result.profile.name}" with ${result.warnings.length} warning(s).`
-            : `Imported "${result.profile.name}" cleanly.`,
+            ? `Imported "${mergedProfile.name}" with ${result.warnings.length} warning(s).`
+            : dataChanged
+              ? `Imported "${mergedProfile.name}" cleanly.`
+              : `Imported "${mergedProfile.name}" cleanly (no data changes — using cached calculations).`,
       });
     },
     [refreshProfileList, setDirtyState],
@@ -880,10 +1264,17 @@ export function App() {
         latestRankingsJobIdRef.current,
         simProgress?.channel === "rankings" ? simProgress.jobId : 0,
       ) + 1;
+    prewarmSeqRef.current += 1;
+    prewarmRunningRef.current = false;
+    prewarmActiveSeqRef.current = null;
+    prewarmPausedByForegroundRef.current = false;
+    prewarmPausedSeqRef.current = null;
+    prewarmForceNextRef.current = false;
+    setPrewarmStatus(null);
     setSimProgress(null);
     setSimCancelGeneration((g) => g + 1);
-    void cancelSim("all").catch(() => {});
-  }, [simProgress]);
+    void requestCancelPrewarm("all");
+  }, [requestCancelPrewarm, simProgress]);
 
   const handleToggleGlobalKeepItem = useCallback(
     (itemId: string) => {
@@ -905,39 +1296,19 @@ export function App() {
   );
 
   const handleNavigateCalculator = useCallback(
-    (
-      target: ChainTarget,
-      opts?: {
-        usesBankStock?: boolean;
-        recommendedLoadout?: PlayerProfile["skill_loadouts"][string] | null;
-        skillId?: string;
-      },
-    ) => {
-      if (opts?.recommendedLoadout && opts?.skillId) {
-        const prev = activeProfileRef.current;
-        handleChangeProfile({
-          ...prev,
-          skill_loadouts: {
-            ...prev.skill_loadouts,
-            [opts.skillId]: opts.recommendedLoadout,
-          },
-        });
-      }
+    (target: ChainTarget, selection?: RankingSelection) => {
+      setRankingSelection(selection && { ...selection, fingerprint: profileFingerprint });
       setSelectedCalculatorTarget(target);
-      if (opts?.usesBankStock !== undefined) {
-        const isCraftLike =
-          "Item" in target ||
-          ("SkillAction" in target &&
-            ("Artisan" in target.SkillAction ||
-              "Cooking" in target.SkillAction ||
-              "Herblore" in target.SkillAction ||
-              "Firemaking" in target.SkillAction));
-        setCalculatorMode(opts.usesBankStock && isCraftLike ? "MaxFromStock" : "SteadyState");
-      }
+      setActiveSkillId(null);
       setActiveTab("calculator");
     },
-    [handleChangeProfile],
+    [profileFingerprint],
   );
+
+  const selectCalculatorTarget = useCallback((target: ChainTarget | null, selection?: RankingSelection) => {
+    setRankingSelection(selection && { ...selection, fingerprint: profileFingerprint });
+    setSelectedCalculatorTarget(target);
+  }, [profileFingerprint]);
 
   const handleNavigateCombatLab = useCallback((target: CombatTarget) => {
     setSelectedCombatTarget(target);
@@ -950,9 +1321,15 @@ export function App() {
   }, []);
 
   const handleChangeWidgetLayout = useCallback((next: PersistedWidgetLayout) => {
+    if (widgetLayout.preset === "custom" && next.preset !== "custom") setCustomLayout(widgetLayout);
+    if (next.preset === "companion") {
+      setEditWidgetsMode(false);
+      if (catalog && !activeSkillId) setActiveSkillId(defaultSkill(catalog, activeProfileRef.current.id));
+      selectCalculatorTarget(null);
+    }
     setWidgetLayout(next);
     saveWidgetLayout(next);
-  }, []);
+  }, [widgetLayout, catalog, activeSkillId, selectCalculatorTarget]);
 
   const handleSelectWidgetPreset = useCallback(
     (preset: Exclude<WidgetPresetId, "custom">) => {
@@ -966,6 +1343,7 @@ export function App() {
 
   const handleSelectTab = useCallback((tab: WorkspaceTab) => {
     setActiveTab(tab);
+    if (tab !== "planner") setRouteGoal(null);
     if (tab !== "calculator") {
       setEditWidgetsMode(false);
     }
@@ -1007,44 +1385,66 @@ export function App() {
     setUiDisplayPrefs(resetPrefs);
     saveUiDisplayPreferences(resetPrefs);
     const resetWidgets: PersistedWidgetLayout = {
-      preset: "osrsSplit",
-      widgets: WIDGET_PRESETS.osrsSplit.map((w) => ({ ...w })),
+      preset: companion ? "companion" : "osrsSplit",
+      widgets: WIDGET_PRESETS[companion ? "companion" : "osrsSplit"].map((w) => ({ ...w })),
     };
-    setWidgetLayout(resetWidgets);
-    saveWidgetLayout(resetWidgets);
-  }, []);
+    setEditWidgetsMode(false);
+    handleChangeWidgetLayout(resetWidgets);
+  }, [companion, handleChangeWidgetLayout]);
 
-  const handleCheckForUpdates = useCallback(async () => {
-    const currentVersion = await getInstalledAppVersion();
-    if (!isMountedRef.current) return;
-    setUpdateState({ status: "checking", currentVersion });
-    const next = await checkForOtaUpdate();
-    if (isMountedRef.current) {
-      setUpdateState(next);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [preparingUpdate, setPreparingUpdate] = useState(false);
+  const updateBusy = useRef(false);
+  const checked = useRef(false);
+  const updating = preparingUpdate || ["downloading","installing","restarting"].includes(updateState.status);
+
+  const handleCheckForUpdates = useCallback(async (silent = false) => {
+    if (updateBusy.current || (silent && checked.current)) return;
+    checked.current = true;
+    updateBusy.current = true;
+    setUpdateState(prev => ({status:"checking", currentVersion: prev.currentVersion}));
+    try {
+      const result = await checkForOtaUpdate();
+      if (isMountedRef.current) setUpdateState(result);
+    } finally {
+      updateBusy.current = false;
     }
   }, []);
 
-  const handleInstallUpdate = useCallback(async () => {
-    const result = await downloadAndInstallOtaUpdate((progress) => {
-      if (isMountedRef.current) {
-        setUpdateState(progress);
+  const handleInstallUpdate = async () => {
+    if (updateBusy.current || savingProfile || syncing ||
+        (updateState.status !== "available" && updateState.status !== "error") || !updateState.version) return;
+    const {version, currentVersion} = updateState;
+    updateBusy.current = true;
+    setPreparingUpdate(true);
+    try {
+      if (isProfileDirtyRef.current) await handleSaveProfile();
+      if (!isMountedRef.current) return;
+      if (isProfileDirtyRef.current) throw new Error("The profile changed while saving. Review your edits and try again.");
+      try {
+        localStorage.setItem(RESUME_KEY, JSON.stringify({version, tab: activeTab, profileId: activeProfileRef.current.id}));
+      } catch { /* Updating is possible even without workspace persistence. */ }
+      const result = await downloadAndInstallOtaUpdate(version, state => {
+        if (isMountedRef.current) setUpdateState(state);
+      });
+      if (result.status === "error" && result.phase !== "restart") {
+        try {localStorage.removeItem(RESUME_KEY);} catch { /* Optional preference. */ }
       }
-    });
-    if (isMountedRef.current) {
-      setUpdateState(result);
-      if (result.status === "error") {
-        setStatusNotice({ kind: "error", text: `OTA update error: ${result.message}` });
-      }
+      if (isMountedRef.current) setUpdateState(result);
+    } catch (error) {
+      setUpdateState({status: "error", phase: "save", version, currentVersion, message: String(error)});
+    } finally {
+      updateBusy.current = false;
+      if (isMountedRef.current) setPreparingUpdate(false);
     }
-  }, []);
+  };
 
-  // Load installed app version, show cumulative patch notes if updated since last run,
-  // & silently check .34 OTA update server on startup (Tauri desktop only)
+  // Offer cumulative notes once and keep startup checks out of the working area.
   useEffect(() => {
     let active = true;
     void getInstalledAppVersion().then(async (v) => {
       if (!active) return;
-      setUpdateState((prev) => ({ ...prev, currentVersion: v }));
+      setUpdateState((prev) => prev.status === "idle" ? { ...prev, currentVersion: v } : prev);
       const lastSeen = getLastSeenAppVersion();
       if (!lastSeen) {
         markAppVersionSeen(v);
@@ -1054,7 +1454,7 @@ export function App() {
         const entries = getReleaseNotesSince(lastSeen, v, remote);
         if (entries.length > 0) {
           setWhatsNewModal({
-            open: true,
+            open: false,
             fromVersion: lastSeen,
             toVersion: v,
             entries,
@@ -1072,21 +1472,13 @@ export function App() {
       };
     }
     const timer = window.setTimeout(() => {
-      void checkForOtaUpdate().then((res) => {
-        if (!active) return;
-        // Stay quiet on startup if server is unreachable; surface only when an update is actually available
-        if (res.status === "available") {
-          setUpdateState(res);
-        } else if (res.status === "up-to-date") {
-          setUpdateState(res);
-        }
-      });
+      if (active) void handleCheckForUpdates(true);
     }, 3000);
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [handleCheckForUpdates]);
 
   // Apply persisted UI zoom to Tauri WebView (or CSS zoom fallback) on load & change
   useEffect(() => {
@@ -1134,15 +1526,22 @@ export function App() {
     };
   }, [updateUiDisplayPrefs]);
 
+  useEffect(() => {
+    if (statusNotice?.kind !== "info" || !companion) return;
+    const timer = window.setTimeout(() => setStatusNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [companion, statusNotice]);
+
   const closedByAny = { closedby: "any" } as Record<string, string>;
 
   return (
-    <div className="flex min-h-screen bg-[var(--mi2-bg)] text-[var(--mi2-text)]">
+    <div className={companion ? "companion-shell" : "studio-shell"}>
+      <div inert={updating} className="workspace-frame flex">
       <a href="#main-content" className="visually-hidden">
         Skip to main content
       </a>
 
-      <AppSidebar
+      {!companion && <AppSidebar
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         sidebarWidth={uiDisplayPrefs.sidebarWidth}
@@ -1169,11 +1568,12 @@ export function App() {
         syncing={syncing}
         onSyncSteam={() => handleSyncSteam()}
         onOpenSteamFolder={() => setSteamModalOpen(true)}
-      />
+      />}
 
       <div className="flex min-w-0 flex-1 flex-col">
         <GlobalHeader
-          layout="topbar"
+          layout={companion ? "companion" : "topbar"}
+          onSearch={searchTargets}
           sidebarCollapsed={sidebarCollapsed}
           onExpandSidebar={() => setSidebarCollapsed(false)}
           activeSkillId={activeSkillId}
@@ -1181,6 +1581,7 @@ export function App() {
           onToggleEditWidgets={() => setEditWidgetsMode((v) => !v)}
           activeWidgetPreset={widgetLayout.preset}
           onSelectWidgetPreset={handleSelectWidgetPreset}
+          onRestoreCustomLayout={customLayout ? () => handleChangeWidgetLayout(customLayout) : undefined}
           steamModalOpen={steamModalOpen}
           onSteamModalOpenChange={setSteamModalOpen}
           deleteDialogOpen={deleteDialogOpen}
@@ -1191,15 +1592,14 @@ export function App() {
           onToggleFullWidthLayout={handleToggleFullWidth}
           onResetLayoutAndZoom={handleResetLayoutAndZoom}
           updateState={updateState}
-          onCheckForUpdates={() => void handleCheckForUpdates()}
-          onInstallUpdate={() => void handleInstallUpdate()}
+          onReviewUpdate={() => setUpdateOpen(true)}
           onOpenWhatsNew={() => {
-            const v = updateState.currentVersion || "0.1.9";
+            const v = updateState.currentVersion || bundledVersion;
             setWhatsNewModal({
               open: true,
               fromVersion: null,
               toVersion: v,
-              entries: mergeReleaseNotes(null),
+              entries: getReleaseNotesSince(null, v),
             });
           }}
           activeTab={activeTab}
@@ -1220,10 +1620,21 @@ export function App() {
           syncing={syncing}
           onSyncSteam={handleSyncSteam}
           catalog={catalog}
-          denominator={denominator}
-          onChangeDenominator={setDenominator}
-          previewLocked={previewLocked}
-          onTogglePreviewLocked={() => setPreviewLocked((v) => !v)}
+          denominator={activeTab === "calculator" && rankingSelection
+            ? rankingSelection.editedDenominator ?? rankingSelection.settings.denominator : denominator}
+          onChangeDenominator={(next) => {
+            if (activeTab === "calculator" && rankingSelection) {
+              setRankingSelection({ ...rankingSelection, editedDenominator: next });
+            } else setDenominator(next);
+          }}
+          previewLocked={activeTab === "calculator" && rankingSelection
+            ? rankingSelection.editedPreviewLocked ?? rankingSelection.settings.preview_locked : previewLocked}
+          onTogglePreviewLocked={() => {
+            if (activeTab === "calculator" && rankingSelection) {
+              const current = rankingSelection.editedPreviewLocked ?? rankingSelection.settings.preview_locked;
+              setRankingSelection({ ...rankingSelection, editedPreviewLocked: !current });
+            } else setPreviewLocked((v) => !v);
+          }}
           trialDepth={trialDepth}
           onChangeTrialDepth={setTrialDepth}
           simProgress={simProgress}
@@ -1256,11 +1667,27 @@ export function App() {
           </div>
         )}
 
+        <PlannerNavigation.Provider value={(goal) => {
+          setRouteGoal({profile:activeProfile.id,goal});
+          handleSelectTab("planner");
+        }}>
         <main
           id="main-content"
           tabIndex={-1}
           className={`w-full flex-1 p-4 ${uiDisplayPrefs.fullWidth ? "" : "mx-auto max-w-[1640px]"}`}
         >
+        {companion && activeTab !== "calculator" && <div className="game-scene" style={{
+          backgroundImage:sceneUrl(catalog,activeTab==="seeds" ? "Farming" : activeTab==="quests" ? "Fishing" : "Smithing")
+        }} />}
+        {activeTab === "planner" && (
+          <div role="tabpanel" id="workspace-panel-planner" aria-labelledby="workspace-tab-planner">
+            {catalog && initialProfileReady && startupSaveCheckDone && cacheHydrated ?
+              <PlannerView onLeaveRunning={resumeRecentPlanner} key={activeProfile.id} profile={activeProfile} catalog={catalog}
+                initialGoal={routeGoal?.profile===activeProfile.id ? routeGoal.goal : null}
+                activeSkill={activeSkillId} onSchedule={()=>setAfkModalOpen(true)} cancelGeneration={simCancelGeneration} />
+              : <p className="mi2-card p-4">{catalog ? "Loading profile…" : "Sync the installed game to plan a route."}</p>}
+          </div>
+        )}
         {activeTab === "profile" && (
           <div role="tabpanel" id="workspace-panel-profile" aria-labelledby="workspace-tab-profile">
             <ProfileView
@@ -1279,13 +1706,27 @@ export function App() {
           </div>
         )}
 
-        {activeTab === "calculator" && (
+        {activeTab === "calculator" && companion && !catalog && (
+          <section className="setup-game">
+            <h1>{syncing || !initialProfileReady ? "Loading game data…" : "Connect Melvor Idle 2"}</h1>
+            <p>Read recipes and artwork from your Steam installation. The calculator keeps your game files and saves untouched.</p>
+            <div><button className="forge-primary" disabled={syncing} onClick={() => void handleSyncSteam().catch(() => {})}>Detect game</button>
+            <button className="forge-btn" disabled={syncing} onClick={() => setSteamModalOpen(true)}>Choose folder</button>
+            <button className="forge-link" onClick={() => handleSelectTab("profile")}>Manage profiles</button></div>
+          </section>
+        )}
+        {activeTab === "calculator" && (catalog ? restoredProfile === activeProfile.id : !companion) && (
           <div
             role="tabpanel"
             id="workspace-panel-calculator"
             aria-labelledby="workspace-tab-calculator"
           >
             <CalculatorView
+              key={JSON.stringify([activeProfile.id, calculatorRevision])}
+              rankingSelection={rankingSelection}
+              searchRequest={searchRequest}
+              onSearchHandled={() => setSearchRequest(0)}
+              rememberPlan={initialProfileReady}
               catalog={catalog}
               profile={activeProfile}
               syncStatus={syncStatus}
@@ -1301,15 +1742,18 @@ export function App() {
               onDoneEditWidgets={() => setEditWidgetsMode(false)}
               cancelGeneration={simCancelGeneration}
               initialMode={calculatorMode}
-              onModeChange={setCalculatorMode}
+              onModeChange={rankingSelection
+                ? editedMode => setRankingSelection(prev => prev && { ...prev, editedMode })
+                : setCalculatorMode}
               initialObjective={calculatorObjective}
-              onObjectiveChange={setCalculatorObjective}
-              onSelectTarget={setSelectedCalculatorTarget}
+              onObjectiveChange={rankingSelection ? undefined : setCalculatorObjective}
+              onSelectTarget={selectCalculatorTarget}
               onChangeProfile={handleChangeProfile}
               onSaveProfile={handleSaveProfile}
               onToggleGlobalKeepItem={handleToggleGlobalKeepItem}
               onOpenAfkSchedule={() => setAfkModalOpen(true)}
               onOpenCombatLab={handleNavigateCombatLab}
+              onOpenSeedFinder={() => setActiveTab("seeds")}
               onOpenRankingsForSkill={(skillId, objective) => {
                 setRankingsPreset((prev) => ({
                   skillId,
@@ -1392,6 +1836,27 @@ export function App() {
             <QuestsView
               catalog={catalog}
               profile={activeProfile}
+              onOpenTargetInCalculator={(target, quantity) => {
+                handleNavigateCalculator(target);
+                if (quantity && quantity > 0) setCalculatorMode({TargetQuantity: quantity});
+              }}
+              onOpenCombatTarget={(ct) => {
+                setSelectedCombatTarget(ct);
+                setActiveTab("combat");
+              }}
+            />
+          </div>
+        )}
+
+        {activeTab === "seeds" && (
+          <div
+            role="tabpanel"
+            id="workspace-panel-seeds"
+            aria-labelledby="workspace-tab-seeds"
+          >
+            <SeedFinderView
+              catalog={catalog}
+              profile={activeProfile}
               onOpenTargetInCalculator={(target) => handleNavigateCalculator(target)}
               onOpenCombatTarget={(ct) => {
                 setSelectedCombatTarget(ct);
@@ -1418,12 +1883,45 @@ export function App() {
               onSelectTarget={setSelectedCombatTarget}
               onChangeProfile={handleChangeProfile}
               onSaveProfile={handleSaveProfile}
-              onOpenCalculator={handleNavigateCalculator}
+              onOpenCalculator={(target, prepQuantity) => {
+                handleNavigateCalculator(target);
+                if (prepQuantity && prepQuantity > 0) {
+                  setCalculatorMode({ TargetQuantity: prepQuantity });
+                  setCalculatorObjective("FastestTime");
+                  setDenominator("WallClockMax");
+                  setPreviewLocked(false);
+                }
+              }}
             />
           </div>
         )}
         </main>
+        </PlannerNavigation.Provider>
       </div>
+      </div>
+      <footer className="game-status">
+        {companion && <div className="status-left">
+          <button disabled={updating} onClick={() => handleSelectTab("profile")}>
+            <i data-ready={Boolean(catalog)}/>{isProfileDirty ? "Unsaved changes" : activeProfile.is_demo ? "Demo profile" : activeProfile.name}
+          </button>
+          <button disabled={syncing || updating} onClick={() => void handleSyncSteam().catch(() => {})} aria-label="Sync from Steam">
+            <RefreshCw size={13} className={syncing ? "animate-spin" : ""}/>{syncing ? "Syncing…" : "Sync from Steam"}
+          </button>
+          <button disabled={syncing || updating} aria-label="Choose Steam folder" title="Choose Steam folder" onClick={() => setSteamModalOpen(true)}><FolderSearch size={15}/></button>
+          {prewarmStatus?.running && <button data-testid="prewarm-status-pill" disabled={updating} onClick={handleCancelPrewarm}
+            title={prewarmStatus.currentLabel + " · Stop background calculations"}>
+            Calculating guides · {prewarmStatus.overallPercent}% <X size={13}/>
+          </button>}
+        </div>}
+        {whatsNewModal.fromVersion && !whatsNewModal.open && (
+          <button className="gold" disabled={updating} onClick={()=>setWhatsNewModal(prev=>({...prev,open:true}))}>
+            What’s new in v{whatsNewModal.toVersion}
+          </button>
+        )}
+        <UpdateCenter state={updateState} catalog={catalog} open={updateOpen} dirty={isProfileDirty}
+          busy={savingProfile || syncing || updating || !initialProfileReady} onOpen={() => setUpdateOpen(true)}
+          onClose={() => setUpdateOpen(false)} onCheck={() => void handleCheckForUpdates()} onInstall={() => void handleInstallUpdate()} />
+      </footer>
 
       <AfkScheduleModal
         open={afkModalOpen}
@@ -1590,7 +2088,7 @@ export function App() {
         fromVersion={whatsNewModal.fromVersion}
         toVersion={whatsNewModal.toVersion}
         entries={whatsNewModal.entries}
-        onClose={() => setWhatsNewModal((prev) => ({ ...prev, open: false }))}
+        onClose={() => setWhatsNewModal((prev) => ({ ...prev, open: false, fromVersion: null }))}
       />
     </div>
   );

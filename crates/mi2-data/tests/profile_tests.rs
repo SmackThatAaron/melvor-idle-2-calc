@@ -235,6 +235,7 @@ fn build_rich_profile() -> PlayerProfile {
         .insert("MelvorBase:AllotmentPlot1".to_string());
 
     profile.ranching = RanchingProfileState {
+        snapshot: None,
         unlocked_lands: BTreeSet::from(["MelvorBase:Grassland1".to_string()]),
         enclosures: BTreeMap::from([(
             "MelvorBase:Grassland1".to_string(),

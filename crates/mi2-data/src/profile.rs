@@ -63,8 +63,17 @@ pub struct ProfileSummary {
 /// Per-skill level and XP progress.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkillProgress {
+    #[serde(deserialize_with = "deserialize_live_skill_level")]
     pub level: u32,
     pub xp: f64,
+}
+
+// Old calculator profiles could be edited above the game's cap. Preserve
+// their actual XP and normalize only the standard skill level on input.
+fn deserialize_live_skill_level<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(deserializer)?.clamp(1, crate::requirements::MAX_LIVE_SKILL_LEVEL))
 }
 
 impl Default for SkillProgress {
@@ -95,7 +104,8 @@ pub struct HuntingAnimalProgress {
 impl Default for HuntingAnimalProgress {
     fn default() -> Self {
         Self {
-            discovered: false,
+            // HuntingAnimalJournalEntry initializes new animals as discovered.
+            discovered: true,
             journal_level: 1,
             journal_xp: 0.0,
         }
@@ -167,6 +177,17 @@ pub struct OwnedPool {
     pub currencies: BTreeMap<String, i64>,
 }
 
+/// Some older profiles store gold under GP. Resolve the key against the
+/// actual wallet so queries, payments and refunds all use the same balance.
+pub fn currency_balance_key<'a, V>(wallet: &BTreeMap<String, V>, id: &'a str) -> &'a str {
+    let alias = match id {
+        "MelvorBase:GoldPieces" => "MelvorBase:GP",
+        "MelvorBase:GP" => "MelvorBase:GoldPieces",
+        _ => return id,
+    };
+    if !wallet.contains_key(id) && wallet.contains_key(alias) { alias } else { id }
+}
+
 impl OwnedPool {
     /// Returns `true` if the item is checked off as owned or has positive stock in bank/consumables.
     pub fn is_owned(&self, item_id: &str) -> bool {
@@ -217,11 +238,17 @@ impl OwnedPool {
     }
 
     pub fn currency(&self, currency_id: &str) -> i64 {
-        self.currencies.get(currency_id).copied().unwrap_or(0)
+        self.currencies.get(currency_balance_key(&self.currencies, currency_id)).copied().unwrap_or(0)
     }
 
     pub fn set_currency(&mut self, currency_id: impl Into<String>, quantity: i64) {
-        self.currencies.insert(currency_id.into(), quantity);
+        let id = currency_id.into();
+        let key = currency_balance_key(&self.currencies, &id);
+        if let Some(balance) = self.currencies.get_mut(key) {
+            *balance = quantity;
+        } else {
+            self.currencies.insert(id, quantity);
+        }
     }
 }
 
@@ -347,9 +374,29 @@ pub struct SlayerPreferences {
     pub enemy_loadouts: BTreeMap<String, SkillLoadout>,
 }
 
+/// Saved lifecycle of the active recipe. Queue timestamps never cross the IPC boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FarmingCrop {
+    Growing {
+        ticks_left: u32,
+    },
+    Regrowing {
+        ticks_left: u32,
+        regrows_remaining: u32,
+    },
+    Ready {
+        item_id: String,
+        quantity: u32,
+        regrows_remaining: u32,
+    },
+}
+
 /// Configured/imported state of a single Farming plot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FarmingPlotAssignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<FarmingCrop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_id: Option<String>,
     /// Whether the plot is actively growing (`FarmingPlotState::Growing`).
@@ -433,9 +480,52 @@ pub struct RanchingEnclosureAssignment {
     pub auto_buy_animals: BTreeSet<String>,
 }
 
+/// Individual state in save order. Animal counters are remaining one-minute
+/// enclosure updates and can keep decreasing after passing zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RanchingAnimalSnapshot {
+    pub animal_id: String,
+    pub variant_id: Option<String>,
+    pub active_treats: BTreeSet<String>,
+    pub is_sick: bool,
+    pub hunger: f64,
+    pub safety: f64,
+    pub satisfaction: f64,
+    pub wants_pets: bool,
+    pub pet_count: i32,
+    pub lifespan_ticks: f64,
+    pub variant_ticks: f64,
+    pub pet_ticks: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RanchingLandSnapshot {
+    pub enclosure_id: String,
+    pub maintenance: f64,
+    /// Engine ticks until the next one-minute animal update.
+    pub custom_ticks: Option<u32>,
+    pub animals: Vec<RanchingAnimalSnapshot>,
+}
+
+/// Remaining engine ticks for running or paused timers, plus individual
+/// animal state before any edits to the grouped enclosure assignments.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RanchingSnapshot {
+    pub maintenance_ticks: Option<u32>,
+    pub food_ticks: Option<u32>,
+    pub product_ticks: Option<u32>,
+    pub treat_ticks: Option<u32>,
+    pub lands: BTreeMap<String, RanchingLandSnapshot>,
+}
+
 /// Player's Ranching lands, enclosures, upgrades, active animal variants, and displacement settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RanchingProfileState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<RanchingSnapshot>,
     #[serde(default)]
     pub unlocked_lands: BTreeSet<String>,
     #[serde(default)]
@@ -564,9 +654,12 @@ pub struct PlayerProfile {
     /// Shop purchase ID (e.g. `"MelvorBase:AutoEat2"`) -> purchase count.
     #[serde(default)]
     pub shop_purchases: HashMap<String, u32>,
-    /// Completed quest IDs (e.g. `"MelvorBase:MQ10"`).
+    /// Claimed quest IDs (e.g. `"MelvorBase:MQ10"`).
     #[serde(default)]
     pub completed_quests: BTreeSet<String>,
+    /// Quest IDs with completed objectives and rewards awaiting claim.
+    #[serde(default)]
+    pub claimable_quests: BTreeSet<String>,
     /// Active quest ID -> current step index (0-based) for `QuestStepActive` requirements.
     #[serde(default)]
     pub active_quest_steps: HashMap<String, u32>,
@@ -669,6 +762,9 @@ pub struct PlayerProfile {
     /// in Money Making Guide and used as the default Keep state in Calculator).
     #[serde(default)]
     pub keep_items: BTreeSet<String>,
+    /// Bank sale locks, including empty placeholders that can receive new stock.
+    #[serde(default)]
+    pub locked_bank_items: BTreeSet<String>,
     /// Whether this profile is restricted to demo mode (`DemoLocked` requirements).
     #[serde(default)]
     pub is_demo: bool,
@@ -713,6 +809,7 @@ impl Default for PlayerProfile {
             skills: HashMap::new(),
             shop_purchases: HashMap::new(),
             completed_quests: BTreeSet::new(),
+            claimable_quests: BTreeSet::new(),
             active_quest_steps: HashMap::new(),
             mastery_guild_ranks: HashMap::new(),
             mastery_guild_task_progress: HashMap::new(),
@@ -750,6 +847,7 @@ impl Default for PlayerProfile {
             thieving_heist_bonuses: BTreeSet::new(),
             preferred_sources: HashMap::new(),
             keep_items: BTreeSet::new(),
+            locked_bank_items: BTreeSet::new(),
             is_demo: false,
             owned_pool: OwnedPool::default(),
             skill_loadouts: BTreeMap::new(),
@@ -797,7 +895,10 @@ impl PlayerProfile {
     }
 
     pub fn complete_quest(&mut self, quest_id: impl Into<String>) {
-        self.completed_quests.insert(quest_id.into());
+        let quest_id = quest_id.into();
+        self.claimable_quests.remove(&quest_id);
+        self.active_quest_steps.remove(&quest_id);
+        self.completed_quests.insert(quest_id);
     }
 
     pub fn has_mastery_guild_rank(&self, skill_id: &str, rank_id: &str) -> bool {
@@ -949,7 +1050,12 @@ impl PlayerProfile {
         let Some(loadout) = self.skill_loadouts.get(skill_id) else {
             return 0;
         };
+        self.toolbelt_quantity_for_loadout(loadout, item_id)
+    }
 
+    /// Equipped quantity if this proposed loadout replaces the active one.
+    /// An explicit kit never inherits tools from the legacy flat inventory.
+    pub fn toolbelt_quantity_for_loadout(&self, loadout: &SkillLoadout, item_id: &str) -> u32 {
         let slots_equipped = loadout
             .toolbelt
             .values()

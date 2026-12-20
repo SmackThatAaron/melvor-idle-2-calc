@@ -3,7 +3,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 
 use mi2_data::GameCatalog;
-use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig};
+use mi2_data::profile::{
+    ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
+};
 use rand_core::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -13,10 +15,9 @@ use crate::combat::tick::{
     ActiveConsumableMask, CombatSessionState, EncounterSample, FightStaticSnapshot,
     run_enemy_encounter, summarize_snapshot,
 };
-use crate::skills::ProgressionMode;
+use crate::skills::{ProgressionMode, standard_level_from_xp};
 
 pub const DEFAULT_BRACKET_SAMPLE_COUNT: usize = 64;
-const WARMUP_ENCOUNTERS: usize = 4;
 
 /// Exact combat-level bracket key so ANY combat skill level-up immediately transitions
 /// to a fresh [`MicroBracketCache`] entry.
@@ -67,13 +68,17 @@ pub struct MicroBracketEntry {
     pub snapshot: Option<FightStaticSnapshot>,
     pub max_sample_ticks: u64,
     pub max_food_consumed: u64,
+    pub max_food_required: u64,
     pub max_prayer_consumed: u64,
+    pub max_required_prayer_points: u64,
     pub max_ammo_consumed: u64,
     pub max_runes_consumed: BTreeMap<String, u64>,
     pub max_consumables_consumed: BTreeMap<String, u64>,
+    pub max_required_items: BTreeMap<String, u64>,
     pub has_any_deaths: bool,
     pub enemy_worst_case_hit: i64,
     pub auto_eat_safe_max_hit: f64,
+    stationary_hp: Option<f64>,
 }
 
 impl MicroBracketEntry {
@@ -85,16 +90,21 @@ impl MicroBracketEntry {
     ) -> Self {
         let mut max_sample_ticks = 0u64;
         let mut max_food_consumed = 0u64;
+        let mut max_food_required = 0u64;
         let mut max_prayer_consumed = 0u64;
+        let mut max_required_prayer_points = 0u64;
         let mut max_ammo_consumed = 0u64;
         let mut max_runes_consumed: BTreeMap<String, u64> = BTreeMap::new();
         let mut max_consumables_consumed: BTreeMap<String, u64> = BTreeMap::new();
+        let mut max_required_items: BTreeMap<String, u64> = BTreeMap::new();
         let mut has_any_deaths = false;
 
         for s in &samples {
             max_sample_ticks = max_sample_ticks.max(s.elapsed_ticks);
             max_food_consumed = max_food_consumed.max(s.food_consumed);
+            max_food_required = max_food_required.max(s.food_required);
             max_prayer_consumed = max_prayer_consumed.max(s.prayer_points_consumed);
+            max_required_prayer_points = max_required_prayer_points.max(s.required_prayer_points);
             max_ammo_consumed = max_ammo_consumed.max(s.ammo_consumed);
             if !s.survived {
                 has_any_deaths = true;
@@ -107,6 +117,10 @@ impl MicroBracketEntry {
                 let entry = max_consumables_consumed.entry(k.clone()).or_insert(0);
                 *entry = (*entry).max(v);
             }
+            for (k, &v) in &s.required_items {
+                let entry = max_required_items.entry(k.clone()).or_insert(0);
+                *entry = (*entry).max(v);
+            }
         }
 
         Self {
@@ -114,13 +128,17 @@ impl MicroBracketEntry {
             snapshot,
             max_sample_ticks,
             max_food_consumed,
+            max_food_required,
             max_prayer_consumed,
+            max_required_prayer_points,
             max_ammo_consumed,
             max_runes_consumed,
             max_consumables_consumed,
+            max_required_items,
             has_any_deaths,
             enemy_worst_case_hit,
             auto_eat_safe_max_hit,
+            stationary_hp: None,
         }
     }
 
@@ -146,8 +164,11 @@ type InFlightSlot = Arc<Mutex<Option<Option<Arc<MicroBracketEntry>>>>>;
 /// populate the bracket only once instead of duplicating 64-encounter warmups.
 #[derive(Debug)]
 pub struct MicroBracketCache {
+    /// Desktop jobs share this cache for one catalog snapshot.
+    pub(crate) rankings: crate::runner::ranking_cache::RankingCache,
+    pub(crate) prices: crate::chain::probes::PricePool,
     sample_count: usize,
-    entries: RwLock<HashMap<MicroBracketKey, Arc<MicroBracketEntry>>>,
+    entries: RwLock<HashMap<MicroBracketKey, Option<Arc<MicroBracketEntry>>>>,
     in_flight: Mutex<HashMap<MicroBracketKey, InFlightSlot>>,
 }
 
@@ -164,6 +185,8 @@ impl MicroBracketCache {
 
     pub fn with_sample_count(sample_count: usize) -> Self {
         Self {
+            rankings: Default::default(),
+            prices: Default::default(),
             sample_count: sample_count.max(8),
             entries: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
@@ -175,7 +198,10 @@ impl MicroBracketCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.read().map(|g| g.len()).unwrap_or(0)
+        self.entries
+            .read()
+            .map(|g| g.values().filter(|entry| entry.is_some()).count())
+            .unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -183,6 +209,8 @@ impl MicroBracketCache {
     }
 
     pub fn clear(&self) {
+        self.rankings.clear();
+        self.prices.clear();
         if let Ok(mut guard) = self.entries.write() {
             guard.clear();
         }
@@ -201,28 +229,30 @@ impl MicroBracketCache {
     ) -> Option<Arc<MicroBracketEntry>> {
         // Never populate or consult the stationary bracket cache when charge-draining bonus events,
         // lingering player combat effects, or inactive food are present (prevents cache poisoning!).
-        if session.active_astrology_bonus_event.is_some()
+        if cfg.cancelled()
+            || session.active_astrology_bonus_event.is_some()
             || session.active_rare_bonus_event.is_some()
             || !session.player_effects.player.is_empty()
             || !session.mask.food_active
+            || session.has_missing_configured_supply(catalog, cfg)
         {
             return None;
         }
 
         let cfg_key = hash_cfg_env(cfg);
-        let env_hash = match session.cached_env_hash.get() {
-            Some((cached_cfg, cached_env)) if cached_cfg == cfg_key => cached_env,
+        let (env_hash, loadout_hash) = match session.cached_bracket_hashes.get() {
+            Some((cached_cfg, env, kit)) if cached_cfg == cfg_key => (env, kit),
             _ => {
-                let computed = hash_env(&session.profile, cfg);
-                session.cached_env_hash.set(Some((cfg_key, computed)));
-                computed
+                let env = hash_env(&session.profile, cfg, Some(catalog));
+                let kit = hash_effective_loadout(&session.base_loadout, &session.mask);
+                session.cached_bracket_hashes.set(Some((cfg_key, env, kit)));
+                (env, kit)
             }
         };
 
-        let key = build_bracket_key_with_env_hash(
+        let key = build_bracket_key_with_hashes(
             &session.profile,
-            &session.base_loadout,
-            &session.mask,
+            loadout_hash,
             target_id,
             area_id,
             is_dungeon,
@@ -233,7 +263,7 @@ impl MicroBracketCache {
         if let Ok(guard) = self.entries.read()
             && let Some(existing) = guard.get(&key)
         {
-            return Some(Arc::clone(existing));
+            return existing.clone();
         }
 
         if !cfg.populate_bracket_cache {
@@ -248,7 +278,7 @@ impl MicroBracketCache {
             if let Ok(guard) = self.entries.read()
                 && let Some(existing) = guard.get(&key)
             {
-                return Some(Arc::clone(existing));
+                return existing.clone();
             }
             Arc::clone(
                 map.entry(key.clone())
@@ -265,7 +295,7 @@ impl MicroBracketCache {
         if let Ok(guard) = self.entries.read()
             && let Some(existing) = guard.get(&key)
         {
-            let res = Some(Arc::clone(existing));
+            let res = existing.clone();
             *slot_guard = Some(res.clone());
             return res;
         }
@@ -301,15 +331,15 @@ impl MicroBracketCache {
         )
         .map(Arc::new);
 
-        let result = if let Some(entry_arc) = entry {
-            if let Ok(mut guard) = self.entries.write() {
-                let stored = guard.entry(key).or_insert_with(|| Arc::clone(&entry_arc));
-                Some(Arc::clone(stored))
-            } else {
-                Some(entry_arc)
-            }
+        // A cancelled warmup is neither a valid sample pool nor proof
+        // that this configuration cannot use the cache.
+        if cfg.cancelled() {
+            return None;
+        }
+        let result = if let Ok(mut guard) = self.entries.write() {
+            guard.entry(key).or_insert(entry).clone()
         } else {
-            None
+            entry
         };
 
         *slot_guard = Some(result.clone());
@@ -321,17 +351,25 @@ impl MicroBracketCache {
 /// without crossing any death, non-stationary HP drain, or finite consumable depletion boundary
 /// (food, ammo, runes, prayer points, potions, toolbelt/equipment charges). When `false`, the
 /// caller drops down to literal 60 Hz tick simulation for exact depletion & death fidelity.
-pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBracketEntry) -> bool {
-    if entry.samples.is_empty() || entry.has_any_deaths {
+pub fn can_safely_bootstrap_next(
+    catalog: &GameCatalog,
+    session: &CombatSessionState,
+    entry: &MicroBracketEntry,
+) -> bool {
+    if entry.samples.is_empty()
+        || entry.has_any_deaths
+        || (session.hp_initialized && entry.stationary_hp != Some(session.auto_eat.current_hp))
+    {
         return false;
     }
 
     // Active timed or charge-draining bonus events (`BlueMoon`, `BloodMoon`, `CombatAurora`),
-    // lingering player combat effects, or inactive food are non-stationary -> run exact 60 Hz ticks!
+    // lingering player combat effects, inactive food, or depleted supplies are non-stationary -> run exact 60 Hz ticks!
     if session.active_astrology_bonus_event.is_some()
         || session.active_rare_bonus_event.is_some()
         || !session.player_effects.player.is_empty()
         || !session.mask.food_active
+        || !session.mask.depleted_items.is_empty()
     {
         return false;
     }
@@ -350,7 +388,9 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
     // Check finite food depletion margin
     if food.depletion_mode == DepletionMode::Deplete {
         let margin = entry.max_food_consumed.saturating_mul(2).max(1);
-        if session.auto_eat.food_remaining <= margin {
+        if session.auto_eat.food_remaining <= margin
+            || session.auto_eat.food_remaining < entry.max_food_required
+        {
             return false;
         }
     }
@@ -360,7 +400,9 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
         && !session.mask.active_prayer_slots.is_empty()
     {
         let margin = entry.max_prayer_consumed.saturating_mul(2).max(1);
-        if session.prayer_points_remaining <= margin {
+        if session.prayer_points_remaining <= margin
+            || session.prayer_points_remaining < entry.max_required_prayer_points
+        {
             return false;
         }
     }
@@ -368,7 +410,8 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
     // Guard 0-ammo / 0-rune start under `Deplete` EVEN when preservation chance == 1.0!
     if let Some(snap) = &entry.snapshot {
         if snap.player_required_ammo_type.is_some()
-            && snap.player_ammo_depletion_mode == DepletionMode::Deplete
+            && session_ammo_mode(catalog, session, snap.player_ammo_item_id.as_deref())
+                == DepletionMode::Deplete
         {
             match snap.player_ammo_item_id.as_deref() {
                 Some(ammo_id) if session.stock_of(ammo_id) > 0 => {}
@@ -398,7 +441,7 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
         .and_then(|snap| {
             snap.player_ammo_item_id
                 .as_deref()
-                .map(|id| (id, snap.player_ammo_depletion_mode))
+                .map(|id| (id, session_ammo_mode(catalog, session, Some(id))))
         })
         .or_else(|| {
             session
@@ -453,19 +496,130 @@ pub fn can_safely_bootstrap_next(session: &CombatSessionState, entry: &MicroBrac
         }
     }
 
+    // Check finite per-item peak requirements (catches 100%-preserved slots & buffs with 0 burn)
+    for (item_id, &max_req) in &entry.max_required_items {
+        if session_item_is_deplete(catalog, session, entry.snapshot.as_ref(), item_id)
+            && session.stock_of(item_id) < max_req
+        {
+            return false;
+        }
+    }
+
     true
+}
+
+fn session_item_is_deplete(
+    catalog: &GameCatalog,
+    session: &CombatSessionState,
+    snapshot: Option<&FightStaticSnapshot>,
+    item_id: &str,
+) -> bool {
+    let mut matched = false;
+    let mut any_deplete = false;
+    if let Some(f) = &session.base_loadout.food
+        && f.item_id == item_id
+    {
+        matched = true;
+        any_deplete |= f.depletion_mode == DepletionMode::Deplete;
+    }
+    if let Some(p) = &session.base_loadout.potion
+        && p.item_id == item_id
+    {
+        matched = true;
+        any_deplete |= p.depletion_mode == DepletionMode::Deplete;
+    }
+    if let Some(a) = &session.base_loadout.ammo
+        && a.item_id == item_id
+    {
+        matched = true;
+        any_deplete |= a.depletion_mode == DepletionMode::Deplete;
+    }
+    for c in session.base_loadout.extra_consumables.values() {
+        if c.item_id == item_id {
+            matched = true;
+            any_deplete |= c.depletion_mode == DepletionMode::Deplete;
+        }
+    }
+    if let Some(snap) = snapshot {
+        if snap.player_ammo_item_id.as_deref() == Some(item_id) {
+            matched = true;
+            any_deplete |= session_ammo_mode(catalog, session, Some(item_id)) == DepletionMode::Deplete;
+        }
+        if snap
+            .player_spell_rune_costs
+            .iter()
+            .chain(&snap.player_imbuement_rune_costs)
+            .any(|rc| rc.item_id == item_id)
+        {
+            matched = true;
+            any_deplete |= session.base_loadout.rune_depletion_mode == DepletionMode::Deplete;
+        }
+    }
+    if matched { any_deplete } else { true }
+}
+
+/// A level gained inside the encounter can affect its remaining attacks and rewards.
+pub fn sample_crosses_level_boundary(
+    session: &CombatSessionState,
+    sample: &EncounterSample,
+    cfg: &CombatSimConfig,
+) -> bool {
+    sample.xp_gained.iter().any(|(skill, gain)| {
+        let xp = session
+            .profile
+            .skills
+            .get(skill)
+            .map_or(0.0, |state| state.xp)
+            + gain;
+        // Even a frozen trial needs the exact attack tick of the final award.
+        session.would_reach_goal(skill, xp)
+            || (cfg.progression_mode == ProgressionMode::Dynamic
+                && standard_level_from_xp(xp, cfg.skill_level_cap)
+                    > session.profile.skill_level(skill))
+    })
+}
+
+// Bracket snapshots use unlimited stock while sampling. Resolve depletion from the actual
+// loadout, including weapon-as-ammunition and equipment-slot ammunition.
+fn session_ammo_mode(
+    catalog: &GameCatalog,
+    session: &CombatSessionState,
+    ammo_id: Option<&str>,
+) -> DepletionMode {
+    if let Some(id) = ammo_id {
+        if super::resolved_loadout_ammo_depletes(catalog, &session.base_loadout, id) {
+            DepletionMode::Deplete
+        } else {
+            DepletionMode::Infinite
+        }
+    } else {
+        DepletionMode::Deplete
+    }
 }
 
 /// Applies one bootstrapped [`EncounterSample`] to mutable `session` (updating elapsed ticks,
 /// finite stocks, prayer points, food stock, and dynamic combat XP / level-ups).
 pub fn apply_bootstrapped_sample_to_session(
+    catalog: &GameCatalog,
     session: &mut CombatSessionState,
     sample: &EncounterSample,
-    snapshot: Option<&FightStaticSnapshot>,
+    entry: &MicroBracketEntry,
     cfg: &CombatSimConfig,
 ) {
+    let snapshot = entry.snapshot.as_ref();
+    if let Some(hp) = entry.stationary_hp {
+        session.auto_eat.current_hp = hp;
+        session.hp_initialized = true;
+    }
     session.elapsed_ticks += sample.elapsed_ticks;
     session.kills_so_far += sample.kills;
+
+    let ae = &mut session.auto_eat;
+    ae.food_required = ae.food_required.max(ae.total_food_consumed.saturating_add(sample.food_required));
+    ae.total_food_consumed += sample.food_consumed;
+    ae.total_food_eaten += sample.food_eaten;
+    ae.total_food_preserved += sample.food_eaten.saturating_sub(sample.food_consumed);
+    ae.total_triggers += sample.auto_eat_triggers;
 
     // Deduct finite food stock (syncing authoritative item_stocks & bank_quantities too)
     if sample.food_consumed > 0
@@ -496,27 +650,20 @@ pub fn apply_bootstrapped_sample_to_session(
         );
     }
 
-    // Deduct finite ammo (supports both `loadout.ammo` and `equipment["MelvorBase:Ammo"]`-only)
+    // Deduct finite ammo (supports `loadout.ammo`, `MelvorBase:Ammo`, and thrown weapons)
     if sample.ammo_consumed > 0 {
         let ammo_opt: Option<(String, DepletionMode)> = snapshot
             .and_then(|snap| {
                 snap.player_ammo_item_id
                     .as_ref()
-                    .map(|id| (id.clone(), snap.player_ammo_depletion_mode))
+                    .map(|id| (id.clone(), session_ammo_mode(catalog, session, Some(id))))
             })
             .or_else(|| {
-                session
-                    .base_loadout
-                    .ammo
-                    .as_ref()
-                    .map(|a| (a.item_id.clone(), a.depletion_mode))
-            })
-            .or_else(|| {
-                session
-                    .base_loadout
-                    .equipment
-                    .get("MelvorBase:Ammo")
-                    .map(|id| (id.clone(), DepletionMode::Deplete))
+                super::resolved_loadout_ammo_id(catalog, &session.base_loadout)
+                    .map(|id| {
+                        let mode = session_ammo_mode(catalog, session, Some(&id));
+                        (id, mode)
+                    })
             });
         if let Some((ammo_id, ammo_mode)) = ammo_opt
             && ammo_mode == DepletionMode::Deplete
@@ -581,11 +728,50 @@ fn populate_bracket(
     if let Some(p) = &mut stationary_loadout.potion {
         p.depletion_mode = DepletionMode::Infinite;
     }
-    if let Some(a) = &mut stationary_loadout.ammo {
+    if let Some(ammo_id) = super::resolved_loadout_ammo_id(catalog, &stationary_loadout) {
+        stationary_loadout.ammo = Some(ConsumableSlotConfig::new(&ammo_id, DepletionMode::Infinite));
+        for c in stationary_loadout.extra_consumables.values_mut() {
+            if c.item_id == ammo_id {
+                c.depletion_mode = DepletionMode::Infinite;
+            }
+        }
+    } else if let Some(a) = &mut stationary_loadout.ammo {
         a.depletion_mode = DepletionMode::Infinite;
     }
     for c in stationary_loadout.extra_consumables.values_mut() {
         c.depletion_mode = DepletionMode::Infinite;
+    }
+    for (slot_id, item_id) in stationary_loadout.equipment.clone() {
+        if catalog
+            .items
+            .get(&item_id)
+            .and_then(|it| it.capabilities.equipment.as_ref())
+            .is_some_and(|eq| !eq.consumes_on.is_empty())
+            && !stationary_loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == item_id)
+        {
+            stationary_loadout
+                .extra_consumables
+                .insert(slot_id, ConsumableSlotConfig::new(item_id, DepletionMode::Infinite));
+        }
+    }
+    for (slot_id, item_id) in stationary_loadout.toolbelt.clone() {
+        if catalog
+            .items
+            .get(&item_id)
+            .and_then(|it| it.capabilities.toolbelt.as_ref())
+            .is_some_and(|tb| !tb.consumes_on.is_empty())
+            && !stationary_loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == item_id)
+        {
+            stationary_loadout
+                .extra_consumables
+                .insert(slot_id, ConsumableSlotConfig::new(item_id, DepletionMode::Infinite));
+        }
     }
     stationary_loadout.rune_depletion_mode = DepletionMode::Infinite;
     stationary_loadout.prayer_depletion_mode = DepletionMode::Infinite;
@@ -604,51 +790,82 @@ fn populate_bracket(
         init_hp.max(10),
         &stationary_cfg,
     );
+    // Initial unmodified imbuement activation is accounted once per real session/switch,
+    // not repeated inside stationary cached encounter samples.
+    sample_session.imbuement_activation_checked = true;
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut last_snap: Option<FightStaticSnapshot> = None;
+    let mut stationary_hp = None;
 
-    let summarize_bracket_safety = |snaps: &BTreeMap<(String, String), FightStaticSnapshot>,
-                                    fallback: Option<&FightStaticSnapshot>|
-     -> (i64, f64) {
-        let mut worst_hit = 0i64;
-        let mut min_safe = f64::INFINITY;
-        let mut saw_any = false;
-        for s in snaps.values() {
-            let sum = summarize_snapshot(catalog, s);
-            worst_hit = worst_hit.max(sum.enemy_worst_case_hit);
-            min_safe = min_safe.min(sum.auto_eat_safe_max_hit);
-            saw_any = true;
-        }
-        if !saw_any && let Some(s) = fallback {
-            let sum = summarize_snapshot(catalog, s);
-            worst_hit = sum.enemy_worst_case_hit;
-            min_safe = sum.auto_eat_safe_max_hit;
-            saw_any = true;
-        }
-        if saw_any {
-            (worst_hit, min_safe)
-        } else {
-            (0, 0.0)
-        }
-    };
-
-    if is_dungeon {
-        let dungeon = catalog.dungeons.get(target_id)?;
-        // Warmup so Auto-Eat HP reaches steady-state equilibrium
-        for _ in 0..WARMUP_ENCOUNTERS.min(2) {
-            let (_, s) = run_dungeon_clear(
+    // A small sample pool may miss a rare stance entirely. Check every possible stance
+    // before warming up so a risky matchup uses the literal simulator.
+    let mut worst_hit = 0;
+    let mut min_safe = f64::INFINITY;
+    let mut check_enemy = |enemy: &mi2_data::Enemy| -> Option<()> {
+        for stance in enemy
+            .stances
+            .iter()
+            .filter(|stance| stance.weight > 0.0)
+            .map(|stance| stance.stance_id.as_str())
+            .chain(
+                enemy
+                    .stances
+                    .iter()
+                    .all(|stance| stance.weight <= 0.0)
+                    .then(|| {
+                        enemy
+                            .stances
+                            .first()
+                            .map_or("MelvorBase:Stab", |stance| stance.stance_id.as_str())
+                    }),
+            )
+        {
+            let snap = sample_session.get_or_build_snapshot(
                 catalog,
-                &mut sample_session,
-                dungeon,
+                enemy,
+                stance,
+                area_id,
+                is_dungeon,
                 &stationary_cfg,
-                None,
-                None,
-                &mut rng,
             );
-            if s.is_some() {
-                last_snap = s;
+            let summary = summarize_snapshot(catalog, &snap);
+            worst_hit = worst_hit.max(summary.enemy_worst_case_hit);
+            min_safe = min_safe.min(summary.auto_eat_safe_max_hit);
+        }
+        (min_safe > 0.0 && worst_hit as f64 <= min_safe).then_some(())
+    };
+    if is_dungeon {
+        for wave in &catalog.dungeons.get(target_id)?.waves {
+            for entry in &wave.enemies {
+                check_enemy(catalog.enemies.get(&entry.enemy_id)?)?;
             }
         }
+    } else {
+        check_enemy(catalog.enemies.get(target_id)?)?;
+    }
+
+    // A regenerating enemy and an unlimited-food player may fight forever.
+    // Bound only the speculative cache work. A partial fight/clear cannot be
+    // replayed as a completed encounter. Fall back to the actual finite trial.
+    let max_probe_hours = if is_dungeon { 4.0 } else { 1.0 };
+    let budget = (cfg.max_duration_hours.max(0.01).min(max_probe_hours)
+        * crate::stats::TICKS_PER_SECOND
+        * 3600.)
+        .round() as u64;
+    let complete = |sample: &EncounterSample| {
+        sample.survived
+            && sample.enemy_attacks_performed == 0
+            && sample.total_damage_taken_by_player == 0
+            && if is_dungeon {
+                sample.dungeon_clears > 0
+            } else {
+                sample.kills > 0
+            }
+    };
+
+    let initial_mask = sample_session.mask.clone();
+    if is_dungeon {
+        let dungeon = catalog.dungeons.get(target_id)?;
         let mut samples = Vec::with_capacity(sample_count);
         for _ in 0..sample_count {
             let (sample, s) = run_dungeon_clear(
@@ -656,37 +873,30 @@ fn populate_bracket(
                 &mut sample_session,
                 dungeon,
                 &stationary_cfg,
-                None,
+                Some(budget),
                 None,
                 &mut rng,
             );
+            let hp = sample_session.auto_eat.current_hp;
+            if !complete(&sample)
+                || sample.starting_hp != Some(hp)
+                || !sample_session.player_effects.player.is_empty()
+                || sample_session.mask != initial_mask
+                || stationary_hp.is_some_and(|previous| previous != hp)
+            {
+                return None;
+            }
+            stationary_hp = Some(hp);
             if s.is_some() {
                 last_snap = s;
             }
             samples.push(sample);
         }
-        let (worst_hit, min_safe) =
-            summarize_bracket_safety(&sample_session.snapshot_cache, last_snap.as_ref());
-        Some(MicroBracketEntry::from_samples(
-            samples, last_snap, worst_hit, min_safe,
-        ))
+        let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
+        entry.stationary_hp = stationary_hp;
+        Some(entry)
     } else {
         let enemy = catalog.enemies.get(target_id)?;
-        // Warmup sequential fights with continuous HP carryover so Auto-Eat triggers match steady state!
-        for _ in 0..WARMUP_ENCOUNTERS {
-            let (_, s) = run_enemy_encounter(
-                catalog,
-                &mut sample_session,
-                enemy,
-                area_id,
-                false,
-                true,
-                &stationary_cfg,
-                None,
-                &mut rng,
-            );
-            last_snap = Some(s);
-        }
         let mut samples = Vec::with_capacity(sample_count);
         for _ in 0..sample_count {
             let (sample, s) = run_enemy_encounter(
@@ -697,17 +907,25 @@ fn populate_bracket(
                 false,
                 true,
                 &stationary_cfg,
-                None,
+                Some(budget),
                 &mut rng,
             );
+            let hp = sample_session.auto_eat.current_hp;
+            if !complete(&sample)
+                || sample.starting_hp != Some(hp)
+                || !sample_session.player_effects.player.is_empty()
+                || sample_session.mask != initial_mask
+                || stationary_hp.is_some_and(|previous| previous != hp)
+            {
+                return None;
+            }
+            stationary_hp = Some(hp);
             last_snap = Some(s);
             samples.push(sample);
         }
-        let (worst_hit, min_safe) =
-            summarize_bracket_safety(&sample_session.snapshot_cache, last_snap.as_ref());
-        Some(MicroBracketEntry::from_samples(
-            samples, last_snap, worst_hit, min_safe,
-        ))
+        let mut entry = MicroBracketEntry::from_samples(samples, last_snap, worst_hit, min_safe);
+        entry.stationary_hp = stationary_hp;
+        Some(entry)
     }
 }
 
@@ -734,6 +952,8 @@ impl Hasher for FnvHasher {
     }
 }
 
+/// Catalog-independent key for inspecting the base combat inputs. Shared cache
+/// lookups also include equipment-dependent unlocks from the simulation catalog.
 pub fn build_bracket_key(
     profile: &PlayerProfile,
     base_loadout: &SkillLoadout,
@@ -743,11 +963,10 @@ pub fn build_bracket_key(
     is_dungeon: bool,
     cfg: &CombatSimConfig,
 ) -> MicroBracketKey {
-    let env_hash = hash_env(profile, cfg);
-    build_bracket_key_with_env_hash(
+    let env_hash = hash_env(profile, cfg, None);
+    build_bracket_key_with_hashes(
         profile,
-        base_loadout,
-        mask,
+        hash_effective_loadout(base_loadout, mask),
         target_id,
         area_id,
         is_dungeon,
@@ -756,19 +975,15 @@ pub fn build_bracket_key(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_bracket_key_with_env_hash(
+fn build_bracket_key_with_hashes(
     profile: &PlayerProfile,
-    base_loadout: &SkillLoadout,
-    mask: &ActiveConsumableMask,
+    loadout_hash: u64,
     target_id: &str,
     area_id: Option<&str>,
     is_dungeon: bool,
     cfg: &CombatSimConfig,
     env_hash: u64,
 ) -> MicroBracketKey {
-    let eff = mask.effective_loadout(base_loadout);
-    let loadout_hash = hash_loadout(&eff, mask);
     MicroBracketKey {
         target_id: target_id.to_string(),
         area_id: area_id.map(String::from),
@@ -819,9 +1034,10 @@ fn hash_skill_loadout_fields(loadout: &SkillLoadout, h: &mut FnvHasher) {
     }
 }
 
-fn hash_loadout(loadout: &SkillLoadout, mask: &ActiveConsumableMask) -> u64 {
+fn hash_effective_loadout(base: &SkillLoadout, mask: &ActiveConsumableMask) -> u64 {
+    let loadout = mask.effective_loadout(base);
     let mut h = FnvHasher::new();
-    hash_skill_loadout_fields(loadout, &mut h);
+    hash_skill_loadout_fields(&loadout, &mut h);
     mask.hash(&mut h);
     h.finish()
 }
@@ -886,9 +1102,42 @@ fn hash_nested_f64_map(map: &HashMap<String, HashMap<String, f64>>, h: &mut FnvH
     );
 }
 
+/// The bracket key also seeds its 64 samples. Changes to a counter that
+/// cannot affect this encounter must not reroll those samples on reimport.
+/// Match the inventory-independent statistic projection used by rankings.
+fn hash_gate_statistics(
+    map: &HashMap<String, HashMap<String, f64>>,
+    inputs: Option<&mi2_data::statistic_inputs::StatisticInputs>,
+    h: &mut FnvHasher,
+) {
+    let Some(inputs) = inputs else {
+        return hash_nested_f64_map(map, h);
+    };
+    hash_unordered(
+        map.iter().filter_map(|(id, by_target)| {
+            let targets = inputs.gates.get(id)?;
+            let mut matches = targets
+                .iter()
+                .filter_map(|key| by_target.get(key).map(|v| (key, v)))
+                .peekable();
+            matches.peek()?;
+            Some((id, matches))
+        }),
+        |(id, vals), eh| {
+            id.hash(eh);
+            hash_unordered(vals, |(key, &v), sh| {
+                key.hash(sh);
+                hash_f64_bits(v, sh);
+            }, eh);
+        },
+        h,
+    );
+}
+
 fn hash_cfg_env(cfg: &CombatSimConfig) -> u64 {
     let mut h = FnvHasher::new();
     cfg.ignore_unlock_requirements.hash(&mut h);
+    cfg.max_duration_hours.to_bits().hash(&mut h);
     match &cfg.time_weather {
         None => 0u8.hash(&mut h),
         Some(TimeWeatherConfig::AverageFullCycle) => 1u8.hash(&mut h),
@@ -904,10 +1153,56 @@ fn hash_cfg_env(cfg: &CombatSimConfig) -> u64 {
     h.finish()
 }
 
-fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
+// Fight snapshots evaluate these gates against the profile, which may differ
+// from the requested kit. Include fallback spells too. Only resolve groups
+// that read equipment, once per session environment, so unrelated tool swaps
+// and stock changes on the same side of a threshold keep the same samples.
+fn hash_equipment_unlocks(catalog: &GameCatalog, profile: &PlayerProfile, h: &mut FnvHasher) {
+    use mi2_data::requirements::{Requirement, RequirementKind, requirements_met};
+
+    let mut hash_group = |group: &[Requirement]| {
+        if group.iter().any(|req| {
+            matches!(
+                req.kind,
+                RequirementKind::EquipmentItemEquipped { .. }
+                    | RequirementKind::ToolbeltItemEquipped { .. }
+                    | RequirementKind::CharacterUsingCombatStyle { .. }
+            )
+        }) {
+            requirements_met(group, profile, catalog).hash(h);
+        }
+    };
+    for spell in catalog.magic_spells.values() {
+        hash_group(&spell.unlock_requirements);
+    }
+    for imb in catalog.imbuements.values() {
+        hash_group(&imb.unlock_requirements);
+    }
+    for slot in catalog.equipment_slots.values() {
+        hash_group(&slot.unlock_requirements);
+    }
+    for slot in catalog.toolbelt_slots.values() {
+        hash_group(&slot.unlock_requirements);
+    }
+    for slot in catalog.prayer_slots.values() {
+        hash_group(&slot.unlock_requirements);
+    }
+    for prayer in catalog.prayers.values() {
+        hash_group(&prayer.unlock_requirements);
+    }
+}
+
+fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&GameCatalog>) -> u64 {
     let mut h = FnvHasher::new();
     profile.is_demo.hash(&mut h);
     cfg.ignore_unlock_requirements.hash(&mut h);
+    cfg.max_duration_hours.to_bits().hash(&mut h);
+
+    if !cfg.ignore_unlock_requirements
+        && let Some(catalog) = catalog
+    {
+        hash_equipment_unlocks(catalog, profile, &mut h);
+    }
 
     // Hash ALL skill levels (non-combat levels can unlock equipment/prayers/toolbelt/conditions!)
     hash_unordered(
@@ -1027,18 +1322,28 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig) -> u64 {
     profile.hunting_unique_rare_species_found.hash(&mut h);
     profile.hunting_unique_collectables_found.hash(&mut h);
 
-    hash_nested_f64_map(&profile.item_statistics, &mut h);
-    hash_nested_f64_map(&profile.enemy_statistics, &mut h);
-    hash_nested_f64_map(&profile.dungeon_statistics, &mut h);
-    hash_nested_f64_map(&profile.slayer_master_statistics, &mut h);
-    hash_nested_f64_map(&profile.agility_course_statistics, &mut h);
-    hash_nested_f64_map(&profile.astrology_event_statistics, &mut h);
-    hash_nested_f64_map(&profile.hunting_animal_statistics, &mut h);
+    let inputs = catalog.and_then(|c| c.acquisition_index.statistic_inputs.as_ref());
+    hash_gate_statistics(&profile.item_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.enemy_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.dungeon_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.slayer_master_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.agility_course_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.astrology_event_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.hunting_animal_statistics, inputs, &mut h);
     hash_nested_f64_map(&profile.hunting_species_statistics, &mut h);
-    hash_nested_f64_map(&profile.farming_recipe_statistics, &mut h);
-    hash_nested_f64_map(&profile.currency_statistics, &mut h);
-    hash_nested_f64_map(&profile.ranching_animal_statistics, &mut h);
-    hash_f64_map(&profile.simple_statistics, &mut h);
+    hash_gate_statistics(&profile.farming_recipe_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.currency_statistics, inputs, &mut h);
+    hash_gate_statistics(&profile.ranching_animal_statistics, inputs, &mut h);
+    hash_unordered(
+        profile.simple_statistics.iter().filter(|(id, _)| {
+            !inputs.is_some_and(|i| i.unreferenced_activity_timers.contains(*id))
+        }),
+        |(id, &v), eh| {
+            id.hash(eh);
+            hash_f64_bits(v, eh);
+        },
+        &mut h,
+    );
 
     // Farming global buffs (plots, assignments, compost, auto_water, is_watered, is_growing, Farming skill loadout)
     profile.farming.displace_global_buffs.hash(&mut h);

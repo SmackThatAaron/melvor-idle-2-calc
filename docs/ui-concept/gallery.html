@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Melvor Idle 2 Calculator · Design review</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        color: #f5f1e9;
+        background: #121310;
+        margin: 0;
+      }
+      header,
+      footer,
+      nav {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      header,
+      footer {
+        justify-content: space-between;
+        padding: 16px 0;
+      }
+      main {
+        max-width: 1600px;
+        margin: auto;
+        padding: 0 3vw;
+      }
+      a {
+        color: #ffd688;
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      nav {
+        gap: 4px;
+        padding: 0 0 14px;
+      }
+      button {
+        font: inherit;
+        color: #ccc6b9;
+        background: none;
+        cursor: pointer;
+        border: 1px solid transparent;
+        border-radius: 4px;
+        padding: 5px 10px;
+        font-size: 14px;
+      }
+      button:hover {
+        background: #37362e;
+        color: #fff;
+      }
+      button[aria-current="true"] {
+        background: #075b62;
+        border-color: #257e82;
+        color: #fff;
+      }
+      section {
+        overflow: auto;
+        background: #090907;
+        max-height: calc(100vh - 211px);
+        min-height: 170px;
+        border: 1px solid #48453c;
+        border-radius: 5px;
+      }
+      img {
+        display: block;
+        width: 100%;
+        cursor: zoom-in;
+        margin: auto;
+      }
+      section.full img {
+        width: auto;
+        cursor: zoom-out;
+      }
+      p {
+        margin: 0;
+        max-width: 850px;
+        color: #d9d4c9;
+      }
+      footer > div {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      footer button {
+        border-color: #534f43;
+      }
+      output {
+        font-size: 14px;
+        font-variant-numeric: tabular-nums;
+      }
+      :focus-visible {
+        outline: 2px solid #ffd688;
+        outline-offset: 1px;
+      }
+      @media (max-width: 820px) {
+        section {
+          max-height: 80vh;
+          min-height: 0;
+        }
+        nav {
+          gap: 1px;
+        }
+        button {
+          padding: 5px 7px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <strong>Melvor Idle 2 Calculator &nbsp; / &nbsp; Design review</strong
+        ><a href="companion.html">Open interactive demo ↗</a>
+      </header>
+      <nav aria-label="App screenshots and prototype screens"></nav>
+      <section>
+        <img
+          tabindex="0"
+          role="button"
+          title="Click to zoom"
+          src="app-calculator.png"
+          alt="Smithing calculator"
+        />
+      </section>
+      <footer>
+        <p aria-live="polite"></p>
+        <div>
+          <button id="prev">← Previous</button><output></output
+          ><button id="next">Next →</button
+          ><button id="size">Actual size</button>
+        </div>
+      </footer>
+    </main>
+    <script>
+      const screens = [
+        [
+          "app-calculator",
+          "App · Calculator",
+          "React app at 1440 × 900. The sample profile uses a recorded Rust simulation of 100 Steel Swords.",
+        ],
+        [
+          "app-compact",
+          "App · Compact",
+          "The same plan at 1024 × 700, with all seven columns visible.",
+        ],
+        [
+          "app-review",
+          "App · Update",
+          "Simulated release. Review changes and the restart warning before installing.",
+        ],
+        [
+          "app-retry",
+          "App · Retry",
+          "Simulated interruption. The previous version is still installed and the download can be retried.",
+        ],
+        [
+          "native-calculator",
+          "Prototype",
+          "The interactive prototype starts here. Select a screen above or use the arrow keys.",
+        ],
+        [
+          "native-sources",
+          "Sources",
+          "Taking 1,600 coal from the bank leaves 400 to mine. The value of the stock counts against net GP.",
+        ],
+        [
+          "native-comparison",
+          "Comparison",
+          "The banked route is faster. Restore brings back the original plan.",
+        ],
+        [
+          "native-flow",
+          "Flow map",
+          "Follow ore and coal through to the final item. Each ingredient opens its source comparison.",
+        ],
+        [
+          "native-afk",
+          "AFK schedule",
+          "Compare time spent working with time spent waiting for the next check-in.",
+        ],
+        [
+          "native-money",
+          "Money guide",
+          "Sort by net earnings, target XP or total XP. Open any method to see the inputs behind its ranking.",
+        ],
+        [
+          "native-combat",
+          "Combat lab",
+          "The worst hit exceeds the safe limit by 46 HP. Try defensive gear and check food duration separately.",
+        ],
+        [
+          "native-seeds",
+          "Seed finder",
+          "A single stall can yield the selected seeds together. The limiting seed sets the expected run length.",
+        ],
+        [
+          "native-quest",
+          "Quests",
+          "A quest hands the missing quantity directly to the calculator.",
+        ],
+        [
+          "native-update",
+          "App update",
+          "Review release notes before deciding whether to install and restart.",
+        ],
+        [
+          "native-download",
+          "Download",
+          "A known download size allows both bytes and percent. The footer stays visible when the dialog closes.",
+        ],
+        [
+          "native-retry",
+          "Recovery",
+          "A failed download explains what happened and offers a retry with an explicit restart.",
+        ],
+        [
+          "native-success",
+          "After restart",
+          "Confirm the new version and return to the open plan. Release details stay available on demand.",
+        ],
+        [
+          "native-compact",
+          "Compact",
+          "All seven table columns fit in the minimum desktop window of 1024 × 700.",
+        ],
+        [
+          "00-current",
+          "Original",
+          "Original React interface with test fixtures and fallback icons at 1440 × 900. The supply table needed 920 pixels and had 447 visible.",
+        ],
+      ];
+      const q = (s) => document.querySelector(s),
+        stage = q("section"),
+        picture = q("img"),
+        size = q("#size");
+      let current = 0;
+      const tabs = screens.map((screen, i) => {
+        const tab = document.createElement("button");
+        tab.textContent = screen[1];
+        tab.onclick = () => show(i);
+        q("nav").append(tab);
+        return tab;
+      });
+      function show(i) {
+        current = (i + screens.length) % screens.length;
+        const [name, label, caption] = screens[current];
+        picture.src = name + ".png";
+        picture.alt = label + ". Toggle zoom.";
+        q("p").textContent = caption;
+        q("output").textContent = current + 1 + " / " + screens.length;
+        tabs.forEach((t, j) =>
+          t.setAttribute("aria-current", String(j === current)),
+        );
+        stage.scrollTo(0, 0);
+      }
+      function zoom(x = 0.5, y = 0.5) {
+        const full = stage.classList.toggle("full");
+        size.textContent = full ? "Fit window" : "Actual size";
+        stage.scrollTo(
+          stage.scrollWidth * x - stage.clientWidth / 2,
+          stage.scrollHeight * y - stage.clientHeight / 2,
+        );
+      }
+      picture.onclick = (e) => {
+        const r = picture.getBoundingClientRect();
+        zoom((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+      };
+      size.onclick = () => zoom();
+      q("#prev").onclick = () => show(current - 1);
+      q("#next").onclick = () => show(current + 1);
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          show(current + 1);
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          show(current - 1);
+        }
+        if (e.target === picture && ["Enter", " "].includes(e.key)) {
+          e.preventDefault();
+          zoom();
+        }
+      });
+      show(0);
+    </script>
+  </body>
+</html>

@@ -3,6 +3,7 @@ pub mod availability;
 pub mod profile;
 pub mod raw;
 pub mod requirements;
+pub mod statistic_inputs;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -26,7 +27,7 @@ use crate::raw::{
     RawComponentModifier, RawCompostCapability, RawCosts, RawCurrencyQty, RawCurrencyRange,
     RawDisplayName, RawDropPool, RawEquipmentCapability, RawFishingBaitCapability,
     RawFoodCapability, RawGlobalModifier, RawHuntingTrapCapability, RawItemQty, RawItemRange,
-    RawMelvorPackage, RawModifierBundle, RawOpenableCapability, RawToolbeltCapability,
+    RawMelvorPackage, RawModifierBundle, RawOpenableCapability, RawPet, RawToolbeltCapability,
     RawTypedData, RawWeaponCapability, RawWeightedItemDrop, extract_entity_config_ids,
     is_known_component_stat, is_known_global_stat_group, is_known_object_collection,
     parse_json_value,
@@ -503,6 +504,14 @@ pub struct ArtisanRecipe {
     pub display_requirements: Vec<Requirement>,
     #[serde(default)]
     pub goal_categories: Vec<String>,
+}
+
+impl ArtisanRecipe {
+    /// Quest repairs can contain a placeholder with a zero chance. Keep
+    /// the raw entries for simulation, excluding them from product choices.
+    pub fn possible_products(&self) -> impl Iterator<Item = &ChanceItemQty> {
+        self.products.iter().filter(|p| p.chance > 0.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1209,6 +1218,46 @@ pub struct Pet {
     pub bonuses: Option<ModifierBundle>,
 }
 
+/// An unconditional pet unlock roll on a gain of skill XP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PetXpTrigger {
+    pub skill_id: String,
+    pub scale_factor: f64,
+}
+
+impl PetXpTrigger {
+    fn from_raw(pet: &RawPet, namespace: &str, skills: &BTreeMap<String, Skill>) -> Option<Self> {
+        let trigger = pet.trigger.as_ref()?.as_object()?;
+        if pet.goal.is_some()
+            || trigger.get("Type")?.as_str()? != "MelvorBase:ChancePerExperience"
+            || trigger
+                .keys()
+                .any(|key| !matches!(key.as_str(), "Type" | "Data"))
+        {
+            return None;
+        }
+        let data = trigger.get("Data")?.as_object()?;
+        if data.iter().any(|(key, value)| match key.as_str() {
+            "Component" | "ScaleFactor" => false,
+            "Chance" | "Conditions" => !value.is_null(),
+            _ => true,
+        }) {
+            return None;
+        }
+        let component = data.get("Component")?.as_object()?;
+        if component.len() != 2 || component.get("Component")?.as_str()? != "Experience" {
+            return None;
+        }
+        let skill_id = qualify(namespace, component.get("Entity")?.as_str()?);
+        let scale_factor = data.get("ScaleFactor")?.as_f64()?;
+        (skills.contains_key(&skill_id) && scale_factor.is_finite() && scale_factor > 0.0)
+            .then_some(Self {
+                skill_id,
+                scale_factor,
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MasteryGuildCategory {
     pub id: String,
@@ -1597,6 +1646,9 @@ pub struct GameCatalog {
     pub items: BTreeMap<String, Item>,
     pub currencies: BTreeMap<String, Currency>,
     pub skills: BTreeMap<String, Skill>,
+    /// Skill IDs in the game's full sidebar. Simulation iteration stays keyed by ID.
+    #[serde(default)]
+    pub skill_sidebar_order: Vec<String>,
     pub equipment_slots: BTreeMap<String, EquipmentSlot>,
     pub equipment_set_bonuses: BTreeMap<String, EquipmentSetBonus>,
     pub toolbelt_slots: BTreeMap<String, ToolbeltSlot>,
@@ -1684,10 +1736,16 @@ pub struct GameCatalog {
     pub shop_purchases: BTreeMap<String, ShopPurchase>,
     pub quests: BTreeMap<String, Quest>,
     pub pets: BTreeMap<String, Pet>,
+    /// Simple skill XP triggers keyed by qualified live pet ID.
+    #[serde(default)]
+    pub pet_xp_triggers: BTreeMap<String, PetXpTrigger>,
     pub mastery_guild_categories: BTreeMap<String, MasteryGuildCategory>,
     pub mastery_guild_ranks: BTreeMap<String, MasteryGuildRank>,
     pub mastery_guild_bonuses: BTreeMap<String, MasteryGuildBonus>,
     pub mastery_guild_tasks: BTreeMap<String, MasteryGuildTask>,
+    /// Raw TriggerGoal objects keyed by qualified live mastery guild task ID.
+    #[serde(default)]
+    pub mastery_guild_triggers: BTreeMap<String, serde_json::Value>,
 
     // Combat, Slayer, Prayers, Spells, Effects
     pub combat_levels: BTreeMap<String, CombatLevelDef>,
@@ -2002,6 +2060,9 @@ impl GameCatalog {
 
     pub fn effective_thieving_recipe_requirements(&self, r: &ThievingRecipe) -> Vec<Requirement> {
         let mut reqs = Vec::new();
+        if let Some(skill) = self.skills.get("MelvorBase:Thieving") {
+            append_condition_group(&mut reqs, &skill.requirements);
+        }
         append_condition_group(&mut reqs, &r.requirements);
         append_condition_group(&mut reqs, &r.access_requirements);
         append_condition_group(&mut reqs, &r.display_requirements);
@@ -4930,6 +4991,9 @@ pub fn load_catalog_from_str(
         let id = qualify(&ns, &pet.id);
         let p = format!("Pet.{id}");
         record_extra_fields(&pet.extra, &p, &mut warnings);
+        if let Some(trigger) = PetXpTrigger::from_raw(pet, &ns, &catalog.skills) {
+            catalog.pet_xp_triggers.insert(id.clone(), trigger);
+        }
         catalog.pets.insert(
             id.clone(),
             Pet {
@@ -5028,6 +5092,11 @@ pub fn load_catalog_from_str(
     for t in &raw.objects.mastery_guild_task {
         let id = qualify(&ns, &t.id);
         record_extra_fields(&t.extra, &format!("MasteryGuildTask.{id}"), &mut warnings);
+        if let Some(trigger) = &t.trigger_goal {
+            catalog.mastery_guild_triggers.insert(id.clone(), trigger.clone());
+        } else {
+            catalog.mastery_guild_triggers.remove(&id);
+        }
         catalog.mastery_guild_tasks.insert(
             id.clone(),
             MasteryGuildTask {
@@ -5747,6 +5816,7 @@ pub fn load_catalog_from_str(
 
     // Apply strict Tier-1 Availability Gate before indexing acquisition DAG.
     apply_tier1_availability_gate(&mut catalog, &raw.entity_config);
+    catalog.skill_sidebar_order = sidebar_skill_order(&raw, &catalog.skills);
 
     // Record all collected unmodeled schema warnings.
     catalog.unmodeled_schema_warnings = warnings;
@@ -5758,6 +5828,38 @@ pub fn load_catalog_from_str(
 }
 
 // ==================== Internal Normalization Helpers ====================
+
+fn sidebar_skill_order(raw: &RawMelvorPackage, skills: &BTreeMap<String, Skill>) -> Vec<String> {
+    // Layout references navigation IDs, not skill IDs. The full (legacy)
+    // sidebar includes combat skills, whereas SidebarOptions omits them.
+    let nav = raw.objects.legacy_skill_navigation_option.iter()
+        .filter_map(|option| Some((qualify(&raw.namespace, &option.id), option.entity.as_ref()?)))
+        .collect::<HashMap<_, _>>();
+    let layout = raw.entity_config.get(&qualify(&raw.namespace, "Layout"))
+        .and_then(|section| section.get("LegacySidebarOptions"))
+        .and_then(|v| v.as_array());
+    let mut entries: Vec<_> = layout.into_iter().flatten().filter_map(|entry| {
+        let id = nav.get(&qualify(&raw.namespace, entry.get("Id")?.as_str()?))?;
+        let priority = entry.get("Priority").and_then(|p| p.as_i64()).unwrap_or(0);
+        Some((priority, *id))
+    }).collect();
+    // Equal priorities preserve the registered order, including all 25 base skills.
+    entries.sort_by_key(|(priority, _)| *priority);
+    let mut ids = skills.keys().cloned().collect::<Vec<_>>();
+    ids.sort_by_key(|id| {
+        let skill = &skills[id];
+        let group = if skill.is_combat {
+            0
+        } else if skill.category.as_deref() == Some("MelvorBase:Passive") {
+            1
+        } else {
+            2
+        };
+        // New skills missing from Layout follow the registered skills of their group.
+        (group, entries.iter().position(|(_, key)| *key == id).unwrap_or(usize::MAX))
+    });
+    ids
+}
 
 fn qualify(ns: &str, raw_id: &str) -> String {
     if raw_id.contains(':') {

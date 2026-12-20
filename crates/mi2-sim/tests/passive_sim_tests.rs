@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use mi2_data::profile::{
     AfkSchedule, FarmingPlotAssignment, PlayerProfile, RanchingAnimalSlot,
@@ -11,11 +10,8 @@ use mi2_data::{
     FarmingRecipe, GameCatalog, GlobalModifier, GrainMill, GrainMillRecipe, Item, ItemCapabilities,
     ItemQty, ModifierBundle, PackSatisfactionBonus, RanchingAnimal, RanchingAnimalVariant,
     RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand, RanchingTreat, RanchingVariantRef,
-    StatKey, load_catalog,
+    StatKey,
 };
-use mi2_pck::ExtractedBundle;
-use mi2_pck::extract_game_bundle;
-use mi2_pck::steam::detect_melvor_install;
 use mi2_sim::passive::{
     PassiveDemand, PassiveSlotRef, partition_passive_slots, simulate_passive_trial,
 };
@@ -23,7 +19,6 @@ use mi2_sim::stats::{ModifierContext, ModifierSourceKind, aggregate_stats};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
-use tempfile::TempDir;
 
 fn make_item(id: &str, name: &str, sell_gp: i64) -> Item {
     Item {
@@ -2902,20 +2897,9 @@ fn test_minimax_unreserved_plots_and_infinite_row_slack() {
     );
 }
 
-static LIVE_CATALOG: OnceLock<Option<(TempDir, ExtractedBundle, GameCatalog)>> = OnceLock::new();
-
-fn live_catalog() -> Option<&'static GameCatalog> {
-    LIVE_CATALOG
-        .get_or_init(|| {
-            let install = detect_melvor_install(None).ok()?;
-            let dir = TempDir::new().ok()?;
-            let bundle = extract_game_bundle(&install, dir.path()).ok()?;
-            let cat = load_catalog(&bundle).ok()?;
-            Some((dir, bundle, cat))
-        })
-        .as_ref()
-        .map(|(_, _, cat)| cat)
-}
+#[path = "support/real_catalog.rs"]
+mod installed;
+use installed::real_catalog as live_catalog;
 
 #[test]
 fn test_live_catalog_passive_farming_grain_mill_and_ranching_smoke() {
@@ -3733,7 +3717,9 @@ fn test_wave_c1_ranching_animal_fed_unconditional_grazing_and_starving() {
             .with_duration_hours(2.5)
             .with_demand_id("starving");
     demand_starve.assume_infinite_inputs = false;
-    let p_starve = make_p(2, DepletionMode::Deplete);
+    let mut p_starve = make_p(2, DepletionMode::Deplete);
+    // Fund the chicken, leaving zero Grain to exercise the starving feed tick.
+    p_starve.owned_pool.set_currency("MelvorBase:GoldPieces", 500);
     let plan_starve = partition_passive_slots(
         &catalog,
         &p_starve,
@@ -4282,6 +4268,8 @@ fn test_wave_c1_flower_replant_finite_wine_locked_potion_serde_and_regrow_rebuil
 
     // --- M4: Finite Wine automation stock check ---
     let mut prof_m4 = PlayerProfile::default();
+    // All three plantings are affordable. Only the automation Wine runs out.
+    prof_m4.owned_pool.set_currency("MelvorBase:GoldPieces", 30);
     prof_m4
         .shop_purchases
         .insert("MelvorBase:FarmhandI".to_string(), 1);

@@ -1,3 +1,4 @@
+import { goalOutputSummary, goalShortfall, orderGpSummary, preparationXpSummary } from "./goalOutputSummary";
 import {
   Activity,
   AlertTriangle,
@@ -24,6 +25,7 @@ export interface KpiStripProps {
   report: ChainSimulationReport | null;
   denominator: RateDenominator;
   isStage1Preview: boolean;
+  stale?: boolean;
   onOpenHistogram: () => void;
   onOpenStatInspector: () => void;
 }
@@ -72,6 +74,7 @@ export function KpiStrip({
   report,
   denominator,
   isStage1Preview,
+  stale = false,
   onOpenHistogram,
   onOpenStatInspector,
 }: KpiStripProps) {
@@ -80,6 +83,8 @@ export function KpiStrip({
   }
 
   const effectiveDenominator = report.denominator ?? denominator;
+  const shortfall = goalShortfall(report);
+  const objectiveSummary = stale ? null : preparationXpSummary(report) ?? orderGpSummary(report);
   const deathProbability = Number.isFinite(report.death_probability)
     ? report.death_probability
     : 0;
@@ -105,6 +110,8 @@ export function KpiStrip({
 
   return (
     <section aria-label="Headline simulation KPIs" className="space-y-2.5">
+      {shortfall && <p className="text-sm text-amber-300">{shortfall}</p>}
+      {objectiveSummary && <p className="text-sm text-[var(--mi2-text-muted)]">{objectiveSummary}</p>}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
         {/* Card 1: True Net GP/hr */}
         <div className="mi2-card p-3.5">
@@ -118,9 +125,9 @@ export function KpiStrip({
             </span>
           </div>
           <div className="mi2-mono mt-1.5 text-xl font-bold tracking-tight text-[var(--mi2-gold)]">
-            {formatRate(report.true_net_gp_per_hr, "GP")}
+            {report.blocked_reason ? "Unavailable" : formatRate(report.true_net_gp_per_hr, "GP")}
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
+          {!report.blocked_reason && <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
             <span>Step-only: {formatRate(report.step_only_gp_per_hr, "GP")}</span>
             <span
               className={`font-medium ${marginToneClass}`}
@@ -128,7 +135,7 @@ export function KpiStrip({
             >
               Margin: {formatSignedDelta(report.opportunity_cost_margin_per_hr, "GP/hr")}
             </span>
-          </div>
+          </div>}
         </div>
 
         {/* Card 2: Effective Target XP/hr + Total Multi-Skill XP/hr */}
@@ -143,14 +150,14 @@ export function KpiStrip({
             </span>
           </div>
           <div className="mi2-mono mt-1.5 text-xl font-bold tracking-tight text-[var(--mi2-emerald)]">
-            {formatRate(report.effective_target_xp_per_hr, "XP")}
+            {report.blocked_reason ? "Unavailable" : formatRate(report.effective_target_xp_per_hr, "XP")}
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
+          {!report.blocked_reason && <div className="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
             <span className="text-[var(--mi2-sky)]">
               Total: {formatRate(report.total_combined_xp_per_hr, "XP")}
             </span>
             <span>Step-only: {formatRate(report.step_only_xp_per_hr, "XP")}</span>
-          </div>
+          </div>}
         </div>
 
         {/* Card 3: Active & Passive Wall-Clock Time */}
@@ -161,7 +168,7 @@ export function KpiStrip({
               Active &amp; Passive Time
             </span>
             <span className="rounded bg-[var(--mi2-sky)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[#9ec5fc] tabular-nums">
-              Out: {formatCompact(report.output_quantity)}
+              {goalOutputSummary(report) ?? `Out: ${formatCompact(report.output_quantity)}`}
             </span>
           </div>
           <div className="mi2-mono mt-1.5 flex items-baseline gap-2.5">
@@ -187,6 +194,9 @@ export function KpiStrip({
               Passive wall: {formatHours(report.passive_wall_hours)}
             </span>
             <span>Denom: {formatHours(report.denominator_hours)}</span>
+            {report.wall_clock_hours != null && report.wall_clock_hours > report.active_hours + 1e-9 && (
+              <span>{formatHours(report.wall_clock_hours)} elapsed including waits</span>
+            )}
           </div>
         </div>
 
@@ -195,7 +205,7 @@ export function KpiStrip({
           <div className="flex items-center justify-between text-[11px] font-medium text-[var(--mi2-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
               <BarChart3 className="h-3.5 w-3.5 text-[#a78bfa]" aria-hidden="true" />
-              P10–P90 Band
+              {shortfall ? "P10–P90 per attempt" : "P10–P90 Band"}
             </span>
             <span
               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
@@ -213,10 +223,10 @@ export function KpiStrip({
             {formatHours(report.time_hours_dist.p10)} – {formatHours(report.time_hours_dist.p90)}
           </div>
           <div className="mt-2 flex items-center justify-between gap-1 text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
-            <span>
+            {!report.blocked_reason && <span>
               GP: {formatCompact(report.net_gp_per_hr_dist.p10)}–
               {formatCompact(report.net_gp_per_hr_dist.p90)}/hr
-            </span>
+            </span>}
             <div className="flex items-center gap-2">
               <button
                 type="button"

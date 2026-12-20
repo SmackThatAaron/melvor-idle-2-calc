@@ -7,14 +7,11 @@ use mi2_data::requirements::{
     Requirement, RequirementKind, RequirementStatus, append_condition_group, evaluate_requirements,
 };
 use mi2_data::{GameCatalog, SchemaWarningKind, load_catalog, load_catalog_from_str};
-use mi2_pck::ExtractedBundle;
 use mi2_pck::extract_game_bundle;
 use mi2_pck::steam::detect_melvor_install;
 use tempfile::TempDir;
 
 struct SharedRealBundle {
-    _tempdir: TempDir,
-    _bundle: ExtractedBundle,
     catalog: GameCatalog,
 }
 
@@ -29,13 +26,36 @@ fn real_catalog() -> Option<&'static SharedRealBundle> {
                 .expect("failed to extract real Melvor Idle 2 bundle");
             let catalog =
                 load_catalog(&bundle).expect("failed to load GameCatalog from real bundle");
-            Some(SharedRealBundle {
-                _tempdir: tempdir,
-                _bundle: bundle,
-                catalog,
-            })
+            // Only retain parsed data. Static OnceLocks never drop a TempDir.
+            Some(SharedRealBundle { catalog })
         })
         .as_ref()
+}
+
+#[test]
+fn sidebar_resolves_navigation_ids_and_preserves_equal_priorities() {
+    let fixture = r#"{
+        "Namespace": "MelvorBase",
+        "Objects": {
+            "LegacySkillNavigationOption": [
+                {"Id":"Cut", "Entity":"MelvorBase:Woodcutting", "DisplayName":"Woodcutting"},
+                {"Id":"Bow", "Entity":"MelvorBase:Fletching", "DisplayName":"Fletching"},
+                {"Id":"Fire", "Entity":"MelvorBase:Firemaking", "DisplayName":"Firemaking"},
+                {"Id":"Grow", "Entity":"MelvorBase:Farming", "DisplayName":"Farming", "Category":"MelvorBase:Passive"},
+                {"Id":"Fight", "Entity":"MelvorBase:Attack", "DisplayName":"Attack", "Category":"MelvorBase:Combat"}
+            ]
+        },
+        "EntityConfig": {"MelvorBase:Layout":{"LegacySidebarOptions":[
+            {"Id":"MelvorBase:Fight"}, {"Id":"MelvorBase:Grow"},
+            {"Id":"MelvorBase:Fire", "Priority":5}, {"Id":"MelvorBase:Cut"},
+            {"Id":"MelvorBase:Missing"}, {"Id":"MelvorBase:Bow"}, {"Id":"MelvorBase:Cut"}
+        ]}}
+    }"#;
+    let c = load_catalog_from_str(fixture, "", HashMap::new()).unwrap();
+    assert_eq!(c.skill_sidebar_order, [
+        "MelvorBase:Attack", "MelvorBase:Farming", "MelvorBase:Woodcutting",
+        "MelvorBase:Fletching", "MelvorBase:Firemaking",
+    ]);
 }
 
 #[test]
@@ -2454,4 +2474,48 @@ fn test_wave_a_synthetic_or_impossible_level_astro_table_heists_and_9_condition_
         evaluate_requirements(&parsed, &satisfied, &catalog).is_unlocked(),
         "all 9 ConditionGoals should pass on satisfied profile (including computed ValueStatistic total)"
     );
+}
+
+#[test]
+fn normalized_requirement_visitor_includes_every_condition_on_disk() {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    let Some(live) = real_catalog() else { return };
+    // Check the typed visitor against an independent walk. Exclude the
+    // acquisition index, which duplicates effective requirements.
+    fn walk(value: &Value, counts: &mut BTreeMap<String, usize>) {
+        match value {
+            Value::Array(a) => {
+                for v in a {
+                    walk(v, counts);
+                }
+            }
+            Value::Object(m) if m.contains_key("is_or") && m.contains_key("kind") => {
+                *counts.entry(value.to_string()).or_default() += 1;
+            }
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if k != "acquisition_index" {
+                        walk(v, counts);
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut collected = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    live.catalog.visit_requirements(|group| {
+        for req in group {
+            *collected
+                .entry(serde_json::to_value(req).unwrap().to_string())
+                .or_default() += 1;
+        }
+    });
+    walk(&serde_json::to_value(&live.catalog).unwrap(), &mut expected);
+    assert!(!expected.is_empty());
+    for (key, n) in &expected {
+        assert_eq!(collected.get(key), Some(n), "Missing condition {key}");
+    }
+    assert_eq!(collected.len(), expected.len());
 }

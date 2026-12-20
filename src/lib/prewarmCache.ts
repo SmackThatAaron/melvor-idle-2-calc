@@ -1,24 +1,27 @@
+import { rememberedRoutes, type PlannerRequest } from "./planner";
 import {
   onPrewarmProgress,
+  planRoute,
   prewarmMasteryRush,
   prewarmQuestProgression,
   prewarmSkillRankings,
   prewarmUpgradeRoi,
 } from "./ipc";
 import {
-  buildMasteryRushCacheKey,
-  buildQuestProgressionCacheKey,
-  buildRankingsCacheKey,
   buildRoiCacheKey,
+  createPrewarmKeyPlan,
   getCachedMasteryRush,
   getCachedQuestProgression,
   getCachedRankings,
   getCachedUpgradeRoi,
+  lookupPlanner,
   setCachedMasteryRush,
   setCachedQuestProgression,
   setCachedRankings,
   setCachedUpgradeRoi,
+  storePlanner,
 } from "./simCache";
+import { beginBackgroundSim, hasActiveForegroundSim } from "./simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -28,6 +31,7 @@ import type {
   RankingRequest,
   SkillRankingRow,
   UpgradeRoiRequest,
+  WorkspaceTab,
 } from "./types";
 
 export interface PrewarmStatus {
@@ -145,22 +149,62 @@ function pickTopRow(rows: SkillRankingRow[]): SkillRankingRow | null {
   return best;
 }
 
+export interface PrewarmPriorityContext {
+  activeTab?: WorkspaceTab;
+  activeSkillId?: string | null;
+}
+
 /**
  * Sequentially prewarms the persistent simulation cache on the isolated `prewarm` backend channel
  * across all available CPU cores, streaming live per-candidate progress, overall completion %, and
  * wall-clock ETA. Already-cached steps are skipped in 0ms unless `forceRefresh` is true.
+ *
+ * Step order adapts dynamically to `priority` (the user's active tab/skill) and yields cleanly
+ * whenever a foreground view acquires simulation priority so only ONE simulation runs at a time.
  */
 export async function prewarmProfileCache(opts: {
   profile: PlayerProfile;
   catalog: CatalogIndexDto;
   previewLocked: boolean;
   forceRefresh?: boolean;
+  priority?: PrewarmPriorityContext;
   isCancelled: () => boolean;
+  /** Allow a completed result for the same inputs to survive foreground preemption. */
+  canKeepResult?: () => boolean;
   onStatus: (status: PrewarmStatus | null) => void;
 }): Promise<{ populated: number; skippedCached: number }> {
-  const { profile, catalog, previewLocked, forceRefresh = false, isCancelled, onStatus } = opts;
+  const {
+    profile,
+    catalog,
+    previewLocked,
+    forceRefresh = false,
+    priority,
+    isCancelled,
+    onStatus,
+  } = opts;
 
-  const builtRankingSpecs = RANKING_PREWARM_SPECS.map((spec) => {
+  const isAborted = () => isCancelled() || hasActiveForegroundSim();
+  const canPublish = () => !isCancelled() || opts.canKeepResult?.() === true;
+
+  const orderedRankingSpecs =
+    priority?.activeTab === "rankings"
+      ? [
+          RANKING_PREWARM_SPECS[2], // Money Guide (Use Bank) FIRST when on Money Guide tab
+          RANKING_PREWARM_SPECS[3], // Money Guide (No Bank)
+          RANKING_PREWARM_SPECS[0], // Combat Leveling (XP/hr)
+          RANKING_PREWARM_SPECS[1], // Combat Money (GP/hr)
+        ]
+      : RANKING_PREWARM_SPECS;
+
+  // Scoped strictly to this synchronous planning phase (never reused across awaits).
+  const keyPlan = createPrewarmKeyPlan(profile, catalog);
+
+  const builtRankingSpecs = orderedRankingSpecs.map((spec) => {
+    // Match RankingsView's exact `include_craft_ups` rule: single-skill XP/hr rankings disable
+    // cross-skill craft-up chains so the prewarmed key hits 100% cleanly on tab open!
+    const includeCraftUps = !(
+      spec.skill_id !== null && spec.objective === "EffectiveTargetXpPerHr"
+    );
     const req: RankingRequest = {
       profile,
       skill_id: spec.skill_id,
@@ -169,13 +213,29 @@ export async function prewarmProfileCache(opts: {
       preview_locked: previewLocked,
       use_bank_stock: spec.use_bank_stock,
       optimize_owned_gear: true,
-      include_craft_ups: true,
+      include_craft_ups: includeCraftUps,
     };
-    const cacheKey = buildRankingsCacheKey(req, catalog);
+    const cacheKey = keyPlan.buildRankingsCacheKey(req);
     return { spec, req, cacheKey };
   });
 
-  const builtMasterySpecs = collectMasteryPrewarmSkills(catalog).map((skill) => {
+  const bankSpec = builtRankingSpecs.find(
+    (s) => s.spec.skill_id === null && s.spec.use_bank_stock,
+  )!;
+  const noBankSpec = builtRankingSpecs.find(
+    (s) => s.spec.skill_id === null && !s.spec.use_bank_stock,
+  )!;
+
+  const rawMasterySkills = collectMasteryPrewarmSkills(catalog);
+  const prioritizedSkillId = priority?.activeSkillId ?? null;
+  const orderedMasterySkills = prioritizedSkillId
+    ? [
+        ...rawMasterySkills.filter((s) => s.id === prioritizedSkillId),
+        ...rawMasterySkills.filter((s) => s.id !== prioritizedSkillId),
+      ]
+    : rawMasterySkills;
+
+  const builtMasterySpecs = orderedMasterySkills.map((skill) => {
     const req: MasteryRushRequest = {
       profile,
       skill_id: skill.id,
@@ -183,39 +243,76 @@ export async function prewarmProfileCache(opts: {
       use_bank_stock: true,
       include_locked: true,
     };
-    const cacheKey = buildMasteryRushCacheKey(req, catalog);
+    const cacheKey = keyPlan.buildMasteryRushCacheKey(req);
     return { skill, req, cacheKey };
   });
 
-  // Check if all ranking buckets + their top ROI entries + all Mastery Rush skills are already cached -> exit silently in 0ms
-  if (!forceRefresh) {
+  const hasQuestStep = (catalog.quests?.length ?? 0) > 0;
+  const questCacheKey = hasQuestStep
+    ? keyPlan.buildQuestProgressionCacheKey(true, 0.85)
+    : null;
+
+  // Refresh the active player's recent goals before catalog-wide work. A quick
+  // checkpoint stays independently usable if another view interrupts refinement.
+  const routes = new Map<string, PlannerRequest>();
+  for (const settings of rememberedRoutes(profile.id)) {
+    // All-skills history restores the controls only, even on a forced refresh.
+    if ("Next" in settings.goal) continue;
+    for (const deep of [false, true]) {
+      const req = { ...settings, profile, deep };
+      const key = keyPlan.buildPlannerCacheKey(req);
+      if (forceRefresh || lookupPlanner(key, profile)?.stale !== false) {
+        routes.set(key, req);
+      }
+    }
+  }
+
+  // Check if all ranking buckets + top ROI entries + all Mastery Rush skills + Quest plan are already cached -> exit silently in 0ms
+  if (!forceRefresh && routes.size === 0) {
     const allRankingsCached = builtRankingSpecs.every((s) => getCachedRankings(s.cacheKey) !== null);
     const allMasteryCached = builtMasterySpecs.every(
       (m) => getCachedMasteryRush(m.cacheKey) !== null,
     );
-    if (allRankingsCached && allMasteryCached) {
-      const bankRows = getCachedRankings(builtRankingSpecs[2].cacheKey)?.value ?? [];
+    const questCached = !questCacheKey || getCachedQuestProgression(questCacheKey) !== null;
+    if (allRankingsCached && allMasteryCached && questCached) {
+      const bankRows = getCachedRankings(bankSpec.cacheKey)?.value ?? [];
+      const noBankRows = getCachedRankings(noBankSpec.cacheKey)?.value ?? [];
       const topBank = pickTopRow(bankRows);
+      const topNoBank = pickTopRow(noBankRows);
       const bankRoiCached =
         !topBank ||
         getCachedUpgradeRoi(
-          buildRoiCacheKey(
-            {
-              profile,
-              target: topBank.target,
-              objective: "TrueNetGpPerHr",
-              use_bank_stock: true,
-              include_unaffordable: true,
-              max_results: 12,
-            },
-            catalog,
-          ),
+          keyPlan.buildRoiCacheKey({
+            profile,
+            target: topBank.target,
+            objective: "TrueNetGpPerHr",
+            use_bank_stock: true,
+            include_unaffordable: true,
+            max_results: 12,
+          }),
         ) !== null;
-      if (bankRoiCached) {
+      const noBankRoiCached =
+        !topNoBank ||
+        getCachedUpgradeRoi(
+          keyPlan.buildRoiCacheKey({
+            profile,
+            target: topNoBank.target,
+            objective: "TrueNetGpPerHr",
+            use_bank_stock: false,
+            include_unaffordable: true,
+            max_results: 12,
+          }),
+        ) !== null;
+      if (bankRoiCached && noBankRoiCached) {
         onStatus(null);
         return {
           populated: 0,
-          skippedCached: builtRankingSpecs.length + 1 + builtMasterySpecs.length,
+          skippedCached:
+            builtRankingSpecs.length +
+            Number(Boolean(topBank)) +
+            Number(Boolean(topNoBank)) +
+            builtMasterySpecs.length +
+            (hasQuestStep ? 1 : 0),
         };
       }
     }
@@ -225,7 +322,7 @@ export async function prewarmProfileCache(opts: {
   const masteryUncachedCount = forceRefresh
     ? builtMasterySpecs.length
     : builtMasterySpecs.filter((m) => getCachedMasteryRush(m.cacheKey) === null).length;
-  const totalSteps = builtRankingSpecs.length + 1 + (hasMasteryStep ? 1 : 0);
+  const totalSteps = builtRankingSpecs.length + 1 + (hasMasteryStep ? 1 : 0) + routes.size;
   const uncachedWeightTotal =
     builtRankingSpecs.reduce((acc, s) => {
       const cached = !forceRefresh && getCachedRankings(s.cacheKey) !== null;
@@ -233,7 +330,7 @@ export async function prewarmProfileCache(opts: {
     }, 0) +
     ROI_STEP_WEIGHT +
     (masteryUncachedCount > 0 ? MASTERY_STEP_WEIGHT : 0);
-  const totalWeight = Math.max(0.01, uncachedWeightTotal);
+  const totalWeight = Math.max(0.01, uncachedWeightTotal + routes.size * MASTERY_STEP_WEIGHT);
 
   let completedSteps = 0;
   let completedWeight = 0;
@@ -280,9 +377,63 @@ export async function prewarmProfileCache(opts: {
     // Non-Tauri browser preview without event API
   }
 
+  const runQuestStep = async () => {
+    if (isAborted() || !questCacheKey) return;
+    if (forceRefresh || getCachedQuestProgression(questCacheKey) === null) {
+      const releaseBackground = beginBackgroundSim(questCacheKey);
+      try {
+        const qRep = await prewarmQuestProgression({
+          profile,
+          use_bank_stock: true,
+          min_thieving_success_chance: 0.85,
+        });
+        if (canPublish() && qRep && Array.isArray(qRep.quests)) {
+          setCachedQuestProgression(questCacheKey, profile.id, qRep);
+          populated += 1;
+        }
+      } catch {
+        // Non-fatal prewarm error
+      } finally {
+        releaseBackground();
+      }
+    } else {
+      skippedCached += 1;
+    }
+  };
+
+  let questStepDone = false;
+
   try {
+    for (const [key, req] of routes) {
+      if (isAborted()) return { populated, skippedCached };
+      activeLabel = req.deep
+        ? "Route Planner · refining"
+        : "Route Planner · first estimate";
+      activeStepWeight = MASTERY_STEP_WEIGHT;
+      emitProgress(0, 0, Object.keys(req.goal)[0]);
+      const releaseBackground = beginBackgroundSim(key);
+      try {
+        const report = await planRoute(req, true);
+        if (!canPublish()) return { populated, skippedCached };
+        if (report && Array.isArray(report.rejected)) {
+          storePlanner(key, profile, report);
+          populated++;
+        }
+      } catch {
+        /* Continue warming other views if a goal was removed by a patch. */
+      } finally {
+        releaseBackground();
+      }
+      completedSteps++;
+      completedWeight += activeStepWeight;
+    }
+    if (priority?.activeTab === "quests" && questCacheKey) {
+      await runQuestStep();
+      questStepDone = true;
+    }
+
     for (const item of builtRankingSpecs) {
-      if (isCancelled()) {
+      if (isAborted()) {
         onStatus(null);
         return { populated, skippedCached };
       }
@@ -302,10 +453,11 @@ export async function prewarmProfileCache(opts: {
       activeLabel = item.spec.label;
       activeStepWeight = item.spec.weight;
       emitProgress(0, 0, "Starting…");
+      const releaseBackground = beginBackgroundSim(item.cacheKey);
 
       try {
         const rows = await prewarmSkillRankings(item.req);
-        if (isCancelled()) {
+        if (!canPublish()) {
           onStatus(null);
           return { populated, skippedCached };
         }
@@ -325,19 +477,18 @@ export async function prewarmProfileCache(opts: {
       } catch {
         onStatus(null);
         return { populated, skippedCached };
+      } finally {
+        releaseBackground();
       }
     }
 
     // Step 5: Prewarm Upgrades ROI for the top Use-Bank and No-Bank methods
-    if (!isCancelled()) {
+    if (!isAborted()) {
       const roiTargets: Array<{ target: ChainTarget; useBank: boolean }> = [];
       if (topBankTarget) {
         roiTargets.push({ target: topBankTarget, useBank: true });
       }
-      if (
-        topNoBankTarget &&
-        JSON.stringify(topNoBankTarget) !== JSON.stringify(topBankTarget)
-      ) {
+      if (topNoBankTarget) {
         roiTargets.push({ target: topNoBankTarget, useBank: false });
       }
 
@@ -345,7 +496,7 @@ export async function prewarmProfileCache(opts: {
         activeLabel = "Upgrades ROI";
         activeStepWeight = ROI_STEP_WEIGHT;
         for (let idx = 0; idx < roiTargets.length; idx += 1) {
-          if (isCancelled()) break;
+          if (isAborted()) break;
           const rt = roiTargets[idx];
           emitProgress(
             idx,
@@ -365,15 +516,18 @@ export async function prewarmProfileCache(opts: {
             skippedCached += 1;
             continue;
           }
+          const releaseBackground = beginBackgroundSim(roiKey);
           try {
             const report = await prewarmUpgradeRoi(roiReq);
-            if (isCancelled()) break;
+            if (!canPublish()) break;
             if (report && Array.isArray(report.entries)) {
               setCachedUpgradeRoi(roiKey, profile.id, report);
               populated += 1;
             }
           } catch {
             break;
+          } finally {
+            releaseBackground();
           }
         }
         completedSteps += 1;
@@ -385,7 +539,7 @@ export async function prewarmProfileCache(opts: {
     }
 
     // Step 6: Prewarm Next Mastery Unlock Rush plans across every skill
-    if (!isCancelled() && hasMasteryStep) {
+    if (!isAborted() && hasMasteryStep) {
       if (masteryUncachedCount === 0) {
         skippedCached += builtMasterySpecs.length;
         completedSteps += 1;
@@ -393,22 +547,25 @@ export async function prewarmProfileCache(opts: {
         activeLabel = "Mastery Rush (All Skills)";
         activeStepWeight = MASTERY_STEP_WEIGHT;
         for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
-          if (isCancelled()) break;
+          if (isAborted()) break;
           const m = builtMasterySpecs[idx];
           if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
             skippedCached += 1;
             continue;
           }
           emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
+          const releaseBackground = beginBackgroundSim(m.cacheKey);
           try {
             const report = await prewarmMasteryRush(m.req);
-            if (isCancelled()) break;
+            if (!canPublish()) break;
             if (report && typeof report.skill_id === "string") {
               setCachedMasteryRush(m.cacheKey, profile.id, report);
               populated += 1;
             }
           } catch {
             // Keep prewarming remaining skills even if one skill fails
+          } finally {
+            releaseBackground();
           }
         }
         completedSteps += 1;
@@ -417,25 +574,8 @@ export async function prewarmProfileCache(opts: {
     }
 
     // Step 7: Prewarm Quest Progression Planner (fast ~30ms pass)
-    if (!isCancelled()) {
-      const questCacheKey = buildQuestProgressionCacheKey(profile, catalog, true, 0.85);
-      if (forceRefresh || getCachedQuestProgression(questCacheKey) === null) {
-        try {
-          const qRep = await prewarmQuestProgression({
-            profile,
-            use_bank_stock: true,
-            min_thieving_success_chance: 0.85,
-          });
-          if (!isCancelled() && qRep && Array.isArray(qRep.quests)) {
-            setCachedQuestProgression(questCacheKey, profile.id, qRep);
-            populated += 1;
-          }
-        } catch {
-          // Non-fatal prewarm error
-        }
-      } else {
-        skippedCached += 1;
-      }
+    if (!questStepDone) {
+      await runQuestStep();
     }
   } finally {
     unlisten?.();

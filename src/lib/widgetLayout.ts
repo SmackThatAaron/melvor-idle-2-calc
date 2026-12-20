@@ -1,13 +1,5 @@
 export type CalcWidgetId =
-  | "methods"
-  | "mastery"
-  | "chain"
-  | "roi"
-  | "afk"
-  | "gear"
-  | "dag"
-  | "histogram"
-  | "baseline";
+  "methods" | "mastery" | "chain" | "roi" | "afk" | "gear" | "dag" | "histogram" | "baseline";
 
 export type WidgetSpan = 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 
@@ -23,7 +15,7 @@ export interface WidgetSlotConfig {
   heightPx?: number;
 }
 
-export type WidgetPresetId = "osrsSplit" | "tableOnly" | "afkFocus" | "studio" | "custom";
+export type WidgetPresetId = "companion" | "osrsSplit" | "tableOnly" | "afkFocus" | "studio" | "custom";
 
 export interface WidgetMeta {
   id: CalcWidgetId;
@@ -43,7 +35,8 @@ export const ALL_CALC_WIDGETS: WidgetMeta[] = [
     id: "mastery",
     label: "Next Mastery Tier",
     defaultSpan: 6,
-    description: "Fastest unlocked Mastery Guild tasks to reach the next Mastery tier for the active skill",
+    description:
+      "Fastest unlocked Mastery Guild tasks to reach the next Mastery tier for the active skill",
   },
   {
     id: "chain",
@@ -90,6 +83,7 @@ export const ALL_CALC_WIDGETS: WidgetMeta[] = [
 ];
 
 export const WIDGET_PRESETS: Record<Exclude<WidgetPresetId, "custom">, WidgetSlotConfig[]> = {
+  companion: [{ id: "chain", span: 12 }],
   osrsSplit: [
     { id: "methods", span: 7 },
     { id: "chain", span: 5 },
@@ -113,7 +107,9 @@ export interface PersistedWidgetLayout {
   widgets: WidgetSlotConfig[];
 }
 
-const STORAGE_KEY = "mi2.calc.widgetLayout.v1";
+const LEGACY_KEY = "mi2.calc.widgetLayout.v1";
+const STORAGE_KEY = "mi2.calc.widgetLayout.v2";
+const CUSTOM_KEY = "mi2.calc.customWidgetLayout.v1";
 
 const VALID_IDS = new Set<CalcWidgetId>(ALL_CALC_WIDGETS.map((w) => w.id));
 const VALID_SPANS = new Set<WidgetSpan>([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
@@ -128,17 +124,43 @@ export function clampWidgetHeight(value: number): number {
   return Math.min(WIDGET_HEIGHT_MAX, Math.max(WIDGET_HEIGHT_MIN, rounded));
 }
 
-export function loadWidgetLayout(): PersistedWidgetLayout {
-  const fallback: PersistedWidgetLayout = {
-    preset: "osrsSplit",
-    widgets: WIDGET_PRESETS.osrsSplit.map((w) => ({ ...w })),
+export function loadWidgetLayout(
+  defaultPreset: "osrsSplit" | "companion" = "osrsSplit",
+): PersistedWidgetLayout {
+  const current = readStoredLayout(STORAGE_KEY);
+  if (current) return current;
+
+  // Older installs saved the original default grid even when the player hadn't
+  // customized it. Only that exact layout follows the new app default. Choices
+  // made after upgrading (including a switch back to Table + Chain) use v2.
+  const legacy = readStoredLayout(LEGACY_KEY);
+  const original = WIDGET_PRESETS.osrsSplit;
+  const wasDefault =
+    legacy?.preset === "osrsSplit" &&
+    legacy.widgets.length === original.length &&
+    legacy.widgets.every(
+      (slot, i) =>
+        slot.id === original[i].id && slot.span === original[i].span && slot.heightPx === undefined,
+    );
+  if (legacy && !wasDefault) return legacy;
+  return {
+    preset: defaultPreset,
+    widgets: WIDGET_PRESETS[defaultPreset].map((w) => ({ ...w })),
   };
-  if (typeof window === "undefined") return fallback;
+}
+
+export function loadCustomWidgetLayout(): PersistedWidgetLayout | null {
+  const saved = readStoredLayout(CUSTOM_KEY);
+  return saved?.preset === "custom" ? saved : null;
+}
+
+function readStoredLayout(key: string): PersistedWidgetLayout | null {
+  if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedWidgetLayout>;
-    if (!Array.isArray(parsed.widgets) || parsed.widgets.length === 0) return fallback;
+    if (!Array.isArray(parsed.widgets) || parsed.widgets.length === 0) return null;
     const seen = new Set<CalcWidgetId>();
     const clean: WidgetSlotConfig[] = [];
     for (const entry of parsed.widgets) {
@@ -161,21 +183,26 @@ export function loadWidgetLayout(): PersistedWidgetLayout {
         });
       }
     }
-    if (clean.length === 0) return fallback;
+    if (clean.length === 0) return null;
     const preset: WidgetPresetId =
-      parsed.preset &&
-      (parsed.preset === "custom" || parsed.preset in WIDGET_PRESETS)
+      parsed.preset && (parsed.preset === "custom" || Object.hasOwn(WIDGET_PRESETS, parsed.preset))
         ? parsed.preset
         : "custom";
     return { preset, widgets: clean };
   } catch {
-    return fallback;
+    return null;
   }
 }
 
 export function saveWidgetLayout(layout: PersistedWidgetLayout): void {
   if (typeof window === "undefined") return;
   try {
+    // Preserve an existing customized layout when a player tries a preset for the first time.
+    if (layout.preset !== "custom") {
+      const previous = readStoredLayout(STORAGE_KEY) ?? readStoredLayout(LEGACY_KEY);
+      if (previous?.preset === "custom")
+        window.localStorage.setItem(CUSTOM_KEY, JSON.stringify(previous));
+    }
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(layout));
   } catch {
     // Ignore storage quota / private-mode write errors

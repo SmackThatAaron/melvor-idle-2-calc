@@ -1,12 +1,9 @@
+import { version as bundledVersion } from "../../package.json";
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 
-import {
-  fetchRemoteChangelog,
-  getReleaseNotesSince,
-  type ReleaseNoteEntry,
-} from "./changelog";
+import { fetchRemoteChangelog, getReleaseNotesSince, type ReleaseNoteEntry } from "./changelog";
 import { isTauriRuntime } from "./ipc";
 
 export const OTA_UPDATE_SERVER_LABEL = "melvor.ardynt.net";
@@ -32,16 +29,23 @@ export type AppUpdateState =
       totalBytes: number | null;
     }
   | { status: "installing"; currentVersion: string; version: string }
-  | { status: "error"; currentVersion: string; message: string };
+  | { status: "restarting"; currentVersion: string; version: string }
+  | {
+      status: "error";
+      phase: "check" | "save" | "download" | "install" | "restart";
+      currentVersion: string;
+      version?: string;
+      message: string;
+    };
 
 let pendingUpdateHandle: Update | null = null;
 
 export async function getInstalledAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) return "0.1.0";
+  if (!isTauriRuntime()) return bundledVersion;
   try {
     return await getVersion();
   } catch {
-    return "0.1.0";
+    return bundledVersion;
   }
 }
 
@@ -49,9 +53,10 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
   const currentVersion = await getInstalledAppVersion();
   if (!isTauriRuntime()) {
     return {
-      status: "up-to-date",
+      status: "error",
+      phase: "check",
       currentVersion,
-      checkedAtMs: Date.now(),
+      message: "Check for updates in the desktop app.",
     };
   }
 
@@ -89,6 +94,7 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
     const raw = err instanceof Error ? err.message : String(err);
     return {
       status: "error",
+      phase: "check",
       currentVersion,
       message: raw,
     };
@@ -96,31 +102,31 @@ export async function checkForOtaUpdate(): Promise<AppUpdateState> {
 }
 
 export async function downloadAndInstallOtaUpdate(
+  reviewedVersion: string,
   onProgress: (state: AppUpdateState) => void,
 ): Promise<AppUpdateState> {
   const currentVersion = await getInstalledAppVersion();
   if (!isTauriRuntime()) {
     return {
       status: "error",
+      phase: "check",
       currentVersion,
       message: "OTA updates are only available in the desktop app.",
     };
   }
 
+  // Only install the handle whose version was reviewed. A new check needs a fresh review.
+  const update = pendingUpdateHandle;
+  if (!update || update.version !== reviewedVersion) {
+    return {
+      status: "error",
+      phase: "check",
+      currentVersion,
+      message: "Check for updates again to review the latest version.",
+    };
+  }
+  let phase: "download" | "install" | "restart" = "download";
   try {
-    let update = pendingUpdateHandle;
-    if (!update) {
-      update = await check({ timeout: 10_000 });
-      pendingUpdateHandle = update;
-    }
-    if (!update) {
-      return {
-        status: "up-to-date",
-        currentVersion,
-        checkedAtMs: Date.now(),
-      };
-    }
-
     const targetVersion = update.version;
     let totalBytes: number | null = null;
     let downloadedBytes = 0;
@@ -161,6 +167,7 @@ export async function downloadAndInstallOtaUpdate(
           totalBytes,
         });
       } else if (event.event === "Finished") {
+        phase = "install";
         onProgress({
           status: "installing",
           currentVersion,
@@ -170,14 +177,15 @@ export async function downloadAndInstallOtaUpdate(
     });
 
     pendingUpdateHandle = null;
+    phase = "restart";
     onProgress({
-      status: "installing",
+      status: "restarting",
       currentVersion,
       version: targetVersion,
     });
     await relaunch();
     return {
-      status: "installing",
+      status: "restarting",
       currentVersion,
       version: targetVersion,
     };
@@ -189,6 +197,8 @@ export async function downloadAndInstallOtaUpdate(
         : raw;
     return {
       status: "error",
+      phase,
+      version: reviewedVersion,
       currentVersion,
       message: friendly,
     };

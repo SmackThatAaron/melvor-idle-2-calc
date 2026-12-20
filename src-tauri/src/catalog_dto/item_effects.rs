@@ -1,0 +1,406 @@
+//! Compact display lines keep the raw attack and modifier trees out of the IPC response.
+use mi2_data::{AttackChance, ComponentModifier, GameCatalog, ModifierBundle, TypedData};
+use serde_json::Value;
+
+fn label(id: &str) -> String {
+    let mut out = String::new();
+    let mut lower = false;
+    for c in id.rsplit(':').next().unwrap_or(id).chars() {
+        if lower && c.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(c);
+        lower = c.is_lowercase();
+    }
+    out
+}
+
+fn percent(n: f64) -> String {
+    format!("{}%", (n * 100_000.).round() / 1000.)
+}
+
+fn context(data: &Value) -> String {
+    let mut parts = Vec::new();
+    let component = &data["Component"];
+    if let Some(entity) = component["Entity"]
+        .as_str()
+        .filter(|id| !id.starts_with("Placeholder:"))
+    {
+        parts.push(label(entity));
+        if let Some(role @ ("Enemy" | "Player")) = component["Component"].as_str() {
+            parts.push(role.into());
+        }
+    }
+    for (key, value) in data.as_object().into_iter().flatten() {
+        match (key.as_str(), value) {
+            ("Chance" | "IsOr" | "Component" | "Conditions", _) => (),
+            ("DamageType", Value::String(id)) => parts.push(format!("{} damage", label(id))),
+            ("CombatStat" | "CombatLevel", Value::String(_)) => (),
+            (_, Value::String(id)) => parts.push(format!("{}: {}", label(key), label(id))),
+            (_, Value::Number(n)) => parts.push(format!("{} {n}", label(key))),
+            (_, Value::Bool(true)) => parts.push(label(key)),
+            _ => (),
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+fn modifier(c: &GameCatalog, m: &ComponentModifier) -> String {
+    let name = m.stat.name.as_str();
+    let local = m.local_context.as_ref().unwrap_or(&Value::Null);
+    let stat = local["CombatStat"]
+        .as_str()
+        .and_then(|id| c.combat_stats.get(id));
+    let title = match name {
+        "MinHitBasedOnMaxHit" => "of max hit added to minimum hit".into(),
+        "PercentXPGained" => "XP gained".into(),
+        "JunkToGP" => "of junk sale price in GP".into(),
+        "FlatCombatStatValue" | "PercentCombatStatValue" => local["CombatStat"]
+            .as_str()
+            .map(label)
+            .unwrap_or_else(|| "Combat stat".into()),
+        "FlatCombatLevel" => local["CombatLevel"]
+            .as_str()
+            .map(|id| format!("{} level", label(id)))
+            .unwrap_or_else(|| "Combat level".into()),
+        _ => label(
+            name.trim_start_matches("Percent")
+                .trim_start_matches("Flat"),
+        ),
+    };
+    let sign = if m.value > 0. { "+" } else { "" };
+    let amount = if name.starts_with("Percent")
+        || name.starts_with("Increased")
+        || matches!(
+            name,
+            "MinHitBasedOnMaxHit"
+                | "EffectLifesteal"
+                | "FlatAutoEatEfficiency"
+                | "FlatCriticalHitMultiplier"
+                | "FlatHappiness"
+                | "FlatMinimumProspecting"
+                | "JunkToGP"
+        )
+        || stat.is_some_and(|s| s.is_percent)
+    {
+        percent(m.value)
+    } else if name.ends_with("Chance") {
+        format!(
+            "{} percentage points to",
+            percent(m.value).trim_end_matches('%')
+        )
+    } else if name.ends_with("Interval") {
+        format!("{}s", m.value / 1000.)
+    } else {
+        m.value.to_string()
+    };
+    let mut line = format!("{sign}{amount} {title}{}", context(local));
+    if let Some(cond) = &m.condition {
+        line.push_str(&format!(" if {}{}", label(&cond.kind), context(&cond.data)));
+    }
+    line
+}
+
+fn formula(v: &Value) -> Option<String> {
+    let f = &v["Formula"];
+    if let Some(n) = f["Data"]["Damage"].as_f64() {
+        return Some(format!("{n} HP"));
+    }
+    Some(format!(
+        "{} of {} {}",
+        percent(f["Data"]["Percent"].as_f64()?),
+        v["Character"].as_str().unwrap_or(""),
+        label(f["Type"].as_str()?)
+    ))
+}
+
+fn proc_line(c: &GameCatalog, v: &Value, when: &str, chance: f64) -> String {
+    let data = &v["Effect"]["Data"];
+    let id = data["Effect"].as_str().unwrap_or_default();
+    // IDs can be shared between effect families (e.g. Bleed).
+    let def = match v["Effect"]["Type"]
+        .as_str()
+        .unwrap_or_default()
+        .rsplit(':')
+        .next()
+        .unwrap_or_default()
+    {
+        "Stun" => &c.stun_effects,
+        "DamageOverTime" => &c.damage_over_time_effects,
+        "Bleed" => &c.bleed_effects,
+        "EndOfTurnDamage" => &c.end_of_turn_damage_effects,
+        "EndOfTurnHealing" => &c.end_of_turn_healing_effects,
+        "TurnCounting" => &c.turn_counting_effects,
+        "AttackCharging" => &c.attack_charging_effects,
+        "AttackCounting" => &c.attack_counting_effects,
+        "Stacking" => &c.stacking_effects,
+        "RandomMagnitude" => &c.random_magnitude_effects,
+        _ => {
+            return format!(
+                "{when} · {} {} → {}",
+                percent(chance),
+                label(id),
+                v["AppliesTo"].as_str().unwrap_or("Target")
+            );
+        }
+    }
+    .get(id);
+    let name = def.map_or_else(|| label(id), |d| d.display_name.clone());
+    let target = v["AppliesTo"].as_str().unwrap_or("Target");
+    let mut details = vec![format!("{when} · {} {name} → {target}", percent(chance))];
+    let config = &data["Configuration"];
+    if let Some(turns) = config["Turns"]
+        .as_i64()
+        .or_else(|| def.and_then(|d| d.default_turns))
+    {
+        details.push(format!("{turns} turn{}", if turns == 1 { "" } else { "s" }));
+    }
+    if let Some(d) = def {
+        if let (Some(min), Some(max)) = (d.default_min_stacks, d.default_max_stacks) {
+            details.push(format!("{min}–{max} stacks"));
+        }
+        let stacks = config["StacksToAdd"].as_i64().or(d.default_stacks_to_add);
+        if let Some(max) = d.max_stacks.filter(|n| *n > 1) {
+            let n = stacks.unwrap_or(1);
+            details.push(format!(
+                "+{n} stack{} (max {max})",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(n) = d.default_attacks {
+            details.push(format!("{n} attacks"));
+        }
+        if let Some(n) = d.stacks_required {
+            details.push(format!("{n} stacks required"));
+        }
+        for m in &d.modifiers {
+            let suffix = if d.max_stacks.unwrap_or(1) > 1 || d.default_max_stacks.is_some() {
+                " per stack"
+            } else {
+                ""
+            };
+            details.push(format!("{}{suffix}", modifier(c, m)));
+        }
+        if let (Some(n), Some(ms)) = (d.proc_count, d.proc_interval) {
+            let damage = d.damage_per_proc.as_ref().and_then(formula).or_else(|| {
+                d.percent_damage_dealt_per_proc
+                    .map(|p| format!("{} of damage dealt", percent(p)))
+            });
+            if let Some(damage) = damage {
+                details.push(format!("{n} × {damage} every {}s", ms / 1000.));
+            }
+        }
+        for (kind, f) in [
+            ("heal", &d.healing_per_turn),
+            ("damage", &d.damage_per_turn),
+        ] {
+            if let Some(value) = f.as_ref().and_then(formula) {
+                details.push(format!("{kind} {value} per turn"));
+            }
+        }
+    }
+    details.join(", ")
+}
+
+pub(super) fn effects(
+    c: &GameCatalog,
+    bonuses: Option<&ModifierBundle>,
+    consumes: &[TypedData],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(b) = bonuses {
+        lines.extend(b.component.iter().map(|m| modifier(c, m)));
+        for p in &b.combat_effect {
+            let v = &p["Modifier"];
+            let t = &v["Trigger"];
+            let when = label(
+                t["Data"]["Type"]
+                    .as_str()
+                    .or(t["Type"].as_str())
+                    .unwrap_or("Trigger"),
+            );
+            lines.push(proc_line(c, v, &when, p["Chance"].as_f64().unwrap_or(1.)));
+        }
+    }
+    for e in consumes {
+        let chance = e.data["Chance"]
+            .as_f64()
+            .map(|p| format!("{} chance to spend", percent(p)))
+            .unwrap_or_else(|| "Spend".into());
+        let event = match e.kind.as_str() {
+            "MelvorBase:CharacterAttacked" => "attacking".into(),
+            "MelvorBase:CharacterDefended" => "defending".into(),
+            _ => label(&e.kind),
+        };
+        let mut line = format!("{chance} 1 charge on {event}{}", context(&e.data));
+        for (i, cond) in e.data["Conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let join = if i == 0 {
+                "if"
+            } else if cond["Data"]["IsOr"] == true {
+                "or"
+            } else {
+                "and"
+            };
+            line.push_str(&format!(
+                " {join} {}{}",
+                label(cond["Type"].as_str().unwrap_or_default()),
+                context(&cond["Data"])
+            ));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+pub(super) fn attack(c: &GameCatalog, a: &AttackChance) -> String {
+    let chance = percent(a.chance);
+    let Some(def) = c.attacks.get(&a.attack_id) else {
+        return format!("{chance} · {}", label(&a.attack_id));
+    };
+    let mut lines = vec![format!("{chance} · {}", def.display_name)];
+    if !def.is_avoidable {
+        lines.push("Unavoidable".into());
+    }
+    if let Some(id) = &def.damage_type {
+        lines.push(format!("{} damage", label(id)));
+    }
+    for h in &def.hits {
+        let count = h["Count"].as_u64().unwrap_or(1);
+        let damage = h["Damage"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(formula)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let mut hit = format!("{count} × {damage}");
+        if let Some(ms) = h["Interval"].as_f64().filter(|n| *n > 0.) {
+            hit.push_str(&format!(" ({}s interval)", ms / 1000.));
+        }
+        lines.push(hit);
+    }
+    for (when, procs) in [
+        ("Before hit", &def.pre_hit_effects),
+        ("On hit", &def.on_hit_effects),
+    ] {
+        lines.extend(
+            procs
+                .iter()
+                .map(|v| proc_line(c, v, when, v["Chance"].as_f64().unwrap_or(1.))),
+        );
+    }
+    lines.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn distinguishes_intervals_rates_and_relative_bonuses() {
+        let catalog = GameCatalog::default();
+        let line = |name: &str, value: f64| {
+            modifier(
+                &catalog,
+                &ComponentModifier {
+                    stat: mi2_data::StatKey {
+                        stats_type: "MelvorBase:MiningAction".into(),
+                        name: name.into(),
+                    },
+                    value,
+                    local_context: Some(
+                        json!({"Component":{"Entity":"MelvorBase:Mining"},"Category":"MelvorBase:Ore"}),
+                    ),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            )
+        };
+        assert_eq!(
+            line("FlatInterval", -500.),
+            "-0.5s Interval (Mining, Category: Ore)"
+        );
+        assert_eq!(
+            line("DoublingChance", 0.02),
+            "+2 percentage points to Doubling Chance (Mining, Category: Ore)"
+        );
+        assert_eq!(
+            line("PercentIncreaseRockBreakChance", 0.08),
+            "+8% Increase Rock Break Chance (Mining, Category: Ore)"
+        );
+    }
+
+    #[test]
+    fn consumption_preserves_actor_and_alternatives() {
+        let event = TypedData {
+            kind: "MelvorBase:CharacterDefended".into(),
+            data: json!({
+                "Chance":0.25,"WasHit":true,"Conditions":[
+                    {"Type":"CharacterUsingCombatStyle","Data":{"Component":{"Entity":"Combat","Component":"Enemy"},"Style":"Magic"}},
+                    {"Type":"PrayerActive","Data":{"IsOr":true}}
+                ]
+            }),
+        };
+        assert_eq!(
+            effects(&GameCatalog::default(), None, &[event]),
+            [
+                "25% chance to spend 1 charge on defending (Was Hit) if Character Using Combat Style (Combat, Enemy, Style: Magic) or Prayer Active"
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "set MI2_ITEM_CATALOG to extracted MelvorBase.json"]
+    fn installed_item_summary() {
+        let input = std::fs::read_to_string(std::env::var("MI2_ITEM_CATALOG").unwrap()).unwrap();
+        let catalog = mi2_data::load_catalog_from_str(&input, "", Default::default()).unwrap();
+        let mut dto = super::super::build_catalog_index(&catalog, None);
+        let bytes = serde_json::to_vec(&dto).unwrap().len();
+        let mut counts = [0; 3];
+        for item in &mut dto.items {
+            for (count, lines) in counts.iter_mut().zip([
+                &mut item.equipment_effects,
+                &mut item.toolbelt_effects,
+                &mut item.special_attacks,
+            ]) {
+                *count += lines.len();
+                lines.clear();
+            }
+        }
+        let baseline = serde_json::to_vec(&dto).unwrap().len();
+        eprintln!(
+            "{} items, {counts:?} lines, {baseline} -> {bytes} bytes",
+            dto.items.len()
+        );
+        assert!(counts.iter().all(|n| *n > 0));
+        assert!(bytes - baseline < 200_000);
+        let attack_line = attack(
+            &catalog,
+            &AttackChance {
+                attack_id: "MelvorBase:ToxicRazors".into(),
+                chance: 0.1,
+            },
+        );
+        assert!(
+            attack_line
+                .contains("10% · Toxic Razors · 2 × 70% of Attacker Normal Damage (0.3s interval)"),
+            "{attack_line}"
+        );
+        assert!(
+            attack_line.contains("30% Poison → Target")
+                && attack_line.contains("10 × 4% of Source Max Hit every 2s"),
+            "{attack_line}"
+        );
+    }
+}

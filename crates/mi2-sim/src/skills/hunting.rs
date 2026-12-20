@@ -1,17 +1,118 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
 use mi2_data::GameCatalog;
-use mi2_data::profile::{HuntingAnimalProgress, PlayerProfile, SkillLoadout};
+use mi2_data::profile::{
+    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, PlayerProfile, SkillLoadout,
+};
 use mi2_data::requirements::evaluate_requirements;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
     HUNTING_JOURNAL_LEVEL_CAP, LevelMilestone, MilestoneKind, ProgressionMode, SimRuntime,
     SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
-    hunting_journal_level_from_xp, next_double_range, next_inclusive_i64, roll_chance,
+    hunting_journal_level_from_xp, hunting_journal_xp_for_level, next_double_range, next_inclusive_i64, roll_chance,
     roll_weighted,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
 };
+
+pub(crate) const TRAPPED: &str = "MelvorBase:HuntingAnimalSpeciesTrapped";
+
+/// Journal discoveries are lifetime statistics. Spending a drop or seeing
+/// the same animal on another trip must not create another first discovery.
+pub(crate) fn credit_species(
+    profile: &mut PlayerProfile,
+    counts: &std::collections::BTreeMap<String, u64>,
+) {
+    if counts.is_empty() {
+        return;
+    }
+    let trapped = profile
+        .hunting_species_statistics
+        .entry(TRAPPED.into())
+        .or_default();
+    for (id, &n) in counts {
+        let value = trapped.entry(id.clone()).or_default();
+        if *value < 1. && *value + n as f64 >= 1. {
+            profile.hunting_unique_rare_species_found =
+                profile.hunting_unique_rare_species_found.saturating_add(1);
+        }
+        *value += n as f64;
+    }
+}
+
+pub(crate) fn credit_collectable(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    item: &str,
+    quantity: u64,
+) {
+    if is_collectable(catalog, item) {
+        credit_found(profile, item, quantity);
+    }
+}
+
+pub(super) fn is_collectable(catalog: &GameCatalog, item: &str) -> bool {
+    catalog.hunting_animal_species.values().any(|species| {
+        species
+            .extra_products
+            .iter()
+            .any(|p| p.is_collectable && p.item_id == item)
+    })
+}
+
+pub(super) fn credit_found(profile: &mut PlayerProfile, item: &str, quantity: u64) {
+    if quantity == 0 {
+        return;
+    }
+    let stat = "MelvorBase:BankItemFound";
+    let before = profile.item_statistic(stat, item);
+    if before < 1. {
+        profile.hunting_unique_collectables_found =
+            profile.hunting_unique_collectables_found.saturating_add(1);
+    }
+    profile.set_item_statistic(stat, item, before + quantity as f64);
+}
+
+/// Actual cumulative count and threshold for the four Hunting journal conditions.
+pub(crate) fn journal_condition(
+    profile: &PlayerProfile,
+    kind: &str,
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(u64, u64)> {
+    let amount = |name: &str| {
+        data.get(name)?
+            .as_f64()
+            .filter(|v| *v > 0.)
+            .map(|v| v.ceil() as u64)
+    };
+    let count = match kind.rsplit(':').next()? {
+        "HuntingMaxLevelAnimals" => {
+            let level = amount("Level")?;
+            profile
+                .hunting_journal
+                .values()
+                .filter(|j| u64::from(j.journal_level) >= level)
+                .count() as u64
+        }
+        "HuntingUniqueRareSpeciesFound" => u64::from(profile.hunting_unique_rare_species_found),
+        "HuntingUniqueCollectablesFound" => u64::from(profile.hunting_unique_collectables_found),
+        "HuntingAnimalSpecies" => {
+            let id = data.get("Species")?.as_str()?;
+            let statistic = data
+                .get("Statistic")
+                .and_then(|v| v.as_str())
+                .unwrap_or(TRAPPED);
+            return Some((
+                profile.hunting_species_statistic(statistic, id) as u64,
+                amount("Value")?,
+            ));
+        }
+        _ => return None,
+    };
+    Some((count, amount("Count")?))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HuntState {
@@ -45,6 +146,150 @@ struct HuntingCache {
     xp_per_trap: f64,
     products: Vec<HuntingProductSpec>,
     surveying_products: Vec<HuntingProductSpec>,
+}
+
+/// These rows live only inside one SkillTrials group. Profile, animal, time
+/// and weather, starting setup, and simulation rules are fixed by that group.
+/// Include every input to stat aggregation that a hunt can change mid-trial.
+#[derive(Default)]
+pub(super) struct SharedStats(Mutex<Vec<StatsRow>>);
+
+struct StatsRow {
+    failures: u32,
+    level: u32,
+    journal: u32,
+    setup: SkillLoadout,
+    astrology: Option<ActiveAstrologyBonusEvent>,
+    rare: Option<ActiveRareBonusEvent>,
+    stats: Arc<OnceLock<Arc<HuntingCache>>>,
+}
+
+impl SharedStats {
+    fn get(
+        &self,
+        rt: &SimRuntime<'_>,
+        animal: &mi2_data::HuntingAnimal,
+        failures: u32,
+        build: impl FnOnce() -> HuntingCache,
+    ) -> Arc<HuntingCache> {
+        let level = rt.working_profile.skill_level("MelvorBase:Hunting");
+        let journal = rt.working_profile.hunting_journal[&animal.id].journal_level;
+        let mut rows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let cell = if let Some(row) = rows.iter().find(|row| {
+            row.failures == failures
+                && row.level == level
+                && row.journal == journal
+                && row.astrology == rt.active_astrology_bonus_event
+                && row.rare == rt.active_rare_bonus_event
+                && row.setup == rt.working_loadout
+        }) {
+            row.stats.clone()
+        } else if rows.len() < 128 {
+            let stats = Arc::new(OnceLock::new());
+            rows.push(StatsRow {
+                failures,
+                level,
+                journal,
+                setup: rt.working_loadout.clone(),
+                astrology: rt.active_astrology_bonus_event.clone(),
+                rare: rt.active_rare_bonus_event.clone(),
+                stats: stats.clone(),
+            });
+            stats
+        } else {
+            drop(rows);
+            return Arc::new(build());
+        };
+        drop(rows);
+        // Parallel trials can reach the same new level at once. Only one
+        // computes its immutable stats. No RNG draws or outcomes are shared.
+        cell.get_or_init(|| Arc::new(build())).clone()
+    }
+}
+
+/// Repeated failures change only the trap's fail modifier. A new level,
+/// journal bonus, active event or depleted consumable invalidates every
+/// variant in this trial. Shared snapshots are looked up by full state.
+struct AttemptStats<'a> {
+    animal: &'a mi2_data::HuntingAnimal,
+    survey_interval: f64,
+    uses_fail_bonus: bool,
+    shared: Option<&'a SharedStats>,
+    variants: Vec<(u32, Arc<HuntingCache>)>,
+    active: usize,
+}
+
+impl<'a> AttemptStats<'a> {
+    fn new(
+        rt: &SimRuntime<'_>,
+        animal: &'a mi2_data::HuntingAnimal,
+        survey_interval: f64,
+        shared: Option<&'a SharedStats>,
+    ) -> Self {
+        let uses_fail_bonus = !rt.working_loadout.trapless_enabled
+            && rt
+                .working_loadout
+                .trap
+                .as_ref()
+                .and_then(|t| rt.catalog.items.get(&t.item_id))
+                .and_then(|item| item.capabilities.hunting_trap.as_ref())
+                .is_some_and(|trap| !trap.fail_bonuses.is_empty());
+        Self {
+            animal,
+            survey_interval,
+            uses_fail_bonus,
+            shared,
+            variants: Vec::new(),
+            active: 0,
+        }
+    }
+
+    fn get(&mut self, rt: &mut SimRuntime<'_>, failures: u32) -> &HuntingCache {
+        let key = if self.uses_fail_bonus { failures } else { 0 };
+        if rt.is_stats_dirty() {
+            self.variants.clear();
+            rt.clear_stats_dirty();
+        } else if self
+            .variants
+            .get(self.active)
+            .is_some_and(|(count, _)| *count == key)
+        {
+            return &self.variants[self.active].1;
+        }
+        self.active = if let Some(i) = self.variants.iter().position(|(count, _)| *count == key) {
+            i
+        } else {
+            let build = || {
+                build_hunting_cache(
+                    rt,
+                    self.animal,
+                    self.survey_interval,
+                    key,
+                    preferred_bait_is_active(rt, self.animal),
+                )
+            };
+            let stats = match self.shared {
+                Some(group) => group.get(rt, self.animal, key, build),
+                None => Arc::new(build()),
+            };
+            // Pathological low-success traps must not grow the cache without
+            // bound. Always evaluate the exact fail count, even above the cap.
+            if self.variants.len() == 16 {
+                self.variants.pop();
+            }
+            self.variants.push((key, stats));
+            self.variants.len() - 1
+        };
+        &self.variants[self.active].1
+    }
+
+    fn finish(mut self, rt: &mut SimRuntime<'_>, failures: u32) -> AggregatedStats {
+        self.get(rt, failures);
+        match Arc::try_unwrap(self.variants.swap_remove(self.active).1) {
+            Ok(snapshot) => snapshot.stats,
+            Err(snapshot) => snapshot.stats.clone(),
+        }
+    }
 }
 
 fn build_hunting_cache(
@@ -207,33 +452,40 @@ fn build_hunting_cache(
     }
 }
 
-fn add_hunting_journal_xp(rt: &mut SimRuntime<'_>, animal: &mi2_data::HuntingAnimal, amount: f64) {
-    if !animal.log_to_journal || !amount.is_finite() || amount <= 0.0 {
-        return;
-    }
-    *rt.hunting_journal_xp_gained
-        .entry(animal.id.clone())
-        .or_default() += amount;
+// One trial hunts a single animal. Accumulate gains in the same order as
+// the game, including fractional XP. Gates, bonuses and mastery read the
+// journal level, so publish it at each crossing before the next action.
+struct JournalProgress {
+    level: u32,
+    xp: f64,
+    gained: f64,
+}
 
-    if rt.cfg.progression_mode != ProgressionMode::Dynamic {
-        return;
-    }
+impl JournalProgress {
+    fn add_xp(&mut self, rt: &mut SimRuntime<'_>, animal: &mi2_data::HuntingAnimal, amount: f64) {
+        if !animal.log_to_journal || !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        self.gained += amount;
+        if rt.cfg.progression_mode != ProgressionMode::Dynamic {
+            return;
+        }
 
-    let entry = rt
-        .working_profile
-        .hunting_journal
-        .entry(animal.id.clone())
-        .or_insert_with(|| HuntingAnimalProgress {
-            discovered: true,
-            journal_level: 1,
-            journal_xp: 0.0,
-        });
-    let old_level = entry.journal_level.max(1);
-    entry.journal_xp += amount;
-    let new_level =
-        hunting_journal_level_from_xp(entry.journal_xp, HUNTING_JOURNAL_LEVEL_CAP).max(old_level);
-
-    if new_level > old_level {
+        self.xp += amount;
+        let old_level = self.level;
+        if old_level >= HUNTING_JOURNAL_LEVEL_CAP
+            || self.xp < hunting_journal_xp_for_level(old_level + 1)
+        {
+            return;
+        }
+        let new_level = hunting_journal_level_from_xp(self.xp, HUNTING_JOURNAL_LEVEL_CAP);
+        if new_level <= old_level {
+            return;
+        }
+        self.level = new_level;
+        let entry = rt.working_profile.to_mut().hunting_journal.get_mut(&animal.id)
+            .expect("journal entry initialized before hunting");
+        entry.journal_xp = self.xp;
         entry.journal_level = new_level;
         let elapsed_hours = rt.elapsed_hours();
         let at_action = rt.actions_completed;
@@ -281,31 +533,37 @@ fn preferred_bait_is_active(rt: &SimRuntime<'_>, animal: &mi2_data::HuntingAnima
         .is_some_and(|b| b.enabled && b.item_id == pref)
 }
 
-pub(crate) fn simulate_hunting(
+pub(super) fn simulate_hunting(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
     target: &SkillActionTarget,
-    animal_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&SharedStats>,
 ) -> SkillTrialOutcome {
+    let SkillActionTarget::Hunting { animal_id } = target else {
+        unreachable!("Hunting simulation requires a Hunting target");
+    };
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(animal) = catalog.hunting_animals.get(animal_id) else {
+    let Some(animal) = catalog
+        .hunting_animals
+        .get(animal_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_hunting_animal_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
 
     // Ensure journal entry exists in working_profile (default discovered = true matching DLL).
-    rt.working_profile
-        .hunting_journal
-        .entry(animal.id.clone())
-        .or_insert_with(|| HuntingAnimalProgress {
-            discovered: true,
-            journal_level: 1,
-            journal_xp: 0.0,
-        });
+    if !rt.working_profile.hunting_journal.contains_key(&animal.id) {
+        rt.working_profile
+            .to_mut()
+            .hunting_journal
+            .entry(animal.id.clone())
+            .or_default();
+    }
 
     let location_base_survey_interval = catalog
         .hunting_locations
@@ -375,23 +633,19 @@ pub(crate) fn simulate_hunting(
     }
 
     let mut trap_fail_count: u32 = 0;
-    let mut cache = build_hunting_cache(
-        &rt,
-        animal,
-        location_base_survey_interval,
-        trap_fail_count,
-        preferred_bait_is_active(&rt, animal),
-    );
-    rt.clear_stats_dirty();
+    let mut attempts = AttemptStats::new(&rt, animal, location_base_survey_interval, shared);
+    let cache = attempts.get(&mut rt, trap_fail_count);
 
     let mut state = HuntState::Surveying;
     let mut survey_fails: u32 = 0;
     let mut allow_surveying_products = true;
-    let mut is_discovered = rt
-        .working_profile
-        .hunting_journal
-        .get(&animal.id)
-        .is_none_or(|j| j.discovered);
+    let entry = &rt.working_profile.hunting_journal[&animal.id];
+    let is_discovered = entry.discovered;
+    let mut journal = JournalProgress {
+        level: entry.journal_level.max(1),
+        xp: entry.journal_xp,
+        gained: 0.,
+    };
     let mut required_steps: i64 = if is_discovered {
         next_inclusive_i64(rng, cache.min_steps, cache.max_steps)
     } else {
@@ -401,18 +655,10 @@ pub(crate) fn simulate_hunting(
     let mut species_set = false;
     let mut current_species: Option<String> = None;
 
+    let mut in_progress = false;
     while !rt.should_stop_now() {
-        if rt.is_stats_dirty() {
-            cache = build_hunting_cache(
-                &rt,
-                animal,
-                location_base_survey_interval,
-                trap_fail_count,
-                preferred_bait_is_active(&rt, animal),
-            );
-            rt.clear_stats_dirty();
-        }
-
+        in_progress = true;
+        let cache = attempts.get(&mut rt, trap_fail_count);
         match state {
             HuntState::Surveying => {
                 if !rt.advance_ticks(cache.survey_ticks) {
@@ -465,7 +711,7 @@ pub(crate) fn simulate_hunting(
                 rt.sub_actions_performed += 1;
 
                 if is_discovered {
-                    add_hunting_journal_xp(
+                    journal.add_xp(
                         &mut rt,
                         animal,
                         animal.base_journal_tracking_experience,
@@ -532,6 +778,7 @@ pub(crate) fn simulate_hunting(
                 }
                 rt.sub_actions_performed += 1;
 
+                in_progress = false;
                 // 1. Consume trap (unless trapless or preserved)
                 let mut trap_depleted = false;
                 if !trapless_active
@@ -543,7 +790,7 @@ pub(crate) fn simulate_hunting(
                         .map(|t| t.item_id.clone())
                 {
                     if roll_chance(rng, cache.preservation_chance) {
-                        rt.preservation_procs += 1;
+                        rt.record_preserved_consumable(&trap_id);
                     } else {
                         rt.record_consumable(&trap_id, 1);
                         if let Some(rem) = rt.trap_stock.as_mut() {
@@ -594,26 +841,16 @@ pub(crate) fn simulate_hunting(
                             .entry(sp_id.clone())
                             .or_default() += 1;
                     }
-                    if !is_discovered && cfg.progression_mode == ProgressionMode::Dynamic {
-                        is_discovered = true;
-                        if let Some(j) = rt.working_profile.hunting_journal.get_mut(&animal.id) {
-                            j.discovered = true;
-                        }
-                    }
-
-                    add_hunting_journal_xp(
+                    // Trap grants journal XP. ResetTracking still uses the
+                    // saved discovery flag, independent of the progression mode.
+                    journal.add_xp(
                         &mut rt,
                         animal,
                         animal.base_journal_trapping_experience,
                     );
 
                     // `HuntingAnimalJournalEntry.GenerateStatEntry()`
-                    let eff_journal_lvl = rt
-                        .working_profile
-                        .hunting_journal
-                        .get(&animal.id)
-                        .map_or(1, |j| j.journal_level.max(1));
-                    let lvl_bonus = f64::from(eff_journal_lvl) / 100.0;
+                    let lvl_bonus = f64::from(journal.level) / 100.0;
                     let size_ratio = next_double_range(rng, 0.5 + lvl_bonus, 1.3 + lvl_bonus);
                     let weight_ratio = next_double_range(rng, 0.5 + lvl_bonus, 1.3 + lvl_bonus);
                     let stat_pct = (size_ratio + weight_ratio) * 0.5;
@@ -665,21 +902,8 @@ pub(crate) fn simulate_hunting(
                         rng,
                     );
 
-                    if trap_fail_count > 0 {
-                        trap_fail_count = 0;
-                        rt.mark_stats_dirty();
-                    }
-                    if rt.is_stats_dirty() {
-                        cache = build_hunting_cache(
-                            &rt,
-                            animal,
-                            location_base_survey_interval,
-                            trap_fail_count,
-                            preferred_bait_is_active(&rt, animal),
-                        );
-                        rt.clear_stats_dirty();
-                    }
-
+                    trap_fail_count = 0;
+                    let cache = attempts.get(&mut rt, trap_fail_count);
                     survey_fails = 0;
                     allow_surveying_products = true;
                     current_species = None;
@@ -693,13 +917,15 @@ pub(crate) fn simulate_hunting(
                     state = HuntState::Surveying;
 
                     if requires_trap && trap_depleted {
-                        rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        // Credit progress from this attempt before asking for another trap.
+                        if !rt.should_stop_now() {
+                            rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        }
                         break;
                     }
                 } else {
                     rt.failures += 1;
                     trap_fail_count += 1;
-                    rt.mark_stats_dirty();
                     // Note: NO XP awarded on trap failure -> `GainExperience` does NOT fire.
                     rt.emit_trigger(
                         &TriggerEvent {
@@ -714,7 +940,10 @@ pub(crate) fn simulate_hunting(
                     );
 
                     if requires_trap && trap_depleted {
-                        rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        // Credit progress from this attempt before asking for another trap.
+                        if !rt.should_stop_now() {
+                            rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        }
                         break;
                     }
 
@@ -727,14 +956,22 @@ pub(crate) fn simulate_hunting(
         }
     }
 
-    if rt.is_stats_dirty() {
-        cache = build_hunting_cache(
-            &rt,
-            animal,
-            location_base_survey_interval,
-            trap_fail_count,
-            preferred_bait_is_active(&rt, animal),
-        );
+    // A survey drop, journal milestone or timer can finish the order before
+    // placement. The setup had to be equipped for this attempt, even though
+    // it is still available afterwards. Do not count a preservation proc.
+    if in_progress {
+        for slot in [
+            rt.working_loadout.trap.as_ref().filter(|_| requires_trap),
+            rt.working_loadout.bait.as_ref().filter(|_| preferred_bait_is_active(&rt, animal)),
+        ].into_iter().flatten() {
+            let used = rt.consumables_consumed.get(&slot.item_id).copied().unwrap_or(0);
+            let peak = rt.preserved_consumable_peaks.entry(slot.item_id.clone()).or_default();
+            *peak = (*peak).max(used.saturating_add(1));
+        }
     }
-    rt.finish(cache.stats)
+    if journal.gained > 0. {
+        rt.hunting_journal_xp_gained.insert(animal.id.clone(), journal.gained);
+    }
+    let stats = attempts.finish(&mut rt, trap_fail_count);
+    rt.finish(stats)
 }

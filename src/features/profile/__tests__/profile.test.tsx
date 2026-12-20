@@ -20,6 +20,7 @@ import type {
   PlayerProfile,
   SaveImportDto,
   SyncStatusDto,
+  WorkspaceTab,
 } from "../../../lib/types";
 import {
   agilityTechniqueXpForLevel,
@@ -31,6 +32,7 @@ import {
 import { LoadoutBuilder } from "../LoadoutBuilder";
 import { OwnedItemsPanel } from "../OwnedItemsPanel";
 import { ProfileView } from "../ProfileView";
+import { UnlocksPanel } from "../UnlocksPanel";
 import { SaveImportModal } from "../SaveImportModal";
 
 const mockInvoke = vi.fn();
@@ -1688,6 +1690,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     );
 
     // Wait for initial catalog & profile bootstrap
+    await user.click(screen.getByRole("tab", {name: /Profile & Loadouts/i}));
     expect(await screen.findByDisplayValue("Existing Hero")).toBeInTheDocument();
 
     // 1. Open Save Import modal, uncheck immediate persistence, and import
@@ -1715,7 +1718,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
 
     // Imported profile is active AND marked dirty ("Save*" / "Save Profile*")!
     expect(screen.getByDisplayValue("Unsaved Import")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save*" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unsaved changes" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save Profile*" })).toBeInTheDocument();
 
     // 2. Open New / Clone modal and attempt to collide with "existing_hero" in both Clone (dirty) and Fresh modes
@@ -1734,6 +1737,47 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
 
     expect(mockInvoke).not.toHaveBeenCalledWith("save_profile", expect.anything());
     expect(mockInvoke).not.toHaveBeenCalledWith("clone_profile", expect.anything());
+  });
+
+  it("keeps imported progress through automation edits and clears it on crop changes", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const plot = catalog.farming_plots[0].id;
+    catalog.recipes = ["Potato", "Onion"].map((name) => ({
+      ...catalog.recipes[0], id: name, display_name: name, kind: "farming",
+      skill_id: "MelvorBase:Farming", requirements: [],
+    }));
+    const profile = buildTestProfile(catalog);
+    profile.farming.unlocked_plots = [plot];
+    const assignment = {
+      recipe_id: "Potato", providing_bonuses: false, auto_plant: false,
+      auto_harvest: false, auto_compost: false, auto_water: false,
+    };
+    const change = vi.fn<(next: PlayerProfile) => void>();
+    const panel = (next: PlayerProfile) => (
+      <UnlocksPanel catalog={catalog} profile={next} previewLocked={false} onChangeProfile={change} />
+    );
+    const { rerender } = render(panel(profile));
+    await user.click(screen.getByRole("button", { name: "Farming" }));
+    for (const [crop, status, replacement] of [
+      [{ state: "growing", ticks_left: 1 }, "Growing · 1s left", ""],
+      [{ state: "regrowing", ticks_left: 54000, regrows_remaining: 2 }, "Regrowing · 15m left", "Onion"],
+      [{ state: "ready", item_id: "Potato", quantity: 7, regrows_remaining: 0 }, "Ready to harvest ×7", ""],
+    ] as const) {
+      profile.farming.plot_assignments[plot] = { ...assignment, crop };
+      rerender(panel(profile));
+      expect(screen.getByText(`At import · ${status}`)).toBeInTheDocument();
+      await user.click(screen.getByLabelText("Auto Harvest"));
+      const updated = change.mock.lastCall![0];
+      expect(updated.farming.plot_assignments[plot]).toMatchObject({ crop, auto_harvest: true });
+      rerender(panel(updated));
+      await user.selectOptions(screen.getByLabelText("Planted Crop"), replacement);
+      const changed = change.mock.lastCall![0];
+      expect(changed.farming.plot_assignments[plot].recipe_id).toBe(replacement || null);
+      expect(changed.farming.plot_assignments[plot].crop).toBeUndefined();
+      rerender(panel(changed));
+      expect(screen.queryByText(/At import/)).toBeNull();
+    }
   });
 
   it("supports Astrology nodes, Farming/Ranching mirrors, Slayer block/skip, Loadout depletion modes, and SaveImportModal dialog close hygiene", async () => {
@@ -1969,6 +2013,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     });
 
     const { unmount } = render(<App />);
+    await user.click(screen.getByRole("tab", {name: /Profile & Loadouts/i}));
     await waitFor(() => {
       expect(screen.getByText(/Total Lv/i)).toHaveTextContent(
         `Total Lv ${expectedStarterTotal}`,
@@ -2640,6 +2685,13 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
 
     // 1. C4: Downward skill edit & Reset All to 1 reset stale high XP cleanly
     const wcLevel = screen.getByLabelText(/Woodcutting level/i);
+    expect(wcLevel).toHaveAttribute("max", "99");
+    expect(screen.queryByRole("button", { name: "Set All 120" })).toBeNull();
+    const wcXp = screen.getByLabelText(/Woodcutting XP/i);
+    await user.clear(wcXp);
+    await user.type(wcXp, "14391160");
+    await user.click(screen.getByRole("button", { name: "Set All 99" }));
+    expect(latestProfile.skills["MelvorBase:Woodcutting"]).toEqual({ level: 99, xp: 14_391_160 });
     await user.clear(wcLevel);
     await user.type(wcLevel, "20");
     await user.tab();
@@ -2929,9 +2981,7 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     let latestProfile = initialProfile;
     function Harness() {
       const [profile, setProfile] = useState<PlayerProfile>(initialProfile);
-      const [tab, setTab] = useState<
-        "calculator" | "rankings" | "quests" | "profile" | "combat"
-      >("profile");
+      const [tab, setTab] = useState<WorkspaceTab>("profile");
       return (
         <StrictMode>
           <GlobalHeader
@@ -3132,4 +3182,69 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
       ),
     ).toBeInTheDocument();
   });
+});
+
+it("keeps purchased shop tiers visible and updates availability from the required count", async () => {
+  const user = userEvent.setup();
+  const catalog = buildMockCatalog();
+  const tier = catalog.shop_purchases[0];
+  catalog.shop_purchases.unshift({
+    ...tier, id: "basic", display_name: "Basic", default_buy_limit: 3,
+  });
+  tier.requirements = [{ is_or: false, kind: { ShopPurchase: { purchase_id: "basic", amount: 2 } } }];
+  const initial = buildTestProfile(catalog);
+  initial.shop_purchases = { [tier.id]: 1, basic: 1 };
+  function Harness() {
+    const [profile, setProfile] = useState(initial);
+    return <UnlocksPanel catalog={catalog} profile={profile} previewLocked={false} onChangeProfile={setProfile} />;
+  }
+  render(<Harness />);
+  await user.click(screen.getByRole("button", { name: "Shop Purchases" }));
+  expect(screen.getByText(/Requirements unmet.*Basic.*1\/2/)).toBeInTheDocument();
+  await user.click(screen.getByLabelText("Purchased Auto Eat - Tier II"));
+  expect(screen.queryByText(tier.display_name)).toBeNull();
+  const input = screen.getByLabelText("Basic count");
+  await user.clear(input);
+  await user.type(input, "2");
+  expect(screen.getByText("Purchased 2/3 · More available")).toBeInTheDocument();
+  expect(screen.getByText("Available")).toBeInTheDocument();
+  await user.click(screen.getByLabelText("Purchased Auto Eat - Tier II"));
+  expect(screen.getByText("Purchased")).toBeInTheDocument();
+});
+
+it("preserves uncapped shop counts above 9999 and removes zero purchases", async () => {
+  const user = userEvent.setup();
+  const catalog = buildMockCatalog();
+  const purchase = catalog.shop_purchases[0];
+  purchase.default_buy_limit = 0;
+  const profile = buildTestProfile(catalog);
+  const change = vi.fn();
+  render(
+    <UnlocksPanel catalog={catalog} profile={profile} previewLocked={false} onChangeProfile={change} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Shop Purchases" }));
+  const input = screen.getByLabelText(`${purchase.display_name} count`);
+  await user.clear(input);
+  await user.type(input, "12500");
+  expect(change.mock.lastCall?.[0].shop_purchases).toEqual({ [purchase.id]: 12500 });
+  await user.clear(input);
+  await user.tab();
+  expect(change.mock.lastCall?.[0].shop_purchases).toEqual({});
+});
+
+it("clears only the newly completed quest from unclaimed rewards", async () => {
+  const user = userEvent.setup();
+  const catalog = buildMockCatalog();
+  const profile = buildTestProfile(catalog);
+  profile.claimable_quests = [catalog.quests[0].id, "MelvorBase:Other"];
+  const change = vi.fn();
+  render(
+    <UnlocksPanel catalog={catalog} profile={profile} previewLocked={false} onChangeProfile={change} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Quests & Pets" }));
+  const quest = screen.getByRole("checkbox", { name: /First Steps/ });
+  expect(quest).not.toBeChecked();
+  await user.click(quest);
+  expect(change.mock.lastCall?.[0].completed_quests).toContain(catalog.quests[0].id);
+  expect(change.mock.lastCall?.[0].claimable_quests).toEqual(["MelvorBase:Other"]);
 });

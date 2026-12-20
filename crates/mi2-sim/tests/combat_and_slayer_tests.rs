@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mi2_data::profile::{
@@ -16,10 +16,8 @@ use mi2_data::{
     FoodCapability, GameCatalog, Imbuement, Item, ItemCapabilities, ItemQty, ItemRange, LevelRatio,
     MagicSpell, ModifierBundle, NamedIconEntry, OvergrowthEffect, Prayer, PrayerSlot, ShopProvides,
     ShopPurchase, SlayerBlockSlot, SlayerMaster, StatKey, ToolbeltCapability, ToolbeltSlot,
-    TypedData, WeaponCapability, WeaponType, WeightedItemDrop, load_catalog,
+    TypedData, WeaponCapability, WeaponType, WeightedItemDrop,
 };
-use mi2_pck::steam::detect_melvor_install;
-use mi2_pck::{ExtractedBundle, extract_game_bundle};
 use mi2_sim::combat::{
     CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget, MicroBracketCache,
     SlayerStopCondition, build_encounter_summary, compute_accuracy_rating,
@@ -33,7 +31,6 @@ use mi2_sim::skills::ProgressionMode;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
-use tempfile::TempDir;
 
 fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
@@ -1689,8 +1686,7 @@ fn test_combat_status_effects_and_passives() {
 
 // ==================== Test 3: Auto-Eat, Death Risk & Finite Food Depletion (Review Focus #3) ====================
 
-#[test]
-fn test_combat_tick_autoeat_and_death_risk() {
+fn bruiser_catalog() -> GameCatalog {
     let mut catalog = base_combat_catalog();
 
     // (a) Safe Monster: deals consistent ~30-50 damage vs player with 400 MaxHP (threshold 100 HP)
@@ -1729,6 +1725,122 @@ fn test_combat_tick_autoeat_and_death_risk() {
             ignore_completion: false,
         },
     );
+
+    catalog
+}
+
+#[test]
+fn food_earned_on_a_kill_supplies_later_fights_only() {
+    const FOOD: &str = "MelvorBase:TestFood";
+    const ENEMY: &str = "MelvorBase:SafeBruiser";
+    let mut catalog = bruiser_catalog();
+    let profile = combat_profile(40);
+    let supplies = |held: u64| {
+        let mut loadout = SkillLoadout::default();
+        loadout.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestStaff".into());
+        loadout.attack_stance = Some("MelvorBase:Offensive".into());
+        loadout.magic_spell = Some("MelvorBase:TestAirSpell".into());
+        loadout.rune_depletion_mode = DepletionMode::Infinite;
+        let mut food = ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete);
+        food.quantity_override = Some(held);
+        loadout.food = Some(food);
+        loadout
+    };
+    let fight = |catalog: &GameCatalog, held: u64, kills| {
+        simulate_combat_trial(
+            catalog, &profile, &supplies(held), &CombatTarget::Enemy(ENEMY.into()),
+            CombatStopCondition::Kills(kills), None, &mut Xoshiro256PlusPlus::seed_from_u64(101),
+        )
+    };
+    let first = fight(&catalog, 10_000, 1);
+    let full = fight(&catalog, 10_000, 20);
+    assert!(first.food_consumed > 0 && full.food_consumed > first.food_consumed);
+    assert_eq!(full.kills, 20);
+    let held = first.food_consumed;
+    assert!(fight(&catalog, held, 20).kills < 20);
+    catalog.enemies.get_mut(ENEMY).unwrap().drops.fixed_items.push(ItemRange {
+        item_id: FOOD.into(), min_quantity: 1000, max_quantity: 1000,
+    });
+    let prior = fight(&catalog, 0, 20);
+    assert_eq!(prior.kills, 0, "a drop cannot fund the fight that earns it");
+    let result = fight(&catalog, held, 20);
+    assert_eq!(result.kills, 20, "empty selection must reactivate after the first kill");
+    assert_eq!(result.food_consumed, full.food_consumed);
+    assert_eq!(result.food_from_loot[FOOD], full.food_consumed - held);
+    assert_eq!(result.items_looted[FOOD], 20_000);
+    assert!(result.food_exhausted, "the initial stack briefly hit zero");
+    let spare = fight(&catalog, held + 1, 20);
+    assert!(!spare.food_exhausted);
+    assert_eq!(spare.food_consumed, result.food_consumed);
+    assert_eq!(result.food_required, first.food_required);
+    assert_eq!(result.required_items[FOOD], first.required_items[FOOD]);
+    assert_eq!(result.elapsed_ticks, full.elapsed_ticks);
+
+    let cache = MicroBracketCache::with_sample_count(8);
+    let cached = simulate_combat_trial(
+        &catalog, &profile, &supplies(10_000), &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(20), Some(&cache), &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    assert_eq!(cached.cache_bootstrapped_encounters, 0);
+    assert_eq!(cached.items_looted[FOOD], 20_000);
+    assert!(cached.food_from_loot[FOOD] > 0);
+    assert!(cached.food_required < cached.food_consumed);
+
+    // This enemy normally drops 1,000 units. The waves give none, and
+    // only the completion reward is available to the next clear.
+    let dungeon = "test:Pantry";
+    let mut rewards = DropPool::default();
+    rewards.fixed_items.push(ItemRange {
+        item_id: FOOD.into(), min_quantity: 500, max_quantity: 500,
+    });
+    catalog.dungeons.insert(dungeon.into(), Dungeon {
+        id: dungeon.into(), display_name: "Pantry".into(), icon: String::new(),
+        category: "MelvorBase:Dungeons".into(), difficulty: None, darkness: 0,
+        waves: vec![DungeonWave {
+            enemies: vec![DungeonWaveEnemy { enemy_id: ENEMY.into(), weight: 1.0 }],
+            count: 2,
+        }],
+        rewards, passives: vec![], effect: None,
+        unlock_requirements: vec![], display_requirements: vec![],
+    });
+    let clear = |n| simulate_combat_trial(
+        &catalog, &profile, &supplies(10_000), &CombatTarget::Dungeon(dungeon.into()),
+        CombatStopCondition::DungeonClears(n), None, &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    let one = clear(1);
+    let three = clear(3);
+    assert!(one.food_from_loot.is_empty());
+    assert_eq!(three.dungeon_clears, 3);
+    assert_eq!(three.items_looted[FOOD], 1_500);
+    assert!(three.food_consumed > one.food_consumed);
+    assert_eq!(three.food_from_loot[FOOD], three.food_consumed - one.food_consumed);
+    assert_eq!(three.food_required, one.food_required);
+
+    let safe = catalog.enemies.get_mut(ENEMY).unwrap();
+    safe.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 1)]);
+    safe.stats.stats = BTreeMap::from([("MelvorBase:AttackInterval".into(), 300_000.)]);
+    safe.drops.fixed_items[0].min_quantity = 1;
+    safe.drops.fixed_items[0].max_quantity = 500;
+    // The cache clamps sample count to at least 8 timing templates. Sampling
+    // 64 seeds and seeing >8 distinct loot rolls proves loot is rerolled per
+    // encounter rather than replayed from the cached timing templates.
+    let cache = MicroBracketCache::with_sample_count(1);
+    let mut draws = BTreeSet::new();
+    for seed in 0..64 {
+        let roll = simulate_combat_trial(
+            &catalog, &profile, &supplies(10_000), &CombatTarget::Enemy(ENEMY.into()),
+            CombatStopCondition::Kills(1), Some(&cache), &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+        );
+        assert_eq!(roll.cache_bootstrapped_encounters, 1);
+        assert!(roll.food_from_loot.is_empty());
+        draws.insert(roll.items_looted[FOOD]);
+    }
+    assert!(draws.len() > 8, "expected >8 distinct loot draws across 64 cached encounters, got {}", draws.len());
+}
+
+#[test]
+fn test_combat_tick_autoeat_and_death_risk() {
+    let mut catalog = bruiser_catalog();
 
     // (b) Lethal One-Shot Boss: unavoidable MaxHit=200 attack vs player with 400 MaxHP (threshold 100 HP)
     catalog.attacks.insert(
@@ -2217,8 +2329,7 @@ fn test_dungeon_wave_progression_and_chest_drops() {
 
 // ==================== Test 5: Slayer Master Task Loop, Blocks, Skips, Extensions & Coins ====================
 
-#[test]
-fn test_slayer_master_task_loop_blocks_skips_and_coins() {
+fn slayer_task_catalog() -> GameCatalog {
     let mut catalog = base_combat_catalog();
 
     // Create 4 enemies in 1 Slayer Area:
@@ -2314,6 +2425,52 @@ fn test_slayer_master_task_loop_blocks_skips_and_coins() {
         },
     );
 
+    catalog
+}
+
+#[test]
+fn combat_guild_records_the_fatal_slayer_enemy_and_stops_on_invalid_or_empty_goals() {
+    let mut catalog = slayer_task_catalog();
+    let profile = combat_profile(1);
+    let setup = SkillLoadout::default();
+    let cfg = CombatSimConfig {
+        mastery_skill_id: Some("MelvorBase:Slayer".into()),
+        stop_on_death: true,
+        ..Default::default()
+    };
+    for enemy in catalog.enemies.values_mut() {
+        for stat in ["MelvorBase:Attack", "MelvorBase:Strength", "MelvorBase:Hitpoints"] {
+            enemy.levels.insert(stat.into(), 99);
+        }
+        enemy.stats.stats.insert("MelvorBase:MeleeStrengthBonus".into(), 400.);
+    }
+    let master = CombatTarget::SlayerMaster("MelvorBase:TestMaster".into());
+    let run = |target, stop| simulate_combat_trial_with_config(
+        &catalog, &profile, &setup, target, stop, None, &cfg, &mut Xoshiro256PlusPlus::seed_from_u64(47),
+    );
+    let out = run(&master, CombatStopCondition::DurationHours(1.));
+    assert_eq!(out.stop_reason, CombatStopReason::PlayerDied);
+    let summary = out.encounter_summary.as_ref().unwrap();
+    assert!(summary.target_id.starts_with("MelvorBase:Enemy"));
+    assert!(summary.lethal_oneshot_warning);
+    let enemy = CombatTarget::Enemy(summary.target_id.clone());
+    for target in [&master, &enemy] {
+        for (goals, reason) in [
+            (vec![], CombatStopReason::MasteryReached),
+            (vec![("unknown".into(), 0)], CombatStopReason::MasteryReached),
+            (vec![("unknown".into(), 1)], CombatStopReason::InvalidTarget),
+        ] {
+            let out = run(target, CombatStopCondition::MasteryTasks(goals));
+            assert_eq!(out.stop_reason, reason);
+            assert_eq!(out.encounters_attempted, 0);
+            assert_eq!(out.elapsed_ticks, 0);
+        }
+    }
+}
+
+#[test]
+fn test_slayer_master_task_loop_blocks_skips_and_coins() {
+    let catalog = slayer_task_catalog();
     let mut profile = combat_profile(50);
     profile.set_skill_level("MelvorBase:Slayer", 10);
     // Start with plenty of Slayer Coins for rerolls/extensions
@@ -2613,6 +2770,37 @@ fn test_micro_bracket_cache_matches_direct_tick_distribution() {
         ..CombatSimConfig::default()
     };
 
+    let target = CombatTarget::Enemy("MelvorBase:FlameKnight".to_string());
+    let run_burning_enemy = |cache| {
+        simulate_combat_trial_with_config(
+            &catalog,
+            &profile,
+            &loadout,
+            &target,
+            CombatStopCondition::Kills(100),
+            cache,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(8080),
+        )
+    };
+    let uncached = run_burning_enemy(None);
+    let cache = MicroBracketCache::with_sample_count(128);
+    let bypassed = run_burning_enemy(Some(&cache));
+    assert!(uncached.food_consumed > 0);
+    assert!(!bypassed.used_cache);
+    assert_eq!(
+        serde_json::to_value(bypassed).unwrap(),
+        serde_json::to_value(uncached).unwrap(),
+    );
+
+    // Keep the lengthy fight and stochastic loot, with no player damage before the kill.
+    let enemy = catalog.enemies.get_mut("MelvorBase:FlameKnight").unwrap();
+    enemy.attacks.clear();
+    enemy
+        .stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 300_000.0);
+
     // 1. Direct literal 1,000 kills (no cache)
     let t0 = Instant::now();
     let mut rng_direct = Xoshiro256PlusPlus::seed_from_u64(8080);
@@ -2629,6 +2817,21 @@ fn test_micro_bracket_cache_matches_direct_tick_distribution() {
     let direct_elapsed = t0.elapsed();
 
     // 2. Warm up MicroBracketCache (128 literal samples) then bootstrap 1,000 kills
+    let clock = "MelvorBase:CookingTotalTimeSpent";
+    catalog.skills.insert("MelvorBase:Cooking".into(), mi2_data::Skill {
+        id: "MelvorBase:Cooking".into(),
+        display_name: "Cooking".into(),
+        icon: String::new(),
+        is_combat: false,
+        category: None,
+        requirements: vec![Requirement {
+            is_or: false,
+            kind: RequirementKind::ItemStatistic {
+                statistic_id: "Found".into(), item_id: "permit".into(), value: 2.,
+            },
+        }],
+    });
+    catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
     let cache = MicroBracketCache::with_sample_count(128);
     let mut rng_warm = Xoshiro256PlusPlus::seed_from_u64(9090);
     let _warm = simulate_combat_trial_with_config(
@@ -2660,6 +2863,28 @@ fn test_micro_bracket_cache_matches_direct_tick_distribution() {
     assert_eq!(cached.kills, 1000);
     assert!(cached.used_cache);
     assert_eq!(cached.cache_bootstrapped_encounters, 1000);
+
+    // A reimport can advance an unrelated action clock and loot counters.
+    // It must preserve both the warm entry and the draws after a cold start.
+    let replay = |p: &PlayerProfile, c: &MicroBracketCache| simulate_combat_trial_with_config(
+        &catalog, p, &loadout, &target, CombatStopCondition::Kills(1000), Some(c), &cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(9191),
+    );
+    let mut next = profile.clone();
+    next.simple_statistics.insert(clock.into(), 600_000.);
+    let warm = replay(&next, &cache);
+    assert_eq!(warm.elapsed_ticks, cached.elapsed_ticks, "non-gameplay timer changed samples");
+    next.item_statistics.entry("Found".into()).or_default().insert("feather".into(), 3.);
+    let fresh = MicroBracketCache::with_sample_count(128);
+    for c in [&cache, &fresh] {
+        let result = replay(&next, c);
+        assert_eq!(result.elapsed_ticks, cached.elapsed_ticks);
+        assert_eq!(serde_json::to_value(result).unwrap(), serde_json::to_value(&cached).unwrap());
+        assert_eq!(c.len(), 1);
+    }
+    next.item_statistics.get_mut("Found").unwrap().insert("permit".into(), 2.);
+    replay(&next, &cache);
+    assert_eq!(cache.len(), 2, "unlock statistic must stay in the key");
 
     let kph_rel_err = (cached.kills_per_hr - direct.kills_per_hr).abs() / direct.kills_per_hr;
     let fph_rel_err =
@@ -2904,30 +3129,9 @@ fn test_combat_imbuements_consumes_on_and_dynamic_level_ups() {
 
 // ==================== Live MelvorBase.json Integration Helper & Test ====================
 
-struct SharedRealBundle {
-    _tempdir: TempDir,
-    _bundle: ExtractedBundle,
-    catalog: GameCatalog,
-}
-
-static REAL_BUNDLE: OnceLock<Option<SharedRealBundle>> = OnceLock::new();
-
-fn real_catalog() -> Option<&'static GameCatalog> {
-    REAL_BUNDLE
-        .get_or_init(|| {
-            let install = detect_melvor_install(None).ok()?;
-            let tempdir = TempDir::new().ok()?;
-            let bundle = extract_game_bundle(&install, tempdir.path()).ok()?;
-            let catalog = load_catalog(&bundle).ok()?;
-            Some(SharedRealBundle {
-                _tempdir: tempdir,
-                _bundle: bundle,
-                catalog,
-            })
-        })
-        .as_ref()
-        .map(|s| &s.catalog)
-}
+#[path = "support/real_catalog.rs"]
+mod installed;
+use installed::real_catalog;
 
 #[test]
 fn test_live_catalog_combat_enemy_dungeon_and_slayer_master() {
@@ -4992,7 +5196,7 @@ fn test_micro_bracket_cache_safety_guards_and_key_completeness() {
             icon: String::new(),
             levels: BTreeMap::from([("MelvorBase:Hitpoints".to_string(), 2)]),
             stats: CombatStatsBlock {
-                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 3000.0)]),
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".to_string(), 300_000.0)]),
                 power_ratings: BTreeMap::from([("MelvorBase:Normal".to_string(), 10.0)]),
                 protection_ratings: BTreeMap::new(),
             },
@@ -7349,4 +7553,675 @@ fn test_wave_b_slayer_mid_task_potion_depletion_unlock_blocks_and_telemetry() {
         Some(out_tel.total_kills),
         "SlayerTaskOutcome::ammo_consumed_by_item must track per-item ammo consumed"
     );
+}
+
+#[test]
+fn slayer_preserves_per_enemy_food_ammo_and_override_deposits() {
+    const FOOD_B: &str = "MelvorBase:ExpensiveFood";
+    const MASTER: &str = "test:Master";
+    const ENEMY_A: &str = "test:Dropper";
+    const ENEMY_B: &str = "test:Eater";
+    let mut catalog = bruiser_catalog();
+    catalog.items.get_mut("MelvorBase:TestFood").unwrap().sells_for.quantity = 2;
+    let mut food_b = catalog.items["MelvorBase:TestFood"].clone();
+    food_b.id = FOOD_B.into();
+    food_b.display_name = "Expensive Food".into();
+    food_b.sells_for.quantity = 50;
+    food_b.capabilities.food.as_mut().unwrap().bonuses = Some(ModifierBundle {
+        global: Vec::new(),
+        component: vec![ComponentModifier {
+            stat: StatKey {
+                stats_type: "MelvorBase:SlayerTasksStats".into(),
+                name: "PercentSlayerCoins".into(),
+            },
+            value: 10.0,
+            local_context: None,
+            from_context: None,
+            condition: None,
+            scaling: None,
+        }],
+        ..Default::default()
+    });
+    catalog.items.insert(FOOD_B.into(), food_b);
+    let mut dropper = catalog.enemies["MelvorBase:SafeBruiser"].clone();
+    dropper.id = ENEMY_A.into();
+    dropper.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 1)]);
+    dropper.drops.fixed_items = vec![ItemRange {
+        item_id: FOOD_B.into(),
+        min_quantity: 10,
+        max_quantity: 10,
+    }];
+    let eater = Enemy {
+        id: ENEMY_B.into(),
+        display_name: "Eater".into(),
+        levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 100)]),
+        ..catalog.enemies["MelvorBase:SafeBruiser"].clone()
+    };
+    catalog.enemies.insert(ENEMY_A.into(), dropper);
+    catalog.enemies.insert(ENEMY_B.into(), eater);
+    catalog.combat_areas.insert(
+        "test:Area".into(),
+        CombatArea {
+            id: "test:Area".into(),
+            display_name: "Area".into(),
+            icon: String::new(),
+            category: "MelvorBase:CombatAreas".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec![ENEMY_A.into(), ENEMY_B.into()],
+            effect: None,
+            passives: Vec::new(),
+            rewards: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.slayer_masters.insert(
+        MASTER.into(),
+        SlayerMaster {
+            id: MASTER.into(),
+            display_name: "Master".into(),
+            icon: String::new(),
+            areas: vec!["test:Area".into()],
+            unlock_requirements: vec![],
+            base_task_length: 1,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 0,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".into(),
+        },
+    );
+
+    // Pre-seeding overrides lets Enemy A's 10 dropped FOOD_B add to Enemy B's override of 2 (= 12).
+    let mut profile = combat_profile(40);
+    let mut kit_a = SkillLoadout::default();
+    kit_a.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestStaff".into());
+    kit_a.attack_stance = Some("MelvorBase:Offensive".into());
+    kit_a.magic_spell = Some("MelvorBase:TestAirSpell".into());
+    kit_a.rune_depletion_mode = DepletionMode::Infinite;
+    let mut kit_b = kit_a.clone();
+    let mut fb_slot = ConsumableSlotConfig::new(FOOD_B, DepletionMode::Deplete);
+    fb_slot.quantity_override = Some(2);
+    kit_b.food = Some(fb_slot);
+    profile.skill_loadouts.insert("MelvorBase:Combat".into(), kit_a.clone());
+    profile.slayer_preferences.enemy_loadouts.insert(ENEMY_A.into(), kit_a);
+    profile.slayer_preferences.enemy_loadouts.insert(ENEMY_B.into(), kit_b);
+
+    let cfg = CombatSimConfig {
+        ignore_unlock_requirements: true,
+        stop_on_death: false,
+        ..Default::default()
+    };
+    let mut saw_override_plus_drops = false;
+    for seed in 1..60 {
+        let out = simulate_slayer_master_trial_with_config(
+            &catalog, &profile, MASTER, SlayerStopCondition::Tasks(4), None, &cfg, &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+        );
+        let eaten_b = out.food_consumed_by_item.get(FOOD_B).copied().unwrap_or(0);
+        let from_loot_b = out.food_from_loot.get(FOOD_B).copied().unwrap_or(0);
+        if eaten_b > 2 && from_loot_b > 0 {
+            saw_override_plus_drops = true;
+            assert!(
+                eaten_b - from_loot_b <= 2,
+                "external consumption of FOOD_B ({}) must not exceed its 2-unit starting override (eaten={eaten_b}, from_loot={from_loot_b})",
+                eaten_b - from_loot_b
+            );
+            break;
+        }
+    }
+    assert!(saw_override_plus_drops, "expected Enemy B to keep Enemy A's dropped FOOD_B on top of its 2-unit override");
+}
+
+#[test]
+fn zero_starting_food_override_reactivates_passive_bonus_after_kill() {
+    const FOOD: &str = "MelvorBase:TestFood";
+    const ENEMY: &str = "MelvorBase:SafeBruiser";
+    let mut catalog = bruiser_catalog();
+    catalog.items.get_mut(FOOD).unwrap().capabilities.food.as_mut().unwrap().bonuses =
+        Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Character".into(),
+                    name: "FlatMaxHit".into(),
+                },
+                value: 50.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            ..Default::default()
+        });
+    let enemy = catalog.enemies.get_mut(ENEMY).unwrap();
+    enemy.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 100)]);
+    enemy.stats.stats = BTreeMap::from([("MelvorBase:AttackInterval".into(), 300_000.)]);
+    enemy.drops.fixed_items = vec![ItemRange {
+        item_id: FOOD.into(),
+        min_quantity: 50,
+        max_quantity: 50,
+    }];
+    let profile = combat_profile(40);
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestStaff".into());
+    loadout.attack_stance = Some("MelvorBase:Offensive".into());
+    loadout.magic_spell = Some("MelvorBase:TestAirSpell".into());
+    loadout.rune_depletion_mode = DepletionMode::Infinite;
+    let mut food = ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete);
+    food.quantity_override = Some(0);
+    loadout.food = Some(food);
+
+    let one_kill = simulate_combat_trial(
+        &catalog, &profile, &loadout, &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(1), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    let two_kills = simulate_combat_trial(
+        &catalog, &profile, &loadout, &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(2), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    // Kill 1 fought without the food bonus; the kill-1 drop restores the bonus
+    // for the post-kill refresh and subsequent kills despite `quantity_override: Some(0)`.
+    assert!(one_kill.items_looted[FOOD] >= 50);
+    assert_eq!(one_kill.final_stats.component_value("MelvorBase:Character", "FlatMaxHit"), 50.0);
+    let no_drop_cat = {
+        let mut c = catalog.clone();
+        c.enemies.get_mut(ENEMY).unwrap().drops.fixed_items.clear();
+        c
+    };
+    let no_drop = simulate_combat_trial(
+        &no_drop_cat, &profile, &loadout, &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(1), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    assert_eq!(no_drop.final_stats.component_value("MelvorBase:Character", "FlatMaxHit"), 0.0);
+    assert!(
+        two_kills.encounter_summary.unwrap().player_snapshot.max_hit
+            > no_drop.encounter_summary.unwrap().player_snapshot.max_hit,
+        "kill 2 encounter must receive the restored +50 FlatMaxHit food bonus"
+    );
+}
+
+#[test]
+fn calculator_reports_gross_food_and_prices_net_food_yield() {
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_sim::chain::{CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+    use std::sync::Arc;
+
+    const FOOD: &str = "MelvorBase:TestFood";
+    const ENEMY: &str = "MelvorBase:SafeBruiser";
+    let mut catalog = bruiser_catalog();
+    catalog.items.get_mut(FOOD).unwrap().sells_for.quantity = 10;
+    catalog.enemies.get_mut(ENEMY).unwrap().drops.fixed_items = vec![ItemRange {
+        item_id: FOOD.into(),
+        min_quantity: 100,
+        max_quantity: 100,
+    }];
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    let catalog = Arc::new(catalog);
+
+    let mut profile = combat_profile(40);
+    profile.owned_pool.set_bank_quantity(FOOD, 1_000);
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestStaff".into());
+    loadout.attack_stance = Some("MelvorBase:Offensive".into());
+    loadout.magic_spell = Some("MelvorBase:TestAirSpell".into());
+    loadout.rune_depletion_mode = DepletionMode::Infinite;
+    loadout.food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete));
+    profile.skill_loadouts.insert("MelvorBase:Combat".into(), loadout.clone());
+
+    let raw = simulate_combat_trial(
+        &catalog, &profile, &loadout, &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(10), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    let from_loot = raw.food_from_loot.get(FOOD).copied().unwrap_or(0);
+    assert!(from_loot > 0 && raw.food_consumed > from_loot);
+
+    let runner = SimRunner::new(catalog.clone(), profile.clone());
+    let mut req = ChainRequest::new(profile.clone(), ChainTarget::Combat(CombatTarget::Enemy(ENEMY.into())));
+    req.mode = CalcMode::TargetQuantity(10);
+    req.objective = ObjectiveMetric::FastestTime;
+    req.denominator = RateDenominator::WallClockMax;
+    req.seed = 42;
+    req.stage1_trials = 1;
+    req.stage2_trials = 1;
+    let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+    let expected_external = raw.food_consumed - from_loot;
+    assert_eq!(
+        (report.food_per_hr * report.denominator_hours).round() as u64,
+        raw.food_consumed,
+        "telemetry should report gross food consumed"
+    );
+    let food_usage = report
+        .root
+        .consumables
+        .iter()
+        .find(|u| u.item_id == FOOD)
+        .expect("root should record external food usage");
+    assert_eq!(
+        food_usage.total_consumed.round() as u64,
+        expected_external,
+        "inventory settlement should charge only net external food"
+    );
+
+    // Supplier pricing test: FastEnemy drops 2 selected food/kill and player eats some drops
+    // during a 5-kill probe; AltEnemy takes longer per kill than FastEnemy gross, yet shorter
+    // per net delivered food after deducting eaten drops.
+    let mut cat2 = (*catalog).clone();
+    let mut fast_enemy = cat2.enemies[ENEMY].clone();
+    fast_enemy.drops.fixed_items = vec![ItemRange {
+        item_id: FOOD.into(),
+        min_quantity: 2,
+        max_quantity: 2,
+    }];
+    cat2.enemies.insert(ENEMY.into(), fast_enemy);
+    let p_probe = simulate_combat_trial(
+        &cat2, &profile, &loadout, &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(5), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    let eaten = p_probe.food_from_loot.get(FOOD).copied().unwrap_or(0);
+    assert!(eaten > 0, "expected selected food drop to be eaten during 5-kill probe");
+    let net = 10u64.saturating_sub(eaten);
+    assert!(net > 0 && net < 10, "expected 0 < net < 10, got net={net} eaten={eaten}");
+    let fast_gross_h_per_item = p_probe.elapsed_hours / 10.0;
+    let fast_net_h_per_item = p_probe.elapsed_hours / net as f64;
+    // Choose a harmless AltDropper whose per-item time lies strictly between
+    // SafeBruiser's gross time/item and SafeBruiser's net time/item (after
+    // deducting eaten food drops), so gross pricing picks SafeBruiser while
+    // net pricing must pick AltDropper.
+    let mut alt_enemy = cat2.enemies[ENEMY].clone();
+    alt_enemy.id = "test:AltDropper".into();
+    alt_enemy.stats.stats.insert("MelvorBase:AttackInterval".into(), 300_000.0);
+    alt_enemy.drops.fixed_items = vec![ItemRange {
+        item_id: FOOD.into(),
+        min_quantity: 2,
+        max_quantity: 2,
+    }];
+    let mut picked_hp = None;
+    for hp in (50..=5000).step_by(50) {
+        alt_enemy.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), hp)]);
+        cat2.enemies.insert("test:AltDropper".into(), alt_enemy.clone());
+        let p_alt = simulate_combat_trial(
+            &cat2, &profile, &loadout, &CombatTarget::Enemy("test:AltDropper".into()),
+            CombatStopCondition::Kills(5), None, &mut Xoshiro256PlusPlus::seed_from_u64(42),
+        );
+        assert!(p_alt.food_from_loot.is_empty(), "harmless alt must not eat its drops");
+        let alt_h_per_item = p_alt.elapsed_hours / 10.0;
+        if alt_h_per_item > fast_gross_h_per_item * 1.05 && alt_h_per_item < fast_net_h_per_item * 0.95 {
+            picked_hp = Some((hp, alt_h_per_item));
+            break;
+        }
+    }
+    let (_hp, alt_h_per_item) = picked_hp.unwrap_or_else(|| {
+        panic!("could not bracket alt between gross={fast_gross_h_per_item:.6} and net={fast_net_h_per_item:.6}");
+    });
+    assert!(alt_h_per_item > fast_gross_h_per_item && alt_h_per_item < fast_net_h_per_item);
+    cat2.acquisition_index = AcquisitionIndex::build(&cat2);
+    let runner2 = SimRunner::new(Arc::new(cat2), profile.clone());
+    let mut food_req = ChainRequest::new(profile, ChainTarget::Item { item_id: FOOD.into() });
+    food_req.mode = CalcMode::TargetQuantity(5);
+    food_req.objective = ObjectiveMetric::FastestTime;
+    food_req.denominator = RateDenominator::WallClockMax;
+    food_req.seed = 42;
+    food_req.stage1_trials = 1;
+    food_req.stage2_trials = 1;
+    food_req.node_overrides.insert(
+        FOOD.into(),
+        ChainNodeOverride {
+            use_bank_first: Some(false),
+            ..Default::default()
+        },
+    );
+    let food_report = runner2.run_chain_two_stage(&food_req, &SimJobToken::new(), |_| {}).unwrap();
+    assert_eq!(food_report.root.source_id, "enemy:test:AltDropper");
+}
+
+#[test]
+fn slayer_override_zero_keeps_dropped_food_and_tracks_mixed_finite_debits() {
+    const FOOD: &str = "MelvorBase:TestFood";
+    const DROPPER: &str = "MelvorBase:DropperMob";
+    const HITTER: &str = "MelvorBase:HitterMob";
+
+    let mut catalog = base_combat_catalog();
+    catalog.items.get_mut(FOOD).unwrap().capabilities.food = Some(FoodCapability {
+        base_healing: 250,
+        bonuses: Some(ModifierBundle {
+            component: vec![comp_mod(
+                "MelvorBase:Character",
+                "FlatMaxHit",
+                500.0,
+                char_ctx("Player"),
+            )],
+            ..Default::default()
+        }),
+        bonuses_component: Some(mi2_data::ComponentRef {
+            entity: "MelvorBase:Combat".into(),
+            component: "Food".into(),
+        }),
+    });
+    catalog.attacks.insert(
+        "MelvorBase:Steady80".into(),
+        Attack {
+            id: "MelvorBase:Steady80".into(),
+            display_name: "Steady 80".into(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{
+                    "Character": "Attacker",
+                    "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 80 } }
+                }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: Vec::new(),
+            on_hit_effects: Vec::new(),
+        },
+    );
+    let make_mob = |id: &str, atk_interval: f64, drops: Vec<ItemRange>| Enemy {
+        id: id.into(),
+        display_name: id.into(),
+        icon: String::new(),
+        levels: BTreeMap::from([
+            ("MelvorBase:Attack".into(), 10),
+            ("MelvorBase:Strength".into(), 10),
+            ("MelvorBase:Defence".into(), 1),
+            ("MelvorBase:Hitpoints".into(), 15),
+        ]),
+        stats: CombatStatsBlock {
+            stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), atk_interval)]),
+            power_ratings: BTreeMap::from([("MelvorBase:Normal".into(), 100.0)]),
+            protection_ratings: BTreeMap::new(),
+        },
+        damage_type: Some("MelvorBase:Normal".into()),
+        element: Some("MelvorBase:Neutral".into()),
+        stances: vec![EnemyStanceWeight {
+            stance_id: "MelvorBase:Stab".into(),
+            weight: 1.0,
+        }],
+        drops: DropPool {
+            fixed_items: drops,
+            ..Default::default()
+        },
+        attacks: vec![AttackChance {
+            attack_id: "MelvorBase:Steady80".into(),
+            chance: 1.0,
+        }],
+        passives: Vec::new(),
+        requirements: Vec::new(),
+        display_requirements: Vec::new(),
+        ignore_completion: false,
+    };
+    catalog.enemies.insert(
+        DROPPER.into(),
+        make_mob(
+            DROPPER,
+            300_000.0,
+            vec![ItemRange {
+                item_id: FOOD.into(),
+                min_quantity: 10,
+                max_quantity: 10,
+            }],
+        ),
+    );
+    catalog
+        .enemies
+        .insert(HITTER.into(), make_mob(HITTER, 1000.0, Vec::new()));
+    catalog.combat_areas.insert(
+        "MelvorBase:MixArea".into(),
+        CombatArea {
+            id: "MelvorBase:MixArea".into(),
+            display_name: "Mix Area".into(),
+            icon: String::new(),
+            category: "MelvorBase:SlayerAreas".into(),
+            difficulty: None,
+            darkness: 0,
+            enemies: vec![DROPPER.into(), HITTER.into()],
+            rewards: None,
+            passives: Vec::new(),
+            effect: None,
+            unlock_requirements: Vec::new(),
+            display_requirements: Vec::new(),
+        },
+    );
+    catalog.slayer_masters.insert(
+        "MelvorBase:MixMaster".into(),
+        SlayerMaster {
+            id: "MelvorBase:MixMaster".into(),
+            display_name: "Mix Master".into(),
+            icon: String::new(),
+            areas: vec!["MelvorBase:MixArea".into()],
+            unlock_requirements: Vec::new(),
+            base_task_length: 1,
+            reroll_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 10,
+            },
+            block_slots: Vec::new(),
+            block_cost: CurrencyQty {
+                currency_id: "MelvorBase:SlayerCoins".into(),
+                quantity: 100,
+            },
+            reward_currency: "MelvorBase:SlayerCoins".into(),
+        },
+    );
+
+    // Part A: HitterMob override has quantity_override = Some(0), yet switching after
+    // DropperMob dropped 10 food keeps food active and heals from those drops.
+    let mut profile_a = combat_profile(30);
+    profile_a.set_skill_level("MelvorBase:Slayer", 1);
+    let mut zero_food = ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete);
+    zero_food.quantity_override = Some(0);
+    let mut base_a = SkillLoadout::default();
+    base_a
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "MelvorBase:TestSword".into());
+    base_a.attack_stance = Some("MelvorBase:Stab".into());
+    // Leave base_a.food = None so entering HitterMob actually runs switch_session_loadout.
+    let mut hitter_a = base_a.clone();
+    hitter_a.food = Some(zero_food);
+    profile_a
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), base_a);
+    profile_a
+        .slayer_preferences
+        .enemy_loadouts
+        .insert(HITTER.into(), hitter_a);
+
+    let mut verified_zero_override = false;
+    for seed in 1..40u64 {
+        let out = simulate_slayer_master_trial(
+            &catalog,
+            &profile_a,
+            "MelvorBase:MixMaster",
+            SlayerStopCondition::Tasks(8),
+            None,
+            &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+        );
+        if out.food_consumed > 0
+            && out.items_looted.get(FOOD).copied().unwrap_or(0) >= 10
+            && out.food_from_loot.get(FOOD).copied().unwrap_or(0) > 0
+        {
+            // Compare against a control with no food bonus to confirm the +50 FlatMaxHit
+            // bonus remained active after switching to HitterMob with quantity_override=Some(0).
+            let mut no_bonus_cat = catalog.clone();
+            no_bonus_cat
+                .items
+                .get_mut(FOOD)
+                .unwrap()
+                .capabilities
+                .food
+                .as_mut()
+                .unwrap()
+                .bonuses = None;
+            let control = simulate_slayer_master_trial(
+                &no_bonus_cat,
+                &profile_a,
+                "MelvorBase:MixMaster",
+                SlayerStopCondition::Tasks(8),
+                None,
+                &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+            );
+            let out_apk = out.player_attacks_performed as f64 / out.total_kills.max(1) as f64;
+            let ctrl_apk =
+                control.player_attacks_performed as f64 / control.total_kills.max(1) as f64;
+            assert!(
+                out_apk < ctrl_apk,
+                "seed {seed}: dropped food with quantity_override=Some(0) must retain +500 FlatMaxHit bonus (out: {} atk / {} kills = {out_apk:.2} deaths={}, ctrl: {} atk / {} kills = {ctrl_apk:.2} deaths={})",
+                out.player_attacks_performed,
+                out.total_kills,
+                out.deaths,
+                control.player_attacks_performed,
+                control.total_kills,
+                control.deaths,
+            );
+            verified_zero_override = true;
+            break;
+        }
+    }
+    assert!(
+        verified_zero_override,
+        "expected a seed where DropperMob feeds HitterMob through quantity_override=Some(0)"
+    );
+
+    // Part B: Mixed Infinite (default) and Deplete (HitterMob override) food records only
+    // finite_item_debits from the Deplete kit, capped at starting stock.
+    catalog.enemies.get_mut(DROPPER).unwrap().drops.fixed_items.clear();
+    catalog
+        .enemies
+        .get_mut(DROPPER)
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 1000.0);
+    let mut profile_b = combat_profile(30);
+    profile_b.set_skill_level("MelvorBase:Slayer", 1);
+    profile_b.owned_pool.set_bank_quantity(FOOD, 5);
+    let mut base_b = SkillLoadout::default();
+    base_b
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "MelvorBase:TestSword".into());
+    base_b.attack_stance = Some("MelvorBase:Stab".into());
+    base_b.food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Infinite));
+    let mut hitter_b = base_b.clone();
+    hitter_b.food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete));
+    profile_b
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), base_b);
+    profile_b
+        .slayer_preferences
+        .enemy_loadouts
+        .insert(HITTER.into(), hitter_b);
+
+    let mut verified_mixed = false;
+    for seed in 1..40u64 {
+        let out = simulate_slayer_master_trial(
+            &catalog,
+            &profile_b,
+            "MelvorBase:MixMaster",
+            SlayerStopCondition::Tasks(20),
+            None,
+            &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+        );
+        let debited = out.finite_item_debits.get(FOOD).copied().unwrap_or(0);
+        if debited > 0 && out.food_consumed > debited {
+            assert!(
+                debited <= 5,
+                "finite_item_debits ({debited}) must not exceed starting bank stock 5"
+            );
+            verified_mixed = true;
+            break;
+        }
+    }
+    assert!(
+        verified_mixed,
+        "expected mixed Infinite/Deplete Slayer trial to debit finite food strictly less than total consumed"
+    );
+}
+
+#[test]
+fn net_negative_food_supplier_is_rejected() {
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_sim::chain::{CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+    use std::sync::Arc;
+
+    const FOOD: &str = "MelvorBase:TestFood";
+    const ENEMY: &str = "MelvorBase:SafeBruiser";
+    let mut catalog = bruiser_catalog();
+    catalog.items.get_mut(FOOD).unwrap().capabilities.food = Some(FoodCapability {
+        base_healing: 20,
+        bonuses: None,
+        bonuses_component: None,
+    });
+    // SafeBruiser drops 1 food/kill while hitting hard enough that player eats >1 food/kill.
+    catalog.enemies.get_mut(ENEMY).unwrap().drops.fixed_items = vec![ItemRange {
+        item_id: FOOD.into(),
+        min_quantity: 1,
+        max_quantity: 1,
+    }];
+    let mut slow = catalog.enemies[ENEMY].clone();
+    slow.id = "test:SlowDropper".into();
+    slow.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 600)]);
+    slow.stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 300_000.0);
+    catalog.enemies.insert("test:SlowDropper".into(), slow);
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    let catalog = Arc::new(catalog);
+
+    let mut profile = combat_profile(40);
+    profile.owned_pool.set_bank_quantity(FOOD, 1_000);
+    let mut loadout = SkillLoadout::default();
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "MelvorBase:TestStaff".into());
+    loadout.attack_stance = Some("MelvorBase:Offensive".into());
+    loadout.magic_spell = Some("MelvorBase:TestAirSpell".into());
+    loadout.rune_depletion_mode = DepletionMode::Infinite;
+    loadout.food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete));
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), loadout.clone());
+
+    let probe = simulate_combat_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &CombatTarget::Enemy(ENEMY.into()),
+        CombatStopCondition::Kills(5),
+        None,
+        &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    assert!(
+        probe.food_consumed >= probe.kills,
+        "fixture must eat at least 1 food/kill (kills={}, consumed={})",
+        probe.kills,
+        probe.food_consumed
+    );
+
+    let runner = SimRunner::new(catalog, profile.clone());
+    let mut req = ChainRequest::new(profile, ChainTarget::Item { item_id: FOOD.into() });
+    req.mode = CalcMode::TargetQuantity(5);
+    req.objective = ObjectiveMetric::FastestTime;
+    req.denominator = RateDenominator::WallClockMax;
+    req.seed = 42;
+    req.stage1_trials = 1;
+    req.stage2_trials = 1;
+    req.node_overrides.insert(
+        FOOD.into(),
+        ChainNodeOverride {
+            use_bank_first: Some(false),
+            ..Default::default()
+        },
+    );
+    let rep = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .unwrap();
+    assert_eq!(rep.root.source_id, "enemy:test:SlowDropper");
 }

@@ -1,0 +1,13 @@
+# Shop display and cache audit · 2026-12-19
+
+- The catalog DTO passes effective requirements. Both the TypeScript evaluator and Rust requirements evaluator compare the profile count with the required amount. The simulator in crates/mi2-sim/src/stats.rs multiplies enabled shop bonuses by positive counts without rechecking purchase prerequisites. The upgrade ROI command delegates to runner.rs, which checks requirements and limits for new purchases.
+- Profile → Shop Purchases previously hid owned entries with unmet prerequisites. The editor now shows those counts and unmet reasons even with locked previews off. Available denotes eligibility independent of affordability. Uncapped entries accept counts through the profile's u32 range instead of stopping at 9,999.
+- Exact simulation keys already included purchases. Prior lookups ignored the profile fingerprint and could return a result from a different purchase state. The shared fingerprint now carries a separate shop signature checked during fallback, preserving slot replacement and prior results for unrelated changes.
+- Seven focused Vitest checks passed across shopCache, profile and simCacheAndGuides. Synthetic cases covered a two-purchase prerequisite, removing a hidden tier, 12,500 uncapped purchases, clearing to zero, reordered maps and added, removed or incremented purchases. No personal saves were used.
+- Remaining risk outside this patch applies to mounted CalculatorView and CombatLabView. Both select local report bundles by target and can retain an earlier report on a cache miss for the same target. The cache fix alone cannot clear component state. This path was inspected in source only.
+
+### Mounted report follow-up
+
+- Synthetic same-target rerenders reproduced both stale displays before the fix. The Bronze Bar tree and Goblin Auto-Eat badge remained visible after adding a purchase while replacement work was pending.
+- Both views now check the launching profile ID and purchase map alongside the target before displaying local results. The shop editor replaces the map on edits. Unrelated changes that retain it can keep controls mounted, including the Calculator preferred-source dropdown. Combat Lab retains the lookup request for prior previews and marks them separately so they cannot qualify as fresh recommendations.
+- Tests exercise late chain events, stage-one previews, out-of-order combat responses and switching profiles with the same purchases. Existing job and sequence guards handled the late callbacks. Both component suites passed (37 tests), as did TypeScript checking. No personal saves were used.

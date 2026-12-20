@@ -3,13 +3,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatHours } from "../../lib/format";
-import { evaluateUpgradeRoi } from "../../lib/ipc";
+import { cancelSim, evaluateUpgradeRoi } from "../../lib/ipc";
 import {
   buildRoiCacheKey,
   formatCacheAge,
   getCachedUpgradeRoi,
   setCachedUpgradeRoi,
+  subscribeSimCache,
 } from "../../lib/simCache";
+import {
+  acquireForegroundSim,
+  isKeyComputingInBackground,
+  subscribeBackgroundSimKey,
+  type ForegroundReleaseFn,
+} from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -22,6 +29,9 @@ import type {
 import { chainTargetKey, resolveIconForEntity } from "./TargetPicker";
 
 type RoiSourceFilter = "all" | "shop" | "astrology" | "agility_thieving" | "gear" | "mastery_pets";
+
+// Match prewarmCache.ts and simCache.ts default so Calculator & Rankings reuse prewarmed ROI entries.
+const ROI_MAX_RESULTS = 12;
 
 function formatUpgradeKindLabel(kind: UpgradeKind): string {
   switch (kind) {
@@ -83,18 +93,76 @@ export function UpgradeRoiWidget({
   const [sourceFilter, setSourceFilter] = useState<RoiSourceFilter>("all");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [report, setReport] = useState<UpgradeRoiReport | null>(null);
-  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
+  const [reportBundle, setReportBundle] = useState<{
+    cacheKey: string;
+    profileId: string;
+    report: UpgradeRoiReport;
+    cachedAtMs: number | null;
+  } | null>(null);
 
   const isMountedRef = useRef(true);
+  const loadingRef = useRef(false);
   const reqSeqRef = useRef(0);
+  const attachedBgKeyRef = useRef<string | null>(null);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const targetKey = target ? chainTargetKey(target) : null;
+
+  const releaseForegroundSlot = useCallback(() => {
+    if (foregroundReleaseRef.current) {
+      const release = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = null;
+      release();
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      const wasLoading = loadingRef.current;
+      isMountedRef.current = false;
+      loadingRef.current = false;
+      reqSeqRef.current += 1;
+      attachedBgKeyRef.current = null;
+      releaseForegroundSlot();
+      if (wasLoading) {
+        void cancelSim("upgrade_roi").catch(() => {});
+      }
+    };
+  }, [releaseForegroundSlot]);
+
+  const currentCacheKey = useMemo(() => {
+    if (!target || !catalog) return null;
+    return buildRoiCacheKey(
+      {
+        profile,
+        target,
+        objective,
+        use_bank_stock: useBankStock,
+        include_unaffordable: true,
+        max_results: ROI_MAX_RESULTS,
+      },
+      catalog,
+    );
+  }, [catalog, profile, target, objective, useBankStock]);
+
+  const matchedBundle =
+    currentCacheKey &&
+    reportBundle &&
+    reportBundle.cacheKey === currentCacheKey &&
+    reportBundle.profileId === profile.id
+      ? reportBundle
+      : null;
+  const report = matchedBundle?.report ?? null;
+  const cachedFromAtMs = matchedBundle?.cachedAtMs ?? null;
 
   const runEval = useCallback(
     async (forceRefresh = false) => {
-      if (!target || !catalog) {
-        setReport(null);
-        setCachedFromAtMs(null);
+      if (!target || !catalog || !currentCacheKey) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setReportBundle(null);
+        setError(null);
         setLoading(false);
         return;
       }
@@ -104,48 +172,139 @@ export function UpgradeRoiWidget({
         objective,
         use_bank_stock: useBankStock,
         include_unaffordable: true,
-        max_results: compact ? 12 : 20,
+        max_results: ROI_MAX_RESULTS,
       };
-      const cacheKey = buildRoiCacheKey(req, catalog);
-      if (!forceRefresh) {
-        const hit = getCachedUpgradeRoi(cacheKey);
-        if (hit) {
-          reqSeqRef.current += 1;
-          setReport(hit.value);
-          setCachedFromAtMs(hit.savedAtMs);
-          setError(null);
-          setLoading(false);
-          return;
-        }
+      const exact = getCachedUpgradeRoi(currentCacheKey);
+      if (!forceRefresh && exact && exact.profileId === profile.id) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        releaseForegroundSlot();
+        setReportBundle({
+          cacheKey: currentCacheKey,
+          profileId: profile.id,
+          report: exact.value,
+          cachedAtMs: exact.savedAtMs,
+        });
+        setError(null);
+        setLoading(false);
+        return;
       }
 
+      if (forceRefresh && exact && exact.profileId === profile.id) {
+        setReportBundle({
+          cacheKey: currentCacheKey,
+          profileId: profile.id,
+          report: exact.value,
+          cachedAtMs: exact.savedAtMs,
+        });
+      } else {
+        setReportBundle(null);
+      }
+
+      if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = currentCacheKey;
+        loadingRef.current = false;
+        releaseForegroundSlot();
+        setLoading(true);
+        setError(null);
+        return;
+      }
+
+      attachedBgKeyRef.current = null;
       const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
+      const prevRelease = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = release;
+      prevRelease?.();
+      loadingRef.current = true;
       setLoading(true);
       setError(null);
-      setCachedFromAtMs(null);
       try {
         const res = await evaluateUpgradeRoi(req);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-        setCachedUpgradeRoi(cacheKey, profile.id, res);
-        setReport(res);
-        setCachedFromAtMs(null);
-        setLoading(false);
+        const stored = setCachedUpgradeRoi(currentCacheKey, profile.id, res);
+        setReportBundle({
+          cacheKey: currentCacheKey,
+          profileId: profile.id,
+          report: res,
+          cachedAtMs: stored.savedAtMs,
+        });
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
-        setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/cancel/i.test(msg)) {
+          setError(msg);
+        }
+        if (!exact || exact.profileId !== profile.id) {
+          setReportBundle(null);
+        }
+      } finally {
+        if (foregroundReleaseRef.current === release) {
+          foregroundReleaseRef.current = null;
+        }
+        release();
+        if (isMountedRef.current && seq === reqSeqRef.current) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
       }
     },
-    [catalog, profile, target, objective, useBankStock, compact],
+    [catalog, currentCacheKey, profile, target, objective, useBankStock, releaseForegroundSlot],
   );
 
+  // Live-hydrate if background prewarm populates this ROI key while mounted
   useEffect(() => {
-    isMountedRef.current = true;
+    if (!currentCacheKey) return;
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "roi" || key !== currentCacheKey) return;
+      const hit = getCachedUpgradeRoi(currentCacheKey);
+      if (hit && hit.profileId === profile.id && isMountedRef.current) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setReportBundle({
+          cacheKey: currentCacheKey,
+          profileId: profile.id,
+          report: hit.value,
+          cachedAtMs: hit.savedAtMs,
+        });
+        setLoading(false);
+        setError(null);
+      }
+    });
+  }, [currentCacheKey, profile.id, releaseForegroundSlot]);
+
+  // Recover if an attached background prewarm job ends/cancels/is preempted without populating cache.
+  useEffect(() => {
+    if (!currentCacheKey) return;
+    return subscribeBackgroundSimKey((activeBgKey) => {
+      if (attachedBgKeyRef.current !== currentCacheKey || activeBgKey === currentCacheKey) return;
+      attachedBgKeyRef.current = null;
+      const seq = reqSeqRef.current;
+      queueMicrotask(() => {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const hit = getCachedUpgradeRoi(currentCacheKey);
+        if (hit && hit.profileId === profile.id) {
+          reqSeqRef.current += 1;
+          setReportBundle({
+            cacheKey: currentCacheKey,
+            profileId: profile.id,
+            report: hit.value,
+            cachedAtMs: hit.savedAtMs,
+          });
+          setLoading(false);
+          setError(null);
+          return;
+        }
+        void runEval(false);
+      });
+    });
+  }, [currentCacheKey, profile.id, runEval]);
+
+  useEffect(() => {
     void runEval(false);
-    return () => {
-      isMountedRef.current = false;
-      reqSeqRef.current += 1;
-    };
   }, [runEval, targetKey]);
 
   const visibleEntries = useMemo(() => {
@@ -181,6 +340,11 @@ export function UpgradeRoiWidget({
                 className="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
               >
                 Cached · {formatCacheAge(cachedFromAtMs)}
+              </span>
+            )}
+            {cachedFromAtMs !== null && loading && (
+              <span className="shrink-0 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                Updating cached…
               </span>
             )}
           </div>
@@ -279,9 +443,15 @@ export function UpgradeRoiWidget({
         </div>
       )}
 
-      {!loading && visibleEntries.length === 0 && !error && (
+      {!loading && !error && !report && (
         <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-4 text-center text-[11px] text-slate-400">
-          {filterMode === "affordable" && (report?.entries.length ?? 0) > 0
+          Upgrade ROI scan was cancelled or has not run yet. Recalculate to inspect upgrades.
+        </div>
+      )}
+
+      {!loading && report && visibleEntries.length === 0 && !error && (
+        <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-4 text-center text-[11px] text-slate-400">
+          {filterMode === "affordable" && report.entries.length > 0
             ? "No currently affordable upgrades boost this activity — switch to All Unlockable to see upgrades to save for."
             : "You already own every currently unlockable Shop Upgrade & Astrology Node that boosts this activity!"}
         </div>

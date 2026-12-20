@@ -6,7 +6,8 @@ import {
   Utensils,
 } from "lucide-react";
 
-import { formatCompact, formatGp, formatNumber, formatPercent } from "../../lib/format";
+import { formatCompact, formatGp, formatHours, formatNumber, formatPercent } from "../../lib/format";
+import type { CombatLabWindowSummary } from "../../lib/types";
 
 export interface AutoEatGaugeProps {
   enemyMaxHit: number;
@@ -21,8 +22,14 @@ export interface AutoEatGaugeProps {
   autoEatTriggersPerHr: number;
   foodPerHr: number;
   foodGpCostPerHr: number;
+  trialsCompleted?: number;
+  window?: CombatLabWindowSummary;
   foodName?: string | null;
+  foodStats?: string;
+  onPlanFood?: (quantity: number) => void;
   worstWaveLabel?: string | null;
+  playerCombatStyle?: string;
+  enemyCombatStyle?: string;
   slayerAggregateOnly?: boolean;
   /** Rust `[0, 1]` Auto-Eat threshold fraction (e.g. `0.4` renders as `40%`). */
   autoEatThresholdFraction?: number | null;
@@ -64,16 +71,19 @@ export function AutoEatGauge({
   autoEatTriggersPerHr,
   foodPerHr,
   foodGpCostPerHr,
+  trialsCompleted,
+  window,
   foodName,
+  foodStats,
+  onPlanFood,
   worstWaveLabel,
+  playerCombatStyle,
+  enemyCombatStyle,
   slayerAggregateOnly = false,
   autoEatThresholdFraction,
   autoEatLimitFraction,
   autoEatEfficiencyFraction,
 }: AutoEatGaugeProps) {
-  // Sanitize all 5 numeric gauge inputs against NaN/Infinity/negative values.
-  // Rust `safe_max_hit()` is authoritative: it returns `0` when no food is equipped or
-  // Auto-Eat is inactive even if `autoEatThresholdHp > 0`. Never substitute `autoEatThresholdHp`.
   const safeEnemyMaxHit = nonNegFinite(enemyMaxHit);
   const safeThresholdHp = nonNegFinite(autoEatThresholdHp);
   const safeMaxHit = nonNegFinite(autoEatSafeMaxHit);
@@ -86,11 +96,12 @@ export function AutoEatGauge({
     ? Math.min(1, Math.max(0, survivalProbability))
     : 0;
 
-  const isLethal =
-    lethalOneShotWarning ||
-    (!slayerAggregateOnly && safeEnemyMaxHit > safeMaxHit);
-  const isFoodExhaustionRisk = !isLethal && safeFoodExhaustionRate > 0.0001;
-  const isSurvivalRisk = !isLethal && !isFoodExhaustionRisk && safeDeathProb > 0.0001;
+  const autoEatActive = safeMaxHit > 0;
+  const fullHpLethal = !slayerAggregateOnly && safePlayerMaxHp > 0 && safeEnemyMaxHit >= safePlayerMaxHp;
+  const exceedsAutoEat = !slayerAggregateOnly && autoEatActive && safeEnemyMaxHit > safeMaxHit;
+  const isLethal = lethalOneShotWarning || fullHpLethal || exceedsAutoEat;
+  const isFoodExhaustionRisk = safeFoodExhaustionRate > 0 || (window?.food_depleted_trials ?? 0) > 0;
+  const isSurvivalRisk = safeDeathProb > 0 || (window?.stalled_trials ?? 0) > 0;
 
   const safetyState: "lethal" | "warning" | "safe" = isLethal
     ? "lethal"
@@ -98,17 +109,17 @@ export function AutoEatGauge({
       ? "warning"
       : "safe";
 
-  const statusLabel = isLethal
-    ? safeMaxHit <= 0 && !slayerAggregateOnly
-      ? safeThresholdHp > 0
-        ? "LETHAL ONE-SHOT RISK (No Food / No Auto-Eat)"
-        : "LETHAL ONE-SHOT RISK (No Auto-Eat)"
-      : "LETHAL ONE-SHOT RISK"
-    : isFoodExhaustionRisk
-      ? "FOOD EXHAUSTION RISK"
-      : isSurvivalRisk
-        ? "SURVIVAL RISK"
-        : "SAFE (0% death)";
+  const statusLabel = fullHpLethal
+    ? "LETHAL HIT AT FULL HP"
+    : isLethal
+      ? !autoEatActive && !slayerAggregateOnly ? "LETHAL HIT RISK" : "HIT CAN BYPASS AUTO-EAT"
+      : isFoodExhaustionRisk
+        ? "FOOD EXHAUSTION RISK"
+        : safeDeathProb > 0
+          ? "DEATHS OBSERVED"
+          : isSurvivalRisk
+            ? "COMBAT STALLED"
+            : "NO DEATHS OBSERVED";
 
   const scaleMax = Math.max(
     safePlayerMaxHp + safePlayerMaxWard,
@@ -122,36 +133,29 @@ export function AutoEatGauge({
   const enemyHitPct = Math.min(100, Math.max(0, (safeEnemyMaxHit / scaleMax) * 100));
   const marginHp = safeMaxHit - safeEnemyMaxHit;
 
-  const marginBadgeInfo = (() => {
-    if (isLethal && marginHp >= 0 && safeMaxHit > 0) {
-      return {
-        tone: "bg-rose-500/20 text-rose-200",
-        text: `Lethal risk (+${formatNumber(marginHp)} HP static margin)`,
-      };
-    }
-    if (safeMaxHit <= 0 && safeEnemyMaxHit > 0) {
-      return {
-        tone: "bg-rose-500/20 text-rose-200",
-        text: `${formatNumber(safeEnemyMaxHit)} HP over safe limit (No Food / No Auto-Eat)`,
-      };
-    }
-    if (!isLethal && safeEnemyMaxHit <= 0) {
-      return {
-        tone: "bg-emerald-500/15 text-emerald-300",
-        text: `+${formatNumber(Math.max(0, marginHp))} HP margin`,
-      };
-    }
-    if (!isLethal && marginHp >= 0 && safeMaxHit > 0) {
-      return {
-        tone: "bg-emerald-500/15 text-emerald-300",
-        text: `+${formatNumber(marginHp)} HP margin`,
-      };
-    }
-    return {
-      tone: "bg-rose-500/20 text-rose-200",
-      text: `${formatNumber(Math.abs(marginHp))} HP over safe limit`,
-    };
-  })();
+  const marginLabel = marginHp >= 0
+    ? `+${formatNumber(marginHp)} HP margin`
+    : `${formatNumber(-marginHp)} HP over Auto-Eat limit`;
+  const counterStyles: Record<string, string> = {
+    "MelvorBase:Melee": "Magic",
+    "MelvorBase:Ranged": "Melee",
+    "MelvorBase:Magic": "Ranged",
+  };
+  const counterStyle = counterStyles[enemyCombatStyle ?? ""];
+  const tryCounterStyle = counterStyle && playerCombatStyle !== `MelvorBase:${counterStyle}`;
+
+  const foodStock = window?.food_starting_quantity;
+  const projectedFood = window && window.food_starting_quantity != null && autoEatActive
+    && !isLethal && !window.stalled_trials && nonNegFinite(foodPerHr) > 0
+    ? Math.ceil(foodPerHr * window.duration_hours)
+    : null;
+  const meanFood = window?.food_full_window_mean == null
+    ? projectedFood
+    : Math.ceil(window.food_full_window_mean);
+  const prepQuantity = Math.max(0, (window?.food_stock_p95 ?? 0) - (foodStock ?? 0));
+  const foodToAdd = projectedFood == null || foodStock == null
+    ? 0
+    : Math.max(0, projectedFood - foodStock);
 
   const autoEatConfigParts: string[] = [];
   if (autoEatThresholdFraction != null) {
@@ -164,7 +168,7 @@ export function AutoEatGauge({
     autoEatConfigParts.push(`Efficiency ${formatFractionPercent(autoEatEfficiencyFraction)}`);
   }
   const hasAutoEatConfig = autoEatConfigParts.length > 0;
-  const noFoodEquipped = !slayerAggregateOnly && safeMaxHit <= 0 && !foodName;
+  const noFoodEquipped = !slayerAggregateOnly && !autoEatActive && !foodName;
 
   const borderTone =
     safetyState === "lethal"
@@ -242,20 +246,22 @@ export function AutoEatGauge({
                 <strong className="text-slate-200">{formatNumber(safeThresholdHp)} HP</strong>
               </span>
               <span>
-                <span className="text-slate-400">Safe Max Hit: </span>
+                <span className="text-slate-400">Auto-Eat hit limit: </span>
                 <strong
                   data-testid="autoeat-safe-max-hit"
-                  className={safeMaxHit > 0 ? "text-emerald-300" : "text-rose-300"}
+                  className={autoEatActive ? "text-emerald-300" : "text-slate-300"}
                 >
-                  {formatNumber(safeMaxHit)} HP
+                  {autoEatActive ? `${formatNumber(safeMaxHit)} HP` : "Inactive"}
                 </strong>
               </span>
-              <span
-                data-testid="autoeat-margin-badge"
-                className={`rounded px-2 py-0.5 text-[11px] font-semibold ${marginBadgeInfo.tone}`}
-              >
-                {marginBadgeInfo.text}
-              </span>
+              {autoEatActive && (
+                <span
+                  data-testid="autoeat-margin-badge"
+                  className={`rounded px-2 py-0.5 text-[11px] font-semibold ${marginHp >= 0 ? "bg-emerald-500/15 text-emerald-300" : "bg-rose-500/20 text-rose-200"}`}
+                >
+                  {marginLabel}
+                </span>
+              )}
             </div>
           </div>
 
@@ -265,7 +271,7 @@ export function AutoEatGauge({
             aria-valuemin={0}
             aria-valuemax={Math.round(scaleMax)}
             aria-valuenow={Math.round(safeEnemyMaxHit)}
-            aria-valuetext={`${Math.round(safeEnemyMaxHit)} HP enemy max hit vs ${Math.round(safeMaxHit)} HP Auto-Eat safe max hit (${statusLabel})`}
+            aria-valuetext={`${Math.round(safeEnemyMaxHit)} HP enemy max hit. ${autoEatActive ? `${Math.round(safeMaxHit)} HP Auto-Eat hit limit.` : "Auto-Eat inactive."}`}
             className="relative h-7 w-full overflow-hidden rounded-lg border border-slate-700/80 bg-slate-950"
           >
             {/* Safe Green Band */}
@@ -274,10 +280,12 @@ export function AutoEatGauge({
               style={{ width: `${safeZonePct}%` }}
             />
             {/* Danger Red Band */}
-            <div
-              className="absolute inset-y-0 right-0 bg-rose-500/15"
-              style={{ left: `${safeZonePct}%` }}
-            />
+            {autoEatActive && (
+              <div
+                className="absolute inset-y-0 right-0 bg-rose-500/15"
+                style={{ left: `${safeZonePct}%` }}
+              />
+            )}
 
             {/* Enemy Max Hit Filled Bar */}
             <div
@@ -346,6 +354,59 @@ export function AutoEatGauge({
         </div>
       )}
 
+      <div className="mt-3 space-y-1 text-xs text-slate-300">
+        {fullHpLethal && (
+          <p>The estimated hit can deplete your full {formatNumber(safePlayerMaxHp)} HP{safePlayerMaxWard > 0 ? " with Ward empty" : ""}.</p>
+        )}
+        {isLethal && (
+          <p>
+            {exceedsAutoEat && !fullHpLethal && "A hit of that size can kill before Auto-Eat triggers. "}
+            {fullHpLethal ? "Increase HP or reduce incoming damage with armour." : "Increase HP, improve damage reduction, or raise the Auto-Eat tier."}
+            {tryCounterStyle && ` ${counterStyle} has the combat triangle advantage here.`}
+          </p>
+        )}
+        {foodStats && (
+          <p>{foodName} · {foodStats}. Bonuses apply in the listed skill while stocked.</p>
+        )}
+        {window?.food_starting_quantity != null && (
+          <p>
+            {formatNumber(window.food_starting_quantity)} {foodName ?? "food"} available · {formatNumber(window.average_food_consumed, 1)} used on average.
+            {window.food_full_window_mean != null
+              ? ` With enough food, completed blocks used ${formatNumber(window.food_full_window_mean, 1)} on average.`
+              : projectedFood != null && foodToAdd > 0 && ` At the observed pace, budget about ${formatNumber(projectedFood)} for ${formatHours(window.duration_hours)} (+${formatNumber(foodToAdd)}).`}
+          </p>
+        )}
+        {window?.food_stock_p95 != null && foodStock != null ? (
+          <p>
+            {isLethal && "This food estimate comes from replenished trials. Restock as needed and recheck safety before leaving the fight unattended. "}
+            To aim for food left in 95% of blocks ({formatNumber(window.food_budget_trials ?? 0)} simulations),
+            plan for <strong>{formatNumber(window.food_stock_p95)} {foodName ?? "food"}</strong>
+            {window.food_stock_p95 > foodStock
+              ? ` (+${formatNumber(window.food_stock_p95 - foodStock)} needed).`
+              : " (already stocked)."}
+            {meanFood != null && window.food_stock_p95 > meanFood &&
+              ` This includes ${formatNumber(window.food_stock_p95 - meanFood)} above the rounded average.`}
+            {onPlanFood && prepQuantity > 0 && (
+              <button
+                type="button"
+                className="ml-2 inline-flex rounded border border-slate-600 px-2 py-1 font-medium text-sky-200 hover:bg-slate-800"
+                onClick={() => onPlanFood(prepQuantity)}
+              >
+                Calculate prep for {formatNumber(prepQuantity)} more
+              </button>
+            )}
+          </p>
+        ) : isFoodExhaustionRisk && (
+          <p>Check food supply, healing per item and defensive bonuses before leaving the fight unattended.</p>
+        )}
+        {!slayerAggregateOnly && !autoEatActive && safeDeathProb > 0 && (
+          <p>{noFoodEquipped ? "Equip food for Auto-Eat." : "Check your food stock and Auto-Eat threshold."}</p>
+        )}
+        {window && window.stalled_trials > 0 && (
+          <p>{formatNumber(window.stalled_trials)} trials stopped because the loadout could no longer attack. Check ammunition or runes.</p>
+        )}
+      </div>
+
       {/* Telemetry Tiles */}
       <div className="mt-3.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
         <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 tabular-nums">
@@ -360,7 +421,7 @@ export function AutoEatGauge({
         <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 tabular-nums">
           <div className="flex items-center gap-1 text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
             <Utensils className="h-3 w-3 text-amber-400" aria-hidden="true" />
-            <span>Food Burn / hr</span>
+            <span>Food Used / Active hr</span>
           </div>
           <div className="mt-0.5 text-sm font-bold text-amber-200">
             {formatHourlyVal(foodPerHr)} /hr
@@ -373,7 +434,7 @@ export function AutoEatGauge({
 
         <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 tabular-nums">
           <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-            Empirical Survival
+            Observed Survival
           </div>
           <div
             className={`mt-0.5 text-sm font-bold ${
@@ -387,13 +448,17 @@ export function AutoEatGauge({
             {formatPercent(safeSurvivalProb, 1)}
           </div>
           <div className="text-[10px] text-slate-400">
-            Death Risk: {formatPercent(safeDeathProb, 1)}
+            {trialsCompleted == null
+              ? `${formatPercent(safeDeathProb, 1)} of trials died`
+              : `${formatNumber(Math.round(safeDeathProb * trialsCompleted))} of ${formatNumber(trialsCompleted)} trials died`}
+            {window?.average_death_hours != null && ` · avg. ${formatHours(window.average_death_hours)} to death`}
+            {!!window?.hit_death_trials && ` · ${formatNumber(window.hit_death_trials)} from lethal hits`}
           </div>
         </div>
 
         <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 tabular-nums">
           <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-            Food Exhaustion Risk
+            Deaths With Food Depleted
           </div>
           <div
             className={`mt-0.5 text-sm font-bold ${
@@ -409,11 +474,11 @@ export function AutoEatGauge({
               : formatPercent(safeFoodExhaustionRate, 1)}
           </div>
           <div className="text-[10px] text-slate-400">
-            {safeFoodExhaustionRate > 0.0001
-              ? "Stock runs dry mid-session"
+            {window && window.food_depleted_trials > 0
+              ? `${formatNumber(window.food_depleted_trials)} trials ended with an empty food stack`
               : noFoodEquipped
                 ? "No food equipped"
-                : "Food stock sufficient"}
+                : "Share of simulated trials"}
           </div>
         </div>
       </div>

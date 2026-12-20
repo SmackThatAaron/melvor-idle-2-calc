@@ -1,0 +1,333 @@
+.routes {
+  --route-card: var(--mi2-surface, #20252b);
+  --route-line: var(--mi2-border-strong, #495363);
+  --route-dim: var(--mi2-text-muted, #bec7d2);
+  --route-accent: #73d7da;
+  --route-text: var(--mi2-text, #f1f3f4);
+  --route-field: #151a20;
+  color: var(--route-text);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  max-width: 1440px;
+  margin: auto;
+}
+.companion-shell .routes {
+  --route-card: #282722;
+  --route-line: #514e46;
+  --route-text: #f2eddd;
+  --route-dim: #c2bcae;
+  --route-field: #191916;
+}
+.route-heading,
+.route-task,
+.route-status,
+.routes h1,
+.route-link,
+.route-time,
+.route-stats,
+.route-form .route-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.route-heading {
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
+.routes h1 {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.4px;
+}
+.routes h2 {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.routes h3 {
+  font-size: 14px;
+  line-height: 1.6;
+  font-weight: 650;
+}
+.routes p,
+.routes small,
+.route-time,
+.route-stats {
+  color: var(--route-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.routes p {
+  margin: 5px 0;
+}
+.routes li {
+  margin: 6px 0;
+}
+.routes ul {
+  padding-left: 20px;
+  list-style: disc;
+  font-size: 13px;
+}
+.routes svg {
+  display: inline-block;
+  vertical-align: middle;
+}
+.route-columns {
+  display: grid;
+  grid-template-columns: minmax(265px, 325px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.route-results,
+.route-form,
+.route-task,
+.route-buffer {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.route-results,
+.route-form {
+  display: grid;
+  gap: 14px;
+}
+.route-card,
+.route-choice {
+  background: var(--route-card);
+  border: 1px solid var(--route-line);
+  border-radius: 10px;
+  padding: 18px;
+  box-shadow: 0 2px 6px #0002;
+}
+.route-form label {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.route-form input:not([type="checkbox"]),
+.route-form select {
+  font-size: 14px;
+  font-weight: 500;
+  background: var(--route-field);
+  color: var(--route-text);
+  padding: 8px;
+  border-radius: 5px;
+  border: 1px solid var(--route-line);
+  width: 100%;
+  min-width: 0;
+}
+.route-form input[type="checkbox"] {
+  accent-color: var(--route-accent);
+}
+.route-fields,
+.route-kinds,
+.route-exclusions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.route-exclusions {
+  margin-top: 10px;
+}
+.route-form .route-check {
+  flex-wrap: nowrap;
+  line-height: 1.35;
+  gap: 6px;
+}
+.route-form p {
+  margin: -3px 0 0;
+}
+.route-form .route-fields:first-of-type {
+  grid-template-columns: 2fr 1fr;
+}
+.route-kinds button,
+.route-link {
+  font-size: 13px;
+  border: 1px solid var(--route-line, var(--mi2-border-strong));
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 7px 10px;
+  line-height: 1.4;
+}
+.route-link {
+  display: inline-flex;
+  color: #91e1df;
+  background: #183437;
+  align-self: start;
+  max-width: 100%;
+}
+.route-link:hover,
+.route-kinds button:hover,
+.route-choice:hover {
+  border-color: #6bcacb;
+}
+.route-submit {
+  background: #0b6970;
+  color: white;
+  border: 1px solid #35a5aa;
+  border-radius: 6px;
+  padding: 10px;
+  font-weight: 700;
+}
+.route-submit:hover {
+  background: #0c757b;
+}
+.route-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.route-choice {
+  flex: 1 1 225px;
+  display: grid;
+  gap: 5px;
+  text-align: left;
+  font-weight: 600;
+}
+.route-choice b {
+  font-size: 26px;
+  line-height: 1.3;
+}
+.routes button[aria-pressed="true"] {
+  background: linear-gradient(130deg, #173f40, #193034);
+  border-color: #54bfc2;
+  color: white;
+}
+.route-choice[aria-pressed="true"] span:first-child,
+.routes summary {
+  color: var(--route-accent);
+}
+.routes summary {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+.routes details + details,
+.route-form details button {
+  margin-top: 8px;
+}
+.route-intro {
+  display: grid;
+  gap: 10px;
+  padding: 28px;
+}
+.route-status {
+  margin-top: 10px;
+  color: var(--route-accent);
+}
+.route-status button {
+  margin-left: auto;
+}
+.route-stats {
+  margin: 12px 0;
+  gap: 8px 20px;
+}
+.route-stats b,
+.route-step b {
+  color: var(--route-text);
+}
+.route-phase,
+.route-buffer,
+.route-fight {
+  border-top: 1px solid var(--route-line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.route-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  margin-right: 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #eed19d;
+  background: #53432a;
+}
+.tag-Execute {
+  background: #124149;
+  color: #82e4e6;
+}
+.tag-Upgrade {
+  background: #443654;
+  color: #d7b6f6;
+}
+.tag-Milestone {
+  background: #32503e;
+  color: #acdfbb;
+}
+.route-step {
+  margin: 12px 0 0 8px;
+  padding: 3px 0 3px 14px;
+  border-left: 2px solid var(--route-line);
+}
+.route-task {
+  margin-top: 4px;
+}
+.route-task span {
+  font-weight: 600;
+  color: #ecd390;
+}
+.routes .route-ok {
+  color: #8cdeaf;
+}
+.routes .route-warn {
+  color: #f2bd84;
+}
+.route-fight summary span:last-child {
+  margin-left: 10px;
+  color: var(--route-dim);
+  font-weight: 500;
+}
+.route-buffer {
+  overflow-x: auto;
+}
+.route-buffer table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+}
+.route-buffer th,
+.route-buffer td {
+  text-align: right;
+  padding: 6px;
+  border-bottom: 1px solid var(--route-line);
+}
+.route-buffer th:first-child,
+.route-buffer td:first-child {
+  text-align: left;
+  max-width: 40%;
+}
+@media (max-width: 800px) {
+  .route-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .route-card {
+    padding: 13px;
+  }
+}
+.route-next {
+  border-left: 4px solid var(--route-accent);
+}
+.route-next strong {
+  color: var(--route-accent);
+  font-size: 13px;
+}
+.route-next h2 {
+  margin-top: 6px;
+  font-size: 20px;
+}
+.route-next h3 {
+  margin-top: 12px;
+}
+.route-upgrade {
+  border-bottom: 1px solid var(--route-line);
+  padding-bottom: 8px;
+  margin-bottom: 12px;
+}
+.route-upgrade ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+  margin: 8px 0;
+  line-height: 1.6;
+}

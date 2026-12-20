@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use mi2_data::profile::{
     ActiveAstrologyBonusEvent, ActiveRareBonusEvent, AfkSchedule, AstrologyConstellationState,
@@ -16,10 +15,8 @@ use mi2_data::{
     LevelRatio, ModifierBundle, NamedIconEntry, Prayer, PrayerSlot, RanchingAnimal,
     RanchingEnclosure, RanchingLand, RareBonusesEvent, ShopProvides, ShopPurchase, SlayerMaster,
     StatKey, ToolbeltCapability, ToolbeltSlot, ToolbeltSlotType, TypedData, WeaponType,
-    WoodcuttingRecipe, load_catalog,
+    WoodcuttingRecipe,
 };
-use mi2_pck::steam::detect_melvor_install;
-use mi2_pck::{ExtractedBundle, extract_game_bundle};
 use mi2_sim::chain::bury_reward_per_item;
 use mi2_sim::combat::effects::{
     CombatEffectConditionContext, CombatEffectTriggerKind, CombatSide, OnAttackSubTrigger,
@@ -38,7 +35,6 @@ use mi2_sim::stats::{ModifierContext, aggregate_stats};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
-use tempfile::TempDir;
 
 // ==================== Test Helpers ====================
 
@@ -403,30 +399,9 @@ fn minimal_combat_catalog() -> GameCatalog {
     catalog
 }
 
-struct SharedRealBundle {
-    _tempdir: TempDir,
-    _bundle: ExtractedBundle,
-    catalog: GameCatalog,
-}
-
-static REAL_BUNDLE: OnceLock<Option<SharedRealBundle>> = OnceLock::new();
-
-fn real_catalog() -> Option<&'static GameCatalog> {
-    REAL_BUNDLE
-        .get_or_init(|| {
-            let install = detect_melvor_install(None).ok()?;
-            let tempdir = TempDir::new().ok()?;
-            let bundle = extract_game_bundle(&install, tempdir.path()).ok()?;
-            let catalog = load_catalog(&bundle).ok()?;
-            Some(SharedRealBundle {
-                _tempdir: tempdir,
-                _bundle: bundle,
-                catalog,
-            })
-        })
-        .as_ref()
-        .map(|s| &s.catalog)
-}
+#[path = "support/real_catalog.rs"]
+mod installed;
+use installed::real_catalog;
 
 // ==================== 1:1 Parity Tests ====================
 

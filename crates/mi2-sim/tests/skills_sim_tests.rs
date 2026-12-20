@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
 use mi2_data::profile::{
     ActiveAstrologyBonusEvent, AgilityTechniqueProgress, AstrologyConstellationState,
@@ -16,11 +15,8 @@ use mi2_data::{
     ItemCapabilities, ItemQty, MasteryGuildTask, MiningRecipe, ModifierBundle, OvergrowthEffect,
     SacrificialAnvilRewardMode, ShopProvides, ShopPurchase, StatKey, ThievingLocation,
     ThievingRecipe, TimedCompletionReward, ToolbeltCapability, ToolbeltSlot, TypedData,
-    WeightedEventRef, WeightedItemDrop, WeightedSpeciesRef, WoodcuttingRecipe, load_catalog,
+    WeightedEventRef, WeightedItemDrop, WeightedSpeciesRef, WoodcuttingRecipe,
 };
-use mi2_pck::ExtractedBundle;
-use mi2_pck::extract_game_bundle;
-use mi2_pck::steam::detect_melvor_install;
 use mi2_sim::skills::{
     MilestoneKind, ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, StopReason,
     simulate_skill_trial,
@@ -29,7 +25,6 @@ use mi2_sim::stats::ModifierSourceKind;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde_json::json;
-use tempfile::TempDir;
 
 fn make_item(id: &str, name: &str, sell_gp: i64) -> Item {
     Item {
@@ -183,6 +178,31 @@ fn test_gathering_woodcutting_mining_fishing_mechanics() {
     let wc_target = SkillActionTarget::Woodcutting {
         recipe_id: "MelvorBase:NormalTree".to_string(),
     };
+
+    let mut gated = catalog.clone();
+    gated
+        .woodcutting_recipes
+        .get_mut(wc_target.target_id())
+        .unwrap()
+        .requirements = vec![level_gate("MelvorBase:Woodcutting", 2)];
+    for preview in [false, true] {
+        let out = simulate_skill_trial(
+            &gated,
+            &profile,
+            &base_loadout,
+            &wc_target,
+            &SkillSimConfig {
+                ignore_unlock_requirements: preview,
+                ..default_cfg(StopCondition::Actions(1))
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(101),
+        );
+        assert_eq!(out.actions_completed, u64::from(preview));
+        if !preview {
+            assert_eq!(out.stop_reason, StopReason::InvalidTarget);
+            assert!(out.items_produced.is_empty());
+        }
+    }
 
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(101);
     let wc_base = simulate_skill_trial(
@@ -790,6 +810,49 @@ fn test_artisan_cooking_herblore_firemaking_steps_and_preservation() {
             > 0
     );
 
+    let mode_id = "MelvorBase:SacrificialAnvil";
+    catalog
+        .sacrificial_anvil_reward_modes
+        .get_mut(mode_id)
+        .unwrap()
+        .unlock_requirements = vec![level_gate("MelvorBase:Smithing", 2)];
+    let run_mode = |catalog: &GameCatalog, id: &str, preview: bool| {
+        simulate_skill_trial(
+            catalog,
+            &profile,
+            &smith_loadout,
+            &SkillActionTarget::Artisan {
+                skill_id: "MelvorBase:Smithing".into(),
+                recipe_id: "MelvorBase:SmithCopperDagger".into(),
+                alternative_reward_mode_id: Some(id.into()),
+            },
+            &SkillSimConfig {
+                ignore_unlock_requirements: preview,
+                ..default_cfg(StopCondition::Actions(1))
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(402),
+        )
+    };
+    let locked = run_mode(&catalog, mode_id, false);
+    assert_eq!(locked.stop_reason, StopReason::InvalidTarget);
+    assert!(locked.ingredients_consumed.is_empty());
+    let preview = run_mode(&catalog, mode_id, true);
+    assert_eq!(preview.actions_completed, 1);
+    assert!(preview.items_produced.is_empty());
+    catalog
+        .sacrificial_anvil_reward_modes
+        .get_mut(mode_id)
+        .unwrap()
+        .disallowed_categories = vec!["MelvorBase:Weapons".into()];
+    for preview in [false, true] {
+        for id in [mode_id, "missing"] {
+            assert_eq!(
+                run_mode(&catalog, id, preview).stop_reason,
+                StopReason::InvalidTarget
+            );
+        }
+    }
+
     // ---------- 2. Cooking burn scaling with Difficulty ----------
     catalog.cooking_recipes.insert(
         "MelvorBase:CookFish".to_string(),
@@ -1078,8 +1141,7 @@ fn test_artisan_cooking_herblore_firemaking_steps_and_preservation() {
     assert_eq!(fm.currency_gained["MelvorBase:GoldPieces"], 1000);
 }
 
-#[test]
-fn test_hunting_journal_dynamic_leveling_speeds_up_run() {
+fn hunting_fixture() -> (GameCatalog, PlayerProfile, SkillLoadout, SkillActionTarget) {
     let mut catalog = GameCatalog::default();
     for (id, name) in [
         ("MelvorBase:RabbitMeat", "Rabbit Meat"),
@@ -1288,6 +1350,234 @@ fn test_hunting_journal_dynamic_leveling_speeds_up_run() {
         animal_id: "MelvorBase:Rabbit".to_string(),
     };
 
+    (catalog, profile, loadout, target)
+}
+
+fn level_gate(skill_id: &str, level: u32) -> Requirement {
+    Requirement {
+        is_or: false,
+        kind: RequirementKind::Level {
+            skill_id: skill_id.into(),
+            level,
+        },
+    }
+}
+
+#[test]
+fn hunting_entry_checks_location_before_progress_and_preserves_preview_inputs() {
+    let (mut catalog, mut profile, loadout, target) = hunting_fixture();
+    catalog
+        .hunting_locations
+        .get_mut("MelvorBase:Meadow")
+        .unwrap()
+        .display_requirements = vec![level_gate("MelvorBase:Hunting", 2)];
+    let run = |profile: &PlayerProfile, loadout: &SkillLoadout, preview, progression_mode| {
+        simulate_skill_trial(
+            &catalog,
+            profile,
+            loadout,
+            &target,
+            &SkillSimConfig {
+                ignore_unlock_requirements: preview,
+                progression_mode,
+                ..default_cfg(StopCondition::Actions(1))
+            },
+            &mut Xoshiro256PlusPlus::seed_from_u64(505),
+        )
+    };
+    for mode in [ProgressionMode::Dynamic, ProgressionMode::FrozenSnapshot] {
+        profile.set_skill_level("MelvorBase:Hunting", 1);
+        let locked = run(&profile, &loadout, false, mode);
+        assert_eq!(locked.stop_reason, StopReason::InvalidTarget);
+        assert_eq!(locked.elapsed_hours, 0.0);
+        assert_eq!(locked.actions_completed, 0);
+        assert!(locked.consumables_consumed.is_empty());
+        assert_eq!(run(&profile, &loadout, true, mode).actions_completed, 1);
+        assert_eq!(
+            run(&profile, &SkillLoadout::default(), true, mode).actions_completed,
+            0
+        );
+        profile.set_skill_level("MelvorBase:Hunting", 2);
+        assert_eq!(run(&profile, &loadout, false, mode).actions_completed, 1);
+    }
+}
+
+#[test]
+fn hunting_discovery_matches_the_saved_flag_in_both_progression_modes() {
+    let (mut catalog, mut profile, loadout, target) = hunting_fixture();
+    let animal = catalog
+        .hunting_animals
+        .get_mut("MelvorBase:Rabbit")
+        .unwrap();
+    animal.base_min_tracking_steps = 2;
+    animal.base_max_tracking_steps = 2;
+    animal.base_track_success_chance = 1.0;
+    animal.base_trap_success_chance = 1.0;
+    catalog.hunting_journal_bonuses.clear();
+
+    // New journal entries start discovered. A saved false flag persists across
+    // catches, taking four times as many tracking steps without tracking XP.
+    for mode in [ProgressionMode::FrozenSnapshot, ProgressionMode::Dynamic] {
+        let mut cfg = default_cfg(StopCondition::Actions(3));
+        cfg.progression_mode = mode;
+        for flag in [None, Some(true), Some(false)] {
+            profile.hunting_journal.clear();
+            if let Some(discovered) = flag {
+                profile.hunting_journal.insert(
+                    "MelvorBase:Rabbit".into(),
+                    HuntingAnimalProgress {
+                        discovered,
+                        ..Default::default()
+                    },
+                );
+            }
+            let out = simulate_skill_trial(
+                &catalog,
+                &profile,
+                &loadout,
+                &target,
+                &cfg,
+                &mut Xoshiro256PlusPlus::seed_from_u64(402),
+            );
+            let discovered = flag.unwrap_or(true);
+            assert_eq!(out.actions_completed, 3);
+            assert_eq!(out.sub_actions_performed, if discovered { 12 } else { 30 });
+            assert_eq!(
+                out.hunting_journal_xp_gained["MelvorBase:Rabbit"],
+                if discovered { 72.0 } else { 48.0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn hunting_journal_keeps_partial_xp_and_unlocks_multiple_bonuses_on_one_catch() {
+    let (mut catalog, mut profile, loadout, target) = hunting_fixture();
+    let id = "MelvorBase:Rabbit";
+    let animal = catalog.hunting_animals.get_mut(id).unwrap();
+    animal.base_min_tracking_steps = 1;
+    animal.base_max_tracking_steps = 1;
+    animal.base_track_success_chance = 1.;
+    animal.base_trap_success_chance = 1.;
+    animal.base_journal_tracking_experience = 0.25;
+    animal.base_journal_trapping_experience = 11_245.;
+    profile.hunting_journal.insert(
+        id.into(),
+        HuntingAnimalProgress {
+            journal_xp: 29.75,
+            ..Default::default()
+        },
+    );
+    for mode in [ProgressionMode::Dynamic, ProgressionMode::FrozenSnapshot] {
+        let mut cfg = default_cfg(StopCondition::Actions(2));
+        cfg.progression_mode = mode;
+        let out = simulate_skill_trial(
+            &catalog,
+            &profile,
+            &loadout,
+            &target,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(27),
+        );
+        assert_eq!(out.hunting_journal_xp_gained[id], 22_490.5);
+        let levels: Vec<_> = out.milestones.iter()
+            .filter(|m| m.kind == MilestoneKind::HuntingJournalLevel)
+            .map(|m| (m.at_action, m.old_value, m.new_value))
+            .collect();
+        let bonuses: Vec<_> = out.milestones.iter()
+            .filter(|m| m.kind == MilestoneKind::HuntingJournalBonusUnlocked)
+            .map(|m| (m.at_action, m.new_value))
+            .collect();
+        if mode == ProgressionMode::Dynamic {
+            assert_eq!(levels, [(0, 1, 2), (1, 2, 25)]);
+            assert_eq!(bonuses, [(0, 2), (1, 5), (1, 10)]);
+            assert_eq!(out.final_hunting_journal_levels[id], 25);
+        } else {
+            assert!(levels.is_empty() && bonuses.is_empty());
+            assert_eq!(out.final_hunting_journal_levels[id], 1);
+        }
+    }
+}
+
+#[test]
+fn hunting_retry_bonus_resets_and_cached_stats_expire_with_bait() {
+    let (mut catalog, profile, mut loadout, target) = hunting_fixture();
+    let animal = catalog
+        .hunting_animals
+        .get_mut("MelvorBase:Rabbit")
+        .unwrap();
+    animal.base_trap_success_chance = 0.0;
+    animal.bait_modifier_template[0].value = 1.0;
+    let trap = catalog
+        .items
+        .get_mut("MelvorBase:WoodenSnare")
+        .unwrap()
+        .capabilities
+        .hunting_trap
+        .as_mut()
+        .unwrap();
+    trap.trap_bonuses.clear();
+    trap.fail_bonuses[0].value = 1.0;
+    catalog.hunting_journal_bonuses.clear();
+    let bait = loadout.bait.as_mut().unwrap();
+    bait.depletion_mode = DepletionMode::Deplete;
+    bait.quantity_override = Some(2);
+    let out = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &loadout,
+        &target,
+        &default_cfg(StopCondition::Actions(20)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(402),
+    );
+    assert_eq!(out.hunting_traps_with_bait, 2);
+    assert_eq!(out.hunting_traps_without_fail, 2);
+    assert_eq!(out.failures, 18);
+    assert_eq!(out.consumables_consumed["MelvorBase:WoodenSnare"], 38);
+}
+
+#[test]
+fn long_action_respects_the_first_time_limit_and_expires_timed_bonuses() {
+    let (mut catalog, mut profile, loadout, target) = hunting_fixture();
+    catalog
+        .hunting_locations
+        .get_mut("MelvorBase:Meadow")
+        .unwrap()
+        .base_survey_interval = 180_000.;
+    profile.active_rare_bonus_events.insert(
+        "MelvorBase:Hunting".into(),
+        mi2_data::profile::ActiveRareBonusEvent {
+            event_id: "rare".into(),
+            charges_left: 1,
+            is_activated: true,
+        },
+    );
+    for (duration, cap, expected) in [
+        (120., 90., StopReason::MaxDurationSafetyCap),
+        (90., 120., StopReason::DurationReached),
+        (90., 90., StopReason::DurationReached),
+    ] {
+        let mut cfg = default_cfg(StopCondition::DurationHours(duration / 3600.));
+        cfg.max_duration_hours = cap / 3600.;
+        let out = simulate_skill_trial(
+            &catalog,
+            &profile,
+            &loadout,
+            &target,
+            &cfg,
+            &mut Xoshiro256PlusPlus::seed_from_u64(402),
+        );
+        assert_eq!(out.stop_reason, expected);
+        assert_eq!(out.elapsed_ticks, 90 * 60);
+        assert_eq!(out.actions_completed, 0);
+        assert_eq!(out.sub_actions_performed, 0);
+        assert!(out.final_active_rare_bonus_event.is_none());
+    }
+}
+
+#[test]
+fn test_hunting_journal_dynamic_leveling_speeds_up_run() {
+    let (catalog, profile, loadout, target) = hunting_fixture();
     let mut dynamic_cfg = default_cfg(StopCondition::DurationHours(10.0));
     dynamic_cfg.progression_mode = ProgressionMode::Dynamic;
     let mut frozen_cfg = default_cfg(StopCondition::DurationHours(10.0));
@@ -2354,6 +2644,22 @@ fn test_stop_conditions_potion_depletion_and_mastery_guild_hints() {
     assert_eq!(trap_dep.actions_completed, 5);
     assert_eq!(trap_dep.consumables_consumed["MelvorBase:BoxTrap"], 5);
 
+    for (n, reason) in [
+        (5, StopReason::ActionsReached),
+        (6, StopReason::RequiredConsumableDepleted),
+    ] {
+        let exact = simulate_skill_trial(
+            &catalog,
+            &profile,
+            &finite_trap_loadout,
+            &fox_target,
+            &default_cfg(StopCondition::Actions(n)),
+            &mut Xoshiro256PlusPlus::seed_from_u64(903),
+        );
+        assert_eq!(exact.actions_completed, 5);
+        assert_eq!(exact.stop_reason, reason);
+    }
+
     let trapless_loadout = SkillLoadout {
         trapless_enabled: true,
         ..SkillLoadout::default()
@@ -2487,34 +2793,14 @@ fn test_stop_conditions_potion_depletion_and_mastery_guild_hints() {
     assert!((agi_sc.elapsed_hours - (4.0 / 3600.0)).abs() < 1e-5);
 }
 
-struct SharedRealBundle {
-    _tempdir: TempDir,
-    _bundle: ExtractedBundle,
-    catalog: GameCatalog,
-}
-
-static REAL_BUNDLE: OnceLock<Option<SharedRealBundle>> = OnceLock::new();
-
-fn real_catalog() -> Option<&'static GameCatalog> {
-    REAL_BUNDLE
-        .get_or_init(|| {
-            let install = detect_melvor_install(None).ok()?;
-            let tempdir = TempDir::new().ok()?;
-            let bundle = extract_game_bundle(&install, tempdir.path()).ok()?;
-            let catalog = load_catalog(&bundle).ok()?;
-            Some(SharedRealBundle {
-                _tempdir: tempdir,
-                _bundle: bundle,
-                catalog,
-            })
-        })
-        .as_ref()
-        .map(|s| &s.catalog)
-}
+#[path = "support/real_catalog.rs"]
+mod installed;
+use installed::real_catalog;
 
 #[test]
 fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
     let Some(catalog) = real_catalog() else {
+        eprintln!("Skipping live catalog check because Melvor Idle 2 was not detected");
         return;
     };
 
@@ -2543,9 +2829,18 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
         base_loadout.food = Some(ConsumableSlotConfig::new(fid, DepletionMode::Infinite));
     }
 
+    let unlocked = |requirements: Vec<Requirement>| {
+        mi2_data::requirements::evaluate_requirements(&requirements, &profile, catalog)
+            .is_unlocked()
+    };
     let mut targets: Vec<(&str, SkillActionTarget, SkillLoadout)> = Vec::new();
 
-    if let Some(id) = catalog.woodcutting_recipes.keys().next() {
+    if let Some(id) = catalog
+        .woodcutting_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_woodcutting_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Woodcutting",
             SkillActionTarget::Woodcutting {
@@ -2554,7 +2849,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(id) = catalog.mining_recipes.keys().next() {
+    if let Some(id) = catalog
+        .mining_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_mining_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Mining",
             SkillActionTarget::Mining {
@@ -2563,7 +2863,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(id) = catalog.fishing_recipes.keys().next() {
+    if let Some(id) = catalog
+        .fishing_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_fishing_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Fishing",
             SkillActionTarget::Fishing {
@@ -2580,11 +2885,10 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
         "MelvorBase:Runecrafting",
         "MelvorBase:Beastcrafting",
     ] {
-        if let Some(r) = catalog
-            .artisan_recipes
-            .values()
-            .find(|r| r.skill_id == artisan_skill)
-        {
+        if let Some(r) = catalog.artisan_recipes.values().find(|r| {
+            r.skill_id == artisan_skill
+                && unlocked(catalog.effective_artisan_recipe_requirements(r))
+        }) {
             targets.push((
                 artisan_skill,
                 SkillActionTarget::Artisan {
@@ -2596,7 +2900,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             ));
         }
     }
-    if let Some(id) = catalog.cooking_recipes.keys().next() {
+    if let Some(id) = catalog
+        .cooking_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_cooking_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Cooking",
             SkillActionTarget::Cooking {
@@ -2605,7 +2914,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(id) = catalog.herblore_recipes.keys().next() {
+    if let Some(id) = catalog
+        .herblore_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_herblore_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Herblore",
             SkillActionTarget::Herblore {
@@ -2614,7 +2928,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(id) = catalog.firemaking_recipes.keys().next() {
+    if let Some(id) = catalog
+        .firemaking_recipes
+        .values()
+        .find(|r| unlocked(catalog.effective_firemaking_recipe_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Firemaking",
             SkillActionTarget::Firemaking {
@@ -2623,7 +2942,11 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(animal) = catalog.hunting_animals.values().next() {
+    if let Some(animal) = catalog
+        .hunting_animals
+        .values()
+        .find(|a| unlocked(catalog.effective_hunting_animal_requirements(a)))
+    {
         let mut hunt_loadout = base_loadout.clone();
         if let Some(trap_type) = &animal.trap_type
             && let Some(trap_item) = catalog.items.values().find(|i| {
@@ -2651,7 +2974,7 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
     if let Some(course) = catalog
         .agility_courses
         .values()
-        .find(|c| !c.paths.is_empty())
+        .find(|c| !c.paths.is_empty() && unlocked(catalog.effective_agility_course_requirements(c)))
     {
         targets.push((
             "Agility",
@@ -2662,11 +2985,16 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(r) = catalog.thieving_recipes.values().min_by(|a, b| {
-        a.damage
-            .cmp(&b.damage)
-            .then_with(|| a.perception.total_cmp(&b.perception))
-    }) {
+    if let Some(r) = catalog
+        .thieving_recipes
+        .values()
+        .filter(|r| unlocked(catalog.effective_thieving_recipe_requirements(r)))
+        .min_by(|a, b| {
+            a.damage
+                .cmp(&b.damage)
+                .then_with(|| a.perception.total_cmp(&b.perception))
+        })
+    {
         targets.push((
             "Thieving",
             SkillActionTarget::Thieving {
@@ -2675,7 +3003,12 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
             base_loadout.clone(),
         ));
     }
-    if let Some(id) = catalog.astrology_constellations.keys().next() {
+    if let Some(id) = catalog
+        .astrology_constellations
+        .values()
+        .find(|r| unlocked(catalog.effective_astrology_constellation_requirements(r)))
+        .map(|r| &r.id)
+    {
         targets.push((
             "Astrology",
             SkillActionTarget::Astrology {
@@ -2713,10 +3046,15 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
     }
 
     // Also verify real-catalog 10h Hunting Journal dynamic leveling beats FrozenSnapshot on MelvorBase!
-    if let Some(animal) = catalog
+    let animal = catalog
         .hunting_animals
         .values()
-        .find(|a| a.log_to_journal && a.base_journal_trapping_experience > 0.0)
+        .find(|a| {
+            a.log_to_journal
+                && a.base_journal_trapping_experience > 0.0
+                && unlocked(catalog.effective_hunting_animal_requirements(a))
+        })
+        .expect("unlocked animal awarding journal XP");
     {
         let mut hunt_profile = profile.clone();
         hunt_profile.hunting_journal.insert(
@@ -2800,27 +3138,33 @@ fn test_real_melvor_base_catalog_all_15_active_non_combat_skills() {
     }
 
     // Also verify real-catalog Agility Technique dynamic leveling activates DifficultyMetBonuses!
-    if let Some((course, path)) = catalog.agility_courses.values().find_map(|c| {
-        if !c.gives_technique_xp {
-            return None;
-        }
-        c.paths.iter().find_map(|pid| {
-            let p = catalog.agility_course_paths.get(pid)?;
-            let has_low_tech_obs = p.obstacles.iter().any(|oid| {
-                catalog.agility_obstacles.get(oid).is_some_and(|o| {
-                    !o.is_trap
-                        && o.technique.is_some()
-                        && o.difficulty >= 2.0
-                        && o.difficulty <= 15.0
-                })
-            });
-            if has_low_tech_obs && p.base_technique_experience > 0.0 {
-                Some((c, p))
-            } else {
-                None
+    let (course, path) = catalog
+        .agility_courses
+        .values()
+        .find_map(|c| {
+            if !c.gives_technique_xp || !unlocked(catalog.effective_agility_course_requirements(c))
+            {
+                return None;
             }
+            c.paths.iter().find_map(|pid| {
+                let p = catalog.agility_course_paths.get(pid)?;
+                let has_low_tech_obs = p.obstacles.iter().any(|oid| {
+                    catalog.agility_obstacles.get(oid).is_some_and(|o| {
+                        !o.is_trap
+                            && o.technique.is_some()
+                            && o.difficulty >= 2.0
+                            && o.difficulty <= 15.0
+                    })
+                });
+                if has_low_tech_obs && p.base_technique_experience > 0.0 {
+                    Some((c, p))
+                } else {
+                    None
+                }
+            })
         })
-    }) {
+        .expect("unlocked course with a reachable difficulty milestone");
+    {
         let mut agi_profile = profile.clone();
         agi_profile.set_skill_level("MelvorBase:Hitpoints", 99);
         for tid in catalog.agility_techniques.keys() {
@@ -3736,6 +4080,7 @@ fn test_direct_toolbelt_zero_stock_disabled_at_startup_and_hunting_fail_no_xp_tr
 #[test]
 fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     let Some(catalog) = real_catalog() else {
+        eprintln!("Skipping live catalog check because Melvor Idle 2 was not detected");
         return;
     };
 
@@ -3744,11 +4089,17 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
         profile.set_skill_level(skill_id, 50);
     }
 
+    let unlocked = |requirements: Vec<Requirement>| {
+        mi2_data::requirements::evaluate_requirements(&requirements, &profile, catalog)
+            .is_unlocked()
+    };
+
     // 1. Live Herblore potion (`GainExperience`) + catalyst (`SpikemossLeaf` `ActionGainItem { Chance: 0.1 }`)
     let herb_recipe_id = catalog
         .herblore_recipes
-        .keys()
-        .next()
+        .values()
+        .find(|r| unlocked(catalog.effective_herblore_recipe_requirements(r)))
+        .map(|r| &r.id)
         .expect("Herblore recipe in MelvorBase")
         .clone();
     let herb_loadout = SkillLoadout {
@@ -3806,7 +4157,9 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     let hunt_animal = catalog
         .hunting_animals
         .values()
-        .find(|a| a.base_experience > 0.0)
+        .find(|a| {
+            a.base_experience > 0.0 && unlocked(catalog.effective_hunting_animal_requirements(a))
+        })
         .expect("Hunting animal in MelvorBase");
     let mut hunt_loadout = SkillLoadout {
         potion: Some(ConsumableSlotConfig {
@@ -3857,8 +4210,9 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     // 3. Live Firemaking potion (`FiremakingBurnRecipe`)
     let fm_recipe_id = catalog
         .firemaking_recipes
-        .keys()
-        .next()
+        .values()
+        .find(|r| unlocked(catalog.effective_firemaking_recipe_requirements(r)))
+        .map(|r| &r.id)
         .expect("Firemaking recipe in MelvorBase")
         .clone();
     let fm_loadout = SkillLoadout {
@@ -3895,8 +4249,9 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     // 4. Live Astrology potion (`AstrologyConstellationStudied`)
     let const_id = catalog
         .astrology_constellations
-        .keys()
-        .next()
+        .values()
+        .find(|r| unlocked(catalog.effective_astrology_constellation_requirements(r)))
+        .map(|r| &r.id)
         .expect("Astrology constellation in MelvorBase")
         .clone();
     let astro_loadout = SkillLoadout {
@@ -3931,14 +4286,16 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     );
 
     // 5. Live SmithingPotionP1A `MinRecipeSteps: 2` filter
-    let one_step_smith = catalog
-        .artisan_recipes
-        .values()
-        .find(|r| r.skill_id == "MelvorBase:Smithing" && r.steps == 1);
-    let multi_step_smith = catalog
-        .artisan_recipes
-        .values()
-        .find(|r| r.skill_id == "MelvorBase:Smithing" && r.steps >= 2);
+    let one_step_smith = catalog.artisan_recipes.values().find(|r| {
+        r.skill_id == "MelvorBase:Smithing"
+            && r.steps == 1
+            && unlocked(catalog.effective_artisan_recipe_requirements(r))
+    });
+    let multi_step_smith = catalog.artisan_recipes.values().find(|r| {
+        r.skill_id == "MelvorBase:Smithing"
+            && r.steps >= 2
+            && unlocked(catalog.effective_artisan_recipe_requirements(r))
+    });
     let smith_pot_loadout = SkillLoadout {
         potion: Some(ConsumableSlotConfig {
             item_id: "MelvorBase:SmithingPotionP1A".to_string(),
@@ -3948,7 +4305,8 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
         }),
         ..SkillLoadout::default()
     };
-    if let Some(r1) = one_step_smith {
+    {
+        let r1 = one_step_smith.expect("unlocked single-step Smithing recipe");
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(7006);
         let s1 = simulate_skill_trial(
             catalog,
@@ -3972,7 +4330,8 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
             r1.id
         );
     }
-    if let Some(r2) = multi_step_smith {
+    {
+        let r2 = multi_step_smith.expect("unlocked multi-step Smithing recipe");
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(7007);
         let s2 = simulate_skill_trial(
             catalog,

@@ -7,7 +7,7 @@ import {
   Plus,
   RotateCcw,
 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   ALL_CALC_WIDGETS,
@@ -42,6 +42,7 @@ const SPAN_CHOICES: Array<{ span: WidgetSpan; label: string }> = [
 ];
 
 const PRESET_CHOICES: Array<{ id: Exclude<WidgetPresetId, "custom">; label: string }> = [
+  { id: "companion", label: "Companion" },
   { id: "osrsSplit", label: "Table + Chain" },
   { id: "tableOnly", label: "Full Table" },
   { id: "afkFocus", label: "AFK Focus" },
@@ -114,6 +115,11 @@ export function WidgetGrid({
     });
   };
 
+    const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    activeDragCleanupRef.current?.();
+  }, []);
+
   const startWidgetResize = (
     e: React.PointerEvent<HTMLElement>,
     slot: WidgetSlotConfig,
@@ -122,6 +128,7 @@ export function WidgetGrid({
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
 
     const sectionEl = e.currentTarget.closest("section");
     const gridWidth = gridRef.current?.getBoundingClientRect().width || 1200;
@@ -162,6 +169,7 @@ export function WidgetGrid({
     };
 
     const onUp = () => {
+      activeDragCleanupRef.current = null;
       setResizingState(null);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
@@ -169,6 +177,7 @@ export function WidgetGrid({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
+    activeDragCleanupRef.current = onUp;
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);

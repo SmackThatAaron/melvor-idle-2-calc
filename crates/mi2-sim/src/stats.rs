@@ -4,7 +4,7 @@ use mi2_data::profile::{
     ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
 };
 use mi2_data::raw::{is_known_component_stat, is_known_global_stat_group};
-use mi2_data::requirements::evaluate_requirements;
+use mi2_data::requirements::requirements_met;
 use mi2_data::{
     ComponentModifier, ComponentRef, GameCatalog, GlobalModifier, ModifierBundle, SchemaWarning,
     SchemaWarningKind, TypedData,
@@ -209,7 +209,11 @@ pub fn combine_group_c(base: f64, flat: f64, increased: f64) -> f64 {
 
 /// Formats canonical component stat key `"<StatsType>::<Name>"`.
 pub fn component_stat_key(stats_type: &str, name: &str) -> String {
-    format!("{stats_type}::{name}")
+    let mut key = String::with_capacity(stats_type.len() + 2 + name.len());
+    key.push_str(stats_type);
+    key.push_str("::");
+    key.push_str(name);
+    key
 }
 
 /// Melvor Idle 2 `Xoshiro256StarStarRandom` PRNG (`docs/formula-spec.md` §1.2).
@@ -632,7 +636,9 @@ impl AggregatedStats {
 
     /// Convenience accessor returning the final numeric value for a Component stat.
     pub fn component_value(&self, stats_type: &str, name: &str) -> f64 {
-        self.component(stats_type, name).final_value
+        self.component_stats
+            .get(&component_stat_key(stats_type, name))
+            .map_or(0.0, |stat| stat.final_value)
     }
 
     /// Computes a Group A combined stat (`(base + flat) * (1.0 + percent)`) with merged provenance.
@@ -779,7 +785,7 @@ impl AggregatedStats {
 
 struct ResolvedContext<'a> {
     raw: &'a ModifierContext,
-    active_components: BTreeSet<(String, String)>,
+    active_components: Vec<(&'a str, &'a str)>,
     recipe_id: Option<String>,
     category_id: Option<String>,
     subcategory_id: Option<String>,
@@ -940,7 +946,40 @@ fn is_slot_unlocked(
     catalog: &GameCatalog,
     ignore_unlocks: bool,
 ) -> bool {
-    ignore_unlocks || reqs.is_empty() || evaluate_requirements(reqs, profile, catalog).is_unlocked()
+    ignore_unlocks || requirements_met(reqs, profile, catalog)
+}
+
+/// Keep combat costs, effects and stat grants on the same set of prayers.
+pub(crate) fn prayer_is_eligible(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    slot_id: &str,
+    prayer_id: &str,
+    ignore_unlocks: bool,
+) -> bool {
+    if DISABLED_SLOT_IDS.contains(&slot_id) {
+        return false;
+    }
+    let Some(prayer) = catalog.prayers.get(prayer_id) else {
+        return false;
+    };
+    // Partial catalogs used by standalone simulations can omit slot definitions.
+    if !catalog.prayer_slots.is_empty() {
+        let Some(slot) = catalog.prayer_slots.get(slot_id) else {
+            return false;
+        };
+        if slot.fits_type != prayer.fits_in_slot
+            || !is_slot_unlocked(&slot.unlock_requirements, profile, catalog, ignore_unlocks)
+        {
+            return false;
+        }
+    }
+    is_slot_unlocked(
+        &prayer.unlock_requirements,
+        profile,
+        catalog,
+        ignore_unlocks,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,62 +994,56 @@ fn build_resolved_context<'a>(
     occupied_only_equipment_slots: BTreeSet<String>,
     active_prayers: BTreeSet<String>,
 ) -> ResolvedContext<'a> {
-    let mut active_components: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut active_components: Vec<(&str, &str)> = Vec::with_capacity(16);
 
     if let Some(cref) = &ctx.component_ref {
-        active_components.insert((cref.entity.clone(), cref.component.clone()));
+        active_components.push((cref.entity.as_str(), cref.component.as_str()));
     }
 
     if let Some(skill) = &ctx.skill_id {
-        active_components.insert((skill.clone(), "Action".to_string()));
-        active_components.insert((skill.clone(), "Passive".to_string()));
-        active_components.insert((skill.clone(), "Toolbelt".to_string()));
+        active_components.push((skill.as_str(), "Action"));
+        active_components.push((skill.as_str(), "Passive"));
+        active_components.push((skill.as_str(), "Toolbelt"));
 
         let exp_skill = ctx.experience_skill_id.as_ref().unwrap_or(skill);
-        active_components.insert((exp_skill.clone(), "Experience".to_string()));
+        active_components.push((exp_skill.as_str(), "Experience"));
 
         if skill == "MelvorBase:Fishing" {
-            active_components.insert((
-                "MelvorBase:Fishing".to_string(),
-                "BaitComponent".to_string(),
-            ));
+            active_components.push(("MelvorBase:Fishing", "BaitComponent"));
         } else if skill == "MelvorBase:Farming" {
-            active_components.insert(("MelvorBase:Farming".to_string(), "GrainMill".to_string()));
-            active_components.insert((
-                "MelvorBase:Farming".to_string(),
-                "GrainMillInventory".to_string(),
-            ));
+            active_components.push(("MelvorBase:Farming", "GrainMill"));
+            active_components.push(("MelvorBase:Farming", "GrainMillInventory"));
         } else if is_combat_skill(skill) {
             add_combat_components(&mut active_components, ctx.is_enemy);
         }
     } else if ctx.component_ref.is_none() {
         add_combat_components(&mut active_components, ctx.is_enemy);
         if let Some(exp_skill) = &ctx.experience_skill_id {
-            active_components.insert((exp_skill.clone(), "Experience".to_string()));
+            active_components.push((exp_skill.as_str(), "Experience"));
         }
     } else if let Some(exp_skill) = &ctx.experience_skill_id {
-        active_components.insert((exp_skill.clone(), "Experience".to_string()));
+        active_components.push((exp_skill.as_str(), "Experience"));
     }
 
     if !ctx.is_enemy {
         match ctx.skill_id.as_deref() {
             Some("MelvorBase:Agility") => {
-                active_components.insert(("MelvorBase:Agility".to_string(), "Food".to_string()));
+                active_components.push(("MelvorBase:Agility", "Food"));
             }
             Some("MelvorBase:Thieving") => {
-                active_components.insert(("MelvorBase:Thieving".to_string(), "Food".to_string()));
+                active_components.push(("MelvorBase:Thieving", "Food"));
             }
             Some(skill) if is_combat_skill(skill) => {
-                active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+                active_components.push(("MelvorBase:Combat", "Food"));
             }
             None if ctx.component_ref.is_none() => {
-                active_components.insert(("MelvorBase:Combat".to_string(), "Food".to_string()));
+                active_components.push(("MelvorBase:Combat", "Food"));
             }
             _ => {}
         }
-        active_components.insert(("MelvorBase:Bank".to_string(), "Inventory".to_string()));
-        active_components.insert(("MelvorBase:Bank".to_string(), "ItemBurying".to_string()));
-        active_components.insert(("MelvorBase:Bank".to_string(), "ItemSale".to_string()));
+        active_components.push(("MelvorBase:Bank", "Inventory"));
+        active_components.push(("MelvorBase:Bank", "ItemBurying"));
+        active_components.push(("MelvorBase:Bank", "ItemSale"));
     }
 
     let mut recipe_id = ctx.recipe_id.clone();
@@ -1428,25 +1461,22 @@ fn enrich_recipe_context(
     }
 }
 
-fn add_combat_components(active: &mut BTreeSet<(String, String)>, is_enemy: bool) {
-    active.insert((
-        "MelvorBase:Combat".to_string(),
-        if is_enemy { "Enemy" } else { "Player" }.to_string(),
+fn add_combat_components(active: &mut Vec<(&str, &str)>, is_enemy: bool) {
+    active.push((
+        "MelvorBase:Combat",
+        if is_enemy { "Enemy" } else { "Player" },
     ));
-    active.insert(("MelvorBase:Combat".to_string(), "Action".to_string()));
-    active.insert(("MelvorBase:Combat".to_string(), "Loot".to_string()));
-    active.insert(("MelvorBase:Combat".to_string(), "Areas".to_string()));
-    active.insert(("MelvorBase:Combat".to_string(), "MagicSpells".to_string()));
-    active.insert(("MelvorBase:Combat".to_string(), "Prayer".to_string()));
-    active.insert((
-        "MelvorBase:Combat".to_string(),
-        "ExperienceGain".to_string(),
-    ));
-    active.insert(("MelvorBase:Combat".to_string(), "Toolbelt".to_string()));
+    active.push(("MelvorBase:Combat", "Action"));
+    active.push(("MelvorBase:Combat", "Loot"));
+    active.push(("MelvorBase:Combat", "Areas"));
+    active.push(("MelvorBase:Combat", "MagicSpells"));
+    active.push(("MelvorBase:Combat", "Prayer"));
+    active.push(("MelvorBase:Combat", "ExperienceGain"));
+    active.push(("MelvorBase:Combat", "Toolbelt"));
     if !is_enemy {
-        active.insert(("MelvorBase:Combat".to_string(), "Equipment".to_string()));
+        active.push(("MelvorBase:Combat", "Equipment"));
     }
-    active.insert(("MelvorBase:Slayer".to_string(), "Tasks".to_string()));
+    active.push(("MelvorBase:Slayer", "Tasks"));
 }
 
 impl ResolvedContext<'_> {
@@ -1483,10 +1513,7 @@ impl ResolvedContext<'_> {
                     } else {
                         (entity, comp)
                     };
-                    if !self
-                        .active_components
-                        .contains(&(eff_e.to_string(), eff_c.to_string()))
-                    {
+                    if !self.active_components.contains(&(eff_e, eff_c)) {
                         return false;
                     }
                 }
@@ -2037,7 +2064,40 @@ fn evaluate_scaling(
 
 // ==================== Modifier Collector ====================
 
-struct Collector<'a> {
+mod combat_queries;
+pub(crate) use combat_queries::CombatQueries;
+use combat_queries::CombatSelectors;
+#[cfg(test)]
+mod selection_tests;
+
+/// Secondary queries in a fight ask for a few values under a changed
+/// context (e.g. one rune or combat level). Keep the ordinary aggregation
+/// order, conditions and caps. Only omit independent contributions.
+#[derive(Clone, Copy)]
+enum StatSelection<'a> {
+    Names { stats_type: &'a str, names: &'a [&'a str] },
+    Types(&'a [&'a str]),
+}
+
+impl StatSelection<'_> {
+    fn contains(self, stats_type: &str, name: &str) -> bool {
+        match self {
+            Self::Names { stats_type: ty, names } => ty == stats_type && names.contains(&name),
+            Self::Types(types) => types.contains(&stats_type),
+        }
+    }
+
+    fn needs(self, stats_type: &str, name: &str) -> bool {
+        // Pass two reads these raw sums before applying the final modifiers.
+        self.contains(stats_type, name) || matches!((stats_type, name),
+            ("MelvorBase:CombatAreas", "DisableAreaEffect" | "FlatAreaEffectMagnitude")
+            | ("MelvorBase:Agility", "FlatObstacleDifficulty"))
+    }
+}
+
+struct Collector<'a, 'query> {
+    selectors: Option<&'query mut CombatSelectors>,
+    selection: Option<StatSelection<'a>>,
     profile: &'a PlayerProfile,
     resolved: &'a ResolvedContext<'a>,
     global_contribs: BTreeMap<String, Vec<ModifierContribution>>,
@@ -2045,11 +2105,13 @@ struct Collector<'a> {
     unmodeled: Vec<SchemaWarning>,
 }
 
-impl<'a> Collector<'a> {
+impl<'a, 'query> Collector<'a, 'query> {
     fn new(
         catalog: &GameCatalog,
         profile: &'a PlayerProfile,
         resolved: &'a ResolvedContext<'a>,
+        selection: Option<StatSelection<'a>>,
+        selectors: Option<&'query mut CombatSelectors>,
     ) -> Self {
         let unmodeled: Vec<SchemaWarning> = catalog
             .unmodeled_schema_warnings
@@ -2066,6 +2128,8 @@ impl<'a> Collector<'a> {
             .collect();
 
         Self {
+            selection,
+            selectors,
             profile,
             resolved,
             global_contribs: BTreeMap::new(),
@@ -2133,6 +2197,14 @@ impl<'a> Collector<'a> {
         modifier: &GlobalModifier,
         source_multiplier: f64,
     ) {
+        if let Some(selection) = self.selection
+            && !GLOBAL_STAT_GROUP_ATTACHMENTS.iter().any(|(group, targets)| {
+                *group == modifier.stat_group
+                    && targets.iter().any(|(ty, name)| selection.contains(ty, name))
+            })
+        {
+            return;
+        }
         if !is_known_global_stat_group(&modifier.stat_group) {
             self.unmodeled.push(SchemaWarning {
                 kind: SchemaWarningKind::UnknownModifier,
@@ -2184,6 +2256,11 @@ impl<'a> Collector<'a> {
         source_multiplier: f64,
         binding: &TemplateBinding<'_>,
     ) {
+        if let Some(selection) = self.selection
+            && !selection.needs(&modifier.stat.stats_type, &modifier.stat.name)
+        {
+            return;
+        }
         if !is_known_component_stat(&modifier.stat.stats_type, &modifier.stat.name) {
             let full = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
             self.unmodeled.push(SchemaWarning {
@@ -2192,6 +2269,9 @@ impl<'a> Collector<'a> {
                 key: full.clone(),
                 detail: format!("Unmodeled component stat `{full}`"),
             });
+        }
+        if let Some(selectors) = &mut self.selectors {
+            selectors.record(modifier);
         }
         if !self.resolved.matches_component_modifier(modifier, binding) {
             return;
@@ -2291,6 +2371,76 @@ pub fn aggregate_stats(
     loadout: &SkillLoadout,
     ctx: &ModifierContext,
 ) -> AggregatedStats {
+    aggregate_selected(catalog, profile, loadout, ctx, None, None)
+}
+
+/// Numeric queries never expose a partial breakdown to the stat inspector.
+pub(crate) fn component_values<const N: usize>(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+    stats_type: &str,
+    names: [&str; N],
+) -> [f64; N] {
+    let selection = StatSelection::Names {
+        stats_type,
+        names: &names,
+    };
+    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None);
+    let values = names.map(|name| stats.component_value(stats_type, name));
+    #[cfg(feature = "verify-stat-selection")]
+    {
+        let reference = aggregate_stats(catalog, profile, loadout, ctx);
+        for (name, value) in names.into_iter().zip(values) {
+            let expected = reference.component_value(stats_type, name);
+            assert_eq!(
+                value.to_bits(),
+                expected.to_bits(),
+                "{stats_type}::{name} differs from the full breakdown ({value} vs {expected})"
+            );
+        }
+    }
+    values
+}
+
+/// Internal calculations that read an action and its XP together. Never
+/// use this partial result to display the full stat breakdown.
+pub(crate) fn action_stats(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+    types: &[&str],
+) -> AggregatedStats {
+    let selection = StatSelection::Types(types);
+    let stats = aggregate_selected(catalog, profile, loadout, ctx, Some(selection), None);
+    #[cfg(feature = "verify-stat-selection")]
+    {
+        let reference = aggregate_stats(catalog, profile, loadout, ctx);
+        for key in reference.component_stats.keys().chain(stats.component_stats.keys()) {
+            if let Some((ty, name)) = key.rsplit_once("::")
+                && selection.contains(ty, name)
+            {
+                assert_eq!(
+                    stats.component_value(ty, name).to_bits(),
+                    reference.component_value(ty, name).to_bits(),
+                    "{key} differs from the full breakdown",
+                );
+            }
+        }
+    }
+    stats
+}
+
+fn aggregate_selected(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+    selection: Option<StatSelection<'_>>,
+    selectors: Option<&mut CombatSelectors>,
+) -> AggregatedStats {
     // 1. Validate active equipment slots (12 live slots; strip Tier-1 disabled RingSlot2; handle 2H occupies_slots)
     let mut active_equipment_slots: BTreeSet<String> = BTreeSet::new();
     let mut occupied_only_equipment_slots: BTreeSet<String> = BTreeSet::new();
@@ -2388,24 +2538,14 @@ pub fn aggregate_stats(
     let mut active_prayers: BTreeSet<String> = BTreeSet::new();
     let mut active_prayer_entries: Vec<(String, String)> = Vec::new();
     for (slot_id, prayer_id) in &loadout.prayers {
-        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
-            continue;
-        }
-        if !catalog.prayer_slots.is_empty() {
-            let Some(slot_def) = catalog.prayer_slots.get(slot_id) else {
-                continue;
-            };
-            if !is_slot_unlocked(
-                &slot_def.unlock_requirements,
-                profile,
-                catalog,
-                ctx.ignore_unlock_requirements,
-            ) {
-                continue;
-            }
-        }
-        if catalog.prayers.contains_key(prayer_id) {
-            active_prayers.insert(prayer_id.clone());
+        if prayer_is_eligible(
+            catalog,
+            profile,
+            slot_id,
+            prayer_id,
+            ctx.ignore_unlock_requirements,
+        ) && active_prayers.insert(prayer_id.clone())
+        {
             active_prayer_entries.push((slot_id.clone(), prayer_id.clone()));
         }
     }
@@ -2422,7 +2562,7 @@ pub fn aggregate_stats(
         active_prayers,
     );
 
-    let mut collector = Collector::new(catalog, profile, &resolved);
+    let mut collector = Collector::new(catalog, profile, &resolved, selection, selectors);
     let default_binding = TemplateBinding::default();
 
     // ==================== Source 1: Equipment ====================
@@ -2684,7 +2824,7 @@ pub fn aggregate_stats(
         && food_cap.bonuses_component.as_ref().is_none_or(|cref| {
             resolved
                 .active_components
-                .contains(&(cref.entity.clone(), cref.component.clone()))
+                .contains(&(cref.entity.as_str(), cref.component.as_str()))
         })
     {
         collector.apply_bundle(
@@ -2724,10 +2864,13 @@ pub fn aggregate_stats(
 
     // ==================== Source 7: Mastery Guild Ranks & Bonuses ====================
     for bonus in catalog.mastery_guild_bonuses.values() {
+        let Some(bonuses) = &bonus.rewards.bonuses else {
+            continue;
+        };
         let active = profile.mastery_guild_bonuses.contains(&bonus.id)
             || (!bonus.requirements.is_empty()
-                && evaluate_requirements(&bonus.requirements, profile, catalog).is_unlocked());
-        if active && let Some(bonuses) = &bonus.rewards.bonuses {
+                && requirements_met(&bonus.requirements, profile, catalog));
+        if active {
             collector.apply_bundle(
                 ModifierSourceKind::MasteryGuild,
                 &bonus.id,
@@ -2932,7 +3075,7 @@ pub fn aggregate_stats(
                         .linked_shop_purchase
                         .as_deref()
                         .is_none_or(|p| profile.shop_purchase_count(p) > 0)
-                    && evaluate_requirements(&dist.requirements, profile, catalog).is_unlocked();
+                    && requirements_met(&dist.requirements, profile, catalog);
                 if !profile.thieving_distractions.contains(dist_id) && !derived_ok {
                     continue;
                 }
@@ -2956,7 +3099,7 @@ pub fn aggregate_stats(
                     continue;
                 };
                 let derived_ok = !heist.requirements.is_empty()
-                    && evaluate_requirements(&heist.requirements, profile, catalog).is_unlocked();
+                    && requirements_met(&heist.requirements, profile, catalog);
                 if !profile.thieving_heist_bonuses.contains(heist_id) && !derived_ok {
                     continue;
                 }
@@ -3392,10 +3535,11 @@ pub fn aggregate_stats(
                         loadout
                     };
 
-                let plot_stats = aggregate_stats(catalog, profile, plot_loadout, &plot_ctx);
-                plot_stats
-                    .component_value("MelvorBase:FarmingAction", "PercentBonusesWhileGrowing")
-                    .max(0.0)
+                let [bonus] = component_values(
+                    catalog, profile, plot_loadout, &plot_ctx,
+                    "MelvorBase:FarmingAction", ["PercentBonusesWhileGrowing"],
+                );
+                bonus.max(0.0)
             };
             if mult > 0.0 {
                 collector.apply_bundle(
@@ -3666,7 +3810,13 @@ pub struct AutoEatState {
     pub total_triggers: u64,
     pub total_food_eaten: u64,
     pub total_food_consumed: u64,
+    #[serde(default)]
+    pub food_required: u64,
     pub total_food_preserved: u64,
+    /// A preserved but undersized stack can leave HP below the normal
+    /// post-eat floor while the bank still holds food.
+    #[serde(default)]
+    limited_heal: bool,
     pub total_healing: f64,
     pub deaths: u64,
     rng: Xoshiro256StarStar,
@@ -3684,7 +3834,9 @@ impl AutoEatState {
             total_triggers: 0,
             total_food_eaten: 0,
             total_food_consumed: 0,
+            food_required: 0,
             total_food_preserved: 0,
+            limited_heal: false,
             total_healing: 0.0,
             deaths: 0,
             rng: Xoshiro256StarStar::from_seed(seed),
@@ -3722,6 +3874,7 @@ impl AutoEatState {
                 survived: false,
                 triggers: 0,
                 food_eaten: 0,
+                food_required: 0,
                 hp_after: 0.0,
                 lethal_oneshot: false,
                 food_exhausted: !cfg.infinite_food && self.food_remaining == 0,
@@ -3739,12 +3892,17 @@ impl AutoEatState {
         // Lethal hits reducing HP to 0 bypass Auto-Eat completely!
         if new_hp <= 0.0 {
             self.deaths += 1;
-            let food_exhausted = !cfg.infinite_food && self.food_remaining == 0;
-            let lethal_oneshot = old_hp > threshold_hp || !food_exhausted;
+            let limited = self.limited_heal && old_hp <= threshold_hp
+                && damage <= cfg.safe_max_hit();
+            self.limited_heal = false;
+            let food_exhausted = !cfg.infinite_food && (self.food_remaining == 0 || limited);
+            let lethal_oneshot = damage >= max_hp
+                || (!food_exhausted && threshold_hp > 0.0 && cfg.auto_eat_healing() > 0.0);
             return AutoEatOutcome {
                 survived: false,
                 triggers: 0,
                 food_eaten: 0,
+                food_required: 0,
                 hp_after: 0.0,
                 lethal_oneshot,
                 food_exhausted,
@@ -3757,6 +3915,7 @@ impl AutoEatState {
                 survived: true,
                 triggers: 0,
                 food_eaten: 0,
+                food_required: 0,
                 hp_after: new_hp,
                 lethal_oneshot: false,
                 food_exhausted: false,
@@ -3770,6 +3929,7 @@ impl AutoEatState {
                 survived: true,
                 triggers: 0,
                 food_eaten: 0,
+                food_required: 0,
                 hp_after: new_hp,
                 lethal_oneshot: false,
                 food_exhausted: true,
@@ -3778,6 +3938,8 @@ impl AutoEatState {
 
         let needed_hp = cfg.limit_hp() - new_hp;
         let desired_qty = (needed_hp / auto_eat_heal).floor().max(1.0) as u64;
+        // A short stack caps healing even when the entire batch is preserved.
+        self.food_required = self.food_required.max(self.total_food_consumed.saturating_add(desired_qty));
         let qty = if cfg.infinite_food {
             desired_qty
         } else {
@@ -3788,6 +3950,7 @@ impl AutoEatState {
         let healed_hp = (new_hp + (qty as f64) * auto_eat_heal).min(max_hp);
         let actual_heal = (healed_hp - new_hp).max(0.0);
         self.current_hp = healed_hp;
+        self.limited_heal = qty < desired_qty && healed_hp <= threshold_hp;
 
         // Single preservation roll for the entire batch `qty`!
         let preserved = roll_preserve(cfg.food_preservation_chance.clamp(0.0, 1.0));
@@ -3808,6 +3971,7 @@ impl AutoEatState {
         AutoEatOutcome {
             survived: true,
             triggers: 1,
+            food_required: desired_qty,
             food_eaten: u32::try_from(qty).unwrap_or(u32::MAX),
             hp_after: self.current_hp,
             lethal_oneshot: false,
@@ -3822,7 +3986,10 @@ pub struct AutoEatOutcome {
     pub survived: bool,
     pub triggers: u32,
     pub food_eaten: u32,
+    #[serde(default)]
+    pub food_required: u64,
     pub hp_after: f64,
+    /// A hit that could kill at full HP or that killed with operational Auto-Eat.
     pub lethal_oneshot: bool,
     pub food_exhausted: bool,
 }

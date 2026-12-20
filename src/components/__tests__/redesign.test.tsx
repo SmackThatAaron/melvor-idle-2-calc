@@ -3,9 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { SkillRail } from "../../features/calculator/CompanionGoal";
 import { SkillMethodsWidget } from "../../features/calculator/SkillMethodsWidget";
+import { readPlan, writePlan, type SavedPlan } from "../../features/calculator/savedPlan";
 import { RankingsView } from "../../features/rankings/RankingsView";
-import { createDefaultProfile, type CatalogIndexDto, type SkillRankingRow, type SyncStatusDto } from "../../lib/types";
+import { clearSimCache } from "../../lib/simCache";
+import { createDefaultProfile, createEmptySkillLoadout, type CatalogIndexDto, type SkillRankingRow, type SyncStatusDto } from "../../lib/types";
+import { loadCustomWidgetLayout, loadWidgetLayout, saveWidgetLayout } from "../../lib/widgetLayout";
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
@@ -261,9 +265,41 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
     if (typeof window !== "undefined" && typeof window.localStorage?.removeItem === "function") {
       window.localStorage.removeItem("mi2.calc.widgetLayout.v1");
+      window.localStorage.removeItem("mi2.calc.widgetLayout.v2");
+      window.localStorage.removeItem("mi2.calc.customWidgetLayout.v1");
       window.localStorage.removeItem("mi2.ui.displayPrefs.v1");
     }
     document.documentElement.style.removeProperty("zoom");
+  });
+
+  it("keeps the game sidebar order and groups on XP Calc", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const sections = [
+      ["Combat", ["Attack", "Strength", "Defence", "Hitpoints", "Ranged", "Magic", "Prayer", "Slayer"]],
+      ["Passive", ["Farming", "Ranching"]],
+      ["Non-Combat", ["Woodcutting", "Firemaking", "Fishing", "Cooking", "Mining", "Smithing",
+        "Fletching", "Crafting", "Runecrafting", "Hunting", "Beastcrafting", "Astrology",
+        "Herblore", "Thieving", "Agility"]],
+    ] as const;
+    catalog.skills = sections.flatMap(([label, names]) => names.map((name) => ({
+      id: `MelvorBase:${name}`, display_name: name, icon_url: null, requirements: [],
+      category: `MelvorBase:${label.replace("-", "")}`, is_combat: label === "Combat",
+    })));
+    const onSkill = vi.fn();
+    render(<SkillRail catalog={catalog} profile={createDefaultProfile("a", "A", catalog)}
+      skillId="MelvorBase:Fishing" onSkill={onSkill} onSearch={vi.fn()} />);
+    const rail = within(screen.getByRole("complementary", { name: "Skill directory" }));
+    expect(rail.getAllByRole("heading", { level: 3 }).map((h) => h.textContent))
+      .toEqual(["Combat", "Passive", "Non-Combat"]);
+    const rows = rail.getAllByRole("button", { name: / Lv / });
+    expect(rows).toHaveLength(25);
+    rows.forEach((row, i) => expect(row).toHaveAccessibleName(
+      new RegExp(`^${catalog.skills[i].display_name} Lv `),
+    ));
+    expect(rows[12]).toHaveAttribute("aria-pressed", "true");
+    await user.click(rows[19]);
+    expect(onSkill).toHaveBeenCalledWith("MelvorBase:Hunting");
   });
 
   it("navigates via the collapsible Skill Directory rail, updates Settings popover overrides, and customizes Calculator widgets", async () => {
@@ -295,9 +331,14 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
 
     render(<App />);
+    await user.click(screen.getByRole("button", {name: "Simulation Settings"}));
+    await user.selectOptions(screen.getByLabelText("Calculator layout"), "osrsSplit");
 
     // Wait for Skill Directory rail to populate and click Smithing
     const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
+    const sidebar = within(screen.getByLabelText(/Skill directory and character sidebar/i));
+    expect(sidebar.getAllByRole("heading", { level: 3 }).map((h) => h.textContent))
+      .toEqual(["Combat", "Passive", "Non-Combat"]);
     await user.click(smithingRailBtn);
 
     // Calculator opens with Smithing Methods & Goal Strip visible
@@ -611,7 +652,8 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
   });
 
-  it("displays computed Combat Level and unlocked enemies for synthetic MelvorBase:Combat skill", () => {
+  it("shows locked enemies and their requirements without changing global preview settings", async () => {
+    const user = userEvent.setup();
     const catalog = buildCatalog();
     catalog.enemies = [
       {
@@ -626,6 +668,12 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
         requirements: [],
       },
     ];
+    catalog.enemies.push({
+      ...catalog.enemies[0],
+      id: "MelvorBase:IceSlime",
+      display_name: "Ice Slime",
+      requirements: [{ is_or: false, kind: { Level: { skill_id: "MelvorBase:Attack", level: 70 } } }],
+    });
     const profile = createDefaultProfile("hero", "Eclipse", catalog);
     profile.skills["MelvorBase:Attack"] = { level: 50, xp: 103659 };
     profile.skills["MelvorBase:Strength"] = { level: 59, xp: 248448 };
@@ -652,6 +700,14 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(screen.getByText(/Lv 66/i)).toBeInTheDocument();
     expect(screen.getByText("Red Slime")).toBeInTheDocument();
     expect(screen.getByText(/1 unlocked/i)).toBeInTheDocument();
+    expect(screen.queryByText("Ice Slime")).not.toBeInTheDocument();
+    const show = screen.getByRole("checkbox", { name: "Show locked items" });
+    await user.click(show);
+    expect(screen.getByText("Ice Slime")).toBeInTheDocument();
+    expect(screen.getByText(/2 shown/i)).toBeInTheDocument();
+    expect(screen.getByText(/Locked · .*70/i)).toBeInTheDocument();
+    await user.click(show);
+    expect(screen.queryByText("Ice Slime")).not.toBeInTheDocument();
   });
 
   it("supports global UI zoom controls, resizable sidebar, and resizable widget width/height with persistence", async () => {
@@ -682,6 +738,8 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     });
 
     render(<App />);
+    await user.click(screen.getByRole("button", {name: "Simulation Settings"}));
+    await user.selectOptions(screen.getByLabelText("Calculator layout"), "osrsSplit");
     const smithingRailBtn = await screen.findByRole("button", { name: /Smithing\s+35/i });
     await user.click(smithingRailBtn);
 
@@ -721,7 +779,7 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(sidebarResizer).toHaveAttribute("aria-valuenow", "236");
     expect(methodsWidthSep).toHaveAttribute("aria-valuenow", "7");
 
-    // 5. Typing a multi-digit goal target level (e.g. 75) works cleanly without jumping to 120
+    // 5. Typing a multi-digit goal target level (e.g. 75) works cleanly without jumping to the cap
     const goalLevelInput = screen.getByLabelText(/Goal target level/i);
     await user.click(goalLevelInput);
     await user.clear(goalLevelInput);
@@ -729,5 +787,364 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(goalLevelInput).toHaveValue("75");
     await user.keyboard("{Enter}");
     expect(goalLevelInput).toHaveValue("75");
+  });
+  it("compares only the chosen skill by XP and net GP without starting an item job", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const requests: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "start_skill_rankings") {
+        requests.push(args.req.skill_id);
+        return { job_id: requests.length };
+      }
+      if (cmd === "start_chain_sim") return { job_id: 25 };
+      return null;
+    });
+    render(<App/>);
+    await screen.findByRole("heading", {name:"Smithing"});
+    const rail = screen.getByRole("complementary", {name:"Skill directory"});
+    expect(within(rail).queryByRole("button", {name:/Smelt Bronze Bar/i})).not.toBeInTheDocument();
+    await waitFor(() => expect(requests).toEqual(["MelvorBase:Smithing"]));
+    await user.click(within(rail).getByRole("button",{name:/Mining Lv/}));
+    await waitFor(() => expect(requests.at(-1)).toBe("MelvorBase:Mining"));
+    const row = (name:string, rate:number, gold:number):SkillRankingRow => ({
+      target: {SkillAction:{Mining:{recipe_id:name}}}, skill_id:"MelvorBase:Mining",
+      target_id:name,display_name:name,icon:"",requirement_status:"Unlocked",
+      true_net_gp_per_hr:gold,effective_target_xp_per_hr:rate,total_combined_xp_per_hr:rate+2000,
+      step_only_xp_per_hr:rate+1000,step_only_gp_per_hr:gold+500,death_probability:0,
+      lethal_oneshot_warning:false,active_hours:1,passive_wall_hours:0,afk_stall_warning:false,rank_score:rate,
+    });
+    const gear = { ...createEmptySkillLoadout(), toolbelt: { Pickaxe: "SteelPickaxe" } };
+    const rows=[{...row("Rich ore",1500,22000), loadout_node_key:"Ore", recommended_loadout:gear},
+      row("Quick ore",4800,-1200),
+      {...row("Unrelated",9000,99000),skill_id:"MelvorBase:Smithing"}];
+    await act(async()=>emitEvent("rankings:complete",{job_id:requests.length,rows,total_rows:rows.length}));
+    const table = within(await screen.findByRole("table",{name:/Mining XP and gold/}));
+    expect(table.getAllByRole("row")[1]).toHaveTextContent("Quick ore");
+    expect(table.getByText("4,800")).toBeInTheDocument();
+    expect(table.getByText("-1,200")).toBeInTheDocument();
+    expect(table.queryByText("Unrelated")).not.toBeInTheDocument();
+    await user.click(table.getByRole("button",{name:"Net GP/hr"}));
+    expect(table.getAllByRole("row")[1]).toHaveTextContent("Rich ore");
+    expect(requests).toHaveLength(2);
+    expect(mockInvoke.mock.calls.some(([cmd])=>cmd==="start_chain_sim")).toBe(false);
+    await user.selectOptions(screen.getByLabelText("Training supplies"), "self");
+    await waitFor(() => expect(requests).toHaveLength(3));
+    await act(async()=>emitEvent("rankings:complete",{job_id:requests.length,rows,total_rows:rows.length}));
+    await screen.findByText("Rich ore");
+    const goal=screen.getByRole("spinbutton",{name:"Target level"});
+    await user.clear(goal);
+    await user.type(goal,"75{Enter}");
+    await user.click(table.getByRole("button",{name:"Open Rich ore"}));
+    await waitFor(()=>expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim",{req:expect.objectContaining({
+      mode:{TargetLevel:{skill_id:"MelvorBase:Mining",target_level:75}},
+      target:rows[0].target,
+      self_supply_quantity:true,
+      node_overrides:{Ore:{loadout:gear}},
+    })}));
+    expect(screen.getByLabelText("Ingredient supply")).toHaveValue("self");
+    await user.click(screen.getByRole("button",{name:/Mining training methods/}));
+    expect(await screen.findByText("Rich ore")).toBeInTheDocument();
+    const returned = within(screen.getByRole("table", {name:/Mining XP and gold/}));
+    expect(returned.getAllByRole("row")[1]).toHaveTextContent("Rich ore");
+    expect(screen.getByLabelText("Training supplies")).toHaveValue("self");
+    expect(screen.getByRole("spinbutton",{name:"Target level"})).toHaveValue(75);
+  });
+
+  it("reopens the actual bank-first XP batch and resupply warning when the skill is maxed", async ({ onTestFinished }) => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const recipe = catalog.recipes[0];
+    const profile = createDefaultProfile("max", "Max", catalog);
+    profile.skills[recipe.skill_id] = { level: 99, xp: 13_034_431 };
+    const row: SkillRankingRow = {
+      target: recipe.target, skill_id: recipe.skill_id, target_id: recipe.id,
+      display_name: recipe.display_name, icon: "", requirement_status: "Unlocked",
+      true_net_gp_per_hr: 100, effective_target_xp_per_hr: 1200,
+      total_combined_xp_per_hr: 1200, step_only_xp_per_hr: 1200, step_only_gp_per_hr: 100,
+      actions_per_hr: 100, death_probability: 0, lethal_oneshot_warning: false,
+      active_hours: 1, passive_wall_hours: 0, afk_stall_warning: false, rank_score: 1200,
+      uses_bank_stock: true, is_endless: false, sustainable_hours: 1,
+      stock_warning: "Larger order could not be verified.",
+      calculator_settings: {
+        mode: { TargetQuantity: 100 }, objective: "EffectiveTargetXpPerHr",
+        denominator: "WallClockMax", progression_mode: "Dynamic", steady_state_hours: 24,
+        use_bank_for_submaterials: true, afk_schedule: "Continuous", preview_locked: false, fund_gp: true,
+      },
+    };
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [{ id: profile.id, name: profile.name, schema_version: 1,
+        total_level: 100, is_demo: false, updated_at_epoch_ms: Date.now() }];
+      if (cmd === "load_profile") return profile;
+      if (cmd === "start_skill_rankings") return { job_id: 17 };
+      if (cmd === "start_chain_sim") return { job_id: 25 };
+      return null;
+    });
+    render(<App />);
+    await screen.findByText(/Maximum level reached/);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("start_skill_rankings", expect.anything()));
+    act(() => emitEvent("rankings:complete", { job_id: 17, rows: [row], total_rows: 1 }));
+    await user.click(await screen.findByRole("button", { name: "Open Smelt Bronze Bar" }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+      req: expect.objectContaining({ ...row.calculator_settings, target: row.target, self_supply_quantity: false }),
+    }));
+    expect(screen.getByText(/Representative sample of 100/)).toHaveTextContent(row.stock_warning!);
+    await user.click(screen.getByRole("button", { name: /Smithing training methods/ }));
+    expect(await screen.findByText(/Maximum level reached/)).toBeInTheDocument();
+    expect(screen.queryByText(/Representative sample of 100/)).toBeNull();
+  });
+
+  it("previews locked XP methods locally without changing the saved plan or the next unlocked method", async ({ onTestFinished }) => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: storage.set.bind(storage),
+      removeItem: storage.delete.bind(storage),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      clearSimCache();
+    });
+    clearSimCache();
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const base = catalog.recipes[0];
+    const skill_id = base.skill_id;
+    const recipe_id = "MelvorBase:SmeltIronBar";
+    const iron = {
+      ...base, id: recipe_id, display_name: "Smelt Iron Bar",
+      requirements: [{ is_or: false, kind: { Level: { skill_id, level: 15 } } }],
+      target: { SkillAction: { Artisan: { skill_id, recipe_id, alternative_reward_mode_id: null } } },
+    };
+    catalog.recipes.push(iron);
+    const bronze: SkillRankingRow = {
+      target: base.target, skill_id, target_id: base.id, display_name: base.display_name, icon: "",
+      requirement_status: "Unlocked", true_net_gp_per_hr: 100, effective_target_xp_per_hr: 1200,
+      total_combined_xp_per_hr: 1200, step_only_xp_per_hr: 1200, step_only_gp_per_hr: 100,
+      actions_per_hr: 100, death_probability: 0, lethal_oneshot_warning: false,
+      active_hours: 1, passive_wall_hours: 0, afk_stall_warning: false, rank_score: 1200,
+    };
+    const locked: SkillRankingRow = {
+      ...bronze, target: iron.target, target_id: iron.id, display_name: iron.display_name,
+      requirement_status: { Locked: [{ kind: "Level", description: "Requires Smithing 15", target_id: skill_id, current: 1, required: 15 }] },
+    };
+    const scans: boolean[] = [];
+    const plans: boolean[] = [];
+    let profileId = "";
+    mockInvoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "start_skill_rankings") {
+        profileId = args.req.profile.id;
+        return { job_id: scans.push(args.req.preview_locked) };
+      }
+      if (cmd === "start_chain_sim") return { job_id: 10 + plans.push(args.req.preview_locked) };
+      return null;
+    });
+    render(<App />);
+    await waitFor(() => expect(scans).toEqual([false]));
+    const finish = async (rows: SkillRankingRow[]) =>
+      act(async () => emitEvent("rankings:complete", { job_id: scans.length, rows, total_rows: rows.length }));
+    await finish([bronze]);
+    const show = screen.getByRole("checkbox", { name: "Show locked items" });
+    expect(show).not.toBeChecked();
+    expect(screen.queryByText(iron.display_name)).not.toBeInTheDocument();
+    writePlan(profileId, {
+      target: base.target, mode: { TargetQuantity: 47 }, selfSupply: true,
+      fingerprint: catalog.fingerprint?.melvor_base_md5 ?? "", objective: "FastestTime",
+      progressionMode: "Dynamic", nodeOverrides: {}, keepByproducts: [],
+      denominator: "ActiveTime", previewLocked: false, trialDepth: 2000, baseline: null,
+    });
+    const before = readPlan(profileId, catalog);
+    expect(before?.mode).toEqual({ TargetQuantity: 47 });
+    await user.click(show);
+    await waitFor(() => expect(scans).toEqual([false, true]));
+    await finish([bronze, locked]);
+    expect(screen.getByText(/Locked · Preview · Requires Smithing 15/)).toBeInTheDocument();
+    expect(screen.getAllByText(/≈ .* crafts/)).toHaveLength(2);
+    expect(plans).toEqual([]);
+    await user.type(screen.getByRole("searchbox", { name: "Filter methods" }), "iron");
+    expect(screen.queryByText(base.display_name)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Preview Smelt Iron Bar" }));
+    await waitFor(() => expect(plans).toEqual([true]));
+    expect(screen.getByText(/Locked item preview/)).toBeInTheDocument();
+    expect(readPlan(profileId, catalog)).toEqual(before);
+    await user.click(screen.getByRole("button", { name: /Smithing training methods/ }));
+    await screen.findByText(iron.display_name);
+    const again = screen.getByRole("checkbox", { name: "Show locked items" });
+    expect(again).toBeChecked();
+    await user.click(again);
+    expect(screen.queryByText(iron.display_name)).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Open Smelt Bronze Bar" }));
+    await waitFor(() => expect(plans).toEqual([true, false]));
+    expect(scans).toEqual([false, true]);
+    expect(readPlan(profileId, catalog)?.mode).toHaveProperty("TargetLevel");
+  });
+
+  it("keeps item planning available via Ctrl+K and sends the edited quantity and supply policy", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    let jobId = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "start_chain_sim") return { job_id: ++jobId };
+      return null;
+    });
+    render(<App />);
+    await screen.findByRole("tab", { name: "XP Calculator" });
+    await screen.findByRole("button", { name: /Plan an item/ });
+    await user.keyboard("{Control>}k{/Control}");
+    const picker = await screen.findByRole("combobox", { name: "Search target" });
+    await waitFor(() => expect(picker).toHaveFocus());
+    await user.type(picker, "Smelt Bronze");
+    await user.click(await screen.findByRole("option", { name: /Smelt Bronze Bar/i }));
+    const quantity = await screen.findByRole("textbox", { name: "Target quantity" });
+    await user.clear(quantity);
+    await user.type(quantity, "47{Enter}");
+    await user.selectOptions(screen.getByLabelText("Ingredient supply"), "self");
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+        req: expect.objectContaining({
+          mode: { TargetQuantity: 47 },
+          self_supply_quantity: true,
+          target: catalog.recipes[0].target,
+        }),
+      }),
+    );
+    await user.keyboard("{Control>}k{/Control}");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Search target" })).toHaveFocus());
+    await user.click(screen.getByRole("button", { name: /Mining Lv/ }));
+    expect(await screen.findByRole("heading", {name:"Mining"})).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", {name:"Target quantity"})).not.toBeInTheDocument();
+  });
+
+  it("upgrades the old default without overriding a later choice of Table + Chain", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    try {
+      const original = loadWidgetLayout("osrsSplit");
+      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(original));
+      expect(loadWidgetLayout("companion").preset).toBe("companion");
+      saveWidgetLayout(original);
+      expect(loadWidgetLayout("companion")).toEqual(original);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves a returning player's custom widgets when trying Companion", () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    try {
+      const companion = loadWidgetLayout("companion");
+      const custom = { preset: "custom", widgets: [{ id: "gear", span: 8, heightPx: 490 }] } as const;
+      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(custom));
+      expect(loadWidgetLayout("companion")).toEqual(custom);
+      saveWidgetLayout(companion);
+      expect(loadWidgetLayout()).toEqual(companion);
+      expect(loadCustomWidgetLayout()).toEqual(custom);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores a goal per profile and clears stale sources when the game catalog changes", () => {
+    const catalog = buildCatalog();
+    if (!catalog.fingerprint) throw new Error("Missing catalog fixture fingerprint");
+    const plan: SavedPlan = {
+      fingerprint: catalog.fingerprint.melvor_base_md5,
+      target: catalog.recipes[0].target,
+      mode: { TargetQuantity: 47 },
+      selfSupply: true,
+      objective: "FastestTime",
+      progressionMode: "Dynamic",
+      nodeOverrides: { ore: { use_bank_first: true } },
+      keepByproducts: ["ore"],
+      denominator: "ActiveTime",
+      view: "afk",
+      previewLocked: false,
+      trialDepth: 2000,
+      baseline: null,
+    };
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: storage.get.bind(storage),
+      setItem: storage.set.bind(storage),
+    });
+    try {
+      writePlan("first", { ...plan, mode: { TargetLevel: { target_level: 100 } } });
+      expect(readPlan("first", catalog)).toBeNull();
+      writePlan("first", { ...plan, mode: { TargetXp: { xp_gain: 150_000_000 } } });
+      expect(readPlan("first", catalog)?.mode).toEqual({ TargetXp: { xp_gain: 150_000_000 } });
+      writePlan("first", plan);
+      expect(readPlan("other", catalog)).toBeNull();
+      expect(readPlan("first", catalog)).toEqual(plan);
+      catalog.fingerprint.melvor_base_md5 = "next-patch";
+      expect(readPlan("first", catalog)).toEqual({ ...plan, nodeOverrides: {}, keepByproducts: [] });
+      catalog.recipes = [];
+      expect(readPlan("first", catalog)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("requires an explicit review and a successful save before installing", async () => {
+    const user = userEvent.setup();
+    const catalog = buildCatalog();
+    const updates = await import("../../lib/updater");
+    const check = vi.spyOn(updates, "checkForOtaUpdate").mockResolvedValue({
+      status: "available",
+      version: "0.1.10",
+      currentVersion: "0.1.9",
+      notes: "Improved navigation",
+      releaseNotes: [],
+      pubDate: null,
+    });
+    const install = vi.spyOn(updates, "downloadAndInstallOtaUpdate").mockResolvedValue({
+      status: "error",
+      phase: "download",
+      version: "0.1.10",
+      currentVersion: "0.1.9",
+      message: "Download interrupted",
+    });
+    let failSave = true;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_sync_status") return buildSyncStatus(catalog);
+      if (cmd === "get_catalog_index") return catalog;
+      if (cmd === "list_profiles") return [];
+      if (cmd === "save_profile" && failSave) throw new Error("Unable to save");
+      if (cmd === "start_chain_sim") return { job_id: 1 };
+      return null;
+    });
+    render(<App />);
+    await user.click(screen.getByRole("tab", { name: /Profile & Loadouts/ }));
+    await user.type(await screen.findByLabelText("Profile Name"), " edits");
+    await user.click(screen.getByRole("button", { name: /App updates/ }));
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(check).toHaveBeenCalledOnce();
+    expect(screen.getByText("Improved navigation")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: /Update available/ }));
+    expect(install).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Save & restart" }));
+    await screen.findByText("Profile save failed");
+    expect(install).not.toHaveBeenCalled();
+    failSave = false;
+    await user.click(screen.getByRole("button", { name: "Save & restart" }));
+    await screen.findByText("Download interrupted");
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Retry & restart" })).toBeEnabled();
+    check.mockRestore();
+    install.mockRestore();
   });
 });

@@ -1,0 +1,1812 @@
+item_id,name,availability,sell_currency_id,sell_quantity,ignore_completion,positive_sources,conditional_only_sources,unavailable_sources,default_profile_requirement_eligible_sources
+MelvorBase:AbyssalBar,Abyssal Bar,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AbyssalFragment,Abyssal Fragment,live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:AbyssalSpiderFangCollectable,Abyssal Spider Fang (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AbyssalVaultKey,Abyssal Vault Key,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AbyssalVaultKeyMould,Abyssal Vault Key Mould,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AcolyteRuneBook,Acolyte Runebook,live,MelvorBase:GoldPieces,3818,False,1,0,0,1
+MelvorBase:Adamant2HCrossbow,Adamant 2H Crossbow,live,MelvorBase:GoldPieces,1228,False,2,0,0,0
+MelvorBase:Adamant2HSword,Adamant 2H Sword,live,MelvorBase:GoldPieces,607,False,4,0,0,1
+MelvorBase:Adamant2HThrowHammer,Adamant 2H Throw Hammer,live,MelvorBase:GoldPieces,50,False,2,0,0,1
+MelvorBase:AdamantArrows,Adamant Arrows,live,MelvorBase:GoldPieces,10,False,11,0,0,4
+MelvorBase:AdamantArrowtips,Adamant Arrowtips,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:AdamantBoots,Adamant Boots,live,MelvorBase:GoldPieces,307,False,2,0,0,1
+MelvorBase:AdamantBootsCollectable,Adamant Boots (c),live,MelvorBase:GoldPieces,3125,False,1,0,0,0
+MelvorBase:AdamantBootsU,Adamant Boots (u),live,MelvorBase:GoldPieces,3125,False,1,0,0,1
+MelvorBase:AdamantCrossbow,Adamant Crossbow,live,MelvorBase:GoldPieces,440,False,2,0,0,0
+MelvorBase:AdamantCrossbowHead,Adamant Crossbow Head,live,MelvorBase:GoldPieces,235,False,1,0,0,0
+MelvorBase:AdamantDagger,Adamant Dagger,live,MelvorBase:GoldPieces,178,False,4,0,0,1
+MelvorBase:AdamantDefender,Adamant Defender,live,MelvorBase:GoldPieces,178,False,3,0,0,1
+MelvorBase:AdamantGloves,Adamant Gloves,live,MelvorBase:GoldPieces,307,False,2,0,0,0
+MelvorBase:AdamantHelmet,Adamant Helmet,live,MelvorBase:GoldPieces,307,False,4,0,0,0
+MelvorBase:AdamantHelmetCollectable,Adamant Helmet (c),live,MelvorBase:GoldPieces,3125,False,1,0,0,0
+MelvorBase:AdamantHelmetU,Adamant Helmet (u),live,MelvorBase:GoldPieces,3125,False,1,0,0,1
+MelvorBase:AdamantJavelin,Adamant Javelin,live,MelvorBase:GoldPieces,17,False,5,0,0,1
+MelvorBase:AdamantJavelinHeads,Adamant Javelin Heads,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:AdamantLantern,Adamant Lantern,live,MelvorBase:GoldPieces,7,False,2,0,0,0
+MelvorBase:AdamantLanternLit,Adamant Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AdamantMallet,Adamant Mallet,live,MelvorBase:GoldPieces,607,False,2,0,0,0
+MelvorBase:AdamantPlatebody,Adamant Platebody,live,MelvorBase:GoldPieces,776,False,2,0,0,0
+MelvorBase:AdamantPlatebodyCollectable,Adamant Platebody (c),live,MelvorBase:GoldPieces,3125,False,1,0,0,0
+MelvorBase:AdamantPlatebodyU,Adamant Platebody (u),live,MelvorBase:GoldPieces,3125,False,1,0,0,1
+MelvorBase:AdamantPlatelegs,Adamant Platelegs,live,MelvorBase:GoldPieces,607,False,2,0,0,0
+MelvorBase:AdamantPlatelegsCollectable,Adamant Platelegs (c),live,MelvorBase:GoldPieces,3125,False,1,0,0,0
+MelvorBase:AdamantPlatelegsU,Adamant Platelegs (u),live,MelvorBase:GoldPieces,3125,False,1,0,0,1
+MelvorBase:AdamantScimitar,Adamant Scimitar,live,MelvorBase:GoldPieces,307,False,5,0,0,2
+MelvorBase:AdamantShield,Adamant Shield,live,MelvorBase:GoldPieces,450,False,4,0,0,0
+MelvorBase:AdamantSpear,Adamant Spear,live,MelvorBase:GoldPieces,421,False,1,0,0,0
+MelvorBase:AdamantSpearHead,Adamant Spear Head,live,MelvorBase:GoldPieces,202,False,1,0,0,0
+MelvorBase:AdamantSword,Adamant Sword,live,MelvorBase:GoldPieces,307,False,2,0,0,0
+MelvorBase:AdamantiteBar,Adamantite Bar,live,MelvorBase:GoldPieces,76,False,3,1,0,0
+MelvorBase:AdamantiteOre,Adamantite Ore,live,MelvorBase:GoldPieces,22,False,7,0,0,2
+MelvorBase:AdeptWizardBoots,Adept Wizard Boots,live,MelvorBase:GoldPieces,74,False,1,0,0,0
+MelvorBase:AdeptWizardBottoms,Adept Wizard Bottoms,live,MelvorBase:GoldPieces,105,False,2,0,0,0
+MelvorBase:AdeptWizardHat,Adept Wizard Hat,live,MelvorBase:GoldPieces,59,False,1,0,0,0
+MelvorBase:AdeptWizardRobes,Adept Wizard Robe,live,MelvorBase:GoldPieces,142,False,1,0,0,0
+MelvorBase:AdvancedMageshield,Advanced Mageshield,live,MelvorBase:GoldPieces,488,False,1,0,0,0
+MelvorBase:AgilityMark,Agility Mark,live,MelvorBase:GoldPieces,1,False,50,0,0,1
+MelvorBase:AgilityPotionP1A,Agility Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:AgilityPotionP2A,Agility Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:AgilityPotionP2B,Agility Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:AirBattlestaff,Air Battlestaff,live,MelvorBase:GoldPieces,347,False,1,0,0,0
+MelvorBase:AirBattlewand,Air Battlewand,live,MelvorBase:GoldPieces,333,False,2,0,0,0
+MelvorBase:AirFuryStaff,Air Fury Staff,live,MelvorBase:GoldPieces,2337,False,2,0,0,0
+MelvorBase:AirFuryWand,Air Fury Wand,live,MelvorBase:GoldPieces,1417,False,1,0,0,0
+MelvorBase:AirRune,Air Rune,live,MelvorBase:GoldPieces,1,False,21,0,0,5
+MelvorBase:AirStaff,Air Staff,live,MelvorBase:GoldPieces,268,False,3,0,0,1
+MelvorBase:AirStrandCollectable,Air Strand (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AirWand,Air Wand,live,MelvorBase:GoldPieces,62,False,1,0,0,1
+MelvorBase:AirWizardBoots,Air Wizard Boots,live,MelvorBase:GoldPieces,72,False,1,0,0,0
+MelvorBase:AirWizardBootsU,Air Wizard Boots (u),live,MelvorBase:GoldPieces,464,False,1,0,0,1
+MelvorBase:AirWizardBottoms,Air Wizard Bottoms,live,MelvorBase:GoldPieces,107,False,1,0,0,0
+MelvorBase:AirWizardBottomsU,Air Wizard Bottoms (u),live,MelvorBase:GoldPieces,464,False,1,0,0,1
+MelvorBase:AirWizardHat,Air Wizard Hat,live,MelvorBase:GoldPieces,67,False,2,0,0,0
+MelvorBase:AirWizardHatU,Air Wizard Hat (u),live,MelvorBase:GoldPieces,464,False,1,0,0,1
+MelvorBase:AirWizardRobes,Air Wizard Robe,live,MelvorBase:GoldPieces,147,False,1,0,0,0
+MelvorBase:AirWizardRobesU,Air Wizard Robes (u),live,MelvorBase:GoldPieces,464,False,1,0,0,1
+MelvorBase:AlphaBelraToragTrophyCollectable,Alpha Belra Torag Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AlphaCulTorgagTrophyCollectable,Alpha Cul Torag Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AlphaFinToragTrophyCollectable,Alpha Fin Torag Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AlphaGarToragTrophyCollectable,Alpha Gar Torag Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AmalgamationAshes,Amalgamation Ashes,live,MelvorBase:GoldPieces,1,False,3,0,0,0
+MelvorBase:AmbervineLeaf,Ambervine Leaf,live,MelvorBase:GoldPieces,3,False,3,0,0,1
+MelvorBase:AmmoPackIArrows,Ammo Pack I (Arrows),live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:AmmoPackIBolts,Ammo Pack I (Bolts),live,MelvorBase:GoldPieces,171,False,1,0,0,0
+MelvorBase:AmmoPackIBoomerangs,Ammo Pack I (Boomerangs),live,MelvorBase:GoldPieces,171,False,1,0,0,0
+MelvorBase:AmmoPackIIArrows,Ammo Pack II (Arrows),live,MelvorBase:GoldPieces,260,False,1,0,0,0
+MelvorBase:AmmoPackIIBolts,Ammo Pack II (Bolts),live,MelvorBase:GoldPieces,520,False,1,0,0,0
+MelvorBase:AmmoPackIIBoomerangs,Ammo Pack II (Boomerangs),live,MelvorBase:GoldPieces,520,False,1,0,0,0
+MelvorBase:AmuletOfMagic,Amulet of Magic,live,MelvorBase:GoldPieces,695,False,4,0,0,1
+MelvorBase:AmuletOfMelee,Amulet of Melee,live,MelvorBase:GoldPieces,769,False,4,0,0,1
+MelvorBase:AmuletOfRanged,Amulet of Ranged,live,MelvorBase:GoldPieces,656,False,4,0,0,1
+MelvorBase:AncientGriffinTrophyCollectable,Ancient Griffin Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AncientStoneSplint,Ancient Stone Splint,live,MelvorBase:GoldPieces,12,False,1,0,0,0
+MelvorBase:AphirosMedallion,Aphiros Medallion,live,MelvorBase:GoldPieces,563801,False,1,0,0,0
+MelvorBase:Apple,Apple,live,MelvorBase:GoldPieces,14,False,2,0,0,1
+MelvorBase:ApplePancake,Apple Pancake,live,MelvorBase:GoldPieces,109,False,1,0,0,0
+MelvorBase:ApplePie,Apple Pie,live,MelvorBase:GoldPieces,143,False,2,0,0,0
+MelvorBase:AppleTreeSeed,Apple Tree Seed,live,MelvorBase:GoldPieces,270,False,1,0,0,0
+MelvorBase:ArenaEntryTicket,Arena Entry Ticket,live,MelvorBase:GoldPieces,1,False,4,0,0,3
+MelvorBase:ArenaRewardToken,Arena Reward Token,live,MelvorBase:GoldPieces,1,False,4,0,0,0
+MelvorBase:ArrowShaft,Arrow Shaft,live,MelvorBase:GoldPieces,0,False,1,0,0,1
+MelvorBase:Ash,Ash,live,MelvorBase:GoldPieces,3,False,18,0,0,1
+MelvorBase:AshenLog,Ashen Log,live,MelvorBase:GoldPieces,212,False,2,0,0,0
+MelvorBase:AshenScarecrow,Ashen Scarecrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AshenTreeSeed,Ashen Tree Seed,live,MelvorBase:GoldPieces,7808,False,1,0,0,0
+MelvorBase:AshfeatherCollectable,Ashfeather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AshwingHawkFeatherCollectable,Ashwing Hawk Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:AstralCloak,Astral Cloak,live,MelvorBase:GoldPieces,1702,False,1,0,0,0
+MelvorBase:AstralGoldDiamondAmulet,Astral Gold Diamond Amulet,live,MelvorBase:GoldPieces,1060,False,1,0,0,0
+MelvorBase:AstralGoldDiamondRing,Astral Gold Diamond Ring,live,MelvorBase:GoldPieces,927,False,1,0,0,0
+MelvorBase:AstralGoldEmeraldAmulet,Astral Gold Emerald Amulet,live,MelvorBase:GoldPieces,710,False,1,0,0,0
+MelvorBase:AstralGoldEmeraldRing,Astral Gold Emerald Ring,live,MelvorBase:GoldPieces,609,False,1,0,0,0
+MelvorBase:AstralGoldJadestoneAmulet,Astral Gold Jadestone Amulet,live,MelvorBase:GoldPieces,1320,False,1,0,0,0
+MelvorBase:AstralGoldJadestoneRing,Astral Gold Jadestone Ring,live,MelvorBase:GoldPieces,1164,False,1,0,0,0
+MelvorBase:AstralGoldRubyAmulet,Astral Gold Ruby Amulet,live,MelvorBase:GoldPieces,412,False,1,0,0,0
+MelvorBase:AstralGoldRubyRing,Astral Gold Ruby Ring,live,MelvorBase:GoldPieces,349,False,1,0,0,0
+MelvorBase:AstralGoldSapphireAmulet,Astral Gold Sapphire Amulet,live,MelvorBase:GoldPieces,299,False,1,0,0,0
+MelvorBase:AstralGoldSapphireRing,Astral Gold Sapphire Ring,live,MelvorBase:GoldPieces,260,False,1,0,0,0
+MelvorBase:AstralGoldTopazAmulet,Astral Gold Topaz Amulet,live,MelvorBase:GoldPieces,278,False,1,0,0,0
+MelvorBase:AstralGoldTopazRing,Astral Gold Topaz Ring,live,MelvorBase:GoldPieces,223,False,1,0,0,0
+MelvorBase:AstralReverenceBook,Astral Reverence Book,live,MelvorBase:GoldPieces,114492,False,1,0,0,1
+MelvorBase:AstralRune,Astral Rune,live,MelvorBase:GoldPieces,19,False,5,0,0,1
+MelvorBase:AstralSilverDiamondAmulet,Astral Silver Diamond Amulet,live,MelvorBase:GoldPieces,1173,False,1,0,0,0
+MelvorBase:AstralSilverDiamondRing,Astral Silver Diamond Ring,live,MelvorBase:GoldPieces,1035,False,1,0,0,0
+MelvorBase:AstralSilverEmeraldAmulet,Astral Silver Emerald Amulet,live,MelvorBase:GoldPieces,431,False,1,0,0,0
+MelvorBase:AstralSilverEmeraldRing,Astral Silver Emerald Ring,live,MelvorBase:GoldPieces,311,False,1,0,0,0
+MelvorBase:AstralSilverJadestoneAmulet,Astral Silver Jadestone Amulet,live,MelvorBase:GoldPieces,1217,False,1,0,0,0
+MelvorBase:AstralSilverJadestoneRing,Astral Silver Jadestone Ring,live,MelvorBase:GoldPieces,1079,False,1,0,0,0
+MelvorBase:AstralSilverRubyAmulet,Astral Silver Ruby Amulet,live,MelvorBase:GoldPieces,342,False,1,0,0,0
+MelvorBase:AstralSilverRubyRing,Astral Silver Ruby Ring,live,MelvorBase:GoldPieces,278,False,1,0,0,0
+MelvorBase:AstralSilverSapphireAmulet,Astral Silver Sapphire Amulet,live,MelvorBase:GoldPieces,318,False,1,0,0,0
+MelvorBase:AstralSilverSapphireRing,Astral Silver Sapphire Ring,live,MelvorBase:GoldPieces,258,False,1,0,0,0
+MelvorBase:AstralSilverTopazAmulet,Astral Silver Topaz Amulet,live,MelvorBase:GoldPieces,276,False,1,0,0,0
+MelvorBase:AstralSilverTopazRing,Astral Silver Topaz Ring,live,MelvorBase:GoldPieces,217,False,1,0,0,0
+MelvorBase:Astrolabe,Astrolabe,live,MelvorBase:GoldPieces,4486,False,1,0,0,0
+MelvorBase:AstrologyPotionP1A,Astrology Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:AstrologyPotionP2A,Astrology Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:AstrologyPotionP2B,Astrology Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:AttunedEssence,Attuned Essence,live,MelvorBase:GoldPieces,1,False,6,0,0,0
+MelvorBase:Baarley,Baarley,tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:BaitBox,Bait Box,live,MelvorBase:GoldPieces,1,False,3,0,0,1
+MelvorBase:Balaclava,Balaclava,live,MelvorBase:GoldPieces,1203,False,1,0,0,0
+MelvorBase:BalancingCheatSheet,Balancing Cheat Sheet,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:Banana,Banana,live,MelvorBase:GoldPieces,23,False,2,0,0,1
+MelvorBase:BananaPancake,Banana Pancake,live,MelvorBase:GoldPieces,161,False,3,0,0,0
+MelvorBase:BananaTreeSeed,Banana Tree Seed,live,MelvorBase:GoldPieces,162,False,1,0,0,0
+MelvorBase:BanditBow,Bandit Bow,live,MelvorBase:GoldPieces,19120,False,1,0,0,0
+MelvorBase:BanditGloves,Bandit Gloves,live,MelvorBase:GoldPieces,5877,False,1,0,0,0
+MelvorBase:BankBox,Bank Box,live,MelvorBase:GoldPieces,127250,False,1,0,0,0
+MelvorBase:BankChestKey,Bank Chest Key,live,MelvorBase:GoldPieces,187746,False,1,0,0,1
+MelvorBase:BankChestKeyHalfA,Bank Chest Key Half (a),live,MelvorBase:GoldPieces,87590,False,1,0,0,0
+MelvorBase:BankChestKeyHalfB,Bank Chest Key Half (b),live,MelvorBase:GoldPieces,75674,False,1,0,0,0
+MelvorBase:BarnacleCoveredChest,Barnacle Covered Chest,live,MelvorBase:GoldPieces,46520,False,1,0,0,0
+MelvorBase:BarrentoeHerb,Barrentoe Herb,live,MelvorBase:GoldPieces,25,False,1,0,0,0
+MelvorBase:BarrentoeHerbSeed,Barrentoe Herb Seed,live,MelvorBase:GoldPieces,737,False,13,0,0,2
+MelvorBase:BasicBait,Basic Bait,live,MelvorBase:GoldPieces,1,False,3,0,0,1
+MelvorBase:BasicButterflyKit,Basic Butterfly Kit,live,MelvorBase:GoldPieces,16,False,3,0,0,0
+MelvorBase:BasicDough,Basic Dough,live,MelvorBase:GoldPieces,2,False,3,0,0,0
+MelvorBase:BasicLargeBirdNet,Basic Large Bird Net,live,MelvorBase:GoldPieces,58,False,3,0,0,0
+MelvorBase:BasicMageshield,Basic Mageshield,live,MelvorBase:GoldPieces,158,False,1,0,0,0
+MelvorBase:BasicNet,Basic Net,live,MelvorBase:GoldPieces,14,False,3,0,0,0
+MelvorBase:BasicPitfallTrap,Basic Pitfall Trap,live,MelvorBase:GoldPieces,45,False,3,0,0,0
+MelvorBase:BasicSlayerGauntlet,Basic Slayer Gauntlet,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:BasicSmallBirdCatcher,Basic Small Bird Catcher,live,MelvorBase:GoldPieces,6,False,3,0,0,0
+MelvorBase:BasicSnare,Basic Snare,live,MelvorBase:GoldPieces,5,False,3,0,0,0
+MelvorBase:BasicSpiritBox,Basic Spirit Box,live,MelvorBase:GoldPieces,65,False,3,0,0,0
+MelvorBase:BasicToragTrap,Basic Torag Trap,live,MelvorBase:GoldPieces,408,False,1,0,0,0
+MelvorBase:BasicWizardBoots,Basic Wizard Boots,live,MelvorBase:GoldPieces,19,False,1,0,0,0
+MelvorBase:BasicWizardBottoms,Basic Wizard Bottoms,live,MelvorBase:GoldPieces,28,False,1,0,0,0
+MelvorBase:BasicWizardHat,Basic Wizard Hat,live,MelvorBase:GoldPieces,16,False,2,0,0,2
+MelvorBase:BasicWizardMitts,Basic Wizard Mitts,live,MelvorBase:GoldPieces,1676,False,1,0,0,1
+MelvorBase:BasicWizardRobes,Basic Wizard Robe,live,MelvorBase:GoldPieces,40,False,1,0,0,0
+MelvorBase:BattlemageMitts,Battlemage Mitts,live,MelvorBase:GoldPieces,252,False,1,0,0,0
+MelvorBase:BeastChestKey,Beast Chest Key,live,MelvorBase:GoldPieces,461445,False,1,0,0,1
+MelvorBase:BeastChestKeyHalfA,Beast Chest Key Half (a),live,MelvorBase:GoldPieces,195358,False,1,0,0,0
+MelvorBase:BeastChestKeyHalfB,Beast Chest Key Half (b),live,MelvorBase:GoldPieces,326771,False,1,0,0,0
+MelvorBase:BeastcraftersKnife,Beastcrafter's Knife,live,MelvorBase:GoldPieces,3096702,False,1,0,0,0
+MelvorBase:BeastcraftingGlovesI,Beastcrafting Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:BeastcraftingGlovesII,Beastcrafting Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:BeastcraftingPotionP1A,Beastcrafting Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:BeastcraftingPotionP2A,Beastcrafting Potion P2-A,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:BeastcraftingPotionP2B,Beastcrafting Potion P2-B,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:BeastslayerBodyI,Beastslayer Body I,live,MelvorBase:GoldPieces,1346,False,1,0,0,0
+MelvorBase:BeastslayerBodyII,Beastslayer Body II,live,MelvorBase:GoldPieces,1762,False,1,0,0,0
+MelvorBase:BeastslayerBodyIII,Beastslayer Body III,live,MelvorBase:GoldPieces,3251,False,2,0,0,0
+MelvorBase:BeastslayerBodyIV,Beastslayer Body IV,live,MelvorBase:GoldPieces,7751,False,1,0,0,0
+MelvorBase:BeastslayerBodyV,Beastslayer Body V,live,MelvorBase:GoldPieces,9525,False,1,0,0,0
+MelvorBase:BeastslayerBottomsI,Beastslayer Bottoms I,live,MelvorBase:GoldPieces,996,False,1,0,0,0
+MelvorBase:BeastslayerBottomsII,Beastslayer Bottoms II,live,MelvorBase:GoldPieces,1259,False,1,0,0,0
+MelvorBase:BeastslayerBottomsIII,Beastslayer Bottoms III,live,MelvorBase:GoldPieces,2201,False,1,0,0,0
+MelvorBase:BeastslayerBottomsIV,Beastslayer Bottoms IV,live,MelvorBase:GoldPieces,4830,False,2,0,0,0
+MelvorBase:BeastslayerBottomsV,Beastslayer Bottoms V,live,MelvorBase:GoldPieces,6807,False,1,0,0,0
+MelvorBase:BeastslayerGloves,Beastslayer Gloves,live,MelvorBase:GoldPieces,170378,False,1,0,0,0
+MelvorBase:BeastslayerHelmetI,Beastslayer Helmet I,live,MelvorBase:GoldPieces,683,False,1,0,0,0
+MelvorBase:BeastslayerHelmetII,Beastslayer Helmet II,live,MelvorBase:GoldPieces,769,False,1,0,0,0
+MelvorBase:BeastslayerHelmetIII,Beastslayer Helmet III,live,MelvorBase:GoldPieces,1116,False,1,0,0,0
+MelvorBase:BeastslayerHelmetIV,Beastslayer Helmet IV,live,MelvorBase:GoldPieces,2248,False,2,0,0,0
+MelvorBase:BeastslayerHelmetV,Beastslayer Helmet V,live,MelvorBase:GoldPieces,4229,False,1,0,0,0
+MelvorBase:Beef,Beef,live,MelvorBase:GoldPieces,10,False,4,0,0,2
+MelvorBase:BeefSandwich,Beef Sandwich,live,MelvorBase:GoldPieces,104,False,3,0,0,0
+MelvorBase:BeekeeperCoveralls,Beekeeper Coveralls,live,MelvorBase:GoldPieces,5416,False,1,0,0,0
+MelvorBase:Beeswax,Beeswax,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:BelraCrystal,Belra Crystal,live,MelvorBase:GoldPieces,602095,False,1,0,0,0
+MelvorBase:BigBone,Big Bone,live,MelvorBase:GoldPieces,8,False,21,0,0,7
+MelvorBase:BirdNest,Bird Nest,live,MelvorBase:GoldPieces,28,False,11,0,0,2
+MelvorBase:BlackDragonBoots,Black Dragon Boots,live,MelvorBase:GoldPieces,100864,False,1,0,0,1
+MelvorBase:BlackDragonBow,Black Dragon Bow,live,MelvorBase:GoldPieces,1755,False,1,0,0,0
+MelvorBase:BlackDragonChest,Black Dragon Chest,live,MelvorBase:GoldPieces,9250,False,1,0,0,0
+MelvorBase:BlackDragonCoat,Black Dragon Coat,live,MelvorBase:GoldPieces,134486,False,1,0,0,1
+MelvorBase:BlackDragonSpear,Black Dragon Spear,live,MelvorBase:GoldPieces,1833,False,1,0,0,0
+MelvorBase:BlackDragonStaff,Black Dragon Staff,live,MelvorBase:GoldPieces,1968,False,1,0,0,0
+MelvorBase:BlackDragonhide,Black Dragonhide,live,MelvorBase:GoldPieces,176,False,3,0,0,1
+MelvorBase:BlackDragonhideBody,Black Dragonhide Body,live,MelvorBase:GoldPieces,4526,False,1,0,0,0
+MelvorBase:BlackDragonhideChaps,Black Dragonhide Chaps,live,MelvorBase:GoldPieces,3057,False,1,0,0,0
+MelvorBase:BlackDragonhideCowl,Black Dragonhide Cowl,live,MelvorBase:GoldPieces,1817,False,1,0,0,0
+MelvorBase:BlackDragonhideLeather,Black Dragonhide Leather,live,MelvorBase:GoldPieces,117,False,2,0,0,0
+MelvorBase:BlackDragonscaleShield,Black Dragonscale Shield,live,MelvorBase:GoldPieces,3065,False,1,0,0,0
+MelvorBase:BlackFang,Black Fang,live,MelvorBase:GoldPieces,84,False,1,0,0,0
+MelvorBase:BlackFangArrow,Black Fang Arrow,live,MelvorBase:GoldPieces,14,False,3,0,0,1
+MelvorBase:BlackFangBolts,Black Fang Bolts,live,MelvorBase:GoldPieces,23,False,3,0,0,1
+MelvorBase:BlackFangCamoBody,Black Fang Camo Body,live,MelvorBase:GoldPieces,1345,False,1,0,0,0
+MelvorBase:BlackFangCamoHat,Black Fang Camo Hat,live,MelvorBase:GoldPieces,443,False,1,0,0,0
+MelvorBase:BlackFangCamoLegs,Black Fang Camo Legs,live,MelvorBase:GoldPieces,851,False,1,0,0,0
+MelvorBase:BlackFangClaws,Black Fang Claws,live,MelvorBase:GoldPieces,1821,False,1,0,0,0
+MelvorBase:BlackFangDagger,Black Fang Dagger,live,MelvorBase:GoldPieces,1109,False,1,0,0,0
+MelvorBase:BlackFangMallet,Black Fang Mallet,live,MelvorBase:GoldPieces,2579,False,1,0,0,0
+MelvorBase:BlackFangRing,Black Fang Ring,live,MelvorBase:GoldPieces,752,False,1,0,0,0
+MelvorBase:BlackGrape,Black Grape,tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:BlackGrapeSeed,Black Grape Seed,live,MelvorBase:GoldPieces,406,False,2,0,0,1
+MelvorBase:BlackOpal,Black Opal,live,MelvorBase:GoldPieces,322,False,1,0,0,1
+MelvorBase:BlackOpalBolts,Black Opal Bolts,live,MelvorBase:GoldPieces,68,False,1,0,0,0
+MelvorBase:BlackOpalCasing,Black Opal Casing,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:BlackSpiritBox,Black Spirit Box,live,MelvorBase:GoldPieces,330,False,1,0,0,0
+MelvorBase:BlacksmithsTongs,Blacksmith's Tongs,live,MelvorBase:GoldPieces,13267,False,1,0,0,0
+MelvorBase:Blackstone,Blackstone,live,MelvorBase:GoldPieces,12,False,6,0,0,1
+MelvorBase:BlackstoneBolts,Blackstone Bolts,live,MelvorBase:GoldPieces,40,False,2,0,0,0
+MelvorBase:BlackstoneChest,Blackstone Chest,live,MelvorBase:GoldPieces,5500,False,1,0,0,0
+MelvorBase:BlackstoneGauntlet,Blackstone Gauntlet,live,MelvorBase:GoldPieces,53161,False,1,0,0,1
+MelvorBase:BlackstoneGolemCore,Blackstone Golem Core,live,MelvorBase:GoldPieces,4372,False,1,0,0,0
+MelvorBase:BlackstonePlatebody,Blackstone Platebody,live,MelvorBase:GoldPieces,38813,False,1,0,0,0
+MelvorBase:BlackstonePowder,Blackstone Powder,live,MelvorBase:GoldPieces,3,False,7,0,0,1
+MelvorBase:BleedAvoidanceRing,Bleed Avoidance Ring,live,MelvorBase:GoldPieces,2224,False,1,0,0,1
+MelvorBase:BlessedCore,Blessed Core,live,MelvorBase:GoldPieces,130,False,4,0,0,1
+MelvorBase:BlessedFragment,Blessed Fragments,live,MelvorBase:GoldPieces,1,False,3,0,0,0
+MelvorBase:BlessedIronCore,Blessed Iron Core,live,MelvorBase:GoldPieces,205,False,4,0,0,1
+MelvorBase:BlessedLog,Blessed Log,live,MelvorBase:GoldPieces,60,False,2,0,0,0
+MelvorBase:BlessedOakLog,Blessed Oak Log,live,MelvorBase:GoldPieces,120,False,1,0,0,0
+MelvorBase:BlessedWillowLog,Blessed Willow Log,live,MelvorBase:GoldPieces,240,False,1,0,0,0
+MelvorBase:BlightedScarChest,Blighted Scar Chest,live,MelvorBase:GoldPieces,12500,False,1,0,0,0
+MelvorBase:BloodAshes,Blood Ashes,live,MelvorBase:GoldPieces,20,False,2,0,0,0
+MelvorBase:BloodBody,Blood Body,live,MelvorBase:GoldPieces,79903,False,1,0,0,1
+MelvorBase:BloodBoots,Blood Boots,live,MelvorBase:GoldPieces,122214,False,1,0,0,0
+MelvorBase:BloodBottoms,Blood Bottoms,live,MelvorBase:GoldPieces,53268,False,1,0,0,1
+MelvorBase:BloodCatalyst,Blood Catalyst,live,MelvorBase:GoldPieces,24,False,6,0,0,1
+MelvorBase:BloodChaps,Blood Chaps,live,MelvorBase:GoldPieces,53268,False,1,0,0,1
+MelvorBase:BloodCowl,Blood Cowl,live,MelvorBase:GoldPieces,39951,False,1,0,0,1
+MelvorBase:BloodEssence,Blood Essence,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:BloodHat,Blood Hat,live,MelvorBase:GoldPieces,39951,False,1,0,0,1
+MelvorBase:BloodHeartGloves,Blood Heart Gloves,live,MelvorBase:GoldPieces,54790,False,1,0,0,1
+MelvorBase:BloodHelmet,Blood Helmet,live,MelvorBase:GoldPieces,39951,False,1,0,0,1
+MelvorBase:BloodPlatebody,Blood Platebody,live,MelvorBase:GoldPieces,79903,False,1,0,0,1
+MelvorBase:BloodPlatelegs,Blood Platelegs,live,MelvorBase:GoldPieces,53268,False,1,0,0,1
+MelvorBase:BloodReapScythe,Blood Reap Scythe,live,MelvorBase:GoldPieces,146826,False,1,0,0,0
+MelvorBase:BloodRobes,Blood Robe,live,MelvorBase:GoldPieces,79903,False,1,0,0,1
+MelvorBase:BloodRune,Blood Rune,live,MelvorBase:GoldPieces,9,False,6,0,0,2
+MelvorBase:BloodSanctumChest,Blood Sanctum Chest,live,MelvorBase:GoldPieces,22000,False,1,0,0,0
+MelvorBase:BloodSappingDagger,Blood Sapping Dagger,live,MelvorBase:GoldPieces,85965,False,1,0,0,0
+MelvorBase:BloodSpikesStaff,Blood Spikes Staff,live,MelvorBase:GoldPieces,145537,False,1,0,0,0
+MelvorBase:BloodVolleyBow,Blood Volley Bow,live,MelvorBase:GoldPieces,140555,False,1,0,0,0
+MelvorBase:BloodhawkAmulet,Blood Hawk Amulet,live,MelvorBase:GoldPieces,2804,False,2,0,0,0
+MelvorBase:BloodhawkSpike,Blood Hawk Spike,live,MelvorBase:GoldPieces,30,False,1,0,0,0
+MelvorBase:BloodhawkTalon,Blood Hawk Talon,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:BlueDragonhide,Blue Dragonhide,live,MelvorBase:GoldPieces,57,False,2,0,0,0
+MelvorBase:BlueDragonhideBody,Blue Dragonhide Body,live,MelvorBase:GoldPieces,1212,False,1,0,0,0
+MelvorBase:BlueDragonhideChaps,Blue Dragonhide Chaps,live,MelvorBase:GoldPieces,868,False,1,0,0,0
+MelvorBase:BlueDragonhideCowl,Blue Dragonhide Cowl,live,MelvorBase:GoldPieces,428,False,1,0,0,0
+MelvorBase:BlueDragonhideLeather,Blue Dragonhide Leather,live,MelvorBase:GoldPieces,49,False,2,0,0,0
+MelvorBase:BlueDragonscaleShield,Blue Dragonscale Shield,live,MelvorBase:GoldPieces,3807,False,1,0,0,0
+MelvorBase:BodyRune,Body Rune,live,MelvorBase:GoldPieces,3,False,7,0,0,1
+MelvorBase:Bone,Bone,live,MelvorBase:GoldPieces,2,False,51,0,0,8
+MelvorBase:BoneArrow,Bone Arrow,live,MelvorBase:GoldPieces,32,False,2,0,0,0
+MelvorBase:BoneBolts,Bone Bolts,live,MelvorBase:GoldPieces,52,False,2,0,0,0
+MelvorBase:BoneCasing,Bone Casing,live,MelvorBase:GoldPieces,0,False,3,0,0,1
+MelvorBase:BoneScythe,Bone Scythe,live,MelvorBase:GoldPieces,1992,False,1,0,0,1
+MelvorBase:BonemealBait,Bonemeal Bait,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:Bowstring,Bowstring,live,MelvorBase:GoldPieces,3,False,3,0,0,1
+MelvorBase:Bread,Bread,live,MelvorBase:GoldPieces,5,False,7,0,0,0
+MelvorBase:BroodlingEgg,Broodling Egg,live,MelvorBase:GoldPieces,4,False,3,0,0,1
+MelvorBase:BruiserBelt,Bruiser Belt,live,MelvorBase:GoldPieces,2000,False,2,0,0,0
+MelvorBase:BucketofSand,Bucket of Sand,live,MelvorBase:GoldPieces,1,False,3,0,0,1
+MelvorBase:BucketofWater,Bucket of Water,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:BugDust,Bug Dust,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:BurningAvoidanceRing,Burning Avoidance Ring,live,MelvorBase:GoldPieces,7457,False,1,0,0,0
+MelvorBase:BurningEmbersGloves,Burning Embers Gloves,live,MelvorBase:GoldPieces,13336,False,1,0,0,0
+MelvorBase:BushyAxe,Bushy Axe,live,MelvorBase:GoldPieces,57902,False,1,0,0,0
+MelvorBase:Cabbage,Cabbage,live,MelvorBase:GoldPieces,18,False,1,0,0,0
+MelvorBase:CabbageSeed,Cabbage Seed,live,MelvorBase:GoldPieces,134,False,3,0,0,1
+MelvorBase:CactiFilter,Cacti Filter,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CakeBase,Cake Base,live,MelvorBase:GoldPieces,27,False,3,0,0,0
+MelvorBase:CanyonSupport,Canyon Support,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CarefulExtractorGloves,Careful Extractor Gloves,live,MelvorBase:GoldPieces,5877,False,2,0,0,0
+MelvorBase:CaribouAntler,Caribou Antler,live,MelvorBase:GoldPieces,64,False,4,0,0,1
+MelvorBase:CaribouAntlerCarver,Caribou Antler Carver,live,MelvorBase:GoldPieces,2,False,2,0,0,1
+MelvorBase:CaribouAntlerChisel,Caribou Antler Chisel,live,MelvorBase:GoldPieces,2,False,2,0,0,1
+MelvorBase:CaribouAntlerHelmet,Caribou Antler Helmet,live,MelvorBase:GoldPieces,4052,False,1,0,0,0
+MelvorBase:CaribouHide,Caribou Hide,live,MelvorBase:GoldPieces,302,False,4,0,0,0
+MelvorBase:CaribouLeather,Caribou Leather,live,MelvorBase:GoldPieces,409,False,2,0,0,0
+MelvorBase:CaribouLeatherBody,Caribou Leather Body,live,MelvorBase:GoldPieces,1331,False,2,0,0,0
+MelvorBase:CaribouLeatherBodyU,Caribou Leather Body (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:CaribouLeatherBoots,Caribou Leather Boots,live,MelvorBase:GoldPieces,582,False,2,0,0,0
+MelvorBase:CaribouLeatherBootsU,Caribou Leather Boots (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:CaribouLeatherChaps,Caribou Leather Chaps,live,MelvorBase:GoldPieces,1082,False,3,0,0,0
+MelvorBase:CaribouLeatherChapsU,Caribou Leather Chaps (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:CaribouLeatherCowl,Caribou Leather Cowl,live,MelvorBase:GoldPieces,832,False,3,0,0,0
+MelvorBase:CaribouLeatherCowlU,Caribou Leather Cowl (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:CaribouLeatherShield,Caribou Leather Shield,live,MelvorBase:GoldPieces,832,False,1,0,0,0
+MelvorBase:CaribouLeatherVambraces,Caribou Leather Vambraces,live,MelvorBase:GoldPieces,521,False,1,0,0,0
+MelvorBase:Carrot,Carrot,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:CarrotCake,Carrot Cake,live,MelvorBase:GoldPieces,876,False,1,0,0,0
+MelvorBase:CarrotSeed,Carrot Seed,live,MelvorBase:GoldPieces,113,False,2,0,0,1
+MelvorBase:Cauliflower,Cauliflower,live,MelvorBase:GoldPieces,106,False,1,0,0,0
+MelvorBase:CauliflowerSeed,Cauliflower Seed,live,MelvorBase:GoldPieces,741,False,2,0,0,1
+MelvorBase:CeedyrCape,Ceedyr Cape,live,MelvorBase:GoldPieces,38906,False,1,0,0,1
+MelvorBase:CeedyrGloves,Ceedyr Gloves,live,MelvorBase:GoldPieces,57871,False,1,0,0,1
+MelvorBase:CeedyrHat,Ceedyr Hat,live,MelvorBase:GoldPieces,67516,False,1,0,0,1
+MelvorBase:CeedyrKnife,Ceedyr Knife,live,MelvorBase:GoldPieces,26042,False,1,0,0,1
+MelvorBase:ChainmailBody,Chainmail Body,live,MelvorBase:GoldPieces,225,False,3,0,0,0
+MelvorBase:ChainmailBodyU,Chainmail Body (u),live,MelvorBase:GoldPieces,928,False,1,0,0,1
+MelvorBase:ChainmailBoots,Chainmail Boots,live,MelvorBase:GoldPieces,101,False,2,0,0,1
+MelvorBase:ChainmailBootsU,Chainmail Boots (u),live,MelvorBase:GoldPieces,928,False,1,0,0,1
+MelvorBase:ChainmailChaps,Chainmail Chaps,live,MelvorBase:GoldPieces,184,False,2,0,0,0
+MelvorBase:ChainmailChapsU,Chainmail Chaps (u),live,MelvorBase:GoldPieces,928,False,1,0,0,1
+MelvorBase:ChainmailCowl,Chainmail Cowl,live,MelvorBase:GoldPieces,142,False,2,0,0,0
+MelvorBase:ChainmailCowlU,Chainmail Cowl (u),live,MelvorBase:GoldPieces,928,False,1,0,0,1
+MelvorBase:ChainmailShield,Chainmail Shield,live,MelvorBase:GoldPieces,142,False,1,0,0,0
+MelvorBase:ChainmailVambraces,Chainmail Vambraces,live,MelvorBase:GoldPieces,101,False,1,0,0,0
+MelvorBase:ChamomileSeed,Chamomile Seed,live,MelvorBase:GoldPieces,397527,False,2,0,0,2
+MelvorBase:ChaosRune,Chaos Rune,live,MelvorBase:GoldPieces,2,False,8,0,0,1
+MelvorBase:Charcoal,Charcoal,live,MelvorBase:GoldPieces,3,False,14,0,0,1
+MelvorBase:CharitableGiftOfCeedyr,Charitable Gift Of Ceedyr,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Cheese,Cheese,live,MelvorBase:GoldPieces,4,False,3,0,0,1
+MelvorBase:Cheeseburger,Cheeseburger,live,MelvorBase:GoldPieces,386,False,1,0,0,0
+MelvorBase:ChefsHat,Chef's Hat,live,MelvorBase:GoldPieces,1342,False,1,0,0,0
+MelvorBase:Cherry,Cherry,live,MelvorBase:GoldPieces,26,False,1,0,0,0
+MelvorBase:CherryPancake,Cherry Pancake,live,MelvorBase:GoldPieces,109,False,1,0,0,0
+MelvorBase:CherryPie,Cherry Pie,live,MelvorBase:GoldPieces,237,False,2,0,0,0
+MelvorBase:CherryTreeSeed,Cherry Tree Seed,live,MelvorBase:GoldPieces,405,False,1,0,0,0
+MelvorBase:Chicken,Chicken,live,MelvorBase:GoldPieces,20,False,1,0,0,0
+MelvorBase:ChickenSandwich,Chicken Sandwich,live,MelvorBase:GoldPieces,168,False,4,0,0,0
+MelvorBase:ChoccyMilkCollectable,Choccy Milk (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Cinder,Cinder,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:Clay,Clay,live,MelvorBase:GoldPieces,1,False,4,0,0,0
+MelvorBase:ClimbingBoots,Climbing Boots,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ClimbingCheatSheet,Climbing Cheat Sheet,live,MelvorBase:GoldPieces,1,False,4,0,0,3
+MelvorBase:ClimbingGloves,Climbing Gloves,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ClimbingHarness,Climbing Harness,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ClimbingHook,Climbing Hook,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ClimbingRope,Climbing Rope,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CloakofShadows,Cloak of Shadows,live,MelvorBase:GoldPieces,6215,False,1,0,0,0
+MelvorBase:Coal,Coal,live,MelvorBase:GoldPieces,5,False,15,0,0,2
+MelvorBase:Coalmpost,Coalmpost,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Cod,Cod,live,MelvorBase:GoldPieces,122,False,1,0,0,0
+MelvorBase:CodSushi,Cod Sushi,live,MelvorBase:GoldPieces,63,False,1,0,0,0
+MelvorBase:CombinationPizza,Combination Pizza,live,MelvorBase:GoldPieces,217,False,1,0,0,0
+MelvorBase:CommonerShoes,Commoner Shoes,live,MelvorBase:GoldPieces,14015,False,1,0,0,0
+MelvorBase:Compost,Compost,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ConfiscatedVisitorPass,Confiscated Visitor Pass,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CookingPotionP1A,Cooking Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:CookingPotionP2A,Cooking Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:CookingPotionP2B,Cooking Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:Copper2HSword,Copper 2H Sword,live,MelvorBase:GoldPieces,81,False,1,0,0,0
+MelvorBase:CopperArrows,Copper Arrows,live,MelvorBase:GoldPieces,3,False,4,0,0,2
+MelvorBase:CopperArrowtips,Copper Arrowtips,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CopperBar,Copper Bar,live,MelvorBase:GoldPieces,7,False,2,1,0,0
+MelvorBase:CopperBoots,Copper Boots,live,MelvorBase:GoldPieces,31,False,1,0,0,0
+MelvorBase:CopperDagger,Copper Dagger,live,MelvorBase:GoldPieces,15,False,3,0,0,1
+MelvorBase:CopperDefender,Copper Defender,live,MelvorBase:GoldPieces,15,False,2,0,0,0
+MelvorBase:CopperGloves,Copper Gloves,live,MelvorBase:GoldPieces,29,False,2,0,0,0
+MelvorBase:CopperHelmet,Copper Helmet,live,MelvorBase:GoldPieces,31,False,3,0,0,0
+MelvorBase:CopperJavelin,Copper Javelin,live,MelvorBase:GoldPieces,5,False,2,0,0,0
+MelvorBase:CopperJavelinHeads,Copper Javelin Heads,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:CopperMallet,Copper Mallet,live,MelvorBase:GoldPieces,81,False,3,0,0,1
+MelvorBase:CopperOre,Copper Ore,live,MelvorBase:GoldPieces,3,False,3,0,0,0
+MelvorBase:CopperPlatebody,Copper Platebody,live,MelvorBase:GoldPieces,127,False,2,0,0,0
+MelvorBase:CopperPlatelegs,Copper Platelegs,live,MelvorBase:GoldPieces,83,False,1,0,0,0
+MelvorBase:CopperScimitar,Copper Scimitar,live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:CopperShield,Copper Shield,live,MelvorBase:GoldPieces,53,False,1,0,0,0
+MelvorBase:CopperSword,Copper Sword,live,MelvorBase:GoldPieces,29,False,2,0,0,1
+MelvorBase:Corn,Corn,live,MelvorBase:GoldPieces,8,False,2,0,0,0
+MelvorBase:CornSeed,Corn Seed,live,MelvorBase:GoldPieces,16,False,4,0,0,2
+MelvorBase:Cowhide,Cowhide,live,MelvorBase:GoldPieces,8,False,4,0,0,1
+MelvorBase:CraftingGlovesI,Crafting Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:CraftingGlovesII,Crafting Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:CraftingPotionP1A,Crafting Potion P1-A,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:CraftingPotionP2A,Crafting Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:CraftingPotionP2B,Crafting Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:CraftmansMonocle,Craftman's Monocle,live,MelvorBase:GoldPieces,5870,False,1,0,0,0
+MelvorBase:CrescentButterflyinaJar,Crescent Butterfly in a Jar,live,MelvorBase:GoldPieces,1661,False,1,0,0,0
+MelvorBase:CrimsonBeastHornCollectable,Crimson Beast Horn (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:CrushedBone,Crushed Bone,live,MelvorBase:GoldPieces,2,False,5,0,0,1
+MelvorBase:CulBelraRing,Cul Belra Ring,live,MelvorBase:GoldPieces,8150106,False,1,0,0,0
+MelvorBase:CulToragCore,Cul Torag Core,live,MelvorBase:GoldPieces,2638244,False,1,0,0,0
+MelvorBase:CulfishShield,Culfish Shield,live,MelvorBase:GoldPieces,5000,False,1,0,0,0
+MelvorBase:CursedCirclet,Cursed Circlet,live,MelvorBase:GoldPieces,9736,False,1,0,0,0
+MelvorBase:DarkAbyssMallet,Dark Abyss Mallet,live,MelvorBase:GoldPieces,303395,False,1,0,0,1
+MelvorBase:DarkWizardCloak,Dark Wizard Cloak,live,MelvorBase:GoldPieces,41778,False,1,0,0,0
+MelvorBase:DarkWizardFocus,Dark Wizard Focus,live,MelvorBase:GoldPieces,66666,False,1,0,0,0
+MelvorBase:Dawnsteel2HCrossbow,Dawnsteel 2H Crossbow,live,MelvorBase:GoldPieces,3615,False,1,0,0,0
+MelvorBase:Dawnsteel2HSword,Dawnsteel 2H Sword,live,MelvorBase:GoldPieces,1356,False,1,0,0,0
+MelvorBase:Dawnsteel2HThrowHammer,Dawnsteel 2H Throw Hammer,live,MelvorBase:GoldPieces,111,False,1,0,0,0
+MelvorBase:DawnsteelArrows,Dawnsteel Arrows,live,MelvorBase:GoldPieces,12,False,3,0,0,1
+MelvorBase:DawnsteelArrowtips,Dawnsteel Arrowtips,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:DawnsteelBar,Dawnsteel Bar,live,MelvorBase:GoldPieces,127,False,2,1,0,0
+MelvorBase:DawnsteelBoots,Dawnsteel Boots,live,MelvorBase:GoldPieces,745,False,1,0,0,0
+MelvorBase:DawnsteelBootsCollectable,Dawnsteel Boots (c),live,MelvorBase:GoldPieces,61429,False,1,0,0,0
+MelvorBase:DawnsteelBootsU,Dawnsteel Boots (u),live,MelvorBase:GoldPieces,61429,False,1,0,0,1
+MelvorBase:DawnsteelCrossbow,Dawnsteel Crossbow,live,MelvorBase:GoldPieces,1251,False,2,0,0,0
+MelvorBase:DawnsteelCrossbowHead,Dawnsteel Crossbow Head,live,MelvorBase:GoldPieces,410,False,1,0,0,0
+MelvorBase:DawnsteelDagger,Dawnsteel Dagger,live,MelvorBase:GoldPieces,479,False,3,0,0,0
+MelvorBase:DawnsteelDefender,Dawnsteel Defender,live,MelvorBase:GoldPieces,479,False,2,0,0,0
+MelvorBase:DawnsteelGloves,Dawnsteel Gloves,live,MelvorBase:GoldPieces,745,False,1,0,0,0
+MelvorBase:DawnsteelHelmet,Dawnsteel Helmet,live,MelvorBase:GoldPieces,745,False,1,0,0,0
+MelvorBase:DawnsteelHelmetCollectable,Dawnsteel Helmet (c),live,MelvorBase:GoldPieces,61429,False,1,0,0,0
+MelvorBase:DawnsteelHelmetU,Dawnsteel Helmet (u),live,MelvorBase:GoldPieces,61429,False,1,0,0,1
+MelvorBase:DawnsteelJavelin,Dawnsteel Javelin,live,MelvorBase:GoldPieces,32,False,1,0,0,0
+MelvorBase:DawnsteelJavelinHeads,Dawnsteel Javelin Heads,live,MelvorBase:GoldPieces,13,False,1,0,0,0
+MelvorBase:DawnsteelLantern,Dawnsteel Lantern,live,MelvorBase:GoldPieces,16,False,1,0,0,0
+MelvorBase:DawnsteelLanternLit,Dawnsteel Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DawnsteelMallet,Dawnsteel Mallet,live,MelvorBase:GoldPieces,1356,False,2,0,0,0
+MelvorBase:DawnsteelOre,Dawnsteel Ore,live,MelvorBase:GoldPieces,37,False,6,0,0,2
+MelvorBase:DawnsteelPlatebody,Dawnsteel Platebody,live,MelvorBase:GoldPieces,1702,False,3,0,0,0
+MelvorBase:DawnsteelPlatebodyCollectable,Dawnsteel Platebody (c),live,MelvorBase:GoldPieces,61429,False,1,0,0,0
+MelvorBase:DawnsteelPlatebodyU,Dawnsteel Platebody (u),live,MelvorBase:GoldPieces,61429,False,1,0,0,1
+MelvorBase:DawnsteelPlatelegs,Dawnsteel Platelegs,live,MelvorBase:GoldPieces,1356,False,1,0,0,0
+MelvorBase:DawnsteelPlatelegsCollectable,Dawnsteel Platelegs (c),live,MelvorBase:GoldPieces,61429,False,1,0,0,0
+MelvorBase:DawnsteelPlatelegsU,Dawnsteel Platelegs (u),live,MelvorBase:GoldPieces,61429,False,1,0,0,1
+MelvorBase:DawnsteelScimitar,Dawnsteel Scimitar,live,MelvorBase:GoldPieces,745,False,3,0,0,0
+MelvorBase:DawnsteelShield,Dawnsteel Shield,live,MelvorBase:GoldPieces,1038,False,3,0,0,0
+MelvorBase:DawnsteelSpear,Dawnsteel Spear,live,MelvorBase:GoldPieces,1114,False,2,0,0,0
+MelvorBase:DawnsteelSpearHead,Dawnsteel Spear Head,live,MelvorBase:GoldPieces,351,False,1,0,0,0
+MelvorBase:DawnsteelSword,Dawnsteel Sword,live,MelvorBase:GoldPieces,745,False,1,0,0,0
+MelvorBase:DeathRune,Death Rune,live,MelvorBase:GoldPieces,2,False,13,0,0,2
+MelvorBase:DecayRune,Decay Rune,live,MelvorBase:GoldPieces,5,False,16,0,0,1
+MelvorBase:DeepSeaGlowstone,Deep Sea Glowstone,live,MelvorBase:GoldPieces,1221355,False,1,0,0,0
+MelvorBase:DefaultWeapon,Fists,tier1_stripped,MelvorBase:GoldPieces,0,True,0,0,0,0
+MelvorBase:DesertHat,Desert Hat,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DesertSpiceJar,Desert Spice Jar,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:Diamond,Diamond,live,MelvorBase:GoldPieces,355,False,5,0,0,0
+MelvorBase:DiamondBolts,Diamond Bolts,live,MelvorBase:GoldPieces,69,False,11,0,0,1
+MelvorBase:DireAlphaWolfTrophyCollectable,Dire Alpha Wolf Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DireWolfCloak,Dire Wolf Cloak,live,MelvorBase:GoldPieces,4135,False,1,0,0,1
+MelvorBase:DracolithBoots,Dracolith Boots,live,MelvorBase:GoldPieces,122407,False,1,0,0,0
+MelvorBase:DracolithGauntlets,Dracolith Gauntlets,live,MelvorBase:GoldPieces,134256,False,1,0,0,0
+MelvorBase:DracolithRavagerAmulet,Dracolith Ravager Amulet,live,MelvorBase:GoldPieces,120682,False,1,0,0,0
+MelvorBase:DracolithRavagerScale,Dracolith Ravager Scale,live,MelvorBase:GoldPieces,356299,False,1,0,0,0
+MelvorBase:DracolithSpitfireAmulet,Dracolith Spitfire Amulet,live,MelvorBase:GoldPieces,102609,False,1,0,0,0
+MelvorBase:DracolithSpitfireScale,Dracolith Spitfire Scale,live,MelvorBase:GoldPieces,303037,False,1,0,0,0
+MelvorBase:DracolithTyrantAmulet,Dracolith Tyrant Amulet,live,MelvorBase:GoldPieces,111747,False,1,0,0,0
+MelvorBase:DracolithTyrantScale,Dracolith Tyrant Scale,live,MelvorBase:GoldPieces,296937,False,1,0,0,0
+MelvorBase:Dragon2HCrossbow,Dragon 2H Crossbow,live,MelvorBase:GoldPieces,4357,False,2,0,0,0
+MelvorBase:Dragon2HSword,Dragon 2H Sword,live,MelvorBase:GoldPieces,1975,False,2,0,0,0
+MelvorBase:Dragon2HThrowHammer,Dragon 2H Throw Hammer,live,MelvorBase:GoldPieces,159,False,1,0,0,0
+MelvorBase:DragonArrows,Dragon Arrows,live,MelvorBase:GoldPieces,29,False,5,0,0,1
+MelvorBase:DragonArrowtips,Dragon Arrowtips,live,MelvorBase:GoldPieces,19,False,2,0,0,0
+MelvorBase:DragonBone,Dragon Bone,live,MelvorBase:GoldPieces,165,False,6,0,0,1
+MelvorBase:DragonBoneArrow,Dragon Bone Arrow,live,MelvorBase:GoldPieces,11,False,8,0,0,2
+MelvorBase:DragonBoneBolts,Dragon Bone Bolts,live,MelvorBase:GoldPieces,28,False,7,0,0,2
+MelvorBase:DragonBoneCasing,Dragon Bone Casing,live,MelvorBase:GoldPieces,10,False,3,0,0,1
+MelvorBase:DragonBoots,Dragon Boots,live,MelvorBase:GoldPieces,1086,False,3,0,0,0
+MelvorBase:DragonBootsCollectable,Dragon Boots (c),live,MelvorBase:GoldPieces,446429,False,1,0,0,0
+MelvorBase:DragonBootsU,Dragon Boots (u),live,MelvorBase:GoldPieces,446429,False,1,0,0,1
+MelvorBase:DragonCrossbow,Dragon Crossbow,live,MelvorBase:GoldPieces,2021,False,2,0,0,0
+MelvorBase:DragonCrossbowHead,Dragon Crossbow Head,live,MelvorBase:GoldPieces,922,False,1,0,0,0
+MelvorBase:DragonDagger,Dragon Dagger,live,MelvorBase:GoldPieces,699,False,3,0,0,0
+MelvorBase:DragonDefender,Dragon Defender,live,MelvorBase:GoldPieces,699,False,2,0,0,0
+MelvorBase:DragonGloves,Dragon Gloves,live,MelvorBase:GoldPieces,1086,False,3,0,0,0
+MelvorBase:DragonHelmet,Dragon Helmet,live,MelvorBase:GoldPieces,1086,False,3,0,0,0
+MelvorBase:DragonHelmetCollectable,Dragon Helmet (c),live,MelvorBase:GoldPieces,446429,False,1,0,0,0
+MelvorBase:DragonHelmetU,Dragon Helmet (u),live,MelvorBase:GoldPieces,446429,False,1,0,0,1
+MelvorBase:DragonJavelin,Dragon Javelin,live,MelvorBase:GoldPieces,72,False,2,0,0,0
+MelvorBase:DragonJavelinHeads,Dragon Javelin Heads,live,MelvorBase:GoldPieces,28,False,1,0,0,0
+MelvorBase:DragonLantern,Dragon Lantern,live,MelvorBase:GoldPieces,19,False,1,0,0,0
+MelvorBase:DragonLanternLit,Dragon Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DragonMallet,Dragon Mallet,live,MelvorBase:GoldPieces,1975,False,3,0,0,0
+MelvorBase:DragonPlatebody,Dragon Platebody,live,MelvorBase:GoldPieces,2477,False,2,0,0,0
+MelvorBase:DragonPlatebodyCollectable,Dragon Platebody (c),live,MelvorBase:GoldPieces,446429,False,1,0,0,0
+MelvorBase:DragonPlatebodyU,Dragon Platebody (u),live,MelvorBase:GoldPieces,446429,False,1,0,0,1
+MelvorBase:DragonPlatelegs,Dragon Platelegs,live,MelvorBase:GoldPieces,1975,False,2,0,0,0
+MelvorBase:DragonPlatelegsCollectable,Dragon Platelegs (c),live,MelvorBase:GoldPieces,446429,False,1,0,0,0
+MelvorBase:DragonPlatelegsU,Dragon Platelegs (u),live,MelvorBase:GoldPieces,446429,False,1,0,0,1
+MelvorBase:DragonScimitar,Dragon Scimitar,live,MelvorBase:GoldPieces,1086,False,4,0,0,0
+MelvorBase:DragonShield,Dragon Shield,live,MelvorBase:GoldPieces,1511,False,4,0,0,0
+MelvorBase:DragonSpear,Dragon Spear,live,MelvorBase:GoldPieces,1729,False,4,0,0,1
+MelvorBase:DragonSpearHead,Dragon Spear Head,live,MelvorBase:GoldPieces,790,False,1,0,0,0
+MelvorBase:DragonSword,Dragon Sword,live,MelvorBase:GoldPieces,1086,False,2,0,0,0
+MelvorBase:DragonboneOffhandGlaive,Dragonbone Offhand Glaive,live,MelvorBase:GoldPieces,740,False,1,0,0,0
+MelvorBase:DragonfangStitchKit,Dragonfang Stitch Kit,live,MelvorBase:GoldPieces,10258,False,1,0,0,0
+MelvorBase:DragoniteBar,Dragonite Bar,live,MelvorBase:GoldPieces,307,False,7,1,0,0
+MelvorBase:DragoniteOre,Dragonite Ore,live,MelvorBase:GoldPieces,97,False,12,0,0,3
+MelvorBase:DragonruneBar,Dragonrune Bar,live,MelvorBase:GoldPieces,558,False,1,0,0,0
+MelvorBase:DragonruneBoots,Dragonrune Boots,live,MelvorBase:GoldPieces,1395,False,1,0,0,0
+MelvorBase:DragonruneFoodPouch,Dragonrune Food Pouch,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:DragonruneGloves,Dragonrune Gloves,live,MelvorBase:GoldPieces,1141,False,1,0,0,0
+MelvorBase:DragonruneGreatsword,Dragonrune Greatsword,live,MelvorBase:GoldPieces,2465,False,1,0,0,0
+MelvorBase:DragonruneHelmet,Dragonrune Helmet,live,MelvorBase:GoldPieces,1321,False,1,0,0,0
+MelvorBase:DragonruneLantern,Dragonrune Lantern,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:DragonruneLanternLit,Dragonrune Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DragonrunePlatebody,Dragonrune Platebody,live,MelvorBase:GoldPieces,3638,False,1,0,0,0
+MelvorBase:DragonrunePlatelegs,Dragonrune Platelegs,live,MelvorBase:GoldPieces,2729,False,1,0,0,0
+MelvorBase:DragonruneRepairKit,Dragonrune Repair Kit,live,MelvorBase:GoldPieces,578,False,1,0,0,0
+MelvorBase:DragonruneSkillet,Dragonrune Skillet,live,MelvorBase:GoldPieces,17,False,1,0,0,0
+MelvorBase:DragonruneSnare,Dragonrune Snare,live,MelvorBase:GoldPieces,602,False,1,0,0,0
+MelvorBase:DrakeNest,Drake Nest,live,MelvorBase:GoldPieces,7696,False,2,0,0,1
+MelvorBase:Dreamleaf,Dreamleaf,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:DrownedBody,Drowned Body,live,MelvorBase:GoldPieces,121358,False,1,0,0,1
+MelvorBase:DrownedBoots,Drowned Boots,live,MelvorBase:GoldPieces,105155,False,1,0,0,0
+MelvorBase:DrownedBottoms,Drowned Bottoms,live,MelvorBase:GoldPieces,80905,False,1,0,0,1
+MelvorBase:DrownedChaps,Drowned Chaps,live,MelvorBase:GoldPieces,80905,False,1,0,0,1
+MelvorBase:DrownedCowl,Drowned Cowl,live,MelvorBase:GoldPieces,60679,False,1,0,0,1
+MelvorBase:DrownedDefender,Drowned Defender,live,MelvorBase:GoldPieces,25266,False,1,0,0,0
+MelvorBase:DrownedHat,Drowned Hat,live,MelvorBase:GoldPieces,60679,False,1,0,0,1
+MelvorBase:DrownedHelmet,Drowned Helmet,live,MelvorBase:GoldPieces,60679,False,1,0,0,1
+MelvorBase:DrownedOrb,Drowned Orb,live,MelvorBase:GoldPieces,256128,False,1,0,0,0
+MelvorBase:DrownedPlatebody,Drowned Platebody,live,MelvorBase:GoldPieces,121358,False,1,0,0,1
+MelvorBase:DrownedPlatelegs,Drowned Platelegs,live,MelvorBase:GoldPieces,80905,False,1,0,0,1
+MelvorBase:DrownedRobes,Drowned Robe,live,MelvorBase:GoldPieces,121358,False,1,0,0,1
+MelvorBase:DrownedVambraces,Drowned Vambraces,live,MelvorBase:GoldPieces,122974,False,1,0,0,0
+MelvorBase:Duskleaf,Duskleaf,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:DustRune,Dust Rune,tier1_stripped,MelvorBase:GoldPieces,23,True,0,0,0,0
+MelvorBase:DustWizardBoots,Dust Wizard Boots,live,MelvorBase:GoldPieces,175,False,2,0,0,0
+MelvorBase:DustWizardBootsU,Dust Wizard Boots (u),live,MelvorBase:GoldPieces,5514,False,1,0,0,1
+MelvorBase:DustWizardBottoms,Dust Wizard Bottoms,live,MelvorBase:GoldPieces,222,False,1,0,0,0
+MelvorBase:DustWizardBottomsU,Dust Wizard Bottoms (u),live,MelvorBase:GoldPieces,5514,False,1,0,0,1
+MelvorBase:DustWizardHat,Dust Wizard Hat,live,MelvorBase:GoldPieces,167,False,2,0,0,0
+MelvorBase:DustWizardHatU,Dust Wizard Hat (u),live,MelvorBase:GoldPieces,5514,False,1,0,0,1
+MelvorBase:DustWizardRobes,Dust Wizard Robe,live,MelvorBase:GoldPieces,301,False,3,0,0,0
+MelvorBase:DustWizardRobesU,Dust Wizard Robes (u),live,MelvorBase:GoldPieces,5514,False,1,0,0,1
+MelvorBase:EagleNest,Eagle Nest,live,MelvorBase:GoldPieces,537,False,9,0,0,2
+MelvorBase:EarthBattlestaff,Earth Battlestaff,live,MelvorBase:GoldPieces,377,False,2,0,0,0
+MelvorBase:EarthBattlewand,Earth Battlewand,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:EarthFuryStaff,Earth Fury Staff,live,MelvorBase:GoldPieces,1946,False,2,0,0,0
+MelvorBase:EarthFuryWand,Earth Fury Wand,live,MelvorBase:GoldPieces,1559,False,2,0,0,0
+MelvorBase:EarthRune,Earth Rune,live,MelvorBase:GoldPieces,1,False,20,0,0,6
+MelvorBase:EarthStaff,Earth Staff,live,MelvorBase:GoldPieces,309,False,1,0,0,0
+MelvorBase:EarthStrandCollectable,Earth Strand (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:EarthWand,Earth Wand,live,MelvorBase:GoldPieces,171,False,1,0,0,0
+MelvorBase:EarthWizardBoots,Earth Wizard Boots,live,MelvorBase:GoldPieces,72,False,2,0,0,1
+MelvorBase:EarthWizardBootsU,Earth Wizard Boots (u),live,MelvorBase:GoldPieces,877,False,1,0,0,1
+MelvorBase:EarthWizardBottoms,Earth Wizard Bottoms,live,MelvorBase:GoldPieces,107,False,1,0,0,0
+MelvorBase:EarthWizardBottomsU,Earth Wizard Bottoms (u),live,MelvorBase:GoldPieces,877,False,1,0,0,1
+MelvorBase:EarthWizardHat,Earth Wizard Hat,live,MelvorBase:GoldPieces,67,False,2,0,0,0
+MelvorBase:EarthWizardHatU,Earth Wizard Hat (u),live,MelvorBase:GoldPieces,877,False,1,0,0,1
+MelvorBase:EarthWizardRobes,Earth Wizard Robe,live,MelvorBase:GoldPieces,147,False,1,0,0,0
+MelvorBase:EarthWizardRobesU,Earth Wizard Robes (u),live,MelvorBase:GoldPieces,877,False,1,0,0,1
+MelvorBase:Egg,Egg,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ElderVampireRing,Elder Vampire Ring,live,MelvorBase:GoldPieces,59497,False,1,0,0,0
+MelvorBase:ElementalRunePackI,Elemental Rune Pack I,live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:ElementalRunePackII,Elemental Rune Pack II,live,MelvorBase:GoldPieces,260,False,1,0,0,0
+MelvorBase:ElementalWizardBoots,Elemental Wizard Boots,live,MelvorBase:GoldPieces,1758,False,3,0,0,0
+MelvorBase:ElementalWizardBootsU,Elemental Wizard Boots (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:ElementalWizardBottoms,Elemental Wizard Bottoms,live,MelvorBase:GoldPieces,1728,False,3,0,0,0
+MelvorBase:ElementalWizardBottomsU,Elemental Wizard Bottoms (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:ElementalWizardHat,Elemental Wizard Hat,live,MelvorBase:GoldPieces,1529,False,5,0,0,0
+MelvorBase:ElementalWizardHatU,Elemental Wizard Hat (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:ElementalWizardRobes,Elemental Wizard Robe,live,MelvorBase:GoldPieces,1957,False,3,0,0,0
+MelvorBase:ElementalWizardRobesU,Elemental Wizard Robes (u),live,MelvorBase:GoldPieces,424108,False,1,0,0,1
+MelvorBase:EliteAmuletOfMagic,Elite Amulet of Magic,live,MelvorBase:GoldPieces,140000,False,1,0,0,1
+MelvorBase:EliteAmuletOfMelee,Elite Amulet of Melee,live,MelvorBase:GoldPieces,140000,False,1,0,0,1
+MelvorBase:EliteAmuletOfRanged,Elite Amulet of Ranged,live,MelvorBase:GoldPieces,140000,False,1,0,0,1
+MelvorBase:EliteFishingBody,Elite Fishing Body,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteFishingBoots,Elite Fishing Boots,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteFishingHat,Elite Fishing Hat,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteFishingPants,Elite Fishing Pants,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteMiningBody,Elite Mining Body,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteMiningBoots,Elite Mining Boots,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteMiningHat,Elite Mining Hat,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteMiningPants,Elite Mining Pants,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteWoodcuttingBody,Elite Woodcutting Body,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteWoodcuttingBoots,Elite Woodcutting Boots,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteWoodcuttingHat,Elite Woodcutting Hat,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:EliteWoodcuttingPants,Elite Woodcutting Pants,live,MelvorBase:GoldPieces,55081,False,1,0,0,0
+MelvorBase:ElkAntler,Elk Antler,live,MelvorBase:GoldPieces,48,False,5,0,0,1
+MelvorBase:ElkAntlerCarver,Elk Antler Carver,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:ElkAntlerChisel,Elk Antler Chisel,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:ElkAntlerHelmet,Elk Antler Helmet,live,MelvorBase:GoldPieces,296,False,1,0,0,0
+MelvorBase:ElkHide,Elk Hide,live,MelvorBase:GoldPieces,48,False,6,0,0,0
+MelvorBase:ElkLeather,Elk Leather,live,MelvorBase:GoldPieces,141,False,3,0,0,0
+MelvorBase:ElkLeatherBody,Elk Leather Body,live,MelvorBase:GoldPieces,438,False,2,0,0,0
+MelvorBase:ElkLeatherBodyU,Elk Leather Body (u),live,MelvorBase:GoldPieces,2969,False,1,0,0,1
+MelvorBase:ElkLeatherBoots,Elk Leather Boots,live,MelvorBase:GoldPieces,162,False,2,0,0,0
+MelvorBase:ElkLeatherBootsU,Elk Leather Boots (u),live,MelvorBase:GoldPieces,2969,False,1,0,0,1
+MelvorBase:ElkLeatherChaps,Elk Leather Chaps,live,MelvorBase:GoldPieces,346,False,3,0,0,1
+MelvorBase:ElkLeatherChapsU,Elk Leather Chaps (u),live,MelvorBase:GoldPieces,2969,False,1,0,0,1
+MelvorBase:ElkLeatherCowl,Elk Leather Cowl,live,MelvorBase:GoldPieces,254,False,2,0,0,0
+MelvorBase:ElkLeatherCowlU,Elk Leather Cowl (u),live,MelvorBase:GoldPieces,2969,False,1,0,0,1
+MelvorBase:ElkLeatherShield,Elk Leather Shield,live,MelvorBase:GoldPieces,254,False,2,0,0,0
+MelvorBase:ElkLeatherVambraces,Elk Leather Vambraces,live,MelvorBase:GoldPieces,162,False,2,0,0,0
+MelvorBase:EmberfangCollectable,Emberfang (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Emerald,Emerald,live,MelvorBase:GoldPieces,100,False,3,0,0,0
+MelvorBase:EmeraldBolts,Emerald Bolts,live,MelvorBase:GoldPieces,28,False,11,0,0,2
+MelvorBase:EmeraldButterflyWingCollectable,Emerald Butterfly Wing (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:EmeraldGemscale,Emerald Gemscale,live,MelvorBase:GoldPieces,23057,False,1,0,0,0
+MelvorBase:EmeraldGreentailFeatherCollectable,Emerald Greentail Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:EmptyBirdNest,Empty Bird Nest,live,MelvorBase:GoldPieces,28,False,3,0,0,3
+MelvorBase:EmptyDrakeNest,Empty Drake Nest,tier1_stripped,MelvorBase:GoldPieces,7696,True,0,0,0,0
+MelvorBase:EmptyEagleNest,Empty Eagle Nest,live,MelvorBase:GoldPieces,537,False,1,0,0,1
+MelvorBase:EmptyLantern,Empty Lantern,live,MelvorBase:GoldPieces,6,False,3,0,0,0
+MelvorBase:EmptyVial,Pack of Vials,live,MelvorBase:GoldPieces,1,False,5,0,0,0
+MelvorBase:EnchantedSandOrb,Enchanted Sand Orb,live,MelvorBase:GoldPieces,44476,False,1,0,0,0
+MelvorBase:EnsnaringBoots,Ensnaring Boots,live,MelvorBase:GoldPieces,707,False,1,0,0,1
+MelvorBase:EssenceImbuedPickaxe,Essence Imbued Pickaxe,live,MelvorBase:GoldPieces,240417,False,1,0,0,0
+MelvorBase:EssenceImbuedPickaxeDamaged,Essence Imbued Pickaxe (Damaged),live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:EvadingCheatSheet,Evading Cheat Sheet,live,MelvorBase:GoldPieces,1,False,4,0,0,3
+MelvorBase:ExperimenterBook,Experimenter Book,live,MelvorBase:GoldPieces,24340,False,1,0,0,0
+MelvorBase:FancyTop,Fancy Top,live,MelvorBase:GoldPieces,175394,False,1,0,0,0
+MelvorBase:FarmersScythe,Farmer's Scythe,live,MelvorBase:GoldPieces,1029,False,1,0,0,1
+MelvorBase:FarmingPotionP1A,Farming Potion P1-A,live,MelvorBase:GoldPieces,34,False,1,0,0,0
+MelvorBase:FarmingPotionP2A,Farming Potion P2-A,live,MelvorBase:GoldPieces,21,False,1,0,0,0
+MelvorBase:FarmingPotionP2B,Farming Potion P2-B,live,MelvorBase:GoldPieces,23,False,1,0,0,0
+MelvorBase:Feathers,Feathers,live,MelvorBase:GoldPieces,1,False,15,0,0,4
+MelvorBase:FeathersFlaxBasket,Feathers Flax Basket,live,MelvorBase:GoldPieces,130,False,1,0,0,0
+MelvorBase:Fertiliser,Fertiliser,live,MelvorBase:GoldPieces,1,False,6,0,0,1
+MelvorBase:FilteredVial,Filtered Vial,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:FinBelraRing,Fin Belra Ring,live,MelvorBase:GoldPieces,7917245,False,1,0,0,0
+MelvorBase:FinToragCore,Fin Torag Core,live,MelvorBase:GoldPieces,2435303,False,1,0,0,0
+MelvorBase:FireBattlestaff,Fire Battlestaff,live,MelvorBase:GoldPieces,397,False,2,0,0,0
+MelvorBase:FireBattlewand,Fire Battlewand,live,MelvorBase:GoldPieces,350,False,2,0,0,0
+MelvorBase:FireFuryStaff,Fire Fury Staff,live,MelvorBase:GoldPieces,2004,False,1,0,0,0
+MelvorBase:FireFuryWand,Fire Fury Wand,live,MelvorBase:GoldPieces,1629,False,2,0,0,0
+MelvorBase:FireRune,Fire Rune,live,MelvorBase:GoldPieces,2,False,15,0,0,3
+MelvorBase:FireStaff,Fire Staff,live,MelvorBase:GoldPieces,329,False,2,0,0,1
+MelvorBase:FireWand,Fire Wand,live,MelvorBase:GoldPieces,326,False,1,0,0,0
+MelvorBase:FireWizardBoots,Fire Wizard Boots,live,MelvorBase:GoldPieces,72,False,1,0,0,0
+MelvorBase:FireWizardBootsU,Fire Wizard Boots (u),live,MelvorBase:GoldPieces,1216,False,1,0,0,1
+MelvorBase:FireWizardBottoms,Fire Wizard Bottoms,live,MelvorBase:GoldPieces,107,False,1,0,0,0
+MelvorBase:FireWizardBottomsU,Fire Wizard Bottoms (u),live,MelvorBase:GoldPieces,1216,False,1,0,0,1
+MelvorBase:FireWizardHat,Fire Wizard Hat,live,MelvorBase:GoldPieces,67,False,1,0,0,0
+MelvorBase:FireWizardHatU,Fire Wizard Hat (u),live,MelvorBase:GoldPieces,1216,False,1,0,0,1
+MelvorBase:FireWizardRobes,Fire Wizard Robe,live,MelvorBase:GoldPieces,147,False,3,0,0,1
+MelvorBase:FireWizardRobesU,Fire Wizard Robes (u),live,MelvorBase:GoldPieces,1216,False,1,0,0,1
+MelvorBase:FirefliesinaJarCombat,Fireflies in a Jar (Combat),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:FirefliesinaJarFarming,Fireflies in a Jar (Farming),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:FirefliesinaJarFiremaking,Fireflies in a Jar (Firemaking),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:FirefliesinaJarRanching,Fireflies in a Jar (Ranching),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Firefly,Firefly,live,MelvorBase:GoldPieces,1,False,11,0,0,0
+MelvorBase:FireflyNooseWand,Firefly Noose Wand,live,MelvorBase:GoldPieces,218,False,1,0,0,0
+MelvorBase:FiremakingPotionP1A,Firemaking Potion P1-A,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:FiremakingPotionP2A,Firemaking Potion P2-A,live,MelvorBase:GoldPieces,13,False,1,0,0,0
+MelvorBase:FiremakingPotionP2B,Firemaking Potion P2-B,live,MelvorBase:GoldPieces,13,False,1,0,0,0
+MelvorBase:FishermansRaincoat,Fisherman's Raincoat,live,MelvorBase:GoldPieces,3986,False,1,0,0,0
+MelvorBase:FishingPotionP1A,Fishing Potion P1-A,live,MelvorBase:GoldPieces,3,False,2,0,0,1
+MelvorBase:FishingPotionP2A,Fishing Potion P2-A,live,MelvorBase:GoldPieces,9,False,3,0,0,0
+MelvorBase:FishingPotionP2B,Fishing Potion P2-B,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:Flax,Flax,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:FlayingGraspWhip,Flaying Grasp Whip,live,MelvorBase:GoldPieces,230517,False,1,0,0,0
+MelvorBase:FletchersVambrace,Fletcher's Vambrace,live,MelvorBase:GoldPieces,4775,False,1,0,0,0
+MelvorBase:FletchingGlovesI,Fletching Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:FletchingGlovesII,Fletching Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:FletchingPotionP1A,Fletching Potion P1-A,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:FletchingPotionP2A,Fletching Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:FletchingPotionP2B,Fletching Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:Flour,Flour,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:ForbiddenGrimoire,Forbidden Grimoire,live,MelvorBase:GoldPieces,38944,False,1,0,0,0
+MelvorBase:FortifiedButterflyKit,Fortified Butterfly Kit,live,MelvorBase:GoldPieces,258,False,2,0,0,1
+MelvorBase:FortifiedLargeBirdNet,Fortified Large Bird Net,live,MelvorBase:GoldPieces,502,False,2,0,0,1
+MelvorBase:FortifiedNet,Fortified Net,live,MelvorBase:GoldPieces,226,False,1,0,0,0
+MelvorBase:FortifiedPitfallTrap,Fortified Pitfall Trap,live,MelvorBase:GoldPieces,541,False,2,0,0,1
+MelvorBase:FortifiedSmallBirdCatcher,Fortified Small Bird Catcher,live,MelvorBase:GoldPieces,284,False,1,0,0,0
+MelvorBase:FortifiedSnare,Fortified Snare,live,MelvorBase:GoldPieces,279,False,1,0,0,0
+MelvorBase:FortifiedSpiritBox,Fortified Spirit Box,live,MelvorBase:GoldPieces,448,False,2,0,0,1
+MelvorBase:FortifiedString,Fortified String,live,MelvorBase:GoldPieces,52,False,2,0,0,0
+MelvorBase:FortifiedToragTrap,Fortified Torag Trap,live,MelvorBase:GoldPieces,421,False,1,0,0,0
+MelvorBase:FrostcrownAntlerCollectable,Frostcrown Antler (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:FurCamoBody,Fur Camo Body,live,MelvorBase:GoldPieces,111,False,1,0,0,0
+MelvorBase:FurCamoHat,Fur Camo Hat,live,MelvorBase:GoldPieces,48,False,1,0,0,1
+MelvorBase:FurCamoLegs,Fur Camo Legs,live,MelvorBase:GoldPieces,71,False,1,0,0,0
+MelvorBase:FurTrappingSatchel,Fur Trapping Satchel,live,MelvorBase:GoldPieces,73,False,1,0,0,0
+MelvorBase:GarBelraRing,Gar Belra Ring,live,MelvorBase:GoldPieces,7684385,False,1,0,0,0
+MelvorBase:GarToragCore,Gar Torag Core,live,MelvorBase:GoldPieces,2300008,False,1,0,0,0
+MelvorBase:Garlic,Garlic,live,MelvorBase:GoldPieces,6,False,2,0,0,0
+MelvorBase:GarlicSeed,Garlic Seed,live,MelvorBase:GoldPieces,6,False,2,0,0,1
+MelvorBase:GasMask,Gas Mask,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:GemDragonscaleShield,Gem Dragonscale Shield,live,MelvorBase:GoldPieces,951692,False,1,0,0,1
+MelvorBase:GemVeinLantern,Gem Vein Lantern,live,MelvorBase:GoldPieces,70889,False,1,0,0,0
+MelvorBase:GemstoneFragment,Gemstone Fragment,live,MelvorBase:GoldPieces,143,False,7,0,0,0
+MelvorBase:GemstonePickaxe,Gemstone Pickaxe,live,MelvorBase:GoldPieces,178015,False,1,0,0,0
+MelvorBase:GemstonePickaxeDamaged,Gemstone Pickaxe (Damaged),live,MelvorBase:GoldPieces,4,False,1,0,0,1
+MelvorBase:Geode,Geode,live,MelvorBase:GoldPieces,28,False,14,0,0,0
+MelvorBase:GeodeDust,Geode Dust,live,MelvorBase:GoldPieces,1,False,2,0,0,2
+MelvorBase:GhostlyButterflyinaJar,Ghostly Butterfly in a Jar,live,MelvorBase:GoldPieces,975,False,1,0,0,0
+MelvorBase:GiantEagleFeather,Giant Eagle Feather,live,MelvorBase:GoldPieces,32,False,2,0,0,1
+MelvorBase:GiantEel,Giant Eel,live,MelvorBase:GoldPieces,920,False,1,0,0,0
+MelvorBase:GiantFishBait,Giant Fish Bait,live,MelvorBase:GoldPieces,19,False,4,0,0,2
+MelvorBase:GiantHoneycomb,Giant Honeycomb,live,MelvorBase:GoldPieces,61,False,1,0,0,0
+MelvorBase:GildedGracefulBody,Gilded Graceful Body,live,MelvorBase:GoldPieces,105000,False,1,0,0,1
+MelvorBase:GildedGracefulBoots,Gilded Graceful Boots,live,MelvorBase:GoldPieces,105000,False,1,0,0,1
+MelvorBase:GildedGracefulHeadwear,Gilded Graceful Headwear,live,MelvorBase:GoldPieces,105000,False,1,0,0,1
+MelvorBase:GildedGracefulPants,Gilded Graceful Pants,live,MelvorBase:GoldPieces,105000,False,1,0,0,1
+MelvorBase:GildedMark,Gilded Mark,live,MelvorBase:GoldPieces,1,False,3,0,0,3
+MelvorBase:GildedSwiftBody,Gilded Swift Body,live,MelvorBase:GoldPieces,3500,False,1,0,0,1
+MelvorBase:GildedSwiftBoots,Gilded Swift Boots,live,MelvorBase:GoldPieces,3500,False,1,0,0,1
+MelvorBase:GildedSwiftHeadwear,Gilded Swift Headwear,live,MelvorBase:GoldPieces,3500,False,1,0,0,1
+MelvorBase:GildedSwiftPants,Gilded Swift Pants,live,MelvorBase:GoldPieces,3500,False,1,0,0,1
+MelvorBase:GlassJar,Glass Jar,live,MelvorBase:GoldPieces,7,False,2,0,0,0
+MelvorBase:GlidingSol,Gliding Sol,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:GlitterDust,Glitter Dust,live,MelvorBase:GoldPieces,3,False,5,0,0,0
+MelvorBase:GlowSpore,Glow Spore,live,MelvorBase:GoldPieces,1,False,3,0,0,0
+MelvorBase:Glowfin,Glowfin,live,MelvorBase:GoldPieces,54,False,1,0,0,0
+MelvorBase:GlowfinBait,Glowfin Bait,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:GlowingCrescentButterflyinaJarCollectable,Glowing Crescent Butterfly in a Jar (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:GlowingJellyfish,Glowing Jellyfish,live,MelvorBase:GoldPieces,389,False,1,0,0,0
+MelvorBase:GlowingLurkerCape,Glowing Lurker Cape,live,MelvorBase:GoldPieces,4909,False,1,0,0,0
+MelvorBase:GlowingSoup,Glowing Soup,live,MelvorBase:GoldPieces,448,False,1,0,0,0
+MelvorBase:GlowingSquid,Glowing Squid,live,MelvorBase:GoldPieces,627,False,1,0,0,0
+MelvorBase:GlowingSushi,Glowing Sushi,live,MelvorBase:GoldPieces,182,False,1,0,0,0
+MelvorBase:GlowsquidChest,Glowsquid Chest,live,MelvorBase:GoldPieces,7500,False,1,0,0,0
+MelvorBase:GlowstoneRing,Glowstone Ring,live,MelvorBase:GoldPieces,34000,False,1,0,0,0
+MelvorBase:GoldBar,Gold Bar,live,MelvorBase:GoldPieces,42,False,12,1,0,1
+MelvorBase:GoldBlackOpalAmulet,Gold Black Opal Amulet,live,MelvorBase:GoldPieces,1273,False,1,0,0,0
+MelvorBase:GoldBlackOpalRing,Gold Black Opal Ring,live,MelvorBase:GoldPieces,1174,False,1,0,0,0
+MelvorBase:GoldDiamondAmulet,Gold Diamond Amulet,live,MelvorBase:GoldPieces,820,False,6,0,0,1
+MelvorBase:GoldDiamondRing,Gold Diamond Ring,live,MelvorBase:GoldPieces,705,False,6,0,0,0
+MelvorBase:GoldEmeraldAmulet,Gold Emerald Amulet,live,MelvorBase:GoldPieces,557,False,5,0,0,0
+MelvorBase:GoldEmeraldRing,Gold Emerald Ring,live,MelvorBase:GoldPieces,459,False,4,0,0,0
+MelvorBase:GoldJadestoneAmulet,Gold Jadestone Amulet,live,MelvorBase:GoldPieces,1028,False,2,0,0,0
+MelvorBase:GoldJadestoneRing,Gold Jadestone Ring,live,MelvorBase:GoldPieces,893,False,1,0,0,0
+MelvorBase:GoldKeyDeepMine,Gold Key (Deep Mine),tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:GoldKeyForbiddenLibrary,Gold Key (Forbidden Library),tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:GoldKeyPalaceVault,Gold Key (Palace Vault),tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:GoldKeyStolenGoods,Gold Key (Stolen Goods),tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:GoldNugget,Gold Nugget,live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:GoldOre,Gold Ore,live,MelvorBase:GoldPieces,16,False,3,0,0,0
+MelvorBase:GoldQuiver,Gold Quiver,live,MelvorBase:GoldPieces,26349,False,1,0,0,0
+MelvorBase:GoldRubyAmulet,Gold Ruby Amulet,live,MelvorBase:GoldPieces,318,False,6,0,0,0
+MelvorBase:GoldRubyRing,Gold Ruby Ring,live,MelvorBase:GoldPieces,264,False,4,0,0,0
+MelvorBase:GoldSapphireAmulet,Gold Sapphire Amulet,live,MelvorBase:GoldPieces,234,False,3,0,0,0
+MelvorBase:GoldSapphireRing,Gold Sapphire Ring,live,MelvorBase:GoldPieces,197,False,3,0,0,0
+MelvorBase:GoldTopazAmulet,Gold Topaz Amulet,live,MelvorBase:GoldPieces,210,False,2,0,0,0
+MelvorBase:GoldTopazRing,Gold Topaz Ring,live,MelvorBase:GoldPieces,164,False,3,0,0,0
+MelvorBase:GoldenEggCollectable,Golden Egg (c),live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:GoldenStardust,Golden Stardust,live,MelvorBase:GoldPieces,1242,False,4,0,0,1
+MelvorBase:GoldenStarfallSightingsLog,Golden Starfall Sightings Log,live,MelvorBase:GoldPieces,0,False,30,0,0,0
+MelvorBase:GracefulBody,Graceful Body,live,MelvorBase:GoldPieces,99145,False,1,0,0,0
+MelvorBase:GracefulBoots,Graceful Boots,live,MelvorBase:GoldPieces,99145,False,1,0,0,0
+MelvorBase:GracefulHeadwear,Graceful Headwear,live,MelvorBase:GoldPieces,99145,False,1,0,0,0
+MelvorBase:GracefulPants,Graceful Pants,live,MelvorBase:GoldPieces,99145,False,1,0,0,0
+MelvorBase:Grain,Grain,live,MelvorBase:GoldPieces,1,False,5,0,0,0
+MelvorBase:GrapplingHook,Grappling Hook,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:GraveglowWingCollectable,Graveglow Wing (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:GraverobbersSatchel,Graverobber's Satchel,live,MelvorBase:GoldPieces,22976,False,1,0,0,0
+MelvorBase:GreenButterflyinaJar,Green Butterfly in a Jar,live,MelvorBase:GoldPieces,207,False,1,0,0,0
+MelvorBase:GreenDragonhide,Green Dragonhide,live,MelvorBase:GoldPieces,45,False,2,0,0,0
+MelvorBase:GreenDragonhideBody,Green Dragonhide Body,live,MelvorBase:GoldPieces,681,False,1,0,0,0
+MelvorBase:GreenDragonhideChaps,Green Dragonhide Chaps,live,MelvorBase:GoldPieces,466,False,1,0,0,0
+MelvorBase:GreenDragonhideCowl,Green Dragonhide Cowl,live,MelvorBase:GoldPieces,250,False,1,0,0,0
+MelvorBase:GreenDragonhideLeather,Green Dragonhide Leather,live,MelvorBase:GoldPieces,44,False,2,0,0,0
+MelvorBase:GreenDragonscaleShield,Green Dragonscale Shield,live,MelvorBase:GoldPieces,630,False,1,0,0,0
+MelvorBase:GreenToadskin,Green Toadskin,live,MelvorBase:GoldPieces,57,False,1,0,0,0
+MelvorBase:GreenToadskinShield,Green Toadskin Shield,live,MelvorBase:GoldPieces,276,False,1,0,0,0
+MelvorBase:Griffin2HCrossbow,Griffin 2H Crossbow,live,MelvorBase:GoldPieces,6836,False,1,0,0,0
+MelvorBase:GriffinBow,Griffin Bow,live,MelvorBase:GoldPieces,5198,False,1,0,0,0
+MelvorBase:GriffinClaws,Griffin Claws,live,MelvorBase:GoldPieces,5241,False,2,0,0,0
+MelvorBase:GriffinCloak,Griffin Cloak,live,MelvorBase:GoldPieces,3724,False,1,0,0,0
+MelvorBase:GriffinCrossbow,Griffin Crossbow,live,MelvorBase:GoldPieces,3465,False,1,0,0,0
+MelvorBase:GriffinFeather,Griffin Feather,live,MelvorBase:GoldPieces,51,False,1,0,0,0
+MelvorBase:GriffinSteak,Griffin Steak,live,MelvorBase:GoldPieces,1579,False,1,0,0,0
+MelvorBase:GriffinTalon,Griffin Talon,live,MelvorBase:GoldPieces,130,False,2,0,0,1
+MelvorBase:GriffinTrappingSatchel,Griffin Trapping Satchel,live,MelvorBase:GoldPieces,1320,False,1,0,0,0
+MelvorBase:GriffinVambraces,Griffin Vambraces,live,MelvorBase:GoldPieces,3033,False,1,0,0,0
+MelvorBase:GroundDreamleaf,Ground Dreamleaf,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:GullWingBow,Gull Wing Bow,live,MelvorBase:GoldPieces,15931,False,1,0,0,0
+MelvorBase:HardElkLeatherBody,Hard Elk Leather Body,live,MelvorBase:GoldPieces,1107,False,2,0,0,0
+MelvorBase:HardElkLeatherBodyU,Hard Elk Leather Body (u),live,MelvorBase:GoldPieces,12271,False,1,0,0,1
+MelvorBase:HardElkLeatherBoots,Hard Elk Leather Boots,live,MelvorBase:GoldPieces,661,False,4,0,0,0
+MelvorBase:HardElkLeatherBootsU,Hard Elk Leather Boots (u),live,MelvorBase:GoldPieces,12271,False,1,0,0,1
+MelvorBase:HardElkLeatherChaps,Hard Elk Leather Chaps,live,MelvorBase:GoldPieces,958,False,2,0,0,0
+MelvorBase:HardElkLeatherChapsU,Hard Elk Leather Chaps (u),live,MelvorBase:GoldPieces,12271,False,1,0,0,1
+MelvorBase:HardElkLeatherCowl,Hard Elk Leather Cowl,live,MelvorBase:GoldPieces,810,False,3,0,0,0
+MelvorBase:HardElkLeatherCowlU,Hard Elk Leather Cowl (u),live,MelvorBase:GoldPieces,12271,False,1,0,0,1
+MelvorBase:HardElkLeatherShield,Hard Elk Leather Shield,live,MelvorBase:GoldPieces,810,False,2,0,0,0
+MelvorBase:HardElkLeatherVambraces,Hard Elk Leather Vambraces,live,MelvorBase:GoldPieces,661,False,4,0,0,0
+MelvorBase:HardLeatherBody,Hard Leather Body,live,MelvorBase:GoldPieces,72,False,1,0,0,0
+MelvorBase:HardLeatherBoots,Hard Leather Boots,live,MelvorBase:GoldPieces,38,False,2,0,0,0
+MelvorBase:HardLeatherChaps,Hard Leather Chaps,live,MelvorBase:GoldPieces,61,False,2,0,0,0
+MelvorBase:HardLeatherCowl,Hard Leather Cowl,live,MelvorBase:GoldPieces,50,False,3,0,0,1
+MelvorBase:HardLeatherShield,Hard Leather Shield,live,MelvorBase:GoldPieces,50,False,1,0,0,0
+MelvorBase:HardLeatherVambraces,Hard Leather Vambraces,live,MelvorBase:GoldPieces,38,False,1,0,0,0
+MelvorBase:HardOakBoomerang,Hard Oak Boomerang,live,MelvorBase:GoldPieces,117,False,2,0,0,1
+MelvorBase:HardOakBow,Hard Oak Bow,live,MelvorBase:GoldPieces,932,False,1,0,0,0
+MelvorBase:HardOakLog,Hard Oak Log,live,MelvorBase:GoldPieces,248,False,3,0,0,0
+MelvorBase:HardOakScarecrow,Hard Oak Scarecrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:HardOakTreeSeed,Hard Oak Tree Seed,live,MelvorBase:GoldPieces,17308,False,1,0,0,0
+MelvorBase:Harpy2HCrossbow,Harpy 2H Crossbow,live,MelvorBase:GoldPieces,2113,False,1,0,0,0
+MelvorBase:HarpyBoots,Harpy Boots,live,MelvorBase:GoldPieces,2534,False,1,0,0,1
+MelvorBase:HarpyBow,Harpy Bow,live,MelvorBase:GoldPieces,1108,False,1,0,0,0
+MelvorBase:HarpyCrossbow,Harpy Crossbow,live,MelvorBase:GoldPieces,1049,False,1,0,0,0
+MelvorBase:HarpyFeather,Harpy Feather,live,MelvorBase:GoldPieces,13,False,2,0,0,1
+MelvorBase:HarvestFarmChest,Harvest Farm Chest,live,MelvorBase:GoldPieces,400,False,1,0,0,0
+MelvorBase:HeadlessArrows,Headless Arrows,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:HeadlessBolts,Headless Bolts,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:HerbSeedPackI,Herb Seed Pack I,live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:HerbSeedPackII,Herb Seed Pack II,live,MelvorBase:GoldPieces,260,False,1,0,0,0
+MelvorBase:HerbloreGlovesI,Herblore Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:HerbloreGlovesII,Herblore Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:HerblorePotionP1A,Herblore Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:HerblorePotionP2A,Herblore Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:HerblorePotionP2B,Herblore Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:Herring,Herring,live,MelvorBase:GoldPieces,28,False,1,0,0,0
+MelvorBase:HivemindHat,Hivemind Hat,live,MelvorBase:GoldPieces,110470,False,1,0,0,0
+MelvorBase:HobforgeGloves,Hobforge Gloves,live,MelvorBase:GoldPieces,1574,False,2,0,0,1
+MelvorBase:HobgolbinChest,Hobgolbin Chest,live,MelvorBase:GoldPieces,400,False,1,0,0,0
+MelvorBase:HobgolbinChiefCape,Hobgolbin Chief Cape,live,MelvorBase:GoldPieces,753,False,1,0,0,1
+MelvorBase:Honey,Honey,live,MelvorBase:GoldPieces,1,False,4,0,0,0
+MelvorBase:HoneyBarkBait,Honey Bark Bait,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:HuntingPotionP1A,Hunting Potion P1-A,live,MelvorBase:GoldPieces,54,False,1,0,0,0
+MelvorBase:HuntingPotionP2A,Hunting Potion P2-A,live,MelvorBase:GoldPieces,43,False,1,0,0,0
+MelvorBase:HuntingPotionP2B,Hunting Potion P2-B,live,MelvorBase:GoldPieces,33,False,1,0,0,0
+MelvorBase:HypnosisStaff,Hypnosis Staff,live,MelvorBase:GoldPieces,41042,False,1,0,0,1
+MelvorBase:HypnoticAmulet,Hypnotic Amulet,live,MelvorBase:GoldPieces,21804,False,1,0,0,1
+MelvorBase:IcyStrand,Icy Strand,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:IllnessCurePotionP1A,Illness Cure Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Infectious2HCrossbow,Infectious 2H Crossbow,live,MelvorBase:GoldPieces,2467,False,1,0,0,0
+MelvorBase:InfernalPickaxe,Infernal Pickaxe,live,MelvorBase:GoldPieces,2948193,False,1,0,0,0
+MelvorBase:InfernalPickaxeDamaged,Infernal Pickaxe (Damaged),live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:IntermediateFishingBody,Intermediate Fishing Body,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateFishingBoots,Intermediate Fishing Boots,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateFishingHat,Intermediate Fishing Hat,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateFishingPants,Intermediate Fishing Pants,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateMageshield,Intermediate Mageshield,live,MelvorBase:GoldPieces,271,False,1,0,0,0
+MelvorBase:IntermediateMiningBody,Intermediate Mining Body,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateMiningBoots,Intermediate Mining Boots,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateMiningHat,Intermediate Mining Hat,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateMiningPants,Intermediate Mining Pants,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateWoodcuttingBody,Intermediate Woodcutting Body,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateWoodcuttingBoots,Intermediate Woodcutting Boots,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateWoodcuttingHat,Intermediate Woodcutting Hat,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:IntermediateWoodcuttingPants,Intermediate Woodcutting Pants,live,MelvorBase:GoldPieces,2116,False,1,0,0,0
+MelvorBase:Iron2HCrossbow,Iron 2H Crossbow,live,MelvorBase:GoldPieces,327,False,1,0,0,0
+MelvorBase:Iron2HSword,Iron 2H Sword,live,MelvorBase:GoldPieces,132,False,1,0,0,0
+MelvorBase:IronArrows,Iron Arrows,live,MelvorBase:GoldPieces,5,False,6,0,0,2
+MelvorBase:IronArrowtips,Iron Arrowtips,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:IronBar,Iron Bar,live,MelvorBase:GoldPieces,12,False,2,1,0,0
+MelvorBase:IronBoarTuskCollectable,Iron Boar Tusk (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IronBoots,Iron Boots,live,MelvorBase:GoldPieces,52,False,3,0,0,2
+MelvorBase:IronCrossbow,Iron Crossbow,live,MelvorBase:GoldPieces,124,False,2,0,0,1
+MelvorBase:IronCrossbowHead,Iron Crossbow Head,live,MelvorBase:GoldPieces,58,False,1,0,0,0
+MelvorBase:IronDagger,Iron Dagger,live,MelvorBase:GoldPieces,23,False,3,0,0,1
+MelvorBase:IronDefender,Iron Defender,live,MelvorBase:GoldPieces,23,False,1,0,0,0
+MelvorBase:IronGloves,Iron Gloves,live,MelvorBase:GoldPieces,48,False,1,0,0,0
+MelvorBase:IronHelmet,Iron Helmet,live,MelvorBase:GoldPieces,52,False,2,0,0,0
+MelvorBase:IronJavelin,Iron Javelin,live,MelvorBase:GoldPieces,8,False,3,0,0,0
+MelvorBase:IronJavelinHeads,Iron Javelin Heads,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:IronMallet,Iron Mallet,live,MelvorBase:GoldPieces,132,False,4,0,0,2
+MelvorBase:IronOre,Iron Ore,live,MelvorBase:GoldPieces,6,False,3,0,0,0
+MelvorBase:IronPlatebody,Iron Platebody,live,MelvorBase:GoldPieces,177,False,1,0,0,0
+MelvorBase:IronPlatelegs,Iron Platelegs,live,MelvorBase:GoldPieces,157,False,1,0,0,0
+MelvorBase:IronScimitar,Iron Scimitar,live,MelvorBase:GoldPieces,48,False,1,0,0,0
+MelvorBase:IronShield,Iron Shield,live,MelvorBase:GoldPieces,84,False,1,0,0,0
+MelvorBase:IronSword,Iron Sword,live,MelvorBase:GoldPieces,48,False,3,0,0,1
+MelvorBase:IronjawBeastHornCollectable,Ironjaw Beast Horn (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IronsteelBar,Ironsteel Bar,live,MelvorBase:GoldPieces,66,False,1,0,0,0
+MelvorBase:IronsteelBoots,Ironsteel Boots,live,MelvorBase:GoldPieces,241,False,1,0,0,0
+MelvorBase:IronsteelFoodPouch,Ironsteel Food Pouch,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IronsteelGloves,Ironsteel Gloves,live,MelvorBase:GoldPieces,194,False,1,0,0,0
+MelvorBase:IronsteelHelmet,Ironsteel Helmet,live,MelvorBase:GoldPieces,228,False,1,0,0,0
+MelvorBase:IronsteelPitfallTrap,Ironsteel Pitfall Trap,live,MelvorBase:GoldPieces,107,False,1,0,0,0
+MelvorBase:IronsteelPlatebody,Ironsteel Platebody,live,MelvorBase:GoldPieces,753,False,1,0,0,0
+MelvorBase:IronsteelPlatelegs,Ironsteel Platelegs,live,MelvorBase:GoldPieces,554,False,1,0,0,0
+MelvorBase:IronsteelPolearm,Ironsteel Polearm,live,MelvorBase:GoldPieces,516,False,1,0,0,0
+MelvorBase:IronsteelRepairKit,Ironsteel Repair Kit,live,MelvorBase:GoldPieces,535,False,1,0,0,0
+MelvorBase:IronsteelSpike,Ironsteel Spike,live,MelvorBase:GoldPieces,35,False,1,0,0,0
+MelvorBase:IronsteelSpikeShield,Ironsteel Spike Shield,live,MelvorBase:GoldPieces,504,False,1,0,0,0
+MelvorBase:IvoryAthenaeumBottoms,Ivory Athenaeum Bottoms,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IvoryAthenaeumHood,Ivory Athenaeum Hood,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IvoryAthenaeumKey,Ivory Athenaeum Key,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:IvoryAthenaeumRobes,Ivory Athenaeum Robe,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Jadestone,Jadestone,live,MelvorBase:GoldPieces,334,False,4,0,0,0
+MelvorBase:JadestoneBolts,Jadestone Bolts,live,MelvorBase:GoldPieces,72,False,2,0,0,1
+MelvorBase:JewelledNecklace,Jewelled Necklace,live,MelvorBase:GoldPieces,113511,False,1,0,0,0
+MelvorBase:JointPadding,Joint Padding,live,MelvorBase:GoldPieces,21,False,2,0,0,1
+MelvorBase:JumpingCheatSheet,Jumping Cheat Sheet,live,MelvorBase:GoldPieces,1,False,4,0,0,3
+MelvorBase:Junk,Junk,live,MelvorBase:GoldPieces,5,False,19,0,5,1
+MelvorBase:KelsarinBow,Kelsarin Bow,live,MelvorBase:GoldPieces,26432,False,1,0,0,0
+MelvorBase:KelsarinGloves,Kelsarin Gloves,live,MelvorBase:GoldPieces,101118,False,1,0,0,0
+MelvorBase:KelsarinJavelin,Kelsarin Javelin,live,MelvorBase:GoldPieces,202,False,1,0,0,0
+MelvorBase:KelsarinMaul,Kelsarin Maul,live,MelvorBase:GoldPieces,19683,False,1,0,0,0
+MelvorBase:KelsarinStaff,Kelsarin Staff,live,MelvorBase:GoldPieces,27765,False,1,0,0,0
+MelvorBase:KelsarinWarMask,Kelsarin War Mask,live,MelvorBase:GoldPieces,67294,False,1,0,0,0
+MelvorBase:KeltestaTop,Keltesta Top,live,MelvorBase:GoldPieces,39000,False,1,0,0,0
+MelvorBase:KrakelingShield,Krakeling Shield,live,MelvorBase:GoldPieces,232897,False,1,0,0,0
+MelvorBase:KrakenChest,Kraken Chest,live,MelvorBase:GoldPieces,32000,False,1,0,0,0
+MelvorBase:LaceratingSwipesClaws,Lacerating Swipes Claws,live,MelvorBase:GoldPieces,7760,False,1,0,0,1
+MelvorBase:LargeBlackWing,Large Black Wing,live,MelvorBase:GoldPieces,75,False,1,0,0,1
+MelvorBase:LargeBone,Large Bone,live,MelvorBase:GoldPieces,85,False,11,0,0,1
+MelvorBase:LargeDragonBone,Large Dragon Bone,live,MelvorBase:GoldPieces,333,False,10,0,0,1
+MelvorBase:LargeSurveyFindings,Large Survey Findings,live,MelvorBase:GoldPieces,1,False,14,0,0,0
+MelvorBase:LarxHerb,Larx Herb,live,MelvorBase:GoldPieces,17,False,1,0,0,0
+MelvorBase:LarxHerbSeed,Larx Herb Seed,live,MelvorBase:GoldPieces,223,False,7,0,0,3
+MelvorBase:Lasagna,Lasagna,live,MelvorBase:GoldPieces,610,False,2,0,0,0
+MelvorBase:LavaRune,Lava Rune,tier1_stripped,MelvorBase:GoldPieces,34,True,0,0,0,0
+MelvorBase:LavaWizardBoots,Lava Wizard Boots,live,MelvorBase:GoldPieces,418,False,1,0,0,0
+MelvorBase:LavaWizardBootsU,Lava Wizard Boots (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:LavaWizardBottoms,Lava Wizard Bottoms,live,MelvorBase:GoldPieces,539,False,1,0,0,0
+MelvorBase:LavaWizardBottomsU,Lava Wizard Bottoms (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:LavaWizardHat,Lava Wizard Hat,live,MelvorBase:GoldPieces,367,False,1,0,0,0
+MelvorBase:LavaWizardHatU,Lava Wizard Hat (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:LavaWizardRobes,Lava Wizard Robe,live,MelvorBase:GoldPieces,709,False,1,0,0,0
+MelvorBase:LavaWizardRobesU,Lava Wizard Robes (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:Leather,Leather,live,MelvorBase:GoldPieces,3,False,5,0,0,1
+MelvorBase:LeatherBody,Leather Body,live,MelvorBase:GoldPieces,26,False,2,0,0,0
+MelvorBase:LeatherBoots,Leather Boots,live,MelvorBase:GoldPieces,6,False,2,0,0,0
+MelvorBase:LeatherChaps,Leather Chaps,live,MelvorBase:GoldPieces,20,False,2,0,0,0
+MelvorBase:LeatherCowl,Leather Cowl,live,MelvorBase:GoldPieces,10,False,2,0,0,0
+MelvorBase:LeatherShield,Leather Shield,live,MelvorBase:GoldPieces,12,False,1,0,0,0
+MelvorBase:LeatherVambraces,Leather Vambraces,live,MelvorBase:GoldPieces,5,False,2,0,0,1
+MelvorBase:Lemon,Lemon,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:LemonChest,Lemon Chest,live,MelvorBase:GoldPieces,1123,False,1,0,0,0
+MelvorBase:Lettuce,Lettuce,live,MelvorBase:GoldPieces,4,False,2,0,0,0
+MelvorBase:LettuceSeed,Lettuce Seed,live,MelvorBase:GoldPieces,5,False,4,0,0,3
+MelvorBase:LightBody,Light Body,live,MelvorBase:GoldPieces,74,False,1,0,0,0
+MelvorBase:LightBoots,Light Boots,live,MelvorBase:GoldPieces,74,False,1,0,0,0
+MelvorBase:LightHeadwear,Light Headwear,live,MelvorBase:GoldPieces,74,False,1,0,0,0
+MelvorBase:LightPants,Light Pants,live,MelvorBase:GoldPieces,74,False,1,0,0,0
+MelvorBase:Lionfish,Lionfish,live,MelvorBase:GoldPieces,221,False,1,0,0,0
+MelvorBase:LionfishSoup,Lionfish Soup,live,MelvorBase:GoldPieces,67,False,1,0,0,0
+MelvorBase:Lobster,Lobster,live,MelvorBase:GoldPieces,113,False,2,0,0,0
+MelvorBase:LobsterSandwich,Lobster Sandwich,live,MelvorBase:GoldPieces,225,False,1,0,0,0
+MelvorBase:Lockpick,Lockpick,live,MelvorBase:GoldPieces,1,False,9,0,0,0
+MelvorBase:LostFishingRing,Lost Fishing Ring,live,MelvorBase:GoldPieces,1247686,False,1,0,0,0
+MelvorBase:LostSiblingsWandCollectable,Lost Sibling's Wand (c),live,MelvorBase:GoldPieces,78759,False,1,0,0,0
+MelvorBase:Mackerel,Mackerel,live,MelvorBase:GoldPieces,34,False,1,0,0,0
+MelvorBase:MackerelBait,Mackerel Bait,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:MagicAccuracyCharm,Magic Accuracy Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:MagicBoomerang,Magic Boomerang,live,MelvorBase:GoldPieces,72,False,2,0,0,1
+MelvorBase:MagicBow,Magic Bow,live,MelvorBase:GoldPieces,566,False,1,0,0,0
+MelvorBase:MagicCowhide,Magic Cowhide,live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:MagicDust,Magic Dust,live,MelvorBase:GoldPieces,44,False,16,0,0,1
+MelvorBase:MagicEvasionCharm,Magic Evasion Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:MagicLog,Magic Log,live,MelvorBase:GoldPieces,161,False,3,0,0,0
+MelvorBase:MagicPotionP1A,Magic Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MagicPotionP2A,Magic Potion P2-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MagicPotionP2B,Magic Potion P2-B,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:MagicTreeSeed,Magic Tree Seed,live,MelvorBase:GoldPieces,8924,False,1,0,0,0
+MelvorBase:MahoganyLog,Mahogany Log,live,MelvorBase:GoldPieces,46,False,4,0,0,0
+MelvorBase:MahoganyTreeSeed,Mahogany Tree Seed,live,MelvorBase:GoldPieces,2701,False,1,0,0,0
+MelvorBase:Mango,Mango,live,MelvorBase:GoldPieces,15,False,1,0,0,0
+MelvorBase:MangoPancake,Mango Pancake,live,MelvorBase:GoldPieces,444,False,1,0,0,0
+MelvorBase:MangoTreeSeed,Mango Tree Seed,live,MelvorBase:GoldPieces,473,False,1,0,0,0
+MelvorBase:MantaRay,Manta Ray,live,MelvorBase:GoldPieces,886,False,1,0,0,0
+MelvorBase:MantalymeHerb,Mantalyme Herb,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:MantalymeHerbSeed,Mantalyme Herb Seed,live,MelvorBase:GoldPieces,32,False,7,0,0,4
+MelvorBase:MantisDefender,Mantis Defender,live,MelvorBase:GoldPieces,1168,False,1,0,0,1
+MelvorBase:MapToAshenLands,Map to Ashen Lands,live,MelvorBase:GoldPieces,618,False,1,0,0,0
+MelvorBase:MapToDenseCave,Map to Dense Cave,live,MelvorBase:GoldPieces,2354,False,1,0,0,0
+MelvorBase:MapToToragGrounds,Map to Torag Grounds,live,MelvorBase:GoldPieces,17428,False,1,0,0,0
+MelvorBase:MapleBoomerang,Maple Boomerang,live,MelvorBase:GoldPieces,18,False,2,0,0,1
+MelvorBase:MapleBow,Maple Bow,live,MelvorBase:GoldPieces,145,False,5,0,0,1
+MelvorBase:MapleLog,Maple Log,live,MelvorBase:GoldPieces,33,False,4,0,0,0
+MelvorBase:MapleScarecrow,Maple Scarecrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MapleTreeSeed,Maple Tree Seed,live,MelvorBase:GoldPieces,1673,False,2,0,0,1
+MelvorBase:MapofLowerFloors,Map of Lower Floors,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MarigoldFlower,Marigold Flower,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MarigoldSeed,Marigold Seed,live,MelvorBase:GoldPieces,3217,False,4,0,0,3
+MelvorBase:Mealworm,Mealworm,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:MeatBait,Meat Bait,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:MediumSurveyFindings,Medium Survey Findings,live,MelvorBase:GoldPieces,1,False,12,0,0,0
+MelvorBase:MeleeAccuracyCharm,Melee Accuracy Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:MeleeEvasionCharm,Melee Evasion Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:MeleePotionP1A,Melee Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:MeleePotionP2A,Melee Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:MeleePotionP2B,Melee Potion P2-B,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:MendingFlesh,Mending Flesh,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:MesmerizingWand,Mesmerizing Wand,live,MelvorBase:GoldPieces,6846,False,1,0,0,0
+MelvorBase:MeteoriteAirSceptre,Meteorite Air Sceptre,live,MelvorBase:GoldPieces,1880,False,1,0,0,0
+MelvorBase:MeteoriteBar,Meteorite Bar,live,MelvorBase:GoldPieces,1656,False,1,1,0,0
+MelvorBase:MeteoriteBoots,Meteorite Boots,live,MelvorBase:GoldPieces,5070,False,1,0,0,0
+MelvorBase:MeteoriteBow,Meteorite Bow,live,MelvorBase:GoldPieces,6034,False,1,0,0,0
+MelvorBase:MeteoriteEarthSceptre,Meteorite Earth Sceptre,live,MelvorBase:GoldPieces,2387,False,1,0,0,0
+MelvorBase:MeteoriteFireSceptre,Meteorite Fire Sceptre,live,MelvorBase:GoldPieces,2917,False,1,0,0,0
+MelvorBase:MeteoriteGloves,Meteorite Gloves,live,MelvorBase:GoldPieces,3136,False,1,0,0,0
+MelvorBase:MeteoriteHelmet,Meteorite Helmet,live,MelvorBase:GoldPieces,3301,False,1,0,0,0
+MelvorBase:MeteoriteJavelin,Meteorite Javelin,live,MelvorBase:GoldPieces,21,False,1,0,0,0
+MelvorBase:MeteoriteJavelinHead,Meteorite Javelin Head,live,MelvorBase:GoldPieces,128,False,1,0,0,0
+MelvorBase:MeteoriteMorningstar,Meteorite Morning Star,live,MelvorBase:GoldPieces,1692,False,1,0,0,0
+MelvorBase:MeteoriteOre,Meteorite Ore,live,MelvorBase:GoldPieces,89,False,4,0,0,1
+MelvorBase:MeteoritePlatebody,Meteorite Platebody,live,MelvorBase:GoldPieces,13220,False,1,0,0,0
+MelvorBase:MeteoritePlatelegs,Meteorite Platelegs,live,MelvorBase:GoldPieces,10201,False,1,0,0,0
+MelvorBase:MeteoriteRod,Meteorite Rod,live,MelvorBase:GoldPieces,439,False,1,0,0,0
+MelvorBase:MeteoriteRunegrafter,Meteorite Runegrafter,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MeteoriteSightingsLog,Meteorite Sightings Log,live,MelvorBase:GoldPieces,0,False,30,0,0,0
+MelvorBase:MeteoriteTwinBlades,Meteorite Twin Blades,live,MelvorBase:GoldPieces,9210,False,1,0,0,0
+MelvorBase:MeteoriteWaterSceptre,Meteorite Water Sceptre,live,MelvorBase:GoldPieces,2269,False,1,0,0,0
+MelvorBase:MidnightEscapeRewardBox,Midnight Escape Reward Box,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Milk,Milk,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:MindDrainMedallion,Mind Drain Medallion,live,MelvorBase:GoldPieces,141981,False,1,0,0,0
+MelvorBase:MindRune,Mind Rune,live,MelvorBase:GoldPieces,1,False,6,0,0,3
+MelvorBase:MindShatterWand,Mind Shatter Wand,live,MelvorBase:GoldPieces,210390,False,1,0,0,0
+MelvorBase:MinersBoots,Miner's Boots,live,MelvorBase:GoldPieces,37240,False,1,0,0,0
+MelvorBase:MinersHelmet,Miner's Helmet,live,MelvorBase:GoldPieces,14896,False,1,0,0,0
+MelvorBase:MiningPotionP1A,Mining Potion P1-A,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:MiningPotionP2A,Mining Potion P2-A,live,MelvorBase:GoldPieces,2,False,3,0,0,0
+MelvorBase:MiningPotionP2B,Mining Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:MinnowPie,Minnow Pie,live,MelvorBase:GoldPieces,126,False,1,0,0,0
+MelvorBase:MistRune,Mist Rune,tier1_stripped,MelvorBase:GoldPieces,28,True,0,0,0,0
+MelvorBase:MistWizardBoots,Mist Wizard Boots,live,MelvorBase:GoldPieces,418,False,1,0,0,0
+MelvorBase:MistWizardBootsU,Mist Wizard Boots (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:MistWizardBottoms,Mist Wizard Bottoms,live,MelvorBase:GoldPieces,539,False,1,0,0,0
+MelvorBase:MistWizardBottomsU,Mist Wizard Bottoms (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:MistWizardHat,Mist Wizard Hat,live,MelvorBase:GoldPieces,367,False,1,0,0,0
+MelvorBase:MistWizardHatU,Mist Wizard Hat (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:MistWizardRobes,Mist Wizard Robe,live,MelvorBase:GoldPieces,709,False,2,0,0,0
+MelvorBase:MistWizardRobesU,Mist Wizard Robes (u),live,MelvorBase:GoldPieces,26748,False,1,0,0,1
+MelvorBase:Mithril2HCrossbow,Mithril 2H Crossbow,live,MelvorBase:GoldPieces,656,False,2,0,0,0
+MelvorBase:Mithril2HSword,Mithril 2H Sword,live,MelvorBase:GoldPieces,318,False,1,0,0,0
+MelvorBase:Mithril2HThrowHammer,Mithril 2H Throw Hammer,live,MelvorBase:GoldPieces,27,False,1,0,0,0
+MelvorBase:MithrilArrows,Mithril Arrows,live,MelvorBase:GoldPieces,11,False,9,0,0,3
+MelvorBase:MithrilArrowtips,Mithril Arrowtips,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:MithrilBar,Mithril Bar,live,MelvorBase:GoldPieces,56,False,2,1,0,0
+MelvorBase:MithrilBoots,Mithril Boots,live,MelvorBase:GoldPieces,161,False,2,0,0,0
+MelvorBase:MithrilBootsCollectable,Mithril Boots (c),live,MelvorBase:GoldPieces,977,False,1,0,0,0
+MelvorBase:MithrilBootsU,Mithril Boots (u),live,MelvorBase:GoldPieces,977,False,1,0,0,1
+MelvorBase:MithrilCrossbow,Mithril Crossbow,live,MelvorBase:GoldPieces,388,False,1,0,0,0
+MelvorBase:MithrilCrossbowHead,Mithril Crossbow Head,live,MelvorBase:GoldPieces,194,False,1,0,0,0
+MelvorBase:MithrilDagger,Mithril Dagger,live,MelvorBase:GoldPieces,94,False,2,0,0,0
+MelvorBase:MithrilDefender,Mithril Defender,live,MelvorBase:GoldPieces,94,False,3,0,0,1
+MelvorBase:MithrilGloves,Mithril Gloves,live,MelvorBase:GoldPieces,161,False,1,0,0,0
+MelvorBase:MithrilHelmet,Mithril Helmet,live,MelvorBase:GoldPieces,161,False,1,0,0,0
+MelvorBase:MithrilHelmetCollectable,Mithril Helmet (c),live,MelvorBase:GoldPieces,977,False,1,0,0,0
+MelvorBase:MithrilHelmetU,Mithril Helmet (u),live,MelvorBase:GoldPieces,977,False,1,0,0,1
+MelvorBase:MithrilJavelin,Mithril Javelin,live,MelvorBase:GoldPieces,19,False,4,0,0,0
+MelvorBase:MithrilJavelinHeads,Mithril Javelin Heads,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:MithrilLantern,Mithril Lantern,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:MithrilLanternLit,Mithril Lantern (Lit),live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:MithrilMallet,Mithril Mallet,live,MelvorBase:GoldPieces,318,False,2,0,0,0
+MelvorBase:MithrilOre,Mithril Ore,live,MelvorBase:GoldPieces,18,False,6,0,0,2
+MelvorBase:MithrilPlatebody,Mithril Platebody,live,MelvorBase:GoldPieces,407,False,2,0,0,0
+MelvorBase:MithrilPlatebodyCollectable,Mithril Platebody (c),live,MelvorBase:GoldPieces,977,False,1,0,0,0
+MelvorBase:MithrilPlatebodyU,Mithril Platebody (u),live,MelvorBase:GoldPieces,977,False,1,0,0,1
+MelvorBase:MithrilPlatelegs,Mithril Platelegs,live,MelvorBase:GoldPieces,318,False,1,0,0,0
+MelvorBase:MithrilPlatelegsCollectable,Mithril Platelegs (c),live,MelvorBase:GoldPieces,977,False,1,0,0,0
+MelvorBase:MithrilPlatelegsU,Mithril Platelegs (u),live,MelvorBase:GoldPieces,977,False,1,0,0,1
+MelvorBase:MithrilScimitar,Mithril Scimitar,live,MelvorBase:GoldPieces,161,False,3,0,0,1
+MelvorBase:MithrilShield,Mithril Shield,live,MelvorBase:GoldPieces,236,False,3,0,0,0
+MelvorBase:MithrilSpear,Mithril Spear,live,MelvorBase:GoldPieces,248,False,1,0,0,0
+MelvorBase:MithrilSpearHead,Mithril Spear Head,live,MelvorBase:GoldPieces,167,False,1,0,0,0
+MelvorBase:MithrilSword,Mithril Sword,live,MelvorBase:GoldPieces,161,False,1,0,0,0
+MelvorBase:MoltenGlass,Molten Glass,live,MelvorBase:GoldPieces,2,False,11,0,0,1
+MelvorBase:MonsterLure,Monster Lure,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MoongazerSpectacles,Moongazer Spectacles,live,MelvorBase:GoldPieces,77201,False,1,0,0,0
+MelvorBase:MoonlightCharm,Moonlight Charm,live,MelvorBase:GoldPieces,2100,False,1,0,0,0
+MelvorBase:MoonlightDashRewardBox,Moonlight Dash Reward Box,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:MoonlightMinnow,Moonlight Minnow,live,MelvorBase:GoldPieces,34,False,2,0,0,0
+MelvorBase:Moonscale,Moonscale,live,MelvorBase:GoldPieces,176,False,1,0,0,0
+MelvorBase:MoonscaleNet,Moonscale Net,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:MortarandPestle,Mortar and Pestle,live,MelvorBase:GoldPieces,8407,False,1,0,0,0
+MelvorBase:MudRune,Mud Rune,tier1_stripped,MelvorBase:GoldPieces,24,True,0,0,0,0
+MelvorBase:MudWizardBoots,Mud Wizard Boots,live,MelvorBase:GoldPieces,311,False,2,0,0,0
+MelvorBase:MudWizardBootsU,Mud Wizard Boots (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:MudWizardBottoms,Mud Wizard Bottoms,live,MelvorBase:GoldPieces,393,False,2,0,0,0
+MelvorBase:MudWizardBottomsU,Mud Wizard Bottoms (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:MudWizardHat,Mud Wizard Hat,live,MelvorBase:GoldPieces,289,False,3,0,0,0
+MelvorBase:MudWizardHatU,Mud Wizard Hat (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:MudWizardRobes,Mud Wizard Robe,live,MelvorBase:GoldPieces,324,False,3,0,0,0
+MelvorBase:MudWizardRobesU,Mud Wizard Robes (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:MulletStew,Mullet Stew,live,MelvorBase:GoldPieces,77,False,1,0,0,0
+MelvorBase:MurkwoodCape,Murkwood Cape,live,MelvorBase:GoldPieces,28646,False,1,0,0,1
+MelvorBase:MurkwoodChest,Murkwood Chest,live,MelvorBase:GoldPieces,2750,False,1,0,0,0
+MelvorBase:MysticAirStaff,Mystic Air Staff,live,MelvorBase:GoldPieces,644,False,1,0,0,0
+MelvorBase:MysticAirWand,Mystic Air Wand,live,MelvorBase:GoldPieces,414,False,3,0,0,0
+MelvorBase:MysticEarthStaff,Mystic Earth Staff,live,MelvorBase:GoldPieces,824,False,1,0,0,0
+MelvorBase:MysticEarthWand,Mystic Earth Wand,live,MelvorBase:GoldPieces,477,False,2,0,0,0
+MelvorBase:MysticFireStaff,Mystic Fire Staff,live,MelvorBase:GoldPieces,914,False,2,0,0,0
+MelvorBase:MysticFireWand,Mystic Fire Wand,live,MelvorBase:GoldPieces,356,False,2,0,0,0
+MelvorBase:MysticWaterStaff,Mystic Water Staff,live,MelvorBase:GoldPieces,734,False,2,0,0,0
+MelvorBase:MysticWaterWand,Mystic Water Wand,live,MelvorBase:GoldPieces,446,False,1,0,0,0
+MelvorBase:MystifyWand,Mystify Wand,live,MelvorBase:GoldPieces,22111,False,1,0,0,0
+MelvorBase:NasturtiumSeed,Nasturtium Seed,live,MelvorBase:GoldPieces,6434,False,3,0,0,3
+MelvorBase:NecromancerAcolyteRing,Necromancer Acolyte Ring,live,MelvorBase:GoldPieces,1660,False,1,0,0,1
+MelvorBase:NightClimbRewardBox,Night Climb Reward Box,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:NightfangDagger,Nightfang Dagger,live,MelvorBase:GoldPieces,4315,False,1,0,0,0
+MelvorBase:Nightreed,Nightreed,live,MelvorBase:GoldPieces,1,False,6,0,0,0
+MelvorBase:NightreedBraid,Nightreed Braid,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:NightreedCloak,Nightreed Cloak,live,MelvorBase:GoldPieces,430,False,1,0,0,0
+MelvorBase:NightreedMitts,Nightreed Mitts,live,MelvorBase:GoldPieces,105,False,1,0,0,0
+MelvorBase:NightreedSeed,Nightreed Seed,live,MelvorBase:GoldPieces,7,False,6,0,0,0
+MelvorBase:NightscaleBottoms,Nightscale Bottoms,live,MelvorBase:GoldPieces,2632,False,1,0,0,0
+MelvorBase:NightscaleHat,Nightscale Hat,live,MelvorBase:GoldPieces,1916,False,1,0,0,0
+MelvorBase:NightscaleRobes,Nightscale Robe,live,MelvorBase:GoldPieces,3364,False,1,0,0,0
+MelvorBase:NightsripeAlphaTrophyCollectable,Nightstripe Alpha Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:NightwingCloak,Nightwing Cloak,live,MelvorBase:GoldPieces,43357,False,1,0,0,0
+MelvorBase:NomadCookingPot,Nomad Cooking Pot,live,MelvorBase:GoldPieces,21235,False,1,0,0,0
+MelvorBase:NomelHerb,Nomel Herb,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:NomelHerbSeed,Nomel Herb Seed,live,MelvorBase:GoldPieces,65,False,9,0,0,3
+MelvorBase:NormalBow,Normal Bow,live,MelvorBase:GoldPieces,12,False,2,0,0,2
+MelvorBase:NormalLog,Normal Log,live,MelvorBase:GoldPieces,3,False,6,0,2,1
+MelvorBase:NormalScarecrow,Normal Scarecrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:NoviceFishingBody,Novice Fishing Body,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceFishingBoots,Novice Fishing Boots,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceFishingHat,Novice Fishing Hat,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceFishingPants,Novice Fishing Pants,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceMiningBody,Novice Mining Body,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceMiningBoots,Novice Mining Boots,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceMiningHat,Novice Mining Hat,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceMiningPants,Novice Mining Pants,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceWoodcuttingBody,Novice Woodcutting Body,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceWoodcuttingBoots,Novice Woodcutting Boots,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceWoodcuttingHat,Novice Woodcutting Hat,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:NoviceWoodcuttingPants,Novice Woodcutting Pants,live,MelvorBase:GoldPieces,108,False,1,0,0,0
+MelvorBase:OakBoomerang,Oak Boomerang,live,MelvorBase:GoldPieces,10,False,3,0,0,1
+MelvorBase:OakBow,Oak Bow,live,MelvorBase:GoldPieces,48,False,4,0,0,1
+MelvorBase:OakLog,Oak Log,live,MelvorBase:GoldPieces,6,False,6,0,0,0
+MelvorBase:OakTreeSeed,Oak Tree Seed,live,MelvorBase:GoldPieces,486,False,4,0,0,1
+MelvorBase:ObsidianLizardSpikeCollectable,Obsidian Lizard Spike (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Onion,Onion,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:OnionSeed,Onion Seed,live,MelvorBase:GoldPieces,2,False,3,0,0,2
+MelvorBase:OnyxBlacktailFeatherCollectable,Onyx Blacktail Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Orange,Orange,live,MelvorBase:GoldPieces,13,False,1,0,0,0
+MelvorBase:OrangeCake,Orange Cake,live,MelvorBase:GoldPieces,1164,False,1,0,0,0
+MelvorBase:OrangeTreeSeed,Orange Tree Seed,live,MelvorBase:GoldPieces,386,False,1,0,0,0
+MelvorBase:OxilymeHerb,Oxilyme Herb,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:OxilymeHerbSeed,Oxilyme Herb Seed,live,MelvorBase:GoldPieces,74,False,8,0,0,3
+MelvorBase:PaddedHeadwear,Padded Headwear,live,MelvorBase:GoldPieces,809,False,1,0,0,0
+MelvorBase:PalaceScimitar,Palace Scimitar,live,MelvorBase:GoldPieces,194921,False,1,0,0,0
+MelvorBase:PalaceWand,Palace Wand,live,MelvorBase:GoldPieces,184432,False,1,0,0,0
+MelvorBase:Peach,Peach,live,MelvorBase:GoldPieces,17,False,1,0,0,0
+MelvorBase:PeachTreeSeed,Peach Tree Seed,live,MelvorBase:GoldPieces,360,False,1,0,0,0
+MelvorBase:PearlClam,Pearl Clam,live,MelvorBase:GoldPieces,817,False,1,0,0,0
+MelvorBase:PenrilHerb,Penril Herb,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:PenrilHerbSeed,Penril Herb Seed,live,MelvorBase:GoldPieces,10,False,7,0,0,4
+MelvorBase:Perch,Perch,live,MelvorBase:GoldPieces,48,False,1,0,0,0
+MelvorBase:PestilenceRing,Pestilence Ring,live,MelvorBase:GoldPieces,2409,False,1,0,0,1
+MelvorBase:PetrifyingAmulet,Petrifying Amulet,live,MelvorBase:GoldPieces,5549,False,1,0,0,0
+MelvorBase:PhantasmCrossbow,Phantasm Crossbow,live,MelvorBase:GoldPieces,11749,False,1,0,0,0
+MelvorBase:PhantasmShield,Phantasm Shield,live,MelvorBase:GoldPieces,13227,False,1,0,0,0
+MelvorBase:PhantasmSword,Phantasm Sword,live,MelvorBase:GoldPieces,11439,False,1,0,0,0
+MelvorBase:PhantasmWand,Phantasm Wand,live,MelvorBase:GoldPieces,11121,False,1,0,0,0
+MelvorBase:PhantomAmulet,Phantom Amulet,live,MelvorBase:GoldPieces,1361,False,1,0,0,0
+MelvorBase:PhantomShield,Phantom Shield,live,MelvorBase:GoldPieces,1263,False,1,0,0,0
+MelvorBase:PhantomStaff,Phantom Staff,live,MelvorBase:GoldPieces,3738,False,1,0,0,0
+MelvorBase:PhantomVeil,Phantom Veil,live,MelvorBase:GoldPieces,127,False,1,0,0,0
+MelvorBase:PhantomWand,Phantom Wand,live,MelvorBase:GoldPieces,2766,False,1,0,0,0
+MelvorBase:Pike,Pike,live,MelvorBase:GoldPieces,99,False,1,0,0,0
+MelvorBase:PileofSilt,Pile of Silt,live,MelvorBase:GoldPieces,1,False,5,0,0,0
+MelvorBase:PlagueheartAmulet,Plagueheart Amulet,live,MelvorBase:GoldPieces,9668,False,1,0,0,1
+MelvorBase:PlaguewingHeart,Plaguewing Heart,live,MelvorBase:GoldPieces,164,False,1,0,0,0
+MelvorBase:PoisonFishPotionP1A,Poison Fish Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:PoisonPod,Poison Pod,live,MelvorBase:GoldPieces,16,False,1,0,0,0
+MelvorBase:PoisonousGland,Poisonous Gland,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:PoisonousSack,Poisonous Sack,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:PoisonousStem,Poisonous Stem,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:Potato,Potato,live,MelvorBase:GoldPieces,2,False,3,0,0,2
+MelvorBase:PotatoSeed,Potato Seed,live,MelvorBase:GoldPieces,1,False,4,0,0,3
+MelvorBase:PotionOfRebirth,Potion of Rebirth,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:PrayerPotionP1A,Prayer Potion P1-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:PrayerPotionP2A,Prayer Potion P2-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:PrayerPotionP2B,Prayer Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:PrimevalRaptorTrophyCollectable,Primeval Raptor Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:PrizedLogCollectable,Prized Log (c),live,MelvorBase:GoldPieces,388591,False,1,0,0,0
+MelvorBase:PrizedStoneCollectable,Prized Stone (c),live,MelvorBase:GoldPieces,432487,False,1,0,0,0
+MelvorBase:ProtectionCharm,Protection Charm,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:PsychicBlastCrossbow,Psychic Blast Crossbow,live,MelvorBase:GoldPieces,218551,False,1,0,0,0
+MelvorBase:Pumpkin,Pumpkin,live,MelvorBase:GoldPieces,57,False,2,0,0,1
+MelvorBase:PumpkinHead,Pumpkin Head,live,MelvorBase:GoldPieces,1970,False,1,0,0,1
+MelvorBase:PumpkinPie,Pumpkin Pie,live,MelvorBase:GoldPieces,513,False,2,0,0,0
+MelvorBase:PumpkinSeed,Pumpkin Seed,live,MelvorBase:GoldPieces,170,False,3,0,0,2
+MelvorBase:PureEssence,Pure Essence,live,MelvorBase:GoldPieces,11,False,4,27,0,2
+MelvorBase:RabbitFoot,Rabbit Foot,live,MelvorBase:GoldPieces,509,False,2,0,0,0
+MelvorBase:RabbitFootNecklace,Rabbit Foot Necklace,live,MelvorBase:GoldPieces,589,False,1,0,0,0
+MelvorBase:RabbitFur,Rabbit Fur,live,MelvorBase:GoldPieces,39,False,2,0,0,0
+MelvorBase:RabbitMeat,Rabbit Meat,live,MelvorBase:GoldPieces,128,False,2,0,0,0
+MelvorBase:RabbitOvenMitts,Rabbit Oven Mitts,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:RainbowCoral,Rainbow Coral,live,MelvorBase:GoldPieces,3960500,False,1,0,0,0
+MelvorBase:RainbowSlime,Rainbow Slime,live,MelvorBase:GoldPieces,483,False,1,0,0,1
+MelvorBase:RainbowSlimeCoat,Rainbow Slime Coat,live,MelvorBase:GoldPieces,6879,False,1,0,0,1
+MelvorBase:RainbowStaff,Rainbow Staff,live,MelvorBase:GoldPieces,1189,False,1,0,0,0
+MelvorBase:RanchersBelt,Rancher's Belt,live,MelvorBase:GoldPieces,15490,False,1,0,0,0
+MelvorBase:RanchersChestKey,Rancher's Chest Key,live,MelvorBase:GoldPieces,111593,False,1,0,0,1
+MelvorBase:RanchersChestKeyHalfA,Rancher's Chest Key Half (a),live,MelvorBase:GoldPieces,15037,False,1,0,0,0
+MelvorBase:RanchersChestKeyHalfB,Rancher's Chest Key Half (b),live,MelvorBase:GoldPieces,54388,False,1,0,0,0
+MelvorBase:RanchingPotionP1A,Ranching Potion P1-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:RanchingPotionP2A,Ranching Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:RanchingPotionP2B,Ranching Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:RangedAccuracyCharm,Ranged Accuracy Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:RangedEvasionCharm,Ranged Evasion Charm,live,MelvorBase:GoldPieces,1,False,3,0,0,2
+MelvorBase:RangedPotionP1A,Ranged Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:RangedPotionP2A,Ranged Potion P2-A,live,MelvorBase:GoldPieces,1,False,3,0,0,0
+MelvorBase:RangedPotionP2B,Ranged Potion P2-B,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:RappellingCheatSheet,Rappelling Cheat Sheet,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:Raptor2HCrossbow,Raptor 2H Crossbow,live,MelvorBase:GoldPieces,3161,False,1,0,0,0
+MelvorBase:RaptorBow,Raptor Bow,live,MelvorBase:GoldPieces,4405,False,1,0,0,0
+MelvorBase:RaptorCrossbow,Raptor Crossbow,live,MelvorBase:GoldPieces,1670,False,1,0,0,0
+MelvorBase:RaptorTalon,Raptor Talon,live,MelvorBase:GoldPieces,61,False,1,0,0,0
+MelvorBase:RawBeef,Raw Beef,live,MelvorBase:GoldPieces,1,False,8,0,0,5
+MelvorBase:RawChicken,Raw Chicken,live,MelvorBase:GoldPieces,2,False,5,0,0,3
+MelvorBase:RawCod,Raw Cod,live,MelvorBase:GoldPieces,87,False,4,0,0,0
+MelvorBase:RawGiantEel,Raw Giant Eel,live,MelvorBase:GoldPieces,1100,False,1,0,0,0
+MelvorBase:RawGlowfin,Raw Glowfin,live,MelvorBase:GoldPieces,28,False,4,0,0,1
+MelvorBase:RawGlowingJellyfish,Raw Glowing Jellyfish,live,MelvorBase:GoldPieces,314,False,4,0,0,1
+MelvorBase:RawGlowingSquid,Raw Glowing Squid,live,MelvorBase:GoldPieces,613,False,5,0,0,1
+MelvorBase:RawGriffinSteak,Raw Griffin Steak,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:RawHerring,Raw Herring,live,MelvorBase:GoldPieces,15,False,3,0,0,0
+MelvorBase:RawLionfish,Raw Lionfish,live,MelvorBase:GoldPieces,165,False,3,0,0,0
+MelvorBase:RawLobster,Raw Lobster,live,MelvorBase:GoldPieces,80,False,2,0,0,0
+MelvorBase:RawMackerel,Raw Mackerel,live,MelvorBase:GoldPieces,16,False,5,0,0,0
+MelvorBase:RawMantaRay,Raw Manta Ray,live,MelvorBase:GoldPieces,830,False,2,0,0,0
+MelvorBase:RawMeat,Raw Meat,live,MelvorBase:GoldPieces,1,False,8,0,0,4
+MelvorBase:RawMoonlightMinnow,Raw Moonlight Minnow,live,MelvorBase:GoldPieces,22,False,1,0,0,0
+MelvorBase:RawPerch,Raw Perch,live,MelvorBase:GoldPieces,26,False,3,0,0,0
+MelvorBase:RawPike,Raw Pike,live,MelvorBase:GoldPieces,65,False,2,0,0,0
+MelvorBase:RawSalmon,Raw Salmon,live,MelvorBase:GoldPieces,65,False,4,0,0,0
+MelvorBase:RawSardine,Raw Sardine,live,MelvorBase:GoldPieces,13,False,3,0,0,0
+MelvorBase:RawSeaBass,Raw Sea Bass,live,MelvorBase:GoldPieces,179,False,4,0,0,0
+MelvorBase:RawSeaBream,Raw Sea Bream,live,MelvorBase:GoldPieces,84,False,1,0,0,0
+MelvorBase:RawShark,Raw Shark,live,MelvorBase:GoldPieces,513,False,2,0,0,0
+MelvorBase:RawShrimp,Raw Shrimp,live,MelvorBase:GoldPieces,5,False,3,0,0,1
+MelvorBase:RawSoulfin,Raw Soulfin,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:RawStripedMullet,Raw Striped Mullet,live,MelvorBase:GoldPieces,151,False,1,0,0,0
+MelvorBase:RawTrout,Raw Trout,live,MelvorBase:GoldPieces,42,False,4,0,0,0
+MelvorBase:RawTuna,Raw Tuna,live,MelvorBase:GoldPieces,313,False,4,0,0,1
+MelvorBase:RawWhale,Raw Whale,live,MelvorBase:GoldPieces,4500,False,1,0,0,0
+MelvorBase:RedDragonhide,Red Dragonhide,live,MelvorBase:GoldPieces,58,False,2,0,0,0
+MelvorBase:RedDragonhideBody,Red Dragonhide Body,live,MelvorBase:GoldPieces,2520,False,1,0,0,0
+MelvorBase:RedDragonhideChaps,Red Dragonhide Chaps,live,MelvorBase:GoldPieces,1675,False,1,0,0,0
+MelvorBase:RedDragonhideCowl,Red Dragonhide Cowl,live,MelvorBase:GoldPieces,1055,False,1,0,0,0
+MelvorBase:RedDragonhideLeather,Red Dragonhide Leather,live,MelvorBase:GoldPieces,77,False,2,0,0,0
+MelvorBase:RedDragonscaleShield,Red Dragonscale Shield,live,MelvorBase:GoldPieces,11666,False,1,0,0,0
+MelvorBase:RedStarOpalCollectable,Red Star Opal (c),live,MelvorBase:GoldPieces,4025,False,1,0,0,1
+MelvorBase:RedwoodBoomerang,Redwood Boomerang,live,MelvorBase:GoldPieces,114,False,2,0,0,1
+MelvorBase:RedwoodBow,Redwood Bow,live,MelvorBase:GoldPieces,1063,False,3,0,0,0
+MelvorBase:RedwoodLog,Redwood Log,live,MelvorBase:GoldPieces,342,False,3,0,0,0
+MelvorBase:RedwoodTreeSeed,Redwood Tree Seed,live,MelvorBase:GoldPieces,21026,False,1,0,0,0
+MelvorBase:RefinedMeteoriteAirSceptre,Refined Meteorite Air Sceptre,live,MelvorBase:GoldPieces,4984,False,1,0,0,0
+MelvorBase:RefinedMeteoriteBar,Refined Meteorite Bar,live,MelvorBase:GoldPieces,6076,False,1,0,0,0
+MelvorBase:RefinedMeteoriteBoots,Refined Meteorite Boots,live,MelvorBase:GoldPieces,11606,False,1,0,0,0
+MelvorBase:RefinedMeteoriteBow,Refined Meteorite Bow,live,MelvorBase:GoldPieces,21090,False,1,0,0,0
+MelvorBase:RefinedMeteoriteEarthSceptre,Refined Meteorite Earth Sceptre,live,MelvorBase:GoldPieces,5277,False,1,0,0,0
+MelvorBase:RefinedMeteoriteFireSceptre,Refined Meteorite Fire Sceptre,live,MelvorBase:GoldPieces,5423,False,1,0,0,0
+MelvorBase:RefinedMeteoriteGloves,Refined Meteorite Gloves,live,MelvorBase:GoldPieces,10471,False,1,0,0,0
+MelvorBase:RefinedMeteoriteHelmet,Refined Meteorite Helmet,live,MelvorBase:GoldPieces,10762,False,1,0,0,0
+MelvorBase:RefinedMeteoriteJavelin,Refined Meteorite Javelin,live,MelvorBase:GoldPieces,43,False,1,0,0,0
+MelvorBase:RefinedMeteoriteJavelinHead,Refined Meteorite Javelin Head,live,MelvorBase:GoldPieces,397,False,1,0,0,0
+MelvorBase:RefinedMeteoriteMorningstar,Refined Meteorite Morning Star,live,MelvorBase:GoldPieces,5203,False,1,0,0,0
+MelvorBase:RefinedMeteoritePlatebody,Refined Meteorite Platebody,live,MelvorBase:GoldPieces,32402,False,1,0,0,0
+MelvorBase:RefinedMeteoritePlatelegs,Refined Meteorite Platelegs,live,MelvorBase:GoldPieces,24305,False,1,0,0,0
+MelvorBase:RefinedMeteoriteRod,Refined Meteorite Rod,live,MelvorBase:GoldPieces,1424,False,1,0,0,0
+MelvorBase:RefinedMeteoriteTwinBlades,Refined Meteorite Twin Blades,live,MelvorBase:GoldPieces,21465,False,1,0,0,0
+MelvorBase:RefinedMeteoriteWaterSceptre,Refined Meteorite Water Sceptre,live,MelvorBase:GoldPieces,5130,False,1,0,0,0
+MelvorBase:ReinforcedButterflyKit,Reinforced Butterfly Kit,live,MelvorBase:GoldPieces,66,False,2,0,0,0
+MelvorBase:ReinforcedLargeBirdNet,Reinforced Large Bird Net,live,MelvorBase:GoldPieces,172,False,2,0,0,0
+MelvorBase:ReinforcedNet,Reinforced Net,live,MelvorBase:GoldPieces,45,False,2,0,0,0
+MelvorBase:ReinforcedPitfallTrap,Reinforced Pitfall Trap,live,MelvorBase:GoldPieces,132,False,2,0,0,0
+MelvorBase:ReinforcedRope,Reinforced Rope,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ReinforcedSmallBirdCatcher,Reinforced Small Bird Catcher,live,MelvorBase:GoldPieces,50,False,3,0,0,0
+MelvorBase:ReinforcedSnare,Reinforced Snare,live,MelvorBase:GoldPieces,59,False,3,0,0,0
+MelvorBase:ReinforcedSpiritBox,Reinforced Spirit Box,live,MelvorBase:GoldPieces,180,False,2,0,0,0
+MelvorBase:ReinforcedString,Reinforced String,live,MelvorBase:GoldPieces,6,False,2,0,0,0
+MelvorBase:ReinforcedToragTrap,Reinforced Torag Trap,live,MelvorBase:GoldPieces,342,False,1,0,0,0
+MelvorBase:ReinforcedWoodcuttersAxe,Reinforced Woodcutter's Axe,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ReliefRationsMeat,Relief Rations (Meat),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ReliefRationsSeafood,Relief Rations (Seafood),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ReliefRationsVeggie,Relief Rations (Veggie),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ResiliencePotionP1A,Resilience Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:ResiliencePotionP2A,Resilience Potion P2-A,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:ResiliencePotionP2B,Resilience Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:Reslinger2HCrossbow,Reslinger 2H Crossbow,live,MelvorBase:GoldPieces,65873,False,1,0,0,0
+MelvorBase:ResonatingScarstone,Resonating Scarstone,live,MelvorBase:GoldPieces,54,False,1,0,0,0
+MelvorBase:RetrackerKit,Retracker Kit,live,MelvorBase:GoldPieces,48840,False,1,0,0,0
+MelvorBase:Rivergrass,Rivergrass,tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:RockBarrageGloves,Rock Barrage Gloves,live,MelvorBase:GoldPieces,3624,False,1,0,0,1
+MelvorBase:Rope,Rope,live,MelvorBase:GoldPieces,5,False,8,0,0,1
+MelvorBase:RosemaryFlower,Rosemary Flower,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:RosemarySeed,Rosemary Seed,live,MelvorBase:GoldPieces,16084,False,2,0,0,2
+MelvorBase:RoyalBeeRing,Royal Bee Ring,live,MelvorBase:GoldPieces,8500,False,1,0,0,1
+MelvorBase:RoyalHoney,Royal Honey,live,MelvorBase:GoldPieces,354,False,1,0,0,0
+MelvorBase:Ruby,Ruby,live,MelvorBase:GoldPieces,64,False,3,0,0,0
+MelvorBase:RubyBolts,Ruby Bolts,live,MelvorBase:GoldPieces,22,False,8,0,0,2
+MelvorBase:RubyGemscale,Ruby Gemscale,live,MelvorBase:GoldPieces,19049,False,1,0,0,0
+MelvorBase:Rune2HCrossbow,Rune 2H Crossbow,live,MelvorBase:GoldPieces,1437,False,1,0,0,0
+MelvorBase:Rune2HSword,Rune 2H Sword,live,MelvorBase:GoldPieces,667,False,2,0,0,0
+MelvorBase:Rune2HThrowHammer,Rune 2H Throw Hammer,live,MelvorBase:GoldPieces,56,False,2,0,0,1
+MelvorBase:RuneArrows,Rune Arrows,live,MelvorBase:GoldPieces,15,False,7,0,0,1
+MelvorBase:RuneArrowtips,Rune Arrowtips,live,MelvorBase:GoldPieces,10,False,2,0,0,0
+MelvorBase:RuneBoots,Rune Boots,live,MelvorBase:GoldPieces,365,False,7,0,0,1
+MelvorBase:RuneBootsCollectable,Rune Boots (c),live,MelvorBase:GoldPieces,12917,False,1,0,0,0
+MelvorBase:RuneBootsU,Rune Boots (u),live,MelvorBase:GoldPieces,12917,False,1,0,0,1
+MelvorBase:RuneCrossbow,Rune Crossbow,live,MelvorBase:GoldPieces,541,False,2,0,0,0
+MelvorBase:RuneCrossbowHead,Rune Crossbow Head,live,MelvorBase:GoldPieces,413,False,1,0,0,0
+MelvorBase:RuneDagger,Rune Dagger,live,MelvorBase:GoldPieces,233,False,5,0,0,1
+MelvorBase:RuneDefender,Rune Defender,live,MelvorBase:GoldPieces,233,False,2,0,0,0
+MelvorBase:RuneEssence,Rune Essence,live,MelvorBase:GoldPieces,1,False,4,27,0,1
+MelvorBase:RuneGloves,Rune Gloves,live,MelvorBase:GoldPieces,365,False,2,0,0,0
+MelvorBase:RuneHelmet,Rune Helmet,live,MelvorBase:GoldPieces,365,False,3,0,0,0
+MelvorBase:RuneHelmetCollectable,Rune Helmet (c),live,MelvorBase:GoldPieces,12917,False,1,0,0,0
+MelvorBase:RuneHelmetU,Rune Helmet (u),live,MelvorBase:GoldPieces,12917,False,1,0,0,1
+MelvorBase:RuneJavelin,Rune Javelin,live,MelvorBase:GoldPieces,29,False,4,0,0,1
+MelvorBase:RuneJavelinHeads,Rune Javelin Heads,live,MelvorBase:GoldPieces,14,False,1,0,0,0
+MelvorBase:RuneLantern,Rune Lantern,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:RuneLanternLit,Rune Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:RuneMallet,Rune Mallet,live,MelvorBase:GoldPieces,667,False,2,0,0,0
+MelvorBase:RunePlatebody,Rune Platebody,live,MelvorBase:GoldPieces,835,False,2,0,0,0
+MelvorBase:RunePlatebodyCollectable,Rune Platebody (c),live,MelvorBase:GoldPieces,12917,False,1,0,0,0
+MelvorBase:RunePlatebodyU,Rune Platebody (u),live,MelvorBase:GoldPieces,12917,False,1,0,0,1
+MelvorBase:RunePlatelegs,Rune Platelegs,live,MelvorBase:GoldPieces,667,False,2,0,0,0
+MelvorBase:RunePlatelegsCollectable,Rune Platelegs (c),live,MelvorBase:GoldPieces,12917,False,1,0,0,0
+MelvorBase:RunePlatelegsU,Rune Platelegs (u),live,MelvorBase:GoldPieces,12917,False,1,0,0,1
+MelvorBase:RuneScimitar,Rune Scimitar,live,MelvorBase:GoldPieces,365,False,4,0,0,1
+MelvorBase:RuneShield,Rune Shield,live,MelvorBase:GoldPieces,510,False,5,0,0,0
+MelvorBase:RuneSpear,Rune Spear,live,MelvorBase:GoldPieces,474,False,1,0,0,0
+MelvorBase:RuneSpearHead,Rune Spear Head,live,MelvorBase:GoldPieces,354,False,1,0,0,0
+MelvorBase:RuneSword,Rune Sword,live,MelvorBase:GoldPieces,365,False,2,0,0,0
+MelvorBase:RunecraftersTiara,Runecrafter's Tiara,live,MelvorBase:GoldPieces,21485,False,1,0,0,0
+MelvorBase:RunecraftingGlovesI,Runecrafting Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:RunecraftingGlovesII,Runecrafting Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:RunecraftingPotionP1A,Runecrafting Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:RunecraftingPotionP2A,Runecrafting Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:RunecraftingPotionP2B,Runecrafting Potion P2-B,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:RuniteBar,Runite Bar,live,MelvorBase:GoldPieces,137,False,4,1,0,0
+MelvorBase:RuniteOre,Runite Ore,live,MelvorBase:GoldPieces,30,False,10,0,0,2
+MelvorBase:RustyAncientDagger,Rusty Ancient Dagger,live,MelvorBase:GoldPieces,3267,False,1,0,0,0
+MelvorBase:SailCloth,Sail Cloth,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Salmon,Salmon,live,MelvorBase:GoldPieces,103,False,3,0,0,0
+MelvorBase:SalmonSoup,Salmon Soup,live,MelvorBase:GoldPieces,31,False,2,0,0,0
+MelvorBase:SalmonSushi,Salmon Sushi,live,MelvorBase:GoldPieces,60,False,2,0,0,0
+MelvorBase:SandBurialStaff,Sand Burial Staff,live,MelvorBase:GoldPieces,113172,False,1,0,0,1
+MelvorBase:SandCoveredBelt,Sand Covered Belt,live,MelvorBase:GoldPieces,32789,False,1,0,0,0
+MelvorBase:SandCrystal,Sand Crystal,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:SandDrakeScale,Sand Drake Scale,live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:SandGliderBoots,Sand Glider Boots,live,MelvorBase:GoldPieces,36953,False,1,0,0,0
+MelvorBase:SandNomadCape,Sand Nomad Cape,live,MelvorBase:GoldPieces,27698,False,1,0,0,0
+MelvorBase:SandTossGloves,Sand Toss Gloves,live,MelvorBase:GoldPieces,32324,False,1,0,0,0
+MelvorBase:SandTrapNet,Sand Trap Net,live,MelvorBase:GoldPieces,21013,False,1,0,0,0
+MelvorBase:SandWavesWand,Sand Waves Wand,live,MelvorBase:GoldPieces,40811,False,1,0,0,0
+MelvorBase:SandWurmHide,Sand Wurm Hide,live,MelvorBase:GoldPieces,587,False,1,0,0,0
+MelvorBase:SandWurmLeather,Sand Wurm Leather,live,MelvorBase:GoldPieces,892,False,1,0,0,0
+MelvorBase:SandsofTime,Sands of Time,live,MelvorBase:GoldPieces,115436,False,1,0,0,1
+MelvorBase:Sandstone,Sandstone,live,MelvorBase:GoldPieces,25,False,5,0,0,2
+MelvorBase:SandstormRing,Sandstorm Ring,live,MelvorBase:GoldPieces,47291,False,1,0,0,0
+MelvorBase:SanguineVortexStaff,Sanguine Vortex Staff,live,MelvorBase:GoldPieces,319612,False,1,0,0,0
+MelvorBase:SanguisCrystal,Sanguis Crystal,live,MelvorBase:GoldPieces,319612,False,1,0,0,1
+MelvorBase:Sapphire,Sapphire,live,MelvorBase:GoldPieces,54,False,4,0,0,0
+MelvorBase:SapphireBluetailFeatherCollectable,Sapphire Bluetail Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SapphireBolts,Sapphire Bolts,live,MelvorBase:GoldPieces,20,False,5,0,0,1
+MelvorBase:SapphireGemscale,Sapphire Gemscale,live,MelvorBase:GoldPieces,19361,False,1,0,0,0
+MelvorBase:Sardine,Sardine,live,MelvorBase:GoldPieces,22,False,1,0,0,0
+MelvorBase:ScabjawBeastAmulet,Scabjaw Beast Amulet,live,MelvorBase:GoldPieces,2275,False,3,0,0,0
+MelvorBase:ScabjawBeastDagger,Scabjaw Beast Dagger,live,MelvorBase:GoldPieces,3098,False,1,0,0,0
+MelvorBase:ScabjawBeastGauntlets,Scabjaw Beast Gauntlets,live,MelvorBase:GoldPieces,2430,False,1,0,0,0
+MelvorBase:ScabjawBeastHorn,Scabjaw Beast Horn,live,MelvorBase:GoldPieces,173,False,3,0,0,0
+MelvorBase:ScabjawBeastMallet,Scabjaw Beast Mallet,live,MelvorBase:GoldPieces,5394,False,1,0,0,0
+MelvorBase:ScampToadskin,Scamp Toadskin,live,MelvorBase:GoldPieces,72,False,1,0,0,0
+MelvorBase:ScarabCharm,Scarab Charm,live,MelvorBase:GoldPieces,9401,False,1,0,0,0
+MelvorBase:ScentOfBloodRing,Scent of Blood Ring,live,MelvorBase:GoldPieces,18332,False,1,0,0,0
+MelvorBase:ScorchedGeode,Scorched Geode,live,MelvorBase:GoldPieces,14,False,1,0,0,0
+MelvorBase:ScorchedPowder,Scorched Powder,live,MelvorBase:GoldPieces,4,False,5,0,0,0
+MelvorBase:ScorpionStingMallet,Scorpion Sting Mallet,live,MelvorBase:GoldPieces,17218,False,1,0,0,0
+MelvorBase:ScorpionTail,Scorpion Tail,live,MelvorBase:GoldPieces,5194,False,1,0,0,0
+MelvorBase:SeaBass,Sea Bass,live,MelvorBase:GoldPieces,222,False,1,0,0,0
+MelvorBase:SeaBream,Sea Bream,live,MelvorBase:GoldPieces,126,False,1,0,0,0
+MelvorBase:SeaBreamSoup,Sea Bream Soup,live,MelvorBase:GoldPieces,40,False,1,0,0,0
+MelvorBase:SeaDrakeHelmet,Sea Drake Helmet,live,MelvorBase:GoldPieces,21178,False,1,0,0,0
+MelvorBase:SeaGriffinArrow,Sea Griffin Arrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SeaGriffinFeather,Sea Griffin Feather,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SeashellNecklace,Seashell Necklace,live,MelvorBase:GoldPieces,8750,False,1,0,0,0
+MelvorBase:Seaweed,Seaweed,live,MelvorBase:GoldPieces,2,False,1,0,0,1
+MelvorBase:SeaweedClump,Seaweed Clump,live,MelvorBase:GoldPieces,200,False,3,0,0,0
+MelvorBase:SecondaryRunePackI,Secondary Rune Pack I,live,MelvorBase:GoldPieces,171,False,1,0,0,0
+MelvorBase:SecondaryRunePackII,Secondary Rune Pack II,live,MelvorBase:GoldPieces,520,False,1,0,0,0
+MelvorBase:SeedBait,Seed Bait,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SeersIncense,Seer's Incense,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SentinelCharm,Sentinel Charm,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:ShadowFoxFur,Shadow Fox Fur,live,MelvorBase:GoldPieces,349,False,1,0,0,0
+MelvorBase:ShadowTailPants,Shadow Tail Pants,live,MelvorBase:GoldPieces,4783,False,1,0,0,0
+MelvorBase:ShadowflameTinderbox,Shadowflame Tinderbox,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:Shark,Shark,live,MelvorBase:GoldPieces,595,False,1,0,0,0
+MelvorBase:SharkSoup,Shark Soup,live,MelvorBase:GoldPieces,221,False,1,0,0,0
+MelvorBase:SharkToothNecklace,Shark Tooth Necklace,live,MelvorBase:GoldPieces,12500,False,1,0,0,0
+MelvorBase:SharpFletchingSpike,Sharp Fletching Spike,live,MelvorBase:GoldPieces,14101,False,1,0,0,1
+MelvorBase:ShiftingSandsAmulet,Shifting Sands Amulet,live,MelvorBase:GoldPieces,31126,False,1,0,0,1
+MelvorBase:ShiftsandChest,Shiftsand Chest,live,MelvorBase:GoldPieces,4200,False,1,0,0,0
+MelvorBase:ShimmeringScaleRing,Shimmering Scale Ring,live,MelvorBase:GoldPieces,1450250,False,1,0,0,0
+MelvorBase:ShockingNovaDefender,Shocking Nova Defender,live,MelvorBase:GoldPieces,6038,False,1,0,0,0
+MelvorBase:ShrapnelRepellentGloves,Shrapnel Repellent Gloves,live,MelvorBase:GoldPieces,2500,False,1,0,0,0
+MelvorBase:Shrimp,Shrimp,live,MelvorBase:GoldPieces,8,False,3,0,0,2
+MelvorBase:Silk,Silk,live,MelvorBase:GoldPieces,2,False,3,0,0,0
+MelvorBase:SilkbackFibre,Silkback Fibre,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SiltJavelin,Silt Javelin,live,MelvorBase:GoldPieces,18,False,1,0,0,0
+MelvorBase:SiltMassRobe,Silt Mass Robe,live,MelvorBase:GoldPieces,19813,False,1,0,0,0
+MelvorBase:SiltShellShield,Silt Shell Shield,live,MelvorBase:GoldPieces,13413,False,1,0,0,0
+MelvorBase:SiltWebbing,Silt Webbing,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SiltspinnerCoif,Siltspinner Coif,live,MelvorBase:GoldPieces,11301,False,1,0,0,0
+MelvorBase:SilverBar,Silver Bar,live,MelvorBase:GoldPieces,24,False,8,1,0,1
+MelvorBase:SilverBlackOpalAmulet,Silver Black Opal Amulet,live,MelvorBase:GoldPieces,858,False,1,0,0,0
+MelvorBase:SilverBlackOpalRing,Silver Black Opal Ring,live,MelvorBase:GoldPieces,796,False,1,0,0,0
+MelvorBase:SilverDiamondAmulet,Silver Diamond Amulet,live,MelvorBase:GoldPieces,905,False,3,0,0,0
+MelvorBase:SilverDiamondRing,Silver Diamond Ring,live,MelvorBase:GoldPieces,785,False,4,0,0,0
+MelvorBase:SilverEmeraldAmulet,Silver Emerald Amulet,live,MelvorBase:GoldPieces,345,False,2,0,0,0
+MelvorBase:SilverEmeraldRing,Silver Emerald Ring,live,MelvorBase:GoldPieces,257,False,4,0,0,0
+MelvorBase:SilverJadestoneAmulet,Silver Jadestone Amulet,live,MelvorBase:GoldPieces,940,False,1,0,0,0
+MelvorBase:SilverJadestoneRing,Silver Jadestone Ring,live,MelvorBase:GoldPieces,821,False,1,0,0,0
+MelvorBase:SilverKeyDeepMine,Silver Key (Deep Mine),live,MelvorBase:GoldPieces,2954,False,1,0,0,0
+MelvorBase:SilverKeyForbiddenLibrary,Silver Key (Forbidden Library),live,MelvorBase:GoldPieces,588,False,1,0,0,0
+MelvorBase:SilverKeyPalaceVault,Silver Key (Palace Vault),live,MelvorBase:GoldPieces,16080,False,1,0,0,0
+MelvorBase:SilverKeyStolenGoods,Silver Key (Stolen Goods),live,MelvorBase:GoldPieces,2122,False,1,0,0,0
+MelvorBase:SilverOre,Silver Ore,live,MelvorBase:GoldPieces,10,False,3,0,0,0
+MelvorBase:SilverRubyAmulet,Silver Ruby Amulet,live,MelvorBase:GoldPieces,272,False,4,0,0,0
+MelvorBase:SilverRubyRing,Silver Ruby Ring,live,MelvorBase:GoldPieces,221,False,3,0,0,0
+MelvorBase:SilverSapphireAmulet,Silver Sapphire Amulet,live,MelvorBase:GoldPieces,252,False,1,0,0,0
+MelvorBase:SilverSapphireRing,Silver Sapphire Ring,live,MelvorBase:GoldPieces,192,False,3,0,0,0
+MelvorBase:SilverTopazAmulet,Silver Topaz Amulet,live,MelvorBase:GoldPieces,226,False,3,0,0,0
+MelvorBase:SilverTopazRing,Silver Topaz Ring,live,MelvorBase:GoldPieces,178,False,4,0,0,1
+MelvorBase:SilverscaleCollectable,Silverscale (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SimpleGiftOfCeedyr,Simple Gift Of Ceedyr,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SkullButterflyinaJar,Skull Butterfly in a Jar,live,MelvorBase:GoldPieces,604,False,1,0,0,0
+MelvorBase:SkullsStaff,Skulls Staff,live,MelvorBase:GoldPieces,2519,False,1,0,0,0
+MelvorBase:SkullsWand,Skulls Wand,live,MelvorBase:GoldPieces,2230,False,1,0,0,0
+MelvorBase:SlayerChallengeContract,Slayer Challenge Contract,live,MelvorBase:GoldPieces,0,False,1,0,0,0
+MelvorBase:SlayerPotionP1A,Slayer Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SlayerPotionP2A,Slayer Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SlayerPotionP2B,Slayer Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SleepStone,Sleepstone,live,MelvorBase:GoldPieces,5,False,3,0,0,1
+MelvorBase:Slime,Slime,live,MelvorBase:GoldPieces,1,False,5,0,0,5
+MelvorBase:SlowPotionP1A,Slow Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SlowPotionP2A,Slow Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SlowPotionP2B,Slow Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SmallBlackDragonscale,Small Black Dragonscale,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:SmallBlueDragonscale,Small Blue Dragonscale,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:SmallDragonBone,Small Dragon Bone,live,MelvorBase:GoldPieces,105,False,6,0,0,1
+MelvorBase:SmallGreenDragonscale,Small Green Dragonscale,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:SmallRedDragonscale,Small Red Dragonscale,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:SmallSurveyFindings,Small Survey Findings,live,MelvorBase:GoldPieces,1,False,15,0,0,1
+MelvorBase:SmithingGlovesI,Smithing Gloves I,live,MelvorBase:GoldPieces,344,False,1,0,0,0
+MelvorBase:SmithingGlovesII,Smithing Gloves II,live,MelvorBase:GoldPieces,18584,False,1,0,0,0
+MelvorBase:SmithingPotionP1A,Smithing Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SmithingPotionP2A,Smithing Potion P2-A,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:SmithingPotionP2B,Smithing Potion P2-B,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SmokeRune,Smoke Rune,tier1_stripped,MelvorBase:GoldPieces,27,True,0,0,0,0
+MelvorBase:SmokeWizardBoots,Smoke Wizard Boots,live,MelvorBase:GoldPieces,311,False,2,0,0,0
+MelvorBase:SmokeWizardBootsU,Smoke Wizard Boots (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:SmokeWizardBottoms,Smoke Wizard Bottoms,live,MelvorBase:GoldPieces,393,False,1,0,0,0
+MelvorBase:SmokeWizardBottomsU,Smoke Wizard Bottoms (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:SmokeWizardHat,Smoke Wizard Hat,live,MelvorBase:GoldPieces,289,False,2,0,0,0
+MelvorBase:SmokeWizardHatU,Smoke Wizard Hat (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:SmokeWizardRobes,Smoke Wizard Robe,live,MelvorBase:GoldPieces,324,False,2,0,0,0
+MelvorBase:SmokeWizardRobesU,Smoke Wizard Robes (u),live,MelvorBase:GoldPieces,6136,False,1,0,0,1
+MelvorBase:SnakeFang,Snake Fang,live,MelvorBase:GoldPieces,60,False,1,0,0,0
+MelvorBase:SnakeFangRing,Snake Fang Ring,live,MelvorBase:GoldPieces,276,False,1,0,0,0
+MelvorBase:SnakeskinCape,Snakeskin Cape,live,MelvorBase:GoldPieces,389,False,1,0,0,0
+MelvorBase:SnakeskinCoinbag,Snakeskin Coinbag,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:SnakeskinFarmGloves,Snakeskin Farm Gloves,live,MelvorBase:GoldPieces,507,False,1,0,0,0
+MelvorBase:SnakeskinMageShield,Snakeskin Mage Shield,live,MelvorBase:GoldPieces,271,False,1,0,0,0
+MelvorBase:SnakeskinTrappingSatchel,Snakeskin Trapping Satchel,live,MelvorBase:GoldPieces,187,False,1,0,0,0
+MelvorBase:SnapeGrass,Snape Grass,live,MelvorBase:GoldPieces,11,False,1,0,0,0
+MelvorBase:SnapeGrassSeed,Snape Grass Seed,live,MelvorBase:GoldPieces,36,False,3,0,0,2
+MelvorBase:Soot,Soot,live,MelvorBase:GoldPieces,3,False,4,0,0,0
+MelvorBase:SoulRune,Soul Rune,live,MelvorBase:GoldPieces,10,False,6,0,0,2
+MelvorBase:Soulroot,Soulroot,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SoupBase,Soup Base,live,MelvorBase:GoldPieces,35,False,2,0,0,0
+MelvorBase:SourweedHerb,Sourweed Herb,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:SourweedHerbSeed,Sourweed Herb Seed,live,MelvorBase:GoldPieces,11,False,7,0,0,4
+MelvorBase:SparklingBait,Sparkling Bait,live,MelvorBase:GoldPieces,23,False,1,0,0,0
+MelvorBase:SpectreAmulet,Spectre Amulet,live,MelvorBase:GoldPieces,3077,False,2,0,0,0
+MelvorBase:SpectreArrow,Spectre Arrows,live,MelvorBase:GoldPieces,26,False,4,0,0,1
+MelvorBase:SpectreBolts,Spectre Bolts,live,MelvorBase:GoldPieces,82,False,2,0,0,1
+MelvorBase:SpectreEctoplasm,Spectre Ectoplasm,live,MelvorBase:GoldPieces,335,False,1,0,0,0
+MelvorBase:SpectreMitts,Spectre Mitts,live,MelvorBase:GoldPieces,2495,False,1,0,0,0
+MelvorBase:SpectreStaff,Spectre Staff,live,MelvorBase:GoldPieces,6479,False,1,0,0,0
+MelvorBase:SpectreWand,Spectre Wand,live,MelvorBase:GoldPieces,4796,False,1,0,0,0
+MelvorBase:SpiderSilk,Spider Silk,live,MelvorBase:GoldPieces,44,False,9,0,0,1
+MelvorBase:SpiderSilkBoots,Spider Silk Boots,live,MelvorBase:GoldPieces,3433,False,1,0,0,0
+MelvorBase:SpiderSilkTrappingSatchel,Spider Silk Trapping Satchel,live,MelvorBase:GoldPieces,271,False,1,0,0,0
+MelvorBase:SpiderSilkVambraces,Spider Silk Vambraces,live,MelvorBase:GoldPieces,4250,False,1,0,0,0
+MelvorBase:SpikemossLeaf,Spikemoss Leaf,live,MelvorBase:GoldPieces,5,False,3,0,0,1
+MelvorBase:SpiritStagHelmet,Spirit Stag Helmet,live,MelvorBase:GoldPieces,3776,False,1,0,0,0
+MelvorBase:SpiritStrand,Spirit Strand,live,MelvorBase:GoldPieces,183,False,1,0,0,0
+MelvorBase:SpiritStrandCollectable,Spirit Strand (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SporlyleHerb,Sporlyle Herb,live,MelvorBase:GoldPieces,12,False,1,0,0,0
+MelvorBase:SporlyleHerbSeed,Sporlyle Herb Seed,live,MelvorBase:GoldPieces,113,False,7,0,0,3
+MelvorBase:StaggeringLashGreatsword,Staggering Lash Greatsword,live,MelvorBase:GoldPieces,5915,False,1,0,0,0
+MelvorBase:StarblightCrossbow,Starblight Crossbow,live,MelvorBase:GoldPieces,73526,False,1,0,0,0
+MelvorBase:StarblightPowderSack,Starblight Powder Sack,live,MelvorBase:GoldPieces,17,False,4,0,0,1
+MelvorBase:StarblightSword,Starblight Sword,live,MelvorBase:GoldPieces,73526,False,1,0,0,0
+MelvorBase:StarblightWand,Starblight Wand,live,MelvorBase:GoldPieces,73526,False,1,0,0,0
+MelvorBase:StarblightedGauntlets,Starblighted Gauntlets,live,MelvorBase:GoldPieces,25442,False,1,0,0,1
+MelvorBase:StarblightedMitts,Starblighted Mitts,live,MelvorBase:GoldPieces,25442,False,1,0,0,1
+MelvorBase:StarblightedRing,Starblighted Ring,live,MelvorBase:GoldPieces,38164,False,1,0,0,1
+MelvorBase:StarblightedVambraces,Starblighted Vambraces,live,MelvorBase:GoldPieces,25442,False,1,0,0,1
+MelvorBase:Stardust,Stardust,live,MelvorBase:GoldPieces,17,False,6,0,0,1
+MelvorBase:StarfallSightingsLog,Starfall Sightings Log,live,MelvorBase:GoldPieces,0,False,30,0,0,0
+MelvorBase:StarhornAntlerCollectable,Starhorn Antler (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:StarslashKatana,Starslash Katana,live,MelvorBase:GoldPieces,80000,False,1,0,0,1
+MelvorBase:SteadfastNet,Steadfast Net,live,MelvorBase:GoldPieces,1114,False,1,0,0,0
+MelvorBase:SteamRune,Steam Rune,tier1_stripped,MelvorBase:GoldPieces,26,True,0,0,0,0
+MelvorBase:SteamShooterCrossbow,Steam Shooter Crossbow,live,MelvorBase:GoldPieces,7343,False,1,0,0,0
+MelvorBase:SteamWizardBoots,Steam Wizard Boots,live,MelvorBase:GoldPieces,167,False,1,0,0,0
+MelvorBase:SteamWizardBootsU,Steam Wizard Boots (u),live,MelvorBase:GoldPieces,1544,False,1,0,0,1
+MelvorBase:SteamWizardBottoms,Steam Wizard Bottoms,live,MelvorBase:GoldPieces,222,False,1,0,0,0
+MelvorBase:SteamWizardBottomsU,Steam Wizard Bottoms (u),live,MelvorBase:GoldPieces,1544,False,1,0,0,1
+MelvorBase:SteamWizardHat,Steam Wizard Hat,live,MelvorBase:GoldPieces,175,False,1,0,0,0
+MelvorBase:SteamWizardHatU,Steam Wizard Hat (u),live,MelvorBase:GoldPieces,1544,False,1,0,0,1
+MelvorBase:SteamWizardRobes,Steam Wizard Robe,live,MelvorBase:GoldPieces,301,False,1,0,0,0
+MelvorBase:SteamWizardRobesU,Steam Wizard Robes (u),live,MelvorBase:GoldPieces,1544,False,1,0,0,1
+MelvorBase:Steel2HCrossbow,Steel 2H Crossbow,live,MelvorBase:GoldPieces,577,False,1,0,0,0
+MelvorBase:Steel2HSword,Steel 2H Sword,live,MelvorBase:GoldPieces,265,False,2,0,0,0
+MelvorBase:SteelArrows,Steel Arrows,live,MelvorBase:GoldPieces,7,False,9,0,0,1
+MelvorBase:SteelArrowtips,Steel Arrowtips,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SteelBar,Steel Bar,live,MelvorBase:GoldPieces,29,False,3,0,0,0
+MelvorBase:SteelBoots,Steel Boots,live,MelvorBase:GoldPieces,131,False,2,0,0,0
+MelvorBase:SteelCrossbow,Steel Crossbow,live,MelvorBase:GoldPieces,231,False,3,0,0,1
+MelvorBase:SteelCrossbowHead,Steel Crossbow Head,live,MelvorBase:GoldPieces,104,False,1,0,0,0
+MelvorBase:SteelDagger,Steel Dagger,live,MelvorBase:GoldPieces,73,False,4,0,0,0
+MelvorBase:SteelDefender,Steel Defender,live,MelvorBase:GoldPieces,73,False,1,0,0,0
+MelvorBase:SteelGloves,Steel Gloves,live,MelvorBase:GoldPieces,131,False,1,0,0,0
+MelvorBase:SteelHelmet,Steel Helmet,live,MelvorBase:GoldPieces,131,False,3,0,0,0
+MelvorBase:SteelJavelin,Steel Javelin,live,MelvorBase:GoldPieces,12,False,3,0,0,0
+MelvorBase:SteelJavelinHeads,Steel Javelin Heads,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SteelLantern,Steel Lantern,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SteelLanternLit,Steel Lantern (Lit),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SteelMallet,Steel Mallet,live,MelvorBase:GoldPieces,265,False,1,0,0,0
+MelvorBase:SteelPlatebody,Steel Platebody,live,MelvorBase:GoldPieces,325,False,1,0,0,0
+MelvorBase:SteelPlatelegs,Steel Platelegs,live,MelvorBase:GoldPieces,265,False,1,0,0,0
+MelvorBase:SteelRockAnchor,Steel Rock Anchor,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SteelScimitar,Steel Scimitar,live,MelvorBase:GoldPieces,131,False,1,0,0,0
+MelvorBase:SteelShield,Steel Shield,live,MelvorBase:GoldPieces,195,False,2,0,0,0
+MelvorBase:SteelSpear,Steel Spear,live,MelvorBase:GoldPieces,206,False,1,0,0,0
+MelvorBase:SteelSpearHead,Steel Spear Head,live,MelvorBase:GoldPieces,89,False,1,0,0,0
+MelvorBase:SteelSword,Steel Sword,live,MelvorBase:GoldPieces,131,False,1,0,0,0
+MelvorBase:SteppeAlphaTrophyCollectable,Steppe Alpha Trophy (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Stick,Stick,live,MelvorBase:GoldPieces,1,False,10,0,0,2
+MelvorBase:Stinger,Stinger,live,MelvorBase:GoldPieces,41,False,5,0,0,0
+MelvorBase:StingerArrow,Stinger Arrow,live,MelvorBase:GoldPieces,5,False,2,0,0,0
+MelvorBase:Stone,Stone,live,MelvorBase:GoldPieces,2,False,13,25,0,6
+MelvorBase:StoneArrows,Stone Arrows,live,MelvorBase:GoldPieces,3,False,3,0,0,2
+MelvorBase:StoneArrowtips,Stone Arrowtips,live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:StoneBoots,Stone Boots,live,MelvorBase:GoldPieces,19,False,1,0,0,0
+MelvorBase:StoneGloves,Stone Gloves,live,MelvorBase:GoldPieces,19,False,1,0,0,0
+MelvorBase:StoneHelmet,Stone Helmet,live,MelvorBase:GoldPieces,19,False,2,0,0,1
+MelvorBase:StoneMallet,Stone Mallet,live,MelvorBase:GoldPieces,27,False,1,0,0,0
+MelvorBase:StonePlatebody,Stone Platebody,live,MelvorBase:GoldPieces,41,False,1,0,0,0
+MelvorBase:StonePlatelegs,Stone Platelegs,live,MelvorBase:GoldPieces,29,False,1,0,0,0
+MelvorBase:StoneSword,Stone Sword,live,MelvorBase:GoldPieces,11,False,2,0,0,2
+MelvorBase:StonehopperGloves,Stonehopper Gloves,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:StonersPickaxe,Stoner's Pickaxe,live,MelvorBase:GoldPieces,51680,False,1,0,0,0
+MelvorBase:StonersPickaxeDamaged,Stoner's Pickaxe (Damaged),live,MelvorBase:GoldPieces,1,False,1,0,0,1
+MelvorBase:StormDragonhide,Storm Dragonhide,live,MelvorBase:GoldPieces,25,False,1,0,0,0
+MelvorBase:StormDragonhideBody,Storm Dragonhide Body,live,MelvorBase:GoldPieces,8022,False,1,0,0,0
+MelvorBase:StormDragonhideChaps,Storm Dragonhide Chaps,live,MelvorBase:GoldPieces,6110,False,1,0,0,0
+MelvorBase:StormDragonhideCowl,Storm Dragonhide Cowl,live,MelvorBase:GoldPieces,4294,False,1,0,0,0
+MelvorBase:StormDragonhideLeather,Storm Dragonhide Leather,live,MelvorBase:GoldPieces,261,False,1,0,0,0
+MelvorBase:StormDragonhideVambraces,Storm Dragonhide Vambraces,live,MelvorBase:GoldPieces,113730,False,1,0,0,0
+MelvorBase:StormElementalCore,Storm Elemental Core,live,MelvorBase:GoldPieces,68,False,1,0,0,0
+MelvorBase:StormElementalStaff,Storm Elemental Staff,live,MelvorBase:GoldPieces,8209,False,1,0,0,0
+MelvorBase:StormEssence,Storm Essence,live,MelvorBase:GoldPieces,21,False,5,0,0,0
+MelvorBase:StormFang,Storm Fang,live,MelvorBase:GoldPieces,434,False,1,0,0,0
+MelvorBase:StormFang2HSword,Storm Fang 2H Sword,live,MelvorBase:GoldPieces,8397,False,1,0,0,0
+MelvorBase:StormInABottle,Storm in a Bottle,live,MelvorBase:GoldPieces,98853,False,1,0,0,0
+MelvorBase:StormLynx2HCrossbow,Storm Lynx 2H Crossbow,live,MelvorBase:GoldPieces,7142,False,1,0,0,0
+MelvorBase:StormLynxHide,Storm Lynx Hide,live,MelvorBase:GoldPieces,57,False,1,0,0,0
+MelvorBase:StormLynxLeather,Storm Lynx Leather,live,MelvorBase:GoldPieces,518,False,1,0,0,0
+MelvorBase:StrawHat,Straw Hat,live,MelvorBase:GoldPieces,1612,False,1,0,0,0
+MelvorBase:Strawberry,Strawberry,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:StrawberryCake,Strawberry Cake,live,MelvorBase:GoldPieces,338,False,3,0,0,0
+MelvorBase:StrawberrySeed,Strawberry Seed,live,MelvorBase:GoldPieces,11,False,2,0,0,1
+MelvorBase:String,String,live,MelvorBase:GoldPieces,1,False,4,0,0,0
+MelvorBase:StripedBeastCamoBody,Striped Beast Camo Body,live,MelvorBase:GoldPieces,5770,False,1,0,0,0
+MelvorBase:StripedBeastCamoHat,Striped Beast Camo Hat,live,MelvorBase:GoldPieces,1412,False,1,0,0,0
+MelvorBase:StripedBeastCamoLegs,Striped Beast Camo Legs,live,MelvorBase:GoldPieces,2941,False,1,0,0,0
+MelvorBase:StripedCape,Striped Cape,live,MelvorBase:GoldPieces,1192,False,1,0,0,0
+MelvorBase:StripedFurBoots,Striped Fur Boots,live,MelvorBase:GoldPieces,955,False,1,0,0,0
+MelvorBase:StripedHyenaHide,Striped Hyena Hide,live,MelvorBase:GoldPieces,102,False,2,0,0,0
+MelvorBase:StripedHyenaLeather,Striped Hyena Leather,live,MelvorBase:GoldPieces,103,False,2,0,0,0
+MelvorBase:StripedMullet,Striped Mullet,live,MelvorBase:GoldPieces,159,False,2,0,0,0
+MelvorBase:StuddedElkLeatherBody,Studded Elk Leather Body,live,MelvorBase:GoldPieces,1516,False,1,0,0,0
+MelvorBase:StuddedElkLeatherBodyU,Studded Elk Leather Body (u),live,MelvorBase:GoldPieces,58358,False,1,0,0,1
+MelvorBase:StuddedElkLeatherBoots,Studded Elk Leather Boots,live,MelvorBase:GoldPieces,663,False,1,0,0,0
+MelvorBase:StuddedElkLeatherBootsU,Studded Elk Leather Boots (u),live,MelvorBase:GoldPieces,58358,False,1,0,0,1
+MelvorBase:StuddedElkLeatherChaps,Studded Elk Leather Chaps,live,MelvorBase:GoldPieces,1232,False,1,0,0,0
+MelvorBase:StuddedElkLeatherChapsU,Studded Elk Leather Chaps (u),live,MelvorBase:GoldPieces,58358,False,1,0,0,1
+MelvorBase:StuddedElkLeatherCowl,Studded Elk Leather Cowl,live,MelvorBase:GoldPieces,948,False,1,0,0,0
+MelvorBase:StuddedElkLeatherCowlU,Studded Elk Leather Cowl (u),live,MelvorBase:GoldPieces,58358,False,1,0,0,1
+MelvorBase:StuddedElkLeatherShield,Studded Elk Leather Shield,live,MelvorBase:GoldPieces,948,False,1,0,0,0
+MelvorBase:StuddedElkLeatherVambraces,Studded Elk Leather Vambraces,live,MelvorBase:GoldPieces,663,False,3,0,0,0
+MelvorBase:StuddedLeatherBody,Studded Leather Body,live,MelvorBase:GoldPieces,180,False,1,0,0,0
+MelvorBase:StuddedLeatherBoots,Studded Leather Boots,live,MelvorBase:GoldPieces,69,False,1,0,0,0
+MelvorBase:StuddedLeatherChaps,Studded Leather Chaps,live,MelvorBase:GoldPieces,143,False,1,0,0,0
+MelvorBase:StuddedLeatherCowl,Studded Leather Cowl,live,MelvorBase:GoldPieces,106,False,2,0,0,0
+MelvorBase:StuddedLeatherShield,Studded Leather Shield,live,MelvorBase:GoldPieces,106,False,2,0,0,0
+MelvorBase:StuddedLeatherVambraces,Studded Leather Vambraces,live,MelvorBase:GoldPieces,69,False,2,0,0,0
+MelvorBase:Sugar,Sugar,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:Sugarcane,Sugarcane,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SugarcaneStalk,Sugarcane Stalk,live,MelvorBase:GoldPieces,15,False,2,0,0,1
+MelvorBase:Sulfur,Sulfur,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SulfurProtectionGloves,Sulfur Protection Gloves,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Sunflower,Sunflower,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SunflowerSeed,Sunflower Seed,live,MelvorBase:GoldPieces,1609,False,4,0,0,3
+MelvorBase:SuperAgilityPotionP1A,Super Agility Potion P1-A,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:SuperAgilityPotionP2A,Super Agility Potion P2-A,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:SuperAgilityPotionP2B,Super Agility Potion P2-B,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:SuperAstrologyPotionP1A,Super Astrology Potion P1-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperAstrologyPotionP2A,Super Astrology Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperAstrologyPotionP2B,Super Astrology Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperBeastcraftingPotionP1A,Super Beastcrafting Potion P1-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SuperBeastcraftingPotionP2A,Super Beastcrafting Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperBeastcraftingPotionP2B,Super Beastcrafting Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperCompost,Super Compost,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SuperCookingPotionP1A,Super Cooking Potion P1-A,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:SuperCookingPotionP2A,Super Cooking Potion P2-A,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:SuperCookingPotionP2B,Super Cooking Potion P2-B,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:SuperCraftingPotionP1A,Super Crafting Potion P1-A,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:SuperCraftingPotionP2A,Super Crafting Potion P2-A,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:SuperCraftingPotionP2B,Super Crafting Potion P2-B,live,MelvorBase:GoldPieces,7,False,1,0,0,0
+MelvorBase:SuperFarmingPotionP1A,Super Farming Potion P1-A,live,MelvorBase:GoldPieces,89,False,1,0,0,0
+MelvorBase:SuperFarmingPotionP2A,Super Farming Potion P2-A,live,MelvorBase:GoldPieces,454,False,1,0,0,0
+MelvorBase:SuperFarmingPotionP2B,Super Farming Potion P2-B,live,MelvorBase:GoldPieces,62,False,1,0,0,0
+MelvorBase:SuperFiremakingPotionP1A,Super Firemaking Potion P1-A,live,MelvorBase:GoldPieces,31,False,1,0,0,0
+MelvorBase:SuperFiremakingPotionP2A,Super Firemaking Potion P2-A,live,MelvorBase:GoldPieces,33,False,1,0,0,0
+MelvorBase:SuperFiremakingPotionP2B,Super Firemaking Potion P2-B,live,MelvorBase:GoldPieces,30,False,1,0,0,0
+MelvorBase:SuperFishingPotionP1A,Super Fishing Potion P1-A,live,MelvorBase:GoldPieces,14,False,1,0,0,0
+MelvorBase:SuperFishingPotionP2A,Super Fishing Potion P2-A,live,MelvorBase:GoldPieces,35,False,1,0,0,0
+MelvorBase:SuperFishingPotionP2B,Super Fishing Potion P2-B,live,MelvorBase:GoldPieces,33,False,1,0,0,0
+MelvorBase:SuperFletchingPotionP1A,Super Fletching Potion P1-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperFletchingPotionP2A,Super Fletching Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperFletchingPotionP2B,Super Fletching Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperHerblorePotionP1A,Super Herblore Potion P1-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SuperHerblorePotionP2A,Super Herblore Potion P2-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SuperHerblorePotionP2B,Super Herblore Potion P2-B,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SuperHuntingPotionP1A,Super Hunting Potion P1-A,live,MelvorBase:GoldPieces,47,False,1,0,0,0
+MelvorBase:SuperHuntingPotionP2A,Super Hunting Potion P2-A,live,MelvorBase:GoldPieces,48,False,1,0,0,0
+MelvorBase:SuperHuntingPotionP2B,Super Hunting Potion P2-B,live,MelvorBase:GoldPieces,48,False,1,0,0,0
+MelvorBase:SuperMagicPotionP1A,Super Magic Potion P1-A,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:SuperMagicPotionP2A,Super Magic Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SuperMagicPotionP2B,Super Magic Potion P2-B,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:SuperMeleePotionP1A,Super Melee Potion P1-A,live,MelvorBase:GoldPieces,4,False,2,0,0,0
+MelvorBase:SuperMeleePotionP2A,Super Melee Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperMeleePotionP2B,Super Melee Potion P2-B,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:SuperMiningPotionP1A,Super Mining Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperMiningPotionP2A,Super Mining Potion P2-A,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:SuperMiningPotionP2B,Super Mining Potion P2-B,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:SuperPrayerPotionP1A,Super Prayer Potion P1-A,live,MelvorBase:GoldPieces,5,False,1,0,0,0
+MelvorBase:SuperPrayerPotionP2A,Super Prayer Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperPrayerPotionP2B,Super Prayer Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperRanchingPotionP1A,Super Ranching Potion P1-A,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:SuperRanchingPotionP2A,Super Ranching Potion P2-A,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:SuperRanchingPotionP2B,Super Ranching Potion P2-B,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:SuperRangedPotionP1A,Super Ranged Potion P1-A,live,MelvorBase:GoldPieces,3,False,2,0,0,0
+MelvorBase:SuperRangedPotionP2A,Super Ranged Potion P2-A,live,MelvorBase:GoldPieces,25,False,1,0,0,0
+MelvorBase:SuperRangedPotionP2B,Super Ranged Potion P2-B,live,MelvorBase:GoldPieces,2,False,2,0,0,0
+MelvorBase:SuperResiliencePotionP1A,Super Resilience Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperResiliencePotionP2A,Super Resilience Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperResiliencePotionP2B,Super Resilience Potion P2-B,live,MelvorBase:GoldPieces,4,False,2,0,0,0
+MelvorBase:SuperRunecraftingPotionP1A,Super Runecrafting Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperRunecraftingPotionP2A,Super Runecrafting Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperRunecraftingPotionP2B,Super Runecrafting Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperSlayerPotionP1A,Super Slayer Potion P1-A,live,MelvorBase:GoldPieces,4,False,2,0,0,1
+MelvorBase:SuperSlayerPotionP2A,Super Slayer Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperSlayerPotionP2B,Super Slayer Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperSlowPotionP1A,Super Slow Potion P1-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SuperSlowPotionP2A,Super Slow Potion P2-A,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:SuperSlowPotionP2B,Super Slow Potion P2-B,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperSmithingPotionP1A,Super Smithing Potion P1-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperSmithingPotionP2A,Super Smithing Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperSmithingPotionP2B,Super Smithing Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperThievingPotionP1A,Super Thieving Potion P1-A,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:SuperThievingPotionP2A,Super Thieving Potion P2-A,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:SuperThievingPotionP2B,Super Thieving Potion P2-B,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:SuperWardBreakerPotionP1A,Super Ward Breaker Potion P1-A,live,MelvorBase:GoldPieces,9,False,1,0,0,0
+MelvorBase:SuperWardBreakerPotionP2A,Super Ward Breaker Potion P2-A,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:SuperWardBreakerPotionP2B,Super Ward Breaker Potion P2-B,live,MelvorBase:GoldPieces,35,False,1,0,0,0
+MelvorBase:SuperWoodcuttingPotionP1A,Super Woodcutting Potion P1-A,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:SuperWoodcuttingPotionP2A,Super Woodcutting Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:SuperWoodcuttingPotionP2B,Super Woodcutting Potion P2-B ,live,MelvorBase:GoldPieces,8,False,1,0,0,0
+MelvorBase:SushiBase,Sushi Base,live,MelvorBase:GoldPieces,22,False,3,0,0,0
+MelvorBase:SwampSnakeskin,Swamp Snakeskin,live,MelvorBase:GoldPieces,71,False,1,0,0,0
+MelvorBase:SweetDough,Sweet Dough,live,MelvorBase:GoldPieces,23,False,3,0,0,0
+MelvorBase:SwiftBody,Swift Body,live,MelvorBase:GoldPieces,3385,False,1,0,0,0
+MelvorBase:SwiftBoots,Swift Boots,live,MelvorBase:GoldPieces,3385,False,1,0,0,0
+MelvorBase:SwiftHeadwear,Swift Headwear,live,MelvorBase:GoldPieces,3385,False,1,0,0,0
+MelvorBase:SwiftPants,Swift Pants,live,MelvorBase:GoldPieces,3385,False,1,0,0,0
+MelvorBase:TaintedTreantCutting,Tainted Treant Cutting,live,MelvorBase:GoldPieces,18,False,2,0,0,0
+MelvorBase:TaintedTreantLeaf,Tainted Treant Leaf,tier1_stripped,MelvorBase:GoldPieces,18,False,0,0,0,0
+MelvorBase:TeakLog,Teak Log,live,MelvorBase:GoldPieces,25,False,5,0,0,0
+MelvorBase:TeakTreeSeed,Teak Tree Seed,live,MelvorBase:GoldPieces,1635,False,2,0,0,0
+MelvorBase:ThievingPotionP1A,Thieving Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:ThievingPotionP2A,Thieving Potion P2-A,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:ThievingPotionP2B,Thieving Potion P2-B,live,MelvorBase:GoldPieces,6,False,1,0,0,0
+MelvorBase:ThornbackCamoBody,Thornback Camo Body,live,MelvorBase:GoldPieces,618,False,1,0,0,0
+MelvorBase:ThornbackCamoHat,Thornback Camo Hat,live,MelvorBase:GoldPieces,268,False,1,0,0,0
+MelvorBase:ThornbackCamoLegs,Thornback Camo Legs,live,MelvorBase:GoldPieces,416,False,1,0,0,0
+MelvorBase:ThornbackLizardSpike,Thornback Lizard Spike,live,MelvorBase:GoldPieces,24,False,1,0,0,0
+MelvorBase:ThornbackShaftCutter,Thornback Shaft Cutter,live,MelvorBase:GoldPieces,227,False,1,0,0,0
+MelvorBase:ThornbackSpikedNails,Thornback Spiked Nails,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:ThornedBuckle,Thorned Buckle,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:ThugArmband,Thug Armband,live,MelvorBase:GoldPieces,16600,False,1,0,0,0
+MelvorBase:ThugChestKey,Thug Chest Key,live,MelvorBase:GoldPieces,37188,False,1,0,0,1
+MelvorBase:ThugChestKeyHalfA,Thug Chest Key Half (a),live,MelvorBase:GoldPieces,2765,False,1,0,0,0
+MelvorBase:ThugChestKeyHalfB,Thug Chest Key Half (b),live,MelvorBase:GoldPieces,13487,False,1,0,0,0
+MelvorBase:ThugChiefRing,Thug Chief Ring,live,MelvorBase:GoldPieces,1037,False,1,0,0,0
+MelvorBase:ToadskinAmulet,Toadskin Amulet,live,MelvorBase:GoldPieces,431,False,1,0,0,0
+MelvorBase:ToadskinTrapGloves,Toadskin Trap Gloves,live,MelvorBase:GoldPieces,203,False,1,0,0,0
+MelvorBase:Tomato,Tomato,live,MelvorBase:GoldPieces,10,False,1,0,0,0
+MelvorBase:TomatoSeed,Tomato Seed,live,MelvorBase:GoldPieces,81,False,2,0,0,1
+MelvorBase:ToolbeltOPnessItem,ToolbeltOPnessItem,tier1_stripped,MelvorBase:GoldPieces,1,True,0,0,0,0
+MelvorBase:Topaz,Topaz,live,MelvorBase:GoldPieces,29,False,4,0,0,0
+MelvorBase:TopazBolts,Topaz Bolts,live,MelvorBase:GoldPieces,21,False,7,0,0,2
+MelvorBase:TopazYellowtailFeatherCollectable,Topaz Yellowtail Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ToragHide,Torag Hide,live,MelvorBase:GoldPieces,265,False,4,0,0,0
+MelvorBase:ToragLeather,Torag Leather,live,MelvorBase:GoldPieces,553,False,1,0,0,0
+MelvorBase:ToragTrap,Torag Trap,tier1_stripped,MelvorBase:GoldPieces,494,False,0,0,0,0
+MelvorBase:TorfishPlatebody,Torfish Platebody,live,MelvorBase:GoldPieces,8331,False,1,0,0,0
+MelvorBase:TornAncientSailcloth,Torn Ancient Sailcloth,live,MelvorBase:GoldPieces,114386,False,1,0,0,0
+MelvorBase:TornadicStaff,Tornadic Staff,live,MelvorBase:GoldPieces,55000,False,1,0,0,0
+MelvorBase:ToxicButterflyinaJar,Toxic Butterfly in a Jar,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ToxicPowderWand,Toxic Powder Wand,live,MelvorBase:GoldPieces,1770,False,1,0,0,0
+MelvorBase:ToxicRazorsScimitar,Toxic Razors Scimitar,live,MelvorBase:GoldPieces,1332,False,1,0,0,0
+MelvorBase:ToxicResin,Toxic Resin,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:ToxicStrikesBow,Toxic Strikes Bow,live,MelvorBase:GoldPieces,4818,False,1,0,0,1
+MelvorBase:ToxicWeaverHat,Toxic Weaver Hat,live,MelvorBase:GoldPieces,644,False,1,0,0,0
+MelvorBase:TrackersBandI,Tracker's Band I,live,MelvorBase:GoldPieces,274,False,1,0,0,0
+MelvorBase:TrackersBandII,Tracker's Band II,live,MelvorBase:GoldPieces,526,False,1,0,0,0
+MelvorBase:TrackersBandIII,Tracker's Band III,live,MelvorBase:GoldPieces,602,False,1,0,0,0
+MelvorBase:TrackersBandIV,Tracker's Band IV,live,MelvorBase:GoldPieces,1073,False,1,0,0,0
+MelvorBase:TrackersBandV,Tracker's Band V,live,MelvorBase:GoldPieces,2513,False,1,0,0,0
+MelvorBase:TreantNecklace,Treant Necklace,live,MelvorBase:GoldPieces,2405,False,1,0,0,0
+MelvorBase:TreantRemains,Treant Remains,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:TreasureChest,Treasure Chest,tier1_stripped,MelvorBase:GoldPieces,200,True,0,0,0,0
+MelvorBase:TreesproutBoots,Treesprout Boots,live,MelvorBase:GoldPieces,11390,False,1,0,0,0
+MelvorBase:Trout,Trout,live,MelvorBase:GoldPieces,66,False,2,0,0,0
+MelvorBase:TroutSushi,Trout Sushi,live,MelvorBase:GoldPieces,34,False,2,0,0,0
+MelvorBase:TrueShotPotion,True-Shot Potion,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Tuna,Tuna,live,MelvorBase:GoldPieces,376,False,1,0,0,0
+MelvorBase:TunaSandwich,Tuna Sandwich,live,MelvorBase:GoldPieces,542,False,1,0,0,0
+MelvorBase:TunaSharkSushi,Tuna Shark Sushi,live,MelvorBase:GoldPieces,384,False,1,0,0,0
+MelvorBase:TwilightFoxTailCollectable,Twilight Fox Tail (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:UltraCompost,Ultra Compost,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:UncutDiamond,Uncut Diamond,live,MelvorBase:GoldPieces,254,False,7,0,0,1
+MelvorBase:UncutEmerald,Uncut Emerald,live,MelvorBase:GoldPieces,90,False,6,0,0,1
+MelvorBase:UncutJadestone,Uncut Jadestone,live,MelvorBase:GoldPieces,449,False,6,0,0,2
+MelvorBase:UncutRuby,Uncut Ruby,live,MelvorBase:GoldPieces,60,False,8,0,0,1
+MelvorBase:UncutSapphire,Uncut Sapphire,live,MelvorBase:GoldPieces,36,False,7,0,0,1
+MelvorBase:UncutTopaz,Uncut Topaz,live,MelvorBase:GoldPieces,20,False,7,0,0,1
+MelvorBase:UnpoweredOrb,Unpowered Orb,live,MelvorBase:GoldPieces,9,False,5,0,0,1
+MelvorBase:VampireCloak,Vampire Cloak,live,MelvorBase:GoldPieces,47446,False,1,0,0,0
+MelvorBase:VampireFang,Vampire Fang,live,MelvorBase:GoldPieces,15,False,2,0,0,0
+MelvorBase:VegeBait,Veggie Bait,live,MelvorBase:GoldPieces,2,False,1,0,0,0
+MelvorBase:VegetableSoup,Vegetable Soup,live,MelvorBase:GoldPieces,475,False,1,0,0,0
+MelvorBase:VegetableSushi,Vegetable Sushi,live,MelvorBase:GoldPieces,252,False,1,0,0,0
+MelvorBase:VenomChest,Venom Chest,live,MelvorBase:GoldPieces,1000,False,1,0,0,0
+MelvorBase:VenomQueenBody,Venom Queen Body,live,MelvorBase:GoldPieces,4818,False,1,0,0,1
+MelvorBase:ViciousStabsDagger,Vicious Stabs Dagger,live,MelvorBase:GoldPieces,4774,False,1,0,0,1
+MelvorBase:VolatileFireRune,Volatile Fire Rune,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:VultureFeather,Vulture Feather,live,MelvorBase:GoldPieces,18,False,1,0,0,0
+MelvorBase:WakingHelmet,Waking Helmet,live,MelvorBase:GoldPieces,8259,False,1,0,0,0
+MelvorBase:WardBreakerPotionP1A,Ward Breaker Potion P1-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:WardBreakerPotionP2A,Ward Breaker Potion P2-A,live,MelvorBase:GoldPieces,3,False,1,0,0,0
+MelvorBase:WardBreakerPotionP2B,Ward Breaker Potion P2-B,live,MelvorBase:GoldPieces,4,False,1,0,0,0
+MelvorBase:WarmBody,Warm Body,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WarmBoots,Warm Boots,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WarmGloves,Warm Gloves,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WarmHat,Warm Hat,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WarmLegs,Warm Legs,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WarpedCactiWater,Warped Cacti Water,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WaterBattlestaff,Water Battlestaff,live,MelvorBase:GoldPieces,362,False,2,0,0,0
+MelvorBase:WaterBattlewand,Water Battlewand,live,MelvorBase:GoldPieces,339,False,1,0,0,0
+MelvorBase:WaterFuryStaff,Water Fury Staff,live,MelvorBase:GoldPieces,1889,False,3,0,0,0
+MelvorBase:WaterFuryWand,Water Fury Wand,live,MelvorBase:GoldPieces,1488,False,3,0,0,0
+MelvorBase:WaterRune,Water Rune,live,MelvorBase:GoldPieces,1,False,22,0,0,7
+MelvorBase:WaterStaff,Water Staff,live,MelvorBase:GoldPieces,288,False,2,0,0,1
+MelvorBase:WaterStrandCollectable,Water Strand (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WaterWand,Water Wand,live,MelvorBase:GoldPieces,109,False,2,0,0,0
+MelvorBase:WaterWizardBoots,Water Wizard Boots,live,MelvorBase:GoldPieces,72,False,2,0,0,0
+MelvorBase:WaterWizardBootsU,Water Wizard Boots (u),live,MelvorBase:GoldPieces,594,False,1,0,0,1
+MelvorBase:WaterWizardBottoms,Water Wizard Bottoms,live,MelvorBase:GoldPieces,107,False,1,0,0,0
+MelvorBase:WaterWizardBottomsU,Water Wizard Bottoms (u),live,MelvorBase:GoldPieces,594,False,1,0,0,1
+MelvorBase:WaterWizardHat,Water Wizard Hat,live,MelvorBase:GoldPieces,67,False,1,0,0,0
+MelvorBase:WaterWizardHatU,Water Wizard Hat (u),live,MelvorBase:GoldPieces,594,False,1,0,0,1
+MelvorBase:WaterWizardRobes,Water Wizard Robe,live,MelvorBase:GoldPieces,147,False,2,0,0,0
+MelvorBase:WaterWizardRobesU,Water Wizard Robes (u),live,MelvorBase:GoldPieces,594,False,1,0,0,1
+MelvorBase:Watermelon,Watermelon,live,MelvorBase:GoldPieces,18,False,1,0,0,0
+MelvorBase:WatermelonSeed,Watermelon Seed,live,MelvorBase:GoldPieces,29,False,3,0,0,2
+MelvorBase:WeaverGloves,Weaver Gloves,live,MelvorBase:GoldPieces,16019,False,1,0,0,0
+MelvorBase:WeightedRockNet,Weighted Rock Net,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Whale,Whale,live,MelvorBase:GoldPieces,6067,False,1,0,0,0
+MelvorBase:Wheat,Wheat,live,MelvorBase:GoldPieces,1,False,3,0,0,0
+MelvorBase:WheatSeed,Wheat Seed,live,MelvorBase:GoldPieces,15,False,4,0,0,3
+MelvorBase:WhiteLilySeed,White Lily Seed,live,MelvorBase:GoldPieces,170369,False,2,0,0,2
+MelvorBase:WhiteRavenFeatherCollectable,White Raven Feather (c),live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WildebeastClaws,Wildebeast Claws,live,MelvorBase:GoldPieces,2310,False,1,0,0,0
+MelvorBase:WildebeastDagger,Wildebeast Dagger,live,MelvorBase:GoldPieces,1613,False,2,0,0,0
+MelvorBase:WildebeastHorn,Wildebeast Horn,live,MelvorBase:GoldPieces,71,False,2,0,0,1
+MelvorBase:WildebeastMallet,Wildebeast Mallet,live,MelvorBase:GoldPieces,3083,False,1,0,0,0
+MelvorBase:WildebeastRing,Wildebeast Ring,live,MelvorBase:GoldPieces,994,False,1,0,0,0
+MelvorBase:WildebeastStake,Wildebeast Stake,live,MelvorBase:GoldPieces,1,False,2,0,0,1
+MelvorBase:WilloWispLantern,Will o' Wisp Lantern,live,MelvorBase:GoldPieces,2606,False,1,0,0,0
+MelvorBase:WillowBoomerang,Willow Boomerang,live,MelvorBase:GoldPieces,13,False,3,0,0,1
+MelvorBase:WillowBow,Willow Bow,live,MelvorBase:GoldPieces,85,False,4,0,0,1
+MelvorBase:WillowLog,Willow Log,live,MelvorBase:GoldPieces,17,False,7,0,0,0
+MelvorBase:WillowScarecrow,Willow Scarecrow,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:WillowTreeSeed,Willow Tree Seed,live,MelvorBase:GoldPieces,984,False,3,0,0,1
+MelvorBase:WindBarrierRing,Wind Barrier Ring,live,MelvorBase:GoldPieces,45000,False,1,0,0,0
+MelvorBase:WindDanceCharm,Wind Dance Charm,live,MelvorBase:GoldPieces,50000,False,1,0,0,0
+MelvorBase:WindDrifterAmulet,Wind Drifter Amulet,live,MelvorBase:GoldPieces,7179,False,1,0,0,0
+MelvorBase:WindRipperBow,Wind Ripper Bow,live,MelvorBase:GoldPieces,65000,False,1,0,0,1
+MelvorBase:WindRipperScale,Wind Ripper Scale,live,MelvorBase:GoldPieces,1000,False,1,0,0,0
+MelvorBase:Wine,Wine,live,MelvorBase:GoldPieces,20,False,2,0,0,2
+MelvorBase:WingedBoots,Winged Boots,live,MelvorBase:GoldPieces,69859,False,1,0,0,0
+MelvorBase:WolfFang,Wolf Fang,live,MelvorBase:GoldPieces,3,False,6,0,0,4
+MelvorBase:WolfFangAmulet,Wolf Fang Amulet,live,MelvorBase:GoldPieces,401,False,1,0,0,0
+MelvorBase:WolfFangKnife,Wolf Fang Knife,live,MelvorBase:GoldPieces,3,False,3,0,0,2
+MelvorBase:WolfFur,Wolf Fur,live,MelvorBase:GoldPieces,41,False,7,0,0,3
+MelvorBase:WoodcuttersGloves,Woodcutter's Gloves,live,MelvorBase:GoldPieces,2896,False,1,0,0,0
+MelvorBase:WoodcuttingPotionP1A,Woodcutting Potion P1-A,live,MelvorBase:GoldPieces,1,False,3,0,0,1
+MelvorBase:WoodcuttingPotionP2A,Woodcutting Potion P2-A,live,MelvorBase:GoldPieces,1,False,2,0,0,0
+MelvorBase:WoodcuttingPotionP2B,Woodcutting Potion P2-B,live,MelvorBase:GoldPieces,1,False,1,0,0,0
+MelvorBase:Wool,Wool,live,MelvorBase:GoldPieces,3,False,3,0,0,1
+MelvorBase:WurmChest,Wurm Chest,live,MelvorBase:GoldPieces,10000,False,1,0,0,0
+MelvorBase:WurmCoat,Wurm Coat,live,MelvorBase:GoldPieces,149228,False,1,0,0,1
+MelvorBase:WurmDagger,Wurm Dagger,live,MelvorBase:GoldPieces,130574,False,1,0,0,1
+MelvorBase:WurmLure,Wurm Lure,live,MelvorBase:GoldPieces,2955,False,1,0,0,0
+MelvorBase:WyvernHorn,Wyvern Horn,live,MelvorBase:GoldPieces,4,False,2,0,0,0
+MelvorBase:YewBoomerang,Yew Boomerang,live,MelvorBase:GoldPieces,28,False,3,0,0,2
+MelvorBase:YewBow,Yew Bow,live,MelvorBase:GoldPieces,225,False,3,0,0,1
+MelvorBase:YewLog,Yew Log,live,MelvorBase:GoldPieces,73,False,4,0,0,0
+MelvorBase:YewTreeSeed,Yew Tree Seed,live,MelvorBase:GoldPieces,4831,False,1,0,0,0

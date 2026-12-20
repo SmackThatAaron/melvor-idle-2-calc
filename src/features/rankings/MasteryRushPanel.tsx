@@ -1,3 +1,4 @@
+import { PlannerLink } from "../planner/PlannerLink";
 import {
   AlertTriangle,
   ArrowRight,
@@ -10,7 +11,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -19,14 +20,26 @@ import {
 } from "../../components/ThievingAdvisoryCard";
 import { formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
-import { planMasteryRush } from "../../lib/ipc";
+import { cancelSim, planMasteryRush, planRoute } from "../../lib/ipc";
+import { initialSpecificRoute, rememberRoute, type PlannerGoal } from "../../lib/planner";
 import {
   buildMasteryRushCacheKey,
+  buildPlannerCacheKey,
+  type CacheLookupResult,
   formatCacheAge,
   getCachedMasteryRush,
+  getCachedOrPriorMasteryRush,
+  lookupPlanner,
   setCachedMasteryRush,
+  storePlanner,
   subscribeSimCache,
 } from "../../lib/simCache";
+import {
+  acquireForegroundSim,
+  isKeyComputingInBackground,
+  subscribeBackgroundSimKey,
+  type ForegroundReleaseFn,
+} from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -90,6 +103,183 @@ function categoryBadgeClass(catName: string): string {
     return "border-amber-500/45 bg-amber-500/15 text-amber-200";
   }
   return "border-rose-500/45 bg-rose-500/15 text-rose-200";
+}
+
+function masteryGoal(req: MasteryRushRequest): PlannerGoal {
+  return { Mastery: {
+    skill_id: req.skill_id,
+    rank_id: req.target_rank_id,
+    min_thieving_success_chance: req.min_thieving_success_chance,
+  } };
+}
+
+function validSchedule(schedule: PlayerProfile["afk_schedule"]) {
+  const positive = (hours: number) => Number.isFinite(hours) && hours > 0;
+  if (schedule === "Continuous") return true;
+  if ("Repeating" in schedule) return schedule.Repeating.length > 0 && schedule.Repeating.every(positive);
+  const { hours, offline_cap_hours } = schedule.SingleWindow;
+  return positive(hours) && (offline_cap_hours == null || positive(offline_cap_hours));
+}
+
+function useScheduledRank(request: MasteryRushRequest, catalog: CatalogIndexDto) {
+  const { profile } = request;
+  const settings = useMemo(() => initialSpecificRoute(profile, catalog, masteryGoal(request)),
+    [catalog, profile, request]);
+  const keys = useMemo(() => [true, false].map((deep) =>
+    buildPlannerCacheKey({ ...settings, profile, deep }, catalog)), [catalog, profile, settings]);
+  const subscribe = useCallback((refresh: () => void) =>
+    subscribeSimCache((bucket, key) => {
+      if (bucket === "planner" && keys.includes(key)) refresh();
+    }), [keys]);
+  const planned = useSyncExternalStore(subscribe, () => {
+    for (const key of keys) {
+      const hit = lookupPlanner(key, profile);
+      if (hit && !hit.stale) return hit.report;
+    }
+    return null;
+  });
+  return { keys, settings, planned };
+}
+
+// The tab and the expanded panel must agree when a funded route is cached.
+// A partial rate projection cannot tell the player when a rank will finish.
+export function NextRankTime({ catalog, profile, skillId }: {
+  catalog: CatalogIndexDto;
+  profile: PlayerProfile;
+  skillId: string;
+}) {
+  const request = useMemo<MasteryRushRequest>(() => ({
+    profile,
+    skill_id: skillId,
+    target_rank_id: null,
+    use_bank_stock: true,
+    include_locked: true,
+    min_thieving_success_chance: null,
+  }), [profile, skillId]);
+  const { planned } = useScheduledRank(request, catalog);
+  const key = useMemo(() => buildMasteryRushCacheKey(request, catalog), [catalog, request]);
+  const subscribe = useCallback((refresh: () => void) =>
+    subscribeSimCache((bucket, changed) => {
+      if (bucket === "mastery" && key === changed) refresh();
+    }), [key]);
+  const preview = useSyncExternalStore(subscribe, () => getCachedMasteryRush(key)?.value ?? null);
+  if (!validSchedule(profile.afk_schedule)) return null;
+  const route = planned?.fewer_switches ?? planned?.fastest;
+  const hours = planned ? route?.hours : preview?.can_reach_target && preview.points_needed > 0
+    ? preview.total_rush_hours : null;
+  if (hours == null || !Number.isFinite(hours) || hours <= 0) return null;
+  return (
+    <span
+      className="mi2-mono rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] leading-none text-amber-200"
+      title={route ? "Uses your bank and check-in schedule" : "Training and supply rates only. Open the tier to estimate with your schedule."}
+    >
+      {formatHours(hours)} {route ? "incl. waits" : "by rate"}
+    </span>
+  );
+}
+
+/** Reuse either pass. Only an explicit request starts a quick foreground replay. */
+function ScheduledMasteryTime({ request, catalog }: {
+  request: MasteryRushRequest;
+  catalog: CatalogIndexDto;
+}) {
+  const { profile } = request;
+  const { keys, settings, planned } = useScheduledRank(request, catalog);
+  const warming = useSyncExternalStore(subscribeBackgroundSimKey,
+    () => keys.some(isKeyComputingInBackground));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const running = useRef(false);
+  useEffect(() => () => {
+    if (running.current) {
+      running.current = false;
+      void cancelSim("planner").catch(() => {});
+    }
+  }, []);
+  async function estimate(deep = false) {
+    const key = keys[deep ? 0 : 1];
+    if (running.current || keys.some(isKeyComputingInBackground) ||
+        lookupPlanner(key, profile)?.stale === false) return;
+    running.current = true;
+    setBusy(true);
+    setError("");
+    const release = acquireForegroundSim();
+    try {
+      const report = await planRoute({ ...settings, profile, deep });
+      if (!running.current) return;
+      storePlanner(key, profile, report);
+      rememberRoute(profile.id, settings);
+    } catch (err) {
+      if (running.current) setError(String(err));
+    } finally {
+      release();
+      if (running.current) {
+        running.current = false;
+        setBusy(false);
+      }
+    }
+  }
+  if (!validSchedule(profile.afk_schedule)) {
+    return <p className="mt-2 text-xs text-amber-200">Set positive AFK windows and offline caps to estimate elapsed time.</p>;
+  }
+  if (!planned) {
+    if (settings.max_upgrades < 0 || !Number.isSafeInteger(settings.max_upgrades) ||
+        settings.setup_hours < 0 || settings.excluded_skills.some((id) => typeof id !== "string")) {
+      return <p className="mt-2 text-xs text-amber-200">Check optional upgrade limits in Route Planner.</p>;
+    }
+    return <div className="mt-2 text-xs" aria-live="polite">
+      {busy || warming ? "Checking supplies and schedule…" : (
+        <>
+          <button type="button" className="route-link" onClick={() => estimate()}>
+            Estimate with my schedule
+          </button>
+          {error && <p role="alert" className="text-amber-200">{error}</p>}
+        </>
+      )}
+    </div>;
+  }
+  const route = planned.fewer_switches ?? planned.fastest;
+  if (!route) {
+    const [first, ...others] = planned.rejected;
+    return <div className="mt-2 text-xs text-amber-200" aria-live="polite">
+      <p>No validated route in this {planned.deep ? "refined" : "quick"} search.</p>
+      <p>{first ?? planned.warnings[0] ?? "Open the rank plan to review what blocked it."}</p>
+      {others.length > 0 && (
+        <details className="mt-1">
+          <summary className="cursor-pointer">Other blocked routes ({others.length})</summary>
+          <ul className="list-disc space-y-1 pl-4">
+            {others.map((reason, index) => <li key={index}>{reason}</li>)}
+          </ul>
+        </details>
+      )}
+      {!planned.deep && (busy || warming ? "Checking supplies and schedule…" : (
+        <button type="button" className="route-link mt-1" onClick={() => estimate(true)}>
+          Try a deeper search
+        </button>
+      ))}
+      {error && <p role="alert">{error}</p>}
+    </div>;
+  }
+  const warning = planned.warnings[0] ?? route.warnings[0];
+  return (
+    <div className="mt-3 border-t border-[var(--mi2-border)] pt-2 text-xs" aria-label="Scheduled rank plan">
+      <div className="flex flex-wrap items-baseline justify-between gap-1">
+        <span>Validated with your bank and schedule</span>
+        <strong className="mi2-mono text-2xl font-bold text-[#f5d388]">{formatHours(route.hours)}</strong>
+      </div>
+      <div className="text-[var(--mi2-text-muted)]">
+        Includes {formatHours(route.wait_hours)} waiting · {route.check_ins} check-in{route.check_ins === 1 ? "" : "s"}
+        {planned.deep ? " · Refined" : " · Quick estimate"}
+      </div>
+      {planned.fewer_switches && planned.fastest && (
+        <>
+          <div>Fewer switches · {route.manual_switches} within 5% of fastest</div>
+          <div>Fastest option · {formatHours(planned.fastest.hours)} with {planned.fastest.manual_switches} switches</div>
+        </>
+      )}
+      {warning && <p className="text-amber-200">{warning}</p>}
+    </div>
+  );
 }
 
 export function MasteryRushPanel({
@@ -174,21 +364,40 @@ export function MasteryRushPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<TaskSortKey>("eta");
 
-  const [report, setReport] = useState<MasteryRushReport | null>(null);
-  const [cachedAtMs, setCachedAtMs] = useState<number | null>(null);
+  const [plan, setPlan] = useState<(CacheLookupResult<MasteryRushReport> & {
+    requestKey: string;
+  }) | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const reqSeqRef = useRef(0);
+  const attachedBgKeyRef = useRef<string | null>(null);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const isMountedRef = useRef(true);
 
+  const releaseForegroundSlot = useCallback(() => {
+    if (foregroundReleaseRef.current) {
+      const release = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = null;
+      release();
+    }
+  }, []);
+
+  const loadingRef = useRef(false);
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
+      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
+      loadingRef.current = false;
+      attachedBgKeyRef.current = null;
       reqSeqRef.current += 1;
+      releaseForegroundSlot();
+      if (wasLoading) {
+        void cancelSim("mastery_rush").catch(() => {});
+      }
     };
-  }, []);
+  }, [releaseForegroundSlot]);
 
   useEffect(() => {
     if (resolvedLockedSkillId) {
@@ -231,48 +440,76 @@ export function MasteryRushPanel({
     return buildMasteryRushCacheKey(currentRequest, catalog);
   }, [catalog, currentRequest]);
 
+  const visiblePlan = plan?.requestKey === currentCacheKey ? plan : null;
+  const report = visiblePlan?.entry.value ?? null;
+  const cachedAtMs = visiblePlan?.entry.savedAtMs ?? null;
+
   const runPlanner = useCallback(
     async (forceRefresh = false) => {
-      if (!catalog || !currentRequest || !currentCacheKey) return;
-      if (!forceRefresh) {
-        const hit = getCachedMasteryRush(currentCacheKey);
-        if (hit) {
-          reqSeqRef.current += 1;
-          setReport(hit.value);
-          setCachedAtMs(hit.savedAtMs);
-          setError(null);
-          setLoading(false);
-          return;
-        }
+      if (!catalog || !currentRequest || !currentCacheKey) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setPlan(null);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+      const lookup = getCachedOrPriorMasteryRush(currentCacheKey, profile.id);
+      setPlan(lookup && { ...lookup, requestKey: currentCacheKey });
+      if (!forceRefresh && lookup && !lookup.isPrior) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setError(null);
+        setLoading(false);
+        return;
       }
 
+      if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = currentCacheKey;
+        releaseForegroundSlot();
+        setLoading(true);
+        setError(null);
+        return;
+      }
+
+      attachedBgKeyRef.current = null;
       const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
+      const prevRelease = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = release;
+      prevRelease?.();
+      loadingRef.current = true;
       setLoading(true);
       setError(null);
       try {
         const res = await planMasteryRush(currentRequest);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         const stored = setCachedMasteryRush(currentCacheKey, profile.id, res);
-        setReport(res);
-        setCachedAtMs(stored.savedAtMs);
+        setPlan({ entry: stored, requestKey: currentCacheKey, isPrior: false });
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
-        if (!msg.toLowerCase().includes("cancel")) {
+        if (msg.toLowerCase().includes("cancel")) {
+          setPlan((prev) => (prev?.isPrior ? null : prev));
+        } else {
           setError(msg);
         }
       } finally {
+        if (foregroundReleaseRef.current === release) {
+          foregroundReleaseRef.current = null;
+        }
+        release();
         if (isMountedRef.current && seq === reqSeqRef.current) {
+          loadingRef.current = false;
           setLoading(false);
         }
       }
     },
-    [catalog, currentRequest, currentCacheKey, profile.id],
+    [catalog, currentRequest, currentCacheKey, profile.id, releaseForegroundSlot],
   );
-
-  useEffect(() => {
-    void runPlanner(false);
-  }, [runPlanner]);
 
   // Live-hydrate the panel if background startup prewarm finishes this skill while mounted
   useEffect(() => {
@@ -280,14 +517,42 @@ export function MasteryRushPanel({
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "mastery" || key !== currentCacheKey) return;
       const hit = getCachedMasteryRush(currentCacheKey);
-      if (hit && isMountedRef.current) {
-        setReport(hit.value);
-        setCachedAtMs(hit.savedAtMs);
+      if (hit && hit.profileId === profile.id && isMountedRef.current) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setPlan({ entry: hit, requestKey: currentCacheKey, isPrior: false });
         setLoading(false);
         setError(null);
       }
     });
-  }, [currentCacheKey]);
+  }, [currentCacheKey, profile.id, releaseForegroundSlot]);
+
+  // Recover in foreground if an attached background prewarm job ends/cancels/is preempted without caching.
+  useEffect(() => {
+    if (!currentCacheKey) return;
+    return subscribeBackgroundSimKey((activeBgKey) => {
+      if (attachedBgKeyRef.current !== currentCacheKey || activeBgKey === currentCacheKey) return;
+      attachedBgKeyRef.current = null;
+      const seq = reqSeqRef.current;
+      queueMicrotask(() => {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const hit = getCachedMasteryRush(currentCacheKey);
+        if (hit && hit.profileId === profile.id) {
+          reqSeqRef.current += 1;
+          setPlan({ entry: hit, requestKey: currentCacheKey, isPrior: false });
+          setLoading(false);
+          setError(null);
+          return;
+        }
+        void runPlanner(false);
+      });
+    });
+  }, [currentCacheKey, profile.id, runPlanner]);
+
+  useEffect(() => {
+    void runPlanner(false);
+  }, [runPlanner]);
 
   const filteredTasks = useMemo(() => {
     const list = (report?.all_tasks ?? []).filter(
@@ -355,10 +620,7 @@ export function MasteryRushPanel({
     }> = [];
     const spotKeyOf = (s: MasteryRushTaskRow): string => {
       const tgt = s.best_activity_target;
-      if (tgt && "SkillAction" in tgt && "Fishing" in tgt.SkillAction) {
-        return `Fishing:${tgt.SkillAction.Fishing.recipe_id}`;
-      }
-      return tgt ? JSON.stringify(tgt) : (s.best_activity_name ?? s.task_id);
+      return JSON.stringify([tgt, s.best_activity_name ?? s.task_id]);
     };
     for (let i = 0; i < steps.length; i += 1) {
       const s = steps[i];
@@ -413,13 +675,15 @@ export function MasteryRushPanel({
                   : "Next Mastery Unlock Rush Planner"}
               </h2>
               <p className="text-[11px] text-[var(--mi2-text-muted)]">
-                Exact 1:1 math + linked-task solver — shows which masteries to do for the fastest
-                next tier unlock with what you have unlocked.
+                Estimates include supply prep and passive production. The scheduled plan checks
+                your bank, AFK waits and safety stock and may choose different tasks.
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <PlannerLink text={useBankStock ? "Plan this rank" : "Plan with current bank"}
+              goal={currentRequest && masteryGoal(currentRequest)} />
             <div
               role="group"
               aria-label="Mastery rush bank sourcing"
@@ -451,13 +715,23 @@ export function MasteryRushPanel({
               </button>
             </div>
 
-            {cachedAtMs !== null && !loading && (
+            {cachedAtMs !== null && visiblePlan?.isPrior && (
+              <span className="text-xs text-amber-300">
+                Outdated plan · {formatCacheAge(cachedAtMs)}{loading && " · Updating…"}
+              </span>
+            )}
+            {cachedAtMs !== null && !visiblePlan?.isPrior && !loading && (
               <span
                 data-testid="mastery-rush-cache-badge"
                 className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-300"
                 title="Precomputed & cached for your current character stats"
               >
                 Cached · {formatCacheAge(cachedAtMs)}
+              </span>
+            )}
+            {cachedAtMs !== null && !visiblePlan?.isPrior && loading && (
+              <span className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-200">
+                Updating cached…
               </span>
             )}
 
@@ -593,7 +867,7 @@ export function MasteryRushPanel({
             <div className="mi2-card p-4">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--mi2-text-dim)]">
                 <Zap className="h-3.5 w-3.5 text-[var(--mi2-emerald)]" aria-hidden="true" />
-                <span>Fastest Time to Next Unlock</span>
+                <span>{report.can_reach_target ? "Training and supply prep" : "Partial training and prep"}</span>
               </div>
               {report.points_needed <= 0 ? (
                 <div className="mt-2 flex items-center gap-2 text-sm font-bold text-[var(--mi2-emerald)]">
@@ -602,12 +876,12 @@ export function MasteryRushPanel({
                 </div>
               ) : report.recommended_steps.length === 0 ? (
                 <div className="mt-2 text-xs text-amber-200">
-                  No currently unlocked automatable tasks found for this skill.
+                  No eligible task could be timed with the current setup. Check the task requirements below.
                 </div>
               ) : (
                 <>
-                  <div className="mi2-mono mt-1.5 text-2xl font-bold text-[var(--mi2-emerald)]">
-                    {formatHours(report.total_rush_hours)}
+                  <div className="mi2-mono mt-1.5 text-base font-bold text-[var(--mi2-emerald)]">
+                    {formatHours(report.total_rush_hours)} <span className="text-xs font-normal">rate estimate</span>
                   </div>
                   <div className="mt-1 text-[11px] text-[var(--mi2-text-muted)]">
                     <strong>{report.recommended_steps.length}</strong> task
@@ -623,12 +897,15 @@ export function MasteryRushPanel({
                     )}
                     {!report.can_reach_target && (
                       <span className="ml-1 text-amber-300">
-                        · unlock more recipes for remaining{" "}
+                        · still need{" "}
                         {report.points_needed - report.rush_points_gained} pts
                       </span>
                     )}
                   </div>
                 </>
+              )}
+              {catalog && currentRequest && useBankStock && report.points_needed > 0 && !visiblePlan?.isPrior && (
+                <ScheduledMasteryTime key={currentCacheKey} request={currentRequest} catalog={catalog} />
               )}
             </div>
 
@@ -659,21 +936,21 @@ export function MasteryRushPanel({
             </div>
           </div>
 
-          {/* Optimal Fastest Sequence Card */}
+          {/* Estimated plan */}
           {report.recommended_steps.length > 0 && (
-            <section className="mi2-card overflow-hidden" aria-label="Optimal fastest mastery path">
+            <section className="mi2-card overflow-hidden" aria-label="Recommended mastery path">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-gold-soft)]/50 px-4 py-2.5">
                 <div className="flex items-center gap-2 text-xs font-bold text-[#f5d388]">
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
                   <span>
-                    Fastest Path to {report.target_rank?.display_name} ({spotBundles.length}{" "}
+                    {report.can_reach_target ? "Suggested route to" : "Partial route toward"} {report.target_rank?.display_name} ({spotBundles.length}{" "}
                     {spotBundles.length === 1 ? "spot" : "spots"} · {report.recommended_steps.length}{" "}
                     {report.recommended_steps.length === 1 ? "task" : "tasks"} ·{" "}
-                    {formatHours(report.total_rush_hours)} total)
+                    {formatHours(report.total_rush_hours)} estimated)
                   </span>
                 </div>
                 <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)]">
-                  Same-spot tasks bundled · dynamic level-up unlocks tracked
+                  Compatible tasks grouped · unlocks checked between steps
                 </span>
               </div>
 
@@ -759,7 +1036,7 @@ export function MasteryRushPanel({
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-3 text-[11px] text-[var(--mi2-text-muted)]">
                               <span>
-                                Best method:{" "}
+                                Method ·{" "}
                                 <strong className="text-[var(--mi2-text)]">{step.detail}</strong>
                               </span>
                               <span className="mi2-mono text-[10.5px]">
@@ -1019,7 +1296,7 @@ export function MasteryRushPanel({
                           <span className="font-medium text-[var(--mi2-text)]">{row.title}</span>
                           {row.in_recommended_plan && (
                             <span className="rounded border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-1.5 py-0.5 text-[9.5px] font-bold text-[#f5d388]">
-                              ★ Optimal
+                              ★ Planned
                             </span>
                           )}
                           <span

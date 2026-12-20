@@ -1,0 +1,13 @@
+# Combat simulation verification
+
+Synthetic combat exposed three incorrect results and a no-progress loop. Twelve finite arrows lasted for 757 attacks in the cached test because the replay used the calibration snapshot's infinite-ammo mode. Replay now charges the actual loadout and switches to direct simulation near depletion. A one-hour request with a 0.01-hour safety cap used 15,540 ticks. Enemy, dungeon and Slayer encounters now use the tighter of the requested window and the cap, which gives 2,160 ticks in the regression. A dungeon that finished safely could omit the lethal-hit risk of an earlier wave. The trial now accumulates the analytical warnings of encounters and refreshed snapshots across waves and Slayer assignments. Empty dungeons and counted waves with missing enemies return an invalid-target result.
+
+Cache population checks the possible enemy stances for lethal hits before sampling. A bracket falls back to direct simulation when a sample has enemy attacks, changes player health, carries an effect across fights or fails to finish. Rejected brackets are memoized so a stalled encounter does not repeat a full speculative probe on every trial. Replay checks for a level boundary before applying a sample that could level the player mid-fight. Stationary samples still approximate encounter timing and XP distributions. Rewards use fresh rolls. The uncached planner supply calibration and its finite-stock holdouts continue to track continuous HP and depletion.
+
+Direct combat jumps over ticks where no active effect, timed bonus or combat timer can change state. The existing event order still runs on every event tick. An isolated release build with only these jumps disabled and the optimized build produced the same full outcome trace across 352 seeded fights. The trace includes duration cutoffs immediately before, on and after spawn and attack timer boundaries. Nine alternating release measurements of 1,000 direct fights on the stationary synthetic fixture gave median 35.51 ms with literal stepping and 15.27 ms with idle ticks skipped, a 2.33× speedup. Workloads with continuous effects have fewer opportunities to skip ticks.
+
+The synthetic integration suite also covers food, consumable depletions, effect timers, Slayer task behavior and dungeon rewards. The burning-enemy cache test now checks that the seeded fallback exactly matches the uncached result. The same test separately verifies that a stationary variant reuses all 1,000 encounters, preserves fresh loot rolls and stays within the existing 3% rate tolerance. These tests use no imported saves or timed gameplay observations.
+
+```sh
+RAYON_NUM_THREADS=4 cargo test -p mi2-sim --test encounter_regressions -- --skip live
+```

@@ -2,7 +2,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mi2_data::profile::{load_profile, save_profile_atomic};
+use mi2_data::profile::{PlayerProfile, load_profile, save_profile_atomic};
+use mi2_data::requirements::{Requirement, RequirementKind, evaluate_requirements};
 use mi2_data::{
     CombatStatsBlock, CurrencyQty, EquipmentCapability, EquipmentSlot, GameCatalog, Item,
     ItemCapabilities, Skill, ToolbeltCapability, ToolbeltSlot,
@@ -151,17 +152,20 @@ fn build_synthetic_v34_save_raw() -> Vec<u8> {
         inv.extend_from_slice(&i32::MAX.to_le_bytes()); // maxStackQty
         inv.push(1u8); // allowCombining
         inv.push(0u8); // allowSameItem
-        inv.extend_from_slice(&2i32.to_le_bytes()); // stackCount = 2
+        inv.extend_from_slice(&3i32.to_le_bytes()); // stackCount = 3
         // Stack 0: NormalLogs x 250
         inv.extend_from_slice(&250i32.to_le_bytes());
         inv.push(0u8); // isPlaceholder
-        inv.push(0u8); // isLocked
+        inv.push(1u8); // isLocked
         write_dotnet_string(&mut inv, "MelvorBase:NormalLogs");
         // Stack 1: placeholder Shrimp x 0 (should NOT show qty > 0)
         inv.extend_from_slice(&0i32.to_le_bytes());
         inv.push(1u8); // isPlaceholder
-        inv.push(0u8); // isLocked
+        inv.push(1u8); // isLocked
         write_dotnet_string(&mut inv, "MelvorBase:CookedShrimp");
+        inv.extend_from_slice(&3i32.to_le_bytes());
+        inv.extend_from_slice(&[0, 0]); // ordinary unlocked stack
+        write_dotnet_string(&mut inv, "MelvorBase:CopperOre");
         // BankTabInventory trailing fields
         write_dotnet_string(&mut inv, "Main"); // label
         inv.extend_from_slice(&0i32.to_le_bytes()); // tagCount
@@ -221,7 +225,7 @@ fn build_synthetic_v34_save_raw() -> Vec<u8> {
         ent.extend_from_slice(&1i32.to_le_bytes());
         write_dotnet_string(&mut ent, "Journal");
         let mut journal = Vec::new();
-        journal.extend_from_slice(&1i32.to_le_bytes());
+        journal.extend_from_slice(&2i32.to_le_bytes());
         write_dotnet_string(&mut journal, "MelvorBase:Rabbit");
         let mut entry = Vec::new();
         entry.push(1u8); // isDiscovered
@@ -229,6 +233,9 @@ fn build_synthetic_v34_save_raw() -> Vec<u8> {
         entry.push(0u8); // hasBestOverall = false
         entry.extend_from_slice(&0.0f64.to_le_bytes());
         entry.extend_from_slice(&0.0f64.to_le_bytes());
+        write_region(&mut journal, &entry);
+        write_dotnet_string(&mut journal, "MelvorBase:Undiscovered");
+        entry.fill(0);
         write_region(&mut journal, &entry);
         journal.extend_from_slice(&0i32.to_le_bytes());
         journal.extend_from_slice(&0i32.to_le_bytes());
@@ -431,6 +438,131 @@ fn test_import_corrupted_or_unknown_version_save_returns_graceful_error() {
 }
 
 #[test]
+fn synthetic_bank_locks_survive_profile_round_trip_without_creating_stock() {
+    let bytes = brotli_compress(&build_synthetic_v34_save_raw());
+    let profile = import_save_bytes(&bytes, &GameCatalog::default())
+        .unwrap()
+        .profile;
+    assert_eq!(
+        profile.locked_bank_items,
+        [
+            "MelvorBase:NormalLogs".into(),
+            "MelvorBase:CookedShrimp".into()
+        ]
+        .into()
+    );
+    assert_eq!(profile.owned_pool.bank_quantity("MelvorBase:CopperOre"), 3);
+    assert!(!profile.owned_pool.is_owned("MelvorBase:CookedShrimp"));
+    let mut json = serde_json::to_value(&profile).unwrap();
+    let read = |value| serde_json::from_value::<mi2_data::profile::PlayerProfile>(value).unwrap();
+    assert_eq!(
+        read(json.clone()).locked_bank_items,
+        profile.locked_bank_items
+    );
+    json.as_object_mut().unwrap().remove("locked_bank_items");
+    assert!(read(json).locked_bank_items.is_empty());
+}
+
+#[test]
+fn synthetic_quest_states_survive_import_and_profile_round_trip() {
+    const CLAIMABLE: &str = "MelvorBase:ClaimableQuest";
+    const CLAIMED: &str = "MelvorBase:ClaimedQuest";
+    const ACTIVE: &str = "MelvorBase:ActiveQuest";
+    const UNKNOWN: &str = "MelvorBase:UnknownQuest";
+    let mut quests = 4i32.to_le_bytes().to_vec();
+    for (id, state, steps) in [
+        (CLAIMABLE, 2i32, &[2i32][..]),
+        (CLAIMED, 3, &[2][..]),
+        (ACTIVE, 1, &[2, 1][..]),
+        (UNKNOWN, 2, &[][..]),
+    ] {
+        write_dotnet_string(&mut quests, id);
+        let mut quest = state.to_le_bytes().to_vec();
+        quest.extend_from_slice(&(steps.len() as i32).to_le_bytes());
+        for (idx, step_state) in steps.iter().enumerate() {
+            write_dotnet_string(&mut quest, &format!("Step{idx}"));
+            let mut step = 0i32.to_le_bytes().to_vec(); // task count
+            step.push(1); // visible
+            step.extend_from_slice(&step_state.to_le_bytes());
+            write_region(&mut quest, &step);
+        }
+        write_region(&mut quests, &quest);
+    }
+    let mut entity = 1i32.to_le_bytes().to_vec();
+    write_dotnet_string(&mut entity, "Quests");
+    write_region(&mut entity, &quests);
+    let mut raw = build_synthetic_header(34, "QuestHero", 1, 0);
+    raw.extend_from_slice(&1i32.to_le_bytes());
+    write_dotnet_string(&mut raw, "MelvorBase:Quests");
+    write_region(&mut raw, &entity);
+    let bytes = brotli_compress(&raw);
+
+    let decoded = mi2_save::decode_save_bytes(&bytes).unwrap();
+    assert_eq!(
+        decoded.claimable_quests,
+        [CLAIMABLE.into(), UNKNOWN.into()].into()
+    );
+    assert_eq!(decoded.completed_quests, [CLAIMED.into()].into());
+    assert_eq!(decoded.active_quest_steps, [(ACTIVE.into(), 1)].into());
+
+    let mut catalog = mi2_data::load_catalog_from_str(
+        r#"{"Namespace":"MelvorBase","Objects":{
+            "Quest":[
+                {"Id":"ClaimableQuest","DisplayName":"Claimable Quest"},
+                {"Id":"ClaimedQuest","DisplayName":"Claimed Quest"},
+                {"Id":"ActiveQuest","DisplayName":"Active Quest"}
+            ]
+        }}"#,
+        "",
+        Default::default(),
+    )
+    .unwrap();
+    catalog.skills.insert(
+        "MelvorBase:Woodcutting".into(),
+        Skill {
+            id: "MelvorBase:Woodcutting".into(),
+            display_name: "Woodcutting".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: Vec::new(),
+        },
+    );
+    let SaveImportResult { profile, warnings } = import_save_bytes(&bytes, &catalog).unwrap();
+    assert!(warnings.contains(&format!("Skipped unknown/unreleased quest `{UNKNOWN}`")));
+    let mut json = serde_json::to_value(&profile).unwrap();
+    let mut restored: PlayerProfile = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(restored.claimable_quests, [CLAIMABLE.into()].into());
+    assert_eq!(restored.completed_quests, [CLAIMED.into()].into());
+    assert_eq!(restored.active_quest_steps, [(ACTIVE.into(), 1)].into());
+
+    let gate_unlocked = |profile: &PlayerProfile, quest_id: &str| {
+        let requirement = Requirement {
+            is_or: false,
+            kind: RequirementKind::QuestComplete {
+                quest_id: quest_id.into(),
+            },
+        };
+        evaluate_requirements(&[requirement], profile, &catalog).is_unlocked()
+    };
+    assert!(!gate_unlocked(&restored, CLAIMABLE));
+    assert!(!gate_unlocked(&restored, ACTIVE));
+    assert!(gate_unlocked(&restored, CLAIMED));
+
+    restored.complete_quest(CLAIMABLE);
+    restored.complete_quest(ACTIVE);
+    assert!(restored.claimable_quests.is_empty());
+    assert!(restored.active_quest_steps.is_empty());
+    assert!(gate_unlocked(&restored, CLAIMABLE));
+    assert!(gate_unlocked(&restored, ACTIVE));
+
+    json.as_object_mut().unwrap().remove("claimable_quests");
+    let legacy: PlayerProfile = serde_json::from_value(json).unwrap();
+    assert!(legacy.claimable_quests.is_empty());
+    assert!(gate_unlocked(&legacy, CLAIMED));
+}
+
+#[test]
 fn test_import_synthetic_flushed_brotli_without_islast() {
     let catalog = GameCatalog::default();
     let raw = build_synthetic_v34_save_raw();
@@ -465,6 +597,7 @@ fn test_import_synthetic_flushed_brotli_without_islast() {
         profile.hunting_journal["MelvorBase:Rabbit"].journal_level,
         10
     );
+    assert!(!profile.hunting_journal["MelvorBase:Undiscovered"].discovered);
     assert_eq!(profile.agility_techniques["MelvorBase:Climbing"].level, 10);
     assert!(profile.has_astrology_major_node("MelvorBase:DeedreeMajor1"));
     assert!(
@@ -906,7 +1039,7 @@ fn test_import_farming_plot_states_only_providing_bonus_sets_flag() {
 
     let mut passive = Vec::new();
     passive.push(0u8); // hasSelectedCategory = false
-    passive.extend_from_slice(&0i64.to_le_bytes()); // PlotTimerQueue (v >= 21)
+    passive.extend_from_slice(&9_007_199_254_740_995i64.to_le_bytes()); // PlotTimerQueue (v >= 21)
     passive.extend_from_slice(&6i32.to_le_bytes()); // 6 plots covering states 0..=5
 
     let write_plot_prefix = |buf: &mut Vec<u8>| {
@@ -916,7 +1049,11 @@ fn test_import_farming_plot_states_only_providing_bonus_sets_flag() {
         buf.push(0u8); // hasCurrentCompost
     };
     let write_queued_timer_v34 = |buf: &mut Vec<u8>| {
-        buf.extend_from_slice(&[0u8; 21]);
+        buf.push(0);
+        buf.extend_from_slice(&2i32.to_le_bytes());
+        buf.extend_from_slice(&5400i32.to_le_bytes());
+        buf.extend_from_slice(&9_007_199_254_741_595i64.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
     };
 
     // Plot 0: Locked (0)
@@ -1020,6 +1157,28 @@ fn test_import_farming_plot_states_only_providing_bonus_sets_flag() {
             .contains("MelvorBase:PlotBonus")
     );
 
+    use mi2_data::profile::FarmingCrop;
+    let plots = &profile.farming.plot_assignments;
+    assert_eq!(
+        plots["MelvorBase:PlotGrowing"].crop,
+        Some(FarmingCrop::Growing { ticks_left: 600 })
+    );
+    assert_eq!(
+        plots["MelvorBase:PlotGrown"].crop,
+        Some(FarmingCrop::Ready {
+            item_id: "MelvorBase:SugarcaneItem".into(),
+            quantity: 12,
+            regrows_remaining: 0
+        })
+    );
+    assert_eq!(
+        plots["MelvorBase:PlotRegrowing"].crop,
+        Some(FarmingCrop::Regrowing {
+            ticks_left: 600,
+            regrows_remaining: 2
+        })
+    );
+    assert!(plots["MelvorBase:PlotEmpty"].crop.is_none());
     assert!(!profile.farming.plot_assignments["MelvorBase:PlotEmpty"].providing_bonuses);
     assert!(!profile.farming.plot_assignments["MelvorBase:PlotGrowing"].providing_bonuses);
     assert_eq!(
@@ -1564,9 +1723,12 @@ fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linke
         import_save_bytes(&compressed, &catalog).expect("import Wave A synthetic save");
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 
-    // GP fallback wrote to MelvorBase:GoldPieces (not GP).
+    // Store the fallback once. Readers using either spelling share that balance.
+    let wallet = &profile.owned_pool.currencies;
+    assert_eq!(wallet.get("MelvorBase:GoldPieces"), Some(&77_777));
+    assert!(!wallet.contains_key("MelvorBase:GP"));
     assert_eq!(profile.owned_pool.currency("MelvorBase:GoldPieces"), 77_777);
-    assert_eq!(profile.owned_pool.currency("MelvorBase:GP"), 0);
+    assert_eq!(profile.owned_pool.currency("MelvorBase:GP"), 77_777);
 
     // Offhand LitLantern did NOT clobber IronArrow in combat_loadout.ammo.
     let combat = &profile.skill_loadouts["MelvorBase:Combat"];
@@ -1632,8 +1794,148 @@ fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linke
     // Mastery Guild: T1->T2->T3 propagated (3/4 tasks = 75% -> WcRank75 unlocked),
     // T4_Mismatch reset due to goal_id mismatch (WcRank100 remains locked);
     // Hunting & Ranching ConditionGoal tasks unlocked their 100% ranks!
+    let cut = &profile.mastery_guild_task_progress["MelvorBase:Woodcutting"]["MelvorBase:T1"];
+    assert!(cut.completed);
+    assert!(!cut.trigger_met, "a non-trigger task never reports a trigger");
     assert!(profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank75"));
     assert!(!profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank100"));
     assert!(profile.has_mastery_guild_rank("MelvorBase:Hunting", "MelvorBase:HuntRank100"));
     assert!(profile.has_mastery_guild_rank("MelvorBase:Ranching", "MelvorBase:RanchRank100"));
+}
+
+#[test]
+fn synthetic_ranching_snapshot_is_optional_for_existing_profiles() {
+    use mi2_data::profile::RanchingProfileState;
+    let ranch: RanchingProfileState = serde_json::from_str("{}").unwrap();
+    assert_eq!(ranch.snapshot, None);
+    assert!(
+        serde_json::to_value(ranch)
+            .unwrap()
+            .get("snapshot")
+            .is_none()
+    );
+}
+
+#[test]
+fn synthetic_ranching_snapshot_preserves_individuals_and_timer_units() {
+    fn timer(bytes: &mut Vec<u8>, state: i32, left: i32) {
+        bytes.push(1);
+        bytes.extend(state.to_le_bytes());
+        bytes.extend(7200i32.to_le_bytes());
+        bytes.extend(left.to_le_bytes());
+    }
+
+    for version in [13, 14, 19, 20, 21, 34] {
+        let mut raw = build_synthetic_header(version, "Rancher", 1, 0);
+        let mut passive = Vec::new();
+        timer(&mut passive, 0, 42);
+        timer(&mut passive, 1, 123);
+        timer(&mut passive, 2, 1);
+        timer(&mut passive, 2, 32);
+        passive.extend([0; 9]);
+        let queue = 9_007_199_254_740_995i64;
+        if version >= 21 {
+            passive.extend(queue.to_le_bytes());
+        }
+        passive.extend(1i32.to_le_bytes());
+        write_dotnet_string(&mut passive, "Land");
+        let mut land = vec![1, 1];
+        write_dotnet_string(&mut land, "Hive");
+        let mut enclosure = vec![0; if version >= 21 { 21 } else { 13 }];
+        enclosure.extend(0.87f64.to_le_bytes());
+        enclosure.extend(2i32.to_le_bytes());
+        for index in [0u8, 1] {
+            write_dotnet_string(&mut enclosure, "Bee");
+            let mut animal = vec![index];
+            animal.extend(0.8f64.to_le_bytes());
+            animal.extend((-0.2f64).to_le_bytes());
+            animal.extend(0.45f64.to_le_bytes());
+            animal.push(1);
+            animal.extend(7i32.to_le_bytes());
+            if version < 14 {
+                timer(&mut animal, 2, 3601);
+                timer(&mut animal, 0, 0);
+                timer(&mut animal, 1, 1800);
+            }
+            write_dotnet_string(&mut animal, "Base");
+            animal.extend(2i32.to_le_bytes());
+            animal.push(index);
+            write_dotnet_string(&mut animal, "Apple");
+            animal.push(1 - index);
+            write_dotnet_string(&mut animal, "Berry");
+            if version >= 14 {
+                for value in [5.0f64, 4.0, -1.0] {
+                    animal.extend(value.to_le_bytes());
+                }
+            }
+            write_region(&mut enclosure, &animal);
+        }
+        enclosure.extend(0i32.to_le_bytes());
+        if version >= 21 {
+            enclosure.push(1);
+            enclosure.extend(2i32.to_le_bytes());
+            enclosure.extend(3600i32.to_le_bytes());
+            enclosure.extend((queue + 17).to_le_bytes());
+            enclosure.extend(0i32.to_le_bytes());
+        } else if version >= 14 {
+            timer(&mut enclosure, 2, 17);
+        }
+        if version >= 20 {
+            enclosure.extend(1i32.to_le_bytes());
+            write_dotnet_string(&mut enclosure, "Upgrade");
+        }
+        write_region(&mut land, &enclosure);
+        write_region(&mut passive, &land);
+        passive.extend([0; 8]); // variant log and blacklist
+        let mut entity = 1i32.to_le_bytes().to_vec();
+        write_dotnet_string(&mut entity, "Passive");
+        write_region(&mut entity, &passive);
+        raw.extend(1i32.to_le_bytes());
+        write_dotnet_string(&mut raw, "MelvorBase:Ranching");
+        write_region(&mut raw, &entity);
+
+        let result = import_save_bytes(&brotli_compress(&raw), &GameCatalog::default()).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let ranch = result.profile.ranching;
+        let grouped = &ranch.enclosures["Land"];
+        assert_eq!(grouped.animals.len(), 1);
+        assert_eq!(grouped.animals[0].count, 2);
+        assert_eq!(grouped.active_upgrades.contains("Upgrade"), version >= 20);
+        let snapshot = ranch.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.maintenance_ticks, None);
+        assert_eq!(snapshot.food_ticks, Some(123));
+        assert_eq!(snapshot.product_ticks, Some(1));
+        assert_eq!(snapshot.treat_ticks, Some(32));
+        let land = &snapshot.lands["Land"];
+        assert_eq!(land.enclosure_id, "Hive");
+        assert_eq!(land.maintenance, 0.87);
+        assert_eq!(land.custom_ticks, (version >= 14).then_some(17));
+        assert_eq!(land.animals.len(), 2);
+        for (animal, treat) in land.animals.iter().zip(["Berry", "Apple"]) {
+            assert_eq!(animal.animal_id, "Bee");
+            assert_eq!(animal.variant_id.as_deref(), Some("Base"));
+            assert_eq!(animal.active_treats, [treat.to_owned()].into());
+            assert_eq!(animal.is_sick, treat == "Apple");
+            assert!(animal.wants_pets);
+            assert_eq!(animal.pet_count, 7);
+            assert_eq!(
+                (animal.hunger, animal.safety, animal.satisfaction),
+                (0.8, 0.0, 0.45)
+            );
+            assert_eq!(
+                (
+                    animal.lifespan_ticks,
+                    animal.variant_ticks,
+                    animal.pet_ticks
+                ),
+                if version >= 14 {
+                    (5.0, 4.0, -1.0)
+                } else {
+                    (2.0, 1.0, 0.0)
+                }
+            );
+        }
+        let json = serde_json::to_string(&ranch).unwrap();
+        assert_eq!(ranch, serde_json::from_str(&json).unwrap());
+    }
 }

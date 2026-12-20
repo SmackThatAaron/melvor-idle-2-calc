@@ -1,6 +1,9 @@
 import type { CatalogIndexDto, SourceKind } from "./types";
 
 export type GameUiIconKey =
+  | "guide"
+  | "xp"
+  | "time"
   | "mastery"
   | "quests"
   | "bank"
@@ -24,6 +27,9 @@ export type GameUiIconKey =
   | "astrology";
 
 const UI_ICON_PATHS: Record<GameUiIconKey, string[]> = {
+  guide: ["res://Assets/Icons/GuideBook.png"],
+  xp: ["res://Assets/Icons/XP_Icon_64.png"],
+  time: ["res://Assets/Icons/TimeInterval_48.png"],
   mastery: ["res://Assets/Icons/Mastery_Icon.png", "res://Assets/Icons/Mastery_Icon_48.png"],
   quests: [
     "res://Assets/Icons/Quests.png",
@@ -106,6 +112,9 @@ export function getSourceIconUrl(
     return getGameUiIcon(catalog, "bank");
   }
   if (sourceKind && typeof sourceKind === "object") {
+    if ("SellItem" in sourceKind) {
+      return catalog.items.find((i) => i.id === sourceKind.SellItem.item_id)?.icon_url ?? null;
+    }
     if ("ShopPurchase" in sourceKind) {
       return getGameUiIcon(catalog, "gp");
     }

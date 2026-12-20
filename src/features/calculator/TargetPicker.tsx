@@ -13,6 +13,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
 import { shortEntityId } from "../../lib/format";
 import {
+  MAX_LIVE_SKILL_LEVEL,
   evaluateRequirementsLocal,
   type CalcMode,
   type CatalogIndexDto,
@@ -22,6 +23,7 @@ import {
   type ProgressionMode,
   type Requirement,
 } from "../../lib/types";
+import { alternativeRewardId, isProductlessArtisanRecipe } from "./goalOutputSummary";
 
 export type TargetCategory =
   | "all"
@@ -151,6 +153,19 @@ export function chainTargetKey(target: ChainTarget): string {
   return `Passive:Ranching:${pa.Ranching.animal_id}:${pa.Ranching.target_item_id ?? ""}`;
 }
 
+export function artisanModesForRecipe(catalog: CatalogIndexDto, skillId: string, recipeId: string) {
+  const recipe = catalog.recipes.find(
+    (r) => r.kind === "artisan" && r.skill_id === skillId && r.id === recipeId,
+  );
+  if (!recipe || isTier1DisabledEntity(recipe.id, recipe.display_name, recipe.category)) return [];
+  const category = recipe.category;
+  return (catalog.artisan_reward_modes ?? []).filter((mode) => {
+    if (mode.skill_id !== skillId) return false;
+    if (category && mode.disallowed_categories.includes(category)) return false;
+    return !mode.allowed_categories.length || (category != null && mode.allowed_categories.includes(category));
+  });
+}
+
 function baseActivityKey(target: ChainTarget): string | null {
   if ("SkillAction" in target) {
     const sa = target.SkillAction;
@@ -173,6 +188,15 @@ function baseActivityKey(target: ChainTarget): string | null {
     return `pa:Ranching:${pa.Ranching.animal_id}`;
   }
   return null;
+}
+
+export function recipeForTarget(target: ChainTarget | null, catalog: CatalogIndexDto | null) {
+  if (!catalog || !target) return undefined;
+  const baseKey = baseActivityKey(target);
+  if (!baseKey) return undefined;
+  const exactKey = chainTargetKey(target);
+  return catalog.recipes.find((r) => chainTargetKey(r.target) === exactKey)
+    ?? catalog.recipes.find((r) => baseActivityKey(r.target) === baseKey);
 }
 
 function fallbackDescribeActivityTarget(
@@ -337,6 +361,21 @@ export function resolveIconForEntity(
   return null;
 }
 
+export function ranchingProduct(target: ChainTarget | null, catalog: CatalogIndexDto | null) {
+  if (!target || !("Passive" in target) || !("Ranching" in target.Passive)) return null;
+  const { animal_id, target_item_id } = target.Passive.Ranching;
+  const animal = catalog?.ranching_animals.find((a) => a.id === animal_id);
+  const id = target_item_id ?? animal?.products[0]?.item_id;
+  if (!id) return null;
+  const item = catalog?.items.find((i) => i.id === id);
+  return {
+    item,
+    label: item?.display_name ?? shortEntityId(id),
+    subtitle: `Ranching · ${animal?.display_name ?? shortEntityId(animal_id)}`,
+    iconUrl: item?.icon_url ?? resolveIconForEntity(catalog, id, "MelvorBase:Ranching"),
+  };
+}
+
 export function describeChainTarget(
   target: ChainTarget | null,
   catalog: CatalogIndexDto | null,
@@ -395,13 +434,9 @@ export function describeChainTarget(
     };
   }
   if ("SkillAction" in target || "Passive" in target) {
-    const exactKey = chainTargetKey(target);
-    const baseKey = baseActivityKey(target);
-    const matchingRecipe =
-      catalog?.recipes.find((r) => chainTargetKey(r.target) === exactKey) ??
-      (baseKey
-        ? catalog?.recipes.find((r) => baseActivityKey(r.target) === baseKey)
-        : undefined);
+    const product = ranchingProduct(target, catalog);
+    if (product) return product;
+    const matchingRecipe = recipeForTarget(target, catalog);
     if (matchingRecipe) {
       const skillName =
         catalog?.skills.find((s) => s.id === matchingRecipe.skill_id)?.display_name ??
@@ -478,6 +513,9 @@ export function TargetPicker({
   const [category, setCategory] = useState<TargetCategory>("all");
   const [activeIndex, setActiveIndex] = useState(0);
 
+  const selectedProduct = ranchingProduct(selectedTarget, catalog);
+  const crafts = !!alternativeRewardId(selectedTarget) ||
+    isProductlessArtisanRecipe(recipeForTarget(selectedTarget, catalog));
   const [qtyInput, setQtyInput] = useState("100");
   const [levelInput, setLevelInput] = useState("60");
   const [xpInput, setXpInput] = useState("50000");
@@ -560,16 +598,17 @@ export function TargetPicker({
     for (const r of catalog.recipes) {
       if (isTier1DisabledEntity(r.id, r.display_name, r.category)) continue;
       const skillName = skillNameMap.get(r.skill_id) ?? shortEntityId(r.skill_id);
+      const product = ranchingProduct(r.target, catalog);
       list.push({
         key: `recipe:${r.skill_id}:${r.id}`,
         target: r.target,
-        label: r.display_name,
-        subtitle: `${skillName} · ${r.kind}`,
-        iconUrl: r.icon_url ?? resolveIconForEntity(catalog, r.product_item_ids[0], r.skill_id),
+        label: product?.label ?? r.display_name,
+        subtitle: product?.subtitle ?? `${skillName} · ${r.kind}`,
+        iconUrl: product ? product.iconUrl : r.icon_url ?? resolveIconForEntity(catalog, r.product_item_ids[0], r.skill_id),
         category: "recipe",
         skillId: r.skill_id,
         requirements: r.requirements,
-        searchHaystack: `${r.display_name} ${shortEntityId(r.id)} ${skillName} ${r.kind} ${r.category ?? ""}`,
+        searchHaystack: `${product?.label ?? ""} ${r.display_name} ${shortEntityId(r.id)} ${skillName} ${r.kind} ${r.category ?? ""}`,
       });
     }
 
@@ -738,7 +777,7 @@ export function TargetPicker({
       const n = Math.max(1, Math.round(Number(qtyInput) || 100));
       onChangeMode({ TargetQuantity: n });
     } else if (kind === "TargetLevel") {
-      const lvl = Math.min(120, Math.max(2, Math.round(Number(levelInput) || 60)));
+      const lvl = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(2, Math.round(Number(levelInput) || 60)));
       onChangeMode({ TargetLevel: { skill_id: modeSkillId || null, target_level: lvl } });
     } else if (kind === "TargetXp") {
       const xp = Math.max(1, Number(xpInput) || 50000);
@@ -1097,7 +1136,7 @@ export function TargetPicker({
         {currentModeKind === "TargetQuantity" && (
           <div className="flex items-center gap-1.5 text-xs">
             <label htmlFor="calc-target-qty" className="text-slate-400">
-              Qty:
+              {crafts ? "Target crafts" : selectedProduct ? `${selectedProduct.label} qty:` : "Qty:"}
             </label>
             <input
               id="calc-target-qty"
@@ -1142,13 +1181,14 @@ export function TargetPicker({
               id="calc-target-level"
               type="number"
               min={2}
-              max={120}
+              max={MAX_LIVE_SKILL_LEVEL}
+              aria-describedby="calc-level-limit"
               value={levelInput}
               onChange={(e) => {
                 const raw = e.target.value;
                 setLevelInput(raw);
                 const lvl = Math.round(Number(raw));
-                if (raw.trim() !== "" && Number.isFinite(lvl) && lvl >= 2 && lvl <= 120) {
+                if (raw.trim() !== "" && Number.isFinite(lvl) && lvl >= 2 && lvl <= MAX_LIVE_SKILL_LEVEL) {
                   onChangeMode({
                     TargetLevel: { skill_id: modeSkillId || null, target_level: lvl },
                   });
@@ -1163,7 +1203,7 @@ export function TargetPicker({
                 const next =
                   levelInput.trim() === "" || !Number.isFinite(parsed)
                     ? fallback
-                    : Math.min(120, Math.max(2, parsed));
+                    : Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(2, parsed));
                 setLevelInput(String(next));
                 if (next !== fallback) {
                   onChangeMode({
@@ -1173,6 +1213,7 @@ export function TargetPicker({
               }}
               className="w-20 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 tabular-nums"
             />
+            <span id="calc-level-limit">Max {MAX_LIVE_SKILL_LEVEL}. Use Target +XP for extra XP.</span>
             <label htmlFor="calc-target-level-skill" className="visually-hidden">
               Target skill
             </label>
@@ -1181,7 +1222,7 @@ export function TargetPicker({
               value={modeSkillId}
               onChange={(e) => {
                 setModeSkillId(e.target.value);
-                const lvl = Math.min(120, Math.max(2, Math.round(Number(levelInput) || 60)));
+                const lvl = Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(2, Math.round(Number(levelInput) || 60)));
                 onChangeMode({
                   TargetLevel: { skill_id: e.target.value || null, target_level: lvl },
                 });

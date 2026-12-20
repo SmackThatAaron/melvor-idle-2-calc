@@ -10,7 +10,7 @@ use mi2_data::profile::{
     ActiveAstrologyBonusEvent, ActiveRareBonusEvent, AgilityTechniqueProgress,
     AstrologyConstellationState, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment,
     HuntingAnimalProgress, PlayerProfile, RanchingAnimalSlot, RanchingEnclosureAssignment,
-    SkillLoadout, SlayerMasterConfig,
+    RanchingLandSnapshot, SkillLoadout, SlayerMasterConfig,
 };
 use mi2_data::raw::RawTypedData;
 use mi2_data::requirements::{evaluate_requirements, parse_requirements};
@@ -296,6 +296,26 @@ fn is_potion_item(item_id: &str, slot_id: &str, catalog: &GameCatalog) -> bool {
         .any(|r| r.products.iter().any(|p| p.item_id == item_id))
 }
 
+// ShopComponent.ProcessToolRefunds uses the retired tools' original costs.
+// The live catalog excludes these 24 IDs, so retain their migration data here.
+fn retired_tool_refund(id: &str) -> Option<(&'static str, u64, i64)> {
+    let tool = id.strip_prefix("MelvorBase:")?;
+    let tier = ["Axe", "Pickaxe", "FishingRod"]
+        .iter()
+        .find_map(|suffix| tool.strip_suffix(suffix))?;
+    Some(match tier {
+        "Copper" => ("MelvorBase:CopperBar", 25, 2_000),
+        "Iron" => ("MelvorBase:IronBar", 50, 15_000),
+        "Steel" => ("MelvorBase:SteelBar", 100, 50_000),
+        "Mithril" => ("MelvorBase:MithrilBar", 150, 100_000),
+        "Adamant" => ("MelvorBase:AdamantiteBar", 200, 250_000),
+        "Rune" => ("MelvorBase:RuniteBar", 350, 500_000),
+        "Dawnsteel" => ("MelvorBase:DawnsteelBar", 650, 1_500_000),
+        "Dragon" => ("MelvorBase:DragoniteBar", 1_000, 6_000_000),
+        _ => return None,
+    })
+}
+
 fn map_decoded_save_to_profile(
     decoded: decoder::DecodedSave,
     catalog: &GameCatalog,
@@ -318,7 +338,7 @@ fn map_decoded_save_to_profile(
     };
 
     // 1. Skills (XP -> Level via StandardExperienceTable.Default; cap 99 matches live ExperienceComponent)
-    let skill_level_cap = 99u32;
+    let skill_level_cap = mi2_data::requirements::MAX_LIVE_SKILL_LEVEL;
     for (skill_id, xp) in &decoded.skill_xp {
         if validate && !catalog.skills.contains_key(skill_id) {
             warnings.push(format!("Ignored unknown skill `{skill_id}` from save"));
@@ -329,6 +349,12 @@ fn map_decoded_save_to_profile(
     }
 
     // 2. Bank inventory & OwnedPool
+    profile.locked_bank_items = decoded
+        .locked_bank_items
+        .iter()
+        .filter(|id| !validate || catalog.items.contains_key(*id))
+        .cloned()
+        .collect();
     for (item_id, qty) in &decoded.bank_quantities {
         if *qty == 0 {
             continue;
@@ -390,28 +416,60 @@ fn map_decoded_save_to_profile(
 
     // 4. Shop purchases
     for (purchase_id, count) in &decoded.shop_purchases {
+        let pool = &mut profile.owned_pool;
+        let gp = "MelvorBase:GoldPieces";
+        // OnSaveLoaded refunds once per ID, regardless of the saved count.
+        if let Some((item, bars, refund)) = retired_tool_refund(purchase_id) {
+            pool.set_bank_quantity(item, pool.bank_quantity(item).saturating_add(bars));
+            pool.mark_owned(item);
+            profile.discovered_items.insert(item.into());
+            pool.set_currency(gp, pool.currency(gp).saturating_add(refund));
+            continue;
+        }
         if validate && !catalog.shop_purchases.contains_key(purchase_id) {
             warnings.push(format!(
                 "Skipped shop purchase `{purchase_id}` (not present in live Tier-1 catalog)"
             ));
             continue;
         }
+        // ReimburseSprinklerGP keeps the unlock and uses fixed historical GP amounts.
+        const ALPHA_0_5_3: i32 = 6;
+        if decoded.header.version < ALPHA_0_5_3 {
+            let refund = match purchase_id.as_str() {
+                "MelvorBase:SprinklersI" => 1_000_000,
+                "MelvorBase:SprinklersII" => 6_900_000,
+                "MelvorBase:SprinklersIII" => 20_000_000,
+                "MelvorBase:SprinklersIV" => 100_000_000,
+                _ => 0,
+            };
+            if refund > 0 {
+                pool.set_currency(gp, pool.currency(gp).saturating_add(refund));
+            }
+        }
         profile.set_shop_purchase(purchase_id.clone(), *count);
     }
 
     // 5. Quests
+    for (quest_id, step) in &decoded.active_quest_steps {
+        if validate && !catalog.quests.contains_key(quest_id) {
+            continue;
+        }
+        profile.active_quest_steps.insert(quest_id.clone(), *step);
+    }
+    for quest_id in &decoded.claimable_quests {
+        if validate && !catalog.quests.contains_key(quest_id) {
+            warnings.push(format!("Skipped unknown/unreleased quest `{quest_id}`"));
+            continue;
+        }
+        profile.active_quest_steps.remove(quest_id);
+        profile.claimable_quests.insert(quest_id.clone());
+    }
     for quest_id in &decoded.completed_quests {
         if validate && !catalog.quests.contains_key(quest_id) {
             warnings.push(format!("Skipped unknown/unreleased quest `{quest_id}`"));
             continue;
         }
         profile.complete_quest(quest_id.clone());
-    }
-    for (quest_id, step) in &decoded.active_quest_steps {
-        if validate && !catalog.quests.contains_key(quest_id) {
-            continue;
-        }
-        profile.active_quest_steps.insert(quest_id.clone(), *step);
     }
 
     // 6. Pets
@@ -856,6 +914,7 @@ fn map_decoded_save_to_profile(
         profile.farming.plot_assignments.insert(
             plot_id.clone(),
             FarmingPlotAssignment {
+                crop: recipe_id.as_ref().and(plot.crop.clone()),
                 recipe_id,
                 is_growing: Some(plot.is_growing),
                 is_watered: plot.is_watered,
@@ -872,6 +931,7 @@ fn map_decoded_save_to_profile(
     }
 
     // 15. Ranching Lands, Enclosures, Upgrades & Active Animals
+    profile.ranching.snapshot = decoded.ranching_snapshot;
     for (land_id, land) in &decoded.ranching_lands {
         if validate && !catalog.ranching_lands.contains_key(land_id) {
             warnings.push(format!("Skipped unknown ranching land `{land_id}`"));
@@ -896,6 +956,12 @@ fn map_decoded_save_to_profile(
                 .cloned()
                 .collect();
             let mut grouped_animals: BTreeMap<(String, Option<String>), u32> = BTreeMap::new();
+            let mut snapshot = RanchingLandSnapshot {
+                enclosure_id: enclosure_id.clone(),
+                maintenance: land.maintenance,
+                custom_ticks: land.custom_ticks,
+                ..Default::default()
+            };
             for animal in &land.animals {
                 if validate && !catalog.ranching_animals.contains_key(&animal.animal_id) {
                     continue;
@@ -905,10 +971,26 @@ fn map_decoded_save_to_profile(
                     .as_ref()
                     .filter(|id| !validate || catalog.ranching_animal_variants.contains_key(*id))
                     .cloned();
+                let mut individual = animal.clone();
+                individual.variant_id = variant_id.clone();
+                if validate {
+                    let recipe = &catalog.ranching_animals[&animal.animal_id];
+                    individual.active_treats.retain(|id| {
+                        catalog.items.contains_key(id)
+                            && recipe.treats.iter().any(|treat| treat.item_id == *id)
+                    });
+                }
+                snapshot.animals.push(individual);
                 *grouped_animals
                     .entry((animal.animal_id.clone(), variant_id))
                     .or_insert(0) += 1;
             }
+            profile
+                .ranching
+                .snapshot
+                .get_or_insert_default()
+                .lands
+                .insert(land_id.clone(), snapshot);
             let animals: Vec<RanchingAnimalSlot> = grouped_animals
                 .into_iter()
                 .map(|((animal_id, variant_id), count)| RanchingAnimalSlot {
@@ -1154,7 +1236,9 @@ fn derive_mastery_guild_unlocks(
                         mi2_data::MasteryTaskProgress {
                             progress: current_prog,
                             completed: is_completed,
-                            trigger_met: trigger_goal_ok,
+                            // Absence of a trigger satisfies that prerequisite,
+                            // but is never evidence of the event itself.
+                            trigger_met: task.has_trigger_goal && trigger_goal_ok,
                         },
                     );
             }

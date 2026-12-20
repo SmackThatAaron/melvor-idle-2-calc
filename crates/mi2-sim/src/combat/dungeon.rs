@@ -3,7 +3,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::combat::CombatSimConfig;
 use crate::combat::tick::{
-    CombatSessionState, EncounterSample, FightStaticSnapshot, roll_drop_pool, run_enemy_encounter,
+    CombatSessionState, EncounterSample, FightStaticSnapshot, run_enemy_encounter,
 };
 use crate::skills::next_double;
 
@@ -62,6 +62,9 @@ pub fn run_dungeon_clear(
 
     for wave in &dungeon.waves {
         for _ in 0..wave.count {
+            if cfg.cancelled() || session.level_goal_reached || session.guild_done() {
+                return (agg, last_snap);
+            }
             if let Some(k_cap) = max_kills_remaining
                 && kills_done >= k_cap
             {
@@ -117,16 +120,12 @@ pub fn run_dungeon_clear(
     if kills_done == total_wave_enemies {
         agg.dungeon_clears = 1;
         if let Some(snap) = &last_snap {
-            roll_drop_pool(
-                catalog,
-                &dungeon.rewards,
+            agg.loot_chances = Some([
                 snap.player_loot_item_double,
                 snap.player_loot_buriable_double,
                 snap.player_loot_currency_double,
-                &mut agg.items_looted,
-                &mut agg.currency_looted,
-                rng,
-            );
+            ]);
+            agg.roll_loot(catalog, &dungeon.rewards, rng);
         }
     }
 
@@ -134,12 +133,29 @@ pub fn run_dungeon_clear(
 }
 
 fn merge_wave_sample(dst: &mut EncounterSample, src: &EncounterSample) {
+    if dst.starting_hp.is_none() {
+        dst.starting_hp = src.starting_hp;
+    }
     dst.elapsed_ticks += src.elapsed_ticks;
+    dst.lethal_oneshot_warning |= src.lethal_oneshot_warning;
+    dst.inherent_lethal_oneshot_warning |= src.inherent_lethal_oneshot_warning;
     dst.kills += src.kills;
     dst.auto_eat_triggers += src.auto_eat_triggers;
     dst.food_eaten += src.food_eaten;
+    dst.food_required = dst.food_required.max(dst.food_consumed.saturating_add(src.food_required));
     dst.food_consumed += src.food_consumed;
+    dst.required_prayer_points = dst
+        .required_prayer_points
+        .max(dst.prayer_points_consumed.saturating_add(src.required_prayer_points));
     dst.prayer_points_consumed += src.prayer_points_consumed;
+    for (k, &peak) in &src.required_items {
+        let prior = dst.item_consumed(k);
+        let entry = dst.required_items.entry(k.clone()).or_default();
+        *entry = (*entry).max(prior.saturating_add(peak));
+    }
+    for (k, &qty) in &src.items_consumed {
+        dst.record_item_consumed(k, qty);
+    }
     for (k, &v) in &src.runes_consumed {
         *dst.runes_consumed.entry(k.clone()).or_insert(0) += v;
     }
@@ -169,4 +185,29 @@ fn merge_wave_sample(dst: &mut EncounterSample, src: &EncounterSample) {
     for (k, &v) in &src.effects_applied {
         *dst.effects_applied.entry(k.clone()).or_insert(0) += v;
     }
+}
+
+#[test]
+fn food_required_across_waves_and_cached_clears() {
+    use super::{CombatTrialOutcome, MicroBracketEntry, tick::merge_sample_into_outcome};
+
+    let mut clear = EncounterSample::default();
+    for (paid, peak) in [(4, 4), (0, 7), (2, 2)] {
+        merge_wave_sample(
+            &mut clear,
+            &EncounterSample {
+                food_consumed: paid,
+                food_required: peak,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!((clear.food_required, clear.food_consumed), (11, 6));
+    let entry = MicroBracketEntry::from_samples(vec![clear], None, 0, 0.0);
+    assert_eq!(entry.max_food_required, 11);
+    let mut trial = CombatTrialOutcome::default();
+    for _ in 0..2 {
+        merge_sample_into_outcome(&mut trial, &entry.samples[0]);
+    }
+    assert_eq!((trial.food_required, trial.food_consumed), (17, 12));
 }

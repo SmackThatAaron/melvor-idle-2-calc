@@ -1,29 +1,43 @@
 @import "tailwindcss";
+@import "./companion.css";
+
+@theme {
+  --color-slate-950: #161613;
+  --color-slate-900: #252420;
+  --color-slate-800: #3c3933;
+  --color-slate-700: #565147;
+  --color-slate-600: #736d61;
+  --color-slate-500: #a39b8d;
+  --color-slate-400: #c1bbaf;
+  --color-slate-300: #d8d3c7;
+  --color-slate-200: #ebe6db;
+  --color-slate-100: #f5f2e9;
+}
 
 :root {
   color-scheme: dark;
-  --mi2-bg: #121419;
-  --mi2-rail: #161920;
-  --mi2-surface: #1b1f27;
-  --mi2-surface-elevated: #222732;
-  --mi2-surface-hover: #2a303e;
+  --mi2-bg: #151513;
+  --mi2-rail: #1b1b19;
+  --mi2-surface: #252420;
+  --mi2-surface-elevated: #34322c;
+  --mi2-surface-hover: #423e37;
   --mi2-border: rgb(255 255 255 / 0.08);
   --mi2-border-strong: rgb(255 255 255 / 0.14);
-  --mi2-text: #f3f1ec;
-  --mi2-text-muted: #a8adb8;
-  --mi2-text-dim: #6c7382;
-  --mi2-gold: #e0ad48;
+  --mi2-text: #f5f2e9;
+  --mi2-text-muted: #c6bfb1;
+  --mi2-text-dim: #aca597;
+  --mi2-gold: #ffce60;
   --mi2-gold-soft: rgb(224 173 72 / 0.14);
   --mi2-gold-border: rgb(224 173 72 / 0.38);
-  --mi2-emerald: #3ecf8e;
+  --mi2-emerald: #91e789;
   --mi2-emerald-soft: rgb(62 207 142 / 0.13);
-  --mi2-crimson: #f06a6a;
+  --mi2-crimson: #ff9c82;
   --mi2-crimson-soft: rgb(240 106 106 / 0.13);
-  --mi2-amber: #e0ad48;
+  --mi2-amber: #ffce60;
   --mi2-amber-soft: rgb(224 173 72 / 0.14);
-  --mi2-sky: #5ea2f7;
-  --mi2-scrollbar-track: #121419;
-  --mi2-scrollbar-thumb: #2e3544;
+  --mi2-sky: #68e3e9;
+  --mi2-scrollbar-track: #151513;
+  --mi2-scrollbar-thumb: #625e54;
 
   accent-color: var(--mi2-gold);
   scrollbar-color: var(--mi2-scrollbar-thumb) var(--mi2-scrollbar-track);
@@ -58,6 +72,7 @@
     background-color: var(--mi2-bg);
     color: var(--mi2-text);
     font-family:
+      "Noto Sans",
       -apple-system,
       BlinkMacSystemFont,
       "SF Pro Text",
@@ -85,14 +100,14 @@
   .mi2-card {
     background-color: var(--mi2-surface);
     border: 1px solid var(--mi2-border);
-    border-radius: 14px;
+    border-radius: 6px;
     box-shadow: 0 6px 20px rgb(0 0 0 / 0.22);
   }
 
   .mi2-popover {
-    background-color: #212631;
+    background-color: #302e29;
     border: 1px solid var(--mi2-border-strong);
-    border-radius: 12px;
+    border-radius: 6px;
     box-shadow: 0 20px 50px rgb(0 0 0 / 0.65);
   }
 
@@ -127,7 +142,7 @@
   dialog {
     padding: 0;
     border: 1px solid var(--mi2-border-strong);
-    border-radius: 14px;
+    border-radius: 6px;
     background-color: var(--mi2-surface);
     color: var(--mi2-text);
     box-shadow: 0 24px 64px rgb(0 0 0 / 0.68);

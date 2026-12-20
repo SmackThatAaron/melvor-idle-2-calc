@@ -12,7 +12,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 
 import { GameIcon } from "../../components/GameIcon";
-import { formatCompact, formatSignedDelta } from "../../lib/format";
+import { formatCompact, formatHours, formatNumber, formatSignedDelta } from "../../lib/format";
 import { getSourceIconUrl } from "../../lib/gameIcons";
 import { previewAlternatives } from "../../lib/ipc";
 import type {
@@ -21,6 +21,7 @@ import type {
   ChainRequest,
   NodeReport,
   SourceSelectionReason,
+  SourceKind,
 } from "../../lib/types";
 import { formatSignedDeathPct, formatSignedHours } from "./KpiStrip";
 import {
@@ -30,6 +31,9 @@ import {
 } from "./TargetPicker";
 
 export interface SourceDropdownProps {
+  compactLabel?: string;
+  disabled?: boolean;
+  compare?: boolean;
   node: NodeReport;
   chainRequest: ChainRequest;
   catalog: CatalogIndexDto | null;
@@ -45,6 +49,7 @@ const REASON_LABELS: Record<SourceSelectionReason, { text: string; tone: string 
   ExplicitOverride: { text: "Override", tone: "bg-amber-500/20 text-amber-200" },
   PreferredSource: { text: "Preferred", tone: "bg-sky-500/20 text-sky-200" },
   CycleFallback: { text: "Fallback", tone: "bg-rose-500/20 text-rose-200" },
+  StockSupplement: { text: "Additional batch", tone: "text-emerald-200" },
   TargetActivity: { text: "Target", tone: "bg-emerald-500/20 text-emerald-200" },
 };
 
@@ -68,6 +73,9 @@ function lockDescriptions(alt: AlternativePreview): string[] {
 }
 
 export function SourceDropdown({
+  compactLabel,
+  disabled,
+  compare,
   node,
   chainRequest,
   catalog,
@@ -261,19 +269,46 @@ export function SourceDropdown({
     return out;
   }, [alternatives, previewLocked, filterText]);
 
+  const current = alternatives?.find((alt) => alt.is_current_selection);
   const reasonBadge = REASON_LABELS[node.selection_reason];
+  if (node.selection_reason === "StockSupplement") {
+    if (node.source_kind === "UseBankStock") return <span>{node.source_label}</span>;
+    return (
+      <span title="This batch uses other materials in stock. Choose a source on the main row to use only that recipe.">
+        {node.source_label}
+        <small className={`block ${reasonBadge.tone}`}>{reasonBadge.text}</small>
+      </span>
+    );
+  }
   const isCurrentPreferred = preferredSourceId === node.source_id;
 
+  // Mirror stock::convertible. Bank-only is a valid way to stop at existing stock.
+  function cannotReplenish(kind: SourceKind) {
+    if (chainRequest.mode !== "MaxFromStock" || node.node_path.length <= 1 ||
+        kind === "UseBankStock" || "Recipe" in kind || "Openable" in kind || "BuryItem" in kind) return false;
+    if ("Passive" in kind) {
+      const recipe = catalog?.recipes.find(r => r.id === kind.Passive.recipe_id && r.skill_id === kind.Passive.skill_id);
+      return recipe?.ingredient_item_ids.length === 0;
+    }
+    return true;
+  }
+
+  const stockWarning = "Cannot replenish this ingredient in Max From Stock. Use Target Quantity to include gathering.";
   const panel = open ? (
     <div
       ref={panelRef}
       id={panelId}
       data-testid={`source-dropdown-panel-${node.node_path_key}`}
-      style={fixedStyle ?? undefined}
+      style={fixedStyle && compactLabel ? {
+        ...fixedStyle,
+        maxHeight: fixedStyle.bottom != null ? window.innerHeight - Number(fixedStyle.bottom) - 8 : window.innerHeight - Number(fixedStyle.top) - 8,
+        overflowY:"auto",
+      } : fixedStyle ?? undefined}
       className={`${
         fixedStyle ? "z-50" : "fixed left-2 top-2 z-50 w-[440px] max-w-[92vw]"
       } mi2-popover overflow-hidden`}
     >
+      {compactLabel && <h3 className="source-heading">{node.display_name} · Compare sources</h3>}
       {/* Header + Filter Input */}
       <div className="flex items-center gap-2 border-b border-[var(--mi2-border)] bg-[var(--mi2-rail)] px-3 py-2">
         <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
@@ -312,7 +347,7 @@ export function SourceDropdown({
       </div>
 
       {/* Body */}
-      <div className="max-h-80 overflow-y-auto p-1.5">
+      <div className="max-h-[min(40vh,20rem)] overflow-y-auto p-1.5">
         {loading && !alternatives && (
           <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-400">
             <RefreshCw className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
@@ -338,6 +373,9 @@ export function SourceDropdown({
         <div className="space-y-1">
           {visibleAlternatives.map((alt) => {
             const lockedReasons = lockDescriptions(alt);
+            const elapsedDelta = alt.wall_clock_hours != null && current?.wall_clock_hours != null
+              ? alt.wall_clock_hours - current.wall_clock_hours
+              : alt.delta.delta_time_hours;
             const isLocked = alt.requirement_status !== "Unlocked";
             const isPref = preferredSourceId === alt.source_id;
             const iconUrl =
@@ -387,23 +425,33 @@ export function SourceDropdown({
                     )}
                   </div>
 
+                  {cannotReplenish(alt.source_kind) && (
+                    <small className="block text-amber-300">{stockWarning}</small>
+                  )}
+                  {!alt.blocked_reason && compactLabel && <div className="source-total">{formatCompact(alt.true_net_gp_per_hr * alt.denominator_hours)} GP total · {formatCompact(alt.true_net_gp_per_hr)} GP/hr</div>}
                   {/* Inline Live Delta Pills */}
-                  {alt.is_current_selection ? (
+                  {alt.blocked_reason ? (
+                    <small className="block text-amber-300">{alt.blocked_reason}</small>
+                  ) : alt.is_current_selection || current?.blocked_reason ? (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
-                      <span>Active: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr</span>
-                      <span>·</span>
-                      <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>
+                      {alt.wall_clock_hours != null && <span>{formatHours(alt.wall_clock_hours)} elapsed</span>}
+                      <span>
+                        {chainRequest.denominator === "WallClockMax" || alt.active_hours <= 1e-12
+                          ? "Elapsed" : "Active"}: {formatCompact(alt.effective_target_xp_per_hr)} XP/hr
+                      </span>
+                      {!compactLabel && <span>{formatCompact(alt.true_net_gp_per_hr)} GP/hr</span>}
+                      {alt.death_probability > 0 && <span className="text-rose-300">{formatNumber(100 * alt.death_probability)}% death risk</span>}
                     </div>
                   ) : (
                     <div className="mt-1.5 flex flex-wrap items-center gap-1 tabular-nums">
                       <span
                         className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
-                          alt.delta.delta_time_hours,
+                          elapsedDelta,
                           true,
                           1 / 7200,
                         )}`}
                       >
-                        Δ Time {formatSignedHours(alt.delta.delta_time_hours)}
+                        Δ {alt.wall_clock_hours != null && current?.wall_clock_hours != null ? "Elapsed" : "Time"} {formatSignedHours(elapsedDelta)}
                       </span>
                       <span
                         className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${deltaPillTone(
@@ -468,19 +516,24 @@ export function SourceDropdown({
     </div>
   ) : null;
 
+  // Currency production includes funds drawn from the wallet and side drops.
+  const saleGp = node.qty_produced - node.qty_from_bank - node.qty_from_side_drops;
   const triggerIconUrl = getSourceIconUrl(catalog, node.source_kind, node.skill_id);
 
   return (
     <div ref={containerRef} className="relative inline-block max-w-full">
       <button
         ref={triggerRef}
+        disabled={disabled}
+        title={compactLabel ? node.source_label + " · " + reasonBadge.text : undefined}
+        data-compare={compare}
         type="button"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         onClick={handleToggle}
         className="group inline-flex max-w-[260px] items-center gap-1.5 rounded-lg border border-[var(--mi2-border-strong)] bg-[var(--mi2-bg)] px-2.5 py-1 text-left text-xs font-medium text-[var(--mi2-text)] transition hover:border-[var(--mi2-gold-border)] hover:bg-[var(--mi2-surface-hover)]"
       >
-        {triggerIconUrl && (
+        {!compare && triggerIconUrl && (
           <GameIcon
             iconUrl={triggerIconUrl}
             label={node.source_label}
@@ -489,10 +542,10 @@ export function SourceDropdown({
             className="mi2-sprite"
           />
         )}
-        <span className="truncate">{node.source_label}</span>
-        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
+        <span className="truncate">{compare ? "Compare sources" : compactLabel || node.source_label}</span>
+        {!compactLabel && <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${reasonBadge.tone}`}>
           {reasonBadge.text}
-        </span>
+        </span>}
         {isCurrentPreferred && (
           <Star
             className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
@@ -506,6 +559,19 @@ export function SourceDropdown({
           aria-hidden="true"
         />
       </button>
+
+      {cannotReplenish(node.source_kind) && (
+        <small className="block text-amber-300">{stockWarning}</small>
+      )}
+
+      {!compare && typeof node.source_kind === "object" && "SellItem" in node.source_kind &&
+        node.actions_completed > 0 && (
+          <small className="block">
+            Manual sale · {formatNumber(node.actions_completed)} sold for {formatNumber(saleGp)} GP
+            <br />
+            Newly gathered items only. Bank stock stays untouched.
+          </small>
+        )}
 
       {panel && typeof document !== "undefined" ? createPortal(panel, document.body) : panel}
     </div>

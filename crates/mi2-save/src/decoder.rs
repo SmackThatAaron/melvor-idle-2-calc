@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+use mi2_data::profile::{FarmingCrop, RanchingSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -121,6 +122,7 @@ pub struct DecodedSlayerMaster {
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodedFarmingPlot {
+    pub crop: Option<FarmingCrop>,
     pub unlocked: bool,
     pub recipe_id: Option<String>,
     pub is_growing: bool,
@@ -135,11 +137,7 @@ pub struct DecodedFarmingPlot {
     pub auto_water: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct DecodedRanchingAnimal {
-    pub animal_id: String,
-    pub variant_id: Option<String>,
-}
+pub use mi2_data::profile::RanchingAnimalSnapshot as DecodedRanchingAnimal;
 
 #[derive(Debug, Clone, Default)]
 pub struct DecodedRanchingLand {
@@ -148,6 +146,8 @@ pub struct DecodedRanchingLand {
     pub active_upgrades: BTreeSet<String>,
     pub auto_buy_animals: BTreeSet<String>,
     pub animals: Vec<DecodedRanchingAnimal>,
+    pub maintenance: f64,
+    pub custom_ticks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,10 +165,12 @@ pub struct DecodedSave {
     pub header: SaveHeaderPreview,
     pub entity_count: usize,
     pub skill_xp: BTreeMap<String, f64>,
+    pub locked_bank_items: BTreeSet<String>,
     pub bank_quantities: BTreeMap<String, u64>,
     pub currencies: BTreeMap<String, i64>,
     pub shop_purchases: BTreeMap<String, u32>,
     pub completed_quests: BTreeSet<String>,
+    pub claimable_quests: BTreeSet<String>,
     pub active_quest_steps: BTreeMap<String, u32>,
     pub owned_pets: BTreeSet<String>,
     /// Entity ID -> (ToolbeltSlot ID -> equipped item + qty)
@@ -200,6 +202,7 @@ pub struct DecodedSave {
     pub active_rare_bonus_events: BTreeMap<String, DecodedBonusEvent>,
     pub slayer_masters: BTreeMap<String, DecodedSlayerMaster>,
     pub farming_plots: BTreeMap<String, DecodedFarmingPlot>,
+    pub ranching_snapshot: Option<RanchingSnapshot>,
     pub ranching_lands: BTreeMap<String, DecodedRanchingLand>,
     pub ranching_discovered_variants: BTreeMap<String, u32>,
     pub ranching_blacklisted_treats: BTreeSet<String>,
@@ -478,6 +481,38 @@ impl<'a> BinCursor<'a> {
         Ok(())
     }
 
+    fn tick_timer(&mut self, ctx: &str) -> Result<(i32, i32), SaveError> {
+        let _restart = self.read_bool(ctx)?;
+        let state = self.read_i32(ctx)?;
+        let _wait = self.read_i32(ctx)?;
+        Ok((state, self.read_i32(ctx)?))
+    }
+
+    fn remaining_ticks(&mut self, ctx: &str) -> Result<Option<u32>, SaveError> {
+        let (state, left) = self.tick_timer(ctx)?;
+        Ok((matches!(state, 1 | 2) && left > 0).then_some(left as u32))
+    }
+
+    // QueuedTimer.ReadFromTickTimer uses a relative count in older saves.
+    fn queued_ticks(&mut self, queue: i64, ctx: &str) -> Result<Option<u32>, SaveError> {
+        let _restart = self.read_bool(ctx)?;
+        let state = self.read_i32(ctx)?;
+        let _wait = self.read_i32(ctx)?;
+        let left = if self.version < save_version::ALPHA_0_10_0 {
+            i64::from(self.read_i32(ctx)?)
+        } else {
+            let scheduled = self.read_i64(ctx)?;
+            let paused = self.read_i32(ctx)?;
+            if state == 1 {
+                i64::from(paused)
+            } else {
+                scheduled.saturating_sub(queue)
+            }
+        };
+        // TimerQueue.Tick increments before dispatching even overdue timers.
+        Ok(matches!(state, 1 | 2).then(|| left.clamp(1, i32::MAX as i64) as u32))
+    }
+
     /// Skips a serialized `QueuedTimer` (13 bytes `< Alpha0_10_0`, 21 bytes `>= Alpha0_10_0`).
     fn skip_queued_timer(&mut self, ctx: &str) -> Result<(), SaveError> {
         if self.version < save_version::ALPHA_0_10_0 {
@@ -577,10 +612,12 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         header,
         entity_count,
         skill_xp: BTreeMap::new(),
+        locked_bank_items: BTreeSet::new(),
         bank_quantities: BTreeMap::new(),
         currencies: BTreeMap::new(),
         shop_purchases: BTreeMap::new(),
         completed_quests: BTreeSet::new(),
+        claimable_quests: BTreeSet::new(),
         active_quest_steps: BTreeMap::new(),
         owned_pets: BTreeSet::new(),
         toolbelts: BTreeMap::new(),
@@ -606,6 +643,7 @@ pub fn decode_uncompressed_save(raw: &[u8]) -> Result<DecodedSave, SaveError> {
         active_rare_bonus_events: BTreeMap::new(),
         slayer_masters: BTreeMap::new(),
         farming_plots: BTreeMap::new(),
+        ranching_snapshot: None,
         ranching_lands: BTreeMap::new(),
         ranching_discovered_variants: BTreeMap::new(),
         ranching_blacklisted_treats: BTreeSet::new(),
@@ -722,12 +760,14 @@ fn decode_bank_inventory(
             let is_placeholder = cursor.read_bool(&format!(
                 "BankTab[{tab_idx}].Stack[{stack_idx}].Placeholder"
             ))?;
-            if cursor.version >= save_version::ALPHA_0_4_4 {
-                let _is_locked =
-                    cursor.read_bool(&format!("BankTab[{tab_idx}].Stack[{stack_idx}].Locked"))?;
-            }
+            let is_locked = cursor.version >= save_version::ALPHA_0_4_4
+                && cursor.read_bool(&format!("BankTab[{tab_idx}].Stack[{stack_idx}].Locked"))?;
             let item_id =
                 cursor.read_string(&format!("BankTab[{tab_idx}].Stack[{stack_idx}].Item"))?;
+            // Any locked stack protects the item, even before a placeholder is filled.
+            if is_locked {
+                out.locked_bank_items.insert(item_id.clone());
+            }
             if !is_placeholder && quantity > 0 {
                 *out.bank_quantities.entry(item_id).or_insert(0) += quantity as u64;
             }
@@ -808,8 +848,10 @@ fn decode_quests(cursor: &mut BinCursor<'_>, out: &mut DecodedSave) -> Result<()
         }
 
         // QuestState: 0 = Unstarted, 1 = InProgress, 2 = Completed, 3 = Claimed
-        if state == 2 || state == 3 {
+        if state == 3 {
             out.completed_quests.insert(quest_id);
+        } else if state == 2 {
+            out.claimable_quests.insert(quest_id);
         } else if state == 1 {
             out.active_quest_steps
                 .insert(quest_id, active_step_idx.unwrap_or(completed_steps));
@@ -998,10 +1040,10 @@ fn decode_hunting_journal(
         let mut entry_cursor = cursor.read_region("HuntingAnimalJournalEntry")?;
         let discovered = entry_cursor.read_bool("HuntingJournalEntry.Discovered")?;
         let xp = entry_cursor.read_base_experience("HuntingJournalEntry.Experience")?;
-        if discovered || xp > 0.0 {
-            out.hunting_journal
-                .insert(animal_id, DecodedHuntingJournalEntry { discovered, xp });
-        }
+        // Absence creates a discovered entry in the game. Preserve a saved
+        // false value even at zero XP, as it changes tracking time.
+        out.hunting_journal
+            .insert(animal_id, DecodedHuntingJournalEntry { discovered, xp });
     }
     if cursor.remaining() >= 8 {
         let unique_rare = cursor.read_i32("HuntingJournal.UniqueRareSpeciesFound")?;
@@ -1256,9 +1298,11 @@ fn decode_farming_passive(
     if cursor.read_bool("FarmingPassive.HasSelectedCategory")? {
         let _cat = cursor.read_string("FarmingPassive.SelectedCategory")?;
     }
-    if cursor.version >= save_version::ALPHA_0_10_0 {
-        let _timer_queue_tick = cursor.read_i64("FarmingPassive.PlotTimerQueue")?;
-    }
+    let queue = if cursor.version >= save_version::ALPHA_0_10_0 {
+        cursor.read_i64("FarmingPassive.PlotTimerQueue")?
+    } else {
+        0
+    };
     let plot_count = cursor.read_count("FarmingPassive.PlotCount")?;
     for _ in 0..plot_count {
         let plot_id = cursor.read_string("FarmingPassive.PlotId")?;
@@ -1288,25 +1332,38 @@ fn decode_farming_passive(
         let state_kind = p_cursor.read_i32("ActiveFarmingPlot.StateKind")?;
         let unlocked = state_kind != 0;
         let is_growing = state_kind == 2;
+        let mut crop = None;
         let (planted_recipe, providing_bonuses) = match state_kind {
             0 | 1 => (None, false),
             2 => {
                 let recipe = p_cursor.read_string("FarmingGrowing.Recipe")?;
-                p_cursor.skip_queued_timer("FarmingGrowing.Timer")?;
+                crop = p_cursor
+                    .queued_ticks(queue, "FarmingGrowing.Timer")?
+                    .map(|ticks_left| FarmingCrop::Growing { ticks_left });
                 (Some(recipe), false)
             }
             3 => {
                 // FarmingPlotState::Grown — harvestable crop ready for harvest; does NOT provide bonuses.
                 let recipe = p_cursor.read_string("FarmingGrown.Recipe")?;
-                let _qty = p_cursor.read_i32("FarmingGrown.ProductQty")?;
-                let _item = p_cursor.read_string("FarmingGrown.ProductItem")?;
-                let _regrows = p_cursor.read_i32("FarmingGrown.Regrows")?;
+                let quantity = p_cursor.read_i32("FarmingGrown.ProductQty")?;
+                let item_id = p_cursor.read_string("FarmingGrown.ProductItem")?;
+                let regrows_remaining = p_cursor.read_i32("FarmingGrown.Regrows")?.max(0) as u32;
+                crop = Some(FarmingCrop::Ready {
+                    item_id,
+                    quantity: quantity.max(0) as u32,
+                    regrows_remaining,
+                });
                 (Some(recipe), false)
             }
             4 => {
                 let recipe = p_cursor.read_string("FarmingRegrowing.Recipe")?;
-                p_cursor.skip_queued_timer("FarmingRegrowing.Timer")?;
-                let _regrows = p_cursor.read_i32("FarmingRegrowing.Regrows")?;
+                let ticks = p_cursor.queued_ticks(queue, "FarmingRegrowing.Timer")?;
+                let regrows_remaining =
+                    p_cursor.read_i32("FarmingRegrowing.Regrows")?.max(0) as u32;
+                crop = ticks.map(|ticks_left| FarmingCrop::Regrowing {
+                    ticks_left,
+                    regrows_remaining,
+                });
                 (Some(recipe), false)
             }
             5 => {
@@ -1321,6 +1378,7 @@ fn decode_farming_passive(
             out.farming_plots.insert(
                 plot_id,
                 DecodedFarmingPlot {
+                    crop,
                     unlocked: true,
                     recipe_id: planted_recipe,
                     is_growing,
@@ -1340,19 +1398,70 @@ fn decode_farming_passive(
     Ok(())
 }
 
+fn decode_ranching_animal(
+    cursor: &mut BinCursor<'_>,
+    animal_id: String,
+) -> Result<DecodedRanchingAnimal, SaveError> {
+    let mut animal = DecodedRanchingAnimal {
+        animal_id,
+        is_sick: cursor.read_bool("ActiveRanchingAnimal.IsSick")?,
+        hunger: cursor.read_f64("ActiveRanchingAnimal.Hunger")?.max(0.0),
+        safety: cursor.read_f64("ActiveRanchingAnimal.Safety")?.max(0.0),
+        satisfaction: cursor.read_f64("ActiveRanchingAnimal.Satisfaction")?,
+        wants_pets: cursor.read_bool("ActiveRanchingAnimal.WantsPets")?,
+        pet_count: cursor.read_i32("ActiveRanchingAnimal.PetCount")?,
+        ..Default::default()
+    };
+    if cursor.version < save_version::ALPHA_0_8_2 {
+        // ActiveRanchingAnimal.ReadFrom converts raw TicksLeft even for stopped timers.
+        let mut minutes = |ctx| -> Result<f64, SaveError> {
+            let (_, left) = cursor.tick_timer(ctx)?;
+            Ok((f64::from(left) * (1000.0 / 60.0) / 1000.0 / 60.0).ceil())
+        };
+        animal.lifespan_ticks = minutes("ActiveRanchingAnimal.LegacyLifespan")?;
+        animal.pet_ticks = minutes("ActiveRanchingAnimal.LegacyPet")?;
+        animal.variant_ticks = minutes("ActiveRanchingAnimal.LegacyVariant")?;
+    }
+    let variant = cursor.read_string("ActiveRanchingAnimal.VariantId")?;
+    animal.variant_id = (!variant.is_empty()).then_some(variant);
+    for _ in 0..cursor.read_count("ActiveRanchingAnimal.TreatCount")? {
+        let active = cursor.read_bool("ActiveRanchingAnimal.TreatActive")?;
+        let item = cursor.read_string("ActiveRanchingAnimal.TreatItem")?;
+        if active {
+            animal.active_treats.insert(item);
+        } else {
+            animal.active_treats.remove(&item);
+        }
+    }
+    if cursor.version >= save_version::ALPHA_0_8_2 {
+        animal.lifespan_ticks = cursor.read_f64("ActiveRanchingAnimal.LifespanTicks")?;
+        animal.variant_ticks = cursor.read_f64("ActiveRanchingAnimal.VariantTicks")?;
+        animal.pet_ticks = cursor.read_f64("ActiveRanchingAnimal.PetTicks")?;
+    }
+    Ok(animal)
+}
+
 fn decode_ranching_passive(
     cursor: &mut BinCursor<'_>,
     out: &mut DecodedSave,
 ) -> Result<(), SaveError> {
-    cursor.skip_tick_timer("Ranching.MaintenanceTimer")?;
-    cursor.skip_tick_timer("Ranching.FoodConsumptionTimer")?;
-    cursor.skip_tick_timer("Ranching.ProductTimer")?;
-    cursor.skip_tick_timer("Ranching.TreatTimer")?;
+    let timers = RanchingSnapshot {
+        maintenance_ticks: cursor.remaining_ticks("Ranching.MaintenanceTimer")?,
+        food_ticks: cursor.remaining_ticks("Ranching.FoodConsumptionTimer")?,
+        product_ticks: cursor.remaining_ticks("Ranching.ProductTimer")?,
+        treat_ticks: cursor.remaining_ticks("Ranching.TreatTimer")?,
+        ..Default::default()
+    };
+    if timers != RanchingSnapshot::default() {
+        out.ranching_snapshot = Some(timers);
+    }
     // 9 tutorial booleans
     let _tutorials = cursor.read_bytes(9, "Ranching.Tutorials")?;
-    if cursor.version >= save_version::ALPHA_0_10_0 {
-        let _land_timer_queue_tick = cursor.read_i64("Ranching.LandTimerQueue")?;
-    }
+    let queue = if cursor.version >= save_version::ALPHA_0_10_0 {
+        cursor.read_i64("Ranching.LandTimerQueue")?
+    } else {
+        0
+    };
     let land_count = cursor.read_count("Ranching.LandCount")?;
     for _ in 0..land_count {
         let land_id = cursor.read_string("Ranching.LandId")?;
@@ -1368,31 +1477,14 @@ fn decode_ranching_passive(
             decoded_land.enclosure_id = Some(enclosure_id);
             let mut e_cursor = l_cursor.read_region("ActiveRanchingEnclosure")?;
             e_cursor.skip_queued_timer("ActiveRanchingEnclosure.BreedTimer")?;
-            let _maintenance = e_cursor.read_f64("ActiveRanchingEnclosure.Maintenance")?;
+            decoded_land.maintenance = e_cursor.read_f64("ActiveRanchingEnclosure.Maintenance")?;
             let animal_count = e_cursor.read_count("ActiveRanchingEnclosure.AnimalCount")?;
             for _ in 0..animal_count {
                 let animal_id = e_cursor.read_string("ActiveRanchingEnclosure.AnimalId")?;
                 let mut a_cursor = e_cursor.read_region("ActiveRanchingAnimal")?;
-                let _is_sick = a_cursor.read_bool("ActiveRanchingAnimal.IsSick")?;
-                let _hunger = a_cursor.read_f64("ActiveRanchingAnimal.Hunger")?;
-                let _safety = a_cursor.read_f64("ActiveRanchingAnimal.Safety")?;
-                let _satisfaction = a_cursor.read_f64("ActiveRanchingAnimal.Satisfaction")?;
-                let _wants_pets = a_cursor.read_bool("ActiveRanchingAnimal.WantsPets")?;
-                let _pet_count = a_cursor.read_i32("ActiveRanchingAnimal.PetCount")?;
-                if a_cursor.version < save_version::ALPHA_0_8_2 {
-                    a_cursor.skip_tick_timer("ActiveRanchingAnimal.LegacyLifespan")?;
-                    a_cursor.skip_tick_timer("ActiveRanchingAnimal.LegacyPet")?;
-                    a_cursor.skip_tick_timer("ActiveRanchingAnimal.LegacyVariant")?;
-                }
-                let variant_id = a_cursor.read_string("ActiveRanchingAnimal.VariantId")?;
-                decoded_land.animals.push(DecodedRanchingAnimal {
-                    animal_id,
-                    variant_id: if variant_id.is_empty() {
-                        None
-                    } else {
-                        Some(variant_id)
-                    },
-                });
+                decoded_land
+                    .animals
+                    .push(decode_ranching_animal(&mut a_cursor, animal_id)?);
             }
             let auto_buy_count = e_cursor.read_count("ActiveRanchingEnclosure.AutoBuyCount")?;
             for _ in 0..auto_buy_count {
@@ -1401,7 +1493,8 @@ fn decode_ranching_passive(
                     .insert(e_cursor.read_string("ActiveRanchingEnclosure.AutoBuyAnimal")?);
             }
             if e_cursor.version >= save_version::ALPHA_0_8_2 {
-                e_cursor.skip_queued_timer("ActiveRanchingEnclosure.CustomTickTimer")?;
+                decoded_land.custom_ticks =
+                    e_cursor.queued_ticks(queue, "ActiveRanchingEnclosure.CustomTickTimer")?;
             }
             if e_cursor.version >= save_version::ALPHA_0_9_5 {
                 let upgrade_count = e_cursor.read_count("ActiveRanchingEnclosure.UpgradeCount")?;
@@ -1720,6 +1813,28 @@ pub fn agility_technique_level_from_xp(xp: f64, level_cap: u32) -> u32 {
         }
     }
     level
+}
+
+#[cfg(test)]
+#[test]
+fn crop_timer_legacy_and_queue_states() {
+    for (version, state, scheduled, expected) in [
+        (20, 2, 0i64, Some(45)),
+        (34, 1, 999, Some(45)),
+        (34, 2, 99, Some(1)),
+        (34, 2, 100, Some(1)),
+        (34, 0, 999, None),
+    ] {
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&i32::to_le_bytes(state));
+        bytes.extend_from_slice(&1000i32.to_le_bytes());
+        if version >= save_version::ALPHA_0_10_0 {
+            bytes.extend_from_slice(&scheduled.to_le_bytes());
+        }
+        bytes.extend_from_slice(&45i32.to_le_bytes());
+        let mut cursor = BinCursor::new(&bytes, version);
+        assert_eq!(cursor.queued_ticks(100, "test").unwrap(), expected);
+    }
 }
 
 #[cfg(test)]

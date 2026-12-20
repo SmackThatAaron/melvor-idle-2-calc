@@ -91,6 +91,11 @@ pub enum SourceKind {
     BuryItem {
         item_id: String,
     },
+    /// A finite GP plan may sell a separate, newly harvested batch.
+    SellItem {
+        item_id: String,
+        harvest_source_id: String,
+    },
     RewardMode {
         skill_id: String,
         reward_mode_id: String,
@@ -132,6 +137,9 @@ pub struct AcquisitionIndex {
     item_sources: BTreeMap<String, Vec<IndexedSource>>,
     currency_sources: BTreeMap<String, Vec<IndexedSource>>,
     lookup: RequirementLookup,
+    /// Shared by the encounter sampler and desktop prewarm keys.
+    #[serde(default)]
+    pub statistic_inputs: Option<crate::statistic_inputs::StatisticInputs>,
 }
 
 impl AcquisitionIndex {
@@ -240,30 +248,14 @@ impl AcquisitionIndex {
             if let Some(ess) = &r.essence_item {
                 push_item(ess, make_src(None));
             }
+            for item_id in catalog
+                .mining_stone_items
+                .iter()
+                .chain(&catalog.mining_essence_items)
+            {
+                push_item(item_id, make_src(None));
+            }
         }
-        // Global Mining bonus drops (StoneItemChance / EssenceItemChance).
-        for item_id in catalog
-            .mining_stone_items
-            .iter()
-            .chain(catalog.mining_essence_items.iter())
-        {
-            push_item(
-                item_id,
-                IndexedSource {
-                    source_id: format!("gather:MelvorBase:Mining:GlobalBonus:{item_id}"),
-                    kind: SourceKind::Gathering {
-                        skill_id: "MelvorBase:Mining".to_string(),
-                        recipe_id: "MelvorBase:MiningGlobalBonus".to_string(),
-                    },
-                    label: "Mining (Bonus Proc)".to_string(),
-                    skill_id: Some("MelvorBase:Mining".to_string()),
-                    expected_quantity_per_action: None,
-                    requirements: Vec::new(),
-                    any_of_requirement_groups: Vec::new(),
-                },
-            );
-        }
-
         // 3. Fishing
         for (id, r) in &catalog.fishing_recipes {
             let reqs = catalog.effective_fishing_recipe_requirements(r);
@@ -292,8 +284,12 @@ impl AcquisitionIndex {
             for sp in &r.special_products {
                 push_item(&sp.item_id, make_src(Some(sp.quantity as f64 * sp.chance)));
             }
-            if let Some(junk) = &r.junk_item {
-                push_item(junk, make_src(Some((1.0 - r.fish_chance).max(0.0))));
+            // Guaranteed fish spots still name a junk item in the catalog.
+            // The game's fish and reroll bonuses can only shrink this chance.
+            if let Some(junk) = &r.junk_item
+                && r.fish_chance < 1.0
+            {
+                push_item(junk, make_src(Some(1.0 - r.fish_chance)));
             }
         }
 
@@ -305,7 +301,7 @@ impl AcquisitionIndex {
                 .get(&r.skill_id)
                 .map(String::as_str)
                 .unwrap_or(&r.skill_id);
-            for prod in &r.products {
+            for prod in r.possible_products() {
                 push_item(
                     &prod.item_id,
                     IndexedSource {
@@ -1359,6 +1355,7 @@ impl AcquisitionIndex {
             item_sources,
             currency_sources,
             lookup,
+            statistic_inputs: crate::statistic_inputs::collect(catalog),
         }
     }
 
@@ -1412,6 +1409,59 @@ impl AcquisitionIndex {
         results
     }
 
+    /// Like `sources_for_item(..., true)` but retain the concrete prerequisites
+    /// of each possible location. The UI's single "AreaUnlock" explanation is
+    /// deliberately opaque. A planner needs one AND group per alternative so it
+    /// can fund a mill or permit, then recheck the original source.
+    pub fn planning_sources_for_item(
+        &self,
+        item_id: &str,
+        profile: &PlayerProfile,
+    ) -> Vec<CandidateSource> {
+        let mut sources = self.sources_for_item(item_id, profile, true);
+        let Some(index) = self.item_sources.get(item_id) else {
+            return sources;
+        };
+        let mut alternatives = Vec::new();
+        for (candidate, source) in sources.iter_mut().zip(index) {
+            if !candidate
+                .status
+                .unmet()
+                .iter()
+                .any(|u| u.kind == "AreaUnlock")
+            {
+                continue;
+            }
+            let direct = candidate
+                .status
+                .unmet()
+                .iter()
+                .filter(|u| u.kind != "AreaUnlock")
+                .cloned()
+                .collect::<Vec<_>>();
+            for (i, (_, requirements)) in source.any_of_requirement_groups.iter().enumerate() {
+                let mut unmet = direct.clone();
+                let area = evaluate_requirements_with_lookup(requirements, profile, &self.lookup);
+                for missing in area.unmet() {
+                    if !unmet.contains(missing) {
+                        unmet.push(missing.clone());
+                    }
+                }
+                let status = RequirementStatus::Locked(unmet);
+                if i == 0 {
+                    candidate.status = status;
+                } else if status != candidate.status {
+                    alternatives.push(CandidateSource {
+                        status,
+                        ..candidate.clone()
+                    });
+                }
+            }
+        }
+        sources.extend(alternatives);
+        sources
+    }
+
     /// Returns all valid acquisition sources for `currency_id` (e.g. `MelvorBase:SlayerCoins`,
     /// `MelvorBase:PrayerPoints`, `MelvorBase:GoldPieces`).
     pub fn sources_for_currency(
@@ -1444,6 +1494,37 @@ impl AcquisitionIndex {
     }
 
     fn evaluate_source(&self, src: &IndexedSource, profile: &PlayerProfile) -> RequirementStatus {
+        // Quest access permits starting the work. Only the game's completed,
+        // unclaimed state permits collecting its bundle. Requirements used
+        // to start the quest no longer apply once its steps are finished.
+        if let SourceKind::QuestReward { quest_id } = &src.kind {
+            let claimed = profile.has_completed_quest(quest_id);
+            if !claimed && profile.claimable_quests.contains(quest_id) {
+                return RequirementStatus::Unlocked;
+            }
+            return RequirementStatus::Locked(vec![UnmetRequirement {
+                kind: "QuestReward".into(),
+                description: if claimed {
+                    "Quest reward already claimed".into()
+                } else {
+                    "Finish all quest steps to claim this reward".into()
+                },
+                target_id: Some(quest_id.clone()),
+                required: None,
+                current: None,
+            }]);
+        }
+        if let SourceKind::MasteryGuildReward { bonus_id, .. } = &src.kind
+            && profile.mastery_guild_bonuses.contains(bonus_id)
+        {
+            return RequirementStatus::Locked(vec![UnmetRequirement {
+                kind: "MasteryGuildReward".into(),
+                description: "Mastery reward already received".into(),
+                target_id: Some(bonus_id.clone()),
+                required: None,
+                current: None,
+            }]);
+        }
         let mut unmet = Vec::new();
         if let RequirementStatus::Locked(mut direct_unmet) =
             evaluate_requirements_with_lookup(&src.requirements, profile, &self.lookup)

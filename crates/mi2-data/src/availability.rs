@@ -49,7 +49,7 @@ pub struct Tier1FilterStats {
 ///
 /// Always hard-strips:
 /// 1. All `FiremakingBonfire` entries and `ShopPurchase:UnlockBonfire`
-/// 2. All DLL-verified disabled / impossible-level (`> 120`) features (`RingSlot2`, `UniqueCombatSlot`, `Distillery`, etc.)
+/// 2. All DLL-verified disabled / impossible-level (`> 99`) features (`RingSlot2`, `UniqueCombatSlot`, `Distillery`, etc.)
 /// 3. Objects unreferenced by live `EntityConfig` registries (and transitive closures)
 /// 4. Items unreachable via fixed-point obtainability from live acquisition roots
 ///
@@ -80,7 +80,7 @@ pub fn apply_tier1_availability_gate(
     catalog.firemaking_bonfires.clear();
     stats.live_bonfires = 0;
 
-    // Strip impossible-level (> 120) entries on skills, recipe categories/subcategories,
+    // Strip impossible-level (> 99) entries on skills, recipe categories/subcategories,
     // and item capabilities (Equipment, Toolbelt, Openable) unconditionally before reachability.
     catalog
         .skills
@@ -159,7 +159,7 @@ pub fn apply_tier1_availability_gate(
         });
     }
 
-    // 2. Equipment & Prayer slots (strip RingSlot2, UniqueCombatSlot, Level > 120, unattached).
+    // 2. Equipment & Prayer slots (strip RingSlot2, UniqueCombatSlot, Level > 99, unattached).
     let combat_present = entity_config.contains_key("MelvorBase:Combat");
     let equip_slot_ec = ec_set("MelvorBase:Combat", "EquipmentSlots");
     retain_by_ec(
@@ -203,6 +203,9 @@ pub fn apply_tier1_availability_gate(
     retain_by_ec(&mut catalog.pets, &pets_ec, !pets_ec.is_empty(), |_, _| {
         true
     });
+    catalog
+        .pet_xp_triggers
+        .retain(|id, _| catalog.pets.contains_key(id));
 
     let mg_cats_ec = ec_union_field("MasteryGuildCategories");
     retain_by_ec(
@@ -237,6 +240,10 @@ pub fn apply_tier1_availability_gate(
         !mg_tasks_ec.is_empty(),
         |_, _| true,
     );
+
+    catalog
+        .mastery_guild_triggers
+        .retain(|id, _| catalog.mastery_guild_tasks.contains_key(id));
 
     // 4. Gathering & Artisan skills.
     let wc_present = entity_config.contains_key("MelvorBase:Woodcutting");

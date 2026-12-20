@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use mi2_data::profile::{
     AstrologyConstellationState, ConsumableSlotConfig, DepletionMode, FarmingPlotAssignment,
@@ -18,17 +17,13 @@ use mi2_data::{
     PackSatisfactionBonus, Pet, Prayer, PrayerSlot, RanchingAnimal, RanchingAnimalVariant,
     RanchingEnclosureUpgrade, SchemaWarning, SchemaWarningKind, ShopProvides, ShopPurchase,
     StatKey, ThievingDistraction, ThievingHeistBonus, ThievingLocation, ThievingRecipe,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeatherType, WoodcuttingRecipe, load_catalog,
+    ToolbeltCapability, ToolbeltSlot, TypedData, WeatherType, WoodcuttingRecipe,
 };
-use mi2_pck::ExtractedBundle;
-use mi2_pck::extract_game_bundle;
-use mi2_pck::steam::detect_melvor_install;
 use mi2_sim::stats::{
     AutoEatConfig, AutoEatState, BASE_AUTO_EAT_EFFICIENCY, BASE_AUTO_EAT_LIMIT,
     BASE_AUTO_EAT_THRESHOLD, ModifierContext, ModifierSourceKind, aggregate_stats,
 };
 use serde_json::json;
-use tempfile::TempDir;
 
 fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     (a - b).abs() <= eps
@@ -1767,30 +1762,9 @@ fn test_unmodeled_modifiers_clamping_and_zero_bonfires() {
     );
 }
 
-struct SharedRealBundle {
-    _tempdir: TempDir,
-    _bundle: ExtractedBundle,
-    catalog: GameCatalog,
-}
-
-static REAL_BUNDLE: OnceLock<Option<SharedRealBundle>> = OnceLock::new();
-
-fn real_catalog() -> Option<&'static GameCatalog> {
-    REAL_BUNDLE
-        .get_or_init(|| {
-            let install = detect_melvor_install(None).ok()?;
-            let tempdir = TempDir::new().ok()?;
-            let bundle = extract_game_bundle(&install, tempdir.path()).ok()?;
-            let catalog = load_catalog(&bundle).ok()?;
-            Some(SharedRealBundle {
-                _tempdir: tempdir,
-                _bundle: bundle,
-                catalog,
-            })
-        })
-        .as_ref()
-        .map(|s| &s.catalog)
-}
+#[path = "support/real_catalog.rs"]
+mod installed;
+use installed::real_catalog;
 
 #[test]
 fn test_real_melvor_base_catalog_stats_and_autoeat() {

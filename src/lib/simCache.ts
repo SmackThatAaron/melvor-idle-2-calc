@@ -1,34 +1,97 @@
+import { canonicalSettings, type PlannerRequest, type PlannerReport } from "./planner";
+import {
+  buildProfileCatalogFingerprintInternal,
+  createFingerprintPlan,
+  sortedStrings,
+  stableHash,
+  type FingerprintProjectionOptions,
+} from "./fingerprint";
 import type {
+  AfkSchedule,
+  AfkScheduleReport,
   CatalogIndexDto,
   ChainRequest,
   ChainSimulationReport,
+  CombatLabReport,
+  CombatLabRequest,
   MasteryRushReport,
   MasteryRushRequest,
   PlayerProfile,
   QuestProgressionReport,
   RankingRequest,
+  SeedFinderReport,
+  SeedFinderRequest,
   SkillRankingRow,
+  ThievingSafetyAdvisory,
   UpgradeRoiReport,
   UpgradeRoiRequest,
 } from "./types";
 
-const CACHE_VERSION = 9;
-const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
+function isTauriDesktop(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
 
-const MAX_RANKINGS_ENTRIES = 20;
-const MAX_CHAIN_ENTRIES = 60;
-const MAX_ROI_ENTRIES = 40;
-const MAX_MASTERY_ENTRIES = 80;
-const MAX_QUESTS_ENTRIES = 12;
+// Reports from earlier engines cannot be used as provisional results either.
+const CACHE_VERSION = 35;
+const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
+const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
+
+// Room for Companion's per-skill results plus the global warm set for
+// two active profiles. Keep a global bound for large native reports.
+const MAX_RANKINGS_ENTRIES = 64;
+const MAX_CHAIN_ENTRIES = 80;
+const MAX_ROI_ENTRIES = 50;
+const MAX_MASTERY_ENTRIES = 120;
+const MAX_QUESTS_ENTRIES = 16;
+const MAX_COMBAT_ENTRIES = 40;
+const MAX_AFK_ENTRIES = 40;
+const MAX_THIEVING_ENTRIES = 20;
+const MAX_SEEDS_ENTRIES = 32;
+
+export type CacheBucketName =
+  | "rankings"
+  | "chain"
+  | "roi"
+  | "mastery"
+  | "quests"
+  | "combat"
+  | "afk"
+  | "thieving"
+  | "planner"
+  | "seeds";
+
+const ALL_BUCKETS: Array<[CacheBucketName, number]> = [
+  ["rankings", MAX_RANKINGS_ENTRIES],
+  ["chain", MAX_CHAIN_ENTRIES],
+  ["roi", MAX_ROI_ENTRIES],
+  ["mastery", MAX_MASTERY_ENTRIES],
+  ["quests", MAX_QUESTS_ENTRIES],
+  ["combat", MAX_COMBAT_ENTRIES],
+  ["afk", MAX_AFK_ENTRIES],
+  ["thieving", MAX_THIEVING_ENTRIES],
+  ["seeds", MAX_SEEDS_ENTRIES],
+  ["planner", 48],
+];
 
 export interface CachedEntry<T> {
   key: string;
+  /** Logical slot key independent of profile/catalog fingerprint: `<prefix>:<profileId>:<reqSig>` */
+  slotKey: string;
+  /** Profile+catalog fingerprint this entry was computed against */
+  fingerprint: string;
   profileId: string;
   savedAtMs: number;
   value: T;
 }
 
-type CacheBucketName = "rankings" | "chain" | "roi" | "mastery" | "quests";
+export interface CacheLookupResult<T> {
+  entry: CachedEntry<T>;
+  /** `true` when this entry came from a prior profile/catalog fingerprint and is awaiting fresh replacement. */
+  isPrior: boolean;
+}
 
 const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> = {
   rankings: new Map(),
@@ -36,10 +99,36 @@ const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> 
   roi: new Map(),
   mastery: new Map(),
   quests: new Map(),
+  combat: new Map(),
+  afk: new Map(),
+  thieving: new Map(),
+  seeds: new Map(),
+  planner: new Map(),
 };
 
 const hydratedBuckets = new Set<CacheBucketName>();
 const cacheListeners = new Set<(bucket: CacheBucketName, key: string) => void>();
+
+// Serialized per-bucket disk write queues so rapid cache updates never race or overlap.
+const diskWriteChains = new Map<CacheBucketName, Promise<void>>();
+// Coalesced pending disk ops: serialize lazily on flush so burst updates skip redundant JSON.stringify work.
+const diskWritePending = new Map<CacheBucketName, "write" | "delete">();
+let ipcModulePromise: Promise<typeof import("./ipc")> | null = null;
+const dirtyDuringLoad = new Set<CacheBucketName>();
+const deletedDuringLoad = new Set<string>();
+let generation = 0;
+let diskInitPromise: Promise<void> | null = null;
+let diskHydrated = false;
+
+function loadIpcModule(): Promise<typeof import("./ipc")> {
+  if (!ipcModulePromise) {
+    ipcModulePromise = import("./ipc").catch((err) => {
+      ipcModulePromise = null;
+      throw err;
+    });
+  }
+  return ipcModulePromise;
+}
 
 export function subscribeSimCache(
   listener: (bucket: CacheBucketName, key: string) => void,
@@ -63,7 +152,6 @@ function notifySimCacheListeners(bucket: CacheBucketName, key: string) {
 function getStorage(): Storage | null {
   try {
     if (typeof window === "undefined" || !window.localStorage) return null;
-    // Probe availability (jsdom / Node warnings or private mode)
     const ls = window.localStorage;
     if (typeof ls.getItem !== "function" || typeof ls.setItem !== "function") {
       return null;
@@ -74,135 +162,232 @@ function getStorage(): Storage | null {
   }
 }
 
-function stableStringify(value: unknown): string {
-  if (value === null || value === undefined) return "null";
-  if (typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => stableStringify(v)).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+function parseCacheKeyParts(
+  key: string,
+): { prefix: string; fingerprint: string; reqSig: string } | null {
+  const parts = key.split(":");
+  if (parts.length !== 3) return null;
+  return { prefix: parts[0], fingerprint: parts[1], reqSig: parts[2] };
 }
 
-/** Deterministic 64-bit dual FNV-1a hash encoded in base36 for compact cache keys. */
-function fastHash(input: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < input.length; i += 1) {
-    const c = input.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + ((i & 0xff) << 1);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}_${input.length.toString(36)}`;
+export function buildSlotKeyFromCacheKey(key: string, profileId: string): string {
+  const parts = parseCacheKeyParts(key);
+  if (!parts) return `${key}:${profileId}`;
+  return `${parts.prefix}:${profileId}:${parts.reqSig}`;
+}
+
+function extractFingerprintFromCacheKey(key: string): string {
+  return parseCacheKeyParts(key)?.fingerprint ?? "";
 }
 
 /**
- * Computes a deterministic fingerprint over all character stats, unlocks, gear, consumables,
- * keep list, schedule, weather, and synced game catalog version.
- * Any save import, stat edit, gear change, or game patch produces a new fingerprint.
+ * Computes a deterministic fingerprint over all gameplay-relevant character stats, unlocks,
+ * discoveries, statistics, gear, consumables, bank stock, keep list, schedule, weather,
+ * and synced game catalog version.
+ *
+ * Import metadata (name, timestamp, source path and source save version) is excluded so
+ * re-importing an unchanged save or restarting the app never triggers spurious recomputation.
  */
 export function buildProfileCatalogFingerprint(
   profile: PlayerProfile,
   catalog: CatalogIndexDto | null,
+  // Startup observes all counters. Only Mastery Rush reads individual task
+  // progress, and only for its own skill. Ranks and bonuses still affect all sims.
+  taskScope?: string | null,
+  scheduleSensitive = true,
 ): string {
-  const payload = {
-    v: CACHE_VERSION,
-    catalog: catalog?.fingerprint
-      ? {
-          md5: catalog.fingerprint.melvor_base_md5,
-          size: catalog.fingerprint.binary_size,
-          mtime: catalog.fingerprint.binary_mtime_secs,
-          entries: catalog.fingerprint.pck_entry_count,
-        }
-      : catalog?.namespace ?? "none",
-    profile: {
-      id: profile.id,
-      gamemode: profile.gamemode,
-      saveVer: profile.source_save_version ?? null,
-      skills: profile.skills,
-      shop: profile.shop_purchases,
-      quests: profile.completed_quests,
-      questSteps: profile.active_quest_steps,
-      mgRanks: profile.mastery_guild_ranks,
-      mgTasks: profile.mastery_guild_task_progress ?? null,
-      mgBonuses: profile.mastery_guild_bonuses,
-      pets: profile.owned_pets,
-      eq: profile.equipped_items,
-      tb: profile.equipped_toolbelt_items,
-      huntJournal: profile.hunting_journal,
-      agilityTech: profile.agility_techniques,
-      agilityShortcuts: profile.agility_shortcuts,
-      astro: profile.astrology_constellations,
-      astroEv: profile.active_astrology_bonus_event ?? null,
-      rareEv: profile.active_rare_bonus_events ?? null,
-      farmPlots: profile.unlocked_farming_plots,
-      ranchLands: profile.unlocked_ranching_lands,
-      ranchEnc: profile.unlocked_ranching_enclosures,
-      thievDist: profile.thieving_distractions,
-      thievHeist: profile.thieving_heist_bonuses,
-      prefSources: profile.preferred_sources,
-      keepItems: profile.keep_items ?? [],
-      demo: profile.is_demo,
-      ownedPool: profile.owned_pool,
-      loadouts: profile.skill_loadouts,
-      slayer: profile.slayer_preferences,
-      farming: profile.farming,
-      ranching: profile.ranching,
-      afk: profile.afk_schedule,
-      offlineCap: profile.offline_cap_hours ?? null,
-      weather: profile.time_weather,
+  return buildProfileCatalogFingerprintInternal(profile, catalog, CACHE_VERSION, {
+    taskScope,
+    scheduleSensitive,
+  });
+}
+
+// Version only requests whose results include the AFK simulation.
+const scheduleModel = { schedule_model: 6 };
+
+function extractRoiTargetItem(target: UpgradeRoiRequest["target"]): string | undefined {
+  return "Item" in target
+    ? target.Item.item_id
+    : "Passive" in target && "Ranching" in target.Passive
+      ? target.Passive.Ranching.target_item_id ?? undefined
+      : "SkillAction" in target && "Fishing" in target.SkillAction
+        ? target.SkillAction.Fishing.priority_product_id ?? undefined
+        : undefined;
+}
+
+function rankingsReqSig(req: RankingRequest): string {
+  return stableHash({
+    skill_id: req.skill_id ?? null,
+    objective: req.objective ?? "TrueNetGpPerHr",
+    schedule_aware: Boolean(req.schedule_aware),
+    ...(req.schedule_aware || req.objective === "BestAfkSchedule" ? scheduleModel : {}),
+    preview_locked: Boolean(req.preview_locked),
+    use_bank_stock: Boolean(req.use_bank_stock),
+    optimize_owned_gear: req.optimize_owned_gear !== false,
+    include_craft_ups: req.include_craft_ups !== false,
+  });
+}
+
+function roiReqSig(req: UpgradeRoiRequest): string {
+  return stableHash({
+    target: req.target,
+    objective: req.objective ?? "TrueNetGpPerHr",
+    use_bank_stock: req.use_bank_stock !== false,
+    include_unaffordable: req.include_unaffordable !== false,
+    max_results: req.max_results ?? 12,
+    seed: req.seed ?? null,
+  });
+}
+
+function masteryRushReqSig(req: MasteryRushRequest): string {
+  return stableHash({
+    skill_id: req.skill_id,
+    mastery_model: 7,
+    // Toggling schedules must not evict the last compatible estimate.
+    // Bank and XP changes still replace the corresponding schedule's slot.
+    schedule: req.profile.afk_schedule,
+    offlineCap: req.profile.offline_cap_hours ?? null,
+    target_rank_id: req.target_rank_id ?? null,
+    use_bank_stock: req.use_bank_stock !== false,
+    include_locked: Boolean(req.include_locked),
+    min_thieving_success_chance:
+      req.skill_id === "MelvorBase:Thieving"
+        ? req.min_thieving_success_chance ?? 0
+        : 0,
+  });
+}
+
+function questProgressionReqSig(
+  useBankStock: boolean,
+  minThievingSuccessChance: number,
+): string {
+  return stableHash({
+    use_bank_stock: useBankStock,
+    min_thieving_success_chance: minThievingSuccessChance,
+  });
+}
+
+function plannerReqSig(req: PlannerRequest, catalog: CatalogIndexDto): string {
+  return stableHash({
+    ...canonicalSettings(req),
+    deep: req.deep,
+    schema: "Next" in req.goal ? 14 : "Mastery" in req.goal ? 12 : 11,
+    warnings: catalog.unmodeled_schema_warnings,
+    profileSchema: req.profile.schema_version,
+  });
+}
+
+function plannerProjectionOpts(req: PlannerRequest): FingerprintProjectionOptions {
+  if ("Next" in req.goal) {
+    return { projectOutputStock: false, taskScope: undefined };
+  }
+  return {
+    projectOutputStock: true,
+    target: "Item" in req.goal ? req.goal.Item.item_id : undefined,
+    override: "Combat" in req.goal ? req.goal.Combat.loadout_override : undefined,
+    mastery: "Mastery" in req.goal ? req.goal.Mastery.skill_id : undefined,
+    taskScope: "Mastery" in req.goal ? req.goal.Mastery.skill_id : null,
+  };
+}
+
+export interface PrewarmKeyPlan {
+  buildRankingsCacheKey(req: RankingRequest): string;
+  buildMasteryRushCacheKey(req: MasteryRushRequest): string;
+  buildQuestProgressionCacheKey(useBankStock?: boolean, minThievingSuccessChance?: number): string;
+  buildPlannerCacheKey(req: PlannerRequest): string;
+  buildRoiCacheKey(req: UpgradeRoiRequest): string;
+}
+
+/**
+ * Creates a single-pass key builder scoped strictly to one synchronous prewarm planning phase.
+ * Reuses pre-serialized static profile/catalog chunks and projection metadata across all jobs
+ * without ever caching by reference across mutable profile snapshots.
+ */
+export function createPrewarmKeyPlan(
+  profile: PlayerProfile,
+  catalog: CatalogIndexDto,
+): PrewarmKeyPlan {
+  const fpPlan = createFingerprintPlan(profile, catalog, CACHE_VERSION);
+  return {
+    buildRankingsCacheKey(req: RankingRequest): string {
+      const pf = fpPlan.fingerprint({
+        projectOutputStock: true,
+        taskScope: null,
+        scheduleSensitive: Boolean(req.schedule_aware || req.objective === "BestAfkSchedule"),
+      });
+      return `rk:${pf}:${rankingsReqSig(req)}`;
+    },
+    buildMasteryRushCacheKey(req: MasteryRushRequest): string {
+      const pf = fpPlan.fingerprint({
+        projectOutputStock: true,
+        target: null,
+        override: null,
+        mastery: req.skill_id,
+        taskScope: req.skill_id,
+      });
+      return `mr:${pf}:${masteryRushReqSig(req)}`;
+    },
+    buildQuestProgressionCacheKey(useBankStock = true, minThievingSuccessChance = 0.85): string {
+      const pf = fpPlan.fingerprint({
+        projectOutputStock: false,
+        taskScope: null,
+      });
+      return `qp:${pf}:${questProgressionReqSig(useBankStock, minThievingSuccessChance)}`;
+    },
+    buildPlannerCacheKey(req: PlannerRequest): string {
+      const pf = fpPlan.fingerprint(plannerProjectionOpts(req));
+      return `route:${pf}:${plannerReqSig(req, catalog)}`;
+    },
+    buildRoiCacheKey(req: UpgradeRoiRequest): string {
+      const pf = fpPlan.fingerprint({
+        projectOutputStock: true,
+        target: extractRoiTargetItem(req.target),
+        taskScope: null,
+      });
+      return `roi:${pf}:${roiReqSig(req)}`;
     },
   };
-  return fastHash(stableStringify(payload));
 }
 
 export function buildRankingsCacheKey(
   req: RankingRequest,
   catalog: CatalogIndexDto | null,
 ): string {
-  const pf = buildProfileCatalogFingerprint(req.profile, catalog);
-  const reqSig = fastHash(
-    stableStringify({
-      skill_id: req.skill_id ?? null,
-      objective: req.objective ?? "TrueNetGpPerHr",
-      schedule_aware: Boolean(req.schedule_aware),
-      preview_locked: Boolean(req.preview_locked),
-      use_bank_stock: Boolean(req.use_bank_stock),
-      optimize_owned_gear: req.optimize_owned_gear !== false,
-      include_craft_ups: req.include_craft_ups !== false,
-    }),
-  );
-  return `rk:${pf}:${reqSig}`;
+  const pf = buildProfileCatalogFingerprintInternal(req.profile, catalog, CACHE_VERSION, {
+    projectOutputStock: true,
+    taskScope: null,
+    scheduleSensitive: Boolean(req.schedule_aware || req.objective === "BestAfkSchedule"),
+  });
+  return `rk:${pf}:${rankingsReqSig(req)}`;
 }
 
 export function buildChainCacheKey(
   req: ChainRequest,
   catalog: CatalogIndexDto | null,
 ): string {
-  const pf = buildProfileCatalogFingerprint(req.profile, catalog);
-  const reqSig = fastHash(
-    stableStringify({
-      target: req.target,
-      mode: req.mode,
-      denominator: req.denominator,
-      objective: req.objective,
-      target_skill_id: req.target_skill_id ?? null,
-      progression_mode: req.progression_mode ?? null,
-      stage2_trials: req.stage2_trials ?? 10000,
-      preview_locked: Boolean(req.preview_locked),
-      use_bank_for_submaterials: Boolean(req.use_bank_for_submaterials),
-      node_overrides: req.node_overrides ?? {},
-      keep_byproducts: [...(req.keep_byproducts ?? [])].sort(),
-      afk_schedule: req.afk_schedule ?? null,
-      time_weather: req.time_weather ?? null,
-      displace_global_buffs: req.displace_global_buffs ?? null,
-    }),
-  );
+  const pf = buildProfileCatalogFingerprint(req.profile, catalog, null);
+  const reqSig = stableHash({
+    target: req.target,
+    mode: req.mode,
+    ...(req.mode === "AfkSchedule" ? scheduleModel : {}),
+    denominator: req.denominator,
+    objective: req.objective,
+    target_skill_id: req.target_skill_id ?? null,
+    progression_mode: req.progression_mode ?? null,
+    stage1_trials: req.stage1_trials ?? 150,
+    stage2_trials: req.stage2_trials ?? 2000,
+    steady_state_hours: req.steady_state_hours ?? 1,
+    seed: req.seed ?? null,
+    preview_locked: Boolean(req.preview_locked),
+    use_bank_for_submaterials: Boolean(req.use_bank_for_submaterials),
+    ...(req.self_supply_quantity ? { self_supply_quantity: true } : {}),
+    ...(req.fund_gp ? { fund_gp: true, funding_model: 3 } : {}),
+    node_overrides: req.node_overrides ?? {},
+    keep_byproducts: sortedStrings(req.keep_byproducts),
+    afk_schedule: req.afk_schedule ?? null,
+    time_weather: req.time_weather ?? null,
+    displace_global_buffs: req.displace_global_buffs ?? null,
+  });
   return `ch:${pf}:${reqSig}`;
 }
 
@@ -210,37 +395,26 @@ export function buildRoiCacheKey(
   req: UpgradeRoiRequest,
   catalog: CatalogIndexDto | null,
 ): string {
-  const pf = buildProfileCatalogFingerprint(req.profile, catalog);
-  const reqSig = fastHash(
-    stableStringify({
-      target: req.target,
-      objective: req.objective ?? "TrueNetGpPerHr",
-      use_bank_stock: req.use_bank_stock !== false,
-      include_unaffordable: req.include_unaffordable !== false,
-      max_results: req.max_results ?? 12,
-    }),
-  );
-  return `roi:${pf}:${reqSig}`;
+  const pf = buildProfileCatalogFingerprintInternal(req.profile, catalog, CACHE_VERSION, {
+    projectOutputStock: true,
+    target: extractRoiTargetItem(req.target),
+    taskScope: null,
+  });
+  return `roi:${pf}:${roiReqSig(req)}`;
 }
 
 export function buildMasteryRushCacheKey(
   req: MasteryRushRequest,
   catalog: CatalogIndexDto | null,
 ): string {
-  const pf = buildProfileCatalogFingerprint(req.profile, catalog);
-  const reqSig = fastHash(
-    stableStringify({
-      skill_id: req.skill_id,
-      target_rank_id: req.target_rank_id ?? null,
-      use_bank_stock: req.use_bank_stock !== false,
-      include_locked: req.include_locked !== false,
-      min_thieving_success_chance:
-        req.skill_id === "MelvorBase:Thieving"
-          ? Math.round((req.min_thieving_success_chance ?? 0) * 1000)
-          : 0,
-    }),
-  );
-  return `mr:${pf}:${reqSig}`;
+  const pf = buildProfileCatalogFingerprintInternal(req.profile, catalog, CACHE_VERSION, {
+    projectOutputStock: true,
+    target: null,
+    override: null,
+    mastery: req.skill_id,
+    taskScope: req.skill_id,
+  });
+  return `mr:${pf}:${masteryRushReqSig(req)}`;
 }
 
 export function buildQuestProgressionCacheKey(
@@ -249,35 +423,234 @@ export function buildQuestProgressionCacheKey(
   useBankStock = true,
   minThievingSuccessChance = 0.85,
 ): string {
-  const pf = buildProfileCatalogFingerprint(profile, catalog);
-  const reqSig = fastHash(
-    stableStringify({
-      use_bank_stock: useBankStock,
-      min_thieving_success_chance: Math.round(minThievingSuccessChance * 1000),
-    }),
-  );
-  return `qp:${pf}:${reqSig}`;
+  const pf = buildProfileCatalogFingerprint(profile, catalog, null);
+  return `qp:${pf}:${questProgressionReqSig(useBankStock, minThievingSuccessChance)}`;
 }
 
-function hydrateBucket(bucket: CacheBucketName) {
-  if (hydratedBuckets.has(bucket)) return;
-  hydratedBuckets.add(bucket);
-  const storage = getStorage();
-  if (!storage) return;
+export function buildSeedFinderCacheKey(
+  req: SeedFinderRequest,
+  catalog: CatalogIndexDto | null,
+): string {
+  const pf = buildProfileCatalogFingerprint(req.profile, catalog, null);
+  const normalizedTargets = req.targets.filter((t) => t.quantity > 0);
+  const reqSig = stableHash({
+    targets: normalizedTargets,
+    use_bank_stock: req.use_bank_stock ?? true,
+    allow_shop_purchases: Boolean(req.allow_shop_purchases),
+    include_locked: Boolean(req.include_locked),
+    min_thieving_success_chance: req.min_thieving_success_chance ?? 0,
+  });
+  return `sf:${pf}:${reqSig}`;
+}
+
+export function buildCombatLabCacheKey(
+  req: CombatLabRequest,
+  catalog: CatalogIndexDto | null,
+): string {
+  const pf = buildProfileCatalogFingerprint(req.profile, catalog, null);
+  const reqSig = stableHash({
+    target: req.target,
+    loadout_override: req.loadout_override ?? null,
+    food_budget_model: 3,
+    duration_hours: req.duration_hours ?? 1,
+    trials: req.trials ?? 250,
+    seed: req.seed ?? null,
+    progression_mode: req.progression_mode ?? "Dynamic",
+    fighting_slayer_task: Boolean(req.fighting_slayer_task),
+    slayer_master_id: req.slayer_master_id ?? null,
+    time_weather: req.time_weather ?? null,
+  });
+  return `cl:${pf}:${reqSig}`;
+}
+
+export function buildAfkScheduleCacheKey(
+  chainReq: ChainRequest,
+  schedule: AfkSchedule,
+  catalog: CatalogIndexDto | null,
+): string {
+  const pf = buildProfileCatalogFingerprint(chainReq.profile, catalog, null);
+  const reqSig = stableHash({
+    ...scheduleModel,
+    target: chainReq.target,
+    mode: chainReq.mode,
+    seed: chainReq.seed ?? null,
+    stage1_trials: Math.min(24, Math.max(8, chainReq.stage1_trials ?? 150)),
+    target_skill_id: chainReq.target_skill_id ?? null,
+    time_weather: chainReq.time_weather ?? null,
+    use_bank_for_submaterials: Boolean(chainReq.use_bank_for_submaterials),
+    displace_global_buffs: chainReq.displace_global_buffs ?? null,
+    steady_state_hours: chainReq.steady_state_hours ?? 1,
+    denominator: chainReq.denominator,
+    objective: chainReq.objective,
+    preview_locked: Boolean(chainReq.preview_locked),
+    progression_mode: chainReq.progression_mode ?? null,
+    ...(chainReq.self_supply_quantity ? { self_supply_quantity: true } : {}),
+    ...(chainReq.fund_gp ? { fund_gp: true } : {}),
+    node_overrides: chainReq.node_overrides ?? {},
+    keep_byproducts: sortedStrings(chainReq.keep_byproducts),
+    schedule,
+    offline_cap_hours: chainReq.profile.offline_cap_hours ?? null,
+  });
+  return `afk:${pf}:${reqSig}`;
+}
+
+export function buildThievingAdvisoriesCacheKey(
+  profile: PlayerProfile,
+  catalog: CatalogIndexDto | null,
+  minSuccessChance = 0,
+): string {
+  const pf = buildProfileCatalogFingerprint(profile, catalog, null);
+  const reqSig = stableHash({
+    min_success_chance: minSuccessChance,
+  });
+  return `th:${pf}:${reqSig}`;
+}
+
+function hydrateEntriesIntoMap(
+  bucket: CacheBucketName,
+  raw: string | null,
+) {
+  if (!raw) return;
   try {
-    const raw = storage.getItem(`${STORAGE_PREFIX}.${bucket}`);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Array<CachedEntry<unknown>>;
+    const parsed = JSON.parse(raw) as Array<Partial<CachedEntry<unknown>>>;
     if (!Array.isArray(parsed)) return;
     const map = memoryBuckets[bucket];
-    for (const entry of parsed) {
-      if (entry && typeof entry.key === "string" && typeof entry.savedAtMs === "number") {
-        map.set(entry.key, entry);
+    // These results were written in the current session. Preserve their
+    // order at the recent end of the LRU after older disk entries merge.
+    const recent = [...map.values()];
+    const recentSlots = new Set(recent.map((entry) => entry.slotKey));
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item.key === "string" &&
+        typeof item.profileId === "string" &&
+        typeof item.savedAtMs === "number" &&
+        "value" in item
+      ) {
+        if (deletedDuringLoad.has(item.profileId)) {
+          dirtyDuringLoad.add(bucket);
+          continue;
+        }
+        const slotKey = buildSlotKeyFromCacheKey(item.key, item.profileId);
+        if (recentSlots.has(slotKey)) continue;
+        map.set(item.key, {
+          key: item.key,
+          slotKey,
+          fingerprint: extractFingerprintFromCacheKey(item.key),
+          profileId: item.profileId,
+          savedAtMs: item.savedAtMs,
+          value: item.value,
+        });
       }
+    }
+    for (const entry of recent) {
+      map.delete(entry.key);
+      map.set(entry.key, entry);
     }
   } catch {
     // Ignore corrupted storage entries cleanly.
   }
+}
+
+function hydrateBucketSync(bucket: CacheBucketName) {
+  if (hydratedBuckets.has(bucket)) return;
+  hydratedBuckets.add(bucket);
+  if (isTauriDesktop()) {
+    // In Tauri desktop runtime, disk cache is hydrated asynchronously via initSimCachePersistence().
+    return;
+  }
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    const raw = storage.getItem(`${STORAGE_PREFIX}.${bucket}`);
+    hydrateEntriesIntoMap(bucket, raw);
+  } catch {
+    // Ignore storage read errors.
+  }
+}
+
+/**
+ * Hydrates all persistent simulation cache buckets from the native Rust disk cache
+ * (`<cache_dir>/sim_cache/`) on desktop startup so large precomputed caches never hit
+ * WebView's ~5MB `localStorage` quota and survive restarts with zero recomputation.
+ *
+ * Safe to call multiple times (idempotent) and a fast no-op in non-Tauri browser/test runtimes.
+ */
+export function initSimCachePersistence(): Promise<void> {
+  if (diskHydrated) return Promise.resolve();
+  if (!isTauriDesktop()) {
+    for (const [bucket] of ALL_BUCKETS) {
+      hydrateBucketSync(bucket);
+    }
+    diskHydrated = true;
+    return Promise.resolve();
+  }
+  if (diskInitPromise) return diskInitPromise;
+
+  const currentGeneration = generation;
+  diskInitPromise = loadIpcModule()
+    .then(({ loadSimCacheBucket }) =>
+      Promise.all(
+        ALL_BUCKETS.map(async ([bucket]) => {
+          if (generation !== currentGeneration) return;
+          hydratedBuckets.add(bucket);
+          try {
+            const raw = await loadSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
+            if (generation === currentGeneration) hydrateEntriesIntoMap(bucket, raw);
+          } catch {
+            // Missing/unreadable buckets can be rebuilt from new results.
+          }
+        }),
+      ),
+    )
+    .catch(() => { /* Keep the in-memory cache when native IPC is unavailable. */ })
+    .then(() => {
+      if (generation !== currentGeneration) return;
+      diskHydrated = true;
+      diskInitPromise = null;
+      deletedDuringLoad.clear();
+      for (const [bucket, limit] of ALL_BUCKETS) {
+        if (dirtyDuringLoad.delete(bucket)) persistBucket(bucket, limit);
+      }
+    });
+
+  return diskInitPromise;
+}
+
+function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete") {
+  diskWritePending.set(bucket, op);
+  if (diskWriteChains.has(bucket)) {
+    return;
+  }
+  const flush = async () => {
+    try {
+      const { saveSimCacheBucket, deleteSimCacheBucket } = await loadIpcModule();
+      while (diskWritePending.has(bucket)) {
+        const nextOp = diskWritePending.get(bucket);
+        diskWritePending.delete(bucket);
+        try {
+          if (nextOp === "delete") {
+            await deleteSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
+          } else if (nextOp === "write") {
+            const payload = JSON.stringify(Array.from(memoryBuckets[bucket].values()));
+            await saveSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`, payload);
+          }
+        } catch {
+          // Non-fatal disk persistence or serialization error; in-memory cache remains intact.
+        }
+      }
+    } catch {
+      // A failed import should not queue itself again indefinitely.
+      diskWritePending.delete(bucket);
+    } finally {
+      diskWriteChains.delete(bucket);
+      if (diskWritePending.has(bucket)) {
+        const next = diskWritePending.get(bucket)!;
+        scheduleDiskBucketWrite(bucket, next);
+      }
+    }
+  };
+  diskWriteChains.set(bucket, flush());
 }
 
 function persistBucket(bucket: CacheBucketName, maxEntries: number) {
@@ -287,11 +660,23 @@ function persistBucket(bucket: CacheBucketName, maxEntries: number) {
     if (oldestKey === undefined) break;
     map.delete(oldestKey);
   }
+
+  if (isTauriDesktop() && !diskHydrated) {
+    // Never serialize an incomplete bucket over entries still in flight.
+    dirtyDuringLoad.add(bucket);
+    void initSimCachePersistence();
+    return;
+  }
+  if (isTauriDesktop()) {
+    scheduleDiskBucketWrite(bucket, "write");
+    return;
+  }
+
   const storage = getStorage();
   if (!storage) return;
 
   const entries = Array.from(map.values());
-  // Try writing full bucket; on QuotaExceededError, drop oldest entries until it fits.
+  // Fallback for browser preview / tests: drop oldest entries on QuotaExceededError.
   let sliceStart = 0;
   while (sliceStart <= entries.length) {
     try {
@@ -299,13 +684,16 @@ function persistBucket(bucket: CacheBucketName, maxEntries: number) {
       return;
     } catch {
       if (sliceStart >= entries.length) return;
-      sliceStart = Math.min(entries.length, sliceStart + Math.max(1, Math.ceil((entries.length - sliceStart) / 2)));
+      sliceStart = Math.min(
+        entries.length,
+        sliceStart + Math.max(1, Math.ceil((entries.length - sliceStart) / 2)),
+      );
     }
   }
 }
 
 function getFromBucket<T>(bucket: CacheBucketName, key: string): CachedEntry<T> | null {
-  hydrateBucket(bucket);
+  hydrateBucketSync(bucket);
   const map = memoryBuckets[bucket];
   const hit = map.get(key) as CachedEntry<T> | undefined;
   if (!hit) return null;
@@ -315,6 +703,48 @@ function getFromBucket<T>(bucket: CacheBucketName, key: string): CachedEntry<T> 
   return hit;
 }
 
+function getPriorFromBucket<T>(
+  bucket: CacheBucketName,
+  key: string,
+  profileId: string,
+): CachedEntry<T> | null {
+  hydrateBucketSync(bucket);
+  const slotKey = buildSlotKeyFromCacheKey(key, profileId);
+  const compatible = extractFingerprintFromCacheKey(key).split(".")[1];
+  const map = memoryBuckets[bucket];
+  let best: CachedEntry<T> | null = null;
+  for (const entry of map.values()) {
+    if (entry.profileId === profileId && entry.slotKey === slotKey) {
+      if (!compatible || entry.fingerprint.split(".")[1] !== compatible) continue;
+      if (!best || entry.savedAtMs >= best.savedAtMs) {
+        best = entry as CachedEntry<T>;
+      }
+    }
+  }
+  return best;
+}
+
+function getOrPriorFromBucket<T>(
+  bucket: CacheBucketName,
+  key: string,
+  profileId: string,
+): CacheLookupResult<T> | null {
+  const exact = getFromBucket<T>(bucket, key);
+  if (exact?.profileId === profileId) {
+    return { entry: exact, isPrior: false };
+  }
+  const prior = getPriorFromBucket<T>(bucket, key, profileId);
+  if (prior) {
+    return { entry: prior, isPrior: true };
+  }
+  return null;
+}
+
+/**
+ * Stores a freshly computed simulation entry and atomically replaces any older entry for the
+ * same logical slot (`slotKey`), so prior cached items remain available right up until the
+ * new computation completes and replaces them.
+ */
 function setInBucket<T>(
   bucket: CacheBucketName,
   key: string,
@@ -322,23 +752,41 @@ function setInBucket<T>(
   value: T,
   maxEntries: number,
 ): CachedEntry<T> {
-  hydrateBucket(bucket);
+  hydrateBucketSync(bucket);
+  const slotKey = buildSlotKeyFromCacheKey(key, profileId);
+  const fingerprint = extractFingerprintFromCacheKey(key);
   const entry: CachedEntry<T> = {
     key,
+    slotKey,
+    fingerprint,
     profileId,
     savedAtMs: Date.now(),
     value,
   };
   const map = memoryBuckets[bucket];
-  map.delete(key);
+  // Atomically replace any older-fingerprint entry for the exact same logical slot.
+  for (const [existingKey, existingEntry] of map.entries()) {
+    if (existingKey === key || existingEntry.slotKey === slotKey) {
+      map.delete(existingKey);
+    }
+  }
   map.set(key, entry);
   persistBucket(bucket, maxEntries);
   notifySimCacheListeners(bucket, key);
   return entry;
 }
 
+// ==================== Rankings Cache ====================
+
 export function getCachedRankings(key: string): CachedEntry<SkillRankingRow[]> | null {
   return getFromBucket<SkillRankingRow[]>("rankings", key);
+}
+
+export function getCachedOrPriorRankings(
+  key: string,
+  profileId: string,
+): CacheLookupResult<SkillRankingRow[]> | null {
+  return getOrPriorFromBucket<SkillRankingRow[]>("rankings", key, profileId);
 }
 
 export function setCachedRankings(
@@ -349,8 +797,17 @@ export function setCachedRankings(
   return setInBucket("rankings", key, profileId, rows, MAX_RANKINGS_ENTRIES);
 }
 
+// ==================== Chain Simulation Cache ====================
+
 export function getCachedChainReport(key: string): CachedEntry<ChainSimulationReport> | null {
   return getFromBucket<ChainSimulationReport>("chain", key);
+}
+
+export function getCachedOrPriorChainReport(
+  key: string,
+  profileId: string,
+): CacheLookupResult<ChainSimulationReport> | null {
+  return getOrPriorFromBucket<ChainSimulationReport>("chain", key, profileId);
 }
 
 export function setCachedChainReport(
@@ -361,8 +818,17 @@ export function setCachedChainReport(
   return setInBucket("chain", key, profileId, report, MAX_CHAIN_ENTRIES);
 }
 
+// ==================== Upgrade ROI Cache ====================
+
 export function getCachedUpgradeRoi(key: string): CachedEntry<UpgradeRoiReport> | null {
   return getFromBucket<UpgradeRoiReport>("roi", key);
+}
+
+export function getCachedOrPriorUpgradeRoi(
+  key: string,
+  profileId: string,
+): CacheLookupResult<UpgradeRoiReport> | null {
+  return getOrPriorFromBucket<UpgradeRoiReport>("roi", key, profileId);
 }
 
 export function setCachedUpgradeRoi(
@@ -373,8 +839,17 @@ export function setCachedUpgradeRoi(
   return setInBucket("roi", key, profileId, report, MAX_ROI_ENTRIES);
 }
 
+// ==================== Mastery Rush Cache ====================
+
 export function getCachedMasteryRush(key: string): CachedEntry<MasteryRushReport> | null {
   return getFromBucket<MasteryRushReport>("mastery", key);
+}
+
+export function getCachedOrPriorMasteryRush(
+  key: string,
+  profileId: string,
+): CacheLookupResult<MasteryRushReport> | null {
+  return getOrPriorFromBucket<MasteryRushReport>("mastery", key, profileId);
 }
 
 export function setCachedMasteryRush(
@@ -385,10 +860,19 @@ export function setCachedMasteryRush(
   return setInBucket("mastery", key, profileId, report, MAX_MASTERY_ENTRIES);
 }
 
+// ==================== Quest Progression Cache ====================
+
 export function getCachedQuestProgression(
   key: string,
 ): CachedEntry<QuestProgressionReport> | null {
   return getFromBucket<QuestProgressionReport>("quests", key);
+}
+
+export function getCachedOrPriorQuestProgression(
+  key: string,
+  profileId: string,
+): CacheLookupResult<QuestProgressionReport> | null {
+  return getOrPriorFromBucket<QuestProgressionReport>("quests", key, profileId);
 }
 
 export function setCachedQuestProgression(
@@ -399,17 +883,102 @@ export function setCachedQuestProgression(
   return setInBucket("quests", key, profileId, report, MAX_QUESTS_ENTRIES);
 }
 
-/** Removes all cached results associated with `profileId` (e.g. upon re-importing a save). */
+// ==================== Combat Lab Cache ====================
+
+export function getCachedCombatLab(key: string): CachedEntry<CombatLabReport> | null {
+  return getFromBucket<CombatLabReport>("combat", key);
+}
+
+export function getCachedOrPriorCombatLab(
+  key: string,
+  profileId: string,
+): CacheLookupResult<CombatLabReport> | null {
+  return getOrPriorFromBucket<CombatLabReport>("combat", key, profileId);
+}
+
+export function setCachedCombatLab(
+  key: string,
+  profileId: string,
+  report: CombatLabReport,
+): CachedEntry<CombatLabReport> {
+  return setInBucket("combat", key, profileId, report, MAX_COMBAT_ENTRIES);
+}
+
+// ==================== AFK Schedule Cache ====================
+
+export function getCachedAfkSchedule(key: string): CachedEntry<AfkScheduleReport> | null {
+  return getFromBucket<AfkScheduleReport>("afk", key);
+}
+
+export function getCachedOrPriorAfkSchedule(
+  key: string,
+  profileId: string,
+): CacheLookupResult<AfkScheduleReport> | null {
+  return getOrPriorFromBucket<AfkScheduleReport>("afk", key, profileId);
+}
+
+export function setCachedAfkSchedule(
+  key: string,
+  profileId: string,
+  report: AfkScheduleReport,
+): CachedEntry<AfkScheduleReport> {
+  return setInBucket("afk", key, profileId, report, MAX_AFK_ENTRIES);
+}
+
+// ==================== Thieving Advisories Cache ====================
+
+export function getCachedThievingAdvisories(
+  key: string,
+): CachedEntry<Record<string, ThievingSafetyAdvisory>> | null {
+  return getFromBucket<Record<string, ThievingSafetyAdvisory>>("thieving", key);
+}
+
+export function getCachedOrPriorThievingAdvisories(
+  key: string,
+  profileId: string,
+): CacheLookupResult<Record<string, ThievingSafetyAdvisory>> | null {
+  return getOrPriorFromBucket<Record<string, ThievingSafetyAdvisory>>("thieving", key, profileId);
+}
+
+export function setCachedThievingAdvisories(
+  key: string,
+  profileId: string,
+  advisories: Record<string, ThievingSafetyAdvisory>,
+): CachedEntry<Record<string, ThievingSafetyAdvisory>> {
+  return setInBucket("thieving", key, profileId, advisories, MAX_THIEVING_ENTRIES);
+}
+
+// ==================== Seed Finder Cache ====================
+
+export function getCachedSeedFinder(key: string): CachedEntry<SeedFinderReport> | null {
+  return getFromBucket<SeedFinderReport>("seeds", key);
+}
+
+export function getCachedOrPriorSeedFinder(
+  key: string,
+  profileId: string,
+): CacheLookupResult<SeedFinderReport> | null {
+  return getOrPriorFromBucket<SeedFinderReport>("seeds", key, profileId);
+}
+
+export function setCachedSeedFinder(
+  key: string,
+  profileId: string,
+  report: SeedFinderReport,
+): CachedEntry<SeedFinderReport> {
+  return setInBucket("seeds", key, profileId, report, MAX_SEEDS_ENTRIES);
+}
+
+// ==================== Invalidation & Maintenance ====================
+
+/** Removes all cached results associated with `profileId` (e.g. when permanently deleting a profile). */
 export function invalidateSimCacheForProfile(profileId: string): void {
-  const buckets: Array<[CacheBucketName, number]> = [
-    ["rankings", MAX_RANKINGS_ENTRIES],
-    ["chain", MAX_CHAIN_ENTRIES],
-    ["roi", MAX_ROI_ENTRIES],
-    ["mastery", MAX_MASTERY_ENTRIES],
-    ["quests", MAX_QUESTS_ENTRIES],
-  ];
-  for (const [bucket, maxEntries] of buckets) {
-    hydrateBucket(bucket);
+  if (isTauriDesktop() && !diskHydrated) {
+    deletedDuringLoad.add(profileId);
+    void initSimCachePersistence();
+  }
+  for (const [bucket, maxEntries] of ALL_BUCKETS) {
+    hydrateBucketSync(bucket);
     const map = memoryBuckets[bucket];
     let removed = false;
     for (const [k, entry] of map.entries()) {
@@ -424,17 +993,26 @@ export function invalidateSimCacheForProfile(profileId: string): void {
   }
 }
 
-/** Clears every cached simulation result across memory and localStorage. */
+/** Clears every cached simulation result across memory, localStorage, and disk cache. */
 export function clearSimCache(): void {
   const storage = getStorage();
-  for (const bucket of ["rankings", "chain", "roi", "mastery", "quests"] as CacheBucketName[]) {
+  generation += 1;
+  dirtyDuringLoad.clear();
+  deletedDuringLoad.clear();
+  // A clear leaves a known empty native cache. Do not re-read the old
+  // entries while the asynchronous deletes are still queued.
+  diskHydrated = isTauriDesktop();
+  diskInitPromise = null;
+  for (const [bucket] of ALL_BUCKETS) {
     memoryBuckets[bucket].clear();
     hydratedBuckets.delete(bucket);
+    diskWritePending.delete(bucket);
     try {
       storage?.removeItem(`${STORAGE_PREFIX}.${bucket}`);
     } catch {
       // Ignore storage errors cleanly.
     }
+    if (isTauriDesktop()) scheduleDiskBucketWrite(bucket, "delete");
   }
 }
 
@@ -447,4 +1025,67 @@ export function formatCacheAge(savedAtMs: number): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   return `${diffDay}d ago`;
+}
+
+// A bounded set of requests per profile. Preserve both the quick checkpoint
+// and the independently replayed deep result. Only the active revision writes.
+interface StoredRoute {
+  report: PlannerReport;
+  // Guard balances shown on a timeline even if that item has no consumers.
+  balances: Record<string, number>;
+}
+export function buildPlannerCacheKey(
+  req: PlannerRequest,
+  catalog: CatalogIndexDto,
+) {
+  const fp = buildProfileCatalogFingerprintInternal(
+    req.profile,
+    catalog,
+    CACHE_VERSION,
+    plannerProjectionOpts(req),
+  );
+  return `route:${fp}:${plannerReqSig(req, catalog)}`;
+}
+
+export function lookupPlanner(
+  key: string,
+  profile: PlayerProfile,
+): { report: PlannerReport; stale: boolean } | null {
+  const hit = getOrPriorFromBucket<StoredRoute>("planner", key, profile.id);
+  if (!hit) return null;
+  const { report, balances } = hit.entry.value;
+  const stale =
+    hit.isPrior ||
+    Object.entries(balances).some(
+      ([id, n]) => (profile.owned_pool.bank_quantities[id] ?? 0) !== n,
+    );
+  return { report, stale };
+}
+export function storePlanner(
+  key: string,
+  profile: PlayerProfile,
+  report: PlannerReport,
+) {
+  const balances: Record<string, number> = {};
+  for (const plan of [report.fastest, report.fewer_switches]) {
+    for (const step of plan?.steps ?? []) {
+      for (const id of Object.keys(step.leftovers))
+        balances[id] = profile.owned_pool.bank_quantities[id] ?? 0;
+    }
+  }
+  hydrateBucketSync("planner");
+  const bucket = memoryBuckets.planner;
+  const prior = [...bucket.values()].filter((v) => v.profileId === profile.id);
+  if (
+    prior.length >= 12 &&
+    !prior.some((v) => v.slotKey === buildSlotKeyFromCacheKey(key, profile.id))
+  )
+    bucket.delete(prior[0].key);
+  return setInBucket<StoredRoute>(
+    "planner",
+    key,
+    profile.id,
+    { report, balances },
+    48,
+  );
 }

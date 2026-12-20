@@ -1,3 +1,5 @@
+import { PlannerLink } from "../planner/PlannerLink";
+import { foodStats } from "../../lib/itemStats";
 import {
   AlertTriangle,
   Calculator,
@@ -21,16 +23,25 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { getGameUiIcon } from "../../lib/gameIcons";
 import { GameIcon } from "../../components/GameIcon";
 import {
   formatCompact,
   formatGp,
+  formatHours,
   formatNumber,
   formatPercent,
-  formatSignedDelta,
   shortEntityId,
 } from "../../lib/format";
 import { cancelSim, runAutoEquip, runCombatLab } from "../../lib/ipc";
+import {
+  buildCombatLabCacheKey,
+  buildProfileCatalogFingerprint,
+  formatCacheAge,
+  getCachedCombatLab,
+  setCachedCombatLab,
+} from "../../lib/simCache";
+import { acquireForegroundSim } from "../../lib/simScheduler";
 import {
   evaluateRequirementsLocal,
   type AutoEquipResult,
@@ -43,7 +54,6 @@ import {
   type DungeonWaveSummary,
   type PlayerProfile,
   type ProgressionMode,
-  type SkillLoadout,
   type SyncStatusDto,
   type TrialDepth,
 } from "../../lib/types";
@@ -62,7 +72,7 @@ export interface CombatLabViewProps {
   onSelectTarget: (target: CombatTarget | null) => void;
   onChangeProfile: (next: PlayerProfile) => void;
   onSaveProfile: (profile?: PlayerProfile) => Promise<void>;
-  onOpenCalculator: (target: ChainTarget) => void;
+  onOpenCalculator: (target: ChainTarget, prepQuantity?: number) => void;
 }
 
 type CombatPickerKind = "enemy" | "dungeon" | "slayer";
@@ -76,6 +86,16 @@ function getCombatTargetKind(target: CombatTarget | null): CombatPickerKind {
   if ("Dungeon" in target) return "dungeon";
   if ("SlayerMaster" in target) return "slayer";
   return "enemy";
+}
+
+function getAfkWindowHours(profile: PlayerProfile): number | null {
+  const schedule = profile.afk_schedule;
+  if (!schedule || schedule === "Continuous") return null;
+  const window = "SingleWindow" in schedule ? schedule.SingleWindow : null;
+  const hours = window?.hours ?? ("Repeating" in schedule ? schedule.Repeating[0] : 0);
+  if (!Number.isFinite(hours) || hours <= 0) return null;
+  const cap = window?.offline_cap_hours ?? profile.offline_cap_hours;
+  return cap != null && Number.isFinite(cap) && cap > 0 ? Math.min(hours, cap) : hours;
 }
 
 function describeCombatTarget(
@@ -122,10 +142,14 @@ function describeCombatTarget(
 
 function findWorstDungeonWave(waves: DungeonWaveSummary[]): DungeonWaveSummary | null {
   if (waves.length === 0) return null;
+  const damageMargin = (summary: CombatEncounterSummary) => {
+    const limit = summary.auto_eat_safe_max_hit > 0
+      ? summary.auto_eat_safe_max_hit
+      : summary.player_snapshot.max_hitpoints - 1;
+    return limit - summary.enemy_worst_case_hit;
+  };
   let worst = waves[0];
-  let worstMargin =
-    worst.encounter_summary.auto_eat_safe_max_hit -
-    worst.encounter_summary.enemy_worst_case_hit;
+  let worstMargin = damageMargin(worst.encounter_summary);
   for (const w of waves.slice(1)) {
     if (
       worst.encounter_summary.lethal_oneshot_warning &&
@@ -133,9 +157,7 @@ function findWorstDungeonWave(waves: DungeonWaveSummary[]): DungeonWaveSummary |
     ) {
       continue;
     }
-    const m =
-      w.encounter_summary.auto_eat_safe_max_hit -
-      w.encounter_summary.enemy_worst_case_hit;
+    const m = damageMargin(w.encounter_summary);
     if (
       (w.encounter_summary.lethal_oneshot_warning &&
         !worst.encounter_summary.lethal_oneshot_warning) ||
@@ -190,31 +212,37 @@ export function CombatLabView({
   const [pickerKind, setPickerKind] = useState<CombatPickerKind>(() =>
     getCombatTargetKind(selectedTarget),
   );
-  const [durationHours, setDurationHours] = useState<number>(1);
+  const [chosenDuration, setChosenDuration] = useState<number | null>(null);
+  const afkWindowHours = getAfkWindowHours(profile);
+  const durationHours = chosenDuration ?? afkWindowHours ?? 1;
   const [progressionMode, setProgressionMode] = useState<ProgressionMode>("FrozenSnapshot");
   const [fightingSlayerTask, setFightingSlayerTask] = useState<boolean>(false);
   const [includeConsumablesAutoEquip, setIncludeConsumablesAutoEquip] = useState<boolean>(false);
 
   const currentTargetKey = combatTargetKey(selectedTarget);
 
+  const fingerprint = useMemo(
+    () => buildProfileCatalogFingerprint(profile, catalog, null),
+    [profile, catalog],
+  );
   const [loadoutOverrideBundle, setLoadoutOverrideBundle] = useState<{
     targetKey: string;
-    loadout: SkillLoadout;
+    fingerprint: string;
     result: AutoEquipResult;
   } | null>(null);
 
-  const activeLoadoutOverride =
-    loadoutOverrideBundle && loadoutOverrideBundle.targetKey === currentTargetKey
-      ? loadoutOverrideBundle.loadout
-      : null;
   const activeAutoEquipResult =
-    loadoutOverrideBundle && loadoutOverrideBundle.targetKey === currentTargetKey
+    loadoutOverrideBundle?.targetKey === currentTargetKey &&
+    loadoutOverrideBundle.fingerprint === fingerprint
       ? loadoutOverrideBundle.result
       : null;
+  const activeLoadoutOverride = activeAutoEquipResult?.recommended_loadout ?? null;
 
   const [reportBundle, setReportBundle] = useState<{
     targetKey: string;
     durationHours: number;
+    request: CombatLabRequest;
+    isPrior?: boolean;
     report: CombatLabReport;
   } | null>(null);
   const [errorBundle, setErrorBundle] = useState<{
@@ -222,17 +250,23 @@ export function CombatLabView({
     message: string;
   } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
   const [isAutoEquipping, setIsAutoEquipping] = useState(false);
   const [savingAutoEquip, setSavingAutoEquip] = useState(false);
   const [selectedWaveIndex, setSelectedWaveIndex] = useState<number | null>(null);
   const [statInspectorOpen, setStatInspectorOpen] = useState(false);
 
-  const report =
-    reportBundle && reportBundle.targetKey === currentTargetKey ? reportBundle.report : null;
+  // Shop edits replace the purchase map. Keep the UI mounted for unrelated edits.
+  const reportProfile = reportBundle?.request?.profile;
+  const visibleBundle =
+    reportBundle?.targetKey === currentTargetKey &&
+    reportProfile?.id === profile.id &&
+    reportProfile.shop_purchases === profile.shop_purchases
+      ? reportBundle
+      : null;
+  const report = visibleBundle?.report ?? null;
   const reportDurationHours =
-    reportBundle && reportBundle.targetKey === currentTargetKey
-      ? reportBundle.durationHours
-      : durationHours;
+    report?.window?.duration_hours ?? visibleBundle?.durationHours ?? durationHours;
   const simError =
     errorBundle && errorBundle.targetKey === currentTargetKey ? errorBundle.message : null;
 
@@ -242,6 +276,8 @@ export function CombatLabView({
   const autoEquipSeqRef = useRef(0);
   const isRunningRef = useRef(false);
   const isAutoEquippingRef = useRef(false);
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
   const prevCancelGenRef = useRef(cancelGeneration);
 
   const waveCaptionId = useId();
@@ -281,7 +317,7 @@ export function CombatLabView({
     autoEquipSeqRef.current += 1;
     isAutoEquippingRef.current = false;
     setIsAutoEquipping(false);
-  }, [currentTargetKey, profile]);
+  }, [currentTargetKey, fingerprint]);
 
   // Respond to GlobalHeader cancelGeneration
   useEffect(() => {
@@ -313,41 +349,101 @@ export function CombatLabView({
   }, [
     selectedTarget,
     profile,
+    fingerprint,
     activeLoadoutOverride,
     durationHours,
     trialDepth,
     progressionMode,
     fightingSlayerTask,
   ]);
+  const recommendedReport = activeLoadoutOverride && !visibleBundle?.isPrior && visibleBundle?.request === combatRequest
+    ? report
+    : null;
+  const recommendedHitRisk = recommendedReport?.lethal_oneshot_warning
+    ?? activeAutoEquipResult?.recommended_lethal_oneshot_warning
+    ?? false;
+  const recommendedRisk = recommendedHitRisk || (recommendedReport?.death_probability ?? 0) > 0
+    || (recommendedReport?.window?.stalled_trials ?? 0) > 0;
 
-  const executeCombatLab = useCallback(async (req: CombatLabRequest) => {
-    const seq = ++runSeqRef.current;
-    const reqKey = combatTargetKey(req.target);
-    const reqDuration = req.duration_hours ?? 1;
-    isRunningRef.current = true;
-    setIsRunning(true);
-    setErrorBundle(null);
+  const executeCombatLab = useCallback(
+    async (req: CombatLabRequest, opts?: { forceRefresh?: boolean }) => {
+      const reqKey = combatTargetKey(req.target);
+      const reqDuration = req.duration_hours ?? 1;
+      const cacheKey = buildCombatLabCacheKey(req, catalogRef.current);
+      const exactHit = getCachedCombatLab(cacheKey);
+      const exact = exactHit && exactHit.profileId === req.profile.id ? exactHit : null;
 
-    try {
-      const res = await runCombatLab(req);
-      if (!isMountedRef.current || seq !== runSeqRef.current) return;
-      isRunningRef.current = false;
-      setIsRunning(false);
-      setReportBundle({ targetKey: reqKey, durationHours: reqDuration, report: res });
-    } catch (err) {
-      if (!isMountedRef.current || seq !== runSeqRef.current) return;
-      isRunningRef.current = false;
-      setIsRunning(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/cancelled/i.test(msg)) {
+      if (!opts?.forceRefresh && exact) {
+        const wasRunning = isRunningRef.current;
+        runSeqRef.current += 1;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        setErrorBundle(null);
+        setReportBundle({
+          targetKey: reqKey,
+          durationHours: reqDuration,
+          request: req,
+          report: exact.value,
+        });
+        setCachedFromAtMs(exact.savedAtMs);
+        if (wasRunning) {
+          void cancelSim("combat_lab").catch(() => {});
+        }
         return;
       }
-      setErrorBundle({
-        targetKey: reqKey,
-        message: msg,
-      });
-    }
-  }, []);
+
+      // Only retain an exact same-profile cached report during explicit refresh;
+      // never show a prior save's survival/stock result across imports or cancels.
+      if (opts?.forceRefresh && exact) {
+        setReportBundle({
+          targetKey: reqKey,
+          durationHours: reqDuration,
+          request: req,
+          isPrior: false,
+          report: exact.value,
+        });
+        setCachedFromAtMs(exact.savedAtMs);
+      } else {
+        setReportBundle(null);
+        setCachedFromAtMs(null);
+      }
+
+      const seq = ++runSeqRef.current;
+      const release = acquireForegroundSim();
+      isRunningRef.current = true;
+      setIsRunning(true);
+      setErrorBundle(null);
+
+      try {
+        const res = await runCombatLab(req);
+        if (!isMountedRef.current || seq !== runSeqRef.current) return;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        setCachedCombatLab(cacheKey, req.profile.id, res);
+        setCachedFromAtMs(null);
+        setReportBundle({ targetKey: reqKey, durationHours: reqDuration, request: req, report: res });
+      } catch (err) {
+        if (!isMountedRef.current || seq !== runSeqRef.current) return;
+        isRunningRef.current = false;
+        setIsRunning(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancelled/i.test(msg)) {
+          setReportBundle((prev) => (prev?.isPrior ? null : prev));
+          setCachedFromAtMs((prev) => (exact ? prev : null));
+          return;
+        }
+        setReportBundle((prev) => (prev?.isPrior ? null : prev));
+        setCachedFromAtMs((prev) => (exact ? prev : null));
+        setErrorBundle({
+          targetKey: reqKey,
+          message: msg,
+        });
+      } finally {
+        release();
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!combatRequest) {
@@ -383,7 +479,7 @@ export function CombatLabView({
       setIsAutoEquipping(false);
       setLoadoutOverrideBundle({
         targetKey: reqKey,
-        loadout: res.recommended_loadout,
+        fingerprint,
         result: res,
       });
     } catch (err) {
@@ -399,7 +495,7 @@ export function CombatLabView({
         message: msg,
       });
     }
-  }, [selectedTarget, profile, includeConsumablesAutoEquip]);
+  }, [selectedTarget, profile, fingerprint, includeConsumablesAutoEquip]);
 
   const handleSaveAutoEquipToProfile = useCallback(async () => {
     if (!activeAutoEquipResult || !selectedTarget || savingAutoEquip) return;
@@ -671,10 +767,23 @@ export function CombatLabView({
     report?.loadout_used.potion?.enabled && report.loadout_used.potion.item_id
       ? itemMap.get(report.loadout_used.potion.item_id)
       : null;
-  const equippedAmmoItem =
-    report?.loadout_used.ammo?.enabled && report.loadout_used.ammo.item_id
-      ? itemMap.get(report.loadout_used.ammo.item_id)
-      : null;
+  const equippedAmmoItem = useMemo(() => {
+    const lo = report?.loadout_used;
+    if (!lo) return null;
+    if (lo.ammo?.enabled && lo.ammo.item_id) {
+      return itemMap.get(lo.ammo.item_id) ?? null;
+    }
+    const ammoSlotId = lo.equipment["MelvorBase:Ammo"];
+    if (ammoSlotId) {
+      return itemMap.get(ammoSlotId) ?? null;
+    }
+    const weaponId = lo.equipment["MelvorBase:Weapon"];
+    const weaponItem = weaponId ? itemMap.get(weaponId) : null;
+    if (weaponItem?.ammo_type) {
+      return weaponItem;
+    }
+    return null;
+  }, [report, itemMap]);
 
   const activePrayerNames = useMemo(() => {
     if (!report) return [];
@@ -775,7 +884,7 @@ export function CombatLabView({
         <Shield className="mx-auto mb-3 h-8 w-8 text-amber-400" aria-hidden="true" />
         <h1 className="text-base font-bold text-slate-100">Combat &amp; Auto-Eat Lab</h1>
         <p className="mt-2 text-xs text-slate-400">
-          Sync your Melvor Idle 2 Steam installation in the top bar to run Auto-Eat safety checks,
+          Sync your Melvor Idle 2 Steam installation to run Auto-Eat safety checks,
           Dungeon wave diagnostics, and Slayer Master pool simulations.
         </p>
       </section>
@@ -784,6 +893,21 @@ export function CombatLabView({
 
   return (
     <div className="space-y-3">
+      <section className="combat-title mi2-card">
+        <GameIcon iconUrl={targetMeta.iconUrl ?? getGameUiIcon(catalog,"combat")} label={targetMeta.label} size={48} decorative className="mi2-sprite"/>
+        <div>
+          <h1>{selectedTarget ? targetMeta.label : "Combat lab"}</h1>
+          <p>{selectedTarget ? "Combat lab · " + profile.name : "Check Auto-Eat, food use and survival before starting a fight."}</p>
+        </div>
+        {gaugeEncounter && report && <div className="combat-limit">
+          <strong className={gaugeEncounter.lethal_oneshot_warning ? "loss" : ""}>
+            Worst hit · {formatNumber(gaugeEncounter.enemy_worst_case_hit)} HP
+          </strong>
+          <p>{gaugeEncounter.auto_eat_safe_max_hit > 0
+            ? `Auto-Eat limit · ${formatNumber(gaugeEncounter.auto_eat_safe_max_hit)} HP`
+            : "Auto-Eat inactive"}</p>
+        </div>}
+      </section>
       {/* Top Target Picker & Combat Controls */}
       <section
         aria-label="Combat Lab target and simulation controls"
@@ -956,11 +1080,12 @@ export function CombatLabView({
             </label>
             <select
               id="combat-duration-select"
-              value={durationHours}
-              onChange={(e) => setDurationHours(Number(e.target.value))}
+              value={chosenDuration ?? "default"}
+              onChange={(e) => setChosenDuration(e.target.value === "default" ? null : Number(e.target.value))}
               className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
             >
-              <option value={1}>1h</option>
+              <option value="default">{afkWindowHours == null ? "1h" : `Next AFK window (${formatHours(afkWindowHours)})`}</option>
+              {afkWindowHours != null && <option value={1}>1h</option>}
               <option value={4}>4h</option>
               <option value={12}>12h</option>
               <option value={24}>24h</option>
@@ -968,21 +1093,38 @@ export function CombatLabView({
           </div>
 
           {/* Simulate Button */}
-          <button
-            type="button"
-            disabled={!combatRequest || isRunning}
-            onClick={() => {
-              if (combatRequest) void executeCombatLab(combatRequest);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {isRunning ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+          <div className="flex items-center gap-2">
+            <PlannerLink text="Plan AFK supplies" goal={combatRequest && {Combat:{target:combatRequest.target,
+              duration_hours:chosenDuration,loadout_override:combatRequest.loadout_override,fighting_slayer_task:combatRequest.fighting_slayer_task}}} />
+            {report && !visibleBundle?.isPrior && cachedFromAtMs !== null && !isRunning && (
+              <span
+                data-testid="combat-cache-badge"
+                className="rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-200"
+              >
+                Cached · {formatCacheAge(cachedFromAtMs)}
+              </span>
             )}
-            {isRunning ? "Simulating…" : "Simulate"}
-          </button>
+            {report && !visibleBundle?.isPrior && cachedFromAtMs !== null && isRunning && (
+              <span className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10.5px] font-medium text-sky-200">
+                Updating cached…
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={!combatRequest || isRunning}
+              onClick={() => {
+                if (combatRequest) void executeCombatLab(combatRequest, { forceRefresh: true });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isRunning ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {isRunning ? "Simulating…" : "Simulate"}
+            </button>
+          </div>
         </div>
 
         {/* Action Row: Progression, Slayer Task Toggle, Auto-Equip Safe Combat, Calculator Link, Stat Inspector */}
@@ -1066,7 +1208,7 @@ export function CombatLabView({
               className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-100 transition hover:border-amber-500/50 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Calculator className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-              Open in Supply-Chain Calculator
+              Open in XP Calculator
             </button>
 
             <button
@@ -1088,24 +1230,25 @@ export function CombatLabView({
           <div
             role="status"
             className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs tabular-nums ${
-              activeAutoEquipResult.recommended_lethal_oneshot_warning
+              recommendedRisk
                 ? "border-amber-500/50 bg-amber-500/10 text-amber-100"
-                : "border-emerald-500/45 bg-emerald-500/10 text-emerald-100"
+                : "border-slate-700 bg-slate-900/80 text-slate-100"
             }`}
           >
             <div className="flex flex-wrap items-center gap-2">
-              {activeAutoEquipResult.recommended_lethal_oneshot_warning ? (
+              {recommendedRisk ? (
                 <AlertTriangle className="h-4 w-4 text-amber-400" aria-hidden="true" />
               ) : (
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
               )}
               <span>
-                <strong>Safe Combat Auto-Equip applied</strong> (
-                {activeAutoEquipResult.slot_diffs.length} slot change(s) ·{" "}
-                {formatSignedDelta(activeAutoEquipResult.delta_xp_per_hr, "XP/hr")} ·{" "}
-                {formatSignedDelta(activeAutoEquipResult.delta_net_gp_per_hr, "GP/hr")} · Death{" "}
-                {formatPercent(activeAutoEquipResult.baseline_death_probability, 1)} →{" "}
-                {formatPercent(activeAutoEquipResult.recommended_death_probability, 1)})
+                <strong>Auto-Equip loadout preview</strong> ·{" "}
+                {activeAutoEquipResult.slot_diffs.length} slot changes ·{" "}
+                {recommendedReport ? (
+                  <>{Math.round(recommendedReport.death_probability * recommendedReport.trials_completed)} of {recommendedReport.trials_completed} trials died in {formatHours(reportDurationHours)}</>
+                ) : (
+                  <>Checking the {formatHours(durationHours)} window</>
+                )}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -1131,7 +1274,7 @@ export function CombatLabView({
           </div>
 
           {(activeAutoEquipResult.warnings.length > 0 ||
-            activeAutoEquipResult.recommended_lethal_oneshot_warning) && (
+            recommendedHitRisk) && (
             <div
               role="alert"
               data-testid="auto-equip-warnings-banner"
@@ -1142,10 +1285,9 @@ export function CombatLabView({
                 <span>Auto-Equip Warnings</span>
               </div>
               <ul className="mt-1 space-y-0.5 text-[11px] text-amber-100/90">
-                {activeAutoEquipResult.recommended_lethal_oneshot_warning && (
+                {recommendedHitRisk && (
                   <li>
-                    • Recommended loadout still carries lethal one-shot risk — upgrade HP, DR, or
-                    Auto-Eat tier before idling.
+                    A hit can bypass Auto-Eat with this loadout. Check the damage and food details below.
                   </li>
                 )}
                 {activeAutoEquipResult.warnings.map((w, idx) => (
@@ -1186,9 +1328,7 @@ export function CombatLabView({
             Select an Enemy, Dungeon, or Slayer Master
           </h1>
           <p className="mx-auto mt-1.5 max-w-xl text-xs text-slate-400">
-            Verify exact Auto-Eat safety margins against enemy worst-case hits, inspect wave-by-wave
-            Dungeon lethality, simulate weighted Slayer Master pools, and optimize safe combat gear
-            with 1-click Auto-Equip.
+            Choose a target above or start with an unlocked encounter below.
           </p>
 
           {(enemyOptions.length > 0 || dungeonOptions.length > 0 || slayerOptions.length > 0) && (
@@ -1249,20 +1389,18 @@ export function CombatLabView({
           >
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                {selectedDungeonId
-                  ? "Dungeon Clears / hr"
-                  : selectedSlayerMasterId
-                    ? "Tasks / hr · KPH"
-                    : "Kills / hr"}
+                {selectedDungeonId ? "Dungeon clears" : selectedSlayerMasterId ? "Slayer tasks" : "Kills"} {report.window ? "this window" : "/ active hr"}
               </div>
               <div className="mt-1 text-base font-bold text-slate-100">
-                {selectedDungeonId
-                  ? `${formatHourly(report.dungeon_clears_per_hr)} clears/hr`
-                  : `${formatHourly(report.kills_per_hr)} KPH`}
+                {report.window
+                  ? `${formatNumber(selectedDungeonId || selectedSlayerMasterId ? report.window.average_clears : report.window.average_kills, 1)} average`
+                  : formatHourly(selectedDungeonId || selectedSlayerMasterId ? report.dungeon_clears_per_hr : report.kills_per_hr)}
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
-                {selectedDungeonId
-                  ? `${formatHourly(report.kills_per_hr)} kills/hr`
+                {report.window
+                  ? `${formatHourly(selectedDungeonId || selectedSlayerMasterId ? report.dungeon_clears_per_hr : report.kills_per_hr)} ${selectedDungeonId ? "clears" : selectedSlayerMasterId ? "tasks" : "kills"}/active hr`
+                  : selectedDungeonId
+                    ? `${formatHourly(report.kills_per_hr)} kills/hr`
                   : selectedSlayerMasterId
                     ? `${formatHourly(report.dungeon_clears_per_hr)} tasks/hr`
                     : `P10 ${formatHourly(report.kills_per_hr_dist.p10)} · P90 ${formatHourly(report.kills_per_hr_dist.p90)}`}
@@ -1271,7 +1409,7 @@ export function CombatLabView({
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                Net Combat GP / hr
+                Net Combat GP / active hr
               </div>
               <div
                 className={`mt-1 text-base font-bold ${
@@ -1288,7 +1426,7 @@ export function CombatLabView({
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                Total Combat XP / hr
+                Total Combat XP / active hr
               </div>
               <div className="mt-1 text-base font-bold text-sky-200">
                 {formatCompact(report.total_xp_per_hr)} XP/hr
@@ -1307,7 +1445,7 @@ export function CombatLabView({
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                Slayer Coins / hr
+                Slayer Coins / active hr
               </div>
               <div className="mt-1 text-base font-bold text-amber-200">
                 {formatNumber(report.slayer_coins_per_hr, 0)} SC/hr
@@ -1319,7 +1457,7 @@ export function CombatLabView({
 
             <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-3 tabular-nums">
               <div className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
-                Survival / Risk
+                Deaths in {formatHours(reportDurationHours)} window
               </div>
               <div
                 className={`mt-1 text-base font-bold ${
@@ -1330,10 +1468,10 @@ export function CombatLabView({
                       : "text-emerald-300"
                 }`}
               >
-                {formatPercent(report.survival_probability, 1)} Safe
+                {Math.round(report.death_probability * report.trials_completed)} / {report.trials_completed} trials
               </div>
               <div className="mt-0.5 text-[11px] text-slate-400">
-                Death {formatPercent(report.death_probability, 1)} · {reportDurationHours}h window
+                {report.death_probability > 0 ? "Observed deaths" : "No deaths observed"}
               </div>
             </div>
           </section>
@@ -1355,7 +1493,15 @@ export function CombatLabView({
             autoEatTriggersPerHr={report.auto_eat_triggers_per_hr}
             foodPerHr={report.food_per_hr}
             foodGpCostPerHr={report.food_gp_cost_per_hr}
+            trialsCompleted={report.trials_completed}
+            window={report.window}
             foodName={equippedFoodItem?.display_name ?? null}
+            foodStats={foodStats(equippedFoodItem)}
+            onPlanFood={equippedFoodItem
+              ? (quantity) => onOpenCalculator({ Item: { item_id: equippedFoodItem.id } }, quantity)
+              : undefined}
+            playerCombatStyle={gaugeEncounter?.player_snapshot.combat_style}
+            enemyCombatStyle={gaugeEncounter?.enemy_snapshot.combat_style}
             worstWaveLabel={
               worstDungeonWave
                 ? `Wave ${worstDungeonWave.wave_index + 1} · ${worstDungeonWave.enemy_name}`
@@ -1789,9 +1935,7 @@ export function CombatLabView({
                     {report.dungeon_waves.map((wave) => {
                       const sum = wave.encounter_summary;
                       const safeLim = Math.max(0, sum.auto_eat_safe_max_hit);
-                      const isWaveLethal =
-                        sum.lethal_oneshot_warning ||
-                        sum.enemy_worst_case_hit > safeLim;
+                      const isWaveLethal = sum.lethal_oneshot_warning;
                       const isActive =
                         selectedWaveIndex === wave.wave_index ||
                         (selectedWaveIndex === null &&
@@ -1842,10 +1986,10 @@ export function CombatLabView({
                           </td>
                           <td
                             className={`border-b border-slate-800/70 px-3 py-2 text-right ${
-                              safeLim > 0 ? "text-emerald-300" : "text-rose-300"
+                              safeLim > 0 ? "text-emerald-300" : "text-slate-400"
                             }`}
                           >
-                            {formatNumber(safeLim)} HP
+                            {safeLim > 0 ? `${formatNumber(safeLim)} HP` : "Inactive"}
                           </td>
                           <td className="border-b border-slate-800/70 px-3 py-2 text-right text-slate-300">
                             {formatPercent(sum.player_hit_chance, 1)} /{" "}
@@ -1858,12 +2002,14 @@ export function CombatLabView({
                             {isWaveLethal ? (
                               <span className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-200">
                                 <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-                                LETHAL
+                                {sum.enemy_worst_case_hit >= sum.player_snapshot.max_hitpoints ? "LETHAL AT FULL HP" : "OVER AUTO-EAT LIMIT"}
                               </span>
+                            ) : safeLim <= 0 ? (
+                              <span className="text-slate-400">Auto-Eat inactive</span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
                                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                                SAFE (+{formatNumber(safeLim - sum.enemy_worst_case_hit)})
+                                +{formatNumber(safeLim - sum.enemy_worst_case_hit)} HP margin
                               </span>
                             )}
                           </td>

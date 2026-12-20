@@ -62,7 +62,7 @@ export function PinBaselineBar({
   const showDeltaTime = !isSteadyState && modeMatches && denomMatches;
 
   const diff =
-    pinnedBaseline && currentReport
+    pinnedBaseline && currentReport && !pinnedBaseline.report.blocked_reason && !currentReport.blocked_reason
       ? {
           deltaTime: currentReport.denominator_hours - pinnedBaseline.report.denominator_hours,
           deltaGp: currentReport.true_net_gp_per_hr - pinnedBaseline.report.true_net_gp_per_hr,

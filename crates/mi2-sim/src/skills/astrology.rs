@@ -72,13 +72,17 @@ fn build_astrology_cache(
         };
         let mut ev_ctx = ctx.clone();
         ev_ctx.astrology_event_id = Some(ev_id.clone());
-        let ev_stats = rt.aggregate(&ev_ctx);
-        let flat_c = ev_stats.component_value("MelvorBase:AstrologyAction", "FlatEventChance");
-        let pct_c = ev_stats.component_value("MelvorBase:AstrologyAction", "PercentEventChance");
+        let [flat_c, pct_c, item_doubling_chance] = rt.components(
+            &ev_ctx,
+            "MelvorBase:AstrologyAction",
+            [
+                "FlatEventChance",
+                "PercentEventChance",
+                "ItemDoublingChance",
+            ],
+        );
         // Group B: Percent BEFORE Flat (`AstrologyActionStats.AstrologyEventStats.Chance`)
         let chance = combine_group_b(base_chance, flat_c, pct_c).clamp(0.0, 1.0);
-        let item_doubling_chance =
-            ev_stats.component_value("MelvorBase:AstrologyAction", "ItemDoublingChance");
         events.push(AstrologyEventRollSpec {
             event_id: ev_id.clone(),
             chance,
@@ -231,6 +235,7 @@ fn execute_astrology_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_astrology(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -238,6 +243,7 @@ pub(crate) fn simulate_astrology(
     target: &SkillActionTarget,
     constellation_id: &str,
     cfg: &SkillSimConfig,
+    knowledge_target: Option<f64>,
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
@@ -247,11 +253,35 @@ pub(crate) fn simulate_astrology(
         return rt.finish(stats);
     };
 
-    let state_entry = rt
+    // AstrologyActionComponent.AreConstellationRequirementsMet checks each
+    // group independently, including the alternative secondary skill levels.
+    if !cfg.ignore_unlock_requirements
+        && [
+            &constellation.requirements,
+            &constellation.secondary_requirements,
+            &constellation.display_requirements,
+        ]
+        .into_iter()
+        .any(|group| !evaluate_requirements(group, &rt.working_profile, catalog).is_unlocked())
+    {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+
+    let state_entry = match rt
         .working_profile
         .astrology_constellations
-        .entry(constellation.id.clone())
-        .or_default();
+        .get(&constellation.id)
+    {
+        Some(state) => state,
+        None => rt
+            .working_profile
+            .to_mut()
+            .astrology_constellations
+            .entry(constellation.id.clone())
+            .or_default(),
+    };
     let mut current_knowledge = state_entry.knowledge.max(0.0);
     let mut prev_avail_minor = available_minor_nodes(constellation, current_knowledge);
 
@@ -270,7 +300,14 @@ pub(crate) fn simulate_astrology(
     let mut cache = build_astrology_cache(&rt, constellation, &all_event_ids);
     rt.clear_stats_dirty();
 
-    while !rt.should_stop_now() {
+    loop {
+        if knowledge_target.is_some_and(|target| current_knowledge >= target) {
+            rt.stop_reason = Some(StopReason::ActionsReached);
+            break;
+        }
+        if rt.should_stop_now() {
+            break;
+        }
         if rt.is_stats_dirty() {
             cache = build_astrology_cache(&rt, constellation, &all_event_ids);
             rt.clear_stats_dirty();
@@ -293,6 +330,7 @@ pub(crate) fn simulate_astrology(
         if cfg.progression_mode == ProgressionMode::Dynamic {
             if let Some(st) = rt
                 .working_profile
+                .to_mut()
                 .astrology_constellations
                 .get_mut(&constellation.id)
             {
@@ -325,7 +363,7 @@ pub(crate) fn simulate_astrology(
                             kind: MilestoneKind::AstrologyMajorNodeThreshold,
                             target_id: constellation.id.clone(),
                             label: format!(
-                                "{} Major Node Slot #{mj} Available",
+                                "{} Knowledge for Major Node #{mj} Reached (requires minor node unlocks)",
                                 constellation.display_name
                             ),
                             old_value: mj - 1,

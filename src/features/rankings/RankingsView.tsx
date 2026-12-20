@@ -1,3 +1,4 @@
+import { calculatorGoal, PlannerLink } from "../planner/PlannerLink";
 import {
   AlertTriangle,
   ArrowDown,
@@ -22,6 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { TrainingMethods, type TrainingSetup } from "../calculator/TrainingMethods";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
@@ -47,10 +49,17 @@ import {
 import {
   buildRankingsCacheKey,
   formatCacheAge,
+  getCachedOrPriorRankings,
   getCachedRankings,
   setCachedRankings,
   subscribeSimCache,
 } from "../../lib/simCache";
+import {
+  acquireForegroundSim,
+  isKeyComputingInBackground,
+  subscribeBackgroundSimKey,
+  type ForegroundReleaseFn,
+} from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -61,7 +70,7 @@ import type {
   RankingsCompletePayload,
   SimErrorPayload,
   SimProgressState,
-  SkillLoadout,
+  RankingCalculatorSettings,
   SkillRankingRow,
 } from "../../lib/types";
 import {
@@ -70,8 +79,44 @@ import {
   resolveIconForEntity,
 } from "../calculator/TargetPicker";
 import { UpgradeRoiWidget } from "../calculator/UpgradeRoiWidget";
+import { StockEstimateLine } from "../calculator/StockEstimateLine";
+
+export interface RankingSelection {
+  settings: RankingCalculatorSettings;
+  editedDenominator?: RankingCalculatorSettings["denominator"];
+  editedPreviewLocked?: boolean;
+  skillId: string;
+  activity: string;
+  bankFirst: boolean;
+  legacy: boolean;
+  loadout?: SkillRankingRow["recommended_loadout"];
+  nodeKey?: string | null;
+  stockWarning?: string | null;
+  stockEstimate?: SkillRankingRow["stock_estimate"];
+}
+
+type QuotedMethod = Pick<SkillRankingRow,
+  "target" | "skill_id" | "display_name" | "calculator_settings" | "uses_bank_stock" |
+  "recommended_loadout" | "loadout_node_key" | "stock_warning" | "stock_estimate"
+>;
+
+export function rankingSelectionFor(row: QuotedMethod, fallback: RankingCalculatorSettings): RankingSelection {
+  const settings = row.calculator_settings ?? fallback;
+  return {
+    settings, skillId: row.skill_id, activity: row.display_name,
+    legacy: !row.calculator_settings,
+    bankFirst: row.calculator_settings
+      ? row.calculator_settings.use_bank_for_submaterials ??
+        (typeof settings.mode === "object" && "TargetQuantity" in settings.mode)
+      : !!row.uses_bank_stock,
+    loadout: row.recommended_loadout, nodeKey: row.loadout_node_key,
+    stockWarning: row.stock_warning,
+    stockEstimate: row.stock_estimate,
+  };
+}
 
 export interface RankingsViewProps {
+  training?: TrainingSetup;
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
   previewLocked: boolean;
@@ -79,14 +124,7 @@ export interface RankingsViewProps {
   initialSkillFilter?: string;
   initialObjective?: ObjectiveMetric;
   navigationNonce?: number;
-  onSelectTarget: (
-    target: ChainTarget,
-    opts?: {
-      usesBankStock?: boolean;
-      recommendedLoadout?: SkillLoadout | null;
-      skillId?: string;
-    },
-  ) => void;
+  onSelectTarget: (target: ChainTarget, selection?: RankingSelection) => void;
   onToggleGlobalKeepItem?: (itemId: string) => void;
   onOpenAfkSchedule: () => void;
   onSimProgressChange?: (progress: SimProgressState | null) => void;
@@ -236,7 +274,7 @@ export function normalizeRankingSkillId(
   return trimmed;
 }
 
-function rankingRowKey(row: SkillRankingRow): string {
+function rankingRowKey(row: Pick<SkillRankingRow, "skill_id" | "target_id" | "target">): string {
   return `${row.skill_id}::${row.target_id}::${chainTargetKey(row.target)}`;
 }
 
@@ -255,9 +293,14 @@ function compareFiniteMetric(aVal: number, bVal: number, factor: number): number
   return 0;
 }
 
-function computeAfkScheduleScore(row: SkillRankingRow): number {
-  const dayXp = row.afk_xp_per_day ?? row.effective_target_xp_per_hr * 24;
-  const dayGp = row.afk_net_gp_per_day ?? row.true_net_gp_per_hr * 24;
+function hasAfkEstimate(row: SkillRankingRow): boolean {
+  return row.afk_xp_per_day != null || row.afk_net_gp_per_day != null;
+}
+
+function computeAfkScheduleScore(row: SkillRankingRow, scheduleAware: boolean): number {
+  if (scheduleAware && !hasAfkEstimate(row)) return Number.NaN;
+  const dayXp = row.afk_xp_per_day ?? (scheduleAware ? 0 : row.effective_target_xp_per_hr * 24);
+  const dayGp = row.afk_net_gp_per_day ?? (scheduleAware ? 0 : row.true_net_gp_per_hr * 24);
   const wastePenalty = (row.afk_idle_waste_fraction ?? 0) * 1_000_000;
   const lethalPenalty = row.lethal_oneshot_warning ? 1_000_000_000 : 0;
   const deathPenalty = row.death_probability * 1_000_000_000;
@@ -297,7 +340,12 @@ function compareRankingRows(
   b: SkillRankingRow,
   col: RankingSortColumn,
   direction: SortDirection,
+  scheduleAware: boolean,
 ): number {
+  // Missing rates are never better than a measured loss or a genuine zero.
+  if (col !== "Method" && !!a.blocked_reason !== !!b.blocked_reason) {
+    return a.blocked_reason ? 1 : -1;
+  }
   const factor = direction === "ascending" ? 1 : -1;
   let cmp = 0;
 
@@ -322,7 +370,22 @@ function compareRankingRows(
   } else if (col === "SafeCombatKph") {
     cmp = compareSafeCombatRows(a, b, factor);
   } else {
-    cmp = compareFiniteMetric(computeAfkScheduleScore(a), computeAfkScheduleScore(b), factor);
+    // Keep the AFK order consistent with the simulator while streamed
+    // estimates replace the initial, unscheduled combat rows.
+    if (scheduleAware && hasAfkEstimate(a) !== hasAfkEstimate(b)) {
+      return hasAfkEstimate(a) ? -1 : 1;
+    }
+    const safe = (r: SkillRankingRow) => !r.lethal_oneshot_warning && r.death_probability === 0;
+    cmp = factor * (
+      Number(safe(a)) - Number(safe(b)) ||
+      b.death_probability - a.death_probability ||
+      Number(b.lethal_oneshot_warning) - Number(a.lethal_oneshot_warning) ||
+      Number(b.afk_stall_warning) - Number(a.afk_stall_warning)
+    ) || compareFiniteMetric(
+      computeAfkScheduleScore(a, scheduleAware),
+      computeAfkScheduleScore(b, scheduleAware),
+      factor,
+    );
   }
 
   if (cmp !== 0) {
@@ -358,6 +421,7 @@ function SortDirectionIcon({ active, direction }: { active: boolean; direction: 
 }
 
 export function RankingsView({
+  training,
   catalog,
   profile,
   previewLocked,
@@ -391,7 +455,8 @@ export function RankingsView({
   const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState<MoneyGuideCategory>("All");
-  const [useBankStock, setUseBankStock] = useState<boolean>(true);
+  const isTraining = Boolean(training);
+  const [useBankStock, setUseBankStock] = useState<boolean>(training?.bank ?? true);
   const [optimizeOwnedGear, setOptimizeOwnedGear] = useState<boolean>(true);
   const [includeCraftUps, setIncludeCraftUps] = useState<boolean>(true);
   const [safeCombatOnly, setSafeCombatOnly] = useState<boolean>(false);
@@ -406,6 +471,8 @@ export function RankingsView({
   const [backendObjective, setBackendObjective] = useState<ObjectiveMetric>(initialMapped);
   const [sortColumn, setSortColumn] = useState<RankingSortColumn>(initialMapped);
   const [sortDirection, setSortDirection] = useState<SortDirection>("descending");
+  const [extraMetrics, setExtraMetrics] = useState(false);
+  const expandedMetrics = extraMetrics || ["StepOnlyXpPerHr","SafeCombatKph","BestAfkSchedule"].includes(sortColumn);
   const [sortAnnouncement, setSortAnnouncement] = useState<string>("");
 
   const lastNavNonceRef = useRef(navigationNonce);
@@ -430,6 +497,7 @@ export function RankingsView({
   const [isScanning, setIsScanning] = useState(false);
   const [wasCancelled, setWasCancelled] = useState(false);
   const [batchesReceived, setBatchesReceived] = useState(0);
+  const [rowsKey, setRowsKey] = useState<string | null>(null);
   const [rows, setRows] = useState<SkillRankingRow[]>([]);
   const [rankError, setRankError] = useState<string | null>(null);
   const [cachedFromAtMs, setCachedFromAtMs] = useState<number | null>(null);
@@ -478,7 +546,15 @@ export function RankingsView({
   catalogRef.current = catalog;
   const activeCacheKeyRef = useRef<string | null>(null);
   const activeProfileIdRef = useRef<string>(profile.id);
+  const showingPriorRowsRef = useRef(false);
+  const attachedToBackgroundKeyRef = useRef<string | null>(null);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const prevCancelGenRef = useRef(cancelGeneration);
+
+  const releaseForegroundSlot = useCallback(() => {
+    foregroundReleaseRef.current?.();
+    foregroundReleaseRef.current = null;
+  }, []);
   const onSimProgressChangeRef = useRef(onSimProgressChange);
   const onSimCancelledRef = useRef(onSimCancelled);
 
@@ -500,7 +576,9 @@ export function RankingsView({
           addedAny = true;
         }
         const merged = Array.from(rowMapRef.current.values());
-        if (addedAny || merged.length > 0) {
+        // If we are already displaying prior cached rows while updating, keep them intact
+        // until the complete replacement arrives so the table never flickers or blanks out.
+        if (!showingPriorRowsRef.current && (addedAny || merged.length > 0)) {
           setRows(merged);
         }
         setBatchesReceived((n) => n + 1);
@@ -522,10 +600,14 @@ export function RankingsView({
         }
         const finalRows = Array.from(finalMap.values());
         rowMapRef.current = finalMap;
+        showingPriorRowsRef.current = false;
+        attachedToBackgroundKeyRef.current = null;
         isScanningRef.current = false;
         if (activeCacheKeyRef.current) {
           setCachedRankings(activeCacheKeyRef.current, activeProfileIdRef.current, finalRows);
         }
+        releaseForegroundSlot();
+        setRowsKey(activeCacheKeyRef.current);
         setRows(finalRows);
         setIsScanning(false);
         setRankError(null);
@@ -533,13 +615,21 @@ export function RankingsView({
         onSimProgressChangeRef.current?.(null);
         return "terminal";
       }
+      if (showingPriorRowsRef.current) {
+        showingPriorRowsRef.current = false;
+        rowMapRef.current.clear();
+        setRows([]);
+        setCachedFromAtMs(null);
+      }
+      attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
+      releaseForegroundSlot();
       setIsScanning(false);
       setRankError(ev.payload.message);
       onSimProgressChangeRef.current?.(null);
       return "terminal";
     },
-    [],
+    [releaseForegroundSlot],
   );
 
   // Bind all 3 Tauri ranking listeners concurrently BEFORE calling startSkillRankings,
@@ -598,8 +688,10 @@ export function RankingsView({
         );
       }
       activeJobIdRef.current = null;
+      attachedToBackgroundKeyRef.current = null;
       eventBufferRef.current.clear();
       launchSeqRef.current += 1;
+      releaseForegroundSlot();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -609,7 +701,7 @@ export function RankingsView({
         void cancelSim("rankings").catch(() => {});
       }
     };
-  }, [applyRankingEvent]);
+  }, [applyRankingEvent, releaseForegroundSlot]);
 
   const effectiveScheduleAware = scheduleAware || backendObjective === "BestAfkSchedule";
   const normalizedSkillId = useMemo(
@@ -649,41 +741,44 @@ export function RankingsView({
   const launchRankings = useCallback(
     async (req: RankingRequest, opts?: { forceRefresh?: boolean }) => {
       const cacheKey = buildRankingsCacheKey(req, catalogRef.current);
-      if (!opts?.forceRefresh) {
-        const hit = getCachedRankings(cacheKey);
-        if (hit) {
-          const wasScanning = isScanningRef.current || pendingLaunchRef.current;
-          launchSeqRef.current += 1;
-          pendingLaunchRef.current = false;
-          eventBufferRef.current.clear();
-          if (activeJobIdRef.current !== null) {
-            maxRetiredJobIdRef.current = Math.max(
-              maxRetiredJobIdRef.current,
-              activeJobIdRef.current,
-            );
-          }
-          activeJobIdRef.current = null;
-          activeCacheKeyRef.current = cacheKey;
-          activeProfileIdRef.current = req.profile.id;
-          isScanningRef.current = false;
-          const nextMap = new Map<string, SkillRankingRow>();
-          for (const r of hit.value) {
-            if (isTier1ForbiddenRow(r)) continue;
-            nextMap.set(rankingRowKey(r), r);
-          }
-          rowMapRef.current = nextMap;
-          setRows(Array.from(nextMap.values()));
-          setIsScanning(false);
-          setWasCancelled(false);
-          setBatchesReceived(0);
-          setRankError(null);
-          setCachedFromAtMs(hit.savedAtMs);
-          onSimProgressChangeRef.current?.(null);
-          if (wasScanning) {
-            void cancelSim("rankings").catch(() => {});
-          }
-          return;
+      const lookup = getCachedOrPriorRankings(cacheKey, req.profile.id);
+      setRowsKey(lookup?.isPrior ? lookup.entry.key : cacheKey);
+      if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
+        const hit = lookup.entry;
+        const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+        launchSeqRef.current += 1;
+        pendingLaunchRef.current = false;
+        eventBufferRef.current.clear();
+        if (activeJobIdRef.current !== null) {
+          maxRetiredJobIdRef.current = Math.max(
+            maxRetiredJobIdRef.current,
+            activeJobIdRef.current,
+          );
         }
+        activeJobIdRef.current = null;
+        activeCacheKeyRef.current = cacheKey;
+        activeProfileIdRef.current = req.profile.id;
+        showingPriorRowsRef.current = false;
+        attachedToBackgroundKeyRef.current = null;
+        isScanningRef.current = false;
+        releaseForegroundSlot();
+        const nextMap = new Map<string, SkillRankingRow>();
+        for (const r of hit.value) {
+          if (isTier1ForbiddenRow(r)) continue;
+          nextMap.set(rankingRowKey(r), r);
+        }
+        rowMapRef.current = nextMap;
+        setRows(Array.from(nextMap.values()));
+        setIsScanning(false);
+        setWasCancelled(false);
+        setBatchesReceived(0);
+        setRankError(null);
+        setCachedFromAtMs(hit.savedAtMs);
+        onSimProgressChangeRef.current?.(null);
+        if (wasScanning) {
+          void cancelSim("rankings").catch(() => {});
+        }
+        return;
       }
 
       const seq = ++launchSeqRef.current;
@@ -697,7 +792,6 @@ export function RankingsView({
       activeJobIdRef.current = null;
       activeCacheKeyRef.current = cacheKey;
       activeProfileIdRef.current = req.profile.id;
-      pendingLaunchRef.current = true;
       eventBufferRef.current.clear();
       rowMapRef.current = new Map();
       isScanningRef.current = true;
@@ -705,9 +799,37 @@ export function RankingsView({
       setWasCancelled(false);
       setBatchesReceived(0);
       setRankError(null);
-      setCachedFromAtMs(null);
-      setRows([]);
+      if (lookup && !(lookup.isPrior && (isTraining || req.schedule_aware || req.objective === "BestAfkSchedule"))) {
+        // Keep prior computed items displayed while fresh results compute and replace them!
+        const priorRows: SkillRankingRow[] = [];
+        for (const r of lookup.entry.value) {
+          if (!isTier1ForbiddenRow(r)) priorRows.push(r);
+        }
+        showingPriorRowsRef.current = priorRows.length > 0;
+        setRows(priorRows);
+        setCachedFromAtMs(lookup.entry.savedAtMs);
+      } else {
+        showingPriorRowsRef.current = false;
+        setCachedFromAtMs(null);
+        setRows([]);
+      }
       onSimProgressChangeRef.current?.(null);
+
+      // Single-stream deduplication: if background prewarm is ALREADY computing this exact key,
+      // attach to it instead of launching a duplicate competing backend job!
+      if (!opts?.forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        pendingLaunchRef.current = false;
+        attachedToBackgroundKeyRef.current = cacheKey;
+        releaseForegroundSlot();
+        return;
+      }
+
+      // Acquire foreground priority so any lower-priority background prewarm yields immediately
+      // and only ONE simulation runs on the CPU at a time.
+      attachedToBackgroundKeyRef.current = null;
+      releaseForegroundSlot();
+      foregroundReleaseRef.current = acquireForegroundSim();
+      pendingLaunchRef.current = true;
 
       try {
         const started = await startSkillRankings(req);
@@ -750,12 +872,13 @@ export function RankingsView({
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
         isScanningRef.current = false;
+        releaseForegroundSlot();
         setIsScanning(false);
         onSimProgressChangeRef.current?.(null);
         setRankError(err instanceof Error ? err.message : String(err));
       }
     },
-    [applyRankingEvent],
+    [applyRankingEvent, releaseForegroundSlot, isTraining],
   );
 
   useEffect(() => {
@@ -783,13 +906,17 @@ export function RankingsView({
         );
       }
       activeJobIdRef.current = null;
+      showingPriorRowsRef.current = false;
+      attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
+      releaseForegroundSlot();
       const nextMap = new Map<string, SkillRankingRow>();
       for (const r of hit.value) {
         if (isTier1ForbiddenRow(r)) continue;
         nextMap.set(rankingRowKey(r), r);
       }
       rowMapRef.current = nextMap;
+      setRowsKey(expectedKey);
       setRows(Array.from(nextMap.values()));
       setIsScanning(false);
       setWasCancelled(false);
@@ -801,12 +928,38 @@ export function RankingsView({
         void cancelSim("rankings").catch(() => {});
       }
     });
-  }, [catalog, rankingRequest]);
+  }, [catalog, rankingRequest, releaseForegroundSlot]);
+
+  // If we were attached to a background prewarm job and it cancelled/stopped without populating
+  // our key (e.g. user clicked Cancel on prewarm), launch it cleanly in the foreground or settle.
+  useEffect(() => {
+    if (!catalog) return;
+    const expectedKey = buildRankingsCacheKey(rankingRequest, catalog);
+    return subscribeBackgroundSimKey((activeBgKey) => {
+      if (
+        attachedToBackgroundKeyRef.current === expectedKey &&
+        activeBgKey !== expectedKey &&
+        isScanningRef.current
+      ) {
+        attachedToBackgroundKeyRef.current = null;
+        queueMicrotask(() => {
+          if (
+            isMountedRef.current &&
+            isScanningRef.current &&
+            getCachedRankings(expectedKey) === null
+          ) {
+            void launchRankings(rankingRequest);
+          }
+        });
+      }
+    });
+  }, [catalog, rankingRequest, launchRankings]);
 
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;
     cancelOrUnmountSeqRef.current += 1;
     pendingLaunchRef.current = false;
+    attachedToBackgroundKeyRef.current = null;
     eventBufferRef.current.clear();
     if (activeJobIdRef.current !== null) {
       maxRetiredJobIdRef.current = Math.max(
@@ -817,12 +970,19 @@ export function RankingsView({
     activeJobIdRef.current = null;
     const hadActiveScan = isScanningRef.current;
     isScanningRef.current = false;
+    if (showingPriorRowsRef.current) {
+      showingPriorRowsRef.current = false;
+      rowMapRef.current.clear();
+      setRows([]);
+      setCachedFromAtMs(null);
+    }
+    releaseForegroundSlot();
     setIsScanning(false);
     if (hadActiveScan) {
       setWasCancelled(true);
     }
     onSimProgressChangeRef.current?.(null);
-  }, []);
+  }, [releaseForegroundSlot]);
 
   // Respond immediately when GlobalHeader's Cancel button is clicked
   useEffect(() => {
@@ -1011,6 +1171,8 @@ export function RankingsView({
       return (
         row.display_name.toLowerCase().includes(q) ||
         row.target_id.toLowerCase().includes(q) ||
+        row.blocked_reason?.toLowerCase().includes(q) ||
+        row.stock_warning?.toLowerCase().includes(q) ||
         skillLabel.includes(q) ||
         (areaLabel !== "" && areaLabel.includes(q)) ||
         dropMatch ||
@@ -1019,7 +1181,7 @@ export function RankingsView({
     });
 
     const sorted = [...filtered].sort((a, b) =>
-      compareRankingRows(a, b, sortColumn, sortDirection),
+      compareRankingRows(a, b, sortColumn, sortDirection, effectiveScheduleAware),
     );
     return sorted;
   }, [
@@ -1040,11 +1202,13 @@ export function RankingsView({
     areaNameMap,
     sortColumn,
     sortDirection,
+    effectiveScheduleAware,
   ]);
 
   const topGpRow = useMemo(() => {
     let best: SkillRankingRow | null = null;
     for (const r of visibleRows) {
+      if (r.blocked_reason || r.requirement_status !== "Unlocked") continue;
       if (!best || r.true_net_gp_per_hr > best.true_net_gp_per_hr) {
         best = r;
       }
@@ -1098,16 +1262,25 @@ export function RankingsView({
     setSortAnnouncement(`Sorted by ${label}, ${nextDir}, ${visibleRows.length} rows`);
   };
 
-  const handlePickRow = (row: SkillRankingRow) => {
-    if (row.uses_bank_stock !== undefined || row.recommended_loadout != null) {
-      onSelectTarget(row.target, {
-        usesBankStock: row.uses_bank_stock,
-        recommendedLoadout: row.recommended_loadout,
-        skillId: row.skill_id,
-      });
-    } else {
-      onSelectTarget(row.target);
-    }
+  // Older rows report crafts, not output quantities. Avoid guessing a batch for multi-output recipes.
+  const legacySettings: RankingCalculatorSettings = {
+    mode: "SteadyState", objective: backendObjective, denominator: "WallClockMax",
+    progression_mode: "Dynamic", steady_state_hours: 24, preview_locked: previewLocked,
+    fund_gp: false,
+    afk_schedule: effectiveScheduleAware
+      ? profile.afk_schedule === "Continuous"
+        ? { SingleWindow: { hours: 24, offline_cap_hours: profile.offline_cap_hours } }
+        : profile.afk_schedule
+      : "Continuous",
+  };
+
+  // Keep the displayed snapshot's identity across cancellation and errors.
+  const requestKey = useMemo(() => buildRankingsCacheKey(rankingRequest, catalog), [rankingRequest, catalog]);
+  const priorRowsVisible = rows.length > 0 && rowsKey !== requestKey;
+
+  const handlePickRow = (row: QuotedMethod) => {
+    if (priorRowsVisible) return;
+    onSelectTarget(row.target, rankingSelectionFor(row, legacySettings));
   };
 
   if (!catalog) {
@@ -1121,6 +1294,19 @@ export function RankingsView({
         </p>
       </section>
     );
+  }
+
+  if (training) {
+    return <TrainingMethods {...training} profile={profile} catalog={catalog} rows={visibleRows}
+      pending={!listenersReady || isScanning} cancelled={wasCancelled} error={rankError}
+      onRefresh={() => void launchRankings(rankingRequest, { forceRefresh: true })}
+      onCancel={handleCancelScan}
+      onChangeBank={(bank) => {
+        setRows([]);
+        setUseBankStock(bank);
+        training.onChangeBank(bank);
+      }}
+      search={searchQuery} onSearch={setSearchQuery} />;
   }
 
   return (
@@ -1139,16 +1325,15 @@ export function RankingsView({
           </div>
           <div>
             <h2 className="text-[14.5px] font-semibold tracking-tight text-[var(--mi2-text)]">
-              Money Making Guide &amp; Skill Rankings
+              Money guide
             </h2>
             <p className="text-[11.5px] text-[var(--mi2-text-muted)]">
-              True recursive net GP/hr &amp; XP/hr across your unlocked skills, accounting for raw
-              sub-components, consumables, and AFK check-ins.
+              Compare hourly gains after ingredients and consumables. Select a method to plan it.
             </p>
           </div>
         </div>
 
-        {topGpRow && (
+        {topGpRow && !priorRowsVisible && (
           <div className="flex items-center gap-2.5 rounded-xl border border-[var(--mi2-gold-border)] bg-[var(--mi2-bg)]/85 px-3 py-2 text-left">
             <GameIcon
               iconUrl={topGpRow.icon || resolveIconForEntity(catalog, topGpRow.target_id, topGpRow.skill_id)}
@@ -1167,11 +1352,12 @@ export function RankingsView({
             </div>
             <button
               type="button"
+              disabled={priorRowsVisible}
               onClick={() => handlePickRow(topGpRow)}
               aria-label="Inspect top ranked method"
               className="ml-1 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-semibold text-[#f5d388] hover:brightness-110"
             >
-              Inspect #1
+              Open method
             </button>
           </div>
         )}
@@ -1188,9 +1374,7 @@ export function RankingsView({
           aria-label="Quick ranking presets"
           className="mb-2.5 flex flex-wrap items-center gap-1.5 border-b border-[var(--mi2-border)] pb-2.5"
         >
-          <span className="mr-1 text-[10.5px] font-semibold tracking-wider text-slate-400 uppercase">
-            Quick View:
-          </span>
+
           <button
             type="button"
             onClick={() => {
@@ -1435,7 +1619,7 @@ export function RankingsView({
             <UpgradeRoiWidget
               catalog={catalog}
               profile={profile}
-              target={topGpRow?.target ?? visibleRows[0]?.target ?? null}
+              target={priorRowsVisible ? null : (topGpRow?.target ?? visibleRows[0]?.target ?? null)}
               objective={backendObjective}
               useBankStock={useBankStock}
               compact
@@ -1547,6 +1731,8 @@ export function RankingsView({
             <span>Best for My AFK Schedule</span>
           </button>
 
+          {selectedSkillFilter && catalog?.skills.some(s=>s.id===selectedSkillFilter) &&
+            <PlannerLink goal={calculatorGoal(profile, null, selectedSkillFilter, "SteadyState")} />}
           {/* Active Schedule Chip */}
           <button
             type="button"
@@ -1689,10 +1875,17 @@ export function RankingsView({
                 className="inline-flex items-center gap-1.5 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-sky-200"
               >
                 <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
-                Scanning methods{batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}
+                {cachedFromAtMs !== null
+                  ? "Updating cached methods…"
+                  : `Scanning methods${batchesReceived > 0 ? ` (${batchesReceived} batch(es) streamed)` : "…"}`}
               </span>
             )}
-            {wasCancelled && !isScanning && rows.length > 0 && (
+            {priorRowsVisible && (
+              <span role="status" className="text-amber-300">
+                Previous profile or bank results · View details only until rankings refresh.
+              </span>
+            )}
+            {wasCancelled && !isScanning && rows.length > 0 && !priorRowsVisible && (
               <span
                 role="status"
                 className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-amber-200"
@@ -1700,7 +1893,7 @@ export function RankingsView({
                 Scan cancelled (partial results)
               </span>
             )}
-            {cachedFromAtMs !== null && !isScanning && !wasCancelled && (
+            {cachedFromAtMs !== null && !priorRowsVisible && !isScanning && !wasCancelled && (
               <span
                 data-testid="rankings-cache-badge"
                 className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
@@ -1715,9 +1908,15 @@ export function RankingsView({
               </span>
             )}
           </div>
-          <span className="text-slate-500">
-            Click any row to open its full supply chain in Calculator
-          </span>
+          <button className="forge-link" aria-pressed={expandedMetrics}
+            onClick={() => {
+              if (expandedMetrics && ["StepOnlyXpPerHr","SafeCombatKph","BestAfkSchedule"].includes(sortColumn)) {
+                handleSelectSortMetric("TrueNetGpPerHr");
+              }
+              setExtraMetrics(!expandedMetrics);
+            }}>
+            {expandedMetrics ? "Show core rates" : "Show step, combat and AFK rates"}
+          </button>
         </div>
       </section>
 
@@ -1752,7 +1951,7 @@ export function RankingsView({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
-        className="mi2-table-wrapper mi2-card overflow-hidden"
+        className="mi2-table-wrapper mi2-card guide-table" data-expanded={expandedMetrics}
       >
         <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
           <caption id={captionId} className="visually-hidden">
@@ -1931,6 +2130,7 @@ export function RankingsView({
                 const lockBadge = extractPrimaryLockBadge(row);
                 const lockTooltip = extractLockTooltip(row);
                 const isCombat = isCombatRow(row);
+                const actionLabel = row.skill_id === "MelvorBase:Hunting" ? "hunts" : "crafts";
                 const isSafeCombat =
                   isCombat &&
                   !row.lethal_oneshot_warning &&
@@ -1989,6 +2189,7 @@ export function RankingsView({
                         )}
                       <button
                         type="button"
+                        disabled={priorRowsVisible}
                         onClick={() => handlePickRow(row)}
                         className="group flex min-w-0 flex-1 items-start gap-2.5 text-left"
                       >
@@ -2078,13 +2279,17 @@ export function RankingsView({
                                   {formatCompact(row.best_stop_delta_gp_per_hr ?? 0)} GP/hr)
                                 </span>
                               )}
-                            {row.is_endless === false ? (
+                            {row.blocked_reason ? (
+                              <span className="text-xs font-medium text-amber-200">
+                                {row.blocked_reason}
+                              </span>
+                            ) : row.is_endless === false ? (
                               <span
-                                title={
+                                title={row.stock_warning ?? (
                                   row.uses_bank_stock
-                                    ? "Uses existing bank stock — limited by current bank quantity"
+                                    ? "Estimated stock duration includes preparation after ready ingredients run out. The hourly rate is for the quoted batch."
                                     : "Limited by finite consumable or input stock"
-                                }
+                                )}
                                 className="mi2-mono inline-flex items-center gap-1 rounded border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[#f5d388]"
                               >
                                 {row.uses_bank_stock && bankIconUrl && (
@@ -2097,10 +2302,28 @@ export function RankingsView({
                                   />
                                 )}
                                 <span>
-                                  {row.uses_bank_stock ? "Bank-Limited" : "Finite"}
-                                  {row.sustainable_hours != null && Number.isFinite(row.sustainable_hours)
-                                    ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
-                                    : ""}
+                                  {row.stock_warning ? "Quoted batch" : row.uses_bank_stock ? "Bank-Limited" : "Finite"}
+                                  {(() => {
+                                    const bankCrafts =
+                                      row.bank_limited_actions ??
+                                      (row.actions_per_hr != null &&
+                                      row.sustainable_hours != null &&
+                                      Number.isFinite(row.sustainable_hours)
+                                        ? Math.floor(row.actions_per_hr * row.sustainable_hours)
+                                        : null);
+                                    const fmtCrafts = (n: number) =>
+                                      n < 10_000 ? formatNumber(Math.round(n), 0) : formatCompact(n);
+                                    const craftsPart =
+                                      bankCrafts != null && bankCrafts > 0
+                                        ? ` · ${fmtCrafts(bankCrafts)} ${actionLabel}`
+                                        : "";
+                                    const hoursPart =
+                                      row.sustainable_hours != null &&
+                                      Number.isFinite(row.sustainable_hours)
+                                        ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
+                                        : "";
+                                    return `${craftsPart}${hoursPart}`;
+                                  })()}
                                 </span>
                               </span>
                             ) : (
@@ -2112,6 +2335,9 @@ export function RankingsView({
                               </span>
                             )}
                           </div>
+                          {row.stock_warning && (
+                            <div className="mt-1 whitespace-normal text-xs text-amber-200">{row.stock_warning}</div>
+                          )}
                           {rowSteps.length > 1 && (
                             <div
                               data-testid={`chain-steps-${row.target_id}`}
@@ -2209,7 +2435,7 @@ export function RankingsView({
                               : "text-[var(--mi2-text-muted)]"
                         }`}
                       >
-                        {gpIconUrl && (
+                        {!row.blocked_reason && gpIconUrl && (
                           <GameIcon
                             iconUrl={gpIconUrl}
                             label="GP"
@@ -2218,8 +2444,12 @@ export function RankingsView({
                             className="mi2-sprite"
                           />
                         )}
-                        <span>{formatCompact(row.true_net_gp_per_hr)} GP/hr</span>
+                        <span>
+                          {row.stock_estimate && (row.stock_estimate.before_restock ? "With restock · " : "First batch · ")}
+                          {row.blocked_reason ? "Unavailable" : `${formatCompact(row.true_net_gp_per_hr)} GP/hr`}
+                        </span>
                       </div>
+                      {row.stock_estimate && <StockEstimateLine estimate={row.stock_estimate} />}
                       {Math.abs(row.step_only_gp_per_hr - row.true_net_gp_per_hr) > 1 && (
                         <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
                           Step: {formatCompact(row.step_only_gp_per_hr)} GP/hr
@@ -2230,23 +2460,55 @@ export function RankingsView({
                     {/* Effective Target XP/hr */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
                       <span className="font-semibold text-sky-200">
-                        {formatCompact(row.effective_target_xp_per_hr)} XP/hr
+                        {row.blocked_reason ? "—" : `${formatCompact(row.effective_target_xp_per_hr)} XP/hr`}
                       </span>
+                      {row.stock_estimate && <StockEstimateLine estimate={row.stock_estimate} metric="xp" />}
+                      {row.is_endless === false &&
+                        row.uses_bank_stock &&
+                        row.sustainable_hours != null &&
+                        row.sustainable_hours > 1e-4 &&
+                        (() => {
+                          const bankCrafts =
+                            row.bank_limited_actions ??
+                            (row.actions_per_hr != null
+                              ? Math.floor(row.actions_per_hr * row.sustainable_hours)
+                              : null);
+                          if (!bankCrafts || bankCrafts <= 0) return null;
+                          const bankTotalXp = row.bank_target_xp ??
+                            row.effective_target_xp_per_hr * row.sustainable_hours;
+                          const craftsLabel =
+                            bankCrafts < 10_000
+                              ? formatNumber(Math.round(bankCrafts), 0)
+                              : formatCompact(bankCrafts);
+                          return (
+                            <div
+                              data-testid={`ranking-bank-crafts-${row.target_id}`}
+                              className="mi2-mono text-[10px] text-amber-200/85"
+                              title={row.stock_warning ?? `Your current bank stock covers ~${formatNumber(bankCrafts)} ${actionLabel} for ~${formatNumber(Math.round(bankTotalXp))} total XP`}
+                            >
+                              {craftsLabel} {actionLabel} · +{formatCompact(bankTotalXp)} XP
+                            </div>
+                          );
+                        })()}
                     </td>
 
                     {/* Total XP/hr */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle text-slate-200">
-                      {formatCompact(row.total_combined_xp_per_hr)} XP/hr
+                      {row.blocked_reason ? "—" : `${formatCompact(row.total_combined_xp_per_hr)} XP/hr`}
                     </td>
 
                     {/* Step-Only XP/hr */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle text-slate-300">
-                      {formatCompact(row.step_only_xp_per_hr)} XP/hr
+                      {row.blocked_reason ? "—" : `${formatCompact(row.step_only_xp_per_hr)} XP/hr`}
                     </td>
 
                     {/* Safe Combat KPH / Death Risk */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
-                      {isCombat ? (
+                      {isCombat && row.active_hours === 0 && row.lethal_oneshot_warning ? (
+                        <span className="text-[10px] text-rose-200" title="The maximum hit exceeds the Auto-Eat safety limit. No combat trials ran.">
+                          Hit risk · unsimulated
+                        </span>
+                      ) : isCombat ? (
                         <div className="flex flex-col items-end gap-0.5">
                           <span className="font-semibold text-slate-100">
                             {formatCompact(row.kills_per_hr ?? 0)} KPH
@@ -2254,7 +2516,7 @@ export function RankingsView({
                           {isSafeCombat ? (
                             <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                               <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
-                              0% death
+                              No deaths sampled
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-0.5 rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200">
@@ -2270,7 +2532,7 @@ export function RankingsView({
 
                     {/* AFK Schedule Daily Projections */}
                     <td className="border-b border-slate-800/70 px-3 py-2.5 text-right align-middle">
-                      {row.afk_xp_per_day != null || row.afk_net_gp_per_day != null ? (
+                      {hasAfkEstimate(row) ? (
                         <div className="flex flex-col items-end gap-0.5">
                           <span className="font-semibold text-amber-200">
                             {formatCompact(row.afk_xp_per_day ?? 0)} XP/day
@@ -2292,7 +2554,9 @@ export function RankingsView({
                             )}
                         </div>
                       ) : (
-                        <span className="text-[10px] text-slate-500">Enable AFK mode</span>
+                        <span className="text-[10px] text-slate-500">
+                          {effectiveScheduleAware ? "No AFK estimate" : "Enable AFK mode"}
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -2342,14 +2606,19 @@ export function RankingsView({
 
                                 {rowCraftUps.map((opt) => (
                                   <button
-                                    key={`${opt.skill_id}:${opt.target_id}`}
+                                    key={rankingRowKey(opt)}
                                     type="button"
-                                    onClick={() =>
-                                      onSelectTarget(opt.target, {
-                                        usesBankStock: useBankStock,
-                                        skillId: opt.skill_id,
-                                      })
-                                    }
+                                    disabled={priorRowsVisible}
+                                    onClick={() => {
+                                      if (opt.calculator_settings) return handlePickRow(opt);
+                                      // Older ladders lack settings. Only reuse the exact downstream quote.
+                                      const match = rows.find((candidate) =>
+                                        rankingRowKey(candidate) === rankingRowKey(opt) &&
+                                        candidate.true_net_gp_per_hr === opt.true_net_gp_per_hr &&
+                                        candidate.effective_target_xp_per_hr === opt.effective_target_xp_per_hr
+                                      );
+                                      handlePickRow(match ?? { ...opt, uses_bank_stock: useBankStock });
+                                    }}
                                     className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition hover:brightness-110 ${
                                       opt.is_best_stop
                                         ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-100"
@@ -2387,12 +2656,16 @@ export function RankingsView({
                                             : skillNameMap.get(opt.skill_id) ??
                                               shortEntityId(opt.skill_id)}
                                         </div>
+                                        {opt.stock_warning && (
+                                          <div className="whitespace-normal text-amber-200">{opt.stock_warning}</div>
+                                        )}
                                       </div>
                                     </div>
                                     <div className="mi2-mono flex shrink-0 flex-col items-end">
                                       <span className="font-semibold text-amber-300">
                                         {formatCompact(opt.true_net_gp_per_hr)} GP/hr
                                       </span>
+                                      {opt.stock_estimate && <StockEstimateLine estimate={opt.stock_estimate} />}
                                       <span
                                         className={`text-[10px] font-semibold ${
                                           opt.delta_gp_per_hr >= 0
@@ -2418,11 +2691,12 @@ export function RankingsView({
                                 </span>
                                 <button
                                   type="button"
+                                  disabled={priorRowsVisible}
                                   onClick={() => handlePickRow(row)}
                                   className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-amber-300 hover:border-amber-500/50 hover:bg-amber-500/10"
                                 >
                                   <Calculator className="h-3 w-3" aria-hidden="true" />
-                                  Open in Calculator
+                                  Open in XP Calculator
                                 </button>
                               </div>
                               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">

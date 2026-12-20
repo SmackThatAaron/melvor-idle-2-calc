@@ -1,7 +1,10 @@
 use mi2_data::GameCatalog;
-use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use mi2_data::profile::{
+    ActiveAstrologyBonusEvent, ActiveRareBonusEvent, PlayerProfile, SkillLoadout,
+};
 use mi2_data::requirements::{RequirementKind, evaluate_requirements};
 use rand_xoshiro::Xoshiro256PlusPlus;
+use std::rc::Rc;
 
 use crate::skills::{
     SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
@@ -14,6 +17,7 @@ use crate::stats::{
 
 // ==================== Multi-Step Artisan Skills (docs/formula-spec.md §5.1) ====================
 
+#[cfg_attr(feature = "verify-stat-selection", derive(PartialEq))]
 struct ArtisanProductSpec {
     item_id: String,
     chance: f64,
@@ -61,11 +65,11 @@ fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) ->
         .iter()
         .map(|p| {
             let item_ctx = ctx.clone().with_item(&p.item_id);
-            let item_stats = rt.aggregate(&item_ctx);
-            let flat_prod =
-                item_stats.component_value("MelvorBase:ArtisanAction", "FlatProductQuantity");
-            let pct_prod =
-                item_stats.component_value("MelvorBase:ArtisanAction", "PercentProductQuantity");
+            let [flat_prod, pct_prod] = rt.components(
+                &item_ctx,
+                "MelvorBase:ArtisanAction",
+                ["FlatProductQuantity", "PercentProductQuantity"],
+            );
             let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
                 .trunc()
                 .max(1.0) as u64;
@@ -98,7 +102,11 @@ fn build_artisan_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::ArtisanRecipe) ->
     }
 }
 
-fn category_allowed(category: Option<&str>, allowed: &[String], disallowed: &[String]) -> bool {
+pub(crate) fn category_allowed(
+    category: Option<&str>,
+    allowed: &[String],
+    disallowed: &[String],
+) -> bool {
     if !allowed.is_empty() {
         let Some(cat) = category else {
             return false;
@@ -173,16 +181,7 @@ fn apply_astral_offerings_rewards(
     rt: &mut SimRuntime<'_>,
     rng: &mut Xoshiro256PlusPlus,
 ) {
-    let req_level = recipe
-        .requirements
-        .iter()
-        .find_map(|r| match &r.kind {
-            RequirementKind::Level { skill_id, level } if skill_id == &recipe.skill_id => {
-                Some(*level)
-            }
-            _ => None,
-        })
-        .unwrap_or(0);
+    let req_level = reward_recipe_level(recipe);
 
     for reward in &mode.rewards {
         if req_level >= reward.min_level && req_level <= reward.max_level {
@@ -191,6 +190,23 @@ fn apply_astral_offerings_rewards(
     }
     let skill_id = rt.skill_id.clone();
     rt.add_skill_xp(&skill_id, cache.xp_per_craft, rng);
+}
+
+pub(crate) fn reward_recipe_level(recipe: &mi2_data::ArtisanRecipe) -> u32 {
+    recipe
+        .requirements
+        .iter()
+        .find_map(|r| match &r.kind {
+            RequirementKind::Level { skill_id, level } if skill_id == &recipe.skill_id => {
+                Some(*level)
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+pub(crate) fn astral_offering_chance(steps: i64) -> f64 {
+    1.0 - 0.99_f64.powi(steps.max(1) as i32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,7 +222,11 @@ pub(crate) fn simulate_artisan(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.artisan_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .artisan_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_artisan_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -218,6 +238,7 @@ pub(crate) fn simulate_artisan(
     }
 
     let sacrificial_mode = alternative_reward_mode_id
+        .filter(|_| skill_id == "MelvorBase:Smithing")
         .and_then(|id| catalog.sacrificial_anvil_reward_modes.get(id))
         .filter(|m| {
             category_allowed(
@@ -230,6 +251,7 @@ pub(crate) fn simulate_artisan(
                     .is_unlocked())
         });
     let astral_mode = alternative_reward_mode_id
+        .filter(|_| skill_id == "MelvorBase:Beastcrafting")
         .and_then(|id| catalog.astral_offerings_reward_modes.get(id))
         .filter(|m| {
             category_allowed(
@@ -241,6 +263,12 @@ pub(crate) fn simulate_artisan(
                 || evaluate_requirements(&m.unlock_requirements, &rt.working_profile, catalog)
                     .is_unlocked())
         });
+
+    if alternative_reward_mode_id.is_some() && sacrificial_mode.is_none() && astral_mode.is_none() {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
 
     let mut cache = build_artisan_cache(&rt, recipe);
     rt.clear_stats_dirty();
@@ -307,14 +335,18 @@ pub(crate) fn simulate_artisan(
             );
         }
 
-        if health == 0 {
+        if health > 0 {
+            // A guild or time stop can end here. The full modified cost
+            // had to be present, even though no payment or preserve rolled.
+            rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+        } else {
             need_reset = true;
             rt.actions_completed += 1;
             rt.successful_actions += 1;
 
             if roll_chance(rng, cache.preservation_chance) {
                 rt.preservation_procs += 1;
-                rt.record_preserved_items(&cache.item_costs);
+                rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
             } else {
                 rt.pay_costs(&cache.item_costs, &cache.currency_costs);
             }
@@ -322,7 +354,7 @@ pub(crate) fn simulate_artisan(
             if let Some(mode) = sacrificial_mode {
                 apply_sacrificial_anvil_rewards(mode, recipe, &cache, &mut rt, rng);
             } else if let Some(mode) = astral_mode
-                && roll_chance(rng, 1.0 - 0.99_f64.powi(recipe.steps.max(1) as i32))
+                && roll_chance(rng, astral_offering_chance(recipe.steps))
             {
                 apply_astral_offerings_rewards(mode, recipe, &cache, &mut rt, rng);
             } else {
@@ -361,6 +393,7 @@ pub(crate) fn simulate_artisan(
 
 // ==================== Cooking (docs/formula-spec.md §5.5) ====================
 
+#[cfg_attr(feature = "verify-stat-selection", derive(PartialEq))]
 struct CookingCache {
     stats: AggregatedStats,
     interval_ticks: u64,
@@ -405,11 +438,11 @@ fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) ->
         .iter()
         .map(|p| {
             let item_ctx = ctx.clone().with_item(&p.item_id);
-            let item_stats = rt.aggregate(&item_ctx);
-            let flat_prod =
-                item_stats.component_value("MelvorBase:CookingAction", "FlatProductQuantity");
-            let pct_prod =
-                item_stats.component_value("MelvorBase:CookingAction", "PercentProductQuantity");
+            let [flat_prod, pct_prod] = rt.components(
+                &item_ctx,
+                "MelvorBase:CookingAction",
+                ["FlatProductQuantity", "PercentProductQuantity"],
+            );
             let qty = combine_group_a(p.quantity as f64, flat_prod, pct_prod)
                 .max(1.0)
                 .trunc() as u64;
@@ -443,6 +476,52 @@ fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) ->
     }
 }
 
+/// Local to a single stock trial, for repeated sizes of its root recipe.
+/// Each probe starts with the same profile, credited inputs and settings.
+/// Only the requested batch size changes. Levels, gear and active events
+/// can diverge during a run. No actions, costs or random draws are cached.
+#[derive(Default)]
+pub(crate) struct CookingReplay(Vec<CookingRow>);
+
+struct CookingRow {
+    level: u32,
+    setup: SkillLoadout,
+    astrology: Option<ActiveAstrologyBonusEvent>,
+    rare: Option<ActiveRareBonusEvent>,
+    rates: Rc<CookingCache>,
+}
+
+impl CookingReplay {
+    fn get(&mut self, rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) -> Rc<CookingCache> {
+        let level = rt.working_profile.skill_level("MelvorBase:Cooking");
+        if let Some(row) = self.0.iter().find(|r| {
+            r.level == level
+                && r.setup == rt.working_loadout
+                && r.astrology == rt.active_astrology_bonus_event
+                && r.rare == rt.active_rare_bonus_event
+        }) {
+            #[cfg(feature = "verify-stat-selection")]
+            assert!(
+                *row.rates == build_cooking_cache(rt, recipe),
+                "Cooking replay changed stats"
+            );
+            return Rc::clone(&row.rates);
+        }
+        let rates = Rc::new(build_cooking_cache(rt, recipe));
+        if self.0.len() < 128 {
+            self.0.push(CookingRow {
+                level,
+                setup: rt.working_loadout.clone(),
+                astrology: rt.active_astrology_bonus_event.clone(),
+                rare: rt.active_rare_bonus_event.clone(),
+                rates: Rc::clone(&rates),
+            });
+        }
+        rates
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_cooking(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -451,20 +530,29 @@ pub(crate) fn simulate_cooking(
     recipe_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    mut replay: Option<&mut CookingReplay>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.cooking_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .cooking_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_cooking_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
 
-    let mut cache = build_cooking_cache(&rt, recipe);
+    let mut rates = |rt: &SimRuntime<'_>| match replay.as_deref_mut() {
+        Some(rows) => rows.get(rt, recipe),
+        None => Rc::new(build_cooking_cache(rt, recipe)),
+    };
+    let mut cache = rates(&rt);
     rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
-            cache = build_cooking_cache(&rt, recipe);
+            cache = rates(&rt);
             rt.clear_stats_dirty();
         }
 
@@ -484,7 +572,7 @@ pub(crate) fn simulate_cooking(
             || (!success && roll_chance(rng, cache.preservation_on_fail_chance));
         if preserved {
             rt.preservation_procs += 1;
-            rt.record_preserved_items(&cache.item_costs);
+            rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }
@@ -526,9 +614,13 @@ pub(crate) fn simulate_cooking(
     }
 
     if rt.is_stats_dirty() {
-        cache = build_cooking_cache(&rt, recipe);
+        cache = rates(&rt);
     }
-    rt.finish(cache.stats)
+    let stats = match Rc::try_unwrap(cache) {
+        Ok(last) => last.stats,
+        Err(saved) => saved.stats.clone(),
+    };
+    rt.finish(stats)
 }
 
 // ==================== Herblore (docs/formula-spec.md §5.6) ====================
@@ -648,7 +740,11 @@ pub(crate) fn simulate_herblore(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.herblore_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .herblore_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_herblore_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -732,7 +828,7 @@ pub(crate) fn simulate_herblore(
                 rt.successful_actions += 1;
                 if roll_chance(rng, cache.preservation_chance) {
                     rt.preservation_procs += 1;
-                    rt.record_preserved_items(&cache.item_costs);
+                    rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
                 } else {
                     rt.pay_costs(&cache.item_costs, &cache.currency_costs);
                 }
@@ -825,12 +921,15 @@ fn build_firemaking_cache(
     let mut product_chances = Vec::with_capacity(recipe.products.len());
     for prod in &recipe.products {
         let item_ctx = ctx.clone().with_item(&prod.item_id);
-        let item_stats = rt.aggregate(&item_ctx);
-        let flat_c = item_stats.component_value("MelvorBase:FiremakingAction", "FlatProductChance");
-        let inc_c =
-            item_stats.component_value("MelvorBase:FiremakingAction", "IncreasedProductChance");
-        let flat_q =
-            item_stats.component_value("MelvorBase:FiremakingAction", "FlatProductQuantity");
+        let [flat_c, inc_c, flat_q] = rt.components(
+            &item_ctx,
+            "MelvorBase:FiremakingAction",
+            [
+                "FlatProductChance",
+                "IncreasedProductChance",
+                "FlatProductQuantity",
+            ],
+        );
         let chance = combine_group_c(prod.chance, flat_c, inc_c);
         let qty = (prod.quantity + flat_q.trunc() as i64).max(1) as u64;
         product_chances.push(ArtisanProductSpec {
@@ -844,11 +943,11 @@ fn build_firemaking_cache(
     let currency_reward = recipe.currency_reward.as_ref().map(|cr| {
         let mut curr_ctx = ctx.clone();
         curr_ctx.currency_id = Some(cr.currency_id.clone());
-        let curr_stats = rt.aggregate(&curr_ctx);
-        let flat_c =
-            curr_stats.component_value("MelvorBase:FiremakingAction", "FlatCurrencyReward");
-        let pct_c =
-            curr_stats.component_value("MelvorBase:FiremakingAction", "PercentCurrencyReward");
+        let [flat_c, pct_c] = rt.components(
+            &curr_ctx,
+            "MelvorBase:FiremakingAction",
+            ["FlatCurrencyReward", "PercentCurrencyReward"],
+        );
         let amt = combine_group_b(cr.quantity as f64, flat_c, pct_c)
             .trunc()
             .max(1.0) as u64;
@@ -884,7 +983,11 @@ pub(crate) fn simulate_firemaking(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.firemaking_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .firemaking_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_firemaking_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -913,7 +1016,7 @@ pub(crate) fn simulate_firemaking(
 
         if roll_chance(rng, cache.preservation_chance) {
             rt.preservation_procs += 1;
-            rt.record_preserved_items(&cache.item_costs);
+            rt.record_preserved_costs(&cache.item_costs, &cache.currency_costs);
         } else {
             rt.pay_costs(&cache.item_costs, &cache.currency_costs);
         }

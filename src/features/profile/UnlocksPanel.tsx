@@ -2,7 +2,7 @@ import { Lock, Search } from "lucide-react";
 import { type InputHTMLAttributes, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
-import { shortEntityId } from "../../lib/format";
+import { formatHours, shortEntityId } from "../../lib/format";
 import {
   agilityTechniqueLevelFromXp,
   agilityTechniqueXpForLevel,
@@ -14,11 +14,19 @@ import {
   standardLevelFromXp,
   standardXpForLevel,
   type CatalogIndexDto,
+  type FarmingCrop,
   type FarmingPlotAssignment,
   type PlayerProfile,
   type RanchingEnclosureAssignment,
   type SlayerMasterConfig,
 } from "../../lib/types";
+
+function importedCropStatus(crop: FarmingCrop): string {
+  if (crop.state === "ready") return `Ready to harvest ×${crop.quantity}`;
+  const state = crop.state === "growing" ? "Growing" : "Regrowing";
+  const seconds = Math.ceil(crop.ticks_left / 60);
+  return `${state} · ${formatHours(seconds / 3600)} left`;
+}
 
 export interface UnlocksPanelProps {
   catalog: CatalogIndexDto;
@@ -333,13 +341,15 @@ export function UnlocksPanel({
       auto_compost: false,
       auto_water: false,
     };
+    const next = { ...cur, ...patch };
+    if (next.recipe_id !== cur.recipe_id) delete next.crop;
     onChangeProfile({
       ...profile,
       farming: {
         ...profile.farming,
         plot_assignments: {
           ...profile.farming.plot_assignments,
-          [plotId]: { ...cur, ...patch },
+          [plotId]: next,
         },
       },
     });
@@ -494,7 +504,7 @@ export function UnlocksPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3">
               <span className="text-xs text-slate-400">
-                Live skill cap: <strong className="text-slate-200">Lv {MAX_LIVE_SKILL_LEVEL}</strong>
+                Live skill cap: <strong className="text-slate-200">Lv {MAX_LIVE_SKILL_LEVEL}</strong>. Extra XP is retained.
               </span>
               <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
                 <input
@@ -515,17 +525,10 @@ export function UnlocksPanel({
               </button>
               <button
                 type="button"
-                onClick={() => setAllSkillLevels(99)}
+                onClick={() => setAllSkillLevels(MAX_LIVE_SKILL_LEVEL)}
                 className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
               >
-                Set All 99
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllSkillLevels(120)}
-                className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
-              >
-                Set All 120
+                Set All {MAX_LIVE_SKILL_LEVEL}
               </button>
             </div>
           </div>
@@ -1289,6 +1292,9 @@ export function UnlocksPanel({
             </select>
           </div>
 
+          <p className="text-xs text-slate-400">
+            Record purchases already made. Available means requirements are met, regardless of cost.
+          </p>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {catalog.shop_purchases
               .filter((sp) => shopCategory === "all" || sp.category_id === shopCategory)
@@ -1300,9 +1306,14 @@ export function UnlocksPanel({
               )
               .map((sp) => {
                 const reqEval = evaluateRequirementsLocal(sp.requirements, profile, catalog);
-                if (!reqEval.unlocked && !previewLocked) return null;
                 const count = profile.shop_purchases[sp.id] ?? 0;
+                if (!count && !reqEval.unlocked && !previewLocked) return null;
                 const isSingle = sp.default_buy_limit === 1;
+                const atLimit = sp.default_buy_limit > 0 && count >= sp.default_buy_limit;
+                const status = count === 0
+                  ? reqEval.unlocked ? "Available" : "Locked"
+                  : isSingle ? "Purchased"
+                  : `Purchased ${count}${sp.default_buy_limit > 0 ? `/${sp.default_buy_limit}` : ""}`;
                 return (
                   <div
                     key={sp.id}
@@ -1323,6 +1334,15 @@ export function UnlocksPanel({
                         <div className="truncate text-xs font-semibold text-slate-100">
                           {sp.display_name}
                         </div>
+                        <div className={count ? "text-xs text-emerald-400" : "text-xs text-slate-400"}>
+                          {status}
+                          {count > 0 && !atLimit && reqEval.unlocked && " · More available"}
+                        </div>
+                        {!reqEval.unlocked && (
+                          <div className="text-[11px] text-amber-400">
+                            Requirements unmet · {reqEval.reasons.join(", ")}
+                          </div>
+                        )}
                         {sp.description && (
                           <div className="line-clamp-2 text-[11px] text-slate-400">
                             {sp.description}
@@ -1347,7 +1367,7 @@ export function UnlocksPanel({
                       <DraftNumberInput
                         aria-label={`${sp.display_name} count`}
                         min={0}
-                        max={sp.default_buy_limit > 0 ? sp.default_buy_limit : 9999}
+                        max={sp.default_buy_limit > 0 ? sp.default_buy_limit : 0xffff_ffff}
                         value={count}
                         onCommit={(qty) => {
                           const next = { ...profile.shop_purchases };
@@ -1539,6 +1559,9 @@ export function UnlocksPanel({
                           onChange={(e) =>
                             onChangeProfile({
                               ...profile,
+                              ...(e.target.checked && profile.claimable_quests?.includes(quest.id)
+                                ? { claimable_quests: profile.claimable_quests.filter((id) => id !== quest.id) }
+                                : {}),
                               completed_quests: toggleInList(
                                 profile.completed_quests,
                                 quest.id,
@@ -1548,6 +1571,9 @@ export function UnlocksPanel({
                           }
                         />
                         <span className="font-medium">{quest.display_name}</span>
+                        {profile.claimable_quests?.includes(quest.id) && (
+                          <span className="text-violet-200">Check after claiming in game</span>
+                        )}
                       </span>
                       {quest.category && (
                         <span className="text-[11px] text-slate-400">{quest.category}</span>
@@ -1743,6 +1769,11 @@ export function UnlocksPanel({
                               </option>
                             ))}
                           </select>
+                          {assign?.crop && (
+                            <p className="mt-1 text-[11px] text-slate-400">
+                              At import · {importedCropStatus(assign.crop)}
+                            </p>
+                          )}
                         </div>
 
                         {canCompost && (
@@ -1812,7 +1843,7 @@ export function UnlocksPanel({
                   })
                 }
               />
-              <span>Allow supply chains to displace global-buff variants</span>
+              <span>Allow supply chains to replace stocked animals, including variants with global bonuses</span>
             </label>
             <div className="flex items-center gap-1.5">
               <label htmlFor="ranching-checkin-lag" className="text-slate-400">

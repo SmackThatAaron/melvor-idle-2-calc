@@ -1,0 +1,7 @@
+# Passive currency funding · 19 December 2026
+
+The extracted MelvorBase.json (SHA-256 prefix `a4bf5dec9432f133`) has 20/20 Ranching animals with GoldPieces purchase costs, including Chicken at 6,000 GP. Count nonempty `Currencies` lists under `Objects` in each record's cost bundle. FarmingRecipe Ingredients and AutomationCosts each have 0/49, GrainMillRecipe Ingredients 0/6 and RanchingEnclosure Costs 0/53. Plot and land purchase fees (47/47 and 15/15) unlock slots outside the passive trial.
+
+Previously finite trials checked items but recorded currency payments without checking balances. A trial now shares starting currency balances across finite allocations, including repeat purchases. Planting reserves the full bundle before automation and releases it on preservation or a failed automatic planting. An unfunded mill tick grants no product or XP. Unlimited estimates still price all payments. MaxFromStock depends on the chain passing remaining balances to each trial and debiting `currencies_consumed` once afterward. Currency IDs follow the chain ledger's exact keys.
+
+Run `RAYON_NUM_THREADS=3 cargo test --release --offline -p mi2-sim --test passive_currencies`. Synthetic costs include two entries of 2 and 3 GP plus a token. With 9 GP, two lands can buy one animal and the mill can fund one craft in its separate trial. A 12 GP crop budget covers two plantings and one 2 GP automation fee. A 5 GP animal purchase leaves no funds for a 1 GP repair, while 6 GP covers both. These are simulator checks without personal saves or gameplay timings.

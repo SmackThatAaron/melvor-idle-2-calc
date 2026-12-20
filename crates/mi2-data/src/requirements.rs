@@ -6,8 +6,9 @@ use crate::profile::PlayerProfile;
 use crate::raw::RawTypedData;
 use crate::{GameCatalog, SchemaWarning, SchemaWarningKind};
 
-/// Maximum live skill level ceiling for Tier-1 gating (`Level > 120` is hard-disabled in Melvor Idle 2 v0.11.9).
-pub const MAX_LIVE_SKILL_LEVEL: u32 = 120;
+/// ExperienceComponent constructs BaseExperience(table, 99). XP keeps
+/// accumulating at the cap, but does not satisfy a higher level requirement.
+pub const MAX_LIVE_SKILL_LEVEL: u32 = 99;
 
 /// A single condition inside a Melvor Idle 2 `ConditionGroup`.
 ///
@@ -196,6 +197,79 @@ impl RequirementStatus {
         match self {
             Self::Unlocked => &[],
             Self::Locked(unmet) => unmet,
+        }
+    }
+}
+
+impl GameCatalog {
+    /// Visit the normalized condition groups without cloning or flattening
+    /// them into effective requirements. This includes access and display
+    /// requirements. Mastery task goals are separate from eligibility.
+    pub fn visit_requirements(&self, mut visit: impl FnMut(&[Requirement])) {
+        macro_rules! groups {
+            ($fields:tt => $($registry:ident),+ $(,)?) => {
+                $(groups!(@visit $registry, $fields);)+
+            };
+            (@visit $registry:ident, [$($field:ident),+]) => {
+                for row in self.$registry.values() {
+                    $(visit(&row.$field);)+
+                }
+            };
+        }
+
+        groups!([requirements] =>
+            skills, firemaking_bonfires, firemaking_events, hunting_animal_species,
+            thieving_distractions, thieving_heist_bonuses, astrology_observation_events,
+            astrology_table_events, astrology_item_events, astrology_bonuses_events, grain_mills,
+            ranching_animal_variants, mastery_guild_bonuses, spell_books, rare_bonuses_events,
+        );
+        groups!([unlock_requirements] =>
+            equipment_slots, toolbelt_slots, loadout_slots, sacrificial_anvil_reward_modes,
+            astral_offerings_reward_modes, agility_techniques, astrology_nodes, slayer_masters,
+            prayers, prayer_slots, magic_spells, imbuements,
+        );
+        groups!([requirements, display_requirements] =>
+            item_upgrades, recipe_categories, woodcutting_recipe_categories,
+            mining_recipe_categories, farming_mill_categories, ranching_categories,
+            recipe_subcategories, woodcutting_recipes, mining_recipes, fishing_recipes,
+            artisan_recipes, cooking_recipes, herblore_recipes, herblore_potion_groups,
+            firemaking_recipes, hunting_locations, agility_locations, agility_courses,
+            thieving_locations, farming_categories, farming_plots, grain_mill_recipes,
+            ranching_lands, ranching_enclosures, ranching_enclosure_upgrades, ranching_animals,
+            shop_categories, shop_purchases, quests, mastery_guild_categories, enemies,
+        );
+        groups!([requirements, display_requirements, priority_requirements] =>
+            fishing_locations,
+        );
+        groups!([trapless_requirements, requirements, display_requirements] => hunting_animals);
+        groups!([shortcut_requirements] => agility_obstacles);
+        groups!([requirements, access_requirements, display_requirements] => thieving_recipes);
+        groups!([requirements, secondary_requirements, display_requirements] =>
+            astrology_constellations,
+        );
+        groups!([automation_requirements, free_auto_watering_requirements, requirements, display_requirements] =>
+            farming_recipes,
+        );
+        groups!([unlock_requirements, display_requirements] => combat_areas, dungeons);
+        for item in self.items.values() {
+            if let Some(cap) = &item.capabilities.equipment {
+                visit(&cap.requirements);
+            }
+            if let Some(cap) = &item.capabilities.toolbelt {
+                visit(&cap.requirements);
+            }
+            if let Some(cap) = &item.capabilities.openable {
+                visit(&cap.requirements);
+            }
+        }
+        for quest in self.quests.values() {
+            visit(&quest.visual_required.conditions);
+            visit(&quest.visual_recommended.conditions);
+        }
+        for master in self.slayer_masters.values() {
+            for slot in &master.block_slots {
+                visit(&slot.unlock_requirements);
+            }
         }
     }
 }
@@ -600,7 +674,7 @@ pub fn append_condition_group(dst: &mut Vec<Requirement>, group: &[Requirement])
 
 /// Partitions a requirement list into AND entries and contiguous OR groups matching
 /// `GamesByMalcs.Melvor2.Conditions.ConditionGroup` constructor verbatim.
-fn partition_condition_group(reqs: &[Requirement]) -> (Vec<&Requirement>, Vec<Vec<&Requirement>>) {
+pub fn partition_condition_group(reqs: &[Requirement]) -> (Vec<&Requirement>, Vec<Vec<&Requirement>>) {
     let mut and_entries: Vec<&Requirement> = Vec::new();
     let mut or_groups: Vec<Vec<&Requirement>> = Vec::new();
     let mut current_or: Option<Vec<&Requirement>> = None;
@@ -636,14 +710,39 @@ fn is_impossible_level_req(req: &Requirement) -> bool {
 }
 
 /// Returns `true` if the `ConditionGroup` is permanently impossible due to a level gate
-/// (`Level > 120`), respecting `IsOr` grouping (an OR group is impossible ONLY if EVERY entry
-/// in the OR group has `Level > 120`).
+/// (`Level > MAX_LIVE_SKILL_LEVEL`), respecting `IsOr` grouping (an OR group is impossible ONLY if EVERY entry
+/// in the OR group has `Level > MAX_LIVE_SKILL_LEVEL`).
 pub fn has_impossible_level(reqs: &[Requirement]) -> bool {
     let (and_entries, or_groups) = partition_condition_group(reqs);
     and_entries.into_iter().any(is_impossible_level_req)
         || or_groups
             .into_iter()
             .any(|group| !group.is_empty() && group.into_iter().all(is_impossible_level_req))
+}
+
+/// Test availability without formatting a locked badge for the common
+/// single-rank gate. All other groups use the diagnostic evaluator, including
+/// its handling of mixed AND/OR requirements and unknown conditions.
+pub fn requirements_met(
+    reqs: &[Requirement],
+    profile: &PlayerProfile,
+    catalog: &GameCatalog,
+) -> bool {
+    match reqs {
+        [] => true,
+        [
+            Requirement {
+                kind: RequirementKind::MasteryGuildRank { skill_id, rank_id },
+                ..
+            },
+        ] => is_mastery_rank_met(
+            profile,
+            catalog.acquisition_index.lookup(),
+            skill_id,
+            rank_id,
+        ),
+        _ => evaluate_requirements(reqs, profile, catalog).is_unlocked(),
+    }
 }
 
 /// Evaluates a Melvor Idle 2 `ConditionGroup` against `profile` and `catalog`.
@@ -767,7 +866,11 @@ fn eval_single(
             } else {
                 Some(UnmetRequirement {
                     kind: "QuestComplete".to_string(),
-                    description: format!("Complete quest {}", lookup.label(quest_id)),
+                    description: if profile.claimable_quests.contains(quest_id) {
+                        format!("Claim rewards for {}", lookup.label(quest_id))
+                    } else {
+                        format!("Complete quest {}", lookup.label(quest_id))
+                    },
                     target_id: Some(quest_id.clone()),
                     required: Some(1.0),
                     current: Some(0.0),

@@ -701,19 +701,20 @@ fn test_recursive_chain_true_net_gp_and_effective_xp() {
     assert!(report_active.net_gp_per_hr_dist.p10 <= report_active.net_gp_per_hr_dist.p50 + 1e-9);
     assert!(report_active.net_gp_per_hr_dist.p50 <= report_active.net_gp_per_hr_dist.p90 + 1e-9);
 
-    // Toggle denominator to WallClockMax: T changes cleanly to max(active, passive) = 4.0h!
+    // Ore and bar prep overlap the grow cycle. Smithing needs the harvested herbs.
     let mut req_wall = req.clone();
     req_wall.denominator = RateDenominator::WallClockMax;
     let report_wall = runner
         .run_chain_two_stage(&req_wall, &token, |_| {})
         .expect("wall-clock chain simulation succeeds");
 
-    let expected_wall_t = report_wall.active_hours.max(report_wall.passive_wall_hours);
+    let expected_wall_t = report_wall.passive_wall_hours + report_wall.root.active_hours;
     assert!(approx_eq(
         report_wall.denominator_hours,
         expected_wall_t,
         1e-9
-    ));
+    ), "elapsed {} expected {} active {} grow {} crafting {}", report_wall.denominator_hours,
+        expected_wall_t, report_wall.active_hours, report_wall.passive_wall_hours, report_wall.root.active_hours);
     assert!(report_wall.denominator_hours > report_active.denominator_hours * 10.0);
     let ratio = report_active.denominator_hours / report_wall.denominator_hours;
     assert!(approx_eq(
@@ -1324,6 +1325,30 @@ fn test_shared_stock_upstream_order_and_no_double_counting() {
     assert!(approx_eq(ore_goal.qty_from_bank, 60.0, 1e-6));
     assert!(approx_eq(ore_goal.qty_farmed, 40.0, 1e-6));
     assert!(approx_eq(rep_goal.banked_gp, 600.0, 1e-6)); // 60 * 10 GP
+
+    req_goal.self_supply_quantity = true;
+    let self_supplied = runner
+        .run_chain_two_stage(&req_goal, &token, |_| {})
+        .expect("self-supplied quantity succeeds");
+    let ore = find_node(&self_supplied.root, "MelvorBase:CopperOre").expect("CopperOre node");
+    assert!(approx_eq(ore.qty_from_bank, 0.0, 1e-6));
+    assert!(approx_eq(ore.qty_farmed, 100.0, 1e-6));
+    assert!(approx_eq(self_supplied.banked_gp, 0.0, 1e-6));
+
+    req_goal.mode = CalcMode::TargetLevel {
+        skill_id: Some("MelvorBase:Smithing".to_string()),
+        target_level: 51,
+    };
+    for self_supply in [true, false] {
+        req_goal.self_supply_quantity = self_supply;
+        let level_plan = runner
+            .run_chain_two_stage(&req_goal, &token, |_| {})
+            .expect("smithing level goal succeeds");
+        let ore = find_node(&level_plan.root, "MelvorBase:CopperOre").expect("CopperOre node");
+        assert!(ore.qty_farmed > 0.0);
+        let expected_bank = if self_supply { 0.0 } else { 60.0 };
+        assert!(approx_eq(ore.qty_from_bank, expected_bank, 1e-6));
+    }
 
     // Part 3: Potion switched to SelfSustain attaches child DAG node & contributes 0 to gp_non_self_farmed_consumables
     let mut self_profile = default_test_profile();
@@ -2540,6 +2565,16 @@ fn test_auto_equip_best_owned_respects_set_bonuses_and_safe_autoeat() {
 
 #[test]
 fn test_alternative_dropdown_deltas_and_two_stage_cancellation() {
+    // Keep the two-second wall limit independent of unrelated multisecond
+    // catalog tests queued ahead of this preview on the global worker pool.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(alternative_dropdown_deltas_and_two_stage_cancellation);
+}
+
+fn alternative_dropdown_deltas_and_two_stage_cancellation() {
     let mut cat = build_supply_chain_catalog();
 
     // Add a slower alternative Mining source and a Shop source for CopperOre
@@ -4191,6 +4226,146 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
         approx_eq(mining_xp_disp, 20.0, 1e-6),
         "displaced active Mining XP should be unbuffed 20.0, got {mining_xp_disp}"
     );
+
+    // A free second plot can supply one herb without removing the flower.
+    let mut extra = (*catalog).clone();
+    let mut plot = extra.farming_plots["MelvorBase:HerbPlot1"].clone();
+    plot.id = "MelvorBase:HerbPlot2".into();
+    let mut order = req_disp.clone();
+    order.profile.farming.unlocked_plots.insert(plot.id.clone());
+    order.profile.farming.plot_assignments.insert(
+        plot.id.clone(),
+        FarmingPlotAssignment {
+            auto_harvest: true,
+            auto_plant: true,
+            ..Default::default()
+        },
+    );
+    extra.farming_plots.insert(plot.id.clone(), plot);
+    // Two different crops share the category. Banking one frees the flower.
+    let mut shared = extra.clone();
+    let mut other = shared.farming_recipes["MelvorBase:GrowHerb"].clone();
+    other.id = "MelvorBase:GrowOther".into();
+    other.product.item_id = "MelvorBase:Other".into();
+    shared.items.insert(
+        other.product.item_id.clone(),
+        make_item("MelvorBase:Other", "Other", 1),
+    );
+    shared
+        .artisan_recipes
+        .get_mut("MelvorBase:MakeBundle")
+        .unwrap()
+        .ingredients
+        .items
+        .push(other.product.clone());
+    shared.farming_recipes.insert(other.id.clone(), other);
+    shared.acquisition_index = AcquisitionIndex::build(&shared);
+    let both = SimRunner::new(Arc::new(shared), order.profile.clone());
+    for bank in [0, 1] {
+        let mut mixed = order.clone();
+        mixed
+            .profile
+            .owned_pool
+            .set_bank_quantity("MelvorBase:Other", bank);
+        let result = both.run_chain_two_stage(&mixed, &token, |_| {}).unwrap();
+        assert_eq!(result.displaced_farming_plots.len(), usize::from(bank == 0));
+        assert_eq!(
+            result.xp_by_skill["MelvorBase:Mining"],
+            if bank == 0 { 20. } else { 30. }
+        );
+    }
+
+    let two = SimRunner::new(Arc::new(extra), order.profile.clone());
+    let check = |order: &ChainRequest, slots, xp| {
+        let result = two.run_chain_two_stage(order, &token, |_| {}).unwrap();
+        let herb = find_node(&result.root, "MelvorBase:FarmHerb").unwrap();
+        assert_eq!(herb.passive_slots_allocated, slots);
+        assert_eq!(
+            result.displaced_farming_plots.len(),
+            usize::from(slots == 2)
+        );
+        assert!(approx_eq(result.xp_by_skill["MelvorBase:Mining"], xp, 1e-6));
+    };
+    check(&order, 1, 30.);
+    order.node_overrides.insert(
+        "MelvorBase:FarmHerb".into(),
+        ChainNodeOverride {
+            passive_slots: Some(2),
+            ..Default::default()
+        },
+    );
+    check(&order, 2, 20.);
+    order.node_overrides.clear();
+    order.mode = CalcMode::TargetQuantity(2);
+    check(&order, 2, 40.);
+    let mut saved = order.clone();
+    let ready = saved
+        .profile
+        .farming
+        .plot_assignments
+        .get_mut("MelvorBase:HerbPlot2")
+        .unwrap();
+    ready.recipe_id = Some("MelvorBase:GrowHerb".into());
+    ready.crop = Some(mi2_data::profile::FarmingCrop::Ready {
+        item_id: "MelvorBase:FarmHerb".into(),
+        quantity: 2,
+        regrows_remaining: 0,
+    });
+    check(&saved, 1, 60.);
+
+    let mut crop = order.clone();
+    crop.target = ChainTarget::Item {
+        item_id: "MelvorBase:FarmHerb".into(),
+    };
+    for (mode, slots) in [
+        (
+            CalcMode::TargetXp {
+                skill_id: Some("MelvorBase:Farming".into()),
+                xp_gain: 1.,
+            },
+            1,
+        ),
+        (CalcMode::TargetDuration(2.), 2),
+        (CalcMode::SteadyState, 2),
+    ] {
+        crop.mode = mode;
+        crop.steady_state_hours = 24.;
+        let result = two.run_chain_two_stage(&crop, &token, |_| {}).unwrap();
+        assert_eq!(
+            result.root.passive_slots_allocated, slots,
+            "{:?}",
+            crop.mode
+        );
+        assert_eq!(
+            result.displaced_farming_plots.len(),
+            slots - 1,
+            "{:?}",
+            crop.mode
+        );
+    }
+
+    order
+        .profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:FarmHerb", 1);
+    check(&order, 1, 60.);
+    order
+        .profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:FarmHerb", 2);
+    check(&order, 0, 60.);
+
+    // Allowing supply replants must never grant permission to empty a
+    // Ranching pen, and vice versa. Each remaining +50% buff adds 10 XP.
+    for (farm,ranch) in [(true,false),(false,true)] {
+        let mut req = req_disp.clone();
+        req.profile.farming.displace_global_buffs = farm;
+        req.profile.ranching.displace_global_buffs = ranch;
+        let partial = runner.run_chain_two_stage(&req, &token, |_| {}).unwrap();
+        assert_eq!(partial.displaced_farming_plots.contains("MelvorBase:HerbPlot1"), farm);
+        assert_eq!(partial.displaced_ranching_lands.contains("MelvorBase:Land1"), ranch);
+        assert!(approx_eq(partial.xp_by_skill["MelvorBase:Mining"], 30., 1e-6));
+    }
 
     // Run 2: Explicitly override `req.displace_global_buffs = Some(false)` even while
     // `profile.{farming,ranching}.displace_global_buffs == true` -> buffs MUST remain active!
@@ -6824,7 +6999,9 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
     };
 
     // Case A: SelfSustain RanchPotion + Corn treat child (skipping BadTreat!) + enclosure repair logs billed
-    let p_ss = make_rprof(DepletionMode::SelfSustain, 0);
+    let mut p_ss = make_rprof(DepletionMode::SelfSustain, 0);
+    p_ss.owned_pool.set_bank_quantity("MelvorBase:Corn", 200);
+    p_ss.owned_pool.set_bank_quantity("MelvorBase:BadTreat", 200);
     let runner_ss = SimRunner::new(Arc::clone(&arc_cat), p_ss.clone());
     let mut req_ss = ChainRequest::new(
         p_ss,
@@ -6840,7 +7017,7 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         .expect("Ranching SelfSustain chain succeeds");
 
     assert!(
-        find_node(&rep_ss.root, "MelvorBase:Corn").is_some(),
+        find_node(&rep_ss.root, "MelvorBase:Corn").is_some_and(|n| n.qty_from_bank > 0. && n.qty_farmed == 0.),
         "C4: enabled Ranching treat Corn must be expanded as a DAG child"
     );
     assert!(
@@ -6866,6 +7043,125 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         rep_ss.gp_non_self_farmed_consumables,
         rep_ss.root.consumables
     );
+
+    // A refill can be worth buying when it saves more time than it takes
+    // to acquire. Include a partly stocked case so a bank row cannot block
+    // the comparison, and compare against the same order with treats off.
+    let quote = |catalog: &Arc<GameCatalog>, corn: u64, enabled: bool, objective: ObjectiveMetric| {
+        let mut profile = make_rprof(DepletionMode::Deplete, 0);
+        profile.owned_pool.set_currency("MelvorBase:GoldPieces", 100_000);
+        profile.owned_pool.set_bank_quantity("MelvorBase:Grain", 10_000);
+        profile.owned_pool.set_bank_quantity("MelvorBase:RepairLog", 10_000);
+        profile.owned_pool.set_bank_quantity("MelvorBase:Corn", corn);
+        if !enabled {
+            profile.ranching.blacklisted_treats.insert("MelvorBase:Corn".into());
+        }
+        let runner = SimRunner::new(Arc::clone(catalog), profile.clone());
+        let mut req = ChainRequest::new(profile, ChainTarget::Item {
+            item_id: "MelvorBase:Egg".into(),
+        });
+        req.mode = CalcMode::TargetQuantity(600);
+        req.objective = objective;
+        req.denominator = RateDenominator::WallClockMax;
+        req.fund_gp = true;
+        req.stage1_trials = 16;
+        req.stage2_trials = 48;
+        runner.run_chain_two_stage(&req, &token, |_| {}).unwrap()
+    };
+    let order = |catalog: &Arc<GameCatalog>, corn: u64, enabled: bool| {
+        quote(catalog, corn, enabled, ObjectiveMetric::FastestTime)
+    };
+    let disabled = order(&arc_cat, 0, false);
+    assert!(find_node(&disabled.root, "MelvorBase:Corn").is_none());
+    for amount in [0, 1] {
+        let paid = order(&arc_cat, amount, true);
+        let refill = find_node(&paid.root, "MelvorBase:Corn")
+            .unwrap_or_else(|| panic!("expected faster funded refill: {:?}", paid.warnings));
+        assert!((refill.qty_from_bank - amount as f64).abs() < 1e-9);
+        assert!(refill.qty_farmed > 0., "{amount}: {:?}", paid.warnings);
+        assert!(paid.wall_clock_hours < disabled.wall_clock_hours);
+        assert!(paid.warnings.iter().any(|s| s.contains("extra treats saved")));
+        assert!(find_node(&paid.root, "MelvorBase:BadTreat").is_none());
+    }
+    // Faster growth is insufficient for a money order if the purchase
+    // destroys the profit. A time order may still choose that purchase.
+    let mut costly = (*arc_cat).clone();
+    costly.shop_purchases.get_mut("MelvorBase:BuyCorn").unwrap().costs.currencies = vec![gp(4_000)];
+    costly.acquisition_index = AcquisitionIndex::build(&costly);
+    let costly = Arc::new(costly);
+    let fast = order(&costly, 0, true);
+    assert!(fast.wall_clock_hours < disabled.wall_clock_hours);
+    assert!(fast.true_net_gp_per_hr < disabled.true_net_gp_per_hr);
+    let money = quote(&costly, 0, true, ObjectiveMetric::TrueNetGpPerHr);
+    assert_eq!(money.true_net_gp_per_hr, disabled.true_net_gp_per_hr);
+    assert!(find_node(&money.root, "MelvorBase:Corn").is_none());
+
+    // A single lucky preview finishes in the first pair of hens' lifetime.
+    // Later trials need replacements and a second payment. Price-only
+    // orders must check that payment too, even with GP procurement off.
+    let mut varied = (*arc_cat).clone();
+    varied.ranching_animal_variants.get_mut("MelvorBase:StdHen").unwrap()
+        .self_bonuses.push(ComponentModifier {
+            stat: StatKey {
+                stats_type: "MelvorBase:RanchingAction".into(),
+                name: "DoublingChance".into(),
+            },
+            value: 0.5,
+            local_context: None,
+            from_context: None,
+            condition: None,
+            scaling: None,
+        });
+    let mut p = make_rprof(DepletionMode::Deplete, 0);
+    p.owned_pool.set_bank_quantity("MelvorBase:Grain", 10_000);
+    p.owned_pool.set_bank_quantity("MelvorBase:RepairLog", 10_000);
+    let varied_runner = SimRunner::new(Arc::new(varied), p.clone());
+    let price_only = |wallet| {
+        let mut req = ChainRequest::new(p.clone(), ChainTarget::Item {
+            item_id: "MelvorBase:Egg".into(),
+        });
+        req.profile.owned_pool.set_currency("MelvorBase:GoldPieces", wallet);
+        req.mode = CalcMode::TargetQuantity(600);
+        req.objective = ObjectiveMetric::FastestTime;
+        req.denominator = RateDenominator::WallClockMax;
+        req.fund_gp = false;
+        req.stage1_trials = 1;
+        req.stage2_trials = 48;
+        let preview = AtomicBool::new(false);
+        let report = varied_runner.run_chain_two_stage(&req, &token, |ev| {
+            if let SimProgressEvent::Stage1Complete { report, .. } = ev {
+                assert_eq!(report.direct_gp, 20.);
+                preview.store(true, Ordering::Relaxed);
+            }
+        }).unwrap();
+        assert!(preview.load(Ordering::Relaxed));
+        report
+    };
+    let rejected = price_only(20);
+    assert_eq!(rejected.direct_gp, 0.);
+    assert!(find_node(&rejected.root, "MelvorBase:Corn").is_none());
+    let accepted = price_only(40);
+    assert!(accepted.direct_gp > 20.);
+    assert!(accepted.wall_clock_hours < rejected.wall_clock_hours);
+    // The exact same bonus is too expensive when the only source takes
+    // longer than the entire untreated order. Keep any free first dose.
+    let mut slow = (*arc_cat).clone();
+    slow.shop_purchases.remove("MelvorBase:BuyCorn");
+    let mut harvest = slow.mining_recipes["MelvorBase:MineCopper"].clone();
+    harvest.id = "MelvorBase:SlowCorn".into();
+    harvest.product.item_id = "MelvorBase:Corn".into();
+    harvest.base_interval = 48. * 3_600_000.;
+    slow.mining_recipes.insert(harvest.id.clone(), harvest);
+    slow.acquisition_index = AcquisitionIndex::build(&slow);
+    let slow = Arc::new(slow);
+    let no_refill = order(&slow, 0, true);
+    assert_eq!(no_refill.wall_clock_hours, disabled.wall_clock_hours);
+    assert!(find_node(&no_refill.root, "MelvorBase:Corn").is_none());
+    let partial = order(&slow, 1, true);
+    let corn = find_node(&partial.root, "MelvorBase:Corn").unwrap();
+    assert!((corn.qty_from_bank - 1.).abs() < 1e-9);
+    assert_eq!(corn.qty_farmed, 0.);
+    assert!(partial.warnings.iter().any(|w| w.contains("available treats only")));
 
     // Case B: Deplete RanchPotion with finite bank stock = 2 -> draws from ledger & marks depleted_mid_run!
     let p_dep = make_rprof(DepletionMode::Deplete, 2);
@@ -8474,10 +8770,12 @@ fn test_wave_c2_schedule_target_xp_autobuy_p90_carryover_prayer_and_passive_cred
         .find(|r| r.item_id == "MelvorBase:CopperOre")
         .expect("CopperOre requirement present");
     assert!(
-        ore_req.mean_needed > 0.0 && ore_req.mean_needed < 1.0,
+        ore_req.mean_consumed > 0.0 && ore_req.mean_consumed < 1.0,
         "H4: zero-padded mean across ~80% zero-consumption trials must be ~0.4 (< 1.0), not unpadded 2.0 (got {})",
-        ore_req.mean_needed
+        ore_req.mean_consumed
     );
+    // All trials, including the preserved ones, had to start with a whole craft.
+    assert_eq!((ore_req.mean_needed, ore_req.p90_needed), (2.0, 2.0));
 
     // 6. H6: Tiny stalled root slice (4 seconds) must NOT beat full-utilization upstream gathering
     let mut h6_cat = (*catalog).clone();
@@ -9353,6 +9651,10 @@ fn test_continuous_and_single_window_multistep_schedule_never_reports_zero_targe
 #[test]
 fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
     let mut catalog = build_supply_chain_catalog();
+    // The finite order also has to fund the Flux. Give the real ore source
+    // its live category so freshly mined ore can be sold for those 500 GP.
+    catalog.mining_recipes.get_mut("MelvorBase:MineCopper").unwrap().category =
+        Some("MelvorBase:Ore".into());
     // Add an unobtainable 1-GP openable container that drops a 5,000-GP gem AND CopperOre.
     // Previously, DagOptimizer picked Open(Geode) -> phantom UseBankStock at 1 GP and reported
     // millions of GP/hr in byproducts!
@@ -9484,12 +9786,20 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
             .expect("load live catalog from cache"),
     );
     let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
-    let profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+    let mut profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+
+    // The local character may already have progressed beyond the unlock under test.
+    profile
+        .mastery_guild_ranks
+        .entry("MelvorBase:Fishing".to_string())
+        .or_default()
+        .remove("MelvorBase:SkilledAngler");
+    profile.mastery_guild_bonuses.remove("MelvorBase:FishingRank4");
 
     let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
     let token = SimJobToken::new();
 
-    // 1. Fishing: Eclipse has Rank 3 (JourneymanAngler) — NOT SkilledAngler (Rank 4).
+    // 1. Fishing without SkilledAngler (Rank 4).
     //    So Priority Fishing MUST NOT be applied, Gusty Cliffside must show its whole spot name
     //    and multiple drops, and rankings must emit 1 row per spot with auto_selected_badge = None!
     let fish_rows = runner
@@ -10026,6 +10336,16 @@ fn test_live_save_two_stage_combat_rankings_speed_and_accuracy() {
         )
         .expect("Combat GP rankings succeed");
     let gp_elapsed = t1.elapsed().as_secs_f64();
+
+    for row in combat_xp_rows.iter().chain(&combat_gp_rows) {
+        let combined: f64 = row.combat_xp_per_hr.values().sum();
+        assert!(
+            approx_eq(combined, row.total_combined_xp_per_hr, 1e-6),
+            "{} has {combined} XP/hr across skills, expected {}",
+            row.target_id,
+            row.total_combined_xp_per_hr,
+        );
+    }
 
     let safe_xp: Vec<_> = combat_xp_rows
         .iter()

@@ -1,14 +1,26 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { App } from "../../../App";
+import {
+  buildMasteryRushCacheKey,
+  clearSimCache,
+  setCachedMasteryRush,
+} from "../../../lib/simCache";
+import {
+  acquireForegroundSim,
+  beginBackgroundSim,
+  hasActiveForegroundSim,
+  resetSimScheduler,
+} from "../../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainSimulationReport,
   ChainTarget,
   DistributionSummary,
+  MasteryRushReport,
   PlayerProfile,
   RankingRequest,
   RankingsBatchPayload,
@@ -19,7 +31,9 @@ import type {
   SkillRankingRow,
   SyncStatusDto,
 } from "../../../lib/types";
-import { createDefaultProfile } from "../../../lib/types";
+import { readPlan, writePlan } from "../../calculator/savedPlan";
+import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
+import { MasteryRushPanel } from "../MasteryRushPanel";
 import { RankingsView } from "../RankingsView";
 
 const mockInvoke = vi.fn();
@@ -470,6 +484,156 @@ describe("RankingsView", () => {
     });
   });
 
+  it("explains missing ingredients and ranks a real loss ahead of an unavailable quote", async () => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const [blocked, valid] = buildSampleRankingRows();
+    blocked.true_net_gp_per_hr = 0;
+    blocked.blocked_reason = "Insufficient Copper Ore. No selected source replaced the shortfall.";
+    blocked.is_endless = false;
+    blocked.sustainable_hours = 0;
+    valid.true_net_gp_per_hr = -100;
+    let job = 0;
+    mockInvoke.mockImplementation(async cmd => cmd === "start_skill_rankings" ? { job_id: ++job } : null);
+    render(<RankingsView catalog={catalog} profile={profile} previewLocked={false}
+      onSelectTarget={vi.fn()} onOpenAfkSchedule={vi.fn()} />);
+    await waitFor(() => expect(job).toBe(1));
+    act(() => emitTauriEvent("rankings:complete", {
+      job_id: job, total_rows: 2, rows: [blocked, valid],
+    }));
+    const row = (await screen.findByText(/Insufficient Copper Ore/)).closest("tr")!;
+    expect(within(row).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(row).queryByText("0 GP/hr")).toBeNull();
+    expect(within(row).queryByText("Finite")).toBeNull();
+    expect(row.previousElementSibling).toHaveTextContent(valid.display_name);
+    expect(screen.getByText("Best Unlocked Rate").parentElement).toHaveTextContent(/-100/);
+  });
+
+  it("keeps the short quote and explains a failed longer hunt without claiming stock exhaustion", async () => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const [hunt] = buildSampleRankingRows();
+    hunt.skill_id = "MelvorBase:Hunting";
+    hunt.target = { SkillAction: { Hunting: { animal_id: "MelvorBase:Boar" } } };
+    hunt.target_id = "MelvorBase:Boar";
+    hunt.display_name = "Hunt Boar";
+    hunt.uses_bank_stock = true;
+    hunt.is_endless = false;
+    hunt.bank_limited_actions = 11;
+    hunt.sustainable_hours = 44 / 3600;
+    hunt.death_probability = 1;
+    hunt.stock_warning = "Showing only the quoted batch. Deaths interrupted bait resupply.";
+    let job = 0;
+    mockInvoke.mockImplementation(async cmd => cmd === "start_skill_rankings" ? { job_id: ++job } : null);
+    render(<RankingsView catalog={catalog} profile={profile} previewLocked={false}
+      onSelectTarget={vi.fn()} onOpenAfkSchedule={vi.fn()} />);
+    await waitFor(() => expect(job).toBe(1));
+    act(() => emitTauriEvent("rankings:complete", { job_id: job, total_rows: 1, rows: [hunt] }));
+    const row = (await screen.findByText(hunt.display_name)).closest("tr")!;
+    expect(row).toHaveTextContent(/Quoted batch · 11 hunts/);
+    expect(row).toHaveTextContent(hunt.stock_warning);
+    expect(row).toHaveTextContent("GP/hr");
+    expect(row).not.toHaveTextContent(/Unavailable|Bank-Limited/);
+  });
+
+  it("keeps banked trap materials when opening a hunt with renewable supplies", async () => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const [hunt] = buildSampleRankingRows();
+    hunt.skill_id = "MelvorBase:Hunting";
+    hunt.target = { SkillAction: { Hunting: { animal_id: "MelvorBase:Boar" } } };
+    hunt.target_id = "MelvorBase:Boar";
+    hunt.display_name = "Hunt Boar";
+    hunt.uses_bank_stock = true;
+    hunt.is_endless = false;
+    hunt.sustainable_hours = 70 / 3600;
+    hunt.bank_limited_actions = 10;
+    hunt.stock_estimate = {
+      before_restock: true, output_quantity: 10, output_is_actions: false,
+      net_gp_per_hr: 2345, active_hours: 70 / 3600, elapsed_hours: 70 / 3600,
+      suppliers: ["Make traps"],
+    };
+    hunt.calculator_settings = {
+      mode: "SteadyState", objective: "TrueNetGpPerHr", denominator: "WallClockMax",
+      progression_mode: "Dynamic", afk_schedule: "Continuous", steady_state_hours: 24,
+      preview_locked: false, fund_gp: false, use_bank_for_submaterials: true,
+    };
+    let job = 0;
+    const pick = vi.fn();
+    mockInvoke.mockImplementation(async cmd => cmd === "start_skill_rankings" ? { job_id: ++job } : null);
+    render(<RankingsView catalog={catalog} profile={profile} previewLocked={false}
+      onSelectTarget={pick} onOpenAfkSchedule={vi.fn()} />);
+    await waitFor(() => expect(job).toBe(1));
+    act(() => emitTauriEvent("rankings:complete", { job_id: job, total_rows: 1, rows: [hunt] }));
+    expect(await screen.findByText("Before restock · 2,345 GP/hr"))
+      .toHaveAttribute("title", expect.stringContaining("10 items"));
+    expect(screen.getByText(/With restock ·/)).toBeVisible();
+    expect(screen.queryByText(/Longer run ·/)).toBeNull();
+    await user.click(await screen.findByText(hunt.display_name));
+    expect(pick).toHaveBeenCalledWith(hunt.target, expect.objectContaining({
+      bankFirst: true, settings: hunt.calculator_settings,
+    }));
+  });
+
+  it.each([true, false])("opens the matching craft-up quote (embedded %s) and keeps prior bank results read-only", async embedded => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const [craft, raw] = buildSampleRankingRows();
+    craft.loadout_node_key = "MelvorBase:CopperBar";
+    craft.recommended_loadout = createEmptySkillLoadout();
+    craft.calculator_settings = {
+      mode: { TargetQuantity: 37 }, objective: "TrueNetGpPerHr", denominator: "ActiveTime",
+      progression_mode: "Dynamic", afk_schedule: "Continuous", steady_state_hours: 8,
+      preview_locked: false, fund_gp: true,
+    };
+    raw.calculator_settings = { ...craft.calculator_settings, mode: "MaxFromStock" };
+    const { calculator_settings, ...option } = craft;
+    raw.craft_up_options = [{ ...option, ...(embedded ? { calculator_settings } : {}),
+      is_best_stop: true, is_endless: false, delta_gp_per_hr: 100 }];
+    const other = { ...craft, target: raw.target, calculator_settings: raw.calculator_settings };
+    let job = 0;
+    mockInvoke.mockImplementation(async cmd => cmd === "start_skill_rankings" ? { job_id: ++job } : null);
+    const onSelectTarget = vi.fn();
+    const view = (current: PlayerProfile) => <RankingsView catalog={catalog} profile={current}
+      previewLocked={false} onSelectTarget={onSelectTarget} onOpenAfkSchedule={vi.fn()} />;
+    const { rerender } = render(view(profile));
+    await waitFor(() => expect(job).toBe(1));
+    const rows = embedded ? [other, raw] : [other, raw, craft];
+    const complete = () => act(() => emitTauriEvent("rankings:complete", {
+      job_id: job, total_rows: rows.length, rows,
+    }));
+    complete();
+    const toggle = () => screen.getByRole("button", { name: /drop pool .*Mine Copper Ore/i });
+    const ladder = () => within(screen.getByTestId(`craft-up-ladder-${raw.target_id}`)).getByRole("button");
+    await user.click(toggle());
+    await user.click(ladder());
+    expect(onSelectTarget).toHaveBeenCalledWith(craft.target, expect.objectContaining({
+      settings: craft.calculator_settings, legacy: false, bankFirst: true,
+      loadout: craft.recommended_loadout, nodeKey: craft.loadout_node_key,
+    }));
+    await user.click(toggle());
+    rerender(view({ ...profile, owned_pool: { ...profile.owned_pool, bank_quantities: { "MelvorBase:CopperOre": 12 } } }));
+    await screen.findByText(/Previous profile or bank results/);
+    await user.click(toggle());
+    expect(ladder()).toBeDisabled();
+    await user.click(screen.getByText(raw.display_name).closest("tr")!);
+    expect(onSelectTarget).toHaveBeenCalledTimes(1);
+    complete();
+    expect(screen.queryByText(/Previous profile or bank results/)).toBeNull();
+    await user.click(screen.getByText(raw.display_name));
+    expect(onSelectTarget).toHaveBeenLastCalledWith(raw.target, expect.objectContaining({ settings: raw.calculator_settings }));
+  });
+
   it("streams progressive batches, buffers fast completions arriving before IPC returns, filters Tier-1 stripped rows, and sorts across all 6 metrics", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
@@ -491,11 +655,24 @@ describe("RankingsView", () => {
           // Simulate progressive streaming batches delivered asynchronously
           return { job_id: jobId };
         }
-        // Subsequent runs: emit completion BEFORE invoke resolves to verify fast-job buffering!
+        // Subsequent runs: emit completion before invoke resolves to verify buffering.
+        const rows = req.objective === "BestAfkSchedule"
+          // A lucrative but stalled method still loses to safe blocks
+          // that last until the player's next check-in.
+          ? [{ ...sampleRows[0], afk_net_gp_per_day: 30_000_000 }, ...sampleRows.slice(1), {
+              ...sampleRows[2],
+              target_id: "MelvorBase:ScreenedEnemy",
+              display_name: "Screened Enemy",
+              true_net_gp_per_hr: 1_000_000,
+              afk_xp_per_day: undefined,
+              afk_net_gp_per_day: undefined,
+              afk_idle_waste_fraction: undefined,
+            }]
+          : sampleRows;
         emitTauriEvent("rankings:complete", {
           job_id: jobId,
-          total_rows: sampleRows.length,
-          rows: sampleRows,
+          total_rows: rows.length,
+          rows,
         } satisfies RankingsCompletePayload);
         return { job_id: jobId };
       }
@@ -638,7 +815,13 @@ describe("RankingsView", () => {
       expect(titles[0]).toBe("Goblin");
       expect(titles[1]).toBe("Mine Copper Ore");
       expect(titles[3]).toBe("Shadow Dragon");
+      expect(titles[4]).toBe("Screened Enemy");
     });
+    const afkHeader = screen.getByRole("button", { name: /AFK Schedule \/ day/i });
+    await user.click(afkHeader);
+    expect(getRowTitles()[0]).toBe("Shadow Dragon");
+    expect(getRowTitles().at(-1)).toBe("Screened Enemy");
+    expect(screen.getByText("No AFK estimate")).toBeInTheDocument();
 
     // Verify AFK daily projections & stall badges are rendered
     expect(screen.getAllByText(/\/day/i).length).toBeGreaterThanOrEqual(2);
@@ -660,7 +843,9 @@ describe("RankingsView", () => {
 
     // Click row navigates to CalculatorView with exact target
     await user.click(screen.getByRole("button", { name: /Mine Copper Ore/i }));
-    expect(onSelectTarget).toHaveBeenCalledWith(sampleRows[1].target);
+    expect(onSelectTarget).toHaveBeenCalledWith(sampleRows[1].target, expect.objectContaining({
+      legacy: true, settings: expect.objectContaining({ mode: "SteadyState" }),
+    }));
   });
 
   it("normalizes Combat/Slayer skill filters, responds to cancelGeneration, cancels on unmount, and navigates into CalculatorView via App", async () => {
@@ -797,6 +982,30 @@ describe("RankingsView", () => {
     const catalog = buildMockCatalog();
     const profile = buildMockProfile(catalog);
     const sampleRows = buildSampleRankingRows();
+    const row = sampleRows[0];
+    catalog.recipes.push({
+      id: row.target_id, skill_id: row.skill_id, target: row.target, display_name: row.display_name,
+      kind: "Artisan", icon_url: null, category: null, product_item_ids: [], ingredient_item_ids: [],
+      base_experience: 1, base_interval: 1000, requirements: [],
+    });
+    sampleRows[0].uses_bank_stock = true;
+    sampleRows[0].bank_limited_actions = 850;
+    sampleRows[0].is_endless = false;
+    sampleRows[0].sustainable_hours = 2;
+    sampleRows[0].bank_target_xp = 12345;
+    sampleRows[0].stock_estimate = {
+      output_quantity: 850, output_is_actions: false,
+      active_hours: 1.25, elapsed_hours: 2, net_gp_per_hr: 1_235,
+      suppliers: ["Smelt extra bars"],
+    };
+    sampleRows[0].loadout_node_key = "smithing";
+    const equipped = structuredClone(profile.skill_loadouts);
+    sampleRows[0].recommended_loadout = { ...createEmptySkillLoadout(), equipment: { Head: "SmithsHat" } };
+    sampleRows[0].calculator_settings = {
+      mode: { TargetQuantity: 500 }, objective: "TotalXpPerHr", denominator: "WallClockMax",
+      progression_mode: "FrozenSnapshot", afk_schedule: { Repeating: [4, 8] },
+      steady_state_hours: 12, preview_locked: true, fund_gp: false,
+    };
     const syncStatus: SyncStatusDto = {
       synced: true,
       patch_updated: false,
@@ -961,13 +1170,46 @@ describe("RankingsView", () => {
       } satisfies RankingsCompletePayload);
     });
 
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: storage.get.bind(storage), setItem: storage.set.bind(storage), removeItem: storage.delete.bind(storage),
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    writePlan(profile.id, {
+      target: sampleRows[0].target, mode: "MaxFromStock", selfSupply: true,
+      objective: "FastestTime", denominator: "ActiveTime", progressionMode: "Dynamic",
+      nodeOverrides: { stale: { use_bank_first: false } }, keepByproducts: ["stale"],
+      trialDepth: 2000, previewLocked: false, baseline: null,
+      fingerprint: catalog.fingerprint?.melvor_base_md5 ?? "",
+    });
+    expect(readPlan(profile.id, catalog)?.selfSupply).toBe(true);
     const rowBtn = await screen.findByRole("button", { name: /Smelt Bronze Bar/i });
+    expect(screen.getByTestId(`ranking-bank-crafts-${row.target_id}`))
+      .toHaveAttribute("title", expect.stringContaining("12,345"));
+    expect(screen.getByText("Longer run · 1,235 GP/hr"))
+      .toHaveAttribute("title", expect.stringContaining("850 items"));
     await user.click(rowBtn);
 
     // Calculator starts chain sim with lower job_id = 2
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything());
     });
+
+    expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+      req: expect.objectContaining({
+        ...sampleRows[0].calculator_settings,
+        target_skill_id: sampleRows[0].skill_id, use_bank_for_submaterials: true,
+        self_supply_quantity: false, keep_byproducts: [],
+        node_overrides: { smithing: { loadout: sampleRows[0].recommended_loadout } },
+        profile: expect.objectContaining({
+          skill_loadouts: { ...equipped, [row.skill_id]: row.recommended_loadout },
+        }),
+      }),
+    });
+    expect(profile.skill_loadouts).toEqual(equipped);
+    expect(screen.getByText(/Representative sample of 500/)).toHaveTextContent("Wall-clock time");
+    expect(screen.getByText(/Representative sample of 500/)).toHaveTextContent("Recommended Smithing setup for this plan only");
+    expect(screen.getByText(/Representative sample of 500/)).toHaveTextContent(/Longer run · 1,235 GP\/hr.*850 items.*Smelt extra bars/);
 
     // Emit sim:progress for job_id = 2 -> App header MUST accept & display 50% (1,000/2,000), NOT drop it!
     act(() => {
@@ -995,8 +1237,37 @@ describe("RankingsView", () => {
 
     await waitFor(() => {
       expect(within(header).queryByText(/50%/)).not.toBeInTheDocument();
-      expect(screen.getByText(/85\.0K GP\/hr/i)).toBeInTheDocument();
+      expect(screen.getByText("Net GP / hr").parentElement).toHaveTextContent("85,000");
     });
+
+    const expectQuote = (visible: boolean) => {
+      expect(!!screen.queryByText(/Longer run · 1,235 GP\/hr/)).toBe(visible);
+      expect(!!screen.queryByText(/Representative sample of 500/)).toBe(visible);
+    };
+    expectQuote(true);
+    await user.click(screen.getByRole("button", { name: "Simulation Settings" }));
+    await user.click(screen.getByRole("button", { name: "Active Time" }));
+    expectQuote(false);
+    await user.click(screen.getByRole("button", { name: "Wall-Clock" }));
+    expectQuote(true);
+    const preview = screen.getByLabelText("Preview Locked (What-If)");
+    await user.click(preview);
+    expectQuote(false);
+    await user.click(preview);
+    await user.click(screen.getByRole("button", { name: "Close settings" }));
+    expectQuote(true);
+    await user.click(screen.getByRole("button", { name: "Plan settings" }));
+    await user.click(screen.getByRole("button", { name: "Dynamic Leveling" }));
+    expectQuote(false);
+    await user.click(screen.getByRole("button", { name: "Frozen Snapshot" }));
+    expectQuote(true);
+
+    await user.click(screen.getByRole("button", { name: "Use full stock only" }));
+    expect(screen.queryByText(/Longer run · 1,235 GP\/hr/)).toBeNull();
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+      req: expect.objectContaining({ mode: "MaxFromStock", use_bank_for_submaterials: false }),
+    }));
+    expect(readPlan(profile.id, catalog)).toMatchObject({ selfSupply: true, keepByproducts: ["stale"] });
   });
 
   it("Wave E2: sorts NaN to bottom in both directions, keeps non-combat rows at bottom in SafeCombatKph ascending, renders 0 KPH on null-KPH combat rows, and disables Re-Rank until listeners bind", async () => {
@@ -1367,5 +1638,192 @@ describe("RankingsView", () => {
     expect(await within(roiDrawer).findByText("Pickaxe Upgrade III")).toBeInTheDocument();
     expect(within(roiDrawer).getByText(/\+12\.0K GP\/hr/i)).toBeInTheDocument();
     expect(within(roiDrawer).getByText(/10h payback/i)).toBeInTheDocument();
+  });
+});
+
+describe("MasteryRushPanel background prewarm handoff", () => {
+  const makeMasteryReport = (skillId: string, rankName: string): MasteryRushReport => ({
+    skill_id: skillId,
+    skill_name: "Mining",
+    total_points: 100,
+    earned_points: 10,
+    earned_percent: 10,
+    completed_task_count: 1,
+    total_task_count: 10,
+    has_saved_task_progress: true,
+    current_rank: null,
+    target_rank: {
+      id: "MelvorBase:SkilledMiner",
+      display_name: rankName,
+      point_percent_required: 0.2,
+      required_points: 20,
+      unlocked: false,
+      reward_summaries: ["+10% Ore Doubling"],
+    },
+    all_ranks: [
+      {
+        id: "MelvorBase:SkilledMiner",
+        display_name: rankName,
+        point_percent_required: 0.2,
+        required_points: 20,
+        unlocked: false,
+        reward_summaries: ["+10% Ore Doubling"],
+      },
+    ],
+    points_needed: 10,
+    can_reach_target: true,
+    total_rush_hours: 1.5,
+    rush_points_gained: 10,
+    recommended_steps: [],
+    all_tasks: [],
+  });
+
+  beforeEach(() => {
+    clearSimCache();
+    resetSimScheduler();
+    mockInvoke.mockReset();
+  });
+
+  it("retries cleanly in foreground without stranding on error when acquireForegroundSim synchronously clears attached background key", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("hero-mastery", "Mastery Hero", catalog);
+    const skillId = "MelvorBase:Mining";
+    const cacheKey = buildMasteryRushCacheKey(
+      {
+        profile,
+        skill_id: skillId,
+        target_rank_id: null,
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: null,
+      },
+      catalog,
+    );
+
+    let masteryCalls = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") {
+        masteryCalls += 1;
+        return makeMasteryReport(skillId, "Recovered Skilled Miner");
+      }
+      return null;
+    });
+
+    const releaseBg = beginBackgroundSim(cacheKey);
+    render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+      />,
+    );
+
+    expect(masteryCalls).toBe(0);
+    expect(screen.getByRole("button", { name: /Solving/i })).toBeDisabled();
+
+    // Another foreground view calls acquireForegroundSim(), which synchronously clears activeBackgroundKey to null
+    act(() => {
+      const releaseOther = acquireForegroundSim();
+      releaseOther();
+      releaseBg();
+    });
+
+    await waitFor(() => expect(masteryCalls).toBe(1));
+    expect((await screen.findAllByText(/Recovered Skilled Miner/i)).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(hasActiveForegroundSim()).toBe(false);
+  });
+
+  it("cancels queued foreground retry on unmount without invoking plan_mastery_rush", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("hero-mastery-unmount", "Mastery Unmount", catalog);
+    const skillId = "MelvorBase:Mining";
+    const cacheKey = buildMasteryRushCacheKey(
+      {
+        profile,
+        skill_id: skillId,
+        target_rank_id: null,
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: null,
+      },
+      catalog,
+    );
+
+    let masteryCalls = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") {
+        masteryCalls += 1;
+        return makeMasteryReport(skillId, "Should Not Run");
+      }
+      return null;
+    });
+
+    const releaseBg = beginBackgroundSim(cacheKey);
+    const { unmount } = render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+      />,
+    );
+
+    act(() => {
+      const releaseOther = acquireForegroundSim();
+      unmount();
+      releaseOther();
+      releaseBg();
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(masteryCalls).toBe(0);
+    expect(hasActiveForegroundSim()).toBe(false);
+  });
+
+  it("adopts cached mastery report from background prewarm without spawning a duplicate foreground call", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("hero-mastery-cached", "Mastery Cached", catalog);
+    const skillId = "MelvorBase:Mining";
+    const cacheKey = buildMasteryRushCacheKey(
+      {
+        profile,
+        skill_id: skillId,
+        target_rank_id: null,
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: null,
+      },
+      catalog,
+    );
+
+    let masteryCalls = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") {
+        masteryCalls += 1;
+        return makeMasteryReport(skillId, "Duplicate Call");
+      }
+      return null;
+    });
+
+    const releaseBg = beginBackgroundSim(cacheKey);
+    render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+      />,
+    );
+
+    expect(masteryCalls).toBe(0);
+
+    act(() => {
+      setCachedMasteryRush(cacheKey, profile.id, makeMasteryReport(skillId, "Prewarmed Miner"));
+      releaseBg();
+    });
+
+    expect((await screen.findAllByText(/Prewarmed Miner/i)).length).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(masteryCalls).toBe(0);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

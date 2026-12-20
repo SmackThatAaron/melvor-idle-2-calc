@@ -23,7 +23,7 @@ use crate::combat::{
     simulate_combat_trial_with_config,
 };
 use crate::passive::{
-    PassiveDemand, PassiveTarget, partition_passive_slots, simulate_passive_trial,
+    PassiveDemand, PassiveTarget, partition_supply_slots, simulate_passive_trial,
 };
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -269,7 +269,7 @@ fn is_potion_toolbelt_entry(catalog: &GameCatalog, slot_id: &str, item_id: &str)
         .is_some_and(|tb| tb.fits_in_slot.contains("Potion"))
 }
 
-fn strip_toolbelt_potion_slots(catalog: &GameCatalog, loadout: &mut SkillLoadout) {
+pub(crate) fn strip_toolbelt_potion_slots(catalog: &GameCatalog, loadout: &mut SkillLoadout) {
     let potion_slots: Vec<(String, String)> = loadout
         .toolbelt
         .iter()
@@ -293,7 +293,7 @@ fn weapon_occupies_offhand(catalog: &GameCatalog, item_id: &str) -> bool {
         .is_some_and(|eq| eq.occupies_slots.iter().any(|s| s == "MelvorBase:Offhand"))
 }
 
-fn equip_item_safely(
+pub(crate) fn equip_item_safely(
     catalog: &GameCatalog,
     loadout: &mut SkillLoadout,
     slot_id: &str,
@@ -320,7 +320,11 @@ fn equip_item_safely(
         })
         .collect();
     for s in conflicting_slots {
-        loadout.equipment.remove(&s);
+        if let Some(evicted) = loadout.equipment.remove(&s) {
+            loadout
+                .extra_consumables
+                .retain(|k, c| k != &s && c.item_id != evicted);
+        }
         if s == "MelvorBase:Ammo" {
             loadout.ammo = None;
         }
@@ -334,7 +338,11 @@ fn equip_item_safely(
     {
         for occ in &eq.occupies_slots {
             if occ != slot_id {
-                loadout.equipment.remove(occ);
+                if let Some(evicted) = loadout.equipment.remove(occ) {
+                    loadout
+                        .extra_consumables
+                        .retain(|k, c| k != occ && c.item_id != evicted);
+                }
                 if occ == "MelvorBase:Ammo" {
                     loadout.ammo = None;
                 }
@@ -384,7 +392,7 @@ fn equip_item_safely(
     }
 }
 
-fn equip_toolbelt_safely(
+pub(crate) fn equip_toolbelt_safely(
     catalog: &GameCatalog,
     loadout: &mut SkillLoadout,
     slot_id: &str,
@@ -954,12 +962,6 @@ fn evaluate_loadout_for_target(
             let mut gp_sum = 0.0;
             let mut deaths = 0usize;
             let mut lethal = analytical_lethal;
-            let resolved_ammo = loadout
-                .ammo
-                .as_ref()
-                .filter(|a| a.enabled)
-                .map(|a| a.item_id.as_str())
-                .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
 
             for t in 0..trials.max(1) {
                 let mut rng = Xoshiro256PlusPlus::seed_from_u64(
@@ -974,7 +976,7 @@ fn evaluate_loadout_for_target(
                     cache,
                     &verify_cfg,
                     &mut rng,
-                );
+                ).into_inventory();
                 kph_sum += if matches!(ct, CombatTarget::Dungeon(_)) {
                     res.dungeon_clears_per_hr
                 } else {
@@ -991,23 +993,8 @@ fn evaluate_loadout_for_target(
                         net_gp += q as f64;
                     }
                 }
-                if res.food_consumed > 0
-                    && let Some(f) = &loadout.food
-                {
-                    net_gp -=
-                        res.food_consumed as f64 * item_opportunity_value_gp(catalog, &f.item_id);
-                }
-                if res.ammo_consumed > 0
-                    && let Some(ammo_id) = resolved_ammo
-                {
-                    net_gp -=
-                        res.ammo_consumed as f64 * item_opportunity_value_gp(catalog, ammo_id);
-                }
-                for (rid, &q) in &res.runes_consumed {
-                    net_gp -= q as f64 * item_opportunity_value_gp(catalog, rid);
-                }
-                for (cid, &q) in &res.consumables_consumed {
-                    net_gp -= q as f64 * item_opportunity_value_gp(catalog, cid);
+                for (id, qty) in res.charges(catalog, loadout) {
+                    net_gp -= qty as f64 * item_opportunity_value_gp(catalog, &id);
                 }
                 gp_sum += net_gp / h;
                 if res.deaths > 0 {
@@ -1108,14 +1095,13 @@ fn evaluate_loadout_for_target(
                 ..PassiveDemand::farming("", 20)
             };
             demand.loadout_override = Some(loadout.clone());
-            let displace =
-                profile.farming.displace_global_buffs || profile.ranching.displace_global_buffs;
-            let plan = partition_passive_slots(
+            let plan = partition_supply_slots(
                 catalog,
                 profile,
                 &[demand],
                 &profile.afk_schedule,
-                displace,
+                None,
+                false,
             );
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(EVAL_SEED);
             let res = simulate_passive_trial(catalog, profile, &plan, &mut rng);
@@ -2283,7 +2269,7 @@ pub fn auto_equip_best_owned_with_token(
         && (recommended.death_probability > 0.0 || recommended.lethal_oneshot_warning)
     {
         warnings.push(
-            "No owned equipment combination achieved 0% Auto-Eat death risk; returned safest available loadout."
+            "The recommended loadout still showed deaths or lethal hit risk in the gear search."
                 .to_string(),
         );
     }
@@ -2353,46 +2339,46 @@ fn weapon_combat_style(catalog: &GameCatalog, item: &Item) -> &'static str {
     }
 }
 
-fn style_offense_score(item: &Item, style: &str) -> f64 {
+// Weapons and armour use the accuracy statistic of the actual stance.
+// In particular magic stances use OffensiveAttackBonus and
+// DefensiveAttackBonus. Heavy armour can push accuracy to the game floor.
+fn accuracy_bonus(item: &Item, stance: Option<&mi2_data::AttackStance>) -> f64 {
+    item.capabilities
+        .equipment
+        .as_ref()
+        .and_then(|eq| eq.stats.stats.get(&stance?.accuracy_stat))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn style_offense_score(item: &Item, style: &str, stance: Option<&mi2_data::AttackStance>) -> f64 {
     let Some(eq) = &item.capabilities.equipment else {
         return 0.0;
     };
     let s = &eq.stats.stats;
-    let base = match style {
+    let damage = match style {
         "Melee" => {
             s.get("MelvorBase:MeleeStrengthBonus")
                 .copied()
-                .unwrap_or(0.0)
-                * 3.0
-                + s.get("MelvorBase:MeleeAccuracyBonus")
-                    .copied()
-                    .unwrap_or(0.0)
+                .unwrap_or_default()
+                * 3.
         }
         "Ranged" => {
             s.get("MelvorBase:RangedStrengthBonus")
                 .copied()
-                .unwrap_or(0.0)
-                * 3.0
-                + s.get("MelvorBase:RangedAccuracyBonus")
-                    .copied()
-                    .unwrap_or(0.0)
+                .unwrap_or_default()
+                * 3.
         }
         "Magic" => {
-            s.get("MelvorBase:MagicDamageBonus").copied().unwrap_or(0.0) * 300.0
-                + s.get("MelvorBase:MagicAccuracyBonus")
-                    .copied()
-                    .unwrap_or(0.0)
+            s.get("MelvorBase:MagicDamageBonus")
+                .copied()
+                .unwrap_or_default()
+                * 300.
         }
-        _ => 0.0,
+        _ => 0.,
     };
-    let pwr: f64 = eq.stats.power_ratings.values().sum();
-    let armour = s.get("MelvorBase:Armour").copied().unwrap_or(0.0) * 0.25;
-    let mod_cnt = eq
-        .bonuses
-        .as_ref()
-        .map_or(0.0, |b| (b.global.len() + b.component.len()) as f64)
-        * 12.0;
-    base + pwr + armour + mod_cnt
+    let power = eq.stats.power_ratings.values().sum::<f64>();
+    damage + power + accuracy_bonus(item, stance)
 }
 
 fn count_loadout_swaps(base: &SkillLoadout, candidate: &SkillLoadout) -> usize {
@@ -2416,12 +2402,42 @@ fn count_loadout_swaps(base: &SkillLoadout, candidate: &SkillLoadout) -> usize {
     swaps
 }
 
+/// A candidate gate only. A hit, a prayer activation or a spell still
+/// has to be funded by a complete, affordable route.
+pub(crate) fn has_refill(catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> bool {
+    catalog
+        .acquisition_index
+        .sources_for_item(id, profile, false)
+        .iter()
+        .any(|s| {
+            s.status.is_unlocked()
+                && matches!(
+                    s.kind,
+                    SourceKind::Recipe { .. }
+                        | SourceKind::ShopPurchase { .. }
+                        | SourceKind::Gathering { .. }
+                )
+        })
+}
+
 /// Builds up to 7 player-owned Combat presets ONCE per Rankings scan (`< 5ms`):
 /// Equipped Baseline + Best Owned Melee / Ranged / Magic (both DPS and Safe/Tanky variants),
 /// strictly using items, weapons, ammo, spells, and food the player actually owns & has unlocked.
 pub(crate) fn precompute_owned_combat_presets(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
+) -> Vec<OwnedCombatPreset> {
+    combat_presets(catalog, profile, false, |_| true)
+}
+
+/// A profile can use a bow or staff after obtaining its next
+/// consumable. In a funded search the entire order is priced and validated
+/// later. The equipped-only Rankings scan still requires stock on hand.
+pub(crate) fn combat_presets(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    price_refills: bool,
+    qualifies: impl Fn(&mi2_data::AttackStance) -> bool,
 ) -> Vec<OwnedCombatPreset> {
     let lookup = catalog.acquisition_index.lookup();
     let base_loadout = profile.loadout_for_skill("MelvorBase:Combat");
@@ -2453,11 +2469,16 @@ pub(crate) fn precompute_owned_combat_presets(
                 continue;
             }
             let already_eq = base_loadout.equipment.get(slot_id) == Some(&item.id);
-            if !profile.owned_pool.is_owned(&item.id) && !already_eq {
+            let refillable = price_refills
+                && slot_id == "MelvorBase:Ammo"
+                && eq.ammo_type.is_some()
+                && has_refill(catalog, profile, &item.id);
+            if !profile.owned_pool.is_owned(&item.id) && !already_eq && !refillable {
                 continue;
             }
             if is_consumable_equipment(item)
                 && profile.owned_pool.consumable_quantity(&item.id) == 0
+                && !refillable
                 && !already_eq
             {
                 continue;
@@ -2488,8 +2509,10 @@ pub(crate) fn precompute_owned_combat_presets(
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
         .map(|(id, _)| id);
 
-    // Best unlocked standard spell whose runes the player owns (for Magic preset)
-    let best_spell: Option<String> = catalog
+    // A staff may only allow a subset of elements. Rank legal spells first
+    // and then select within each weapon's allowed set. Otherwise the combat
+    // engine silently falls back to a different spell with a different bill.
+    let mut spells: Vec<_> = catalog
         .magic_spells
         .values()
         .filter(|sp| {
@@ -2498,24 +2521,33 @@ pub(crate) fn precompute_owned_combat_presets(
                 && sp.rune_costs.iter().all(|rc| {
                     rc.quantity <= 0
                         || profile.owned_pool.consumable_quantity(&rc.item_id) >= rc.quantity as u64
+                        || (price_refills && has_refill(catalog, profile, &rc.item_id))
                 })
         })
-        .max_by(|a, b| {
-            let sa: f64 = a
-                .stats
-                .stats
-                .get("MelvorBase:MagicBaseMaxHit")
-                .copied()
-                .unwrap_or_else(|| a.stats.power_ratings.values().sum());
-            let sb: f64 = b
-                .stats
-                .stats
-                .get("MelvorBase:MagicBaseMaxHit")
-                .copied()
-                .unwrap_or_else(|| b.stats.power_ratings.values().sum());
-            sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
-        })
-        .map(|sp| sp.id.clone());
+        .collect();
+    spells.sort_by(|a, b| {
+        let sa: f64 = a
+            .stats
+            .stats
+            .get("MelvorBase:MagicBaseMaxHit")
+            .copied()
+            .unwrap_or_else(|| a.stats.power_ratings.values().sum());
+        let sb: f64 = b
+            .stats
+            .stats
+            .get("MelvorBase:MagicBaseMaxHit")
+            .copied()
+            .unwrap_or_else(|| b.stats.power_ratings.values().sum());
+        sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+    });
+    let spell_for = |item: &Item| {
+        let allowed = &item.capabilities.weapon.as_ref()?.elements;
+        spells
+            .iter()
+            .rev()
+            .find(|sp| allowed.is_empty() || allowed.contains(&sp.element))
+            .copied()
+    };
 
     let weapons = owned_by_slot
         .get("MelvorBase:Weapon")
@@ -2532,11 +2564,30 @@ pub(crate) fn precompute_owned_combat_presets(
             "Ranged" => "MelvorBase:Ranged",
             _ => "MelvorBase:Magic",
         };
+        let stance_for_weapon = |w: &Item| {
+            let wt_id = &w.capabilities.weapon.as_ref()?.weapon_type;
+            if let Some(wt) = catalog.weapon_types.get(wt_id)
+                && !wt.stances.is_empty()
+            {
+                return wt
+                    .stances
+                    .iter()
+                    .filter_map(|id| catalog.attack_stances.get(id))
+                    .find(|stance| qualifies(stance));
+            }
+            catalog
+                .attack_stances
+                .values()
+                .find(|st| st.combat_style == style_id && qualifies(st))
+        };
         let style_weapons: Vec<&Item> = weapons
             .iter()
             .copied()
             .filter(|it| {
-                if weapon_combat_style(catalog, it) != style {
+                if weapon_combat_style(catalog, it) != style
+                    || stance_for_weapon(it).is_none()
+                    || (style == "Magic" && spell_for(it).is_none())
+                {
                     return false;
                 }
                 if let Some(req_ammo) = it
@@ -2545,13 +2596,19 @@ pub(crate) fn precompute_owned_combat_presets(
                     .as_ref()
                     .and_then(|w| w.required_ammo_type.as_deref())
                 {
-                    return ammos.iter().any(|a| {
-                        a.capabilities
-                            .equipment
-                            .as_ref()
-                            .and_then(|e| e.ammo_type.as_deref())
-                            == Some(req_ammo)
-                    });
+                    return it
+                        .capabilities
+                        .equipment
+                        .as_ref()
+                        .and_then(|e| e.ammo_type.as_deref())
+                        == Some(req_ammo)
+                        || ammos.iter().any(|a| {
+                            a.capabilities
+                                .equipment
+                                .as_ref()
+                                .and_then(|e| e.ammo_type.as_deref())
+                                == Some(req_ammo)
+                        });
                 }
                 true
             })
@@ -2559,29 +2616,14 @@ pub(crate) fn precompute_owned_combat_presets(
         if style_weapons.is_empty() {
             continue;
         }
-        if style == "Magic" && best_spell.is_none() {
-            continue;
-        }
-
-        let stance_for_weapon = |w: &Item| -> Option<String> {
-            let wt_id = w.capabilities.weapon.as_ref()?.weapon_type.as_str();
-            if let Some(wt_def) = catalog.weapon_types.get(wt_id)
-                && let Some(st_id) = wt_def.stances.first()
-            {
-                return Some(st_id.clone());
-            }
-            catalog
-                .attack_stances
-                .values()
-                .find(|st| st.combat_style == style_id)
-                .map(|st| st.id.clone())
-        };
 
         for tanky in [false, true] {
             let mut lo = base_loadout.clone();
+            let weapon_score =
+                |weapon: &Item| style_offense_score(weapon, style, stance_for_weapon(weapon));
             let best_w = style_weapons.iter().copied().max_by(|a, b| {
                 let sa = if tanky {
-                    style_offense_score(a, style) * 0.5
+                    weapon_score(a) * 0.5
                         + quick_defense_heuristic(a)
                         + if weapon_occupies_offhand(catalog, &a.id) {
                             0.0
@@ -2589,10 +2631,10 @@ pub(crate) fn precompute_owned_combat_presets(
                             25.0
                         }
                 } else {
-                    style_offense_score(a, style)
+                    weapon_score(a)
                 };
                 let sb = if tanky {
-                    style_offense_score(b, style) * 0.5
+                    weapon_score(b) * 0.5
                         + quick_defense_heuristic(b)
                         + if weapon_occupies_offhand(catalog, &b.id) {
                             0.0
@@ -2600,13 +2642,15 @@ pub(crate) fn precompute_owned_combat_presets(
                             25.0
                         }
                 } else {
-                    style_offense_score(b, style)
+                    weapon_score(b)
                 };
                 sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
             });
             let Some(chosen_w) = best_w else {
                 continue;
             };
+
+            let stance = stance_for_weapon(chosen_w);
 
             for (slot_id, cands) in &owned_by_slot {
                 if slot_id == "MelvorBase:Weapon"
@@ -2616,21 +2660,37 @@ pub(crate) fn precompute_owned_combat_presets(
                 {
                     continue;
                 }
-                let best_piece = cands.iter().copied().max_by(|a, b| {
-                    let sa = if tanky {
-                        quick_defense_heuristic(a) * 2.0 + style_offense_score(a, style) * 0.25
-                    } else {
-                        style_offense_score(a, style) + quick_defense_heuristic(a) * 0.3
-                    };
-                    let sb = if tanky {
-                        quick_defense_heuristic(b) * 2.0 + style_offense_score(b, style) * 0.25
-                    } else {
-                        style_offense_score(b, style) + quick_defense_heuristic(b) * 0.3
-                    };
-                    sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
-                });
+                // The offensive preset may leave a slot empty. Otherwise
+                // even the only owned piece (e.g. melee plate while casting)
+                // is compulsory in both the defensive and offensive presets.
+                let best_piece = cands
+                    .iter()
+                    .copied()
+                    .filter(|item| {
+                        tanky
+                            || accuracy_bonus(item, stance) >= 0.
+                            || style_offense_score(item, style, stance) > 0.
+                    })
+                    .max_by(|a, b| {
+                        let sa = if tanky {
+                            quick_defense_heuristic(a) * 2.0
+                                + style_offense_score(a, style, stance) * 0.25
+                        } else {
+                            style_offense_score(a, style, stance) + quick_defense_heuristic(a) * 0.3
+                        };
+                        let sb = if tanky {
+                            quick_defense_heuristic(b) * 2.0
+                                + style_offense_score(b, style, stance) * 0.25
+                        } else {
+                            style_offense_score(b, style, stance) + quick_defense_heuristic(b) * 0.3
+                        };
+                        sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+                    });
                 if let Some(piece) = best_piece {
                     equip_item_safely(catalog, &mut lo, slot_id, &piece.id, &base_loadout);
+                } else if !tanky {
+                    lo.equipment.remove(slot_id);
+                    lo.extra_consumables.remove(slot_id);
                 }
             }
 
@@ -2646,6 +2706,12 @@ pub(crate) fn precompute_owned_combat_presets(
                 .weapon
                 .as_ref()
                 .and_then(|w| w.required_ammo_type.as_deref())
+                && chosen_w
+                    .capabilities
+                    .equipment
+                    .as_ref()
+                    .and_then(|e| e.ammo_type.as_deref())
+                    != Some(req_ammo)
                 && let Some(best_ammo) = ammos
                     .iter()
                     .copied()
@@ -2657,8 +2723,8 @@ pub(crate) fn precompute_owned_combat_presets(
                             == Some(req_ammo)
                     })
                     .max_by(|a, b| {
-                        style_offense_score(a, style)
-                            .total_cmp(&style_offense_score(b, style))
+                        style_offense_score(a, style, stance)
+                            .total_cmp(&style_offense_score(b, style, stance))
                             .then_with(|| a.id.cmp(&b.id))
                     })
             {
@@ -2670,11 +2736,32 @@ pub(crate) fn precompute_owned_combat_presets(
                     &base_loadout,
                 );
             }
-            if let Some(st_id) = stance_for_weapon(chosen_w) {
-                lo.attack_stance = Some(st_id);
+            if chosen_w
+                .capabilities
+                .weapon
+                .as_ref()
+                .and_then(|w| w.required_ammo_type.as_ref())
+                .is_some_and(|required| {
+                    chosen_w
+                        .capabilities
+                        .equipment
+                        .as_ref()
+                        .and_then(|eq| eq.ammo_type.as_ref())
+                        == Some(required)
+                })
+            {
+                // A thrown stack is the weapon and the ammunition. Do not add
+                // the bonuses or stock limits of a previously equipped quiver.
+                lo.equipment.remove("MelvorBase:Ammo");
+                lo.extra_consumables.remove("MelvorBase:Ammo");
+                lo.ammo = Some(ConsumableSlotConfig::new(
+                    &chosen_w.id,
+                    DepletionMode::Deplete,
+                ));
             }
+            lo.attack_stance = stance.map(|st| st.id.clone());
             if style == "Magic" {
-                lo.magic_spell = best_spell.clone();
+                lo.magic_spell = spell_for(chosen_w).map(|sp| sp.id.clone());
             }
             if lo.food.is_none()
                 && let Some(ref fid) = best_food
@@ -2743,19 +2830,15 @@ fn analytical_combat_loadout_metrics(
     analytical_lethal: bool,
     worst_safety_margin: f64,
 ) -> LoadoutMetrics {
-    // Verify player can actually attack (e.g. Ranged weapon with compatible ammo, Magic with runes)
+    // Verify player can actually attack (e.g. Ranged weapon with compatible ammo, including thrown weapons)
+    let resolved_ammo = crate::combat::resolved_loadout_ammo_id(catalog, loadout);
     if let Some(wid) = loadout.equipment.get("MelvorBase:Weapon")
         && let Some(it) = catalog.items.get(wid)
         && let Some(wp) = &it.capabilities.weapon
         && let Some(req_ammo) = wp.required_ammo_type.as_deref()
     {
-        let ammo_id = loadout
-            .ammo
-            .as_ref()
-            .filter(|a| a.enabled)
-            .map(|a| a.item_id.as_str())
-            .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
-        let ammo_ok = ammo_id
+        let ammo_ok = resolved_ammo
+            .as_deref()
             .and_then(|aid| catalog.items.get(aid))
             .and_then(|ait| ait.capabilities.equipment.as_ref())
             .and_then(|aeq| aeq.ammo_type.as_deref())
@@ -2785,15 +2868,16 @@ fn analytical_combat_loadout_metrics(
         .as_ref()
         .filter(|f| f.enabled)
         .map_or(0.0, |f| item_opportunity_value_gp(catalog, &f.item_id));
-    let resolved_ammo = loadout
-        .ammo
-        .as_ref()
-        .filter(|a| a.enabled)
-        .map(|a| a.item_id.as_str())
-        .or_else(|| loadout.equipment.get("MelvorBase:Ammo").map(String::as_str));
-    let ammo_unit_gp = resolved_ammo.map_or(0.0, |aid| item_opportunity_value_gp(catalog, aid));
-    let spell_cast_gp = loadout
-        .magic_spell
+    let ammo_unit_gp = resolved_ammo
+        .as_deref()
+        .map_or(0.0, |aid| item_opportunity_value_gp(catalog, aid));
+    let resolved_spell = crate::combat::resolved_loadout_spell_id(
+        catalog,
+        Some(profile),
+        loadout,
+        cfg.ignore_unlock_requirements,
+    );
+    let spell_cast_gp = resolved_spell
         .as_deref()
         .and_then(|sid| catalog.magic_spells.get(sid))
         .map_or(0.0, |sp| {
@@ -2803,7 +2887,24 @@ fn analytical_combat_loadout_metrics(
                     rc.quantity.max(0) as f64 * item_opportunity_value_gp(catalog, &rc.item_id)
                 })
                 .sum()
-        });
+        })
+        + if resolved_spell.is_some() {
+            loadout
+                .magic_imbuement
+                .as_deref()
+                .and_then(|iid| catalog.imbuements.get(iid))
+                .map_or(0.0, |imb| {
+                    imb.rune_costs
+                        .iter()
+                        .map(|rc| {
+                            rc.quantity.max(0) as f64
+                                * item_opportunity_value_gp(catalog, &rc.item_id)
+                        })
+                        .sum()
+                })
+        } else {
+            0.0
+        };
 
     let eval_one_enemy = |enemy_id: &str,
                           area_id: Option<&str>|
@@ -3011,5 +3112,73 @@ mod tests {
                 assert_ne!(cmp_metrics_total(goal, &win[0], &win[1]), Ordering::Less);
             }
         }
+    }
+
+    #[test]
+    fn equip_item_safely_clears_evicted_extra_consumables() {
+        use mi2_data::{CombatStatsBlock, CurrencyQty, EquipmentCapability, Item, ItemCapabilities};
+        let mut catalog = GameCatalog::default();
+        let make_eq = |id: &str, occupies: Vec<&str>| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: occupies[0].into(),
+                    occupies_slots: occupies.into_iter().map(String::from).collect(),
+                    requirements: vec![],
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                ..Default::default()
+            },
+        };
+        catalog.items.insert(
+            "test:Sword".into(),
+            make_eq("test:Sword", vec!["MelvorBase:Weapon"]),
+        );
+        catalog.items.insert(
+            "test:Lantern".into(),
+            make_eq("test:Lantern", vec!["MelvorBase:Offhand"]),
+        );
+        catalog.items.insert(
+            "test:Greatsword".into(),
+            make_eq("test:Greatsword", vec!["MelvorBase:Weapon", "MelvorBase:Offhand"]),
+        );
+
+        let mut loadout = SkillLoadout::default();
+        loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
+        loadout.equipment.insert("MelvorBase:Offhand".into(), "test:Lantern".into());
+        loadout.extra_consumables.insert(
+            "MelvorBase:Offhand".into(),
+            ConsumableSlotConfig::new("test:Lantern", DepletionMode::Deplete),
+        );
+        loadout.extra_consumables.insert(
+            "by-id".into(),
+            ConsumableSlotConfig::new("test:Lantern", DepletionMode::Deplete),
+        );
+        let base = loadout.clone();
+        equip_item_safely(
+            &catalog,
+            &mut loadout,
+            "MelvorBase:Weapon",
+            "test:Greatsword",
+            &base,
+        );
+        assert_eq!(loadout.equipment.get("MelvorBase:Weapon").map(String::as_str), Some("test:Greatsword"));
+        assert!(!loadout.equipment.contains_key("MelvorBase:Offhand"));
+        assert!(loadout.extra_consumables.is_empty());
     }
 }

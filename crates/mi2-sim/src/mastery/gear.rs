@@ -1,0 +1,761 @@
+//! A small skill-specific search shared by every fight in a Rush scan.
+use crate::{
+    optimizer::{combat_presets, has_refill},
+    stats::prayer_is_eligible,
+};
+use mi2_data::{
+    AttackStance, GameCatalog,
+    profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout},
+    requirements::evaluate_requirements,
+};
+
+mod effects;
+
+const COMBAT: &str = "MelvorBase:Combat";
+const WEAPON: &str = "MelvorBase:Weapon";
+const AMMO: &str = "MelvorBase:Ammo";
+const LIMIT: usize = 6;
+
+type Prayers = std::collections::BTreeMap<String, String>;
+
+// Prayer tasks check the sum of *base* costs, including both unlocked
+// combat slots. Preserve the cheapest setup at each distinct threshold
+// and the highest spend for XP. Only a funded trial can choose a winner.
+pub(super) fn prayer_sets(c: &GameCatalog, profile: &PlayerProfile) -> Vec<Prayers> {
+    let choices: Vec<_> = c
+        .prayer_slots
+        .values()
+        .flat_map(|slot| c.prayers.values().map(move |p| (slot, p)))
+        .filter(|(slot, p)| {
+            p.cost.quantity > 0
+                && p.cost.currency_id == "MelvorBase:PrayerPoints"
+                && p.consumes_on.is_some()
+                && prayer_is_eligible(c, profile, &slot.id, &p.id, false)
+        })
+        .collect();
+    let mut by_cost = std::collections::BTreeMap::new();
+    for &(slot, prayer) in &choices {
+        by_cost
+            .entry(prayer.cost.quantity)
+            .or_insert_with(|| Prayers::from([(slot.id.clone(), prayer.id.clone())]));
+    }
+    for &(slot, prayer) in &choices {
+        for &(other, second) in &choices {
+            if slot.id >= other.id || prayer.id == second.id {
+                continue;
+            }
+            by_cost
+                .entry(prayer.cost.quantity.saturating_add(second.cost.quantity))
+                .or_insert_with(|| {
+                    Prayers::from([
+                        (slot.id.clone(), prayer.id.clone()),
+                        (other.id.clone(), second.id.clone()),
+                    ])
+                });
+        }
+    }
+    let Some((&largest, _)) = by_cost.last_key_value() else {
+        return vec![];
+    };
+    let mut costs = std::collections::BTreeSet::from([*by_cost.keys().next().unwrap(), largest]);
+    for condition in c
+        .mastery_guild_tasks
+        .values()
+        .filter(|t| t.skill_id.as_deref() == Some("MelvorBase:Prayer"))
+        .filter_map(|t| t.goal.as_ref())
+        .flat_map(|g| g["Data"]["Conditions"].as_array().into_iter().flatten())
+        .filter(|v| v["Type"] == "MelvorBase:TotalPrayerCostActive")
+    {
+        let data = &condition["Data"];
+        let from = data["MinBaseTotalCost"].as_i64().unwrap_or(1);
+        if let Some((&cost, _)) = by_cost.range(from..).next()
+            && data["MaxBaseTotalCost"]
+                .as_i64()
+                .is_none_or(|max| cost <= max)
+        {
+            costs.insert(cost);
+        }
+    }
+    costs
+        .into_iter()
+        .filter_map(|cost| by_cost.remove(&cost))
+        .collect()
+}
+
+fn no_potion(c: &GameCatalog, candidate: &mut SkillLoadout) {
+    if candidate.potion.as_ref().is_some_and(|p| p.enabled) {
+        crate::optimizer::strip_toolbelt_potion_slots(c, candidate);
+        candidate.potion = None;
+    }
+}
+
+fn qualifies(skill: &str, stance: &AttackStance) -> bool {
+    match skill {
+        "MelvorBase:Attack" => stance.combat_style == "MelvorBase:Melee",
+        "MelvorBase:Strength" => matches!(
+            stance.id.as_str(),
+            "MelvorBase:Crush" | "MelvorBase:Powerful"
+        ),
+        "MelvorBase:Defence" => matches!(
+            stance.id.as_str(),
+            "MelvorBase:Block" | "MelvorBase:LongRange" | "MelvorBase:Defensive"
+        ),
+        "MelvorBase:Magic" | "MelvorBase:Ranged" => stance.combat_style == skill,
+        _ => true,
+    }
+}
+
+fn stances<'a>(c: &'a GameCatalog, weapon: Option<&String>) -> &'a [String] {
+    let ty = match weapon {
+        None => "MelvorBase:Melee",
+        Some(id) => {
+            let Some(w) = c.items.get(id).and_then(|i| i.capabilities.weapon.as_ref()) else {
+                return &[];
+            };
+            &w.weapon_type
+        }
+    };
+    c.weapon_types.get(ty).map_or(&[], |w| &w.stances)
+}
+
+fn label(c: &GameCatalog, base: &SkillLoadout, lo: &SkillLoadout) -> String {
+    let name = |id: &str| {
+        c.items
+            .get(id)
+            .map_or_else(|| id.to_string(), |i| i.display_name.clone())
+    };
+    let mut changes = Vec::new();
+    for (slot, id) in &lo.equipment {
+        if base.equipment.get(slot) != Some(id) {
+            changes.push(name(id));
+        }
+    }
+    for (slot, id) in &base.equipment {
+        if !lo.equipment.contains_key(slot) {
+            changes.push(format!("remove {}", name(id)));
+        }
+    }
+    if lo.ammo != base.ammo
+        && lo.equipment.get(AMMO) == base.equipment.get(AMMO)
+        && let Some(a) = &lo.ammo
+    {
+        changes.push(format!("use {}", name(&a.item_id)));
+    }
+    if lo.food != base.food
+        && let Some(f) = &lo.food
+    {
+        changes.push(format!("eat {}", name(&f.item_id)));
+    }
+    if lo.attack_stance != base.attack_stance
+        && let Some(id) = &lo.attack_stance
+    {
+        changes.push(format!("{} stance", c.attack_stances[id].display_name));
+    }
+    if lo.magic_spell != base.magic_spell
+        && let Some(id) = &lo.magic_spell
+    {
+        changes.push(format!("cast {}", c.magic_spells[id].display_name));
+    }
+    if lo.potion.is_none() && base.potion.as_ref().is_some_and(|p| p.enabled) {
+        changes.push("potion off".into());
+    }
+    if lo.prayers != base.prayers {
+        if lo.prayers.is_empty() {
+            changes.push("prayers off".into());
+        } else {
+            changes.extend(
+                lo.prayers
+                    .values()
+                    .map(|id| format!("pray {}", c.prayers[id].display_name)),
+            );
+        }
+    }
+    changes.join(" · ")
+}
+
+pub(super) fn alternatives(
+    c: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+) -> Vec<(String, SkillLoadout)> {
+    let base = profile.loadout_for_skill(COMBAT);
+    // Refill candidates must not crowd a cheaper owned stack out of
+    // the search. Score both sets in a stance that can earn this skill.
+    let eligible = |stance: &AttackStance| qualifies(skill, stance);
+    let mut presets = combat_presets(c, profile, false, eligible);
+    for preset in combat_presets(c, profile, true, eligible) {
+        if !presets.iter().any(|p| p.loadout == preset.loadout) {
+            presets.push(preset);
+        }
+    }
+    // Try one per style before the second (defensive) preset for each.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    let prayer_goal = skill == "MelvorBase:Prayer";
+    let prayers = if prayer_goal {
+        prayer_sets(c, profile)
+    } else {
+        vec![]
+    };
+    // Reuse the first optimized stance for the extra thresholds, falling
+    // back to the equipped kit if the player only has starter equipment.
+    let mut prayer_anchor = None;
+    let mut starter = None;
+    let focused = effects::presets(c, profile, skill, &presets);
+    let mut additions = Vec::new();
+    let ordinary_count = presets.len();
+    for (i, (preset, style)) in presets
+        .into_iter()
+        .map(|p| (p, None))
+        .chain(focused)
+        .enumerate()
+    {
+        let first = seen.insert(preset.style_label);
+        let mut lo = if preset.is_equipped_baseline {
+            base.clone()
+        } else {
+            preset.loadout
+        };
+        // The optimizer inherits untouched slots from the equipped profile.
+        if !lo.equipment.iter().all(|(slot, id)| {
+            let Some(eq) = c
+                .items
+                .get(id)
+                .and_then(|i| i.capabilities.equipment.as_ref())
+            else {
+                return false;
+            };
+            c.equipment_slots.get(slot).is_some_and(|def| {
+                def.fits_type == eq.equipment_type
+                    && evaluate_requirements(&def.unlock_requirements, profile, c).is_unlocked()
+            }) && evaluate_requirements(&eq.requirements, profile, c).is_unlocked()
+                && !eq
+                    .occupies_slots
+                    .iter()
+                    .any(|other| other != slot && lo.equipment.contains_key(other))
+        }) {
+            continue;
+        }
+        let weapon = lo.equipment.get(WEAPON);
+        let allowed = stances(c, weapon);
+        let current = lo
+            .attack_stance
+            .as_ref()
+            .filter(|id| allowed.contains(id))
+            .or(allowed.first());
+        let mut choices = allowed
+            .iter()
+            .filter_map(|id| c.attack_stances.get(id))
+            .filter(|s| style.map_or_else(|| qualifies(skill, s), |id| s.combat_style == id))
+            .collect::<Vec<_>>();
+        choices.sort_by_key(|s| Some(&s.id) != current);
+        if choices.is_empty() {
+            continue;
+        }
+        let w = weapon
+            .and_then(|id| c.items.get(id))
+            .and_then(|i| i.capabilities.weapon.as_ref());
+        if let Some(required) = w.and_then(|w| w.required_ammo_type.as_ref()) {
+            let thrown = weapon.cloned().filter(|id| {
+                c.items
+                    .get(id)
+                    .and_then(|i| i.capabilities.equipment.as_ref())
+                    .and_then(|eq| eq.ammo_type.as_ref())
+                    == Some(required)
+            });
+            if thrown.is_some() {
+                lo.equipment.remove(AMMO);
+                lo.extra_consumables.remove(AMMO);
+            }
+            let Some(id) = thrown
+                .as_ref()
+                .or_else(|| lo.equipment.get(AMMO))
+                .or_else(|| lo.ammo.as_ref().filter(|a| a.enabled).map(|a| &a.item_id))
+            else {
+                continue;
+            };
+            if c.items
+                .get(id)
+                .and_then(|i| i.capabilities.equipment.as_ref())
+                .and_then(|e| e.ammo_type.as_ref())
+                != Some(required)
+            {
+                continue;
+            }
+            // Only carry a quantity override across a swap if it still refers to the same stack.
+            lo.ammo = match &base.ammo {
+                Some(a)
+                    if &a.item_id == id
+                        && a.enabled
+                        && base.equipment.get(AMMO) == lo.equipment.get(AMMO) =>
+                {
+                    Some(a.clone())
+                }
+                None if base.equipment.get(AMMO) == Some(id) => None,
+                _ => Some(ConsumableSlotConfig::new(id, DepletionMode::Deplete)),
+            };
+        }
+        if choices[0].combat_style == "MelvorBase:Magic" {
+            let compatible = |sp: &mi2_data::MagicSpell| {
+                w.is_none_or(|w| w.elements.is_empty() || w.elements.contains(&sp.element))
+                    && evaluate_requirements(&sp.unlock_requirements, profile, c).is_unlocked()
+            };
+            if !lo
+                .magic_spell
+                .as_ref()
+                .and_then(|id| c.magic_spells.get(id))
+                .is_some_and(compatible)
+            {
+                let Some(sp) = c
+                    .magic_spells
+                    .values()
+                    .filter(|sp| {
+                        compatible(sp)
+                            && sp.rune_costs.iter().all(|r| {
+                                r.quantity <= 0
+                                    || profile.owned_pool.consumable_quantity(&r.item_id)
+                                        >= r.quantity as u64
+                                    || has_refill(c, profile, &r.item_id)
+                            })
+                    })
+                    .max_by(|a, b| {
+                        a.stats
+                            .stats
+                            .get("MelvorBase:MagicBaseMaxHit")
+                            .partial_cmp(&b.stats.stats.get("MelvorBase:MagicBaseMaxHit"))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                else {
+                    continue;
+                };
+                lo.magic_spell = Some(sp.id.clone());
+            }
+        }
+        lo.prayers
+            .retain(|s, p| prayer_is_eligible(c, profile, s, p, false));
+        if prayer_goal
+            && lo.prayers.is_empty()
+            && let Some(cheapest) = prayers.first()
+        {
+            lo.prayers.clone_from(cheapest);
+        }
+        for (index, s) in choices.into_iter().enumerate() {
+            let mut candidate = lo.clone();
+            if base.attack_stance.is_none()
+                && Some(&s.id) == allowed.first()
+                && candidate.equipment.get(WEAPON) == base.equipment.get(WEAPON)
+            {
+                candidate.attack_stance = None;
+            } else {
+                candidate.attack_stance = Some(s.id.clone());
+            }
+            if i >= ordinary_count {
+                additions.push(candidate);
+                break;
+            }
+            if index == 0 {
+                let priority = if first { 1 } else { 3 };
+                candidates.push((priority, candidate.clone()));
+                if prayer_goal {
+                    // A guild item drop does not require spending prayer.
+                    let mut plain = candidate.clone();
+                    plain.prayers.clear();
+                    no_potion(c, &mut plain);
+                    candidates.push((priority, plain.clone()));
+                    if preset.is_equipped_baseline {
+                        starter = Some(plain);
+                    } else if prayer_anchor.is_none() {
+                        prayer_anchor = Some(plain);
+                    }
+                } else if !candidate.prayers.is_empty() {
+                    candidate.prayers.clear();
+                    candidates.push((priority + 1, candidate.clone()));
+                }
+                if candidate.potion.as_ref().is_some_and(|p| p.enabled) {
+                    no_potion(c, &mut candidate);
+                    candidates.push((priority, candidate));
+                }
+            } else if !prayer_goal || !prayers.is_empty() {
+                candidates.push((5, candidate));
+            }
+        }
+    }
+    let limit = LIMIT + prayers.len().saturating_sub(1);
+    if let Some(mut anchor) = prayer_anchor.or(starter) {
+        for active in prayers {
+            anchor.prayers = active;
+            candidates.push((0, anchor.clone()));
+        }
+    }
+    candidates.sort_by_key(|(priority, _)| *priority);
+    let mut results = Vec::new();
+    for (_, lo) in candidates {
+        if lo == base || results.iter().any(|(_, other)| other == &lo) {
+            continue;
+        }
+        let description = label(c, &base, &lo);
+        if !description.is_empty() {
+            results.push((description, lo));
+            if results.len() == limit {
+                break;
+            }
+        }
+    }
+    for lo in additions {
+        if lo != base && !results.iter().any(|(_, other)| other == &lo) {
+            results.push((label(c, &base, &lo), lo));
+        }
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        CurrencyQty, Prayer, PrayerSlot, TypedData, WeaponType,
+        requirements::{Requirement, RequirementKind},
+    };
+
+    fn melee() -> GameCatalog {
+        let mut c = GameCatalog::default();
+        let id = "MelvorBase:Melee".to_string();
+        let mut w = WeaponType {
+            id: id.clone(),
+            display_name: "Melee".into(),
+            stances: vec![],
+        };
+        for name in ["Stab", "Crush", "Block"] {
+            let stance = format!("MelvorBase:{name}");
+            w.stances.push(stance.clone());
+            c.attack_stances.insert(
+                stance.clone(),
+                AttackStance {
+                    id: stance,
+                    display_name: name.into(),
+                    icon: String::new(),
+                    combat_style: id.clone(),
+                    accuracy_stat: String::new(),
+                    evasion_stat: String::new(),
+                    experience_gain: vec![],
+                    bonuses: None,
+                },
+            );
+        }
+        c.weapon_types.insert(id, w);
+        c
+    }
+
+    #[test]
+    fn stance_only_excludes_implicit_baseline() {
+        let c = melee();
+        let p = PlayerProfile::default();
+        for (skill, expected) in [("Strength", "Crush"), ("Defence", "Block")] {
+            let a = alternatives(&c, &p, &format!("MelvorBase:{skill}"));
+            assert_eq!(a.len(), 1);
+            assert_eq!(a[0].0, format!("{expected} stance"));
+            assert_eq!(a[0].1.attack_stance, Some(format!("MelvorBase:{expected}")));
+            assert!(a[0].1.equipment.is_empty());
+        }
+        assert_eq!(alternatives(&c, &p, "MelvorBase:Attack").len(), 2);
+        assert!(alternatives(&c, &p, "MelvorBase:Magic").is_empty());
+    }
+
+    #[test]
+    fn prayer_requires_open_slot_and_can_be_removed_for_attack() {
+        let mut c = melee();
+        let mut p = PlayerProfile::default();
+        let skill = "MelvorBase:Prayer";
+        c.prayers.insert(
+            "guard".into(),
+            Prayer {
+                id: "guard".into(),
+                display_name: "Guard".into(),
+                icon: String::new(),
+                fits_in_slot: "combat".into(),
+                bonuses: None,
+                cost: CurrencyQty {
+                    currency_id: "MelvorBase:PrayerPoints".into(),
+                    quantity: 1,
+                },
+                consumes_on: Some(TypedData {
+                    kind: "attack".into(),
+                    data: Default::default(),
+                }),
+                unlock_requirements: vec![],
+            },
+        );
+        c.prayer_slots.insert(
+            "slot".into(),
+            PrayerSlot {
+                id: "slot".into(),
+                fits_type: "combat".into(),
+                unlock_requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: skill.into(),
+                        level: 10,
+                    },
+                }],
+            },
+        );
+        assert!(alternatives(&c, &p, skill).is_empty());
+        p.set_skill_level(skill, 10);
+        let kits = alternatives(&c, &p, skill);
+        assert_eq!(kits[0].0, "pray Guard");
+        assert_eq!(kits[0].1.prayers["slot"], "guard");
+        p.skill_loadouts.insert(COMBAT.into(), kits[0].1.clone());
+        assert!(
+            alternatives(&c, &p, "MelvorBase:Attack")
+                .iter()
+                .any(|(label, lo)| label == "prayers off" && lo.prayers.is_empty())
+        );
+    }
+
+    #[test]
+    fn prayer_thresholds_use_two_different_unlocked_slots_and_keep_loot_free() {
+        let mut c = melee();
+        let mut p = PlayerProfile::default();
+        let skill = "MelvorBase:Prayer";
+        let unlock = |level| Requirement {
+            is_or: false,
+            kind: RequirementKind::Level {
+                skill_id: skill.into(),
+                level,
+            },
+        };
+        for (id, level) in [("one", 1), ("two", 50)] {
+            c.prayer_slots.insert(
+                id.into(),
+                PrayerSlot {
+                    id: id.into(),
+                    fits_type: "combat".into(),
+                    unlock_requirements: vec![unlock(level)],
+                },
+            );
+        }
+        for (id, cost, level) in [
+            ("basic", 1, 1),
+            ("other", 4, 2),
+            ("major", 6, 3),
+            ("locked", 12, 90),
+        ] {
+            c.prayers.insert(
+                id.into(),
+                Prayer {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    fits_in_slot: "combat".into(),
+                    bonuses: None,
+                    cost: CurrencyQty {
+                        currency_id: "MelvorBase:PrayerPoints".into(),
+                        quantity: cost,
+                    },
+                    consumes_on: Some(TypedData {
+                        kind: "attack".into(),
+                        data: Default::default(),
+                    }),
+                    unlock_requirements: vec![unlock(level)],
+                },
+            );
+        }
+        for threshold in [5, 10] {
+            let id = format!("threshold_{threshold}");
+            c.mastery_guild_tasks.insert(id.clone(), mi2_data::MasteryGuildTask {
+                id, skill_id: Some(skill.into()), category:"easy".into(), custom_description:None,
+                goal:Some(serde_json::json!({"Type":"MelvorBase:CombatDamageEnemy","Data":{
+                    "Conditions":[{"Type":"MelvorBase:TotalPrayerCostActive","Data":{"MinBaseTotalCost":threshold}}]}})),
+                condition_goal:None, has_trigger_goal:false, linked_task:None,
+            });
+        }
+        p.set_skill_level(skill, 49);
+        let cost = |prayers: &Prayers| {
+            prayers
+                .values()
+                .map(|id| c.prayers[id].cost.quantity)
+                .sum::<i64>()
+        };
+        assert_eq!(
+            prayer_sets(&c, &p).iter().map(cost).collect::<Vec<_>>(),
+            [1, 6]
+        );
+        p.set_skill_level(skill, 50);
+        p.skill_loadouts
+            .entry(COMBAT.into())
+            .or_default()
+            .prayers
+            .insert("one".into(), "basic".into());
+        let kits = alternatives(&c, &p, skill);
+        assert!(
+            kits.iter()
+                .any(|(label, lo)| label == "prayers off" && lo.prayers.is_empty())
+        );
+        for required in [5, 10] {
+            assert!(kits.iter().any(|(_, lo)| cost(&lo.prayers) == required));
+        }
+        for (_, lo) in &kits {
+            let unique: std::collections::BTreeSet<_> = lo.prayers.values().collect();
+            assert_eq!(unique.len(), lo.prayers.len());
+            assert!(cost(&lo.prayers) <= 10);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires MI2_BASE_JSON"]
+    fn catalog_owned_weapons_and_ammo() {
+        let data = std::fs::read_to_string(std::env::var("MI2_BASE_JSON").unwrap()).unwrap();
+        let c = mi2_data::load_catalog_from_str(&data, "", Default::default()).unwrap();
+        let mut p = PlayerProfile::default();
+        for id in c.skills.keys() {
+            p.set_skill_level(id, 99);
+        }
+        let mut base = SkillLoadout::default();
+        base.equipment
+            .insert(WEAPON.into(), "MelvorBase:RuneScimitar".into());
+        let mut stale = ConsumableSlotConfig::new("old", DepletionMode::Infinite);
+        stale.quantity_override = Some(0);
+        base.ammo = Some(stale);
+        p.skill_loadouts.insert(COMBAT.into(), base.clone());
+        for id in ["MelvorBase:Copper2HSword", "MelvorBase:Iron2HCrossbow"] {
+            p.owned_pool.mark_owned(id);
+        }
+        // Supply arrows and bolts for the two explicit weapons. Javelins
+        // are weapons in their own right and are exercised separately.
+        for i in c.items.values().filter(|i| {
+            i.capabilities.weapon.is_none()
+                && i.capabilities
+                    .equipment
+                    .as_ref()
+                    .is_some_and(|e| e.ammo_type.is_some())
+        }) {
+            p.owned_pool.bank_quantities.insert(i.id.clone(), 100);
+        }
+        let kits = alternatives(&c, &p, "MelvorBase:Strength");
+        assert_eq!(kits, alternatives(&c, &p, "MelvorBase:Strength"));
+        assert!(kits.len() <= LIMIT);
+        for stance in ["MelvorBase:Crush", "MelvorBase:Powerful"] {
+            let (label, lo) = kits
+                .iter()
+                .find(|(_, lo)| lo.attack_stance.as_deref() == Some(stance))
+                .unwrap_or_else(|| panic!("{kits:?}"));
+            assert!(label.contains(&c.items[&lo.equipment[WEAPON]].display_name));
+            assert!(p.owned_pool.is_owned(&lo.equipment[WEAPON]));
+            if stance == "MelvorBase:Powerful" {
+                assert_eq!(lo.equipment[WEAPON], "MelvorBase:Iron2HCrossbow");
+                let ammo = &lo.equipment[AMMO];
+                assert_eq!(
+                    lo.ammo,
+                    Some(ConsumableSlotConfig::new(ammo, DepletionMode::Deplete))
+                );
+                assert!(label.contains(&c.items[ammo].display_name));
+            }
+        }
+        assert!(!alternatives(&c, &p, "MelvorBase:Prayer").is_empty());
+        assert_eq!(p.loadout_for_skill(COMBAT), base);
+    }
+
+    #[test]
+    #[ignore = "requires MI2_BASE_JSON"]
+    fn elemental_spells_refills_and_stance_penalties() {
+        let data = std::fs::read_to_string(std::env::var("MI2_BASE_JSON").unwrap()).unwrap();
+        let c = mi2_data::load_catalog_from_str(&data, "", Default::default()).unwrap();
+        let mut p = PlayerProfile::default();
+        for skill in c.skills.keys() {
+            p.set_skill_level(skill, 99);
+        }
+        let staff = "MelvorBase:AirStaff";
+        let plate = "MelvorBase:IronPlatebody";
+        let magic = "MelvorBase:Magic";
+        let eq = c.items[plate].capabilities.equipment.as_ref().unwrap();
+        let chest = &c
+            .equipment_slots
+            .values()
+            .find(|s| s.fits_type == eq.equipment_type)
+            .unwrap()
+            .id;
+        assert!(eq.stats.stats["MelvorBase:OffensiveAttackBonus"] < 0.);
+        p.owned_pool.mark_owned(staff);
+        let mut base = SkillLoadout::default();
+        base.equipment.insert(chest.clone(), plate.into());
+        let potion = ConsumableSlotConfig::new("temporary", DepletionMode::Deplete);
+        base.potion = Some(potion.clone());
+        base.toolbelt
+            .insert("MelvorBase:Potion".into(), potion.item_id.clone());
+        base.extra_consumables
+            .insert("MelvorBase:Potion".into(), potion);
+        p.skill_loadouts.insert(COMBAT.into(), base.clone());
+
+        // Without rune stock, only the funded search can consider crafting runes.
+        let ranked = crate::optimizer::precompute_owned_combat_presets(&c, &p);
+        assert!(!ranked.iter().any(|r| r.style_label == "Magic"));
+        let kits = alternatives(&c, &p, magic);
+        assert!(!kits.is_empty());
+        assert!(kits.iter().any(|(_, lo)| lo.equipment.contains_key(chest)));
+        let mut found_off = false;
+        for (description, lo) in &kits {
+            assert_eq!(lo.equipment[WEAPON], staff);
+            let spell = &c.magic_spells[lo.magic_spell.as_ref().unwrap()];
+            assert_eq!(spell.element, "MelvorBase:Air");
+            assert!(spell.rune_costs.iter().any(|cost| cost.quantity > 0));
+            assert!(
+                spell
+                    .rune_costs
+                    .iter()
+                    .all(|cost| cost.quantity <= 0 || has_refill(&c, &p, &cost.item_id))
+            );
+            if !lo.equipment.contains_key(chest) && lo.potion.is_none() {
+                assert!(description.contains("potion off"));
+                assert!(lo.toolbelt.is_empty() && lo.extra_consumables.is_empty());
+                found_off = true;
+            }
+        }
+        assert!(found_off);
+        assert_eq!(p.loadout_for_skill(COMBAT), base);
+        // A fire spell cannot displace the owned Air spell, even if it
+        // would have scored higher on damage in a global spell ranking.
+        for sp in c.magic_spells.values() {
+            for r in &sp.rune_costs {
+                p.owned_pool.set_consumable_quantity(&r.item_id, 1000);
+            }
+        }
+        let ranked = crate::optimizer::precompute_owned_combat_presets(&c, &p);
+        let cast = ranked.iter().find(|p| p.style_label == "Magic").unwrap();
+        assert_eq!(
+            c.magic_spells[cast.loadout.magic_spell.as_ref().unwrap()].element,
+            "MelvorBase:Air"
+        );
+        assert!(!cast.loadout.equipment.contains_key(chest));
+    }
+
+    #[test]
+    #[ignore = "requires MI2_BASE_JSON"]
+    fn thrown_stack_replaces_old_ammunition() {
+        let data = std::fs::read_to_string(std::env::var("MI2_BASE_JSON").unwrap()).unwrap();
+        let c = mi2_data::load_catalog_from_str(&data, "", Default::default()).unwrap();
+        let mut p = PlayerProfile::default();
+        for skill in c.skills.keys() {
+            p.set_skill_level(skill, 99);
+        }
+        let weapon = "MelvorBase:CopperJavelin";
+        let bolts = "MelvorBase:RubyBolts";
+        let mut base = SkillLoadout {
+            ammo: Some(ConsumableSlotConfig::new(bolts, DepletionMode::Infinite)),
+            ..Default::default()
+        };
+        base.equipment.insert(AMMO.into(), bolts.into());
+        p.skill_loadouts.insert(COMBAT.into(), base.clone());
+        p.owned_pool.set_consumable_quantity(weapon, 100);
+        let kits = alternatives(&c, &p, "MelvorBase:Ranged");
+        assert!(!kits.is_empty());
+        for (_, lo) in kits {
+            assert_eq!(lo.equipment[WEAPON], weapon);
+            assert!(!lo.equipment.contains_key(AMMO));
+            assert_eq!(
+                lo.ammo,
+                Some(ConsumableSlotConfig::new(weapon, DepletionMode::Deplete))
+            );
+        }
+        assert_eq!(p.loadout_for_skill(COMBAT), base);
+    }
+}

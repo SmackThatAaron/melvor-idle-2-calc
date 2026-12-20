@@ -1,0 +1,949 @@
+//! Goal-first routes. Each edge is replayed against a private copy of the last
+//! checkpoint. A rejected alternative cannot spend another alternative's bank.
+pub mod combat;
+pub mod ledger;
+mod mastery;
+mod purchases;
+mod ranch;
+mod search;
+mod supplies;
+pub(crate) use supplies::timeline::check_block;
+
+pub mod upgrades;
+
+use mi2_data::GameCatalog;
+use mi2_data::profile::{PlayerProfile, SkillLoadout};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::chain::{
+    CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator,
+};
+use crate::combat::CombatTarget;
+use crate::runner::{SimError, SimJobToken, SimRunner};
+use crate::skills::{ProgressionMode, SkillActionTarget};
+use combat::CombatBlockCandidate;
+use ledger::{Ledger, PlanStep, TimedStep};
+use upgrades::{UpgradeCandidate, UpgradePrep};
+
+use crate::stock::Stock;
+type Result<T> = std::result::Result<T, SimError>;
+const SEED: u64 = 0x4750_4c41_4e00_0000;
+const COVERAGE: f64 = 0.95;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum Goal {
+    /// Pick a useful, executable batch toward level 99 in every catalog skill.
+    Next {},
+    Level {
+        skill_id: String,
+        level: u32,
+        #[serde(default)]
+        pin: Option<ChainTarget>,
+    },
+    Item {
+        item_id: String,
+        quantity: u64,
+        #[serde(default)]
+        final_bank: bool,
+    },
+    Mastery {
+        skill_id: String,
+        #[serde(default)]
+        rank_id: Option<String>,
+        #[serde(default)]
+        min_thieving_success_chance: Option<f64>,
+    },
+    Combat {
+        target: CombatTarget,
+        #[serde(default)]
+        duration_hours: Option<f64>,
+        #[serde(default)]
+        loadout_override: Option<Box<SkillLoadout>>,
+        #[serde(default)]
+        fighting_slayer_task: bool,
+    },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PlannerRequest {
+    pub profile: PlayerProfile,
+    pub goal: Goal,
+    pub max_upgrades: usize,
+    pub setup_hours: f64,
+    #[serde(default)]
+    pub excluded_skills: BTreeSet<String>,
+    #[serde(default)]
+    pub deep: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlannerReport {
+    pub deep: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextAdvice>,
+    pub fastest: Option<Route>,
+    /// Absent when the fastest route already wins the secondary objective.
+    pub fewer_switches: Option<Route>,
+    pub alternatives: Vec<Comparison>,
+    pub rejected: Vec<String>,
+    pub evaluated: usize,
+    pub validated: usize,
+    pub warnings: Vec<String>,
+    pub combat: Vec<CombatBlockCandidate>,
+}
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NextAdvice {
+    pub at_99: usize,
+    pub total: usize,
+    /// Mean XP in successful replays, capped at each gap *before* averaging.
+    pub useful_xp: BTreeMap<String, f64>,
+    /// Alternatives screened for a change in training speed.
+    pub upgrades_checked: usize,
+    pub upgrade: Option<UpgradePayback>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct UpgradePayback {
+    pub labels: Vec<String>,
+    pub affected_skills: Vec<String>,
+    pub setup_hours: f64,
+    pub saved_hours: f64,
+    pub net_hours: f64,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Comparison {
+    pub label: String,
+    pub hours: f64,
+    pub manual_switches: u64,
+    pub setup_hours: f64,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Route {
+    pub label: String,
+    pub hours: f64,
+    pub next_interaction_hours: f64,
+    /// Mean time without active work across the same completed trials as `hours`.
+    pub wait_hours: f64,
+    pub manual_switches: u64,
+    pub check_ins: u64,
+    pub setup_hours: f64,
+    /// Count each paid optional change, including multiple purchases in one phase.
+    pub upgrade_count: usize,
+    pub upgrades: Vec<String>,
+    pub phases: Vec<Phase>,
+    pub steps: Vec<PlanStep>,
+    pub crafts: Vec<CraftEstimate>,
+    pub warnings: Vec<String>,
+    pub buffers: Vec<Buffer>,
+    pub bulk_prep: Option<BulkCost>,
+    pub completed: usize,
+    pub trials: usize,
+    pub p10: f64,
+    pub p90: f64,
+    pub final_levels: BTreeMap<String, u32>,
+}
+/// Counts are aggregated per recipe across the full successful route,
+/// including preparation and repeated visits. Outputs exclude byproducts.
+#[derive(Clone, Debug, Serialize)]
+pub struct CraftEstimate {
+    pub recipe_id: String,
+    pub mean_actions: f64,
+    pub min_actions: u64,
+    pub max_actions: u64,
+    pub mean_products: BTreeMap<String, f64>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Phase {
+    pub kind: &'static str,
+    pub label: String,
+    /// Half-open indices into the scheduled steps.
+    pub start: usize,
+    pub end: usize,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Buffer {
+    pub label: String,
+    pub mean: Stock,
+    pub recommended: Stock,
+    pub covered: usize,
+    pub trials: usize,
+    pub extra_hours: f64,
+    pub mean_hours: f64,
+    pub prepared_hours: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BulkCost {
+    pub mean_hours: f64,
+    pub prepared_hours: f64,
+    pub extra_hours: f64,
+}
+
+#[derive(Clone)]
+struct Path {
+    ledger: Ledger,
+    ranching: crate::passive::RanchContinuation,
+    ops: Vec<Op>,
+    phases: Vec<Phase>,
+    conditions: BTreeSet<String>,
+    warnings: Vec<String>,
+    buffers: Vec<Buffer>,
+    bulk_prep: Option<BulkCost>,
+    upgrades: BTreeSet<String>,
+    /// Keys of enclosing optional upgrades not yet committed to `upgrades`.
+    reserved_upgrades: BTreeSet<String>,
+    /// Nesting depth of active optional setup (purchases, side training, upgrades).
+    optional_depth: usize,
+    /// `ready()` timestamp where the outermost optional setup began.
+    optional_start: Option<f64>,
+    /// Active prerequisite search only. Siblings may acquire the same item later.
+    acquiring: BTreeSet<String>,
+    setup_hours: f64,
+}
+#[derive(Clone)]
+enum Op {
+    Chain {
+        label: String,
+        target: ChainTarget,
+        mode: CalcMode,
+        source: Option<String>,
+        loadout: Option<Box<SkillLoadout>>,
+    },
+    Bulk {
+        mean: Stock,
+        recommended: Stock,
+    },
+    Gate {
+        skill: String,
+        level: u32,
+        required: bool,
+        actions: Vec<Op>,
+    },
+    Equip(Box<UpgradeCandidate>),
+    Claim(String),
+    Purchase(Box<purchases::Purchase>),
+    Ranch { order: Box<ranch::Investment>, required: bool },
+    ReservePen { land: String, species: String },
+    Guild {
+        skill: String,
+        rank: String,
+        batch: Option<Box<supplies::Batch>>,
+    },
+    Task(Box<mastery::Task>),
+    Skill(Box<supplies::Batch>),
+    Block {
+        candidate: Box<CombatBlockCandidate>,
+        hours: f64,
+        target: CombatTarget,
+        slayer_wallet: Option<i64>,
+    },
+}
+impl Path {
+    fn new(req: &PlannerRequest) -> Self {
+        let mut profile = req.profile.clone();
+        if let Goal::Combat {
+            target,
+            loadout_override,
+            ..
+        } = &req.goal
+        {
+            // Detours must start from the same enemy/Combat Lab setup as the baseline.
+            let selected = loadout_override
+                .as_deref()
+                .cloned()
+                .or_else(|| match target {
+                    CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => {
+                        Some(profile.loadout_for_enemy(id))
+                    }
+                    _ => None,
+                });
+            if let Some(lo) = selected {
+                profile
+                    .skill_loadouts
+                    .insert("MelvorBase:Combat".into(), lo);
+            }
+        }
+        Self {
+            ledger: Ledger::new(profile, req.profile.afk_schedule.clone()),
+            ranching: Default::default(),
+            ops: Vec::new(),
+            phases: Vec::new(),
+            conditions: BTreeSet::new(),
+            warnings: Vec::new(),
+            buffers: Vec::new(),
+            bulk_prep: None,
+            upgrades: BTreeSet::new(),
+            reserved_upgrades: BTreeSet::new(),
+            optional_depth: 0,
+            optional_start: None,
+            acquiring: BTreeSet::new(),
+            setup_hours: 0.,
+        }
+    }
+    fn upgrade_count(&self) -> usize {
+        self.upgrades.len()
+            + self
+                .reserved_upgrades
+                .iter()
+                .filter(|k| !self.upgrades.contains(*k))
+                .count()
+    }
+    fn upgrade_keys(&self, candidate: &UpgradeCandidate) -> BTreeSet<String> {
+        if let upgrades::UpgradeSetup::AstrologyNodes {
+            constellation_id,
+            minor_nodes,
+            major_node,
+        } = &candidate.setup
+        {
+            let known = self
+                .ledger
+                .profile
+                .astrology_constellations
+                .get(constellation_id);
+            minor_nodes
+                .iter()
+                .chain(major_node.iter())
+                .filter(|id| {
+                    !known.is_some_and(|k| {
+                        k.unlocked_major_nodes.contains(*id) || k.unlocked_minor_nodes.contains(*id)
+                    })
+                })
+                .map(|id| format!("node:{id}"))
+                .collect()
+        } else if candidate.counts_as_upgrade() {
+            BTreeSet::from([candidate.id.clone()])
+        } else {
+            BTreeSet::new()
+        }
+    }
+    fn upgrade_count_with<'a>(&self, keys: impl IntoIterator<Item = &'a String>) -> usize {
+        self.upgrade_count()
+            + keys
+                .into_iter()
+                .filter(|k| !self.upgrades.contains(*k) && !self.reserved_upgrades.contains(*k))
+                .count()
+    }
+    fn current_setup_hours(&self) -> f64 {
+        self.setup_hours
+            + self
+                .optional_start
+                .map_or(0., |start| (self.ready() - start).max(0.))
+    }
+    /// Keep outer upgrades reserved while acquiring their prerequisites.
+    /// A nested purchase or training leg must respect the same total
+    /// setup budget. The outer caller adds the elapsed time just once.
+    fn during_setup<T>(
+        &mut self,
+        optional: bool,
+        start: f64,
+        keys: impl IntoIterator<Item = String>,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if !optional {
+            return run(self);
+        }
+        let reserved: Vec<_> = keys.into_iter()
+            .filter(|key| self.reserved_upgrades.insert(key.clone()))
+            .collect();
+        if self.optional_depth == 0 {
+            self.optional_start = Some(start);
+        }
+        self.optional_depth += 1;
+        let result = run(self);
+        self.optional_depth -= 1;
+        if self.optional_depth == 0 {
+            self.optional_start = None;
+        }
+        for key in reserved {
+            self.reserved_upgrades.remove(&key);
+        }
+        result
+    }
+    fn phase(&mut self, start: usize, kind: &'static str, label: String) {
+        let end = self.ledger.steps.len();
+        if end > start || kind == "Upgrade" || kind == "Milestone" {
+            self.phases.push(Phase {
+                kind,
+                label,
+                start,
+                end,
+            });
+        }
+    }
+    fn chain_phases(&mut self, start: usize, label: String) {
+        let end = self.ledger.steps.len();
+        if end <= start {
+            return;
+        }
+        let root = end - 1;
+        if root > start {
+            self.phases.push(Phase {
+                kind: "Prepare",
+                label: "Gather and prepare inputs".into(),
+                start,
+                end: root,
+            });
+        }
+        self.phase(root, "Execute", label);
+    }
+    fn label(&self) -> String {
+        let mut parts: Vec<_> = self
+            .phases
+            .iter()
+            .filter(|p| p.kind != "Prepare")
+            .map(|p| p.label.as_str())
+            .collect();
+        parts.dedup();
+        match parts.len() {
+            0 => "Already complete".into(),
+            1..=3 => parts.join(" → "),
+            n => format!("{} → {} more → {}", parts[0], n - 2, parts[n - 1]),
+        }
+    }
+    fn ready(&self) -> f64 {
+        self.ledger
+            .next_interaction_hours
+            .max(self.ledger.elapsed_hours)
+    }
+    fn cost(&self) -> f64 {
+        self.ledger.elapsed_hours
+    }
+}
+struct Context<'a> {
+    runner: &'a SimRunner,
+    req: &'a PlannerRequest,
+    token: &'a SimJobToken,
+    plans: ledger::Plans,
+}
+fn invalid(s: impl Into<String>) -> SimError {
+    SimError::InvalidTarget(s.into())
+}
+fn short(id: &str) -> &str {
+    id.rsplit(':').next().unwrap_or(id)
+}
+fn target_skill(target: &ChainTarget) -> Option<&str> {
+    match target {
+        ChainTarget::SkillAction(t) => Some(t.skill_id()),
+        ChainTarget::Passive(t) => Some(t.skill_id()),
+        ChainTarget::Combat(CombatTarget::SlayerMaster(_)) => Some("MelvorBase:Slayer"),
+        ChainTarget::Combat(_) => Some("MelvorBase:Combat"),
+        _ => None,
+    }
+}
+fn slayer_currency<'a>(catalog: &'a GameCatalog, target: &CombatTarget) -> Option<&'a str> {
+    let CombatTarget::SlayerMaster(id) = target else { return None };
+    let currency = catalog.slayer_masters.get(id)?.reward_currency.as_str();
+    (!currency.is_empty()).then_some(currency)
+}
+fn target_key(target: &ChainTarget) -> &str {
+    match target {
+        ChainTarget::SkillAction(t) => t.target_id(),
+        ChainTarget::Passive(t) => t.target_id(),
+        ChainTarget::Item { item_id } => item_id,
+        ChainTarget::Currency { currency_id } => currency_id,
+        ChainTarget::Combat(
+            CombatTarget::SlayerMaster(id)
+            | CombatTarget::Dungeon(id)
+            | CombatTarget::Enemy(id)
+            | CombatTarget::EnemyInArea { enemy_id: id, .. },
+        ) => id,
+    }
+}
+impl Context<'_> {
+    fn catalog(&self) -> &GameCatalog {
+        self.runner.catalog()
+    }
+    fn check(&self) -> Result<()> {
+        if self.token.is_cancelled() {
+            Err(SimError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn chain(
+        &self,
+        p: &mut Path,
+        target: &ChainTarget,
+        mode: &CalcMode,
+        source: Option<&str>,
+        loadout: Option<&SkillLoadout>,
+        seed: u64,
+    ) -> Result<()> {
+        self.check()?;
+        if let CalcMode::TargetLevel {
+            skill_id: Some(id),
+            target_level,
+        } = mode
+            && p.ledger.profile.skill_level(id) >= *target_level
+        {
+            return Ok(());
+        }
+        let mut req = ChainRequest::new(p.ledger.profile.clone(), target.clone());
+        req.objective = ObjectiveMetric::FastestTime;
+        req.denominator = RateDenominator::WallClockMax;
+        req.use_bank_for_submaterials = true;
+        req.fund_gp = true;
+        req.mode = mode.clone();
+        // Sampling receives its own seed. Topology is shared across paired replays.
+        req.progression_mode = Some(ProgressionMode::Dynamic);
+        if let CalcMode::TargetLevel { skill_id, .. } = mode {
+            req.target_skill_id = skill_id.clone();
+        }
+        if let Some(lo) = loadout
+            && let Some(id) = target_skill(target)
+        {
+            p.ledger
+                .profile
+                .skill_loadouts
+                .insert(id.into(), lo.clone());
+            req.profile.skill_loadouts.insert(id.into(), lo.clone());
+        }
+        if let (
+            Some(lo),
+            ChainTarget::Combat(
+                CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. },
+            ),
+        ) = (loadout, target)
+        {
+            p.ledger
+                .profile
+                .slayer_preferences
+                .enemy_loadouts
+                .insert(id.clone(), lo.clone());
+        }
+        if let Some(s) = source {
+            req.node_overrides.insert(
+                target_key(target).into(),
+                ChainNodeOverride {
+                    source_id: Some(s.to_owned()),
+                    use_bank_first: Some(false),
+                    ..Default::default()
+                },
+            );
+        }
+        let plans = if p.optional_depth > 0 {
+            self.plans.optional(&self.req.excluded_skills)
+        } else {
+            &self.plans
+        };
+        let result = p.ledger.apply_cached_chain(
+            plans,
+            self.catalog(),
+            &req,
+            Some(self.runner.cache()),
+            seed,
+            self.token,
+        )?;
+        if result.died {
+            return Err(SimError::UnsafeRoute(format!(
+                "{} caused a death",
+                result.danger.as_deref().unwrap_or_else(|| short(target_key(target)))
+            )));
+        }
+        if result.lethal {
+            return Err(SimError::UnsafeRoute(format!(
+                "{} has a lethal hit risk",
+                result.danger.as_deref().unwrap_or_else(|| short(target_key(target)))
+            )));
+        }
+        if !result.complete {
+            return Err(invalid(result.warnings.first().cloned().unwrap_or_else(
+                || format!("Could not fund or finish {}", short(target_key(target))),
+            )));
+        }
+        if let CalcMode::TargetQuantity(n) = mode
+            && result.output_quantity < *n
+        {
+            return Err(invalid(format!(
+                "Only {} of {n} {} obtained",
+                result.output_quantity,
+                short(target_key(target))
+            )));
+        }
+        if let CalcMode::TargetLevel {
+            skill_id: Some(id),
+            target_level,
+        } = mode
+            && p.ledger.profile.skill_level(id) < *target_level
+        {
+            return Err(invalid(format!(
+                "{} did not reach {} level {target_level}",
+                short(target_key(target)),
+                short(id)
+            )));
+        }
+        p.warnings.extend(result.warnings);
+        Ok(())
+    }
+    fn upgrade(&self, p: &mut Path, c: &UpgradeCandidate, seed: u64) -> Result<()> {
+        let added = p.upgrade_keys(c);
+        if p.upgrade_count_with(&added) > self.req.max_upgrades || p.upgrades.contains(&c.id) {
+            return Err(invalid("Optional upgrade limit reached"));
+        }
+        let start = p.ledger.steps.len();
+        let time = p.ready();
+        let nested = p.optional_depth > 0;
+        let tracks_optional = !c.prep.is_empty() || !added.is_empty();
+        p.during_setup(tracks_optional, time, added.iter().cloned(), |p| {
+            for (i, prep) in c.prep.iter().enumerate() {
+                self.check()?;
+                let seed = seed.wrapping_add(i as u64);
+                match prep {
+                    UpgradePrep::Chain {
+                        target,
+                        mode,
+                        loadout,
+                        source_id,
+                    } => self.chain(
+                        p,
+                        target,
+                        mode,
+                        source_id.as_deref(),
+                        loadout.as_deref(),
+                        seed,
+                    )?,
+                    UpgradePrep::Study {
+                        constellation_id,
+                        target_knowledge,
+                    } => {
+                        use rand_core::SeedableRng;
+                        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+                        let out = upgrades::simulate_study_to_knowledge(
+                            self.catalog(),
+                            &p.ledger.profile,
+                            constellation_id,
+                            *target_knowledge,
+                            (self.req.setup_hours - p.current_setup_hours()).max(0.),
+                            &mut rng,
+                        );
+                        supplies::carry_progress(&mut p.ledger.profile, &out);
+                        ledger::credit_tasks(
+                            self.catalog(),
+                            &mut p.ledger.profile,
+                            &out.mastery_increments,
+                        );
+                        let step = supplies::from_skill(out, &c.label, String::new())?;
+                        if !p.ledger.apply_timed(self.catalog(), step)? {
+                            return Err(invalid("Study supplies unavailable"));
+                        }
+                    }
+                }
+                if p.ledger.steps[start..]
+                    .iter()
+                    .any(|s| upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step))
+                {
+                    return Err(invalid(format!(
+                        "{} would require an excluded optional skill",
+                        c.label
+                    )));
+                }
+                if p.current_setup_hours() > self.req.setup_hours + 1e-9 {
+                    return Err(invalid(format!("{} exceeds the setup budget", c.label)));
+                }
+            }
+            Ok(())
+        })?;
+        if p.upgrade_count_with(&added) > self.req.max_upgrades {
+            return Err(invalid("Optional upgrade limit reached"));
+        }
+        c.apply(self.catalog(), &mut p.ledger.profile)
+            .map_err(invalid)?;
+        if !nested {
+            p.setup_hours += (p.ready() - time).max(0.);
+        }
+        p.upgrades.extend(added);
+        p.phase(start, "Upgrade", c.label.clone());
+        Ok(())
+    }
+    fn advance(&self, p: &mut Path, op: &Op, seed: u64) -> Result<()> {
+        self.check()?;
+        let start = p.ledger.steps.len();
+        match op {
+            Op::Chain {
+                label,
+                target,
+                mode,
+                source,
+                loadout,
+            } => {
+                let mut actual = mode.clone();
+                if let (
+                    Goal::Item {
+                        item_id,
+                        quantity,
+                        final_bank: true,
+                    },
+                    ChainTarget::Item { item_id: id },
+                ) = (&self.req.goal, target)
+                    && id == item_id
+                {
+                    let needed =
+                        quantity.saturating_sub(p.ledger.profile.owned_pool.bank_quantity(id));
+                    if needed == 0 {
+                        return Ok(());
+                    }
+                    actual = CalcMode::TargetQuantity(needed);
+                }
+                self.chain(
+                    p,
+                    target,
+                    &actual,
+                    source.as_deref(),
+                    loadout.as_deref(),
+                    seed,
+                )?;
+                p.chain_phases(start, label.clone());
+            }
+            Op::Bulk { mean, recommended } => {
+                let mut average = p.clone();
+                self.procure(&mut average, mean, seed)?;
+                let before = p.ready();
+                self.procure(p, recommended, seed)?;
+                let mean_hours = average.ready() - before;
+                let prepared_hours = p.ready() - before;
+                p.bulk_prep = Some(BulkCost {
+                    mean_hours,
+                    prepared_hours,
+                    extra_hours: (prepared_hours - mean_hours).max(0.),
+                });
+            }
+            Op::Gate {
+                skill,
+                level,
+                required,
+                actions,
+            } => {
+                let first = p.ops.len();
+                let phase = p.phases.len();
+                let before = p.ready();
+                let goal_checkpoint = matches!(
+                    &self.req.goal,
+                    Goal::Level {
+                        skill_id,
+                        level: goal,
+                        ..
+                    } if skill_id == skill && level <= goal
+                );
+                let nested = p.optional_depth > 0;
+                let optional = !*required || (nested && !goal_checkpoint);
+                let train_key = format!("train:{skill}:{level}");
+                p.during_setup(optional, before, [train_key.clone()], |p| {
+                    for (i, action) in actions.iter().enumerate() {
+                        self.advance(p, action, seed.wrapping_add(i as u64))?;
+                    }
+                    Ok(())
+                })?;
+                p.ops.truncate(first);
+                if p.ledger.profile.skill_level(skill) < *level {
+                    return Err(invalid("Prerequisite training fell short"));
+                }
+                if optional {
+                    let excluded = &self.req.excluded_skills;
+                    if upgrades::excludes_training(self.catalog(), excluded, skill)
+                        || p.ledger.steps[start..]
+                            .iter()
+                            .any(|s| upgrades::excludes_step(self.catalog(), excluded, &s.step))
+                    {
+                        return Err(invalid("Optional training requires an excluded skill"));
+                    }
+                    p.upgrades.insert(train_key);
+                    if !nested {
+                        p.setup_hours += (p.ready() - before).max(0.);
+                    }
+                    if p.upgrade_count() > self.req.max_upgrades
+                        || p.current_setup_hours() > self.req.setup_hours + 1e-9
+                    {
+                        return Err(invalid(format!(
+                            "Training {} to {level} exceeds the optional setup limits",
+                            short(skill)
+                        )));
+                    }
+                }
+                p.phases.truncate(phase);
+                p.phase(
+                    start,
+                    if optional { "Upgrade" } else { "Prepare" },
+                    format!(
+                        "Train {} to level {level} to unlock the method",
+                        short(skill)
+                    ),
+                );
+            }
+            Op::Equip(c) => self.upgrade(p, c, seed)?,
+            Op::Claim(id) => {
+                if p.ledger.profile.has_completed_quest(id) {
+                    return Ok(());
+                }
+                let quest = self.catalog().quests.get(id).ok_or_else(|| invalid("Unknown quest"))?;
+                if !p.ledger.profile.claimable_quests.contains(id) {
+                    return Err(invalid(format!("Finish {} before claiming it", quest.display_name)));
+                }
+                let (outputs, currencies_gained) =
+                    purchases::quantities(&quest.rewards.items, &quest.rewards.currencies)?;
+                let label = format!("Claim {}", quest.display_name);
+                let step = TimedStep {
+                    activity_id: format!("quest:{id}"),
+                    label: label.clone(),
+                    outputs,
+                    currencies_gained,
+                    complete: true,
+                    actions: 1,
+                    ..Default::default()
+                };
+                if !p.ledger.apply_timed(self.catalog(), step)? {
+                    return Err(invalid(format!("Could not claim {}", quest.display_name)));
+                }
+                p.ledger.profile.complete_quest(id);
+                p.phase(start, "Prepare", label);
+            }
+            Op::Purchase(c) => purchases::buy(self, p, c, seed)?,
+            Op::Ranch { order, required } => purchases::invest(self, p, order, *required, seed)?,
+            Op::ReservePen { land, species } => {
+                let catalog = self.catalog();
+                let pen = p.ledger.profile.ranching.enclosures.get(land)
+                    .filter(|pen| pen.animals.iter().all(|a| a.count == 0))
+                    .and_then(|pen| catalog.ranching_enclosures.get(&pen.enclosure_id))
+                    .filter(|enc| enc.animals.contains(species))
+                    .ok_or_else(|| invalid("The reserved enclosure is occupied or incompatible"))?;
+                let land_name = catalog.ranching_lands.get(land)
+                    .map_or_else(||short(land), |l| l.display_name.as_str());
+                let animal = catalog.ranching_animals.get(species)
+                    .ok_or_else(|| invalid("Missing Ranching species"))?;
+                p.ranching.reserved.insert(land.clone(), species.clone());
+                p.phase(start, "Milestone", format!(
+                    "Use {} on {} for {} only", pen.display_name, land_name, animal.display_name
+                ));
+            }
+            Op::Guild { skill, rank, batch } => {
+                let before = p.ready();
+                let phase = p.phases.len();
+                let key = format!("guild:{rank}");
+                let nested = p.optional_depth > 0;
+                if p.upgrades.contains(&key) || p.upgrade_count() >= self.req.max_upgrades {
+                    return Err(invalid("Optional upgrade limit reached"));
+                }
+                p.during_setup(true, before, [key.clone()], |p| {
+                    if let Some(b) = batch {
+                        self.skill(p, b, seed)?;
+                    }
+                    self.batch_promotion(p, skill, rank, seed)
+                })?;
+                if !nested {
+                    p.setup_hours += (p.ready() - before).max(0.);
+                }
+                if !p.ledger.profile.has_mastery_guild_rank(skill, rank)
+                    || !p.upgrades.insert(key)
+                    || p.upgrade_count() > self.req.max_upgrades
+                    || p.current_setup_hours() > self.req.setup_hours + 1e-9
+                    || upgrades::excludes_training(self.catalog(), &self.req.excluded_skills, skill)
+                    || p.ledger.steps[start..]
+                        .iter()
+                        .any(|s| upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step))
+                {
+                    return Err(invalid(
+                        "Guild bonus could not be earned within the setup limits",
+                    ));
+                }
+                p.phases.truncate(phase);
+                p.phase(
+                    start,
+                    "Upgrade",
+                    format!(
+                        "Earn {} in the {} Guild",
+                        self.catalog().mastery_guild_ranks[rank].display_name,
+                        short(skill)
+                    ),
+                );
+            }
+            Op::Task(t) => self.task(p, t, seed)?,
+            Op::Skill(b) => self.skill(p, b, seed)?,
+            Op::Block { candidate, hours, target, slayer_wallet } => {
+                self.block(p, candidate, target, *hours, *slayer_wallet, seed)?;
+            }
+        }
+        p.ops.push(op.clone());
+        Ok(())
+    }
+}
+
+pub fn plan_route(
+    runner: &SimRunner,
+    req: &PlannerRequest,
+    token: &SimJobToken,
+) -> Result<PlannerReport> {
+    let ctx = Context {
+        runner,
+        req,
+        token,
+        plans: ledger::Plans::for_job(&req.goal, token),
+    };
+    ctx.check()?;
+    req.profile
+        .afk_schedule
+        .validate()
+        .map_err(|e| SimError::InvalidSchedule(e.to_string()))?;
+    if !req.setup_hours.is_finite() || req.setup_hours < 0. {
+        return Err(invalid("Use a nonnegative setup budget"));
+    }
+    let mut report = search::search(&ctx)?;
+    if !matches!(req.goal, Goal::Mastery { .. }) {
+        return Ok(report);
+    }
+
+    // A dangerous source can be a child of a key, a crop, or another
+    // intermediate. Restart from the original bank, excluding the actual
+    // source in both the task quotes and the independently funded replay.
+    // Never replace a failed trial with another roll of the same method.
+    let mut new_hazards = ctx.plans.take_hazards();
+    let fight_checks = ctx.plans.fight_checks;
+    let mut guild = ctx.plans.probes.guild;
+    let mut new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+    let mut avoided = BTreeSet::new();
+    for _ in 0..if req.deep { 6 } else { 3 } {
+        if report.fastest.is_some() {
+            break;
+        }
+        // Exclude only the checked target/loadout pair. Another owned
+        // stance, weapon or enemy can still earn exactly the same event.
+        let prior = guild.excluded.len();
+        for fight in new_fights.drain(..) {
+            if !guild.excluded.contains(&fight) {
+                guild.excluded.push(fight);
+            }
+        }
+        if prior == guild.excluded.len() && new_hazards.is_subset(&avoided) {
+            break;
+        }
+        avoided.append(&mut new_hazards);
+        let mut plans = ledger::Plans::for_job(&req.goal, token);
+        plans.probes.avoided_sources.clone_from(&avoided);
+        plans.probes.guild.clone_from(&guild);
+        plans.fight_checks.clone_from(&fight_checks);
+        let retry = Context { runner, req, token, plans };
+        retry.check()?;
+        let mut alternative = search::search(&retry)?;
+        new_hazards = retry.plans.take_hazards();
+        new_fights = retry.plans.failed_fights.into_inner().unwrap();
+        alternative.evaluated += report.evaluated;
+        for reason in alternative.rejected.drain(..) {
+            if !report.rejected.contains(&reason) {
+                report.rejected.push(reason);
+            }
+        }
+        std::mem::swap(&mut report.rejected, &mut alternative.rejected);
+        report = alternative;
+    }
+    if !guild.excluded.is_empty() {
+        report.warnings.push(format!(
+            "Replanned from your starting bank after {} combat {} failed validation. See rejected routes for details.",
+            guild.excluded.len(), if guild.excluded.len() == 1 { "setup" } else { "setups" }
+        ));
+    }
+    if !avoided.is_empty() {
+        report.warnings.push(format!(
+            "Replanned from your starting bank after excluding {} unsafe supply {}. See rejected routes for the failed checks.",
+            avoided.len(), if avoided.len() == 1 { "source" } else { "sources" }
+        ));
+    }
+    Ok(report)
+}

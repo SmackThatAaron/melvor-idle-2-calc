@@ -6,8 +6,8 @@ use mi2_data::requirements::evaluate_requirements;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
-    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
-    next_double, next_double_range, next_inclusive_i64, roll_chance, roll_weighted,
+    SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopCondition, StopReason,
+    TriggerEvent, next_double, next_double_range, next_inclusive_i64, roll_chance, roll_weighted,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
@@ -71,13 +71,15 @@ fn build_woodcutting_cache(
     let mut on_hit_items = Vec::with_capacity(recipe.random_products_per_hit.len());
     for entry in &recipe.random_products_per_hit {
         let item_ctx = ctx.clone().with_item(&entry.item_id);
-        let item_stats = rt.aggregate(&item_ctx);
-        let flat_c =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnHitItemChance");
-        let pct_c =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "PercentOnHitItemChance");
-        let flat_q =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnHitItemQuantity");
+        let [flat_c, pct_c, flat_q] = rt.components(
+            &item_ctx,
+            "MelvorBase:WoodcuttingAction",
+            [
+                "FlatOnHitItemChance",
+                "PercentOnHitItemChance",
+                "FlatOnHitItemQuantity",
+            ],
+        );
         let chance = ((entry.chance + flat_c) * (1.0 + pct_c)).clamp(0.0, 1.0);
         let quantity = (entry.quantity + flat_q.trunc() as i64).max(0) as u64;
         on_hit_items.push(WoodcuttingDropSpec {
@@ -90,13 +92,15 @@ fn build_woodcutting_cache(
     let mut on_cut_items = Vec::with_capacity(recipe.random_products_per_cut.len());
     for entry in &recipe.random_products_per_cut {
         let item_ctx = ctx.clone().with_item(&entry.item_id);
-        let item_stats = rt.aggregate(&item_ctx);
-        let flat_c =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnCutItemChance");
-        let pct_c =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "PercentOnCutItemChance");
-        let flat_q =
-            item_stats.component_value("MelvorBase:WoodcuttingAction", "FlatOnCutItemQuantity");
+        let [flat_c, pct_c, flat_q] = rt.components(
+            &item_ctx,
+            "MelvorBase:WoodcuttingAction",
+            [
+                "FlatOnCutItemChance",
+                "PercentOnCutItemChance",
+                "FlatOnCutItemQuantity",
+            ],
+        );
         let chance = ((entry.chance + flat_c) * (1.0 + pct_c)).clamp(0.0, 1.0);
         let quantity = (entry.quantity + flat_q.trunc() as i64).max(0) as u64;
         on_cut_items.push(WoodcuttingDropSpec {
@@ -115,9 +119,11 @@ fn build_woodcutting_cache(
         }
         let mut eff_ctx = ctx.clone();
         eff_ctx.effect = Some(eff.id.clone());
-        let eff_stats = rt.aggregate(&eff_ctx);
-        let app_chance =
-            eff_stats.component_value("MelvorBase:WoodcuttingAction", "ApplicationChance");
+        let [app_chance] = rt.components(
+            &eff_ctx,
+            "MelvorBase:WoodcuttingAction",
+            ["ApplicationChance"],
+        );
         if app_chance > 0.0 {
             overgrowth_chances.push((eff.id.clone(), app_chance));
         }
@@ -157,7 +163,11 @@ pub(crate) fn simulate_woodcutting(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.woodcutting_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .woodcutting_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_woodcutting_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -325,31 +335,30 @@ pub(crate) fn simulate_woodcutting(
 
 // ==================== Mining (docs/formula-spec.md §5.3) ====================
 
-struct MiningDropSpec {
-    item_id: String,
+struct MiningDropSpec<'a> {
+    item_id: &'a str,
     chance: f64,
     quantity: u64,
 }
 
-struct MiningCache {
+struct MiningCache<'a> {
     stats: AggregatedStats,
     interval_ticks: u64,
     product_qty: u64,
     min_prospecting: f64,
     rock_break_chance: f64,
     doubling_chance: f64,
-    stone_chance: f64,
-    essence_chance: f64,
     additional_qty_chance: f64,
     shatter_chance: f64,
     bar_chance: f64,
     xp_per_break: f64,
-    on_hit_items: Vec<MiningDropSpec>,
-    stone_items: Vec<String>,
-    essence_items: Vec<String>,
+    on_hit_items: Vec<MiningDropSpec<'a>>,
 }
 
-fn build_mining_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::MiningRecipe) -> MiningCache {
+fn build_mining_cache<'a>(
+    rt: &SimRuntime<'a>,
+    recipe: &'a mi2_data::MiningRecipe,
+) -> MiningCache<'a> {
     let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
     if let Some(cat) = &recipe.category {
         ctx = ctx.with_category(cat);
@@ -376,34 +385,48 @@ fn build_mining_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::MiningRecipe) -> M
     let mut on_hit_items = Vec::with_capacity(recipe.random_products_per_hit.len());
     for entry in &recipe.random_products_per_hit {
         let item_ctx = ctx.clone().with_item(&entry.item_id);
-        let item_stats = rt.aggregate(&item_ctx);
-        let flat_c = item_stats.component_value("MelvorBase:MiningAction", "FlatOnHitItemChance");
-        let pct_c = item_stats.component_value("MelvorBase:MiningAction", "PercentOnHitItemChance");
+        let [flat_c, pct_c] = rt.components(
+            &item_ctx,
+            "MelvorBase:MiningAction",
+            ["FlatOnHitItemChance", "PercentOnHitItemChance"],
+        );
         let chance = ((entry.chance + flat_c) * (1.0 + pct_c)).clamp(0.0, 1.0);
-        on_hit_items.push(MiningDropSpec {
-            item_id: entry.item_id.clone(),
-            chance,
-            quantity: entry.quantity.max(1) as u64,
-        });
-    }
-
-    let mut stone_items = rt.catalog.mining_stone_items.clone();
-    if let Some(s) = &recipe.stone_item
-        && !stone_items.contains(s)
-    {
-        stone_items.push(s.clone());
-    }
-    let mut essence_items = rt.catalog.mining_essence_items.clone();
-    if let Some(e) = &recipe.essence_item
-        && !essence_items.contains(e)
-    {
-        essence_items.push(e.clone());
+        // A nonpositive or nonfinite probability does not consume RNG.
+        if chance.is_finite() && chance > 0.0 {
+            on_hit_items.push(MiningDropSpec {
+                item_id: &entry.item_id,
+                chance,
+                quantity: entry.quantity.max(1) as u64,
+            });
+        }
     }
 
     let xp_per_break = stats.compute_xp_to_add(recipe.base_experience).final_value;
     let doubling_chance = stats.component_value("MelvorBase:MiningAction", "DoublingChance");
     let stone_chance = stats.component_value("MelvorBase:MiningAction", "StoneItemChance");
     let essence_chance = stats.component_value("MelvorBase:MiningAction", "EssenceItemChance");
+    // The roll order is recipe drops, then stones, then essences.
+    for (items, extra, chance) in [
+        (
+            &rt.catalog.mining_stone_items,
+            &recipe.stone_item,
+            stone_chance,
+        ),
+        (
+            &rt.catalog.mining_essence_items,
+            &recipe.essence_item,
+            essence_chance,
+        ),
+    ] {
+        if chance.is_finite() && chance > 0.0 {
+            let extra = extra.as_ref().filter(|id| !items.contains(id));
+            on_hit_items.extend(items.iter().chain(extra).map(|id| MiningDropSpec {
+                item_id: id,
+                chance,
+                quantity: 1,
+            }));
+        }
+    }
     let additional_qty_chance =
         stats.component_value("MelvorBase:MiningAction", "AdditionalProductQuantityChance");
     let shatter_chance = stats.component_value("MelvorBase:MiningAction", "ShatterChance");
@@ -416,15 +439,11 @@ fn build_mining_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::MiningRecipe) -> M
         min_prospecting,
         rock_break_chance,
         doubling_chance,
-        stone_chance,
-        essence_chance,
         additional_qty_chance,
         shatter_chance,
         bar_chance,
         xp_per_break,
         on_hit_items,
-        stone_items,
-        essence_items,
     }
 }
 
@@ -438,7 +457,11 @@ pub(crate) fn simulate_mining(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.mining_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .mining_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_mining_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -447,8 +470,41 @@ pub(crate) fn simulate_mining(
     let mut cache = build_mining_cache(&rt, recipe);
     rt.clear_stats_dirty();
     let mut progress = cache.min_prospecting;
+    let primary = &recipe.product.item_id;
+    // Use a scalar goal check when this item can only come from rock breaks.
+    // Check the potential sources even if their current chance is zero, since
+    // a level-up or a charge expiring can change the next hit's stats.
+    let primary_goal = match &cfg.stop_condition {
+        StopCondition::TargetItemQty { item_id, quantity }
+            if item_id == primary
+                && !recipe
+                    .random_products_per_hit
+                    .iter()
+                    .any(|drop| &drop.item_id == primary)
+                && recipe.bar_item.as_ref() != Some(primary)
+                && recipe.stone_item.as_ref() != Some(primary)
+                && recipe.essence_item.as_ref() != Some(primary)
+                && !catalog.mining_stone_items.contains(primary)
+                && !catalog.mining_essence_items.contains(primary) =>
+        {
+            Some(*quantity)
+        }
+        _ => None,
+    };
+    let mut primary_produced = 0;
+    let mut hit_event = TriggerEvent {
+        kind: "MelvorBase:MiningMineRock",
+        global_action_sub: Some(false),
+        recipe_id: Some(&recipe.id),
+        category_id: recipe.category.as_deref(),
+        subcategory_id: recipe.subcategory.as_deref(),
+        ..Default::default()
+    };
 
-    while !rt.should_stop_now() {
+    while match primary_goal {
+        Some(goal) if primary_produced < goal => rt.stop_reason.is_none(),
+        _ => !rt.should_stop_now(),
+    } {
         if rt.is_stats_dirty() {
             cache = build_mining_cache(&rt, recipe);
             rt.clear_stats_dirty();
@@ -470,29 +526,7 @@ pub(crate) fn simulate_mining(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(&drop.item_id, qty, rng);
-            }
-        }
-        for stone in &cache.stone_items {
-            if roll_chance(rng, cache.stone_chance) {
-                let qty = if roll_chance(rng, cache.doubling_chance) {
-                    rt.doubling_procs += 1;
-                    2
-                } else {
-                    1
-                };
-                rt.record_byproduct(stone, qty, rng);
-            }
-        }
-        for essence in &cache.essence_items {
-            if roll_chance(rng, cache.essence_chance) {
-                let qty = if roll_chance(rng, cache.doubling_chance) {
-                    rt.doubling_procs += 1;
-                    2
-                } else {
-                    1
-                };
-                rt.record_byproduct(essence, qty, rng);
+                rt.record_byproduct(drop.item_id, qty, rng);
             }
         }
 
@@ -530,7 +564,8 @@ pub(crate) fn simulate_mining(
                 qty *= 3;
                 xp_mult = 2.0;
             }
-            rt.record_primary_item(&recipe.product.item_id, qty, rng);
+            rt.record_primary_item(primary, qty, rng);
+            primary_produced += qty;
             rt.add_skill_xp("MelvorBase:Mining", cache.xp_per_break * xp_mult, rng);
 
             if let Some(bar_id) = &recipe.bar_item
@@ -546,19 +581,9 @@ pub(crate) fn simulate_mining(
             }
         }
 
-        rt.emit_trigger(
-            &TriggerEvent {
-                kind: "MelvorBase:MiningMineRock",
-                global_action_sub: Some(false),
-                recipe_id: Some(&recipe.id),
-                category_id: recipe.category.as_deref(),
-                subcategory_id: recipe.subcategory.as_deref(),
-                was_broken: Some(broke),
-                was_early: Some(was_early),
-                ..Default::default()
-            },
-            rng,
-        );
+        hit_event.was_broken = Some(broke);
+        hit_event.was_early = Some(was_early);
+        rt.emit_trigger(&hit_event, rng);
     }
 
     if rt.is_stats_dirty() {
@@ -617,13 +642,15 @@ fn build_fishing_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::FishingRecipe) ->
     let mut special_items = Vec::with_capacity(recipe.special_products.len());
     for sp in &recipe.special_products {
         let item_ctx = ctx.clone().with_item(&sp.item_id);
-        let item_stats = rt.aggregate(&item_ctx);
-        let flat_c =
-            item_stats.component_value("MelvorBase:FishingAction", "FlatSpecialProductChance");
-        let inc_c =
-            item_stats.component_value("MelvorBase:FishingAction", "IncreasedSpecialProductChance");
-        let flat_q =
-            item_stats.component_value("MelvorBase:FishingAction", "FlatSpecialProductQuantity");
+        let [flat_c, inc_c, flat_q] = rt.components(
+            &item_ctx,
+            "MelvorBase:FishingAction",
+            [
+                "FlatSpecialProductChance",
+                "IncreasedSpecialProductChance",
+                "FlatSpecialProductQuantity",
+            ],
+        );
         let chance = combine_group_c(sp.chance, flat_c, inc_c);
         let quantity = (sp.quantity + flat_q.trunc() as i64).max(1) as u64;
         special_items.push(FishingSpecialSpec {
@@ -641,8 +668,7 @@ fn build_fishing_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::FishingRecipe) ->
         .filter(|b| b.enabled)
         .map_or(0.0, |b| {
             let bait_ctx = ctx.clone().with_item(&b.item_id);
-            rt.aggregate(&bait_ctx)
-                .component_value("MelvorBase:FishingBait", "PreservationChance")
+            rt.components(&bait_ctx, "MelvorBase:FishingBait", ["PreservationChance"])[0]
         });
 
     let xp_per_catch = stats.compute_xp_to_add(recipe.base_experience).final_value;
@@ -699,7 +725,11 @@ pub(crate) fn simulate_fishing(
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog.fishing_recipes.get(recipe_id) else {
+    let Some(recipe) = catalog
+        .fishing_recipes
+        .get(recipe_id)
+        .filter(|r| rt.entry_unlocked(|| catalog.effective_fishing_recipe_requirements(r)))
+    else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
@@ -820,7 +850,7 @@ pub(crate) fn simulate_fishing(
             .map(|b| b.item_id.clone());
         if let Some(bait_id) = active_bait_id {
             if roll_chance(rng, cache.bait_preservation_chance) {
-                rt.preservation_procs += 1;
+                rt.record_preserved_consumable(&bait_id);
             } else {
                 rt.record_consumable(&bait_id, 1);
                 if let Some(rem) = rt.bait_stock.as_mut() {

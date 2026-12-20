@@ -1,0 +1,29 @@
+# Simulator audit checkpoint · 19 December 2026
+
+This is a historical checkpoint. [Resume results](2026-12-19-sim-verification.md) supersede the remaining checks below. The changes are in the working tree, alongside edits that were already present. No release or commit was requested. The latest primary save was used read-only. All comparisons used calculator output. There is no recorded in-game stopwatch measurement.
+
+## Verified scope
+
+- The [item inventory](2026-12-19-live-items.csv) accounts for 1,811 raw IDs, including 1,792 live items and 19 removed from this tier. The [source inventory](2026-12-19-live-sources.csv) accounts for 3,682 live pairs and identifies seven excluded zero-yield pairs. Regeneration matched both inventories and the [shop census](2026-12-19-shop-upgrades.csv) byte for byte. The independent checks caught omissions across 26 source families.
+- The [funded sweep](2026-12-19-funded-sweep.md) tested a one-unit request on the default seed, 42 and 123456789. All live pairs delivered on each seed, including 52 finite grants. The fixture supplies equipment and other inputs and previews unlocks. Empty-bank tests at levels 1, 50 and 99 completed 36, 407 and 851 goals respectively. See the [verification log](2026-12-19-sim-verification.md) for locks, missing stats and safety limits.
+- Of 500 shop definitions, 461 are live. These include 311 permanent purchases and 150 item offers. [Purchase tests](2026-12-19-shop-transitions.md) cover prerequisites, progress and training. [Pack tests](2026-12-19-shop-packs.md) cover whole purchases and shared outputs. Mastery now reserves legacy GP against the same wallet as direct costs, and newly earned currency held through preservation stays in the wallet. Synthetic cases rejected a 15-coin balance for a 15-coin pack plus a one-coin cost and accepted 16.
+- The full simulator run before the last wallet and journal edits passed 470 tests, including installed data, funded acquisitions and the local primary. The separate data, save and extraction run passed 49 after the import assertion was updated to check physical storage and lookup separately. The desktop run passed 15 checks. TypeScript checking, 139 frontend tests and the production build passed. Vite reported its existing chunk size and mixed static/dynamic import warnings.
+- The planner compares the fastest validated candidate and the option with fewer switches within 5%. The joint supply target applies to a simulated block. Search is bounded, sampled survival is uncertain, and the result does not establish a global optimum. Required setup still counts when optional upgrades are disabled. See the [planner implementation](2026-12-19-planner-implementation.md). Keep account-wide next-step search manual. The cache schema is v17. Older imported profiles require a fresh import to recover bank locks missing from earlier imports.
+
+## Performance evidence
+
+The last paired comparison before the journal edit matched all eight full planner reports, including rejected routes. It covered quick and deep Hunting level, next Hunting mastery, Fire Staff to level 60 and a combat block. Quick mastery took 7.75 seconds on the reference and 3.90 on the optimized build. Deep mastery took 96.79 and 51.04 seconds respectively. This is one timing pair, with part of the optimized run overlapping a build.
+
+In a release comparison with eight Rayon workers, both binaries received identical bytes from one primary save read. Eight Rankings reports covering 291 rows matched on both repeats. The reference took 18.09 seconds and the optimized runs took 8.98 and 9.10 seconds with the same default 48 trials and 24 simulated hours. These are compute times on this computer. Changes reuse frozen prices with gate-aware keys, borrow unchanged profiles, precompute consumable triggers and avoid unrelated work on narrow stat queries. Random outcomes are still simulated.
+
+An instrumented run checked more than 3.9 million numeric queries against full stat breakdowns, with no bit differences across the funded catalog. Repeat that check with `cargo test --offline --release -p mi2-sim --features verify-stat-selection --test catalog_funded -- --ignored --nocapture`. For paired benchmarks, the ignored `planner_live` test accepts `MI2_BENCHMARK_STDIN=rankings` or `planner`. Feed identical primary bytes to each compiled test binary on stdin and compare the benchmark records with the same toolchain. Elapsed seconds are separate from the report fingerprints.
+
+## Last checks before pausing
+
+The final focused release run passed 231 tests with five opt-in cases skipped. This includes both new wallet cases and the Hunting journal test for fractional XP, the first catch crossing several bonus thresholds, and frozen estimates. Clippy passed with warnings denied for all simulator targets with the stat verification feature enabled. `git diff --check` passed. All jobs started for this audit have finished.
+
+## Follow-up at the time of the pause
+
+1. Recheck the complete paired planner and Rankings workloads after the final Hunting journal optimization. Repeat the full installed suite and funded and empty-bank sweeps on the exact final tree. Preserve the real-save and synthetic checks separately.
+2. Review the independent AFK Timeline in `schedule.rs` and `AfkTimelineTab.tsx`. Its legacy checklist uses separate P90 quantities and assumes automatic supply for shop ingredients. Inspect the conditional reroll of depleted trials, preserved startup costs and joint demand before treating it as a validated 95% order. Route Planner already calibrates joint orders and checks finite stock with independent trials. Keep lethal-hit risk separate.
+3. If gameplay observations become available, compare the same start state, progress, setup and schedule against a timed hunt or fight. Record elapsed time, supply use, waits and changes in journal level. Keep save contents and personal identifiers out of reports.

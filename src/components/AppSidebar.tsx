@@ -9,9 +9,10 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { formatAfkScheduleSummary, formatNumber } from "../lib/format";
+import { skillGroups } from "../lib/skillGroups";
 import { getGameUiIcon, type GameUiIconKey } from "../lib/gameIcons";
 import {
   SIDEBAR_WIDTH_DEFAULT,
@@ -62,10 +63,11 @@ const WORKSPACE_NAV: Array<{
 }> = [
   {
     id: "calculator",
-    label: "Skill Calculators",
-    accessibleName: "Calculator",
-    iconKey: "crafting",
+    label: "XP Calculator",
+    accessibleName: "XP Calculator",
+    iconKey: "xp",
   },
+  { id: "planner", label: "Route Planner", accessibleName: "Route Planner", iconKey: "guide" },
   {
     id: "rankings",
     label: "Money Guide",
@@ -77,6 +79,12 @@ const WORKSPACE_NAV: Array<{
     label: "Quests",
     accessibleName: "Quests & Progression Guide",
     iconKey: "quests",
+  },
+  {
+    id: "seeds",
+    label: "Seed Finder",
+    accessibleName: "Seed Finder",
+    iconKey: "farming",
   },
   {
     id: "combat",
@@ -119,10 +127,16 @@ export function AppSidebar({
 }: AppSidebarProps) {
   const tabButtonRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
   const [resizingSidebar, setResizingSidebar] = useState(false);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    activeDragCleanupRef.current?.();
+  }, []);
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onChangeSidebarWidth || e.button !== 0) return;
     e.preventDefault();
+    activeDragCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = sidebarWidth;
     setResizingSidebar(true);
@@ -132,25 +146,22 @@ export function AppSidebar({
     const onMove = (ev: PointerEvent) => {
       onChangeSidebarWidth(clampSidebarWidth(startWidth + (ev.clientX - startX)));
     };
-    const onUp = () => {
+    const cleanup = () => {
+      activeDragCleanupRef.current = null;
       setResizingSidebar(false);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
     };
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
-  const { nonCombatSkills, combatSkills } = useMemo(() => {
-    const all = catalog?.skills ?? [];
-    const nonCombat = all.filter((s) => !s.is_combat);
-    const combat = all.filter((s) => s.is_combat);
-    return { nonCombatSkills: nonCombat, combatSkills: combat };
-  }, [catalog]);
+  const groups = skillGroups(catalog?.skills ?? []);
 
   const isSavedInList = profiles.some((p) => p.id === activeProfile.id);
   const schemaWarningCount =
@@ -272,53 +283,18 @@ export function AppSidebar({
           )}
         </div>
 
-        {nonCombatSkills.length === 0 && combatSkills.length === 0 ? (
+        {groups.length === 0 ? (
           <div className="px-2 py-3 text-[11px] text-[var(--mi2-text-dim)]">
             Sync Steam data to load all skills &amp; live icons.
           </div>
         ) : (
-          <div className="space-y-0.5">
-            {nonCombatSkills.map((skill) => {
-              const level = activeProfile.skills[skill.id]?.level ?? 1;
-              const isSelected = activeTab === "calculator" && activeSkillId === skill.id;
-              return (
-                <button
-                  key={skill.id}
-                  type="button"
-                  onClick={() => onSelectSkill(skill.id)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition ${
-                    isSelected
-                      ? "bg-[var(--mi2-surface-elevated)] text-[var(--mi2-text)] ring-1 ring-[var(--mi2-gold-border)]"
-                      : "text-[var(--mi2-text-muted)] hover:bg-[var(--mi2-surface-hover)]/75 hover:text-[var(--mi2-text)]"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <GameIcon
-                      iconUrl={skill.icon_url}
-                      label={skill.display_name}
-                      size={18}
-                      decorative
-                      className="mi2-sprite"
-                    />
-                    <span className="truncate font-medium">{skill.display_name}</span>
-                  </span>
-                  <span
-                    className={`mi2-mono shrink-0 text-[11px] ${
-                      isSelected ? "font-semibold text-[var(--mi2-gold)]" : "text-[var(--mi2-text-dim)]"
-                    }`}
-                  >
-                    {level}
-                  </span>
-                </button>
-              );
-            })}
-
-            {combatSkills.length > 0 && (
-              <>
-                <div className="mt-2.5 mb-1 px-2 text-[10px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
-                  Combat &amp; Slayer
-                </div>
-                {combatSkills.map((skill) => {
+          <div className="space-y-2.5">
+            {groups.map(({ label, skills }) => (
+              <section key={label} className="space-y-0.5">
+                <h3 className="mb-1 px-2 text-[10px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
+                  {label}
+                </h3>
+                {skills.map((skill) => {
                   const level = activeProfile.skills[skill.id]?.level ?? 1;
                   const isSelected = activeTab === "calculator" && activeSkillId === skill.id;
                   return (
@@ -354,8 +330,8 @@ export function AppSidebar({
                     </button>
                   );
                 })}
-              </>
-            )}
+              </section>
+            ))}
           </div>
         )}
       </div>

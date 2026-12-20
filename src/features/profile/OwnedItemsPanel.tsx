@@ -1,9 +1,12 @@
 import { Search } from "lucide-react";
 import { type InputHTMLAttributes, useMemo, useState } from "react";
 
+import { ItemStats } from "../../components/ItemStats";
+import { foodStats, gearStats } from "../../lib/itemStats";
 import { GameIcon } from "../../components/GameIcon";
 import { formatGp, shortEntityId } from "../../lib/format";
 import {
+  currencyBalance,
   getEffectiveConsumableQty,
   isItemOwnedInPool,
   type CatalogIndexDto,
@@ -190,7 +193,9 @@ export function OwnedItemsPanel({
         q &&
         !item.display_name.toLowerCase().includes(q) &&
         !item.id.toLowerCase().includes(q) &&
-        !(item.description ?? "").toLowerCase().includes(q)
+        !(item.description ?? "").toLowerCase().includes(q) &&
+        !foodStats(item).toLowerCase().includes(q) &&
+        !gearStats(item).some((line) => line.toLowerCase().includes(q))
       ) {
         return false;
       }
@@ -301,14 +306,7 @@ export function OwnedItemsPanel({
           </h2>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
             {catalog.currencies.map((cur) => {
-              const isGpCurrency =
-                cur.id === "MelvorBase:GoldPieces" || cur.id === "MelvorBase:GP";
-              const val = isGpCurrency
-                ? (profile.owned_pool.currencies[cur.id] ||
-                  profile.owned_pool.currencies["MelvorBase:GoldPieces"] ||
-                  profile.owned_pool.currencies["MelvorBase:GP"] ||
-                  0)
-                : (profile.owned_pool.currencies[cur.id] ?? 0);
+              const val = currencyBalance(profile.owned_pool, cur.id) ?? 0;
               return (
                 <div
                   key={cur.id}
@@ -363,7 +361,7 @@ export function OwnedItemsPanel({
                 setQuery(e.target.value);
                 setVisibleLimit(PAGE_SIZE);
               }}
-              placeholder="Search items, potions, gear…"
+              placeholder="Search items or stats…"
               className="w-60 rounded-md border border-slate-700 bg-slate-950 py-1.5 pr-3 pl-8 text-xs text-slate-100 placeholder:text-slate-500"
             />
           </div>
@@ -497,12 +495,18 @@ export function OwnedItemsPanel({
                         size={24}
                         decorative
                       />
-                      <div className="min-w-0">
+                      <div className="min-w-0 max-w-md">
                         <div className="font-medium text-slate-100">{item.display_name}</div>
                         {item.description && (
-                          <div className="max-w-md truncate text-[11px] text-slate-400">
+                          <div title={item.description} className="max-w-md truncate text-[11px] text-slate-400">
                             {item.description}
                           </div>
+                        )}
+                        <ItemStats item={item} />
+                        {!!item.food_modifiers?.length && (
+                          <p className="text-[11px] text-slate-400">
+                            Bonuses apply in the listed skill while selected and in stock.
+                          </p>
                         )}
                       </div>
                     </div>

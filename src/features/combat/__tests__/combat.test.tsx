@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -659,7 +659,7 @@ function buildSlayerReport(loadout = createEmptySkillLoadout()): CombatLabReport
 }
 
 describe("AutoEatGauge", () => {
-  it("renders green SAFE state when Enemy Max Hit is below Auto-Eat Threshold and 0% death, formatting Rust [0,1] Auto-Eat fractions as exact percentages", () => {
+  it("reports observed survival and formats Auto-Eat fractions as percentages", () => {
     render(
       <AutoEatGauge
         enemyMaxHit={110}
@@ -682,7 +682,7 @@ describe("AutoEatGauge", () => {
     );
 
     const badge = screen.getByTestId("autoeat-status-badge");
-    expect(badge).toHaveTextContent(/SAFE/i);
+    expect(badge).toHaveTextContent(/NO DEATHS OBSERVED/i);
     expect(badge).toHaveAttribute("data-safety", "safe");
     expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "110");
     expect(screen.getByText(/42\.5/)).toBeInTheDocument();
@@ -694,15 +694,15 @@ describe("AutoEatGauge", () => {
     expect(configSummary).toHaveTextContent("Efficiency 100%");
   });
 
-  it("treats autoEatSafeMaxHit=0 authoritatively when no food is equipped even if autoEatThresholdHp > 0", () => {
-    render(
+  it("distinguishes no Auto-Eat from a lethal hit at full health", () => {
+    const gauge = (
       <AutoEatGauge
         enemyMaxHit={110}
         autoEatThresholdHp={240}
         autoEatSafeMaxHit={0}
         playerMaxHp={600}
         playerMaxWard={0}
-        lethalOneShotWarning={true}
+        lethalOneShotWarning={false}
         foodExhaustionDeathRate={0}
         deathProbability={0.5}
         survivalProbability={0.5}
@@ -712,20 +712,22 @@ describe("AutoEatGauge", () => {
         autoEatThresholdFraction={0.4}
         autoEatLimitFraction={0.8}
         autoEatEfficiencyFraction={1.0}
-      />,
+      />
     );
+    const { rerender } = render(gauge);
 
     const badge = screen.getByTestId("autoeat-status-badge");
+    expect(badge).toHaveAttribute("data-safety", "warning");
+    expect(badge).toHaveTextContent(/DEATHS OBSERVED/i);
+    expect(screen.getByTestId("autoeat-safe-max-hit")).toHaveTextContent("Inactive");
+    expect(screen.queryByTestId("autoeat-margin-badge")).toBeNull();
+
+    rerender(<AutoEatGauge {...gauge.props} enemyMaxHit={600} />);
     expect(badge).toHaveAttribute("data-safety", "lethal");
-    expect(badge).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
-    expect(badge).toHaveTextContent(/No Food \/ No Auto-Eat/i);
-    expect(screen.getByTestId("autoeat-safe-max-hit")).toHaveTextContent("0 HP");
-    const margin = screen.getByTestId("autoeat-margin-badge");
-    expect(margin).toHaveTextContent(/110 HP over safe limit/i);
-    expect(margin).not.toHaveTextContent(/\+130 HP margin/i);
+    expect(badge).toHaveTextContent(/LETHAL HIT AT FULL HP/i);
   });
 
-  it("renders red LETHAL ONE-SHOT RISK warning when Enemy Max Hit > Auto-Eat Safe Max Hit", () => {
+  it("warns when the enemy can hit through the Auto-Eat margin", () => {
     render(
       <AutoEatGauge
         enemyMaxHit={291}
@@ -745,32 +747,96 @@ describe("AutoEatGauge", () => {
     );
 
     const badge = screen.getByTestId("autoeat-status-badge");
-    expect(badge).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+    expect(badge).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
     expect(badge).toHaveAttribute("data-safety", "lethal");
     expect(screen.getByText(/Wave 2 · Skeleton King/i)).toBeInTheDocument();
   });
 
-  it("renders amber FOOD EXHAUSTION RISK when non-lethal but food exhaustion deaths occur", () => {
+  it("separates the reserve from depleted-window pace and prices only the shortfall", async () => {
+    const onPlanFood = vi.fn();
     render(
       <AutoEatGauge
-        enemyMaxHit={120}
-        autoEatThresholdHp={240}
-        autoEatSafeMaxHit={290}
-        playerMaxHp={600}
+        enemyMaxHit={117}
+        autoEatThresholdHp={138}
+        autoEatSafeMaxHit={138}
+        playerMaxHp={550}
         playerMaxWard={0}
         lethalOneShotWarning={false}
-        foodExhaustionDeathRate={0.15}
-        deathProbability={0.15}
-        survivalProbability={0.85}
+        foodExhaustionDeathRate={1}
+        deathProbability={1}
+        survivalProbability={0}
         autoEatTriggersPerHr={60}
-        foodPerHr={120}
+        foodPerHr={440}
         foodGpCostPerHr={9600}
+        foodName="Strawberry Cakes"
+        onPlanFood={onPlanFood}
+        trialsCompleted={250}
+        window={{
+          duration_hours: 1,
+          average_kills: 17,
+          average_clears: 0,
+          average_food_consumed: 155,
+          average_death_hours: 0.35,
+          hit_death_trials: 0,
+          stalled_trials: 0,
+          food_starting_quantity: 155,
+          food_depleted_trials: 250,
+          food_stock_p95: 460,
+          food_full_window_mean: 445.6,
+          food_budget_trials: 250,
+        }}
       />,
     );
 
     const badge = screen.getByTestId("autoeat-status-badge");
     expect(badge).toHaveTextContent(/FOOD EXHAUSTION RISK/i);
     expect(badge).toHaveAttribute("data-safety", "warning");
+    expect(screen.getByText(/250 of 250 trials died · avg\. 21m to death/i)).toBeInTheDocument();
+    expect(screen.getByText(/completed blocks used 445.6 on average/i)).toBeInTheDocument();
+    expect(screen.getByText(/food left in 95% of blocks \(250 simulations\)/i)).toHaveTextContent(
+      /460 Strawberry Cakes \(\+305 needed\).*14 above the rounded average/i,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Calculate prep for 305 more" }));
+    expect(onPlanFood).toHaveBeenCalledWith(305);
+    expect(screen.getByTestId("autoeat-margin-badge")).toHaveTextContent("+21 HP margin");
+  });
+
+  it("shows replenished food advice alongside a full-HP lethal hit at zero stock", () => {
+    render(
+      <AutoEatGauge
+        enemyMaxHit={550}
+        autoEatThresholdHp={138}
+        autoEatSafeMaxHit={138}
+        playerMaxHp={550}
+        lethalOneShotWarning={true}
+        foodExhaustionDeathRate={1}
+        deathProbability={1}
+        survivalProbability={0}
+        autoEatTriggersPerHr={0}
+        foodPerHr={0}
+        foodGpCostPerHr={0}
+        foodName="Strawberry Cakes"
+        window={{
+          duration_hours: 1,
+          average_kills: 0,
+          average_clears: 0,
+          average_food_consumed: 0,
+          average_death_hours: 0.01,
+          hit_death_trials: 250,
+          stalled_trials: 0,
+          food_starting_quantity: 0,
+          food_depleted_trials: 250,
+          food_stock_p95: 460,
+          food_budget_trials: 250,
+        }}
+      />,
+    );
+
+    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent("LETHAL HIT AT FULL HP");
+    expect(screen.getByText(/estimated hit can deplete your full 550 HP/i)).toBeInTheDocument();
+    expect(screen.getByText(/restock as needed and recheck safety/i)).toHaveTextContent(
+      /460 Strawberry Cakes \(\+460 needed\)/i,
+    );
   });
 
   it("treats enemyMaxHit === autoEatSafeMaxHit as SAFE with +0 HP margin (matching Rust > semantics)", () => {
@@ -792,7 +858,7 @@ describe("AutoEatGauge", () => {
     );
 
     const badge = screen.getByTestId("autoeat-status-badge");
-    expect(badge).toHaveTextContent(/SAFE/i);
+    expect(badge).toHaveTextContent(/NO DEATHS OBSERVED/i);
     expect(badge).toHaveAttribute("data-safety", "safe");
     expect(screen.getByTestId("autoeat-margin-badge")).toHaveTextContent("+0 HP margin");
   });
@@ -816,15 +882,13 @@ describe("AutoEatGauge", () => {
       />,
     );
 
-    const marginZero = screen.getByTestId("autoeat-margin-badge");
-    expect(marginZero).toHaveTextContent("+0 HP margin");
-    expect(marginZero.className).toMatch(/emerald/);
+    expect(screen.queryByTestId("autoeat-margin-badge")).toBeNull();
     expect(screen.getByText(/No food equipped/i)).toBeInTheDocument();
     expect(screen.queryByText(/Food stock sufficient/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("autoeat-config-summary")).toHaveTextContent("Limit 80%");
     expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "0");
 
-    // Lethal flag true even though static safeMaxHit > enemyMaxHit -> rose "Lethal risk (+90 HP static margin)"
+    // An observed damage warning can coexist with a positive initial margin.
     rerender(
       <AutoEatGauge
         enemyMaxHit={150}
@@ -844,8 +908,8 @@ describe("AutoEatGauge", () => {
     );
 
     const marginLethal = screen.getByTestId("autoeat-margin-badge");
-    expect(marginLethal).toHaveTextContent("Lethal risk (+90 HP static margin)");
-    expect(marginLethal.className).toMatch(/rose/);
+    expect(marginLethal).toHaveTextContent("+90 HP margin");
+    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
   });
 });
 
@@ -866,10 +930,46 @@ describe("CombatLabView", () => {
     });
   });
 
+  it("defaults to the next AFK block and sends the user's manual window override", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    profile.id = "combat-window-test";
+    profile.afk_schedule = { Repeating: [2, 8, 14] };
+    profile.offline_cap_hours = 1.5;
+    const windows: number[] = [];
+    mockInvoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command !== "run_combat_lab") return undefined;
+      const request = args?.req as CombatLabRequest;
+      windows.push(request.duration_hours!);
+      return buildEnemyReport(request.target);
+    });
+
+    render(
+      <CombatLabView
+        catalog={catalog}
+        profile={profile}
+        syncStatus={null}
+        previewLocked={false}
+        trialDepth={2000}
+        selectedTarget={{ Enemy: "MelvorBase:Goblin" }}
+        onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn(async () => {})}
+        onOpenCalculator={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(windows).toEqual([1.5]));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Window" }), "4");
+    await waitFor(() => expect(windows).toEqual([1.5, 4]));
+  });
+
   it("displays full enemy combat diagnostics, Dungeon wave table, Slayer Master task pool table, Auto-Equip Safe Combat, and Stat Inspector", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
     const profile = buildMockProfile(catalog);
+    profile.owned_pool.owned_items = ["MelvorBase:DragonPlatebody"];
     const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"]!;
     const onSelectTarget = vi.fn();
     const onChangeProfile = vi.fn();
@@ -959,7 +1059,7 @@ describe("CombatLabView", () => {
 
     // Wait for Enemy Combat Lab report
     await waitFor(() => {
-      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/SAFE/i);
+      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/NO DEATHS OBSERVED/i);
     });
 
     // Exact Rust [0,1] fraction formatting: Auto-Eat 40%/80%/100% + Crit 12.0% + Lifesteal 4.0%
@@ -985,8 +1085,7 @@ describe("CombatLabView", () => {
     expect(within(drawer).getByText(/Auto-Eat Tier III/i)).toBeInTheDocument();
     await user.click(within(drawer).getByRole("button", { name: /Close stat inspector drawer/i }));
 
-    // Open in Supply-Chain Calculator button
-    await user.click(screen.getByRole("button", { name: /Open in Supply-Chain Calculator/i }));
+    await user.click(screen.getByRole("button", { name: /Open in XP Calculator/i }));
     expect(onOpenCalculator).toHaveBeenCalledWith({ Combat: initialTarget });
 
     // Switch to Dungeon target -> Dungeon wave-by-wave table & red lethal AutoEatGauge from Wave 2!
@@ -1008,7 +1107,7 @@ describe("CombatLabView", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
     });
     const waveTable = screen.getByTestId("dungeon-waves-table");
     expect(within(waveTable).getByText("Goblin")).toBeInTheDocument();
@@ -1022,8 +1121,30 @@ describe("CombatLabView", () => {
       expect(autoEquipRequests).toHaveLength(1);
       expect(autoEquipRequests[0].goal).toBe("BestCombatSafeAutoEat");
       expect(autoEquipRequests[0].include_consumables).toBe(true);
-      expect(screen.getByText(/Safe Combat Auto-Equip applied/i)).toBeInTheDocument();
+      expect(screen.getByText(/Auto-Equip loadout preview/i)).toBeInTheDocument();
     });
+
+    const sameDungeon = (player: PlayerProfile, data = catalog) => (
+      <StrictMode>
+        <CombatLabView catalog={data} profile={player} syncStatus={null} previewLocked={false}
+          trialDepth={2000} selectedTarget={{ Dungeon: "MelvorBase:CryptDungeon" }}
+          onSelectTarget={onSelectTarget} onChangeProfile={onChangeProfile}
+          onSaveProfile={onSaveProfile} onOpenCalculator={onOpenCalculator} />
+      </StrictMode>
+    );
+    for (const next of [
+      sameDungeon({ ...profile, owned_pool: { ...profile.owned_pool, owned_items: [] } }),
+      sameDungeon({ ...profile, id: "other" }),
+      sameDungeon(profile, { ...catalog, namespace: "changed" }),
+    ]) {
+      rerender(sameDungeon(profile));
+      expect(screen.getByText("Save Loadout to Profile")).toBeInTheDocument();
+      const before = combatRequests.length;
+      rerender(next);
+      expect(screen.queryByText("Save Loadout to Profile")).toBeNull();
+      await waitFor(() => expect(combatRequests.length).toBeGreaterThan(before));
+      expect(combatRequests.slice(before).every(req => req.loadout_override === null)).toBe(true);
+    }
 
     // Switch to Slayer Master target -> Slayer weighted task pool table with Extended / Skipped badges!
     rerender(
@@ -1052,6 +1173,37 @@ describe("CombatLabView", () => {
     expect(within(slayerTable).getByText(/Extended/i)).toBeInTheDocument();
     expect(within(slayerTable).getByText(/Skipped/i)).toBeInTheDocument();
     expect(screen.getByText(/3,450/)).toBeInTheDocument();
+  });
+
+  it("hides mounted reports after shop edits and ignores late responses across profiles", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = { Enemy: "MelvorBase:Goblin" };
+    const report = buildEnemyReport(target, profile.skill_loadouts["MelvorBase:Combat"]!);
+    const pending: Array<(value: CombatLabReport) => void> = [];
+    mockInvoke.mockImplementation((cmd: string) => cmd === "run_combat_lab"
+      ? new Promise<CombatLabReport>((resolve) => pending.push(resolve))
+      : Promise.resolve(null));
+    const view = (player: PlayerProfile) => (
+      <CombatLabView catalog={catalog} profile={player} selectedTarget={target}
+        syncStatus={null} previewLocked={false} trialDepth={2000} onSelectTarget={vi.fn()}
+        onChangeProfile={vi.fn()} onSaveProfile={vi.fn()} onOpenCalculator={vi.fn()} />
+    );
+    const { rerender } = render(view(profile));
+    await act(async () => pending[0](report));
+    expect(screen.getByTestId("autoeat-status-badge")).toBeInTheDocument();
+    const edited = { ...profile, shop_purchases: { Upgrade: 1 } };
+    rerender(view(edited));
+    expect(screen.queryByTestId("autoeat-status-badge")).toBeNull();
+    rerender(view({ ...edited, id: "other" }));
+    await act(async () => pending[1](report));
+    expect(screen.queryByTestId("autoeat-status-badge")).toBeNull();
+    await act(async () => pending[2](report));
+    expect(screen.getByTestId("autoeat-status-badge")).toBeInTheDocument();
+    rerender(view(edited));
+    expect(screen.queryByTestId("autoeat-status-badge")).toBeNull();
+    await act(async () => pending[3](report));
+    expect(screen.getByTestId("autoeat-status-badge")).toBeInTheDocument();
   });
 
   it("discards stale out-of-order run_combat_lab responses when target changes rapidly", async () => {
@@ -1119,13 +1271,13 @@ describe("CombatLabView", () => {
     // Second (current) request resolves first -> lethal dungeon rendered
     resolveSecond(buildDungeonReport(combatLoadout));
     await waitFor(() => {
-      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
     });
 
     // Stale first (Goblin SAFE) request resolves late -> MUST be discarded!
     resolveFirst(buildEnemyReport(firstTarget, combatLoadout));
     await new Promise((r) => setTimeout(r, 30));
-    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
     expect(screen.getByTestId("dungeon-waves-table")).toBeInTheDocument();
   });
 
@@ -1280,7 +1432,8 @@ describe("CombatLabView", () => {
     render(<App />);
 
     // Open Calculator, pick Goblin, then click Combat Lab button on the Goblin row
-    await user.click(await screen.findByRole("tab", { name: /Calculator/i }));
+    await user.click(await screen.findByRole("tab", { name: /XP Calculator/i }));
+    await user.click(await screen.findByRole("button", { name: /Plan an item/ }));
     const searchInput = await screen.findByRole("combobox", { name: /Search target/i });
     await user.click(searchInput);
     await user.type(searchInput, "Goblin");
@@ -1298,7 +1451,7 @@ describe("CombatLabView", () => {
       expect(combatLabTargets[0]).toEqual({
         EnemyInArea: { enemy_id: "MelvorBase:Goblin", area_id: "MelvorBase:GoblinVillage" },
       });
-      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/SAFE/i);
+      expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/NO DEATHS OBSERVED/i);
     });
   });
 
@@ -1395,10 +1548,10 @@ describe("CombatLabView", () => {
     await waitFor(() => {
       expect(screen.getByText(/Worst Wave: Wave 1 · Goblin/i)).toBeInTheDocument();
     });
-    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/LETHAL ONE-SHOT RISK/i);
+    expect(screen.getByTestId("autoeat-status-badge")).toHaveTextContent(/HIT CAN BYPASS AUTO-EAT/i);
     const waveTable = screen.getByTestId("dungeon-waves-table");
     const boundaryRow = within(waveTable).getByText("Boundary Guard").closest("tr")!;
-    expect(within(boundaryRow).getByText(/SAFE \(\+0\)/i)).toBeInTheDocument();
+    expect(within(boundaryRow).getByText(/\+0 HP margin/i)).toBeInTheDocument();
   });
 
   it("caps high Darkness display at -100% w/o Light and renders post-Light Darkness Penalty, Protect Item, and Slayer effective costs", async () => {
@@ -1632,7 +1785,7 @@ describe("CombatLabView", () => {
     await user.click(screen.getByRole("button", { name: /Auto-Equip Safe Combat/i }));
     const warnBanner = await screen.findByTestId("auto-equip-warnings-banner");
     expect(within(warnBanner).getByText(/No owned shield meets Auto-Eat DR threshold/i)).toBeInTheDocument();
-    expect(within(warnBanner).getByText(/still carries lethal one-shot risk/i)).toBeInTheDocument();
+    expect(within(warnBanner).getByText(/A hit can bypass Auto-Eat with this loadout/i)).toBeInTheDocument();
 
     // "simulation cancelled" error is silently ignored (no red error alert)
     mode = "cancel_err";

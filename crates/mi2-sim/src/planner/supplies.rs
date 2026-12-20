@@ -1,0 +1,1445 @@
+//! Batch production, procurement and out-of-sample checks. Keep demand vectors
+//! intact so two stacks are never classified independently as "95% enough".
+pub(super) mod timeline;
+
+use super::*;
+use crate::skills::{SkillSimConfig, SkillTrialOutcome, SkillTrials, StopCondition, StopReason};
+use crate::stock::{add, covers, proposal, skill_consumables, skill_costs};
+use mi2_data::profile::DepletionMode;
+use rand_core::SeedableRng;
+use rand_xoshiro::Xoshiro256PlusPlus;
+const PRAYER: &str = "MelvorBase:PrayerPoints";
+
+impl combat::CombatSupplyVector {
+    pub(super) fn order(&self) -> Stock {
+        let mut order = self.items.clone();
+        if self.prayer_points > 0 {
+            order.insert(PRAYER.into(), self.prayer_points);
+        }
+        order
+    }
+}
+
+pub(super) fn from_skill(
+    out: SkillTrialOutcome,
+    label: &str,
+    setup_key: String,
+) -> Result<TimedStep> {
+    if out.stop_reason == StopReason::Cancelled {
+        return Err(SimError::Cancelled);
+    }
+    if out.deaths > 0
+        || matches!(
+            out.stop_reason,
+            StopReason::InvalidTarget
+                | StopReason::PlayerDied
+                | StopReason::MaxDurationSafetyCap
+                | StopReason::MissingRequiredInput
+                | StopReason::IngredientsDepleted
+                | StopReason::RequiredConsumableDepleted
+        )
+    {
+        return Err(invalid(format!(
+            "{label} stopped early ({:?})",
+            out.stop_reason
+        )));
+    }
+    let mut inputs = out.ingredients_consumed;
+    add(&mut inputs, &out.consumables_consumed);
+    let mut outputs = out.items_produced;
+    add(&mut outputs, &out.byproducts_produced);
+    Ok(TimedStep {
+        skill_id: out.skill_id,
+        activity_id: out.target_id,
+        label: label.into(),
+        setup_key,
+        active_hours: out.elapsed_hours,
+        actions: out.actions_completed,
+        sub_actions: out.sub_actions_performed,
+        inputs,
+        outputs,
+        currencies_spent: out.currency_spent,
+        currencies_gained: out.currency_gained,
+        xp_by_skill: out.xp_gained,
+        complete: true,
+        ..Default::default()
+    })
+}
+#[derive(Clone)]
+pub(super) struct Batch {
+    pub target: SkillActionTarget,
+    pub setup: SkillLoadout,
+    pub stop: StopCondition,
+    pub label: String,
+    pub buffer: Option<Buffer>,
+    /// Absolute item goals may be specific to the producing action.
+    /// Unscoped item goals use the general bank discovery counter.
+    pub item_statistic: Option<String>,
+    pub guard_hours: Option<f64>,
+}
+fn optional_slots(
+    setup: &SkillLoadout,
+) -> impl Iterator<Item = &mi2_data::profile::ConsumableSlotConfig> {
+    [
+        setup.bait.as_ref(),
+        setup.potion.as_ref(),
+        setup.food.as_ref(),
+        setup.ammo.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(setup.extra_consumables.values())
+}
+fn demand(out: &SkillTrialOutcome, setup: &SkillLoadout) -> Stock {
+    let mut need = skill_costs(out);
+    add(&mut need, &skill_consumables(out, setup));
+    // Equipped food provides its passive stats before the first Auto-Eat.
+    // Preserve one serving even on a pilot that never needed to heal.
+    if matches!(out.skill_id.as_str(), "MelvorBase:Agility" | "MelvorBase:Thieving")
+        && let Some(food) = setup.food.as_ref().filter(|f| f.enabled)
+    {
+        let n = need.entry(food.item_id.clone()).or_default();
+        *n = (*n).max(1);
+    }
+    // A trap is charged or recorded as preserved on every attempted placement.
+    // An unused trap (e.g. Trapless) needs no reserve.
+    for slot in optional_slots(setup) {
+        if slot.enabled && slot.depletion_mode != DepletionMode::Deplete {
+            let min = need.entry(slot.item_id.clone()).or_default();
+            *min = (*min).max(1);
+        }
+    }
+    need
+}
+fn is_currency(catalog: &GameCatalog, p: &PlayerProfile, id: &str) -> bool {
+    catalog.currencies.contains_key(id)
+        || crate::chain::is_gp_currency(id)
+        || id == PRAYER
+        || p.owned_pool.currencies.contains_key(id)
+}
+fn set_stock(profile: &mut PlayerProfile, catalog: &GameCatalog, stock: &Stock) {
+    for (id, &n) in stock {
+        if is_currency(catalog, profile, id) {
+            let key = ledger::currency_balance_key(profile, id);
+            profile.owned_pool.set_currency(key, n as i64);
+        } else {
+            profile.owned_pool.set_bank_quantity(id, n);
+            profile.owned_pool.set_consumable_quantity(id, n);
+        }
+    }
+}
+pub(super) fn carry_progress(p: &mut PlayerProfile, out: &SkillTrialOutcome) {
+    use crate::skills::{agility_technique_xp_for_level, hunting_journal_xp_for_level};
+    crate::skills::hunting::credit_species(p, &out.hunting_traps_by_species);
+    for (id, gain) in &out.hunting_journal_xp_gained {
+        let entry = p.hunting_journal.entry(id.clone()).or_default();
+        entry.journal_xp = entry
+            .journal_xp
+            .max(hunting_journal_xp_for_level(entry.journal_level))
+            + gain;
+        if let Some(lvl) = out.final_hunting_journal_levels.get(id) {
+            entry.journal_level = *lvl;
+        }
+    }
+    for (id, gain) in &out.agility_technique_xp_gained {
+        let entry = p.agility_techniques.entry(id.clone()).or_default();
+        entry.xp = entry.xp.max(agility_technique_xp_for_level(entry.level)) + gain;
+        if let Some(lvl) = out.final_agility_technique_levels.get(id) {
+            entry.level = *lvl;
+        }
+    }
+    for (id, n) in &out.final_astrology_knowledge {
+        p.astrology_constellations
+            .entry(id.clone())
+            .or_default()
+            .knowledge = *n;
+    }
+    for (id, &count) in &out.astrology_events_triggered {
+        *p.astrology_event_statistics
+            .entry("MelvorBase:AstrologyTimesEventObserved".into())
+            .or_default().entry(id.clone()).or_default() += count as f64;
+    }
+    p.active_astrology_bonus_event = out.final_active_astrology_bonus_event.clone();
+    if let Some(event) = &out.final_active_rare_bonus_event {
+        p.active_rare_bonus_events
+            .insert(out.skill_id.clone(), event.clone());
+    } else {
+        p.active_rare_bonus_events.remove(&out.skill_id);
+    }
+}
+impl Batch {
+    // Store absolute counters on the route. Recompute the remaining work for
+    // each replay, since other tasks, training or prep may advance this goal.
+    fn residual(&self, catalog: &GameCatalog, profile: &PlayerProfile) -> StopCondition {
+        if let StopCondition::TargetItemQty { item_id, quantity } = &self.stop {
+            let stat = self.item_statistic.as_deref().unwrap_or("MelvorBase:BankItemFound");
+            let found = profile.item_statistic(stat, item_id);
+            return StopCondition::TargetItemQty {
+                item_id: item_id.clone(),
+                quantity: quantity.saturating_sub(found.floor() as u64),
+            };
+        }
+        let StopCondition::MasteryTasks(goals) = &self.stop else {
+            return self.stop.clone();
+        };
+        let saved = profile
+            .mastery_guild_task_progress
+            .get(self.target.skill_id());
+        StopCondition::MasteryTasks(
+            goals
+                .iter()
+                .map(|(id, &target)| {
+                    let mut progress = 0.0_f64;
+                    let mut cur = Some(id);
+                    let mut visited = BTreeSet::new();
+                    while let Some(key) = cur {
+                        if !visited.insert(key) {
+                            break;
+                        }
+                        let task = catalog.mastery_guild_tasks.get(key);
+                        if let Some(entry) = saved.and_then(|m| m.get(key)) {
+                            progress = progress.max(entry.progress);
+                            if entry.completed {
+                                let cap = task
+                                    .and_then(|t| t.goal.as_ref())
+                                    .and_then(|g| g["Data"]["MaxProgress"].as_f64())
+                                    .unwrap_or(0.);
+                                progress = progress.max(cap);
+                            }
+                        }
+                        cur = task.and_then(|t| t.linked_task.as_ref());
+                    }
+                    (id.clone(), target.saturating_sub(progress.floor() as u64))
+                })
+                .collect(),
+        )
+    }
+    pub(super) fn done(&self, catalog: &GameCatalog, profile: &PlayerProfile) -> bool {
+        match self.residual(catalog, profile) {
+            StopCondition::TargetLevel { target_level, .. } => {
+                profile.skill_level(self.target.skill_id()) >= target_level
+            }
+            StopCondition::HuntingJournalLevel(level) => profile.hunting_journal
+                .get(self.target.target_id()).is_some_and(|entry| entry.journal_level >= level),
+            StopCondition::HuntingSpecies { species_id, count } => profile.hunting_species_statistic(
+                crate::skills::hunting::TRAPPED, &species_id,
+            ) >= count as f64,
+            StopCondition::AstrologyKnowledge(target) => profile.astrology_constellations
+                .get(self.target.target_id()).is_some_and(|s| s.knowledge >= target),
+            StopCondition::AstrologyObservation { event_id, count } => profile.astrology_event_statistic(
+                "MelvorBase:AstrologyTimesEventObserved", &event_id,
+            ) >= count as f64,
+            StopCondition::AgilityTechnique { technique_id, level } => profile.agility_technique_level(&technique_id) >= level,
+            StopCondition::TargetItemQty { quantity, .. } => quantity == 0,
+            StopCondition::MasteryTasks(m) => m.values().all(|v| *v == 0),
+            _ => false,
+        }
+    }
+    fn batch_demand(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        out: &SkillTrialOutcome,
+    ) -> Stock {
+        let mut need = demand(out, &self.setup);
+        for req in crate::chain::access::skill_required_access_consumables(
+            catalog,
+            profile,
+            &self.setup,
+            &self.target,
+            true,
+        ) {
+            let spent = out
+                .consumables_consumed
+                .get(&req.item_id)
+                .copied()
+                .unwrap_or(0);
+            let startup = u64::from(req.min_quantity.max(1));
+            let min_total = spent.saturating_add(startup.saturating_sub(1)).max(startup);
+            let entry = need.entry(req.item_id).or_default();
+            *entry = (*entry).max(min_total);
+        }
+        need
+    }
+    fn trials<'a>(
+        &'a self,
+        ctx: &'a Context<'_>,
+        profile: &'a PlayerProfile,
+        finite: bool,
+        progression_mode: ProgressionMode,
+    ) -> SkillTrials<'a> {
+        let mut lo = self.setup.clone();
+        for slot in [
+            &mut lo.food,
+            &mut lo.bait,
+            &mut lo.trap,
+            &mut lo.potion,
+            &mut lo.ammo,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(lo.extra_consumables.values_mut())
+        {
+            slot.quantity_override = None;
+            if finite {
+                slot.depletion_mode = DepletionMode::Deplete;
+            }
+        }
+        // Food and required toolbelt access consumables can be prepared before
+        // an activity. Measure the uncensored requirement even when the current
+        // stack is very small or empty.
+        if !finite {
+            if matches!(
+                self.target,
+                SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+            ) && let Some(food) = &mut lo.food
+            {
+                food.depletion_mode = DepletionMode::Infinite;
+            }
+            crate::chain::access::promote_skill_for_probe(
+                ctx.catalog(),
+                profile,
+                &mut lo,
+                &self.target,
+                true,
+            );
+        } else {
+            crate::chain::access::normalize_skill_for_finite_probe(
+                ctx.catalog(),
+                profile,
+                &mut lo,
+                &self.target,
+            );
+        }
+        let cfg = SkillSimConfig {
+            cancel_token: Some(ctx.token.clone()),
+            progression_mode,
+            stop_condition: self.residual(ctx.catalog(), profile),
+            max_duration_hours: self.guard_hours.unwrap_or(10_000.),
+            skill_level_cap: mi2_data::requirements::MAX_LIVE_SKILL_LEVEL,
+            enforce_ingredient_stock: finite,
+            time_weather: Some(profile.time_weather.clone()),
+            ..Default::default()
+        };
+        SkillTrials::new(ctx.catalog(), profile, lo, &self.target, cfg)
+    }
+    fn run(
+        &self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        finite: bool,
+        seed: u64,
+    ) -> SkillTrialOutcome {
+        self.trials(ctx, profile, finite, ProgressionMode::Dynamic)
+            .run(&mut Xoshiro256PlusPlus::seed_from_u64(seed))
+    }
+    fn finished(&self, out: &SkillTrialOutcome) -> bool {
+        if out.deaths != 0
+            || (matches!(self.target, SkillActionTarget::Hunting { .. })
+                && self.setup.bait.as_ref().is_some_and(|s| s.enabled)
+                && out.hunting_traps_with_bait < out.actions_completed)
+        {
+            return false;
+        }
+        match &self.stop {
+            StopCondition::DurationHours(_) => {
+                out.stop_reason == StopReason::DurationReached && out.actions_completed > 0
+            }
+            StopCondition::TargetLevel { .. } => out.stop_reason == StopReason::TargetLevelReached,
+            StopCondition::TargetItemQty { .. } => out.stop_reason == StopReason::TargetItemReached,
+            StopCondition::HuntingJournalLevel(_)
+            | StopCondition::HuntingSpecies { .. }
+            | StopCondition::AstrologyKnowledge(_)
+            | StopCondition::AstrologyObservation { .. }
+            | StopCondition::AgilityTechnique { .. }
+            | StopCondition::MasteryTasks(_) => out.stop_reason == StopReason::ActionsReached,
+            StopCondition::Actions(n) => out.actions_completed >= *n,
+            StopCondition::HuntingFirstAttemptCatches(n) => out.hunting_traps_without_fail >= *n,
+            _ => false,
+        }
+    }
+    pub(super) fn calibrate(&mut self, ctx: &Context<'_>, profile: &PlayerProfile) -> Result<()> {
+        self.buffer = None;
+        let order = self.measure(ctx, profile, ProgressionMode::Dynamic, SEED)?;
+        if order
+            .as_ref()
+            .is_some_and(|b| b.covered * 100 < 95 * b.trials)
+        {
+            return Err(invalid(format!(
+                "{} fell below 95% on independent finite-supply trials",
+                self.label
+            )));
+        }
+        self.buffer = order;
+        Ok(())
+    }
+
+    // Report a failed holdout on the timeline, but never execute it on a goal route.
+    fn measure(
+        &self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        mode: ProgressionMode,
+        base_seed: u64,
+    ) -> Result<Option<Buffer>> {
+        if self.done(ctx.catalog(), profile) {
+            return Ok(None);
+        }
+        let unlimited = self.trials(ctx, profile, false, mode);
+        let pilot = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
+            base_seed.wrapping_add(700),
+        ));
+        ctx.check()?;
+        if pilot.deaths > 0 {
+            return Err(SimError::UnsafeRoute(format!(
+                "{} caused a death",
+                self.label
+            )));
+        }
+        if self.finished(&pilot)
+            && self.batch_demand(ctx.catalog(), profile, &pilot).is_empty()
+            && !optional_slots(&self.setup).any(|slot| slot.enabled)
+            && !self.setup.trap.as_ref().is_some_and(|slot| slot.enabled)
+            && !self.setup.toolbelt.values().any(|id| {
+                ctx.catalog()
+                    .items
+                    .get(id)
+                    .and_then(|item| item.capabilities.toolbelt.as_ref())
+                    .is_some_and(|tool| !tool.consumes_on.is_empty())
+            })
+        {
+            return Ok(None);
+        }
+        let n = if ctx.req.deep { 96usize } else { 40 };
+        let rows: Vec<_> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                ctx.check()?;
+                let out = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
+                    base_seed.wrapping_add(1000 + i as u64),
+                ));
+                ctx.check()?;
+                if out.deaths > 0 {
+                    return Err(SimError::UnsafeRoute(format!(
+                        "{} caused a death",
+                        self.label
+                    )));
+                }
+                if !self.finished(&out) {
+                    return Err(invalid(format!("{} stopped before the goal", self.label)));
+                }
+                Ok(self.batch_demand(ctx.catalog(), profile, &out))
+            })
+            .collect::<Result<_>>()?;
+        // Variable demand has a tail that a short pilot can miss entirely.
+        // Keep the rounded baseline fixed if validation informs a second order.
+        let trials = if rows.iter().all(|row| row == &rows[0]) {
+            n
+        } else {
+            128.max(n * 2)
+        };
+        let (mean, mut recommended) = proposal(&rows, n - n / 50);
+        let food = self.setup.food.as_ref().filter(|f| f.enabled && matches!(
+            self.target, SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+        ));
+        let required_access = crate::chain::access::skill_required_access_consumables(
+            ctx.catalog(),
+            profile,
+            &self.setup,
+            &self.target,
+            true,
+        );
+        let mut covered = 0;
+        let mut failed_seeds = Vec::new();
+        let max_cohorts = if food.is_some() { 4 } else { 2 };
+        for i in 0..max_cohorts {
+            let mut finite = profile.clone();
+            let mut order = recommended.clone();
+            // A small calibration sample might never need Auto-Eat. The
+            // independent order must not silently inherit the entire bank.
+            if let Some(f) = food {
+                order.entry(f.item_id.clone()).or_default();
+            }
+            for req in &required_access {
+                order.entry(req.item_id.clone()).or_default();
+            }
+            set_stock(&mut finite, ctx.catalog(), &order);
+            let finite_trials = self.trials(ctx, &finite, true, mode);
+            // A replacement order has to resolve the actual fatal examples
+            // as well as pass a fresh holdout. Never include these in its score.
+            for &seed in &failed_seeds {
+                ctx.check()?;
+                let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                if out.deaths > 0 || !self.finished(&out) {
+                    return Err(SimError::UnsafeRoute(format!("{} still failed after adding food", self.label)));
+                }
+            }
+            let checks = (0..trials)
+                .into_par_iter()
+                .map(|j| {
+                    ctx.check()?;
+                    let seed = base_seed.wrapping_add(3000 + (i * trials + j) as u64);
+                    let full = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                    if full.deaths > 0 {
+                        return Err(SimError::UnsafeRoute(format!(
+                            "{} caused a death with full supplies. Check maximum hit, Auto-Eat and protection.",
+                            self.label
+                        )));
+                    }
+                    // A fallback to unbaited hunting or the loss of a food
+                    // bonus can change success on the very same roll.
+                    let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
+                    let need = self.batch_demand(ctx.catalog(), profile, &full);
+                    let fatal = out.deaths > 0;
+                    if fatal && !food.is_some_and(|f| {
+                        self.finished(&full) && need.get(&f.item_id).copied().unwrap_or(0)
+                            > order[&f.item_id]
+                    }) {
+                        return Err(SimError::UnsafeRoute(format!("{} caused a death", self.label)));
+                    }
+                    let passed = self.finished(&full)
+                        && covers(&recommended, &need)
+                        && self.finished(&out)
+                        && covers(&recommended, &self.batch_demand(ctx.catalog(), profile, &out));
+                    Ok((passed, need, fatal.then_some(seed)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ctx.check()?;
+            covered = checks.iter().filter(|(passed, _, _)| *passed).count();
+            let prior = failed_seeds.len();
+            failed_seeds.extend(checks.iter().filter_map(|(_,_,seed)| *seed));
+            let ran_out = failed_seeds.len() > prior;
+            if !ran_out && covered * 100 >= 95 * trials {
+                break;
+            }
+            if i + 1 == max_cohorts {
+                if ran_out {
+                    return Err(SimError::UnsafeRoute(format!(
+                        "{} exhausted its food in validation. Consider a shorter batch or stronger Auto-Eat.",self.label
+                    )));
+                }
+                break;
+            }
+            let observed: Vec<_> = checks.into_iter().map(|(_, need, _)| need).collect();
+            let (_, mut resized) = proposal(&observed, trials - trials / 50);
+            if let Some(f) = food && ran_out {
+                // Rare-drop goals have much longer tails than a fixed window.
+                // Supply the largest witnessed need. On repeated overshoots
+                // retain a second span above the mean before validating again.
+                let peak = observed.iter().filter_map(|r|r.get(&f.item_id)).copied().max().unwrap_or(0);
+                let margin = if prior > 0 {
+                    peak.saturating_sub(mean.get(&f.item_id).copied().unwrap_or(0))
+                } else { 0 };
+                resized.insert(f.item_id.clone(), peak.saturating_add(margin));
+            }
+            if covers(&recommended, &resized) {
+                // Retesting an unchanged order would select a lucky sample.
+                break;
+            }
+            for (id, qty) in resized {
+                let current = recommended.entry(id).or_default();
+                *current = (*current).max(qty);
+            }
+        }
+        Ok(Some(Buffer {
+            label: self.label.clone(),
+            mean,
+            recommended,
+            covered,
+            trials,
+            extra_hours: 0.,
+            mean_hours: 0.,
+            prepared_hours: 0.,
+        }))
+    }
+}
+impl Context<'_> {
+    pub(super) fn balance(&self, p: &PlayerProfile, id: &str) -> u64 {
+        if is_currency(self.catalog(), p, id) {
+            p.owned_pool
+                .currency(ledger::currency_balance_key(p, id))
+                .max(0) as u64
+        } else {
+            p.owned_pool.consumable_quantity(id)
+        }
+    }
+    pub(super) fn procure(&self, p: &mut Path, needs: &Stock, seed: u64) -> Result<()> {
+        let start = p.ledger.steps.len();
+        // Reserve the whole order up front and after each delivery. The
+        // previous child may have produced several of the remaining stacks,
+        // including shop packs, byproducts or spare currency from a sale.
+        let reserve = |profile: &mut PlayerProfile, held: &mut Stock| {
+            let mut changed = Stock::new();
+            for (id, &n) in needs {
+                let missing = n.saturating_sub(held.get(id).copied().unwrap_or(0));
+                if missing == 0 {
+                    continue;
+                }
+                let have = self.balance(profile, id);
+                let reserved = have.min(missing);
+                if reserved > 0 {
+                    *held.entry(id.clone()).or_default() += reserved;
+                    changed.insert(id.clone(), have - reserved);
+                }
+            }
+            set_stock(profile, self.catalog(), &changed);
+        };
+        let mut held = Stock::new();
+        reserve(&mut p.ledger.profile, &mut held);
+        for (i, (id, &n)) in needs.iter().enumerate() {
+            let missing = n.saturating_sub(held.get(id).copied().unwrap_or(0));
+            if missing == 0 {
+                continue;
+            }
+            let target = if is_currency(self.catalog(), &p.ledger.profile, id) {
+                ChainTarget::Currency {
+                    currency_id: id.clone(),
+                }
+            } else {
+                ChainTarget::Item {
+                    item_id: id.clone(),
+                }
+            };
+            let before = p.ledger.steps.len();
+            self.supply_chain(p, &target, missing, seed.wrapping_add(i as u64))?;
+            if p.optional_depth > 0 && p.current_setup_hours() > self.req.setup_hours + 1e-9 {
+                return Err(invalid(format!(
+                    "Preparing {} exceeds the setup budget",
+                    short(id)
+                )));
+            }
+            // Reservations prevent siblings spending each other's inputs.
+            // The items still belong to the player on the visible timeline.
+            for step in &mut p.ledger.steps[before..] {
+                for (key, qty) in &mut step.leftovers {
+                    *qty = qty.saturating_add(held.get(key).copied().unwrap_or_default());
+                }
+            }
+            reserve(&mut p.ledger.profile, &mut held);
+            let reserved = held.get(id).copied().unwrap_or(0);
+            if reserved < n {
+                return Err(invalid(format!(
+                    "Missing {} ×{} after preparation",
+                    short(id),
+                    n - reserved
+                )));
+            }
+        }
+        for (id, n) in &mut held {
+            *n = n.saturating_add(self.balance(&p.ledger.profile, id));
+        }
+        set_stock(&mut p.ledger.profile, self.catalog(), &held);
+        p.phase(start, "Prepare", "Prepare supplies in bulk".into());
+        Ok(())
+    }
+    fn prepare_buffer(&self, p: &mut Path, mut b: Buffer, seed: u64) -> Result<()> {
+        let start = p.ready();
+        let same = b.mean == b.recommended;
+        if !same {
+            let mut baseline = p.clone();
+            self.procure(&mut baseline, &b.mean, seed)?;
+            b.mean_hours = baseline.ready() - start;
+        }
+        self.procure(p, &b.recommended, seed)?;
+        if same {
+            b.mean_hours = p.ready() - start;
+        }
+        b.prepared_hours = p.ready() - start;
+        b.extra_hours = (b.prepared_hours - b.mean_hours).max(0.);
+        p.buffers.push(b);
+        Ok(())
+    }
+    pub(super) fn skill(&self, p: &mut Path, b: &Batch, seed: u64) -> Result<()> {
+        let sid = b.target.skill_id();
+        let done = |path: &mut Path| {
+            if let StopCondition::TargetItemQty { item_id, .. } = &b.stop {
+                self.refresh_found(path, item_id);
+            }
+            b.done(self.catalog(), &path.ledger.profile)
+        };
+        if done(p) {
+            return Ok(());
+        }
+        // A calibrated order already has its own uncensored demand trials
+        // and a fixed quantity. Repeating the unstocked forecast here cannot
+        // change that order. Keep the extra danger screen for damaging skills.
+        let mut ready = None;
+        if b.buffer.is_none()
+            || matches!(
+                b.target,
+                SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+            )
+        {
+            let forecast = b.run(self, &p.ledger.profile, false, seed);
+            self.check()?;
+            if forecast.deaths > 0 {
+                return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
+            }
+            if !b.finished(&forecast) {
+                return Err(invalid(format!(
+                    "{} could not finish ({:?})",
+                    b.label, forecast.stop_reason
+                )));
+            }
+            if b.buffer.is_none() {
+                let needs = b.batch_demand(self.catalog(), &p.ledger.profile, &forecast);
+                if needs.is_empty() {
+                    ready = Some(forecast);
+                } else {
+                    self.procure(p, &needs, seed)?;
+                }
+            }
+        }
+        if let Some(buf) = &b.buffer {
+            if p.bulk_prep.is_some() {
+                if buf
+                    .recommended
+                    .iter()
+                    .any(|(id, n)| self.balance(&p.ledger.profile, id) < *n)
+                {
+                    return Err(invalid(format!("Bulk order fell short before {}", b.label)));
+                }
+                p.buffers.push(buf.clone());
+            } else {
+                self.prepare_buffer(p, buf.clone(), seed)?;
+            }
+        }
+        if done(p) {
+            return Ok(());
+        }
+        let mut out = ready.unwrap_or_else(|| b.run(self, &p.ledger.profile, true, seed));
+        self.check()?;
+        if !b.finished(&out) && out.deaths == 0 && b.buffer.is_none() {
+            // Prep can advance skills or change the remaining goal. Only
+            // procure a measured shortfall from that new starting state.
+            self.check()?;
+            let probe = b.run(self, &p.ledger.profile, false, seed);
+            if probe.deaths > 0 {
+                return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
+            }
+            let revised = b.batch_demand(self.catalog(), &p.ledger.profile, &probe);
+            if b.finished(&probe)
+                && revised
+                    .iter()
+                    .any(|(id, n)| self.balance(&p.ledger.profile, id) < *n)
+            {
+                self.procure(p, &revised, seed.wrapping_add(41))?;
+                if done(p) {
+                    return Ok(());
+                }
+                out = b.run(self, &p.ledger.profile, true, seed);
+            }
+        }
+        if out.deaths > 0 {
+            return Err(SimError::UnsafeRoute(format!("{} caused a death", b.label)));
+        }
+        if !b.finished(&out) {
+            return Err(invalid(format!(
+                "{} ran out of supplies or stopped early",
+                b.label
+            )));
+        }
+        let start = p.ledger.steps.len();
+        carry_progress(&mut p.ledger.profile, &out);
+        ledger::credit_tasks(
+            self.catalog(),
+            &mut p.ledger.profile,
+            &out.mastery_increments,
+        );
+        let step = from_skill(
+            out,
+            &b.label,
+            serde_json::to_string(&b.setup).unwrap_or_default(),
+        )?;
+        if !p.ledger.apply_timed(self.catalog(), step)? {
+            return Err(invalid(format!("{} could not be funded", b.label)));
+        }
+        p.ledger
+            .profile
+            .skill_loadouts
+            .insert(sid.into(), b.setup.clone());
+        p.phase(start, "Execute", b.label.clone());
+        Ok(())
+    }
+    pub(super) fn prepare_combat(
+        &self, p: &mut Path, c: &CombatBlockCandidate, seed: u64,
+    ) -> Result<()> {
+        if !c.feasible
+            || c.validation.coverage < COVERAGE
+            || c.validation.deaths > 0
+            || c.validation.lethal_hit_warning
+            || c.validation.stalled > 0
+        {
+            return Err(invalid(format!(
+                "{} did not pass combat safety checks",
+                c.label
+            )));
+        }
+        let mean = c.mean_stock.order();
+        let recommended = c.recommended_stock.order();
+        self.prepare_buffer(
+            p,
+            Buffer {
+                label: c.label.clone(),
+                mean,
+                recommended,
+                covered: c.validation.covered,
+                trials: c.validation.trials,
+                extra_hours: 0.,
+                mean_hours: 0.,
+                prepared_hours: 0.,
+            },
+            seed,
+        )?;
+        Ok(())
+    }
+    pub(super) fn block(
+        &self,
+        p: &mut Path,
+        c: &CombatBlockCandidate,
+        target: &CombatTarget,
+        hours: f64,
+        slayer_wallet: Option<i64>,
+        seed: u64,
+    ) -> Result<()> {
+        self.prepare_combat(p, c, seed)?;
+        if let Some(currency) = slayer_currency(self.catalog(), target)
+            && slayer_wallet != Some(p.ledger.profile.owned_pool.currency(currency))
+        {
+            return Err(SimError::UnsafeRoute(
+                "Preparing supplies changed the available Slayer fees. Bank the order before retrying.".into(),
+            ));
+        }
+        let delayed = if matches!(self.req.goal, Goal::Combat { duration_hours: None, .. }) {
+            p.ledger.align_combat_window(hours)?
+        } else {
+            0.
+        };
+        let start = p.ledger.steps.len();
+        let rounded = |values: &BTreeMap<String, f64>, debit: bool| -> Stock {
+            values
+                .iter()
+                .filter_map(|(id, n)| {
+                    let units = if debit {
+                        (n - 1e-9).ceil()
+                    } else {
+                        (n + 1e-9).floor()
+                    } as u64;
+                    (units > 0).then(|| (id.clone(), units))
+                })
+                .collect()
+        };
+        let mut currencies_spent = rounded(&c.validation.average_currency_consumed, true);
+        if c.validation.average_prayer_points > 0. {
+            currencies_spent.insert(
+                PRAYER.into(),
+                (c.validation.average_prayer_points - 1e-9).ceil() as u64,
+            );
+        }
+        p.warnings.push("Combat steps show average consumption and XP from finite blocks. Bring the full recommended stock. Loot is rounded down.".to_owned());
+        if matches!(target, CombatTarget::SlayerMaster(_)) {
+            p.warnings.push(
+                "Slayer starts with a new assignment and uses the profile’s task preferences."
+                    .into(),
+            );
+        }
+        let id = target_key(&ChainTarget::Combat(target.clone())).to_string();
+        let step = TimedStep {
+            activity_id: id,
+            skill_id: "MelvorBase:Combat".into(),
+            label: c.label.clone(),
+            active_hours: hours,
+            inputs: rounded(&c.validation.average_items_consumed, true),
+            outputs: rounded(&c.validation.average_items_looted, false),
+            currencies_gained: rounded(&c.validation.average_currency_looted, false),
+            currencies_spent,
+            xp_by_skill: c.validation.average_xp_by_skill.clone(),
+            actions: c.validation.average_kills.round() as u64,
+            complete: true,
+            setup_key: serde_json::to_string(&c.loadout).unwrap_or_default(),
+            ..Default::default()
+        };
+        if !p.ledger.apply_verified_combat(self.catalog(), target, step)? {
+            return Err(invalid("Combat supplies unavailable after prep"));
+        }
+        if delayed > 0. {
+            p.ledger.steps[start].wait_hours += delayed;
+            p.warnings.push(format!(
+                "After preparing supplies, wait for the check-in at {:.2} h. The food and combat checks cover a {:.2} h block.",
+                p.ledger.steps[start].start_hours, hours,
+            ));
+        }
+        p.phase(start, "Execute", c.label.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tails_are_joint() {
+        let mut rows = vec![Stock::from([("a".into(), 1), ("b".into(), 1)]); 100];
+        for r in &mut rows[..5] {
+            r.insert("a".into(), 15);
+        }
+        for r in &mut rows[5..10] {
+            r.insert("b".into(), 20);
+        }
+        let (mean, order) = proposal(&rows, 95);
+        assert_eq!(rows.iter().filter(|v| covers(&mean, v)).count(), 90);
+        assert_eq!(rows.iter().filter(|v| covers(&order, v)).count(), 95);
+    }
+
+    use mi2_data::{HuntingAnimal, profile::ConsumableSlotConfig as Slot};
+
+    #[test]
+    fn a_hit_free_pilot_still_needs_the_equipped_food() {
+        let setup = SkillLoadout {
+            food: Some(Slot::new("soup", DepletionMode::Deplete)),
+            ..Default::default()
+        };
+        let mut out = SkillTrialOutcome { skill_id: "MelvorBase:Thieving".into(), ..Default::default() };
+        assert_eq!(demand(&out, &setup)["soup"], 1);
+        out.food_consumed = 2;
+        out.food_required = 3;
+        out.consumables_consumed.insert("soup".into(), 2);
+        assert_eq!(demand(&out, &setup)["soup"], 3);
+    }
+
+    #[test]
+    fn preservation_reserves_only_the_peak_in_each_pool() {
+        let mut out = SkillTrialOutcome::default();
+        out.ingredients_consumed.insert("ore".into(), 6);
+        out.currency_spent.insert("gold".into(), 4);
+        out.preserved_cost_peaks = Stock::from([("ore".into(), 9), ("gold".into(), 2)]);
+        out.consumables_consumed.insert("potion".into(), 2);
+        out.preserved_consumable_peaks = Stock::from([("trap".into(), 1), ("potion".into(), 3)]);
+        assert_eq!(
+            demand(&out, &SkillLoadout::default()),
+            Stock::from([
+                ("ore".into(), 9),
+                ("gold".into(), 4),
+                ("trap".into(), 1),
+                ("potion".into(), 3)
+            ])
+        );
+    }
+
+    fn hunt(chance: f64) -> (SimRunner, PlannerRequest, Batch) {
+        hunt_with_products(chance, vec![])
+    }
+
+    fn hunt_with_products(
+        chance: f64,
+        products: Vec<mi2_data::ChanceItemQty>,
+    ) -> (SimRunner, PlannerRequest, Batch) {
+        let mut catalog = GameCatalog::default();
+        let animal = "test:Boar";
+        catalog.hunting_animals.insert(
+            animal.into(),
+            HuntingAnimal {
+                id: animal.into(),
+                display_name: "Boar".into(),
+                icon: String::new(),
+                location: String::new(),
+                tool: None,
+                preferred_bait: Some("bait".into()),
+                bait_modifier_template: vec![],
+                trap_type: Some("test:Snare".into()),
+                base_experience: 1.0,
+                log_to_journal: false,
+                base_journal_tracking_experience: 0.0,
+                base_journal_trapping_experience: 0.0,
+                base_min_tracking_steps: 1,
+                base_max_tracking_steps: 1,
+                base_min_track_interval: 1000.0,
+                base_max_track_interval: 1000.0,
+                base_min_trap_interval: 1000.0,
+                base_max_trap_interval: 1000.0,
+                base_track_success_chance: 1.0,
+                base_trap_success_chance: chance,
+                products,
+                surveying_products: vec![],
+                rare_species: vec![],
+                base_rare_species_chance: 0.0,
+                enable_trapless: true,
+                trapless_bonuses: vec![],
+                trapless_requirements: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            "trap".into(),
+            mi2_data::Item {
+                id: "trap".into(),
+                display_name: "Trap".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "gold".into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    hunting_trap: Some(mi2_data::HuntingTrapCapability {
+                        trap_type: "test:Snare".into(),
+                        trap_bonuses: vec![],
+                        fail_bonuses: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
+        let req = PlannerRequest {
+            profile: PlayerProfile::default(),
+            goal: Goal::Level {
+                skill_id: "MelvorBase:Hunting".into(),
+                level: 2,
+                pin: None,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.,
+            excluded_skills: Default::default(),
+            deep: false,
+        };
+        let batch = Batch {
+            target: SkillActionTarget::Hunting {
+                animal_id: animal.into(),
+            },
+            setup: SkillLoadout {
+                trapless_enabled: true,
+                ..Default::default()
+            },
+            stop: StopCondition::Actions(4),
+            label: "Hunt".into(),
+            item_statistic: None,
+            guard_hours: None,
+            buffer: None,
+        };
+        (runner, req, batch)
+    }
+
+    #[test]
+    fn afk_hunt_prepares_only_active_buffs_and_compatible_bait() {
+        use crate::chain::{CalcMode, ChainRequest};
+        use mi2_data::profile::AfkSchedule;
+
+        let (runner, req, b) = hunt(1.);
+        for (bait, held, potions) in [("wrong", 1, 0), ("bait", 0, 0), ("bait", 1, 1)] {
+            let mut profile = req.profile.clone();
+            profile.owned_pool.set_bank_quantity("potion", potions);
+            profile.owned_pool.set_bank_quantity(bait, held);
+            let mut setup = b.setup.clone();
+            setup.potion = Some(Slot::new("potion", DepletionMode::Deplete));
+            setup.bait = Some(Slot::new(bait, DepletionMode::Deplete));
+            setup.food = Some(Slot::new("soup", DepletionMode::Deplete));
+            profile
+                .skill_loadouts
+                .insert(b.target.skill_id().into(), setup);
+            let mut request = ChainRequest::new(profile, ChainTarget::SkillAction(b.target.clone()));
+            request.mode = CalcMode::AfkSchedule;
+            let report = runner
+                .optimize_afk_schedule(
+                    &request,
+                    &AfkSchedule::Repeating(vec![8. / 3600.]),
+                    &SimJobToken::new(),
+                )
+                .unwrap();
+            let block = &report.blocks[0];
+            assert_eq!(block.completed_actions, 2.);
+            if bait == "wrong" {
+                if let Some(s) = &block.supplies {
+                    assert!(s.meets_target && s.recommended.is_empty(), "{s:?}");
+                }
+            } else {
+                let s = block.supplies.as_ref().unwrap();
+                assert!(s.meets_target && s.covered == s.trials, "{s:?}");
+                let mut expected = Stock::from([("bait".into(), 2)]);
+                if potions > 0 {
+                    expected.insert("potion".into(), 2);
+                }
+                assert_eq!(s.recommended, expected);
+                assert_eq!(s.stocked_starts, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn finite_potion_expires_but_more_stock_is_a_separate_choice() {
+        let (runner, mut req, mut b) = hunt(1.);
+        req.profile.owned_pool.set_bank_quantity("potion", 1);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        b.setup.potion = Some(Slot::new("potion", DepletionMode::Deplete));
+        b.calibrate(&ctx, &req.profile).unwrap();
+        let buf = b.buffer.as_ref().unwrap();
+        assert_eq!((buf.covered, buf.trials), (40, 40));
+        assert_eq!(buf.recommended["potion"], 1);
+        let mut path = Path::new(&req);
+        ctx.skill(&mut path, &b, SEED).unwrap();
+        assert_eq!(path.ledger.steps.len(), 1);
+        assert_eq!(path.ledger.steps[0].step.actions, 4);
+        assert_eq!(path.ledger.steps[0].step.inputs["potion"], 1);
+        assert_eq!(path.buffers[0].extra_hours, 0.);
+        b.setup.potion = Some(Slot::new("potion", DepletionMode::SelfSustain));
+        b.calibrate(&ctx, &req.profile).unwrap();
+        assert_eq!(b.buffer.as_ref().unwrap().recommended["potion"], 4);
+    }
+
+    #[test]
+    fn hunting_batches_match_independent_trials_through_level_and_stock_changes() {
+        use mi2_data::{ComponentModifier, StatKey};
+        use rand_core::Rng;
+        let (runner, mut req, mut batch) = hunt(0.25);
+        let mut catalog = (**runner.catalog()).clone();
+        let boost = |value| ComponentModifier {
+            stat: StatKey {
+                stats_type: "MelvorBase:HuntingAction".into(),
+                name: "FlatTrappingSuccessChance".into(),
+            },
+            value,
+            local_context: Some(serde_json::json!({
+                "Component": {"Entity":"MelvorBase:Hunting", "Component":"Action"}
+            })),
+            from_context: None,
+            condition: None,
+            scaling: None,
+        };
+        let animal = catalog.hunting_animals.get_mut("test:Boar").unwrap();
+        animal.bait_modifier_template.push(boost(0.2));
+        animal.log_to_journal = true;
+        animal.base_experience = 35.;
+        animal.base_journal_trapping_experience = 20.;
+        catalog
+            .items
+            .get_mut("trap")
+            .unwrap()
+            .capabilities
+            .hunting_trap
+            .as_mut()
+            .unwrap()
+            .fail_bonuses
+            .push(boost(0.1));
+        req.profile.active_rare_bonus_events.insert(
+            "MelvorBase:Hunting".into(),
+            mi2_data::profile::ActiveRareBonusEvent {
+                event_id: "test:Event".into(),
+                charges_left: 1,
+                is_activated: true,
+            },
+        );
+        req.profile.owned_pool.set_bank_quantity("bait", 9);
+        req.profile.owned_pool.set_bank_quantity("trap", 33);
+        batch.setup.trapless_enabled = false;
+        for mode in [DepletionMode::Deplete, DepletionMode::SelfSustain] {
+            batch.setup.trap = Some(Slot::new("trap", mode));
+            batch.setup.bait = Some(Slot::new("bait", mode));
+            let cfg = SkillSimConfig {
+                stop_condition: StopCondition::Actions(15),
+                ..Default::default()
+            };
+            let group = SkillTrials::new(
+                &catalog,
+                &req.profile,
+                batch.setup.clone(),
+                &batch.target,
+                cfg.clone(),
+            );
+            (0..64_u64).into_par_iter().for_each(|i| {
+                let mut a = Xoshiro256PlusPlus::seed_from_u64(SEED + i);
+                let mut b = a.clone();
+                let expected = crate::skills::simulate_skill_trial(
+                    &catalog,
+                    &req.profile,
+                    &batch.setup,
+                    &batch.target,
+                    &cfg,
+                    &mut a,
+                );
+                let actual = group.run(&mut b);
+                assert!(actual.failures > 0 || actual.actions_completed == 15);
+                assert!(!actual.milestones.is_empty());
+                assert_eq!(expected, actual, "trial {i} with {mode:?}");
+                assert_eq!(a.next_u64(), b.next_u64());
+            });
+        }
+    }
+
+    #[test]
+    fn a_first_rare_catch_credits_hunting_discoveries_and_levels_once() {
+        use mi2_data::{
+            HuntingAnimalSpecies, MasteryGuildRank, MasteryGuildTask, WeightedSpeciesRef,
+        };
+        use serde_json::json;
+        const SKILL: &str = "MelvorBase:Hunting";
+        const STAT: &str = "MelvorBase:HuntingAnimalSpeciesTrapped";
+        let (base, req, mut b) = hunt(1.);
+        let mut catalog = (**base.catalog()).clone();
+        let animal = catalog.hunting_animals.get_mut("test:Boar").unwrap();
+        animal.log_to_journal = true;
+        animal.base_journal_trapping_experience = crate::skills::hunting_journal_xp_for_level(5);
+        animal.base_rare_species_chance = 1.;
+        animal.rare_species.push(WeightedSpeciesRef {
+            species_id: "rare".into(),
+            weight: 1.,
+        });
+        catalog.hunting_animal_species.insert(
+            "rare".into(),
+            HuntingAnimalSpecies {
+                id: "rare".into(),
+                display_name: "Rare".into(),
+                icon: String::new(),
+                extra_products: vec![mi2_data::ChanceItemQty {
+                    item_id: "egg".into(),
+                    chance: 1.,
+                    quantity: 2,
+                    is_collectable: true,
+                }],
+                requirements: vec![],
+            },
+        );
+        for (kind, data) in [
+            ("HuntingMaxLevelAnimals", json!({"Level":5, "Count":1})),
+            ("HuntingUniqueRareSpeciesFound", json!({"Count":1})),
+            (
+                "HuntingAnimalSpecies",
+                json!({"Statistic":STAT,"Species":"rare","Value":1}),
+            ),
+            ("HuntingUniqueCollectablesFound", json!({"Count":1})),
+        ] {
+            catalog.mastery_guild_tasks.insert(
+                kind.into(),
+                MasteryGuildTask {
+                    id: kind.into(),
+                    skill_id: Some(SKILL.into()),
+                    category: "Novice".into(),
+                    custom_description: None,
+                    goal: None,
+                    condition_goal: Some(json!({"Type":format!("MelvorBase:{kind}"),"Data":data})),
+                    has_trigger_goal: false,
+                    linked_task: None,
+                },
+            );
+        }
+        catalog.mastery_guild_ranks.insert(
+            "rank".into(),
+            MasteryGuildRank {
+                id: "rank".into(),
+                skill_id: Some(SKILL.into()),
+                display_name: "Rank".into(),
+                point_percent_required: 1.,
+            },
+        );
+        let runner = SimRunner::new(catalog.into(), Default::default());
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: Default::default(),
+        };
+        let mut p = Path::new(&req);
+        b.stop = StopCondition::Actions(1);
+        assert!(ctx.batch_promotion(&mut p, SKILL, "rank", SEED).is_err());
+        let first = b.run(&ctx, &req.profile, true, SEED);
+        assert_eq!(first.hunting_traps_by_species["rare"], 1);
+        assert_eq!(first.mastery_guild_hints.len(), 4);
+        ctx.skill(&mut p, &b, SEED).unwrap();
+        assert_eq!(
+            p.ledger.profile.hunting_journal["test:Boar"].journal_level,
+            5
+        );
+        p.ledger
+            .profile
+            .hunting_journal
+            .get_mut("test:Boar")
+            .unwrap()
+            .journal_level = 4;
+        assert!(ctx.batch_promotion(&mut p, SKILL, "rank", SEED).is_err());
+        p.ledger
+            .profile
+            .hunting_journal
+            .get_mut("test:Boar")
+            .unwrap()
+            .journal_level = 5;
+        ctx.batch_promotion(&mut p, SKILL, "rank", SEED).unwrap();
+        assert!(p.ledger.profile.has_mastery_guild_rank(SKILL, "rank"));
+        let repeat = b.run(&ctx, &p.ledger.profile, true, SEED + 1);
+        assert!(repeat.mastery_guild_hints.is_empty());
+        ctx.skill(&mut p, &b, SEED + 1).unwrap();
+        let profile = &p.ledger.profile;
+        assert_eq!(profile.hunting_species_statistic(STAT, "rare"), 2.);
+        assert_eq!(
+            profile.item_statistic("MelvorBase:BankItemFound", "egg"),
+            4.
+        );
+        assert_eq!(profile.hunting_unique_rare_species_found, 1);
+        assert_eq!(profile.hunting_unique_collectables_found, 1);
+    }
+
+    #[test]
+    fn trapless_bait_must_last_and_disabled_slots_need_nothing() {
+        let (runner, mut req, mut b) = hunt(1.);
+        req.profile.owned_pool.set_bank_quantity("bait", 1);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        b.setup.bait = Some(Slot::new("bait", DepletionMode::SelfSustain));
+        b.setup.trap = Some(Slot::new("trap", DepletionMode::SelfSustain));
+        let partial = b.run(&ctx, &req.profile, true, SEED);
+        assert_eq!(
+            (partial.hunting_traps_with_bait, partial.actions_completed),
+            (1, 4)
+        );
+        assert!(!b.finished(&partial));
+        b.calibrate(&ctx, &req.profile).unwrap();
+        assert_eq!(
+            b.buffer.as_ref().unwrap().recommended,
+            Stock::from([("bait".into(), 4)])
+        );
+        b.setup.trap = None;
+        b.setup.bait.as_mut().unwrap().enabled = false;
+        b.calibrate(&ctx, &req.profile).unwrap();
+        assert!(b.buffer.is_none());
+        assert!(b.finished(&b.run(&ctx, &req.profile, true, SEED)));
+        b.setup.trapless_enabled = false;
+        assert!(!b.finished(&b.run(&ctx, &req.profile, true, SEED)));
+    }
+
+    #[test]
+    fn last_trap_can_complete_the_batch_but_one_short_cannot() {
+        let (runner, mut req, mut b) = hunt(1.);
+        req.profile.owned_pool.set_bank_quantity("trap", 4);
+        b.setup.trapless_enabled = false;
+        b.setup.trap = Some(Slot::new("trap", DepletionMode::SelfSustain));
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        b.calibrate(&ctx, &req.profile).unwrap();
+        assert_eq!(b.buffer.as_ref().unwrap().recommended["trap"], 4);
+        let mut path = Path::new(&req);
+        ctx.skill(&mut path, &b, SEED).unwrap();
+        assert_eq!(path.ledger.steps[0].step.inputs["trap"], 4);
+        let mut short = req.profile.clone();
+        short.owned_pool.set_bank_quantity("trap", 3);
+        assert!(!b.finished(&b.run(&ctx, &short, true, SEED)));
+    }
+
+    #[test]
+    fn funded_item_goal_counts_prep_and_requires_the_last_product() {
+        let (runner, mut req, mut b) = hunt_with_products(
+            1.,
+            vec![
+                mi2_data::ChanceItemQty {
+                    item_id: "hide".into(),
+                    quantity: 1,
+                    chance: 1.,
+                    is_collectable: false,
+                };
+                2
+            ],
+        );
+        req.profile
+            .set_item_statistic("MelvorBase:BankItemFound", "hide", 3.);
+        req.profile.owned_pool.set_bank_quantity("hide", 100);
+        req.profile.owned_pool.set_bank_quantity("trap", 4);
+        b.setup.trapless_enabled = false;
+        b.setup.trap = Some(Slot::new("trap", DepletionMode::SelfSustain));
+        b.stop = StopCondition::TargetItemQty {
+            item_id: "hide".into(),
+            quantity: 11,
+        };
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        b.calibrate(&ctx, &req.profile).unwrap();
+        assert_eq!(b.buffer.as_ref().unwrap().recommended["trap"], 4);
+        let exact = b.run(&ctx, &req.profile, true, SEED);
+        assert!(b.finished(&exact));
+        assert_eq!(exact.total_produced("hide"), 8);
+        let mut short = req.profile.clone();
+        short.owned_pool.set_bank_quantity("trap", 3);
+        assert!(!b.finished(&b.run(&ctx, &short, true, SEED)));
+
+        for (prepared, actions) in [(3, 3), (8, 0)] {
+            let mut path = Path::new(&req);
+            assert!(
+                path.ledger
+                    .apply_timed(
+                        ctx.catalog(),
+                        TimedStep {
+                            label: "Prep".into(),
+                            outputs: Stock::from([("hide".into(), prepared)]),
+                            complete: true,
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+            );
+            ctx.skill(&mut path, &b, SEED).unwrap();
+            assert_eq!(
+                path.ledger.profile.owned_pool.bank_quantity("trap"),
+                4 - actions
+            );
+            assert_eq!(
+                path.ledger.profile.owned_pool.bank_quantity("hide"),
+                100 + prepared + 2 * actions
+            );
+            assert_eq!(path.buffers.len(), usize::from(actions > 0));
+            ctx.skill(&mut path, &b, SEED).unwrap();
+            assert_eq!(path.ledger.steps.len(), 1 + usize::from(actions > 0));
+        }
+    }
+
+    #[test]
+    fn stochastic_hunt_orders_joint_attempts_without_extending_a_finite_potion() {
+        let (runner, mut req, mut b) = hunt(0.5);
+        req.profile.owned_pool.set_bank_quantity("potion", 1);
+        b.setup.trapless_enabled = false;
+        b.setup.trap = Some(Slot::new("trap", DepletionMode::SelfSustain));
+        b.setup.bait = Some(Slot::new("bait", DepletionMode::SelfSustain));
+        b.setup.potion = Some(Slot::new("potion", DepletionMode::Deplete));
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        b.calibrate(&ctx, &req.profile).unwrap();
+        let buf = b.buffer.as_ref().unwrap();
+        assert!(buf.covered * 100 >= 95 * buf.trials);
+        assert_eq!(buf.recommended["trap"], buf.recommended["bait"]);
+        assert_eq!(buf.recommended["potion"], 1);
+        assert!(buf.recommended["trap"] > buf.mean["trap"]);
+        let mut finite = req.profile.clone();
+        set_stock(&mut finite, ctx.catalog(), &buf.recommended);
+        let successful = (0..512)
+            .filter(|i| b.finished(&b.run(&ctx, &finite, true, SEED + 50_000 + i)))
+            .count();
+        assert!(successful * 100 >= 95 * 512, "{successful} {buf:?}");
+        eprintln!(
+            "Independent hunt holdout: {successful}/512, order {:?}, mean {:?}, validation {}/{}",
+            buf.recommended, buf.mean, buf.covered, buf.trials
+        );
+    }
+}
+
+#[cfg(test)]
+mod artisan_tests;

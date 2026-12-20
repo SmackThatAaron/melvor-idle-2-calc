@@ -12,7 +12,7 @@ import { useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatNumber } from "../../lib/format";
 import { getGameUiIcon } from "../../lib/gameIcons";
-import type { CatalogIndexDto, PlayerProfile, SyncStatusDto } from "../../lib/types";
+import { currencyBalance, type CatalogIndexDto, type PlayerProfile, type SyncStatusDto } from "../../lib/types";
 import { LoadoutBuilder } from "./LoadoutBuilder";
 import { OwnedItemsPanel } from "./OwnedItemsPanel";
 import { UnlocksPanel } from "./UnlocksPanel";
@@ -54,10 +54,7 @@ export function ProfileView({
           (sum, s) => sum + (s.id === "MelvorBase:Hitpoints" ? 10 : 1),
           0,
         );
-  const gp =
-    profile.owned_pool.currencies["MelvorBase:GoldPieces"] ||
-    profile.owned_pool.currencies["MelvorBase:GP"] ||
-    0;
+  const gp = currencyBalance(profile.owned_pool, "MelvorBase:GoldPieces") ?? 0;
   const slayerCoins = profile.owned_pool.currencies["MelvorBase:SlayerCoins"] ?? 0;
   const schemaWarnings =
     catalog?.unmodeled_schema_warnings ?? syncStatus?.unmodeled_schema_warnings ?? [];

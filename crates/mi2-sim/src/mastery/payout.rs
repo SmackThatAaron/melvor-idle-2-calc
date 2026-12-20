@@ -1,0 +1,407 @@
+//! Rates for finite item goals. A final payout can overshoot the goal.
+//! Keep the long-run rate for incidental progress and price the stopping
+//! action separately for the activity actually chosen.
+#[derive(Debug, Clone, Copy)]
+struct Drop {
+    events_per_hour: f64,
+    quantity: f64,
+    double: f64,
+}
+
+impl Drop {
+    fn rate(self) -> f64 {
+        self.events_per_hour * self.quantity * (1. + self.double)
+    }
+
+    fn completion_rate(self, goal: f64) -> f64 {
+        // Conditional on a successful roll, E[n] = 1 + (1-d)E[n-1] + d E[n-2],
+        // with E[n <= 0] = 0. A miss costs time but advances no units.
+        let n = (goal / self.quantity).ceil();
+        let d = self.double;
+        let hits = if d == 0. || n == 1. {
+            n
+        } else if d == 1. {
+            (n / 2.).ceil()
+        } else {
+            let sign = if n % 2. == 0. { 1. } else { -1. };
+            n / (1. + d) + d * (1. - sign * d.powf(n)) / (1. + d).powi(2)
+        };
+        goal * self.events_per_hour / hits
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Products {
+    Single(Drop),
+    Multiple {
+        actions_per_hour: f64,
+        unit: f64,
+        probabilities: Vec<f64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ItemRoll {
+    id: String,
+    events: f64,
+    probabilities: Vec<f64>,
+}
+
+impl ItemRoll {
+    fn rate(&self) -> f64 {
+        self.events
+            * self
+                .probabilities
+                .iter()
+                .enumerate()
+                .map(|(n, p)| n as f64 * p)
+                .sum::<f64>()
+    }
+
+    fn completion_rate(&self, goal: f64) -> f64 {
+        let n = goal.ceil() as usize;
+        let probabilities = &self.probabilities;
+        let positive = probabilities[1..].iter().sum::<f64>();
+        if n == 1 {
+            return goal * self.events * positive;
+        }
+        // A linear recurrence is cheaper for small goals. Use the existing
+        // matrix solver for large goals with narrow payout distributions.
+        if n.saturating_mul(probabilities.len()) > 2_000_000 {
+            return if probabilities.len() <= 32 {
+                goal * self.events / expected_actions(n as u64, probabilities)
+            } else {
+                self.rate()
+            };
+        }
+        let mut draws = vec![0.; n + 1];
+        for need in 1..=n {
+            let more = probabilities
+                .iter()
+                .enumerate()
+                .take(need)
+                .skip(1)
+                .map(|(quantity, p)| p * draws[need - quantity])
+                .sum::<f64>();
+            draws[need] = (1. + more) / positive;
+        }
+        goal * self.events / draws[n]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Payouts {
+    rolls: Vec<ItemRoll>,
+    items: Vec<(String, Drop)>,
+    products: Option<Products>,
+    pub(super) cooked_per_hour: Option<f64>,
+}
+
+impl Payouts {
+    pub(super) fn add(&mut self, id: &str, events_per_hour: f64, quantity: f64, double: f64) {
+        if events_per_hour > 0. && quantity > 0. {
+            self.items.push((
+                id.into(),
+                Drop {
+                    events_per_hour,
+                    quantity,
+                    double,
+                },
+            ));
+        }
+    }
+
+    /// First roll an inclusive quantity, then apply the activity's floor
+    /// and up to two independent doublers (ordinary loot and burial items).
+    pub(super) fn add_roll(
+        &mut self,
+        id: &str,
+        events: f64,
+        [lo, hi]: [i64; 2],
+        [a, b]: [f64; 2],
+        quantity: impl Fn(i64) -> usize,
+    ) {
+        let hi = hi.max(lo);
+        if events <= 0. || hi.saturating_sub(lo) > 1024 {
+            return;
+        }
+        if lo == hi && b == 0. {
+            self.add(id, events, quantity(lo) as f64, a);
+            return;
+        }
+        let scale = 1. / (hi - lo + 1) as f64;
+        let mut probabilities = vec![0.];
+        for q in lo..=hi {
+            let base = quantity(q);
+            for (multiplier, chance) in [
+                (1, (1. - a) * (1. - b)),
+                (2, a * (1. - b) + b * (1. - a)),
+                (4, a * b),
+            ] {
+                if chance <= 0. {
+                    continue;
+                }
+                let amount = base.saturating_mul(multiplier);
+                if amount > 4096 {
+                    return;
+                }
+                if probabilities.len() <= amount {
+                    probabilities.resize(amount + 1, 0.);
+                }
+                probabilities[amount] += chance * scale;
+            }
+        }
+        if probabilities.len() > 1 {
+            self.rolls.push(ItemRoll {
+                id: id.into(),
+                events,
+                probabilities,
+            });
+        }
+    }
+
+    pub(super) fn item_rate(&self, id: &str, goal: f64, steady: f64) -> f64 {
+        // Multiple sources for one item can be correlated (e.g. hit and
+        // completion rewards). Only use a single roll when it explains all units.
+        if goal > 0.
+            && let Some((_, drop)) = self.items.iter().find(|(item, _)| item == id)
+            && (drop.rate() - steady).abs() <= 1e-10 * steady
+        {
+            return drop.completion_rate(goal);
+        }
+        if goal > 0.
+            && steady > 0.
+            && let Some(roll) = self.rolls.iter().find(|r| r.id == id)
+            && (roll.rate() - steady).abs() <= 1e-10 * steady
+        {
+            return roll.completion_rate(goal);
+        }
+        steady
+    }
+
+    // Artisan rolls each product independently. Cooking and Herblore stop
+    // on their first matching product. Count multiple simultaneous products
+    // in the same action and preserve the probability of getting none.
+    pub(super) fn finish_products(&mut self, actions: f64, independent: bool) {
+        if let [(_, drop)] = self.items.as_slice() {
+            self.products = Some(Products::Single(*drop));
+            return;
+        }
+        let Some((_, first)) = self.items.first() else {
+            return;
+        };
+        let unit = self
+            .items
+            .iter()
+            .fold(first.quantity as usize, |mut a, (_, drop)| {
+                let mut b = drop.quantity as usize;
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            });
+        if unit == 0 || actions <= 0. {
+            return;
+        }
+        let mut probabilities = vec![1.];
+        for (_, drop) in &self.items {
+            let count = drop.quantity as usize / unit;
+            let chance = (drop.events_per_hour / actions).clamp(0., 1.);
+            let width = if drop.double > 0. {
+                count.saturating_mul(2)
+            } else {
+                count
+            };
+            // Live rune packs need at most eight states. Avoid unbounded
+            // expansion on modded recipes with wildly different batch sizes.
+            let old = probabilities.len();
+            let size = if independent {
+                old.saturating_add(width)
+            } else {
+                old.max(width.saturating_add(1))
+            };
+            if size > 17 {
+                return;
+            }
+            probabilities.resize(size, 0.);
+            if independent {
+                for i in (0..old).rev() {
+                    let hit = probabilities[i] * chance;
+                    probabilities[i] -= hit;
+                    probabilities[i + count] += hit * (1. - drop.double);
+                    if drop.double > 0. {
+                        probabilities[i + count * 2] += hit * drop.double;
+                    }
+                }
+            } else {
+                probabilities[0] -= chance;
+                probabilities[count] += chance * (1. - drop.double);
+                if drop.double > 0. {
+                    probabilities[count * 2] += chance * drop.double;
+                }
+            }
+        }
+        self.products = Some(Products::Multiple {
+            actions_per_hour: actions,
+            unit: unit as f64,
+            probabilities,
+        });
+    }
+
+    pub(super) fn output_rate(&self, goal: f64, steady: f64) -> f64 {
+        match &self.products {
+            Some(Products::Single(drop)) if goal > 0. => drop.completion_rate(goal),
+            Some(Products::Single(drop)) => drop.rate(),
+            Some(Products::Multiple {
+                actions_per_hour,
+                unit,
+                probabilities,
+            }) if goal > 0. => {
+                let n = (goal / unit).ceil() as u64;
+                goal * actions_per_hour / expected_actions(n, probabilities)
+            }
+            Some(Products::Multiple {
+                actions_per_hour,
+                unit,
+                probabilities,
+            }) => {
+                actions_per_hour
+                    * unit
+                    * probabilities
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| i as f64 * p)
+                        .sum::<f64>()
+            }
+            None => steady,
+        }
+    }
+}
+
+// Advance [E(n), E(n-1), ..., 1] by a power of the one-craft recurrence.
+// Remove misses by conditioning on positive output. The constant term is
+// the expected number of crafts until one positive payout. Logarithmic in
+// the goal, even for the 4.5 million rune task.
+fn expected_actions(mut n: u64, probabilities: &[f64]) -> f64 {
+    let size = probabilities.len();
+    let positive = probabilities[1..].iter().sum::<f64>();
+    if positive <= 0. {
+        return f64::INFINITY;
+    }
+    let mut matrix = vec![0.; size * size];
+    for (i, p) in probabilities[1..].iter().enumerate() {
+        matrix[i] = p / positive;
+    }
+    matrix[size - 1] = 1. / positive;
+    for i in 1..size - 1 {
+        matrix[i * size + i - 1] = 1.;
+    }
+    matrix[size * size - 1] = 1.;
+    let mut state = vec![0.; size];
+    state[size - 1] = 1.;
+    while n > 0 {
+        if n % 2 == 1 {
+            state = matrix
+                .chunks_exact(size)
+                .map(|row| row.iter().zip(&state).map(|(a, b)| a * b).sum())
+                .collect();
+        }
+        n >>= 1;
+        if n == 0 {
+            break;
+        }
+        let mut square = vec![0.; matrix.len()];
+        for (i, row) in matrix.chunks_exact(size).enumerate() {
+            for (&a, right) in row.iter().zip(matrix.chunks_exact(size)) {
+                if a == 0. {
+                    continue;
+                }
+                for (j, &b) in right.iter().enumerate() {
+                    square[i * size + j] += a * b;
+                }
+            }
+        }
+        matrix = square;
+    }
+    state[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubled_rewards_count_whole_successes_and_misses() {
+        for d in [0., 0.01, 0.5, 0.9999, 1.] {
+            let drop = Drop {
+                events_per_hour: 30.,
+                quantity: 3.,
+                double: d,
+            };
+            let mut expected = vec![0.];
+            for n in 1usize..=100 {
+                let actions = 1. + (1. - d) * expected[n - 1] + d * expected[n.saturating_sub(2)];
+                expected.push(actions);
+                for target in [n * 3 - 2, n * 3] {
+                    let t = target as f64;
+                    assert!((t / drop.completion_rate(t) * 30. - actions).abs() < 1e-10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_and_exclusive_payouts_have_different_stopping_times() {
+        let mut rolls = Payouts::default();
+        rolls.add("a", 30., 2., 0.);
+        rolls.add("b", 30., 2., 0.);
+        rolls.finish_products(60., true);
+        assert_eq!(rolls.output_rate(0., 0.), 120.);
+        assert_eq!(rolls.output_rate(1., 0.), 45.);
+        assert_eq!(rolls.item_rate("a", 1., 60.), 30.);
+        assert_eq!(rolls.item_rate("a", 1., 75.), 75.);
+        rolls.finish_products(60., false);
+        assert_eq!(rolls.output_rate(1., 0.), 60.);
+        assert_eq!(rolls.output_rate(3., 0.), 90.);
+    }
+
+    #[test]
+    fn variable_packs_charge_for_the_first_success_and_its_overshoot() {
+        let mut rolls = Payouts::default();
+        // 20 completion rolls per hour, one chance in 20. A successful
+        // roll awards 2-4 units, so a one-unit gap still takes an hour.
+        rolls.add_roll("fragment", 1., [2, 4], [0., 0.], |x| x as usize);
+        assert_eq!(rolls.item_rate("fragment", 1., 3.), 1.);
+        assert_eq!(rolls.item_rate("fragment", 2., 3.), 2.);
+        // One more drop is required only when the first pack is two.
+        assert!((rolls.item_rate("fragment", 3., 3.) - 2.25).abs() < 1e-12);
+        rolls.add_roll("bone", 10., [0, 1], [0.5, 0.5], |x| x as usize);
+        assert_eq!(rolls.item_rate("bone", 1., 11.25), 5.);
+        assert_eq!(rolls.item_rate("bone", 0., 11.25), 11.25);
+    }
+
+    #[test]
+    fn rune_pack_recurrence_matches_direct_calculation() {
+        let mut rolls = Payouts::default();
+        for id in ["a", "b", "c", "d"] {
+            rolls.add(id, 0.5, 2., 0.);
+        }
+        rolls.finish_products(1., true);
+        let mut direct = vec![0.];
+        for n in 1usize..=200 {
+            let mean = (16.
+                + [4., 6., 4., 1.]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| p * direct[n.saturating_sub(i + 1)])
+                    .sum::<f64>())
+                / 15.;
+            direct.push(mean);
+            let goal = (n * 2 - 1) as f64;
+            assert!((goal / rolls.output_rate(goal, 0.) - mean).abs() < 1e-9);
+        }
+        let large = 4_500_000.;
+        let actions = large / rolls.output_rate(large, 0.);
+        assert!((1_125_000. ..1_125_001.).contains(&actions), "{actions}");
+    }
+}

@@ -34,6 +34,61 @@ pub struct CurrencySummaryDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemRatingDto {
+    pub label: String,
+    pub value: f64,
+    pub unit: String,
+}
+
+mod item_effects;
+use mi2_data::statistic_inputs;
+
+fn equipment_ratings(catalog: &GameCatalog, item: &Item) -> Vec<ItemRatingDto> {
+    let Some(equipment) = &item.capabilities.equipment else {
+        return Vec::new();
+    };
+    let mut ratings = Vec::new();
+    for (id, &value) in &equipment.stats.stats {
+        if value == 0.0 {
+            continue;
+        }
+        let stat = catalog.combat_stats.get(id);
+        let label = stat.map_or_else(
+            || id.rsplit(':').next().unwrap_or(id).to_string(),
+            |s| s.display_name.clone(),
+        );
+        let (value, unit) = if id == "MelvorBase:AttackInterval" {
+            (value / 1000.0, "s")
+        } else if stat.is_some_and(|s| s.is_percent) {
+            (value * 100.0, "%")
+        } else {
+            (value, "")
+        };
+        ratings.push(ItemRatingDto {
+            label,
+            value,
+            unit: unit.into(),
+        });
+    }
+    for (label, table) in [
+        ("Power", &equipment.stats.power_ratings),
+        ("Protection", &equipment.stats.protection_ratings),
+    ] {
+        for (id, &value) in table {
+            if value != 0.0 {
+                let damage_type = id.rsplit(':').next().unwrap_or(id);
+                ratings.push(ItemRatingDto {
+                    label: format!("{damage_type} {label}"),
+                    value,
+                    unit: String::new(),
+                });
+            }
+        }
+    }
+    ratings
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemSummaryDto {
     pub id: String,
     pub display_name: String,
@@ -64,6 +119,18 @@ pub struct ItemSummaryDto {
     #[serde(default)]
     pub required_ammo_type: Option<String>,
     pub base_healing: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub food_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub food_modifiers: Vec<mi2_data::ComponentModifier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equipment_ratings: Vec<ItemRatingDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equipment_effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toolbelt_effects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub special_attacks: Vec<String>,
     pub can_equip_quantity: bool,
     pub equipment_requirements: Vec<Requirement>,
     pub toolbelt_requirements: Vec<Requirement>,
@@ -105,6 +172,8 @@ pub struct RecipeSummaryDto {
     pub target: ChainTarget,
     pub product_item_ids: Vec<String>,
     pub ingredient_item_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingredients: Vec<ItemQty>,
     pub base_experience: f64,
     pub base_interval: f64,
     pub requirements: Vec<Requirement>,
@@ -397,6 +466,10 @@ pub struct RanchingAnimalSummaryDto {
     pub base_variant: Option<String>,
     pub variants: Vec<String>,
     pub products: Vec<ItemQty>,
+    #[serde(default)]
+    pub eats: Vec<ItemQty>,
+    #[serde(default)]
+    pub treats: Vec<mi2_data::RanchingTreat>,
     pub requirements: Vec<Requirement>,
 }
 
@@ -479,6 +552,12 @@ pub struct WeaponTypeSummaryDto {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CatalogIndexDto {
+    /// Existing stacks whose size cannot affect acquisition or equipment.
+    #[serde(default)]
+    pub planner_output_only: BTreeSet<String>,
+    /// Absent for unknown rules. Clients then retain every saved counter.
+    #[serde(default)]
+    pub statistic_inputs: Option<statistic_inputs::StatisticInputs>,
     pub namespace: String,
     pub fingerprint: Option<GameFingerprint>,
     pub skills: Vec<SkillSummaryDto>,
@@ -587,6 +666,103 @@ fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+fn planner_output_only(c: &GameCatalog) -> BTreeSet<String> {
+    // Keep a negative dependency on every possible input, including sources
+    // that are currently locked. A newly owned item must still invalidate.
+    let mut ids: BTreeSet<_> = c
+        .items
+        .values()
+        .filter(|i| {
+            i.capabilities == Default::default() && !i.bank_tags.iter().any(|t| t.is_ingredient)
+        })
+        .map(|i| i.id.clone())
+        .collect();
+    let mut costs = |bundle: &CostBundle| {
+        for i in &bundle.items {
+            ids.remove(&i.item_id);
+        }
+    };
+    for r in c.artisan_recipes.values() {
+        costs(&r.ingredients);
+    }
+    for r in c.cooking_recipes.values() {
+        costs(&r.ingredients);
+    }
+    for r in c.herblore_recipes.values() {
+        costs(&r.ingredients);
+    }
+    for r in c.firemaking_recipes.values() {
+        costs(&r.ingredients);
+    }
+    for r in c.farming_plots.values() {
+        costs(&r.costs);
+    }
+    for r in c.farming_recipes.values() {
+        costs(&r.ingredients);
+        costs(&r.automation_costs);
+    }
+    for r in c.grain_mill_recipes.values() {
+        costs(&r.ingredients);
+    }
+    for r in c.ranching_lands.values() {
+        costs(&r.costs);
+    }
+    for r in c.ranching_enclosures.values() {
+        costs(&r.costs);
+    }
+    for r in c.ranching_enclosure_upgrades.values() {
+        costs(&r.costs);
+    }
+    for r in c.ranching_animals.values() {
+        costs(&r.purchase_costs);
+    }
+    for r in c.shop_purchases.values() {
+        costs(&r.costs);
+    }
+    for r in c.item_upgrades.values() {
+        costs(&r.costs);
+    }
+    for bundle in c
+        .agility_courses
+        .values()
+        .filter_map(|r| r.entry_cost.as_ref())
+        .chain(
+            c.agility_obstacles
+                .values()
+                .filter_map(|r| r.shortcut_costs.as_ref()),
+        )
+    {
+        costs(bundle);
+    }
+    for id in c
+        .hunting_animals
+        .values()
+        .filter_map(|a| a.preferred_bait.as_ref())
+    {
+        ids.remove(id);
+    }
+    for r in c.ranching_animals.values() {
+        for i in &r.eats {
+            ids.remove(&i.item_id);
+        }
+        for i in &r.treats {
+            ids.remove(&i.item_id);
+        }
+    }
+    for i in c
+        .magic_spells
+        .values()
+        .flat_map(|r| &r.rune_costs)
+        .chain(c.imbuements.values().flat_map(|r| &r.rune_costs))
+    {
+        ids.remove(&i.item_id);
+    }
+    for id in c.item_upgrades.values().flat_map(|r| &r.root_items) {
+        ids.remove(id);
+    }
+    ids
+}
+
 /// Builds a lightweight, UI-ready, strictly Tier-1-clean [`CatalogIndexDto`] from `catalog`.
 ///
 /// Guarantees zero Tier-1 stripped entries (`FiremakingBonfire`, `ShopPurchase:UnlockBonfire`,
@@ -606,7 +782,7 @@ pub fn build_catalog_index(
         }
     }
 
-    let skills = catalog
+    let mut skills: Vec<_> = catalog
         .skills
         .values()
         .map(|s| SkillSummaryDto {
@@ -618,6 +794,9 @@ pub fn build_catalog_index(
             requirements: s.requirements.clone(),
         })
         .collect();
+    skills.sort_by_key(|s| {
+        catalog.skill_sidebar_order.iter().position(|id| id == &s.id).unwrap_or(usize::MAX)
+    });
 
     let mut currencies: Vec<CurrencySummaryDto> = catalog
         .currencies
@@ -682,6 +861,25 @@ pub fn build_catalog_index(
                 ammo_type: eq.and_then(|e| e.ammo_type.clone()),
                 required_ammo_type: wp.and_then(|w| w.required_ammo_type.clone()),
                 base_healing: fd.map(|f| f.base_healing),
+                food_scope: fd
+                    .and_then(|f| f.bonuses_component.as_ref())
+                    .map(|c| c.entity.clone()),
+                food_modifiers: fd
+                    .and_then(|f| f.bonuses.as_ref())
+                    .map(|bundle| bundle.component.clone())
+                    .unwrap_or_default(),
+                equipment_ratings: equipment_ratings(catalog, it),
+                equipment_effects: eq
+                    .map(|e| item_effects::effects(catalog, e.bonuses.as_ref(), &e.consumes_on))
+                    .unwrap_or_default(),
+                toolbelt_effects: tb
+                    .map(|t| item_effects::effects(catalog, t.bonuses.as_ref(), &t.consumes_on))
+                    .unwrap_or_default(),
+                special_attacks: eq
+                    .into_iter()
+                    .flat_map(|e| &e.attacks)
+                    .map(|attack| item_effects::attack(catalog, attack))
+                    .collect(),
                 can_equip_quantity: eq.is_some_and(|e| e.can_equip_quantity)
                     || tb.is_some_and(|t| t.can_equip_quantity),
                 equipment_requirements: eq.map(|e| e.requirements.clone()).unwrap_or_default(),
@@ -743,6 +941,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_woodcutting_recipe_requirements(r),
@@ -773,6 +972,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_mining_recipe_requirements(r),
@@ -802,6 +1002,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: (r.base_min_interval + r.base_max_interval) * 0.5,
             requirements: catalog.effective_fishing_recipe_requirements(r),
@@ -821,10 +1022,15 @@ pub fn build_catalog_index(
                 recipe_id: r.id.clone(),
                 alternative_reward_mode_id: None,
             }),
-            product_item_ids: dedup_sorted(r.products.iter().map(|p| p.item_id.clone())),
+            product_item_ids: dedup_sorted(
+                r.possible_products()
+                    .filter(|p| p.quantity > 0)
+                    .map(|p| p.item_id.clone()),
+            ),
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.steps.max(1) as f64,
             requirements: catalog.effective_artisan_recipe_requirements(r),
@@ -846,6 +1052,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_cooking_recipe_requirements(r),
@@ -867,6 +1074,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_preparing_interval
                 + r.base_heating_interval
@@ -892,6 +1100,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_firemaking_recipe_requirements(r),
@@ -919,6 +1128,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: a.base_experience,
             base_interval: avg_steps * avg_track + avg_trap,
             requirements: catalog.effective_hunting_animal_requirements(a),
@@ -933,6 +1143,11 @@ pub fn build_catalog_index(
                 .iter()
                 .flat_map(|ec| ec.items.iter().map(|i| i.item_id.clone())),
         );
+        let ingredient_qtys: Vec<ItemQty> = c
+            .entry_cost
+            .iter()
+            .flat_map(|ec| ec.items.iter().cloned())
+            .collect();
         for path_id in &c.paths {
             let path_obj = catalog.agility_course_paths.get(path_id);
             let path_name = path_obj
@@ -977,6 +1192,7 @@ pub fn build_catalog_index(
                 }),
                 product_item_ids: dedup_sorted(products),
                 ingredient_item_ids: ingredients.clone(),
+                ingredients: ingredient_qtys.clone(),
                 base_experience,
                 base_interval,
                 requirements: eff_reqs.clone(),
@@ -1003,6 +1219,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(products),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: r.base_experience,
             base_interval: r.base_interval * r.stages.max(1) as f64,
             requirements: catalog.effective_thieving_recipe_requirements(r),
@@ -1022,6 +1239,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: Vec::new(),
             ingredient_item_ids: Vec::new(),
+            ingredients: Vec::new(),
             base_experience: c.base_experience,
             base_interval: c.base_interval,
             requirements: catalog.effective_astrology_constellation_requirements(c),
@@ -1046,6 +1264,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: r.base_interval,
             requirements: catalog.effective_farming_recipe_requirements(r),
@@ -1067,6 +1286,7 @@ pub fn build_catalog_index(
             ingredient_item_ids: dedup_sorted(
                 r.ingredients.items.iter().map(|i| i.item_id.clone()),
             ),
+            ingredients: r.ingredients.items.clone(),
             base_experience: r.base_experience,
             base_interval: BASE_GRAIN_MILL_INTERVAL_MS,
             requirements: catalog.effective_grain_mill_recipe_requirements(r),
@@ -1087,6 +1307,7 @@ pub fn build_catalog_index(
             }),
             product_item_ids: dedup_sorted(a.products.iter().map(|p| p.item_id.clone())),
             ingredient_item_ids: dedup_sorted(a.eats.iter().map(|e| e.item_id.clone())),
+            ingredients: a.eats.clone(),
             base_experience: a.base_experience,
             base_interval: a.product_interval,
             requirements: catalog.effective_ranching_animal_requirements(a),
@@ -1539,6 +1760,8 @@ pub fn build_catalog_index(
             base_variant: a.base_variant.clone(),
             variants: a.variants.iter().map(|v| v.variant_id.clone()).collect(),
             products: a.products.clone(),
+            eats: a.eats.clone(),
+            treats: a.treats.clone(),
             requirements: catalog.effective_ranching_animal_requirements(a),
         })
         .collect();
@@ -1654,6 +1877,8 @@ pub fn build_catalog_index(
         .collect();
 
     CatalogIndexDto {
+        planner_output_only: planner_output_only(catalog),
+        statistic_inputs: catalog.acquisition_index.statistic_inputs.clone(),
         namespace: catalog.namespace.clone(),
         fingerprint,
         skills,
@@ -1704,5 +1929,126 @@ pub fn build_catalog_index(
         icon_urls,
         unmodeled_schema_warnings: catalog.unmodeled_schema_warnings.clone(),
         tier1_stats: catalog.tier1_stats.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        FarmingPlot, ItemCapabilities, RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand,
+    };
+
+    fn plain_item(id: &str) -> Item {
+        Item {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GP".to_string(),
+                quantity: 1,
+            },
+            bank_tags: Vec::new(),
+            capabilities: ItemCapabilities::default(),
+            ignore_completion: false,
+        }
+    }
+
+    fn cost_of(item_id: &str, quantity: i64) -> CostBundle {
+        CostBundle {
+            items: vec![ItemQty {
+                item_id: item_id.to_string(),
+                quantity,
+            }],
+            currencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn planner_output_only_excludes_ranching_repair_and_plot_land_upgrade_costs() {
+        let mut catalog = GameCatalog::default();
+        for id in [
+            "MelvorBase:RepairPlank",
+            "MelvorBase:LandTimber",
+            "MelvorBase:UpgradeNail",
+            "MelvorBase:PlotStone",
+            "MelvorBase:PureOutput",
+        ] {
+            catalog.items.insert(id.to_string(), plain_item(id));
+        }
+
+        catalog.ranching_enclosures.insert(
+            "MelvorBase:FencePen".to_string(),
+            RanchingEnclosure {
+                id: "MelvorBase:FencePen".to_string(),
+                display_name: "Fence Pen".to_string(),
+                icon: String::new(),
+                category: None,
+                animals: Vec::new(),
+                animal_limit: 2,
+                costs: cost_of("MelvorBase:RepairPlank", 25),
+                upgrades_to: None,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.ranching_lands.insert(
+            "MelvorBase:Meadow".to_string(),
+            RanchingLand {
+                id: "MelvorBase:Meadow".to_string(),
+                display_name: "Meadow".to_string(),
+                icon: String::new(),
+                costs: cost_of("MelvorBase:LandTimber", 50),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.ranching_enclosure_upgrades.insert(
+            "MelvorBase:AutoFeeder".to_string(),
+            RanchingEnclosureUpgrade {
+                id: "MelvorBase:AutoFeeder".to_string(),
+                display_name: "Auto Feeder".to_string(),
+                icon: String::new(),
+                bonuses: Vec::new(),
+                costs: cost_of("MelvorBase:UpgradeNail", 15),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.farming_plots.insert(
+            "MelvorBase:Allotment1".to_string(),
+            FarmingPlot {
+                id: "MelvorBase:Allotment1".to_string(),
+                display_name: "Allotment 1".to_string(),
+                category: "MelvorBase:Allotment".to_string(),
+                costs: cost_of("MelvorBase:PlotStone", 10),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+
+        let dto = build_catalog_index(&catalog, None);
+        assert!(
+            !dto.planner_output_only.contains("MelvorBase:RepairPlank"),
+            "Ranching enclosure repair input must not be marked planner_output_only"
+        );
+        assert!(
+            !dto.planner_output_only.contains("MelvorBase:LandTimber"),
+            "Ranching land cost item must not be marked planner_output_only"
+        );
+        assert!(
+            !dto.planner_output_only.contains("MelvorBase:UpgradeNail"),
+            "Ranching enclosure upgrade cost item must not be marked planner_output_only"
+        );
+        assert!(
+            !dto.planner_output_only.contains("MelvorBase:PlotStone"),
+            "Farming plot cost item must not be marked planner_output_only"
+        );
+        assert!(
+            dto.planner_output_only.contains("MelvorBase:PureOutput"),
+            "True output-only item should remain in planner_output_only"
+        );
     }
 }

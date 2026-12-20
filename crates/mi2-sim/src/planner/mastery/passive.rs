@@ -1,0 +1,540 @@
+use super::*;
+use crate::mastery::{passive_goal_increments, replay_passive_batch};
+use crate::passive::{
+    PassiveDemand, PassiveGoal, PassiveSlotRef, PassiveTrialOutcome, training_slots,
+};
+use crate::skills::standard_xp_for_level;
+
+const ALIVE: &str = "MelvorBase:RanchingAnimalTimeSpentAliveStatistic";
+
+fn goal<'a>(catalog: &'a GameCatalog, row: &MasteryRushTaskRow) -> Option<&'a serde_json::Value> {
+    let task = catalog.mastery_guild_tasks.get(&row.task_id);
+    task.and_then(|task| {
+        task.goal
+            .as_ref()
+            .or(task.condition_goal.as_ref())
+            .or_else(|| catalog.mastery_guild_triggers.get(&task.id))
+    })
+}
+
+fn remaining(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    row: &MasteryRushTaskRow,
+) -> Result<f64> {
+    let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
+        return Err(invalid("Missing passive guild activity"));
+    };
+    let goal = goal(catalog, row);
+    let kind = goal.and_then(|g| g["Type"].as_str());
+    Ok(match kind {
+        _ if row.category_id == "LevelBridge" || kind == Some("MelvorBase:Level") => {
+            let level = profile.skill_level(skill);
+            let xp = profile.skills.get(skill).map_or(0., |s| s.xp);
+            standard_xp_for_level(row.target_progress as u32) - xp.max(standard_xp_for_level(level))
+        }
+        Some("MelvorBase:ItemStatistic") => {
+            let data = &goal.unwrap()["Data"];
+            let item = data["Item"]
+                .as_str()
+                .ok_or_else(|| invalid("Missing guild item"))?;
+            let stat = data["Statistic"]
+                .as_str()
+                .ok_or_else(|| invalid("Missing guild statistic"))?;
+            row.target_progress - profile.item_statistic(stat, item)
+        }
+        Some("MelvorBase:RanchingAnimalStatistic")
+            if goal.is_some_and(|g| {
+                g["Data"]["Statistic"] == ALIVE && g["Data"]["Animal"] == target.target_id()
+            }) =>
+        {
+            row.target_progress - profile.ranching_animal_statistic(ALIVE, target.target_id())
+        }
+        Some("MelvorBase:RanchingSameAnimalCount") => {
+            if achieved(catalog, profile, skill, &row.task_id, row.target_progress) {
+                return Ok(0.);
+            }
+            goal.and_then(|g| g["Data"]["MinimumCount"].as_f64())
+                .ok_or_else(|| invalid("Missing animal count"))?
+        }
+        Some(
+            "MelvorBase:FarmingHarvestRecipe"
+            | "MelvorBase:ActionGainItemValue"
+            | "MelvorBase:RanchingPetAnimal",
+        ) => {
+            let saved = profile
+                .mastery_guild_task_progress
+                .get(skill)
+                .and_then(|s| s.get(&row.task_id));
+            if saved.is_some_and(|s| s.completed) {
+                return Ok(0.);
+            }
+            row.target_progress - saved.map_or(0., |s| s.progress)
+        }
+        _ => return Err(invalid(format!("Unsupported passive goal {}", row.title))),
+    })
+}
+
+// Each Rush stage quotes only the residual work left by the preceding
+// stage. Restore the live gap when deciding which stop to try first. The
+// actual event counters decide whether another batch is needed.
+fn order_hours(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill: &str,
+    row: &MasteryRushTaskRow,
+) -> Result<f64> {
+    let left = remaining(catalog, profile, skill, row)?.max(0.);
+    if left <= 1e-9 {
+        return Ok(0.);
+    }
+    if row.category_id == "LevelBridge"
+        || goal(catalog, row).is_some_and(|g| g["Type"] == "MelvorBase:Level")
+    {
+        return Ok(row.supply_bill.active_hours);
+    }
+    Ok(row.supply_bill.active_hours * left / row.remaining_progress.max(1e-9))
+}
+
+// The rank may advance while an enclosure is already running. Keeping those
+// animals and the same settings changes nothing until their next real event.
+fn continues(
+    path: &Path,
+    row: &MasteryRushTaskRow,
+    slots: &[crate::passive::PassiveSlotDetail],
+) -> bool {
+    let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
+        return false;
+    };
+    !slots.is_empty()
+        && slots.iter().all(|s| match &s.slot {
+            PassiveSlotRef::RanchingEnclosure {
+                land_id,
+                enclosure_id,
+                ..
+            } => path
+                .ranching
+                .continues(land_id, target.target_id(), enclosure_id),
+            _ => false,
+        })
+        && path.ledger.steps.iter().rev().any(|s| {
+            s.step.activity_id == target.target_id()
+                && (s.finish_hours - path.cost()).abs() <= 1e-9
+                && s.step.setup_key == treat_key(row)
+        })
+}
+
+fn treat_key(row: &MasteryRushTaskRow) -> String {
+    match &row.supply_bill.supplied_treats {
+        None => String::new(),
+        Some(ids) if ids.is_empty() => "banked-treats".into(),
+        Some(ids) => format!("replenish-treats:{ids:?}"),
+    }
+}
+
+type Work<'a> = (usize, &'a MasteryRushTaskRow);
+
+struct Harvest<'a> {
+    row: &'a MasteryRushTaskRow,
+    result: PassiveTrialOutcome,
+}
+
+impl Context<'_> {
+    // Gathering feed can move the start to another window or advance a
+    // task. Requote all jobs from the same checkpoint and random streams.
+    fn prepare_passive<'a>(
+        &self,
+        p: &mut Path,
+        t: &Task,
+        rows: &[Work<'a>],
+        seed: u64,
+    ) -> Result<(Vec<Harvest<'a>>, bool)> {
+        let catalog = self.catalog();
+        let skill = &t.skill;
+        let mut prepared = None;
+        let mut order = Stock::new();
+        for _ in 0..8 {
+            self.check()?;
+            let candidate = prepared.as_ref().unwrap_or(p);
+            let profile = &candidate.ledger.profile;
+            let mut jobs = vec![];
+            let mut continuing = true;
+            for &(index, row) in rows {
+                let needed = remaining(catalog, profile, skill, row)?;
+                if needed <= 1e-9 {
+                    continue;
+                }
+                if let Some(level) = row.unlocked_at_level
+                    && profile.skill_level(skill) < level
+                {
+                    return Err(invalid(format!("{} requires level {level}", row.title)));
+                }
+                let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
+                    return Err(invalid("Missing passive guild activity"));
+                };
+                let demand = PassiveDemand {
+                    demand_id: row.task_id.clone(),
+                    target: target.clone(),
+                    use_treats: row.supply_bill.supplied_treats.is_some(),
+                    supplied_treats: row.supply_bill.supplied_treats.clone(),
+                    ..PassiveDemand::farming("", 1)
+                };
+                let mut plan = training_slots(catalog, profile, demand);
+                plan.ranching = candidate.ranching.clone();
+                if let Some(alloc) = plan.allocations.first_mut() {
+                    alloc.assigned_slots.retain(|s| match &s.slot {
+                        PassiveSlotRef::RanchingEnclosure { land_id, .. } => candidate
+                            .ranching
+                            .can_stock(profile, land_id, target.target_id()),
+                        _ => true,
+                    });
+                    continuing &= continues(candidate, row, &alloc.assigned_slots);
+                }
+                jobs.push((index, row, plan, needed));
+            }
+            let start = if continuing {
+                candidate.cost()
+            } else {
+                candidate.ready()
+            };
+            let mut batches = Vec::with_capacity(jobs.len());
+            let mut needs = Stock::new();
+            // Parallel pens share one bank. Reserve each finite treat as
+            // it is spent, even when the next pen has the same preference.
+            let mut available = std::borrow::Cow::Borrowed(profile);
+            let mut bank_only = Stock::new();
+            for (index, row, mut plan, needed) in jobs {
+                // A herd can reach an age and collect its drops in the
+                // same uninterrupted run while other pens are working.
+                let mut items = Stock::new();
+                let mut minutes = 0;
+                if goal(catalog, row).is_some_and(|g| {
+                    matches!(
+                        g["Type"].as_str(),
+                        Some("MelvorBase:ItemStatistic" | "MelvorBase:RanchingAnimalStatistic")
+                    )
+                }) && skill == "MelvorBase:Ranching"
+                {
+                    for other in &t.rows {
+                        if other.best_activity_target != row.best_activity_target
+                            || other.supply_bill.supplied_treats != row.supply_bill.supplied_treats
+                            || other
+                                .unlocked_at_level
+                                .is_some_and(|level| profile.skill_level(skill) < level)
+                        {
+                            continue;
+                        }
+                        let Some(g) = goal(catalog, other) else {
+                            continue;
+                        };
+                        let left = remaining(catalog, profile, skill, other)?;
+                        if left <= 1e-9 {
+                            continue;
+                        }
+                        if g["Type"] == "MelvorBase:RanchingAnimalStatistic" {
+                            minutes = minutes.max(((left * 60. - 1e-8).ceil() as u64).max(1));
+                        } else if g["Type"] == "MelvorBase:ItemStatistic"
+                            && let Some(id) = g["Data"]["Item"].as_str()
+                        {
+                            let n = items.entry(id.to_owned()).or_default();
+                            *n = (*n).max(((left - 1e-9).ceil() as u64).max(1));
+                        }
+                    }
+                }
+                let combined = (!items.is_empty() && (minutes > 0 || items.len() > 1)).then_some(
+                    PassiveGoal::Ranching {
+                        minutes,
+                        items: &items,
+                    },
+                );
+                let result = replay_passive_batch(
+                    catalog,
+                    &available,
+                    &mut plan,
+                    goal(catalog, row),
+                    needed,
+                    seed.wrapping_add(index as u64),
+                    self.token,
+                    start,
+                    combined,
+                );
+                self.check()?;
+                let res = result
+                    .ok_or_else(|| invalid(format!("{} has no feasible harvest", row.title)))?;
+                if let Some(supplied) = &row.supply_bill.supplied_treats
+                    && let Some(animal) = catalog.ranching_animals.get(plan.allocations[0].demand.target.target_id())
+                {
+                    for treat in &animal.treats {
+                        let id = &treat.item_id;
+                        if supplied.contains(id) || animal.eats.iter().chain(&animal.purchase_costs.items).any(|i| &i.item_id == id) {
+                            continue;
+                        }
+                        if let Some(&spent) = res.ingredients_consumed.get(id) {
+                            let left = available.owned_pool.bank_quantity(id).saturating_sub(spent);
+                            available.to_mut().owned_pool.set_bank_quantity(id, left);
+                            *bank_only.entry(id.clone()).or_default() += spent;
+                        }
+                    }
+                }
+                for costs in [
+                    &res.ingredients_consumed,
+                    &res.automation_items_consumed,
+                    &res.compost_consumed,
+                    &res.consumables_consumed,
+                    &res.currencies_consumed,
+                ] {
+                    for (id, &n) in costs {
+                        let count = needs.entry(id.clone()).or_default();
+                        *count = count.saturating_add(n);
+                    }
+                }
+                batches.push(Harvest { row, result: res });
+            }
+            if needs.iter().all(|(id, &n)| self.balance(profile, id) >= n) {
+                if let Some(path) = prepared {
+                    *p = path;
+                }
+                return Ok((batches, continuing));
+            }
+            for (id, n) in needs {
+                // A byproduct from an earlier preparation pass may be
+                // used, but must never become a new procurement target.
+                let finite = bank_only.get(&id).copied().unwrap_or(0);
+                let n = n - finite + finite.min(p.ledger.profile.owned_pool.bank_quantity(&id));
+                let held = order.entry(id).or_default();
+                *held = (*held).max(n);
+            }
+            let mut next = p.clone();
+            self.procure(&mut next, &order, seed.wrapping_add(rows[0].0 as u64))?;
+            prepared = Some(next);
+        }
+        Err(invalid(format!(
+            "{} needs a larger supply order after each check-in",
+            rows[0].1.title
+        )))
+    }
+
+    fn harvest(&self, p: &mut Path, t: &Task, rows: &[Work<'_>], seed: u64) -> Result<()> {
+        let catalog = self.catalog();
+        let (batches, continuing) = self.prepare_passive(p, t, rows, seed)?;
+        if batches.is_empty() {
+            return Ok(());
+        }
+        let mut steps = Vec::new();
+        let mut rewards = Vec::new();
+        let mut labels = Vec::new();
+        let grouped = t.rows.iter().any(|r| r.supply_bill.parallel_pen);
+        for Harvest { row, mut result } in batches {
+            let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
+                return Err(invalid("Missing passive guild activity"));
+            };
+            let increments =
+                passive_goal_increments(catalog, &t.skill, target.target_id(), &result);
+            let pet_goal =
+                goal(catalog, row).is_some_and(|g| g["Type"] == "MelvorBase:RanchingPetAnimal");
+            if pet_goal {
+                p.warnings.push("Ranching assumes normal petting when animals request it at check-ins. Manual Pet All may be faster.".into());
+            }
+            let label = if grouped {
+                format!(
+                    "{} · {}",
+                    row.best_activity_name
+                        .as_deref()
+                        .unwrap_or(target.target_id()),
+                    row.title
+                )
+            } else {
+                match (
+                    t.rows.first().and_then(|r| r.best_activity_name.as_deref()),
+                    row.best_activity_name.as_deref(),
+                ) {
+                    (Some(first), Some(chosen)) if first != chosen => {
+                        t.label.replacen(first, chosen, 1)
+                    }
+                    _ => t.label.clone(),
+                }
+            };
+            let label = if let Some(animal) = catalog.ranching_animals.get(target.target_id())
+                && row.supply_bill.supplied_treats.is_some()
+                && !animal.treats.iter().any(|t| result.ingredients_consumed.contains_key(&t.item_id))
+            {
+                label.replace("(with treats)", "(no treats)")
+            } else {
+                label
+            };
+            labels.push(label.clone());
+            let mut step = TimedStep {
+                activity_id: target.target_id().into(),
+                skill_id: t.skill.clone(),
+                setup_key: treat_key(row),
+                label,
+                passive_hours: result.passive_wall_hours,
+                actions: if pet_goal {
+                    result.ranching_pets
+                } else {
+                    result.harvests_completed.values().sum()
+                },
+                outputs: std::mem::take(&mut result.products),
+                inputs: std::mem::take(&mut result.ingredients_consumed),
+                currencies_spent: std::mem::take(&mut result.currencies_consumed),
+                xp_by_skill: std::mem::take(&mut result.xp_by_skill),
+                complete: true,
+                ..Default::default()
+            };
+            for (id, n) in std::mem::take(&mut result.byproducts) {
+                *step.outputs.entry(id).or_default() += n;
+            }
+            for costs in [
+                &result.automation_items_consumed,
+                &result.compost_consumed,
+                &result.consumables_consumed,
+            ] {
+                for (id, &n) in costs {
+                    *step.inputs.entry(id.clone()).or_default() += n;
+                }
+            }
+            let slots = result
+                .successor_ranching
+                .occupied()
+                .map(|id| format!("ranch_land:{id}"))
+                .collect();
+            steps.push((step, slots));
+            rewards.push((result, increments));
+        }
+        let start = p.ledger.steps.len();
+        if !p.ledger.apply_passives(catalog, steps, continuing)? {
+            return Err(invalid(format!(
+                "{} requires separate supplies or enclosures",
+                t.label
+            )));
+        }
+        // Credit by finish time so the global minute clock follows the last
+        // event. No earlier sibling's products can fund a simultaneous launch.
+        rewards.sort_by(|a, b| a.0.passive_wall_hours.total_cmp(&b.0.passive_wall_hours));
+        for (res, increments) in rewards {
+            let profile = &mut p.ledger.profile;
+            crate::mastery::register_pen_updates(catalog, profile, &res);
+            ledger::credit_tasks(catalog, profile, &increments);
+            for (animal, minutes) in res.ranching_animal_minutes_alive {
+                *profile
+                    .ranching_animal_statistics
+                    .entry(ALIVE.into())
+                    .or_default()
+                    .entry(animal)
+                    .or_default() += minutes as f64 / 60.;
+            }
+            profile.farming.plot_assignments.extend(res.successor_plots);
+            p.ranching.apply(res.successor_ranching, profile);
+            p.warnings.extend(res.warnings);
+        }
+        let label = if labels.len() > 1 {
+            format!("Run together · {}", labels.join(" + "))
+        } else {
+            labels.remove(0)
+        };
+        p.phase(start, "Execute", label);
+        Ok(())
+    }
+
+    pub(super) fn passive_task(&self, p: &mut Path, t: &Task, seed: u64) -> Result<()> {
+        if !t.rows.iter().any(|row| row.supply_bill.supplied_treats.as_ref().is_some_and(|ids| !ids.is_empty())) {
+            return self.run_passive_task(p, t, seed);
+        }
+        // A fast quote can still lose a check-in after procurement. Compare
+        // the full scheduled task from the same checkpoint before committing.
+        let mut bank = t.clone();
+        for row in &mut bank.rows {
+            if let Some(ids) = &mut row.supply_bill.supplied_treats {
+                ids.clear();
+            }
+        }
+        let mut baseline = p.clone();
+        let ready = self.run_passive_task(&mut baseline, &bank, seed);
+        self.check()?;
+        let mut funded = p.clone();
+        let result = self.run_passive_task(&mut funded, t, seed);
+        self.check()?;
+        if ready.is_ok() && (result.is_err() || baseline.cost() <= funded.cost()) {
+            *p = baseline;
+        } else {
+            result?;
+            *p = funded;
+        }
+        Ok(())
+    }
+
+    fn run_passive_task(&self, p: &mut Path, t: &Task, seed: u64) -> Result<()> {
+        let catalog = self.catalog();
+        let level = p.ledger.profile.skill_level(&t.skill);
+        let mut rows = t
+            .rows
+            .iter()
+            .map(|r| {
+                let locked = r.unlocked_at_level.is_some_and(|required| level < required);
+                let hours = order_hours(catalog, &p.ledger.profile, &t.skill, r)?;
+                Ok((locked, hours, r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        // Unrestricted pet counts accrue on all the herds. Recompute any
+        // residual after the species-specific runs instead of starting an
+        // additional multi-day order for pets earned during those runs.
+        let generic = |row: &MasteryRushTaskRow| {
+            goal(catalog, row).is_some_and(|g| {
+                g["Type"] == "MelvorBase:RanchingPetAnimal"
+                    && g["Data"]["Animal"].as_str().is_none()
+            })
+        };
+        let parallel = t.rows.iter().any(|r| r.supply_bill.parallel_pen);
+        if parallel {
+            rows.sort_by_key(|(_, _, r)| generic(r));
+        }
+        let mut pending = rows
+            .into_iter()
+            .map(|(_, _, r)| r)
+            .enumerate()
+            .collect::<Vec<_>>();
+        while !pending.is_empty() {
+            let mut batch = vec![];
+            let mut selected = BTreeSet::new();
+            let mut next = vec![];
+            for pair @ (_, row) in pending {
+                if remaining(catalog, &p.ledger.profile, &t.skill, row)? <= 1e-9 {
+                    continue;
+                }
+                let Some(ChainTarget::Passive(target)) = &row.best_activity_target else {
+                    return Err(invalid("Missing passive guild activity"));
+                };
+                if (batch.is_empty() || (parallel && !generic(row)))
+                    && selected.insert(target.target_id())
+                {
+                    batch.push(pair);
+                } else {
+                    next.push(pair);
+                }
+            }
+            pending = next;
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() > 1 {
+                let mut preview = p.clone();
+                match self.harvest(&mut preview, t, &batch, seed) {
+                    Ok(()) => {
+                        *p = preview;
+                        continue;
+                    }
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => {
+                        p.warnings.push("The pens could not be funded or started together. This replay uses separate batches.".into());
+                    }
+                }
+            }
+            for work in batch {
+                self.harvest(p, t, &[work], seed)?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -883,7 +883,16 @@ fn test_sync_and_catalog_command_roundtrip() {
         .get_catalog_index_core()
         .expect("get_catalog_index should succeed after sync");
     assert!(!dto.items.is_empty());
-    assert!(!dto.skills.is_empty());
+    let names = dto.skills.iter()
+        .map(|s| s.id.strip_prefix("MelvorBase:").unwrap_or(&s.id))
+        .collect::<Vec<_>>();
+    assert_eq!(names, [
+        "Attack", "Strength", "Defence", "Hitpoints", "Ranged", "Magic", "Prayer", "Slayer",
+        "Farming", "Ranching",
+        "Woodcutting", "Firemaking", "Fishing", "Cooking", "Mining", "Smithing", "Fletching",
+        "Crafting", "Runecrafting", "Hunting", "Beastcrafting", "Astrology", "Herblore",
+        "Thieving", "Agility",
+    ]);
     assert!(!dto.recipes.is_empty());
     assert!(!dto.enemies.is_empty());
     assert!(!dto.dungeons.is_empty());
@@ -1377,6 +1386,32 @@ fn test_live_steam_end_to_end_ipc_and_dto_export() {
         "Live catalog equipment slots must never include RingSlot2 or UniqueCombatSlot"
     );
 
+    // Check the actual DTO crossing the IPC boundary, including conditional
+    // bonuses. Catalog sync should preserve scope, stat and unit information.
+    let item = |id: &str| catalog_dto.items.iter().find(|i| i.id == id).unwrap();
+    let cake = item("MelvorBase:StrawberryCake");
+    assert_eq!(cake.food_scope.as_deref(), Some("MelvorBase:Combat"));
+    assert!(cake.base_healing.is_some_and(|hp| hp > 0));
+    assert!(
+        cake.food_modifiers
+            .iter()
+            .any(|m| { m.stat.name == "FlatProtectionRating" && m.value > 0.0 })
+    );
+    let pie = item("MelvorBase:MinnowPie");
+    assert!(pie.food_modifiers.iter().any(|m| {
+        m.stat.name == "PercentEvasionRating"
+            && m.condition
+                .as_ref()
+                .is_some_and(|c| c.data["Category"] == "MelvorBase:StandardDungeons")
+    }));
+    let sword = item("MelvorBase:StoneSword");
+    assert!(
+        sword
+            .equipment_ratings
+            .iter()
+            .any(|r| { r.unit == "s" && r.value > 0.0 && r.value < 60.0 })
+    );
+
     // 3. Build live profile (prefer importing local .sav read-only; fallback to level-60 live profile)
     let mut profile = state
         .discover_local_saves_core()
@@ -1639,6 +1674,36 @@ fn test_live_steam_end_to_end_ipc_and_dto_export() {
         fs::write(&export_path, serde_json::to_vec_pretty(&payload).unwrap())
             .expect("must write live DTO export JSON");
     }
+}
+
+#[test]
+fn catalog_index_omits_zero_chance_artisan_products() {
+    let mut catalog = make_synthetic_catalog(None);
+    let smelt_id = "MelvorBase:SmeltCopperBar";
+    let placeholder = ChanceItemQty {
+        item_id: "MelvorBase:NormalLog".to_string(),
+        quantity: 1,
+        chance: 0.0,
+        is_collectable: false,
+    };
+    let smelt = catalog.artisan_recipes.get_mut(smelt_id).unwrap();
+    smelt.products.insert(0, placeholder.clone());
+    let mut repair = smelt.clone();
+    repair.id = "MelvorBase:ShipKeelRepair".to_string();
+    repair.products = vec![placeholder];
+    let repair_id = repair.id.clone();
+    catalog.artisan_recipes.insert(repair_id.clone(), repair);
+
+    let index = build_catalog_index(&catalog, None);
+    let smelt = index.recipes.iter().find(|r| r.id == smelt_id).unwrap();
+    assert_eq!(smelt.product_item_ids, ["MelvorBase:CopperBar"]);
+    let repair = index.recipes.iter().find(|r| r.id == repair_id).unwrap();
+    assert!(repair.product_item_ids.is_empty());
+    assert!(matches!(
+        &repair.target,
+        ChainTarget::SkillAction(SkillActionTarget::Artisan { recipe_id, .. })
+            if recipe_id == &repair_id
+    ));
 }
 
 #[test]
@@ -1929,7 +1994,7 @@ fn test_wave_d_atomic_catalog_channels_dto_requirements_multipath_and_items() {
     assert!(sm_dto.block_slot_requirements[0].is_empty());
     assert_eq!(sm_dto.block_slot_requirements[1], vec![slot_req]);
 
-    // 6. H11, H12 & M6: Atomic (catalog, cache) snapshot, SimChannel::All covers all 6 channels,
+    // 6. H11, H12 & M6: Atomic (catalog, cache) snapshot, SimChannel::All covers every channel,
     //    and pre-linearized cancelled tokens cancel AutoEquip & CombatLab immediately!
     let state = AppState::with_catalog(paths, Arc::new(catalog));
     let snap1 = state.catalog_snapshot().expect("snapshot present");
@@ -1941,9 +2006,15 @@ fn test_wave_d_atomic_catalog_channels_dto_requirements_multipath_and_items() {
         SimChannel::Chain,
         SimChannel::Rankings,
         SimChannel::Alternatives,
+        SimChannel::UpgradeRoi,
+        SimChannel::MasteryRush,
+        SimChannel::QuestProgression,
+        SimChannel::SeedFinder,
         SimChannel::CombatLab,
         SimChannel::AfkSchedule,
         SimChannel::AutoEquip,
+        SimChannel::Planner,
+        SimChannel::Prewarm,
     ];
     let gens_before: Vec<u64> = channels
         .iter()
@@ -1995,4 +2066,119 @@ fn test_wave_d_atomic_catalog_channels_dto_requirements_multipath_and_items() {
         cl_err.is_err() && cl_err.unwrap_err().contains("cancelled"),
         "Superseded CombatLab token must fail immediately with cancellation"
     );
+}
+
+#[test]
+fn sim_cache_disk_bucket_persistence_roundtrips_and_rejects_invalid_names() {
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(temp_app_paths(&tmp));
+
+    assert_eq!(
+        state.load_sim_cache_bucket_core("v10_rankings").unwrap(),
+        None
+    );
+
+    let payload = r#"[{"key":"rk:fp1:sig1","slotKey":"rk:hero:sig1","value":[1,2,3]}]"#;
+    state
+        .save_sim_cache_bucket_core("v10_rankings", payload)
+        .unwrap();
+    assert_eq!(
+        state
+            .load_sim_cache_bucket_core("v10_rankings")
+            .unwrap()
+            .as_deref(),
+        Some(payload)
+    );
+
+    // Overwrite atomically with replaced info
+    let payload2 = r#"[{"key":"rk:fp2:sig1","slotKey":"rk:hero:sig1","value":[4,5]}]"#;
+    state
+        .save_sim_cache_bucket_core("v10_rankings", payload2)
+        .unwrap();
+    assert_eq!(
+        state
+            .load_sim_cache_bucket_core("v10_rankings")
+            .unwrap()
+            .as_deref(),
+        Some(payload2)
+    );
+
+    // Delete cleanly (and deleting missing bucket is a no-op)
+    state.delete_sim_cache_bucket_core("v10_rankings").unwrap();
+    assert_eq!(
+        state.load_sim_cache_bucket_core("v10_rankings").unwrap(),
+        None
+    );
+    state.delete_sim_cache_bucket_core("v10_rankings").unwrap();
+
+    // Reject path traversal / uppercase / empty names
+    assert!(state.save_sim_cache_bucket_core("../escape", "{}").is_err());
+    assert!(state.load_sim_cache_bucket_core("bad/name").is_err());
+    assert!(state.delete_sim_cache_bucket_core("").is_err());
+}
+
+#[test]
+fn route_planner_deserializes_frontend_request_and_honors_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::with_catalog(
+        temp_app_paths(&temp),
+        Arc::new(make_synthetic_catalog(None)),
+    );
+    let mut profile = make_test_profile();
+    let item = state
+        .catalog_snapshot()
+        .unwrap()
+        .0
+        .items
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    profile.owned_pool.set_bank_quantity(&item, 22);
+    let req: mi2_sim::planner::PlannerRequest = serde_json::from_value(serde_json::json!({
+        "profile":profile,"goal":{"Item":{"item_id":item,"quantity":20,"final_bank":true}},
+        "max_upgrades":0,"setup_hours":0.0,"excluded_skills":[],"deep":true
+    }))
+    .unwrap();
+    let token = state.jobs().bump_next_token(SimChannel::Planner);
+    let report = state
+        .plan_route_with_token(req.clone(), token.clone())
+        .unwrap();
+    let result = serde_json::to_value(report).unwrap();
+    assert_eq!(result["fastest"]["hours"], 0.);
+    assert!(result["fewer_switches"].is_null());
+    state.cancel_sim_core(SimChannel::All);
+    assert!(
+        state
+            .plan_route_with_token(req, token)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+}
+
+#[test]
+fn route_planner_next_returns_progress_for_last_skill_below_99() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = make_synthetic_catalog(None);
+    let total = catalog.skills.len();
+    let mut profile = make_test_profile();
+    for id in catalog.skills.keys() {
+        if id != "MelvorBase:Woodcutting" {
+            profile.set_skill_level(id, 99);
+        }
+    }
+    let state = AppState::with_catalog(temp_app_paths(&temp), Arc::new(catalog));
+    let req = serde_json::from_value(serde_json::json!({
+        "profile": profile, "goal": {"Next": {}},
+        "max_upgrades": 0, "setup_hours": 0.0, "excluded_skills": [], "deep": false
+    }))
+    .unwrap();
+    let token = state.jobs().bump_next_token(SimChannel::Planner);
+    let report = state.plan_route_with_token(req, token).unwrap();
+    let result = serde_json::to_value(report).unwrap();
+    assert!(result["fastest"]["hours"].as_f64().unwrap() > 0.);
+    assert_eq!(result["next"]["total"], total);
+    assert_eq!(result["next"]["at_99"], total - 1);
+    let xp = &result["next"]["useful_xp"]["MelvorBase:Woodcutting"];
+    assert!(xp.as_f64().unwrap() > 0.);
 }

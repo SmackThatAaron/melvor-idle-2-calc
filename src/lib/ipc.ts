@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 
+import { normalizeLiveSkillLevels } from "./types";
 import type {
   AfkScheduleOptimizeRequest,
   AfkScheduleReport,
@@ -26,6 +27,9 @@ import type {
   RankingsBatchPayload,
   RankingsCompletePayload,
   SaveImportDto,
+  SeedCatalogEntry,
+  SeedFinderReport,
+  SeedFinderRequest,
   SimChannel,
   SimCompletePayload,
   SimErrorPayload,
@@ -88,7 +92,7 @@ export function listProfiles(): Promise<ProfileSummary[]> {
 }
 
 export function loadProfile(profileId: string): Promise<PlayerProfile> {
-  return invoke<PlayerProfile>("load_profile", { profile_id: profileId });
+  return invoke<PlayerProfile>("load_profile", { profile_id: profileId }).then(normalizeLiveSkillLevels);
 }
 
 export function saveProfile(profile: PlayerProfile): Promise<ProfileSummary> {
@@ -104,7 +108,7 @@ export function cloneProfile(
     source_id: sourceId,
     new_id: newId,
     new_name: newName,
-  });
+  }).then(normalizeLiveSkillLevels);
 }
 
 export function deleteProfile(profileId: string): Promise<void> {
@@ -122,7 +126,7 @@ export function importLocalSave(
   return invoke<SaveImportDto>("import_local_save", {
     path,
     save_to_profiles: saveToProfiles,
-  });
+  }).then((result) => ({ ...result, profile: normalizeLiveSkillLevels(result.profile) }));
 }
 
 // ==================== Simulation, Rankings & Optimizer Commands ====================
@@ -301,6 +305,14 @@ export function prewarmQuestProgression(
   return invoke<QuestProgressionReport>("prewarm_quest_progression", { req });
 }
 
+export function listFarmingSeeds(profile: PlayerProfile): Promise<SeedCatalogEntry[]> {
+  return invoke<SeedCatalogEntry[]>("list_farming_seeds", { profile });
+}
+
+export function planSeedFinder(req: SeedFinderRequest): Promise<SeedFinderReport> {
+  return invoke<SeedFinderReport>("plan_seed_finder", { req });
+}
+
 export function getThievingAdvisories(
   profile: PlayerProfile,
   minSuccessChance?: number | null,
@@ -309,4 +321,22 @@ export function getThievingAdvisories(
     profile,
     min_success_chance: minSuccessChance ?? 0,
   });
+}
+
+// ==================== Persistent Disk Simulation Cache Commands ====================
+
+export function loadSimCacheBucket(bucket: string): Promise<string | null> {
+  return invoke<string | null>("load_sim_cache_bucket", { bucket });
+}
+
+export function saveSimCacheBucket(bucket: string, payload: string): Promise<void> {
+  return invoke<void>("save_sim_cache_bucket", { bucket, payload });
+}
+
+export function deleteSimCacheBucket(bucket: string): Promise<void> {
+  return invoke<void>("delete_sim_cache_bucket", { bucket });
+}
+
+export function planRoute(req: import("./planner").PlannerRequest, background = false) {
+  return invoke<import("./planner").PlannerReport>("plan_route", { req, background });
 }

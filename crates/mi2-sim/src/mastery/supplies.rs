@@ -1,0 +1,1759 @@
+//! Price a task's expected input batch, once, at the current bank state.
+//! Keep hunting setup and procurement separate from the successful-catch rate.
+use super::*;
+use std::sync::{Arc, Mutex, OnceLock};
+use crate::chain::{is_gp_currency, remaining_shop_purchases, shop_purchase_yield};
+use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, currency_balance_key};
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Inputs {
+    pub per_hour: BTreeMap<String, f64>,
+    pub ranch_start: Option<f64>,
+    // A tool or ingredient kept by preservation is a startup requirement
+    // even for a batch with no net consumption. Do not multiply it by hours.
+    pub minimum: Stock,
+    pub reserve: BTreeMap<String, f64>,
+    pub clean: f64,
+    pub baited: f64,
+    pub species: BTreeMap<String, f64>,
+}
+
+impl Inputs {
+    pub fn from_trial(res: &SkillTrialOutcome, hunting: bool, hours: f64) -> Self {
+        let rates = |m: &BTreeMap<String, u64>| {
+            m.iter()
+                .map(|(k, &v)| (k.clone(), v as f64 / hours))
+                .collect()
+        };
+        let mut per_hour: BTreeMap<_, _> = rates(&res.ingredients_consumed);
+        per_hour.extend(rates(&res.currency_spent));
+        if hunting {
+            for (id, &n) in &res.consumables_consumed {
+                *per_hour.entry(id.clone()).or_default() += n as f64 / hours;
+            }
+        }
+        let mut minimum = Stock::new();
+        let mut reserve = BTreeMap::new();
+        for (id, &peak) in &res.preserved_cost_peaks {
+            per_hour.entry(id.clone()).or_default();
+            let (spent, set) = if let Some(saved) = res.preserved_items.get(id) {
+                let spent = res.ingredients_consumed.get(id).copied().unwrap_or(0);
+                (
+                    spent,
+                    spent
+                        .saturating_add(*saved)
+                        .div_ceil(res.actions_completed.max(1)),
+                )
+            } else {
+                // An unfinished artisan step reserves an entire ingredient
+                // set without rolling preservation or paying for that step.
+                let spent = res.ingredients_consumed.get(id)
+                    .or_else(|| res.currency_spent.get(id)).copied().unwrap_or(0);
+                (spent, peak.saturating_sub(spent))
+            };
+            minimum.insert(id.clone(), set);
+            reserve.insert(id.clone(), peak.saturating_sub(spent) as f64);
+        }
+        if hunting {
+            for (id, &peak) in &res.preserved_consumable_peaks {
+                let spent = res.consumables_consumed.get(id).copied().unwrap_or(0);
+                per_hour.entry(id.clone()).or_default();
+                minimum.insert(id.clone(), 1);
+                reserve.insert(id.clone(), peak.saturating_sub(spent) as f64);
+            }
+        }
+        Self {
+            per_hour,
+            minimum,
+            reserve,
+            clean: res.hunting_traps_without_fail as f64 / hours,
+            baited: res.hunting_traps_with_bait as f64 / hours,
+            species: rates(&res.hunting_traps_by_species),
+            ranch_start: None,
+        }
+    }
+
+    fn quantities(&self, id: &str, rate: f64, hours: f64) -> (u64, u64) {
+        if hours <= 0.0 {
+            return (0, 0);
+        }
+        let use_estimate = rate * hours;
+        let spent = (use_estimate - 1e-8).ceil() as u64;
+        let needed =
+            (use_estimate + self.reserve.get(id).copied().unwrap_or(0.) - 1e-8).ceil() as u64;
+        let required = needed.max(self.minimum.get(id).copied().unwrap_or(0));
+        (required, required.saturating_sub(spent))
+    }
+
+    pub fn catches(&self, goal: &serde_json::Value, all: f64) -> f64 {
+        // A species or first-attempt constraint never waives required bait.
+        if goal_bool(goal, "UsingBait") && self.baited <= 0. {
+            return 0.;
+        }
+        if let Some(id) = goal_str(goal, "Species") {
+            self.species.get(id).copied().unwrap_or_default()
+        } else if goal_bool(goal, "WithoutFail") {
+            self.clean
+        } else if goal_bool(goal, "UsingBait") {
+            self.baited
+        } else {
+            all
+        }
+    }
+}
+
+pub(crate) fn hunting_setups(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    animal: &mi2_data::HuntingAnimal,
+) -> Vec<(String, SkillLoadout)> {
+    hunting_setups_with_preview(catalog, profile, animal, false)
+}
+
+pub(crate) fn hunting_setups_with_preview(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    animal: &mi2_data::HuntingAnimal,
+    preview: bool,
+) -> Vec<(String, SkillLoadout)> {
+    let mut variants = vec![];
+    let base = profile.loadout_for_skill("MelvorBase:Hunting");
+    let mut add = |trap: Option<&str>| {
+        let mut lo = base.clone();
+        let slot = |id: &str| ConsumableSlotConfig::new(id, DepletionMode::SelfSustain);
+        lo.trapless_enabled = trap.is_none();
+        lo.trap = trap.map(slot);
+        lo.bait = None;
+        let label = trap.map_or_else(|| "Trapless".to_string(), |id| item_name(catalog, id));
+        variants.push((label.clone(), lo.clone()));
+        if let Some(bait) = animal.preferred_bait.as_deref() {
+            lo.bait = Some(slot(bait));
+            variants.push((format!("{label} · {}", item_name(catalog, bait)), lo));
+        }
+    };
+    if animal.trap_type.is_none()
+        || (animal.enable_trapless
+            && (preview
+                || evaluate_requirements(&animal.trapless_requirements, profile, catalog)
+                    .is_unlocked()))
+    {
+        add(None);
+    }
+    if let Some(kind) = &animal.trap_type {
+        for (id, item) in &catalog.items {
+            if item
+                .capabilities
+                .hunting_trap
+                .as_ref()
+                .is_some_and(|t| &t.trap_type == kind)
+            {
+                add(Some(id));
+            }
+        }
+    }
+    variants
+}
+
+type Stock = BTreeMap<String, u64>;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Bill {
+    pub training: Option<std::sync::Arc<training::Work>>,
+    // None disables treats. An empty set uses only existing bank stock.
+    pub supplied_treats: Option<BTreeSet<String>>,
+    pub(super) pens: Option<super::ranching::Pens>,
+    pub parallel_pen: bool,
+    pub passive_result: Option<std::sync::Arc<PassiveTrialOutcome>>,
+    pub needs: Stock,
+    pub setup: Option<SkillLoadout>,
+    pub actions: f64,
+    pub active_hours: f64,
+    pub hours: f64,
+    pub stock: Stock,
+    pub returned: Stock,
+    pub purchases: Stock,
+    pub detail: Vec<String>,
+    pub journal: Option<(String, f64)>,
+}
+impl Bill {
+    /// Captures finite equipment costs on the activities used to make
+    /// supplies. A self-sustained input already has its own funded node.
+    fn charge_active_consumables(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        funded: &BTreeSet<String>,
+        consumed: &BTreeMap<String, f64>,
+    ) {
+        for (id, &qty) in consumed {
+            if funded.contains(id) || qty <= 0. {
+                continue;
+            }
+            let finite = if id == "MelvorBase:PrayerPoints" {
+                loadout.prayer_depletion_mode == DepletionMode::Deplete
+            } else {
+                crate::chain::is_deplete_consumable_on_loadout_with_unlocks(
+                    catalog,
+                    Some(profile),
+                    loadout,
+                    id,
+                    false,
+                )
+            };
+            if finite {
+                let stock = self.stock.entry(id.clone()).or_default();
+                *stock = stock.saturating_add(qty.round() as u64);
+            }
+        }
+    }
+
+    pub fn commit(&self, catalog: &GameCatalog, profile: &mut PlayerProfile, previous: &Self) {
+        for (id, count) in &self.purchases {
+            let delta = count.saturating_sub(previous.purchases.get(id).copied().unwrap_or(0));
+            let purchased = profile.shop_purchases.entry(id.clone()).or_default();
+            *purchased = purchased.saturating_add(u32::try_from(delta).unwrap_or(u32::MAX));
+        }
+        if let Some((animal, xp)) = &self.journal {
+            use crate::skills::{
+                HUNTING_JOURNAL_LEVEL_CAP, hunting_journal_level_from_xp,
+                hunting_journal_xp_for_level,
+            };
+            let prev = previous
+                .journal
+                .as_ref()
+                .filter(|(id, _)| id == animal)
+                .map_or(0.0, |(_, v)| *v);
+            let j = profile.hunting_journal.entry(animal.clone()).or_default();
+            j.journal_xp = j
+                .journal_xp
+                .max(hunting_journal_xp_for_level(j.journal_level))
+                + (xp - prev).max(0.0);
+            j.journal_level =
+                hunting_journal_level_from_xp(j.journal_xp, HUNTING_JOURNAL_LEVEL_CAP)
+                    .max(j.journal_level);
+        }
+        let mut touched = self
+            .stock
+            .keys()
+            .chain(self.returned.keys())
+            .collect::<BTreeSet<_>>();
+        touched.extend(previous.returned.keys());
+        for id in touched {
+            // Linked milestones quote cumulative needs. Charge only the net
+            // change, including any preserved stack left by the earlier step.
+            let delta = self
+                .stock
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(previous.stock.get(id).copied().unwrap_or(0));
+            let prior_return = previous.returned.get(id).copied().unwrap_or(0);
+            let returned = self.returned.get(id).copied().unwrap_or(0);
+            let pool = &mut profile.owned_pool;
+            if catalog.currencies.contains_key(id) || is_gp_currency(id) {
+                let left = (pool.currency(id).max(0) as u64)
+                    .saturating_add(returned)
+                    .saturating_sub(prior_return)
+                    .saturating_sub(delta);
+                pool.set_currency(id, left.min(i64::MAX as u64) as i64);
+                continue;
+            }
+            let left = pool
+                .consumable_quantity(id)
+                .saturating_add(returned)
+                .saturating_sub(prior_return)
+                .saturating_sub(delta);
+            if pool.consumable_quantities.contains_key(id) {
+                pool.set_consumable_quantity(id, left);
+            }
+            if left > 0 || pool.bank_quantities.contains_key(id) {
+                pool.set_bank_quantity(id, left);
+            }
+        }
+    }
+    pub fn annotate(&self, detail: &mut String) {
+        if !self.detail.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(&self.detail.join(" · "));
+            if self.hours > 0.0 {
+                detail.push_str(&format!(" · {:.1} min prep", self.hours * 60.0));
+            }
+        }
+    }
+}
+
+// One estimator owns one immutable scoring state. Reuse a pilot only
+// when the resolved route, sampled units and all scaled balances agree.
+// Even non-node balances can affect a trial (e.g. equipped consumables).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct Pilot {
+    item: String,
+    units: u64,
+    balances: Vec<u64>,
+}
+enum Route {
+    Stable(Box<crate::chain::ResolvedDagPlan>),
+    Competing,
+}
+#[derive(Default)]
+pub(super) struct Pilots {
+    pub blocked_inputs: BTreeSet<Vec<String>>,
+    pricing: crate::chain::OrderPrices,
+    samples: HashMap<Pilot, Option<Bill>>,
+    routes: HashMap<String, Route>,
+}
+
+fn route(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    probes: Option<&ProbeBook>,
+    pricing: Option<&mut crate::chain::OrderPrices>,
+) -> Option<crate::chain::ResolvedDagPlan> {
+    use mi2_data::acquisition::SourceKind;
+    let plan = crate::chain::resolve_order(catalog, req, probes, pricing).ok()?;
+    if matches!(
+        plan.nodes[plan.root_idx].source_kind,
+        SourceKind::UseBankStock
+            | SourceKind::QuestReward { .. }
+            | SourceKind::MasteryGuildReward { .. }
+    ) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Retain only guaranteed, unused deliveries. Side credits have already
+/// funded a sibling and cannot also be returned to the working bank.
+fn guaranteed_change(
+    catalog: &GameCatalog,
+    plan: &crate::chain::ResolvedDagPlan,
+    sample: &crate::chain::ChainTrialSample,
+    returned: &mut Stock,
+) {
+    use mi2_data::acquisition::SourceKind;
+    for (node, result) in plan.nodes.iter().zip(&sample.node_samples) {
+        let actions = result.actions_completed as u64;
+        if actions == 0 {
+            continue;
+        }
+        let mut delivered = Stock::new();
+        match &node.source_kind {
+            SourceKind::ShopPurchase { purchase_id } => {
+                if let Some(pack) = catalog.shop_purchases.get(purchase_id) {
+                    for line in &pack.provides.items {
+                        let n = actions.saturating_mul(line.quantity.max(0) as u64);
+                        let count = delivered.entry(line.item_id.clone()).or_default();
+                        *count = count.saturating_add(n);
+                    }
+                }
+            }
+            SourceKind::Recipe { recipe_id, .. } => {
+                if let Some(recipe) = catalog.artisan_recipes.get(recipe_id) {
+                    for line in recipe.products.iter().filter(|p| p.chance == 1.) {
+                        let n = actions.saturating_mul(line.quantity.max(0) as u64);
+                        let count = delivered.entry(line.item_id.clone()).or_default();
+                        *count = count.saturating_add(n);
+                    }
+                }
+            }
+            _ => continue,
+        }
+        for (item, n) in delivered {
+            let change = if item == node.item_id {
+                let used = (result.qty_demanded - result.qty_from_bank - result.qty_from_side_drops).max(0.) as u64;
+                let made = (result.qty_produced - result.qty_from_bank - result.qty_from_side_drops).max(0.) as u64;
+                made.min(n).saturating_sub(used)
+            } else {
+                n.min(result.byproducts_produced.get(&item).copied().unwrap_or_default() as u64)
+            };
+            if change > 0 {
+                let count = returned.entry(item).or_default();
+                *count = count.saturating_add(change);
+            }
+        }
+    }
+    returned.retain(|id, qty| {
+        *qty = qty.saturating_sub(sample.side_drops_credited.get(id).copied().unwrap_or_default() as u64);
+        *qty > 0
+    });
+}
+
+// These cells live for exactly one scoring state. Two activities can order
+// the same inputs concurrently. A reservation changes the usable balance,
+// even if it is not an ingredient of the final recipe.
+type Order = (String, u64, Stock);
+type Price = Arc<OnceLock<Option<Bill>>>;
+
+#[derive(Default)]
+pub(super) struct Orders(Mutex<HashMap<Order, Price>>);
+
+pub(super) struct Estimator<'a> {
+    pub pilots: Pilots,
+    req: Option<ChainRequest>,
+    catalog: &'a GameCatalog,
+    profile: &'a PlayerProfile,
+    use_bank: bool,
+    cache: Option<&'a MicroBracketCache>,
+    token: &'a SimJobToken,
+    orders: Arc<Orders>,
+    probes: Option<&'a ProbeBook>,
+}
+impl<'a> Estimator<'a> {
+    pub fn new(
+        catalog: &'a GameCatalog,
+        profile: &'a PlayerProfile,
+        use_bank: bool,
+        cache: Option<&'a MicroBracketCache>,
+        token: &'a SimJobToken,
+    ) -> Self {
+        Self {
+            req: None,
+            pilots: Pilots::default(),
+            catalog,
+            profile,
+            use_bank,
+            cache,
+            token,
+            orders: Arc::default(),
+            probes: None,
+        }
+    }
+    pub fn with_probes(mut self, probes: &'a ProbeBook) -> Self {
+        self.probes = Some(probes);
+        self
+    }
+    pub fn with_orders(mut self, orders: &Arc<Orders>) -> Self {
+        self.orders = Arc::clone(orders);
+        self
+    }
+    fn priced(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
+        let key = (id.to_owned(), qty, reserved.clone());
+        let cell = self.orders.0.lock().unwrap().entry(key).or_default().clone();
+        cell.get_or_init(|| self.supply(id, qty, reserved)).clone()
+    }
+    fn available(&self, id: &str) -> u64 {
+        if self.use_bank {
+            if self.catalog.currencies.contains_key(id) || is_gp_currency(id) {
+                self.profile.owned_pool.currency(id).max(0) as u64
+            } else {
+                self.profile.owned_pool.consumable_quantity(id)
+            }
+        } else {
+            0
+        }
+    }
+    /// Distinguish an available activity with an unfunded batch from a
+    /// locked animal or recipe. Different setups can require different items.
+    pub fn shortfall(&mut self, options: &[(&ActivityRate, f64)], remaining: f64) -> String {
+        use mi2_data::acquisition::SourceKind;
+        // Show one coherent example, so alternative traps never look like
+        // simultaneous requirements. Prefer the smallest visible level gaps.
+        let mut best = None;
+        for (act, rate) in options {
+            let hours = act.batch_hours.unwrap_or(remaining / rate);
+            let mut checks = Vec::new();
+            let mut inputs = Vec::new();
+            let mut gap = 0_u64;
+            for (id, per_hour) in &act.inputs.per_hour {
+                let (qty, _) = act.inputs.quantities(id, *per_hour, hours);
+                let available = self.available(id);
+                if qty <= available {
+                    continue;
+                }
+                let currency = self.catalog.currencies.get(id);
+                let name = currency.map_or_else(|| item_name(self.catalog, id), |c| c.display_name.clone());
+                let mut text = format!("{name} ×{}", qty - available);
+                if available > 0 {
+                    text.push_str(&format!(" more ({available} available, {qty} total)"));
+                }
+                let index = &self.catalog.acquisition_index;
+                let sources = if currency.is_some() || is_gp_currency(id) {
+                    index.sources_for_currency(id, self.profile, true)
+                } else {
+                    index.sources_for_item(id, self.profile, true)
+                };
+                let usable = sources.iter().any(|s| {
+                    !matches!(s.kind, SourceKind::UseBankStock) && s.status.is_unlocked()
+                });
+                if id == "MelvorBase:PrayerPoints" &&
+                    sources.iter().any(|s| matches!(s.kind, SourceKind::BuryItem { .. }))
+                {
+                    text.push_str(" — check which items you can bury or try a lower-cost prayer");
+                }
+                // A locked recipe is only a possible gate. Don't present it
+                // as mandatory when an unlocked provider also exists.
+                if !usable && let Some(gate) = sources.iter()
+                    .filter(|s| !matches!(s.kind, SourceKind::UseBankStock))
+                    .flat_map(|s| s.status.unmet())
+                    .min_by_key(|r| r.required.zip(r.current).map_or(1, |(a,b)| (a-b).max(1.) as u64))
+                {
+                    gap += gate
+                        .required
+                        .zip(gate.current)
+                        .map_or(1, |(r, c)| (r - c).max(1.) as u64);
+                    text.push_str(&format!(" — one source needs {}", gate.description));
+                }
+                checks.push(text);
+                inputs.push(id.clone());
+            }
+            let score = (gap, checks.len(), checks.join(" · "), inputs);
+            if !checks.is_empty() && best.as_ref().is_none_or(|old| score < *old) {
+                best = Some(score);
+            }
+        }
+        let mut reason = "No supply route completed the required batch".to_string();
+        if let Some((_, _, needs, ids)) = best {
+            self.pilots.blocked_inputs.insert(ids);
+            reason.push_str(&format!(". One setup needs {needs}"));
+        }
+        reason
+    }
+    fn supply(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
+        if self.token.is_cancelled() {
+            return None;
+        }
+        // Fully banked tasks and input-free skills need no chain profile clone.
+        let req = self.req.get_or_insert_with(|| {
+            let mut req = ChainRequest::new(self.profile.clone(), ChainTarget::default());
+            // A frozen procurement run never reads the guild task table.
+            // Ranks, rewards and all other requirements remain in the profile.
+            req.profile.mastery_guild_task_progress.clear();
+            req.objective = ObjectiveMetric::FastestTime;
+            req.denominator = RateDenominator::WallClockMax;
+            req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+            req.self_supply_quantity = !self.use_bank;
+            req.fund_gp = true;
+            req.use_bank_for_submaterials = self.use_bank;
+            req.time_weather = Some(self.profile.time_weather.clone());
+            req
+        });
+        let currency = self.catalog.currencies.contains_key(id);
+        req.target = if currency {
+            ChainTarget::Currency {
+                currency_id: id.to_owned(),
+            }
+        } else {
+            ChainTarget::Item {
+                item_id: id.to_owned(),
+            }
+        };
+        use mi2_data::acquisition::SourceKind;
+        req.mode = CalcMode::TargetQuantity(qty);
+        // A currency can have dozens of funding methods whose relative
+        // prices never depend on order size. The optimizer records every
+        // quantity-dependent comparison, including those of losing sources.
+        // Reserved balances change the profile, so always resolve them anew.
+        let mut order_plan = None;
+        let mut reusable = false;
+        let plan = if reserved.is_empty() {
+            use std::collections::hash_map::Entry;
+            let cached = match self.pilots.routes.entry(id.to_owned()) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let first = route(self.catalog, req, self.probes, Some(&mut self.pilots.pricing))?;
+                    // A single root recipe can still have a quantity-sensitive
+                    // subtree (e.g. a banked child whose Hunting setup or
+                    // competing source is only priced once stock runs out).
+                    let stable = !first.quantity_sensitive
+                        || (!currency
+                            && first.nodes.iter().all(|node| {
+                                !node.is_currency
+                                    && !matches!(&node.source_kind, SourceKind::UseBankStock)
+                                    && !matches!(
+                                        &node.source_kind,
+                                        SourceKind::Gathering { skill_id, .. }
+                                            if skill_id == "MelvorBase:Hunting"
+                                    )
+                                    && self
+                                        .catalog
+                                        .acquisition_index
+                                        .sources_for_item(&node.item_id, self.profile, false)
+                                        .iter()
+                                        .filter(|s| !matches!(s.kind, SourceKind::UseBankStock))
+                                        .take(2)
+                                        .count()
+                                        == 1
+                            }));
+                    if stable {
+                        e.insert(Route::Stable(Box::new(first)))
+                    } else {
+                        order_plan = Some(first);
+                        e.insert(Route::Competing)
+                    }
+                }
+            };
+            match cached {
+                Route::Stable(plan) => {
+                    reusable = true;
+                    plan.as_mut()
+                }
+                Route::Competing => {
+                    if order_plan.is_none() {
+                        order_plan = route(self.catalog, req, self.probes, Some(&mut self.pilots.pricing));
+                    }
+                    order_plan.as_mut()?
+                }
+            }
+        } else {
+            let mut adjusted = req.clone();
+            Bill { stock: reserved.clone(), ..Default::default() }
+                .commit(self.catalog, &mut adjusted.profile, &Bill::default());
+            order_plan = route(self.catalog, &adjusted, self.probes, None);
+            order_plan.as_mut()?
+        };
+        // Scale the activity sample, never the number of shop packs or
+        // the finite stock underneath it. Even a one-output parent may
+        // consume a 100-unit child lot, possibly only after the bank runs out.
+        let unit = plan.est_unit_active_hours.max(plan.est_unit_passive_hours);
+        let probe = qty.min((0.25 / unit).clamp(1.0, 64.0) as u64).max(1);
+        let nested = plan.nodes.len() > 1;
+        let passive = plan.nodes.iter().any(|node| crate::chain::source_kind_to_passive_target(
+            &node.source_kind, Some(&node.item_id),
+        ).is_some());
+        // A finite boost may end between two actions, even in a leaf order.
+        // Leave its real balance intact so the activity can split there.
+        let root = &plan.nodes[plan.root_idx];
+        let real_units = nested || passive || (probe < qty && (
+            (!root.loadout.prayers.is_empty()
+                && root.loadout.prayer_depletion_mode == DepletionMode::Deplete)
+            || !crate::chain::collect_finite_deplete_consumables_for_profile(
+                self.catalog,
+                Some(self.profile),
+                &root.loadout,
+                &root.source_kind,
+                false,
+            )
+            .is_empty()
+        ));
+        let pilot = if real_units { qty } else { probe };
+        plan.order_probe = (real_units && probe < qty).then_some(crate::chain::OrderProbe {
+            units: probe,
+            requested: qty,
+            check_survival: false,
+        });
+        plan.cancel_token = Some(self.token.clone());
+        let pack = match &plan.nodes[plan.root_idx].source_kind {
+            SourceKind::ShopPurchase { purchase_id } => {
+                self.catalog.shop_purchases.get(purchase_id)
+            }
+            _ => None,
+        };
+        let batch = match &plan.nodes[plan.root_idx].source_kind {
+            SourceKind::ShopPurchase { .. } => shop_purchase_yield(pack?, id).max(1),
+            SourceKind::Recipe { recipe_id, .. } => self
+                .catalog
+                .artisan_recipes
+                .get(recipe_id)
+                .and_then(|r| {
+                    let mut products = r.products.iter().filter(|p| p.item_id == id);
+                    let p = products.next()?;
+                    (products.next().is_none() && p.chance == 1. && p.quantity > 1)
+                        .then_some(p.quantity as u64)
+                })
+                .unwrap_or(1),
+            _ => 1,
+        };
+        let total = qty.div_ceil(batch) as u128;
+        let sampled = pilot.div_ceil(batch) as u128;
+        if let Some(pack) = pack
+            && total > remaining_shop_purchases(pack, self.profile, 0) as u128
+        {
+            return None;
+        }
+        req.mode = CalcMode::TargetQuantity(pilot);
+        // Reserve and scale against the physical wallet key. Older saves can
+        // store the same gold under GP while recipes refer to GoldPieces.
+        let wallet = &self.profile.owned_pool.currencies;
+        let target_balance = currency_balance_key(wallet, id);
+        let scale_stock = |key: &str, n: u64| {
+            if !self.use_bank || key == target_balance {
+                0
+            } else {
+                let free = n.saturating_sub(reserved.get(key).copied().unwrap_or_default());
+                (free as u128 * sampled / total) as u64
+            }
+        };
+        let key = || Pilot {
+            item: id.to_owned(),
+            units: pilot,
+            // BTreeMap order and keys are fixed for this estimator.
+            balances: if self.use_bank {
+                self.profile
+                    .owned_pool
+                    .bank_quantities
+                    .iter()
+                    .chain(&self.profile.owned_pool.consumable_quantities)
+                    .map(|(key, n)| scale_stock(key, *n))
+                    .chain(
+                        self.profile
+                            .owned_pool
+                            .currencies
+                            .iter()
+                            .map(|(key, n)| scale_stock(key, (*n).max(0) as u64)),
+                    )
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        let mut run = || {
+            let pool = &mut plan.active_working_profile.owned_pool;
+            pool.clone_from(&self.profile.owned_pool);
+            for stocks in [&mut pool.bank_quantities, &mut pool.consumable_quantities] {
+                for (key, n) in stocks.iter_mut() {
+                    *n = scale_stock(key, *n);
+                }
+            }
+            for (key, n) in &mut pool.currencies {
+                *n = scale_stock(key, (*n).max(0) as u64) as i64;
+            }
+            let sample = simulate_chain_trial(self.catalog, req, plan, self.cache, req.seed, false);
+            if sample.incomplete || sample.died || sample.lethal_oneshot_warning
+                || sample.output_quantity + 1e-8 < pilot as f64 {
+                return None;
+            }
+            let mut bill = Bill {
+                hours: if passive {
+                    crate::planner::ledger::passive_supply_hours(self.catalog, plan, &sample, self.token)?
+                } else {
+                    sample.denominator_hours
+                },
+                ..Default::default()
+            };
+            for (node, result) in plan.nodes.iter().zip(&sample.node_samples) {
+                if let SourceKind::ShopPurchase { purchase_id } = &node.source_kind
+                    && result.actions_completed > 0.
+                {
+                    *bill.purchases.entry(purchase_id.clone()).or_default() +=
+                        result.actions_completed as u64;
+                }
+                if result.replay_passive_slots.is_empty() {
+                    if matches!(node.source_kind, SourceKind::SlayerMaster { .. })
+                        || !result.replay_finite_debits.is_empty()
+                    {
+                        for (id, &qty) in &result.replay_finite_debits {
+                            if qty == 0 || node.self_sustain_items.contains(id) {
+                                continue;
+                            }
+                            let stock = bill.stock.entry(id.clone()).or_default();
+                            *stock = stock.saturating_add(qty);
+                        }
+                    } else {
+                        bill.charge_active_consumables(
+                            self.catalog,
+                            self.profile,
+                            &node.loadout,
+                            &node.self_sustain_items,
+                            &result.consumables_consumed,
+                        );
+                    }
+                }
+                for (item, amount) in &result.replay_passive_consumables {
+                    if !node.child_for_consumable.contains_key(item) {
+                        let spent = bill.stock.entry(item.clone()).or_default();
+                        *spent = spent.saturating_add(*amount);
+                    }
+                }
+                if result.qty_from_bank > 0.0 {
+                    let balance = currency_balance_key(wallet, &node.item_id);
+                    *bill.stock.entry(balance.to_owned()).or_default() +=
+                        (result.qty_from_bank as u64).saturating_sub(result.qty_returned_to_bank);
+                }
+            }
+            if nested {
+                guaranteed_change(self.catalog, plan, &sample, &mut bill.returned);
+            }
+            Some(bill)
+        };
+        let mut bill = if reusable {
+            self.pilots
+                .samples
+                .entry(key())
+                .or_insert_with(run)
+                .clone()?
+        } else {
+            run()?
+        };
+        bill.hours *= total as f64 / sampled as f64;
+        for n in bill.stock.values_mut().chain(bill.purchases.values_mut()) {
+            *n = u64::try_from((*n as u128 * total).div_ceil(sampled)).ok()?;
+        }
+        // A leaf order can share a smaller, scaled sample.
+        if !nested && let Some(pack) = pack {
+            for line in &pack.provides.items {
+                let delivered = (line.quantity.max(0) as u64).saturating_mul(total as u64);
+                let balance = bill.returned.entry(line.item_id.clone()).or_default();
+                *balance = balance.saturating_add(delivered);
+            }
+            if let Some(change) = bill.returned.get_mut(id) {
+                *change = change.saturating_sub(qty);
+            }
+            bill.returned.retain(|_, n| *n > 0);
+        }
+        Some(bill)
+    }
+    pub fn quote(&mut self, inputs: &Inputs, hours: f64) -> Option<Bill> {
+        let mut bill = Bill::default();
+        let mut missing = Vec::new();
+        for (id, rate) in &inputs.per_hour {
+            let (qty, returned) = inputs.quantities(id, *rate, hours);
+            let balance = currency_balance_key(&self.profile.owned_pool.currencies, id);
+            if returned > 0 {
+                *bill.returned.entry(balance.to_owned()).or_default() += returned;
+            }
+            if qty == 0 {
+                continue;
+            }
+            bill.needs.insert(id.clone(), qty);
+            let held = bill.stock.get(balance).copied().unwrap_or(0);
+            let have = self.available(id).saturating_sub(held).min(qty);
+            if have > 0 {
+                bill.stock.insert(balance.to_owned(), held + have);
+            }
+            let need = qty - have;
+            if need > 0 {
+                missing.push((id, need));
+            }
+            bill.detail.push(format!(
+                "{} ×{qty} ({have} bank, {need} to get)",
+                item_name(self.catalog, id)
+            ));
+        }
+        // Keep unused deliveries separate from preservation reserves. The
+        // latter are needed at action start and cannot pay for prep.
+        let mut deliveries = Stock::new();
+        for (id, mut qty) in missing {
+            if let Some(delivered) = deliveries.get_mut(id) {
+                let used = qty.min(*delivered);
+                *delivered -= used;
+                qty -= used;
+                if qty == 0 {
+                    continue;
+                }
+            }
+            let mut extra = self.priced(id, qty, &Stock::new())?;
+            if extra.stock.iter().any(|(k, n)| {
+                *n > self
+                    .available(k)
+                    .saturating_sub(bill.stock.get(k).copied().unwrap_or_default())
+            }) {
+                extra = self.priced(id, qty, &bill.stock)?;
+            }
+            for (k, n) in extra.stock {
+                let available = self.available(&k);
+                let total = bill.stock.entry(k).or_default();
+                *total = total.checked_add(n)?;
+                if *total > available {
+                    return None;
+                }
+            }
+            for (k, n) in extra.purchases {
+                let purchased = bill.purchases.entry(k.clone()).or_default();
+                if n > remaining_shop_purchases(
+                    self.catalog.shop_purchases.get(&k)?,
+                    self.profile,
+                    *purchased,
+                ) {
+                    return None;
+                }
+                *purchased = purchased.saturating_add(n);
+            }
+            for (k, n) in extra.returned {
+                let left = deliveries.entry(k).or_default();
+                *left = left.saturating_add(n);
+            }
+            // Separate supplies must be ready before execution. Independent
+            // passive prerequisites within one chain already overlap there.
+            bill.hours += extra.hours;
+        }
+        for (id, n) in deliveries {
+            if n > 0 {
+                let left = bill.returned.entry(id).or_default();
+                *left = left.saturating_add(n);
+            }
+        }
+        // Starting a pen after gathering requires another interaction.
+        // The funded planner replays individual deliveries and offline caps.
+        if let Some(start) = inputs.ranch_start
+            && bill.hours > 0.
+            && !self.profile.afk_schedule.is_continuous()
+        {
+            let blocks = self.profile.afk_schedule.block_hours();
+            let cycle = blocks.iter().sum::<f64>();
+            let ready = start + bill.hours;
+            let mut check = (ready / cycle).floor() * cycle;
+            for block in blocks {
+                if check + 1e-9 >= ready {
+                    break;
+                }
+                check += block;
+            }
+            bill.hours = bill.hours.max(check - start);
+        }
+        Some(bill)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod batch_tests {
+    use super::*;
+    use mi2_data::{
+        ArtisanRecipe, ChanceItemQty, CurrencyQty, Item, acquisition::AcquisitionIndex,
+    };
+
+    #[test]
+    fn procurement_carries_active_food_and_prayer_across_bills_once() {
+        let mut catalog = GameCatalog::default();
+        let mut profile = PlayerProfile::default();
+        let prayer = "MelvorBase:PrayerPoints";
+        catalog.currencies.insert(prayer.into(), mi2_data::Currency {
+            id: prayer.into(), display_name: "Prayer Points".into(),
+            display_name_short: "PP".into(), icon: String::new(), display_priority: 1,
+        });
+        profile.owned_pool.set_currency(prayer, 11);
+        profile.owned_pool.set_bank_quantity("food", 5);
+        let setup = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new("food", DepletionMode::Deplete)),
+            potion: Some(ConsumableSlotConfig::new("potion", DepletionMode::Infinite)),
+            ammo: Some(ConsumableSlotConfig::new("ammo", DepletionMode::SelfSustain)),
+            prayer_depletion_mode: DepletionMode::Deplete,
+            ..Default::default()
+        };
+        let consumed = BTreeMap::from([
+            ("food".into(), 3.), ("potion".into(), 4.), ("ammo".into(), 10.), (prayer.into(), 5.)
+        ]);
+        let mut bill = Bill::default();
+        bill.charge_active_consumables(&catalog, &PlayerProfile::default(), &setup, &BTreeSet::from(["ammo".into()]), &consumed);
+        assert_eq!(bill.stock, Stock::from([("food".into(), 3), (prayer.into(), 5)]));
+        bill.commit(&catalog, &mut profile, &Bill::default());
+        assert_eq!(profile.owned_pool.consumable_quantity("food"), 2);
+        assert_eq!(profile.owned_pool.currency(prayer), 6);
+    }
+
+    fn fixture(competing: bool) -> GameCatalog {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "part".into(),
+            Item {
+                id: "part".into(),
+                display_name: "Part".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "GP".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        for (id, quantity, interval) in [("bulk", 100, 5000.), ("single", 1, 1000.)] {
+            if !competing && id == "single" {
+                continue;
+            }
+            catalog.artisan_recipes.insert(
+                id.into(),
+                ArtisanRecipe {
+                    id: id.into(),
+                    skill_id: "MelvorBase:Smithing".into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    category: None,
+                    subcategory: None,
+                    base_experience: 1.,
+                    base_interval: interval,
+                    steps: 1,
+                    ingredients: Default::default(),
+                    products: vec![ChanceItemQty {
+                        item_id: "part".into(),
+                        quantity,
+                        chance: 1.,
+                        is_collectable: false,
+                    }],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                    goal_categories: vec![],
+                },
+            );
+        }
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        catalog
+    }
+
+    #[test]
+    fn a_finite_boost_expires_inside_both_leaf_and_nested_quotes() {
+        use mi2_data::{ComponentModifier, ItemQty, ModifierBundle, StatKey, ToolbeltCapability};
+        let mut catalog = fixture(false);
+        let skill = "MelvorBase:Smithing";
+        let mut potion = catalog.items["part"].clone();
+        potion.id = "potion".into();
+        potion.capabilities.toolbelt = Some(ToolbeltCapability {
+            fits_in_slot: "potion".into(),
+            requirements: vec![],
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ArtisanAction".into(),
+                        name: "FlatInterval".into(),
+                    },
+                    value: -2000.,
+                    local_context: Some(serde_json::json!({"Component": {"Entity": skill, "Component": "Action"}})),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..Default::default()
+            }),
+            can_equip_quantity: true,
+            consumes_on: vec![],
+        });
+        catalog.items.insert(potion.id.clone(), potion);
+        let mut bundle = catalog.items["part"].clone();
+        bundle.id = "bundle".into();
+        catalog.items.insert(bundle.id.clone(), bundle);
+        let recipe = catalog.artisan_recipes.get_mut("bulk").unwrap();
+        recipe.products[0].quantity = 1;
+        let mut recipe = recipe.clone();
+        recipe.id = "finish".into();
+        recipe.skill_id = "MelvorBase:Crafting".into();
+        recipe.products[0].item_id = "bundle".into();
+        recipe.ingredients.items.push(ItemQty { item_id: "part".into(), quantity: 1 });
+        catalog.artisan_recipes.insert(recipe.id.clone(), recipe);
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let token = SimJobToken::new();
+        for stock in [0_u64, 1, 63, 64, 65, 100, 128, 133, 248, 249, 250, 999] {
+            let mut profile = PlayerProfile::default();
+            profile.owned_pool.set_bank_quantity("potion", stock);
+            profile.skill_loadouts.entry(skill.into()).or_default().potion =
+                Some(ConsumableSlotConfig::new("potion", DepletionMode::Deplete));
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            for (id, seconds) in [("part", 5), ("bundle", 10)] {
+                let mut inputs = Inputs::default();
+                inputs.per_hour.insert(id.into(), 1.);
+                let bill = prices.quote(&inputs, 249.).expect("the order remains possible after the last charge");
+                let expected = (249 * seconds - 2 * stock.min(249)) as f64;
+                assert_eq!(bill.stock.get("potion").copied().unwrap_or_default(), stock.min(249), "{id} {stock}: {bill:?}");
+                assert!((bill.hours * 3600. - expected).abs() < 1e-6, "{id} {stock}, expected {expected}s, got {bill:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mill_quotes_pay_whole_ingredient_batches_and_wait_for_production() {
+        use mi2_data::{CostBundle, GrainMill, GrainMillRecipe, ItemQty};
+        let mut catalog = fixture(false);
+        let mut flour = catalog.items["part"].clone();
+        flour.id = "flour".into();
+        catalog.items.insert(flour.id.clone(), flour);
+        catalog.grain_mills.insert(
+            "mill".into(),
+            GrainMill {
+                id: "mill".into(), display_name: "Mill".into(), icon: String::new(),
+                storage_items: vec!["part".into()], requirements: vec![],
+            },
+        );
+        catalog.grain_mill_recipes.insert(
+            "mill-recipe".into(),
+            GrainMillRecipe {
+                id: "mill-recipe".into(), display_name: "Flour".into(), icon: String::new(),
+                category: None, base_experience: 2.,
+                product: ItemQty { item_id: "flour".into(), quantity: 20 },
+                ingredients: CostBundle {
+                    items: vec![ItemQty { item_id: "part".into(), quantity: 10 }],
+                    ..Default::default()
+                },
+                requirements: vec![], display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let token = SimJobToken::new();
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("flour".into(), 1.);
+        for bank in [0, 10, 250, 500] {
+            let mut profile = PlayerProfile::default();
+            profile.owned_pool.set_bank_quantity("part", bank);
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            for qty in [1_u64, 20, 21, 65, 1000] {
+                let crafts = qty.div_ceil(20);
+                let ingredients = crafts * 10;
+                let prep = ingredients.saturating_sub(bank).div_ceil(100);
+                let bill = prices.quote(&inputs, qty as f64).unwrap();
+                let expected = (crafts * 300 + prep * 5) as f64;
+                assert!((bill.hours * 3600. - expected).abs() < 1e-6,
+                    "quantity {qty}, bank {bank}, expected {expected} s, got {bill:?}");
+                assert_eq!(bill.stock.get("part").copied().unwrap_or_default(), ingredients.min(bank));
+            }
+        }
+    }
+
+    #[test]
+    fn shortfall_names_currency_and_only_the_missing_stock() {
+        let mut catalog = fixture(false);
+        let points = "MelvorBase:PrayerPoints";
+        catalog.currencies.insert(points.into(), mi2_data::Currency {
+            id: points.into(), display_name: "Prayer Points".into(),
+            display_name_short: "PP".into(), icon: String::new(), display_priority: 1,
+        });
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_currency(points, 37);
+        profile.owned_pool.set_bank_quantity("part", 1);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let mut activity = ActivityRate::default();
+        activity.inputs.per_hour.insert(points.into(), 20.);
+        activity.inputs.per_hour.insert("part".into(), 2.);
+        let reason = prices.shortfall(&[(&activity, 3.)], 6.);
+        assert!(reason.contains("Prayer Points ×3 more (37 available, 40 total)"), "{reason}");
+        assert!(reason.contains("Part ×3 more (1 available, 4 total)"), "{reason}");
+    }
+
+    #[test]
+    fn quotes_switch_recipes_in_either_order() {
+        let catalog = fixture(true);
+        let profile = PlayerProfile::default();
+        let token = SimJobToken::new();
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("part".into(), 1.);
+        for orders in [[1., 1000.], [1000., 1.]] {
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            for qty in orders {
+                let seconds = prices.quote(&inputs, qty).unwrap().hours * 3600.;
+                let expected = if qty == 1. { 1. } else { 50. };
+                assert!((seconds - expected).abs() < 1e-6, "{qty}: {seconds}");
+            }
+        }
+    }
+
+    #[test]
+    fn identical_pilot_sizes_do_not_share_competing_sources() {
+        let mut catalog = fixture(true);
+        catalog
+            .artisan_recipes
+            .get_mut("bulk")
+            .unwrap()
+            .base_interval = 80_000.;
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("part", 50);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("part".into(), 1.);
+        // Both pilots request 64. The missing orders are 64 and 100.
+        for (qty, expected) in [(114., 64.), (150., 80.)] {
+            let bill = prices.quote(&inputs, qty).unwrap();
+            assert_eq!(bill.stock["part"], 50);
+            assert!((bill.hours * 3600. - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn reserved_ingredients_change_the_competing_route() {
+        let mut catalog = fixture(true);
+        let mut ore = catalog.items["part"].clone();
+        ore.id = "ore".into();
+        catalog.items.insert(ore.id.clone(), ore);
+        catalog
+            .artisan_recipes
+            .get_mut("bulk")
+            .unwrap()
+            .ingredients
+            .items
+            .push(mi2_data::ItemQty {
+                item_id: "ore".into(),
+                quantity: 1,
+            });
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("ore", 10);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("part".into(), 1000.);
+        let bulk = prices.quote(&inputs, 1.).unwrap();
+        assert_eq!(bulk.stock["ore"], 10);
+        assert!((bulk.hours * 3600. - 50.).abs() < 1e-6);
+        inputs.per_hour.insert("ore".into(), 10.);
+        let singles = prices.quote(&inputs, 1.).unwrap();
+        assert_eq!(singles.stock["ore"], 10);
+        assert!((singles.hours * 3600. - 1000.).abs() < 1e-6);
+
+        // A reserved order must neither reuse nor poison the unreserved
+        // rates. Compare warm and fresh order books around pack boundaries.
+        for (qty, held) in [(900, 0), (901, 10), (901, 0), (99, 10), (100, 0), (101, 0)] {
+            let reserved = if held == 0 { Stock::new() } else { Stock::from([("ore".into(), held)]) };
+            let warm = prices.priced("part", qty, &reserved).unwrap();
+            let fresh = Estimator::new(&catalog, &profile, true, None, &token)
+                .priced("part", qty, &reserved).unwrap();
+            assert_eq!(warm.hours, fresh.hours);
+            assert_eq!(warm.stock, fresh.stock);
+            assert_eq!(warm.returned, fresh.returned);
+            assert_eq!(warm.purchases, fresh.purchases);
+        }
+    }
+
+    #[test]
+    fn competing_linear_sources_share_a_pilot_only_for_identical_balances() {
+        let mut catalog = fixture(true);
+        catalog.artisan_recipes.get_mut("bulk").unwrap().products[0].quantity = 1;
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("another", 100);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        for qty in [64, 128, 256] {
+            let quote = prices.supply("part", qty, &Stock::new()).unwrap();
+            let fresh = Estimator::new(&catalog, &profile, true, None, &token)
+                .supply("part", qty, &Stock::new()).unwrap();
+            assert_eq!(quote.hours, fresh.hours);
+            assert_eq!(quote.stock, fresh.stock);
+            assert!((quote.hours * 3600. - qty as f64).abs() < 1e-6);
+        }
+        assert!(matches!(&prices.pilots.routes["part"], Route::Stable(_)));
+        assert_eq!(prices.pilots.samples.len(), 3);
+    }
+
+    #[test]
+    fn oversized_batches_round_once_and_share_one_route() {
+        let catalog = fixture(false);
+        let profile = PlayerProfile::default();
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        for qty in [64_u64, 65, 100, 101, 100_001] {
+            let seconds = prices.supply("part", qty, &Stock::new()).unwrap().hours * 3600.;
+            let expected = qty.div_ceil(100) as f64 * 5.;
+            assert!((seconds - expected).abs() < 1e-6, "{qty}: {seconds}");
+        }
+        assert!(matches!(
+            prices.pilots.routes["part"],
+            Route::Stable(_)
+        ));
+        assert_eq!(prices.pilots.samples.len(), 1);
+    }
+
+    pub(in crate::mastery) fn pack_fixture(limit: i32) -> GameCatalog {
+        use mi2_data::{CostBundle, Currency, ItemQty, ShopProvides, ShopPurchase};
+        let mut catalog = fixture(false);
+        catalog.artisan_recipes.clear();
+        let mut other = catalog.items["part"].clone();
+        other.id = "other".into();
+        catalog.items.insert(other.id.clone(), other);
+        catalog.currencies.insert(
+            "coins".into(),
+            Currency {
+                id: "coins".into(),
+                display_name: "Coins".into(),
+                display_name_short: "C".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.shop_purchases.insert(
+            "pack".into(),
+            ShopPurchase {
+                id: "pack".into(),
+                display_name: "Pack".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                provides: ShopProvides {
+                    items: ["part", "other"]
+                        .map(|id| ItemQty {
+                            item_id: id.into(),
+                            quantity: 20,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![CurrencyQty {
+                        currency_id: "coins".into(),
+                        quantity: 15,
+                    }],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: limit.into(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        catalog
+    }
+
+    fn add_assembly(catalog: &mut GameCatalog, item: &str, ingredient: &str, yield_qty: i64) {
+        let mut output = catalog.items["part"].clone();
+        output.id = item.into();
+        catalog.items.insert(output.id.clone(), output);
+        let mut recipe = fixture(false).artisan_recipes.remove("bulk").unwrap();
+        recipe.id = format!("make_{item}");
+        recipe.ingredients.items.push(mi2_data::ItemQty {
+            item_id: ingredient.into(),
+            quantity: 1,
+        });
+        recipe.products[0].item_id = item.into();
+        recipe.products[0].quantity = yield_qty;
+        recipe.base_interval = 1000.;
+        catalog.artisan_recipes.insert(recipe.id.clone(), recipe);
+        catalog.acquisition_index = AcquisitionIndex::build(catalog);
+    }
+
+    #[test]
+    fn price_nested_batches_after_using_the_actual_bank() {
+        let mut catalog = fixture(false);
+        add_assembly(&mut catalog, "product", "part", 1);
+        let token = SimJobToken::new();
+        for stock in [0_u64, 5, 150] {
+            let mut profile = PlayerProfile::default();
+            profile.owned_pool.set_bank_quantity("part", stock);
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            for qty in [100_u64, 101, 65, 205, 206, 999, 12_345, 1_000_001] {
+                let bill = prices.supply("product", qty, &Stock::new()).unwrap();
+                let lots = qty.saturating_sub(stock).div_ceil(100);
+                let expected = (qty + lots * 5) as f64;
+                assert!((bill.hours * 3600. - expected).abs() < 1e-6,
+                    "{qty} items, {stock} parts on hand, expected {expected} s, got {} s", bill.hours * 3600.);
+                assert_eq!(bill.stock.get("part").copied().unwrap_or(0), stock.min(qty));
+                assert_eq!(bill.returned.get("part").copied().unwrap_or(0),
+                    lots * 100 - qty.saturating_sub(stock));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_limited_shop_lots_keep_their_change_and_sibling_delivery() {
+        let mut catalog = pack_fixture(6);
+        add_assembly(&mut catalog, "assembled", "part", 1);
+        let mut profile = PlayerProfile::default();
+        profile.shop_purchases.insert("pack".into(), 1);
+        profile.owned_pool.set_currency("coins", 75);
+        profile.owned_pool.set_bank_quantity("part", 3);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("assembled".into(), 1.);
+        inputs.per_hour.insert("other".into(), 1.);
+        let bill = prices.quote(&inputs, 99.).unwrap();
+        assert_eq!(bill.purchases["pack"], 5);
+        assert_eq!(bill.stock["coins"], 75);
+        assert_eq!(bill.stock["part"], 3);
+        assert_eq!(bill.returned["part"], 4);
+        assert_eq!(bill.returned["other"], 1);
+        assert!(prices.quote(&inputs, 101.).is_none());
+        inputs.per_hour.remove("other");
+        assert!(prices.quote(&inputs, 103.).is_some());
+        assert!(prices.quote(&inputs, 104.).is_none());
+    }
+
+    #[test]
+    fn mastery_quotes_share_paid_packs_and_keep_change_across_milestones() {
+        let catalog = pack_fixture(0);
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_currency("coins", 15);
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("part".into(), 1.);
+        inputs.per_hour.insert("other".into(), 1.);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let first = prices.quote(&inputs, 7.).unwrap();
+        let second = prices.quote(&inputs, 20.).unwrap();
+        assert!(prices.quote(&inputs, 21.).is_none());
+        assert_eq!(first.stock["coins"], 15);
+        first.commit(&catalog, &mut profile, &Bill::default());
+        assert_eq!(profile.owned_pool.currency("coins"), 0);
+        for id in ["part", "other"] {
+            assert_eq!(profile.owned_pool.bank_quantity(id), 13);
+        }
+        second.commit(&catalog, &mut profile, &first);
+        for id in ["part", "other"] {
+            assert_eq!(profile.owned_pool.bank_quantity(id), 0);
+        }
+    }
+
+    #[test]
+    fn a_mastery_pilot_cannot_multiply_a_limited_pack() {
+        let catalog = pack_fixture(5);
+        let mut profile = PlayerProfile::default();
+        profile.shop_purchases.insert("pack".into(), 1);
+        profile.owned_pool.set_currency("coins", 300);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let mut inputs = Inputs::default();
+        inputs.per_hour.insert("part".into(), 1.);
+        let valid = prices.quote(&inputs, 65.).unwrap();
+        assert_eq!(valid.stock["coins"], 60);
+        assert!(prices.quote(&inputs, 81.).is_none());
+        valid.commit(&catalog, &mut profile, &Bill::default());
+        assert_eq!(profile.shop_purchase_count("pack"), 5);
+        assert_eq!(profile.owned_pool.bank_quantity("part"), 15);
+        assert_eq!(profile.owned_pool.bank_quantity("other"), 80);
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        assert!(prices.quote(&inputs, 16.).is_none());
+    }
+
+    #[test]
+    fn preserved_new_currency_stays_in_the_wallet_between_steps() {
+        let catalog = pack_fixture(0);
+        let mut profile = PlayerProfile::default();
+        // A non-GP currency earned for the first time in prep was still
+        // required to start the last, preserved action.
+        let initial = Bill {
+            returned: Stock::from([("coins".into(), 15)]),
+            ..Default::default()
+        };
+        initial.commit(&catalog, &mut profile, &Bill::default());
+        assert_eq!(profile.owned_pool.currency("coins"), 15);
+        assert_eq!(profile.owned_pool.bank_quantity("coins"), 0);
+        let token = SimJobToken::new();
+        let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+        let input = Inputs::from_trial(
+            &SkillTrialOutcome {
+                actions_completed: 1,
+                currency_spent: Stock::from([("coins".into(), 15)]),
+                ..Default::default()
+            },
+            false,
+            1.,
+        );
+        let paid = prices.quote(&input, 1.).unwrap();
+        assert!(prices.quote(&input, 2.).is_none());
+        paid.commit(&catalog, &mut profile, &Bill::default());
+        assert_eq!(profile.owned_pool.currency("coins"), 0);
+    }
+
+    #[test]
+    fn direct_cost_and_shop_pack_cannot_spend_the_same_legacy_gold() {
+        let mut catalog = pack_fixture(0);
+        let gp = "MelvorBase:GoldPieces";
+        let mut coins = catalog.currencies.remove("coins").unwrap();
+        coins.id = gp.into();
+        catalog.currencies.insert(gp.into(), coins);
+        catalog
+            .shop_purchases
+            .get_mut("pack")
+            .unwrap()
+            .costs
+            .currencies[0]
+            .currency_id = gp.into();
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let token = SimJobToken::new();
+        let mut input = Inputs::default();
+        input.per_hour.insert(gp.into(), 1.);
+        input.per_hour.insert("part".into(), 1.);
+        for wallet in [gp, "MelvorBase:GP"] {
+            let mut profile = PlayerProfile::default();
+            profile.owned_pool.set_currency(wallet, 15);
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            assert!(prices.quote(&input, 1.).is_none(), "wallet {wallet}");
+            profile.owned_pool.set_currency(wallet, 16);
+            let mut prices = Estimator::new(&catalog, &profile, true, None, &token);
+            let paid = prices.quote(&input, 1.).unwrap();
+            paid.commit(&catalog, &mut profile, &Bill::default());
+            assert_eq!(profile.owned_pool.currency(wallet), 0);
+        }
+    }
+
+    #[test]
+    fn single_recipe_with_banked_hunting_child_reprices_past_stock() {
+        use mi2_data::{
+            ComponentModifier, CostBundle, HuntingAnimal, HuntingTrapCapability, ItemQty, StatKey,
+        };
+        let mut base = GameCatalog::default();
+        let make_item = |id: &str| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "GP".into(),
+                quantity: 1,
+            },
+            capabilities: Default::default(),
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        for id in ["product", "hide", "leather", "trap", "bait"] {
+            base.items.insert(id.into(), make_item(id));
+        }
+        let hunting_mod = |name: &str, value: f64| ComponentModifier {
+            stat: StatKey {
+                stats_type: "MelvorBase:HuntingAction".into(),
+                name: name.into(),
+            },
+            value,
+            local_context: Some(
+                serde_json::json!({"Component":{"Entity":"MelvorBase:Hunting","Component":"Action"}}),
+            ),
+            from_context: None,
+            condition: None,
+            scaling: None,
+        };
+        base.items
+            .get_mut("trap")
+            .unwrap()
+            .capabilities
+            .hunting_trap = Some(HuntingTrapCapability {
+            trap_type: "snare".into(),
+            trap_bonuses: vec![hunting_mod("PercentTrappingInterval", -0.8)],
+            fail_bonuses: vec![],
+        });
+        let make_recipe = |id: &str, ing: Option<(&str, i64)>, prod: &str, qty: i64, ms: f64| {
+            ArtisanRecipe {
+                id: id.into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 1.,
+                base_interval: ms,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: ing
+                        .map(|(item_id, quantity)| ItemQty {
+                            item_id: item_id.into(),
+                            quantity,
+                        })
+                        .into_iter()
+                        .collect(),
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: prod.into(),
+                    quantity: qty,
+                    chance: 1.,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            }
+        };
+        let boar = HuntingAnimal {
+            id: "boar".into(),
+            display_name: "Boar".into(),
+            icon: String::new(),
+            location: String::new(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: vec![],
+            trap_type: Some("snare".into()),
+            base_experience: 1.,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.,
+            base_journal_trapping_experience: 0.,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.,
+            base_max_track_interval: 1000.,
+            base_min_trap_interval: 10_000.,
+            base_max_trap_interval: 10_000.,
+            base_track_success_chance: 1.,
+            base_trap_success_chance: 1.,
+            products: vec![ChanceItemQty {
+                item_id: "hide".into(),
+                quantity: 1,
+                chance: 1.,
+                is_collectable: false,
+            }],
+            surveying_products: vec![],
+            rare_species: vec![],
+            base_rare_species_chance: 0.,
+            enable_trapless: true,
+            trapless_bonuses: vec![],
+            trapless_requirements: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        let assert_matches_fresh =
+            |label: &str, catalog: &GameCatalog, profile: &PlayerProfile, qtys: [u64; 2]| {
+                let token = SimJobToken::new();
+                for order in [qtys, [qtys[1], qtys[0]]] {
+                    let mut prices = Estimator::new(catalog, profile, true, None, &token);
+                    for qty in order {
+                        let got = prices
+                            .supply("product", qty, &Stock::new())
+                            .unwrap_or_else(|| panic!("{label} qty={qty}: expected Some"));
+                        let fresh = Estimator::new(catalog, profile, true, None, &token)
+                            .supply("product", qty, &Stock::new())
+                            .unwrap_or_else(|| panic!("{label} fresh qty={qty}: expected Some"));
+                        assert!(
+                            (got.hours - fresh.hours).abs() < 1e-9,
+                            "{label} qty={qty} order={order:?}: got {}s fresh {}s",
+                            got.hours * 3600.,
+                            fresh.hours * 3600.
+                        );
+                        assert_eq!(got.stock, fresh.stock, "{label} qty={qty}");
+                    }
+                    assert!(
+                        matches!(prices.pilots.routes["product"], Route::Competing),
+                        "{label}: expected Route::Competing"
+                    );
+                }
+            };
+
+        // 1. Single Hunting child with unobtainable trap -> Trapless fallback.
+        let mut cat_trapless = base.clone();
+        cat_trapless.artisan_recipes.insert(
+            "make_product".into(),
+            make_recipe("make_product", Some(("hide", 1)), "product", 1, 1000.),
+        );
+        cat_trapless.hunting_animals.insert("boar".into(), boar.clone());
+        cat_trapless.acquisition_index = AcquisitionIndex::build(&cat_trapless);
+        let mut hide_bank = PlayerProfile::default();
+        hide_bank.owned_pool.set_bank_quantity("hide", 5);
+        assert_matches_fresh("unobtainable trap", &cat_trapless, &hide_bank, [5, 10]);
+
+        // 2. Single Hunting child with expensive trap (100s) vs Trapless (11s).
+        let mut cat_expensive = cat_trapless.clone();
+        cat_expensive.artisan_recipes.insert(
+            "make_trap".into(),
+            make_recipe("make_trap", None, "trap", 1, 100_000.),
+        );
+        cat_expensive.acquisition_index = AcquisitionIndex::build(&cat_expensive);
+        assert_matches_fresh("expensive trap", &cat_expensive, &hide_bank, [5, 10]);
+
+        // 3. Competing sources on child `hide`: Hunting (trap required) vs craft_hide (10s).
+        let mut cat_competing = cat_trapless.clone();
+        cat_competing
+            .hunting_animals
+            .get_mut("boar")
+            .unwrap()
+            .enable_trapless = false;
+        cat_competing.artisan_recipes.insert(
+            "craft_hide".into(),
+            make_recipe("craft_hide", None, "hide", 1, 10_000.),
+        );
+        cat_competing.acquisition_index = AcquisitionIndex::build(&cat_competing);
+        assert_matches_fresh("competing child", &cat_competing, &hide_bank, [5, 10]);
+
+        // 4. Grandchild Hunting: `product` <- banked `leather` <- `hide` (Hunting vs craft).
+        let mut cat_grandchild = cat_competing.clone();
+        cat_grandchild.artisan_recipes.insert(
+            "make_product".into(),
+            make_recipe("make_product", Some(("leather", 1)), "product", 1, 1000.),
+        );
+        cat_grandchild.artisan_recipes.insert(
+            "make_leather".into(),
+            make_recipe("make_leather", Some(("hide", 1)), "leather", 1, 1000.),
+        );
+        cat_grandchild.acquisition_index = AcquisitionIndex::build(&cat_grandchild);
+        let mut leather_bank = PlayerProfile::default();
+        leather_bank.owned_pool.set_bank_quantity("leather", 5);
+        assert_matches_fresh("grandchild hunting", &cat_grandchild, &leather_bank, [5, 10]);
+
+        // 5. Multi-yield batch root (`10 hide -> 100 product`) with `10 hide` banked.
+        let mut cat_batch = cat_competing.clone();
+        cat_batch.artisan_recipes.insert(
+            "make_product".into(),
+            make_recipe("make_product", Some(("hide", 10)), "product", 100, 5000.),
+        );
+        cat_batch.acquisition_index = AcquisitionIndex::build(&cat_batch);
+        let mut batch_bank = PlayerProfile::default();
+        batch_bank.owned_pool.set_bank_quantity("hide", 10);
+        assert_matches_fresh("batch root", &cat_batch, &batch_bank, [50, 150]);
+
+        // 6. Single Hunting child with unobtainable preferred_bait and no trap_type.
+        let mut cat_bait = base.clone();
+        cat_bait.artisan_recipes.insert(
+            "make_product".into(),
+            make_recipe("make_product", Some(("hide", 1)), "product", 1, 1000.),
+        );
+        let mut baited_boar = boar;
+        baited_boar.trap_type = None;
+        baited_boar.preferred_bait = Some("bait".into());
+        baited_boar.base_trap_success_chance = 0.5;
+        baited_boar
+            .bait_modifier_template
+            .push(hunting_mod("FlatTrappingSuccessChance", 0.5));
+        cat_bait.hunting_animals.insert("boar".into(), baited_boar);
+        cat_bait.acquisition_index = AcquisitionIndex::build(&cat_bait);
+        assert_matches_fresh("unobtainable bait", &cat_bait, &hide_bank, [5, 10]);
+    }
+
+    #[test]
+    fn only_reuse_a_nested_route_when_the_ingredient_source_is_stable() {
+        use mi2_data::{CostBundle, ItemQty};
+        let token = SimJobToken::new();
+
+        // Linear single-source chain with banked child stays Route::Stable.
+        let mut linear = fixture(false);
+        let mut product = linear.items["part"].clone();
+        product.id = "product".into();
+        linear.items.insert(product.id.clone(), product);
+        linear.artisan_recipes.insert(
+            "make_product".into(),
+            ArtisanRecipe {
+                id: "make_product".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "make_product".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 1.,
+                base_interval: 1000.,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "part".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![ChanceItemQty {
+                    item_id: "product".into(),
+                    quantity: 1,
+                    chance: 1.,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        linear.acquisition_index = AcquisitionIndex::build(&linear);
+        let mut banked = PlayerProfile::default();
+        banked.owned_pool.set_bank_quantity("part", 5);
+        let mut prices = Estimator::new(&linear, &banked, true, None, &token);
+        for qty in [5, 10, 100] {
+            let got = prices.supply("product", qty, &Stock::new()).unwrap();
+            let fresh = Estimator::new(&linear, &banked, true, None, &token)
+                .supply("product", qty, &Stock::new())
+                .unwrap();
+            assert!((got.hours - fresh.hours).abs() < 1e-9);
+            assert_eq!(got.stock, fresh.stock);
+        }
+        assert!(matches!(prices.pilots.routes["product"], Route::Stable(_)));
+
+        // A single parent with no bank stock can still switch its child
+        // provider. One part costs a second, but 100 cost five seconds.
+        let mut competing = fixture(true);
+        let mut product = competing.items["part"].clone();
+        product.id = "product".into();
+        competing.items.insert(product.id.clone(), product);
+        competing
+            .artisan_recipes
+            .insert("make_product".into(), linear.artisan_recipes["make_product"].clone());
+        competing.acquisition_index = AcquisitionIndex::build(&competing);
+        let empty = PlayerProfile::default();
+        let mut prices = Estimator::new(&competing, &empty, true, None, &token);
+        for (qty, seconds) in [(1, 2.), (100, 105.), (1, 2.)] {
+            let bill = prices.supply("product", qty, &Stock::new()).unwrap();
+            assert!((bill.hours * 3600. - seconds).abs() < 1e-6);
+        }
+        assert!(matches!(prices.pilots.routes["product"], Route::Competing));
+
+        competing.artisan_recipes.get_mut("bulk").unwrap().products[0].quantity = 1;
+        competing.acquisition_index = AcquisitionIndex::build(&competing);
+        let mut prices = Estimator::new(&competing, &empty, true, None, &token);
+        for qty in [1, 100] {
+            let bill = prices.supply("product", qty, &Stock::new()).unwrap();
+            assert!((bill.hours * 3600. - 2. * qty as f64).abs() < 1e-6);
+        }
+        assert!(matches!(prices.pilots.routes["product"], Route::Stable(_)));
+    }
+}

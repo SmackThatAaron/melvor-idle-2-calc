@@ -193,7 +193,7 @@ pub fn max_damage_entry(
         ParsedDamageFormula::Fixed { damage } => damage.max(0),
         ParsedDamageFormula::FixedRange { max, .. } => max.max(0),
         ParsedDamageFormula::DamageDealt { percent } => {
-            (((inp.max_hit as f64) * percent) as i64).max(0)
+            (((inp.last_attack_damage_dealt as f64) * percent) as i64).max(0)
         }
     }
 }
@@ -1297,6 +1297,29 @@ impl CombatEffectsStore {
         }
     }
 
+    /// Number of idle ticks before any timer-driven effect emits an event.
+    pub(super) fn ticks_before_proc(&self) -> u64 {
+        self.player
+            .iter()
+            .chain(&self.enemy)
+            .filter_map(|effect| match effect.state {
+                ActiveEffectState::DamageOverTime { ticks_left, .. } => {
+                    Some(ticks_left.saturating_sub(1))
+                }
+                _ => None,
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn skip_idle_ticks(&mut self, ticks: u64) {
+        for effect in self.player.iter_mut().chain(&mut self.enemy) {
+            if let ActiveEffectState::DamageOverTime { ticks_left, .. } = &mut effect.state {
+                *ticks_left -= ticks;
+            }
+        }
+    }
+
     /// Ticks all active timer-driven effects (DoT & Bleed) on both characters (`CombatEffects.Tick()`).
     pub fn tick_all(&mut self) -> Vec<EffectTickEvent> {
         let mut events = Vec::new();
@@ -1381,15 +1404,15 @@ impl CombatEffectsStore {
                     damage_type,
                 } => {
                     let raw = roll_damage_entry(damage_per_turn, src_roll, tgt_roll, rng);
-                    if raw > 0 {
-                        events.push(EffectTickEvent::DealEffectDamage {
-                            source,
-                            target,
-                            effect_id,
-                            raw_damage: raw,
-                            damage_type: damage_type.clone(),
-                        });
-                    }
+                    // ModifyEffectDamage applies its one-point floor after mitigation,
+                    // even when the end-of-turn formula truncates to zero.
+                    events.push(EffectTickEvent::DealEffectDamage {
+                        source,
+                        target,
+                        effect_id,
+                        raw_damage: raw,
+                        damage_type: damage_type.clone(),
+                    });
                 }
                 ActiveEffectState::EndOfTurnHealing { healing_per_turn } => {
                     let heal = roll_damage_entry(healing_per_turn, src_roll, tgt_roll, rng);
@@ -1544,7 +1567,7 @@ impl CombatEffectsStore {
 // ==================== Dynamic Effect Modifier Delta Aggregation ====================
 
 /// Dynamic deltas summed from all currently active `CombatEffect`s on a character.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DynamicCharMods {
     pub flat_max_hit: f64,
     pub percent_max_hit: f64,

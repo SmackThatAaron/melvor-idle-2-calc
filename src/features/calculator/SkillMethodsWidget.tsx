@@ -1,4 +1,14 @@
-import { ArrowRight, Award, Lock, Search, Sparkles, Trophy } from "lucide-react";
+import {
+  ArrowRight,
+  Award,
+  Lock,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Sprout,
+  Trophy,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
@@ -10,28 +20,37 @@ import { formatCompact, formatGp, formatHours, formatNumber } from "../../lib/fo
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
 import { getThievingAdvisories } from "../../lib/ipc";
 import {
-  buildMasteryRushCacheKey,
-  getCachedMasteryRush,
+  buildRankingsCacheKey,
+  buildThievingAdvisoriesCacheKey,
+  getCachedRankings,
+  getCachedThievingAdvisories,
+  setCachedThievingAdvisories,
   subscribeSimCache,
 } from "../../lib/simCache";
 import {
+  MAX_LIVE_SKILL_LEVEL,
   evaluateRequirementsLocal,
+  getEffectiveConsumableQty,
   standardXpForLevel,
   type CalcMode,
   type CatalogIndexDto,
   type ChainSimulationReport,
   type ChainTarget,
-  type MasteryRushReport,
+  type ItemQty,
   type ObjectiveMetric,
   type PlayerProfile,
-  type Requirement,
+  type RankingRequest,
+  skillRequirementLevel,
+  type SkillRankingRow,
   type ThievingSafetyAdvisory,
 } from "../../lib/types";
 import {
   MasteryRushPanel,
+  NextRankTime,
   resolveMasterySkillId,
 } from "../rankings/MasteryRushPanel";
 import { chainTargetKey, fuzzyScore, isTier1DisabledEntity } from "./TargetPicker";
+import { actionsForXp, estimateTrainingGoal, trainingXp } from "./trainingRates";
 
 export interface SkillMethodsWidgetProps {
   catalog: CatalogIndexDto | null;
@@ -40,18 +59,21 @@ export interface SkillMethodsWidgetProps {
   activeSkillId: string | null;
   onSelectSkillId?: (skillId: string) => void;
   selectedTarget: ChainTarget | null;
-  onSelectTarget: (target: ChainTarget) => void;
+  onSelectTarget: (target: ChainTarget, locked?: boolean) => void;
   mode: CalcMode;
   onChangeMode: (mode: CalcMode) => void;
   objective: ObjectiveMetric;
   report: ChainSimulationReport | null;
   onOpenRankingsForSkill?: (skillId: string, objective: ObjectiveMetric) => void;
+  onOpenSeedFinder?: () => void;
 }
 
 interface SkillMethodRow {
   key: string;
   target: ChainTarget;
   targetKey: string;
+  entityId: string;
+  isDungeon?: boolean;
   name: string;
   iconUrl: string | null;
   category: string;
@@ -63,23 +85,42 @@ interface SkillMethodRow {
   baseSellGp: number;
   dropCount: number;
   ingredientCount: number;
+  ingredients?: ItemQty[];
   priorityFishName?: string | null;
 }
 
-function extractSkillReqLevel(reqs: Requirement[], skillId: string): number {
-  let best = 1;
-  for (const r of reqs) {
-    if (r && typeof r === "object" && "SkillLevel" in r) {
-      const sl = r.SkillLevel as { skill_id?: string; level?: number } | null | undefined;
-      const lvl = typeof sl?.level === "number" ? sl.level : 1;
-      if (sl?.skill_id === skillId) {
-        best = Math.max(best, lvl);
-      } else if (best === 1) {
-        best = Math.max(best, lvl);
-      }
-    }
+function estimateRawBankCrafts(
+  ingredients: ItemQty[] | undefined,
+  profile: PlayerProfile,
+): number | null {
+  if (!ingredients || ingredients.length === 0) return null;
+  let minCrafts: number | null = null;
+  for (const ing of ingredients) {
+    if (!ing.quantity || ing.quantity <= 0) continue;
+    const bankQty = getEffectiveConsumableQty(profile.owned_pool, ing.item_id);
+    const crafts = Math.floor(bankQty / ing.quantity);
+    minCrafts = minCrafts === null ? crafts : Math.min(minCrafts, crafts);
   }
-  return best;
+  return minCrafts;
+}
+
+type MethodTableSort = "bestXp" | "bestGp" | "level";
+
+function isRowSafe(sim: SkillRankingRow | undefined): boolean {
+  if (!sim) return true;
+  if (sim.lethal_oneshot_warning) return false;
+  return Number.isFinite(sim.death_probability) && sim.death_probability < 0.01;
+}
+
+function isCombatTargetSameEntity(a: ChainTarget | null, b: ChainTarget): boolean {
+  if (!a || !("Combat" in a) || !("Combat" in b)) return false;
+  const ac = a.Combat;
+  const bc = b.Combat;
+  if ("Dungeon" in ac && "Dungeon" in bc) return ac.Dungeon === bc.Dungeon;
+  if ("SlayerMaster" in ac && "SlayerMaster" in bc) return ac.SlayerMaster === bc.SlayerMaster;
+  const aEnemy = "Enemy" in ac ? ac.Enemy : "EnemyInArea" in ac ? ac.EnemyInArea.enemy_id : null;
+  const bEnemy = "Enemy" in bc ? bc.Enemy : "EnemyInArea" in bc ? bc.EnemyInArea.enemy_id : null;
+  return aEnemy !== null && aEnemy === bEnemy;
 }
 
 function cleanCategoryLabel(raw: string | null | undefined, fallback: string): string {
@@ -115,29 +156,33 @@ export function SkillMethodsWidget({
   objective,
   report,
   onOpenRankingsForSkill,
+  onOpenSeedFinder,
 }: SkillMethodsWidgetProps) {
   const [categoryFilter, setCategoryFilter] = useState<string>("All");
   const [searchQuery, setSearchQuery] = useState("");
-  const [showLockedInTable, setShowLockedInTable] = useState(false);
+  const [includeLockedRows, setIncludeLockedRows] = useState(previewLocked);
+  useEffect(() => setIncludeLockedRows(previewLocked), [previewLocked]);
   const [customTargetLevel, setCustomTargetLevel] = useState<number | null>(null);
   const [levelDraft, setLevelDraft] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<"methods" | "mastery">("methods");
-  const [cachedMasteryPreview, setCachedMasteryPreview] = useState<MasteryRushReport | null>(null);
   const [minThievingSuccess, setMinThievingSuccess] = useState<number>(0);
   const [showBelowThresholdThieving, setShowBelowThresholdThieving] = useState(false);
-  const [thievingAdvisories, setThievingAdvisories] = useState<
-    Record<string, ThievingSafetyAdvisory>
-  >({});
-  const includeLockedRows = previewLocked && showLockedInTable;
+  const [advisoryBundle, setAdvisoryBundle] = useState<{
+    key: string;
+    value: Record<string, ThievingSafetyAdvisory>;
+  } | null>(null);
+  const [rankingsCacheTick, setRankingsCacheTick] = useState(0);
+  const [userSortOverride, setUserSortOverride] = useState<MethodTableSort | null>(null);
 
   const effectiveSkillId = useMemo(() => {
     if (activeSkillId) return activeSkillId;
-    if (typeof mode === "object" && "TargetLevel" in mode) return mode.TargetLevel.skill_id;
-    if (typeof mode === "object" && "TargetXp" in mode) return mode.TargetXp.skill_id;
+    if (typeof mode === "object" && "TargetLevel" in mode && mode.TargetLevel.skill_id) return mode.TargetLevel.skill_id;
+    if (typeof mode === "object" && "TargetXp" in mode && mode.TargetXp.skill_id) return mode.TargetXp.skill_id;
+    if (report?.target_skill_id) return report.target_skill_id;
     if (report?.root.skill_id) return report.root.skill_id;
     const firstNonCombat = catalog?.skills.find((s) => !s.is_combat);
     return firstNonCombat?.id ?? catalog?.skills[0]?.id ?? null;
-  }, [activeSkillId, mode, report?.root.skill_id, catalog?.skills]);
+  }, [activeSkillId, mode, report?.target_skill_id, report?.root.skill_id, catalog?.skills]);
 
   const skillSummary = useMemo(
     () => catalog?.skills.find((s) => s.id === effectiveSkillId) ?? null,
@@ -145,11 +190,171 @@ export function SkillMethodsWidget({
   );
 
   const isAggregateCombat = effectiveSkillId === "MelvorBase:Combat";
+  const isSlayerView = effectiveSkillId === "MelvorBase:Slayer";
   const isCombatView = isAggregateCombat || Boolean(skillSummary?.is_combat);
+  const isCombatOrSlayer = isCombatView || isSlayerView;
   const combatSkills = useMemo(
     () => (catalog?.skills ?? []).filter((s) => s.is_combat),
     [catalog?.skills],
   );
+
+  // Live-subscribe to background prewarm / ranking cache updates so every Enemy, Dungeon, and
+  // Skill method automatically populates with exact 1:1 simulated XP/hr & GP/hr without clicking!
+  useEffect(() => {
+    return subscribeSimCache((bucket) => {
+      if (bucket === "rankings") {
+        setRankingsCacheTick((t) => t + 1);
+      }
+    });
+  }, []);
+
+  // Reset manual sort override when switching skills so Combat defaults to Best XP/hr
+  useEffect(() => {
+    setUserSortOverride(null);
+  }, [effectiveSkillId]);
+
+  const cachedSimLookup = useMemo(() => {
+    const byTargetKey = new Map<string, SkillRankingRow>();
+    const byCombatEntityId = new Map<string, SkillRankingRow>();
+    const byRecipeKey = new Map<string, SkillRankingRow>();
+    if (!catalog || !effectiveSkillId) {
+      return { byTargetKey, byCombatEntityId, byRecipeKey, hasAny: false };
+    }
+
+    // Check prewarmed & cached ranking buckets in priority order (current stats only)
+    const candidateSpecs: Array<{
+      skill_id: string | null;
+      objective: ObjectiveMetric;
+      use_bank_stock: boolean;
+      include_craft_ups: boolean;
+    }> = isCombatView
+      ? [
+          {
+            skill_id: "MelvorBase:Combat",
+            objective: "EffectiveTargetXpPerHr",
+            use_bank_stock: true,
+            include_craft_ups: false,
+          },
+          {
+            skill_id: "MelvorBase:Combat",
+            objective: "TrueNetGpPerHr",
+            use_bank_stock: true,
+            include_craft_ups: true,
+          },
+          {
+            skill_id: null,
+            objective: "TrueNetGpPerHr",
+            use_bank_stock: true,
+            include_craft_ups: true,
+          },
+          {
+            skill_id: null,
+            objective: "TrueNetGpPerHr",
+            use_bank_stock: false,
+            include_craft_ups: true,
+          },
+        ]
+      : isSlayerView
+        ? [
+            {
+              skill_id: "MelvorBase:Slayer",
+              objective: "EffectiveTargetXpPerHr",
+              use_bank_stock: true,
+              include_craft_ups: false,
+            },
+            {
+              skill_id: null,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: true,
+              include_craft_ups: true,
+            },
+            {
+              skill_id: null,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: false,
+              include_craft_ups: true,
+            },
+          ]
+        : [
+            {
+              skill_id: effectiveSkillId,
+              objective: "EffectiveTargetXpPerHr",
+              use_bank_stock: true,
+              include_craft_ups: false,
+            },
+            {
+              skill_id: effectiveSkillId,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: true,
+              include_craft_ups: true,
+            },
+            {
+              skill_id: null,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: true,
+              include_craft_ups: true,
+            },
+            {
+              skill_id: null,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: false,
+              include_craft_ups: true,
+            },
+          ];
+
+    const preferBetterRow = (existing: SkillRankingRow | undefined, incoming: SkillRankingRow) => {
+      if (!existing) return true;
+      if (!!existing.blocked_reason !== !!incoming.blocked_reason) return !incoming.blocked_reason;
+      const exSafe = isRowSafe(existing);
+      const inSafe = isRowSafe(incoming);
+      if (exSafe !== inSafe) return inSafe;
+      return trainingXp(incoming, effectiveSkillId) > trainingXp(existing, effectiveSkillId);
+    };
+
+    for (const spec of candidateSpecs) {
+      const req: RankingRequest = {
+        profile,
+        skill_id: spec.skill_id,
+        objective: spec.objective,
+        schedule_aware: false,
+        preview_locked: previewLocked,
+        use_bank_stock: spec.use_bank_stock,
+        optimize_owned_gear: true,
+        include_craft_ups: spec.include_craft_ups,
+      };
+      const key = buildRankingsCacheKey(req, catalog);
+      const hit = getCachedRankings(key);
+      if (!hit) continue;
+
+      for (const r of hit.value) {
+        const tKey = chainTargetKey(r.target);
+        if (!byTargetKey.has(tKey)) {
+          byTargetKey.set(tKey, r);
+        }
+        if ("Combat" in r.target) {
+          const cid = r.target_id;
+          if (preferBetterRow(byCombatEntityId.get(cid), r)) {
+            byCombatEntityId.set(cid, r);
+          }
+        } else {
+          const rKey = `${r.skill_id}:${r.target_id}`;
+          if (!byRecipeKey.has(rKey)) {
+            byRecipeKey.set(rKey, r);
+          }
+        }
+      }
+    }
+
+    return {
+      byTargetKey,
+      byCombatEntityId,
+      byRecipeKey,
+      hasAny: byTargetKey.size > 0 || byCombatEntityId.size > 0 || byRecipeKey.size > 0,
+    };
+  }, [catalog, profile, effectiveSkillId, isCombatView, isSlayerView, previewLocked, rankingsCacheTick]);
+
+  const activeSort: MethodTableSort =
+    userSortOverride ?? (isCombatOrSlayer && cachedSimLookup.hasAny ? "bestXp" : "level");
 
   const skillProg = effectiveSkillId ? profile.skills[effectiveSkillId] : undefined;
   const combatLevel = useMemo(() => computePlayerCombatLevel(profile), [profile]);
@@ -159,15 +364,16 @@ export function SkillMethodsWidget({
     : Math.max(standardXpForLevel(currentLevel), skillProg?.xp ?? 0);
 
   const modeTargetLevel =
-    typeof mode === "object" && "TargetLevel" in mode && mode.TargetLevel.skill_id === effectiveSkillId
+    typeof mode === "object" && "TargetLevel" in mode &&
+      (mode.TargetLevel.skill_id ?? report?.target_skill_id ?? effectiveSkillId) === effectiveSkillId
       ? mode.TargetLevel.target_level
       : null;
 
-  const minTargetLevel = Math.min(120, currentLevel + 1);
-  const defaultTargetLevel = Math.min(120, Math.max(minTargetLevel, currentLevel < 60 ? 60 : currentLevel < 99 ? 99 : 120));
+  const minTargetLevel = Math.min(MAX_LIVE_SKILL_LEVEL, currentLevel + 1);
+  const defaultTargetLevel = currentLevel < 60 ? 60 : MAX_LIVE_SKILL_LEVEL;
   const targetLevel = Math.max(
     minTargetLevel,
-    Math.min(120, modeTargetLevel ?? customTargetLevel ?? defaultTargetLevel),
+    Math.min(MAX_LIVE_SKILL_LEVEL, modeTargetLevel ?? customTargetLevel ?? defaultTargetLevel),
   );
 
   // Clear local draft & custom target whenever the user switches to a different skill
@@ -180,30 +386,6 @@ export function SkillMethodsWidget({
     () => resolveMasterySkillId(catalog, effectiveSkillId),
     [catalog, effectiveSkillId],
   );
-
-  // Pull precomputed Mastery Rush summary from cache (0ms) for the live tab pill badge
-  useEffect(() => {
-    if (!catalog || !masterySkillId) {
-      setCachedMasteryPreview(null);
-      return;
-    }
-    const cacheKey = buildMasteryRushCacheKey(
-      {
-        profile,
-        skill_id: masterySkillId,
-        target_rank_id: null,
-        use_bank_stock: true,
-        include_locked: true,
-      },
-      catalog,
-    );
-    setCachedMasteryPreview(getCachedMasteryRush(cacheKey)?.value ?? null);
-    return subscribeSimCache((bucket, key) => {
-      if (bucket === "mastery" && key === cacheKey) {
-        setCachedMasteryPreview(getCachedMasteryRush(cacheKey)?.value ?? null);
-      }
-    });
-  }, [catalog, profile, masterySkillId]);
 
   const targetXp = standardXpForLevel(targetLevel);
   const currentLevelStartXp = standardXpForLevel(currentLevel);
@@ -235,10 +417,11 @@ export function SkillMethodsWidget({
           key: `slayer:${m.id}`,
           target,
           targetKey: chainTargetKey(target),
+          entityId: m.id,
           name: m.display_name,
           iconUrl: m.icon_url,
           category: "Slayer Masters",
-          reqLevel: extractSkillReqLevel(m.unlock_requirements, effectiveSkillId),
+          reqLevel: skillRequirementLevel(m.unlock_requirements, effectiveSkillId),
           unlocked: evalReq.unlocked,
           lockReason: evalReq.reasons[0] ?? null,
           baseXp: 0,
@@ -262,6 +445,7 @@ export function SkillMethodsWidget({
           key: `enemy:${e.id}`,
           target,
           targetKey: chainTargetKey(target),
+          entityId: e.id,
           name: e.display_name,
           iconUrl: e.icon_url,
           category: "Enemies",
@@ -284,10 +468,12 @@ export function SkillMethodsWidget({
           key: `dungeon:${d.id}`,
           target,
           targetKey: chainTargetKey(target),
+          entityId: d.id,
+          isDungeon: true,
           name: d.display_name,
           iconUrl: d.icon_url,
           category: "Dungeons",
-          reqLevel: extractSkillReqLevel(d.unlock_requirements, effectiveSkillId),
+          reqLevel: skillRequirementLevel(d.unlock_requirements, effectiveSkillId),
           unlocked: evalReq.unlocked,
           lockReason: evalReq.reasons[0] ?? null,
           baseXp: 0,
@@ -367,10 +553,11 @@ export function SkillMethodsWidget({
         key: `${r.skill_id}:${r.id}`,
         target: rowTarget,
         targetKey: chainTargetKey(rowTarget),
+        entityId: r.id,
         name: r.display_name,
         iconUrl: r.icon_url ?? primaryProduct?.icon_url ?? null,
         category: cleanCategoryLabel(r.category, skillSummary?.display_name ?? r.kind),
-        reqLevel: extractSkillReqLevel(r.requirements, effectiveSkillId),
+        reqLevel: skillRequirementLevel(r.requirements, effectiveSkillId),
         unlocked: evalReq.unlocked,
         lockReason: evalReq.reasons[0] ?? null,
         baseXp: r.base_experience,
@@ -378,6 +565,7 @@ export function SkillMethodsWidget({
         baseSellGp,
         dropCount: r.product_item_ids.length,
         ingredientCount: r.ingredient_item_ids.length,
+        ingredients: r.ingredients,
         priorityFishName,
       });
     }
@@ -396,21 +584,32 @@ export function SkillMethodsWidget({
   const activeCategory = categories.includes(categoryFilter) ? categoryFilter : "All";
   const isThievingView = effectiveSkillId === "MelvorBase:Thieving";
 
+  const advisoryKey = useMemo(
+    () => isThievingView && catalog
+      ? buildThievingAdvisoriesCacheKey(profile, catalog, minThievingSuccess)
+      : null,
+    [isThievingView, catalog, profile, minThievingSuccess],
+  );
+  const thievingAdvisories = advisoryBundle?.key === advisoryKey ? advisoryBundle.value : {};
+
   useEffect(() => {
-    if (!isThievingView || !catalog) {
-      setThievingAdvisories({});
+    if (!advisoryKey) return;
+    const hit = getCachedThievingAdvisories(advisoryKey);
+    if (hit) {
+      setAdvisoryBundle(hit);
       return;
     }
     let active = true;
     void getThievingAdvisories(profile, minThievingSuccess)
       .then((res) => {
-        if (active && res) setThievingAdvisories(res);
+        if (!active || !res) return;
+        setAdvisoryBundle(setCachedThievingAdvisories(advisoryKey, profile.id, res));
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [isThievingView, catalog, profile, minThievingSuccess]);
+  }, [advisoryKey, profile, minThievingSuccess]);
 
   const thievingHiddenCount = useMemo(() => {
     if (!isThievingView || minThievingSuccess <= 0) return 0;
@@ -423,9 +622,20 @@ export function SkillMethodsWidget({
     return hidden;
   }, [isThievingView, minThievingSuccess, allRows, activeCategory, thievingAdvisories]);
 
+  const getCachedSimForRow = useMemo(() => {
+    return (row: SkillMethodRow): SkillRankingRow | undefined => {
+      const exact = cachedSimLookup.byTargetKey.get(row.targetKey);
+      if (exact) return exact;
+      if ("Combat" in row.target) {
+        return cachedSimLookup.byCombatEntityId.get(row.entityId);
+      }
+      return cachedSimLookup.byRecipeKey.get(row.key);
+    };
+  }, [cachedSimLookup]);
+
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim();
-    return allRows.filter((row) => {
+    const list = allRows.filter((row) => {
       if (activeCategory !== "All" && row.category !== activeCategory) return false;
       if (q && fuzzyScore(q, `${row.name} ${row.category}`) <= 0) return false;
       if (isThievingView && minThievingSuccess > 0 && !showBelowThresholdThieving) {
@@ -433,6 +643,34 @@ export function SkillMethodsWidget({
         if (adv && !adv.meets_threshold) return false;
       }
       return true;
+    });
+
+    if (activeSort === "level") {
+      return list;
+    }
+
+    return [...list].sort((a, b) => {
+      const simA = getCachedSimForRow(a);
+      const simB = getCachedSimForRow(b);
+      if (!!simA?.blocked_reason !== !!simB?.blocked_reason) return simA?.blocked_reason ? 1 : -1;
+      const safeA = isRowSafe(simA);
+      const safeB = isRowSafe(simB);
+      if (safeA !== safeB) return safeA ? -1 : 1;
+
+      if (activeSort === "bestXp") {
+        const xpA =
+          simA && effectiveSkillId ? trainingXp(simA, effectiveSkillId) :
+          (a.baseXp > 0 && a.baseIntervalSec > 0 ? (a.baseXp / a.baseIntervalSec) * 3600 : -1);
+        const xpB =
+          simB && effectiveSkillId ? trainingXp(simB, effectiveSkillId) :
+          (b.baseXp > 0 && b.baseIntervalSec > 0 ? (b.baseXp / b.baseIntervalSec) * 3600 : -1);
+        if (xpA !== xpB) return xpB - xpA;
+      } else if (activeSort === "bestGp") {
+        const gpA = simA?.true_net_gp_per_hr ?? (a.baseSellGp > 0 ? a.baseSellGp : -Infinity);
+        const gpB = simB?.true_net_gp_per_hr ?? (b.baseSellGp > 0 ? b.baseSellGp : -Infinity);
+        if (gpA !== gpB) return gpB - gpA;
+      }
+      return a.reqLevel - b.reqLevel || a.name.localeCompare(b.name);
     });
   }, [
     allRows,
@@ -442,13 +680,20 @@ export function SkillMethodsWidget({
     minThievingSuccess,
     showBelowThresholdThieving,
     thievingAdvisories,
+    activeSort,
+    getCachedSimForRow,
+    effectiveSkillId,
   ]);
 
   const selectedKey = selectedTarget ? chainTargetKey(selectedTarget) : null;
+  const hasCraftingRecipes = useMemo(
+    () => !isCombatOrSlayer && allRows.some((r) => r.ingredientCount > 0),
+    [isCombatOrSlayer, allRows],
+  );
   const gpIconUrl = getGameUiIcon(catalog, "gp");
 
   const applyTargetLevel = (nextLvl: number) => {
-    const clamped = Math.max(minTargetLevel, Math.min(120, Math.floor(nextLvl)));
+    const clamped = Math.max(minTargetLevel, Math.min(MAX_LIVE_SKILL_LEVEL, Math.floor(nextLvl)));
     setCustomTargetLevel(clamped);
     setLevelDraft(null);
     if (effectiveSkillId) {
@@ -498,11 +743,13 @@ export function SkillMethodsWidget({
                   {skillSummary?.display_name ?? effectiveSkillId.replace(/^[^:]+:/, "")} Methods
                 </h2>
                 <span className="mi2-mono rounded-md border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--mi2-text-muted)]">
-                  {filteredRows.length} unlocked
+                  {filteredRows.length} {includeLockedRows ? "shown" : "unlocked"}
                 </span>
               </div>
               <p className="text-[11px] text-[var(--mi2-text-dim)]">
-                Click any method to simulate its 1:1 recursive supply chain &amp; AFK cycle
+                {cachedSimLookup.hasAny
+                  ? "Rates auto-loaded from cached 1:1 simulations · click any row to inspect full supply chain & gear"
+                  : "Auto-simulating unlocked methods & dungeons · click any row to inspect full supply chain"}
               </p>
             </div>
           </div>
@@ -539,13 +786,9 @@ export function SkillMethodsWidget({
               >
                 <Award className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Next Mastery Tier</span>
-                {cachedMasteryPreview &&
-                  cachedMasteryPreview.points_needed > 0 &&
-                  cachedMasteryPreview.can_reach_target && (
-                    <span className="mi2-mono rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] leading-none text-amber-200">
-                      {formatHours(cachedMasteryPreview.total_rush_hours)}
-                    </span>
-                  )}
+                {catalog && masterySkillId && (
+                  <NextRankTime catalog={catalog} profile={profile} skillId={masterySkillId} />
+                )}
               </button>
             </div>
 
@@ -589,16 +832,28 @@ export function SkillMethodsWidget({
                 </button>
               </div>
             ) : (
-              onOpenRankingsForSkill && (
-                <button
-                  type="button"
-                  onClick={() => onOpenRankingsForSkill(effectiveSkillId, objective)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f5d388] hover:brightness-110"
-                >
-                  <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Rank All True Rates</span>
-                </button>
-              )
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onOpenSeedFinder && effectiveSkillId === "MelvorBase:Farming" && (
+                  <button
+                    type="button"
+                    onClick={onOpenSeedFinder}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1.5 text-[11.5px] font-semibold text-emerald-200 hover:brightness-110"
+                  >
+                    <Sprout className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Seed Finder</span>
+                  </button>
+                )}
+                {onOpenRankingsForSkill && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenRankingsForSkill(effectiveSkillId, objective)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[#f5d388] hover:brightness-110"
+                  >
+                    <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Rank All True Rates</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -649,6 +904,10 @@ export function SkillMethodsWidget({
               </div>
             )}
           </div>
+        ) : currentLevel >= MAX_LIVE_SKILL_LEVEL ? (
+          <p role="status" className="mt-3 text-xs">
+            Level {MAX_LIVE_SKILL_LEVEL} reached · {formatNumber(currentXp)} XP. Use Target +XP to keep training.
+          </p>
         ) : (
           <div className="mt-3 rounded-xl border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/75 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -679,7 +938,7 @@ export function SkillMethodsWidget({
                       setLevelDraft(raw);
                       if (raw !== "") {
                         const v = Math.floor(Number(raw));
-                        if (Number.isFinite(v) && v >= minTargetLevel && v <= 120) {
+                        if (Number.isFinite(v) && v >= minTargetLevel && v <= MAX_LIVE_SKILL_LEVEL) {
                           setCustomTargetLevel(v);
                           if (effectiveSkillId) {
                             onChangeMode({
@@ -713,8 +972,8 @@ export function SkillMethodsWidget({
                 </label>
 
                 <div className="hidden items-center gap-1 sm:inline-flex">
-                  {[currentLevel + 1, 60, 80, 99]
-                    .filter((lvl, i, arr) => lvl > currentLevel && lvl <= 120 && arr.indexOf(lvl) === i)
+                  {[currentLevel + 1, 60, 80, MAX_LIVE_SKILL_LEVEL]
+                    .filter((lvl, i, arr) => lvl > currentLevel && lvl <= MAX_LIVE_SKILL_LEVEL && arr.indexOf(lvl) === i)
                     .slice(0, 3)
                     .map((lvl) => (
                       <button
@@ -775,17 +1034,42 @@ export function SkillMethodsWidget({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
-            {previewLocked && (
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-medium text-[#f5d388]">
-                <input
-                  type="checkbox"
-                  checked={showLockedInTable}
-                  onChange={(e) => setShowLockedInTable(e.target.checked)}
-                />
-                <span>Show Locked</span>
-              </label>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Sort skill methods"
+              className="inline-flex overflow-hidden rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)] p-0.5 text-[10.5px]"
+            >
+              {(
+                [
+                  { id: "bestXp", label: "Best XP/hr" },
+                  { id: "bestGp", label: "Best GP/hr" },
+                  { id: "level", label: "Req Lv" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={activeSort === opt.id}
+                  onClick={() => setUserSortOverride(opt.id)}
+                  className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                    activeSort === opt.id
+                      ? "bg-[var(--mi2-gold-soft)] text-[#f5d388]"
+                      : "text-[var(--mi2-text-muted)] hover:text-[var(--mi2-text)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-2 py-1 text-[11px] font-medium text-[#f5d388]">
+              <input
+                type="checkbox"
+                checked={includeLockedRows}
+                onChange={(e) => setIncludeLockedRows(e.target.checked)}
+              />
+              <span>Show locked items</span>
+            </label>
             <div className="relative min-w-[160px] flex-1 sm:max-w-[210px]">
               <Search
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mi2-text-dim)]"
@@ -842,9 +1126,7 @@ export function SkillMethodsWidget({
       <div className="mi2-table-wrapper max-h-[540px] overflow-y-auto">
         {filteredRows.length === 0 ? (
           <div className="p-6 text-center text-xs text-[var(--mi2-text-muted)]">
-            No methods matched this filter. Try clearing the search or enabling{" "}
-            <strong className="text-[var(--mi2-text)]">Preview Locked (What-If)</strong> in
-            Settings.
+            No methods matched this filter. Try clearing the search{!includeLockedRows && " or selecting Show locked items"}.
           </div>
         ) : (
           <table className="w-full border-separate border-spacing-0 text-left text-xs">
@@ -857,23 +1139,25 @@ export function SkillMethodsWidget({
                   Method
                 </th>
                 <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
-                  XP / ea
+                  {isCombatOrSlayer ? "Rate" : "XP / ea"}
                 </th>
                 <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
-                  Actions
+                  {isCombatOrSlayer ? "Kills / Clears" : hasCraftingRecipes ? "Crafts / Bank" : "Actions"}
                 </th>
                 <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
                   Time
                 </th>
                 <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2 text-right">
-                  GP / Rate
+                  {isCombatOrSlayer ? "XP/hr & GP/hr" : "GP / Rate"}
                 </th>
               </tr>
             </thead>
             <tbody>
               {filteredRows.map((row) => {
+                const simRow = getCachedSimForRow(row);
                 const isSelected =
                   selectedKey === row.targetKey ||
+                  isCombatTargetSameEntity(selectedTarget, row.target) ||
                   (selectedTarget !== null &&
                     "SkillAction" in selectedTarget &&
                     "Fishing" in selectedTarget.SkillAction &&
@@ -882,8 +1166,65 @@ export function SkillMethodsWidget({
                     selectedTarget.SkillAction.Fishing.recipe_id ===
                       row.target.SkillAction.Fishing.recipe_id);
                 const liveReport = isSelected ? report : null;
+                const blocked = liveReport ? liveReport.blocked_reason : simRow?.blocked_reason;
+                const stockWarning = !liveReport && simRow?.stock_warning;
+                const simXpPerHr = liveReport
+                  ? isCombatOrSlayer && !isAggregateCombat
+                    ? liveReport.xp_per_hr_by_skill[effectiveSkillId] ?? 0
+                    : liveReport.effective_target_xp_per_hr
+                  : simRow ? trainingXp(simRow, effectiveSkillId) : null;
+                const simGpPerHr =
+                  liveReport?.true_net_gp_per_hr ?? simRow?.true_net_gp_per_hr ?? null;
+                const estimate = !liveReport && simRow && xpRemaining > 0
+                  ? estimateTrainingGoal(simRow, effectiveSkillId, xpRemaining) : null;
+                const simTimeHours =
+                  liveReport != null
+                    ? liveReport.wall_clock_hours ??
+                      (liveReport.denominator === "WallClockMax"
+                        ? liveReport.denominator_hours
+                        : liveReport.active_hours)
+                    : estimate?.hours ?? null;
+                const incomplete = liveReport?.goal_completed_trials != null &&
+                  liveReport.goal_completed_trials < liveReport.trials_completed;
+                const timeLabel = liveReport
+                  ? incomplete ? "Incomplete"
+                    : typeof liveReport.mode === "object" && "TargetLevel" in liveReport.mode
+                      ? `To Lv ${liveReport.mode.TargetLevel.target_level}`
+                      : typeof liveReport.mode === "object" && "TargetQuantity" in liveReport.mode
+                        ? `For ${formatNumber(liveReport.mode.TargetQuantity)}${liveReport.output_is_actions ? liveReport.mode.TargetQuantity === 1 ? " craft" : " crafts" : ""}`
+                        : liveReport.mode === "MaxFromStock" ? "From stock" : "Simulated"
+                  : `To Lv ${targetLevel}`;
+                const stockEndsEarly = simRow && estimate?.limited;
+                const simKillsOrClearsNeeded =
+                  isCombatOrSlayer &&
+                  simTimeHours != null &&
+                  simRow?.kills_per_hr != null &&
+                  simRow.kills_per_hr > 0
+                    ? Math.ceil(simTimeHours * simRow.kills_per_hr)
+                    : null;
                 const estActions =
                   row.baseXp > 0 && xpRemaining > 0 ? Math.ceil(xpRemaining / row.baseXp) : null;
+                const simCraftsToTarget =
+                  !isCombatOrSlayer &&
+                  xpRemaining > 0 &&
+                  simXpPerHr != null &&
+                  simXpPerHr > 0 &&
+                  simRow?.actions_per_hr != null &&
+                  simRow.actions_per_hr > 0
+                    ? estimate?.actions ?? actionsForXp(xpRemaining, simXpPerHr, simRow.actions_per_hr)
+                    : estActions;
+                const simulatedBankCrafts = simRow?.uses_bank_stock
+                  ? simRow.bank_limited_actions ??
+                    (simRow.actions_per_hr != null &&
+                    simRow.sustainable_hours != null &&
+                    Number.isFinite(simRow.sustainable_hours)
+                      ? Math.floor(simRow.actions_per_hr * simRow.sustainable_hours)
+                      : null)
+                  : null;
+                const bankLimitedCrafts =
+                  !isCombatOrSlayer && row.ingredientCount > 0
+                    ? simulatedBankCrafts ?? estimateRawBankCrafts(row.ingredients, profile)
+                    : null;
                 const estBaseHours =
                   estActions !== null && row.baseIntervalSec > 0
                     ? (estActions * row.baseIntervalSec) / 3600
@@ -892,11 +1233,14 @@ export function SkillMethodsWidget({
                   row.baseXp > 0 && row.baseIntervalSec > 0
                     ? (row.baseXp / row.baseIntervalSec) * 3600
                     : null;
+                const clickTarget =
+                  simRow && "Combat" in simRow.target ? simRow.target : row.target;
 
                 return (
                   <tr
                     key={row.key}
-                    onClick={() => onSelectTarget(row.target)}
+                    data-testid={`skill-method-row-${row.entityId}`}
+                    onClick={() => row.unlocked ? onSelectTarget(clickTarget) : onSelectTarget(clickTarget, true)}
                     className={`cursor-pointer border-b border-[var(--mi2-border)] transition ${
                       isSelected
                         ? "bg-[var(--mi2-gold-soft)]/80"
@@ -917,7 +1261,7 @@ export function SkillMethodsWidget({
                           className="mi2-sprite"
                         />
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
                               className={`truncate font-semibold ${
                                 isSelected ? "text-[#f5d388]" : "text-[var(--mi2-text)]"
@@ -931,6 +1275,29 @@ export function SkillMethodsWidget({
                                 Active
                               </span>
                             )}
+                            {isCombatOrSlayer && simRow && (
+                              simRow.lethal_oneshot_warning ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-rose-200"
+                                  title="Enemy max hit exceeds safe Auto-Eat threshold"
+                                >
+                                  <ShieldAlert className="h-2.5 w-2.5" aria-hidden="true" />
+                                  {simRow.active_hours === 0 ? "Hit risk · unsimulated" : "Hit risk"}
+                                </span>
+                              ) : simRow.death_probability > 0.0001 ? (
+                                <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-200">
+                                  {Math.round(simRow.death_probability * 100)}% death
+                                </span>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-[9.5px] font-semibold text-emerald-200"
+                                  title="0% simulated death probability with Auto-Eat"
+                                >
+                                  <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
+                                  Safe
+                                </span>
+                              )
+                            )}
                             {row.priorityFishName && (
                               <span className="inline-flex items-center rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.2 text-[9.5px] font-semibold text-sky-200">
                                 Priority: {row.priorityFishName}
@@ -942,7 +1309,7 @@ export function SkillMethodsWidget({
                                 className="inline-flex items-center gap-0.5 rounded bg-[var(--mi2-crimson-soft)] px-1.5 py-0.2 text-[9.5px] text-[var(--mi2-crimson)]"
                               >
                                 <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                                Locked
+                                Locked{row.lockReason && " · " + row.lockReason}
                               </span>
                             )}
                           </div>
@@ -957,30 +1324,134 @@ export function SkillMethodsWidget({
                           )}
                           <div className="text-[10.5px] text-[var(--mi2-text-dim)]">
                             {row.category}
+                            {simRow?.auto_selected_badge
+                              ? ` · ${simRow.auto_selected_badge}`
+                              : ""}
                             {row.ingredientCount > 0
                               ? ` · ${row.ingredientCount} input${row.ingredientCount === 1 ? "" : "s"}`
                               : ""}
                           </div>
+                          {blocked && <div className="text-xs text-amber-200">{blocked}</div>}
+                          {stockWarning && <div className="whitespace-normal text-xs text-amber-200">{stockWarning}</div>}
                         </div>
                       </div>
                     </td>
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px] text-[var(--mi2-text)]">
-                      {row.baseXp > 0 ? formatNumber(Math.round(row.baseXp)) : "—"}
+                      {isCombatOrSlayer ? (
+                        simRow?.kills_per_hr != null ? (
+                          <span>
+                            {simRow.kills_per_hr >= 10
+                              ? formatNumber(Math.round(simRow.kills_per_hr))
+                              : simRow.kills_per_hr.toFixed(1)}
+                            <span className="text-[10px] text-[var(--mi2-text-dim)]">
+                              {row.isDungeon ? " clr/h" : " k/h"}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-[var(--mi2-text-dim)]">—</span>
+                        )
+                      ) : row.baseXp > 0 ? (
+                        formatNumber(Math.round(row.baseXp))
+                      ) : (
+                        "—"
+                      )}
                     </td>
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px] text-[var(--mi2-text-muted)]">
-                      {liveReport && liveReport.root.actions_completed > 0
-                        ? formatCompact(liveReport.root.actions_completed)
-                        : estActions !== null
-                          ? formatCompact(estActions)
-                          : "—"}
+                      {blocked ? "—" : liveReport && liveReport.root.actions_completed > 0 ? (
+                        <div className="flex flex-col items-end">
+                          <span className="font-semibold text-[var(--mi2-text)]">
+                            {formatCompact(liveReport.root.actions_completed)}
+                          </span>
+                          {bankLimitedCrafts !== null && (
+                            <span
+                              data-testid={`bank-crafts-${row.entityId}`}
+                              className={`text-[10px] ${
+                                bankLimitedCrafts > 0
+                                  ? simCraftsToTarget !== null &&
+                                    bankLimitedCrafts >= simCraftsToTarget
+                                    ? "text-emerald-300"
+                                    : "text-amber-300"
+                                  : "text-[var(--mi2-text-dim)]"
+                              }`}
+                            >
+                              {bankLimitedCrafts > 0
+                                ? `Bank: ${bankLimitedCrafts < 10_000 ? formatNumber(Math.round(bankLimitedCrafts), 0) : formatCompact(bankLimitedCrafts)}`
+                                : "0 in bank"}
+                            </span>
+                          )}
+                        </div>
+                      ) : simKillsOrClearsNeeded !== null ? (
+                        formatCompact(simKillsOrClearsNeeded)
+                      ) : simCraftsToTarget !== null || bankLimitedCrafts !== null ? (
+                        <div className="flex flex-col items-end">
+                          {simCraftsToTarget !== null && (
+                            <span
+                              title={`${formatNumber(simCraftsToTarget)} crafts needed to reach Lv ${targetLevel}`}
+                              className="text-[var(--mi2-text)]"
+                            >
+                              {simCraftsToTarget < 10_000
+                                ? formatNumber(Math.round(simCraftsToTarget), 0)
+                                : formatCompact(simCraftsToTarget)}
+                            </span>
+                          )}
+                          {bankLimitedCrafts !== null && (
+                            <span
+                              data-testid={`bank-crafts-${row.entityId}`}
+                              title={
+                                stockWarning || (simulatedBankCrafts === null
+                                  ? "Based on direct item quantities only. Excludes currency costs and preservation."
+                                  : bankLimitedCrafts > 0
+                                  ? `Bank stock allows ~${formatNumber(bankLimitedCrafts)} crafts${
+                                      simCraftsToTarget
+                                        ? ` (${Math.min(100, Math.round((bankLimitedCrafts / simCraftsToTarget) * 100))}% of Lv ${targetLevel} goal)`
+                                        : ""
+                                    }`
+                                  : "No bank stock available for direct ingredients")
+                              }
+                              className={`text-[10px] font-medium ${
+                                bankLimitedCrafts > 0
+                                  ? simCraftsToTarget !== null &&
+                                    bankLimitedCrafts >= simCraftsToTarget
+                                    ? "text-emerald-300"
+                                    : "text-amber-300"
+                                  : "text-[var(--mi2-text-dim)]"
+                              }`}
+                            >
+                              {bankLimitedCrafts > 0
+                                ? `${
+                                    simCraftsToTarget !== null &&
+                                    bankLimitedCrafts >= simCraftsToTarget
+                                      ? "✓ "
+                                      : ""
+                                  }${stockWarning ? "Batch" : "Bank"}: ${
+                                    bankLimitedCrafts < 10_000
+                                      ? formatNumber(Math.round(bankLimitedCrafts), 0)
+                                      : formatCompact(bankLimitedCrafts)
+                                  }`
+                                : "0 in bank"}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        "—"
+                      )}
                     </td>
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px]">
-                      {liveReport ? (
-                        <span className="font-semibold text-[var(--mi2-emerald)]">
-                          {formatHours(liveReport.active_hours)}
+                      {blocked ? "—" : stockEndsEarly ? (
+                        <span className="text-amber-200">
+                          {stockWarning ? "Quoted batch" : "Restock after"} {formatHours(simRow.sustainable_hours!)}
+                        </span>
+                      ) : simTimeHours !== null ? (
+                        <span className={incomplete ? "text-amber-200" : "font-semibold text-[var(--mi2-emerald)]"}>
+                          {estimate?.basis && "≈ "}{formatHours(simTimeHours)}
+                          <small className="block font-normal text-[var(--mi2-text-muted)]">
+                            {timeLabel}
+                            {estimate?.basis && ` · ${estimate.basis}`}
+                            {liveReport && simTimeHours > liveReport.active_hours + 1e-9 && " · incl. waits"}
+                          </small>
                         </span>
                       ) : estBaseHours !== null ? (
                         <span className="text-[var(--mi2-text-muted)]">
@@ -992,30 +1463,66 @@ export function SkillMethodsWidget({
                     </td>
 
                     <td className="mi2-mono border-b border-[var(--mi2-border)] px-3 py-2 text-right text-[11.5px]">
-                      {liveReport ? (
+                      {blocked ? "Unavailable" : simXpPerHr !== null || simGpPerHr !== null ? (
                         <div className="flex flex-col items-end">
-                          <span
-                            className={`inline-flex items-center gap-1 font-semibold ${
-                              liveReport.true_net_gp_per_hr >= 0
-                                ? "text-[var(--mi2-gold)]"
-                                : "text-[var(--mi2-crimson)]"
-                            }`}
-                          >
-                            {gpIconUrl && (
-                              <GameIcon
-                                iconUrl={gpIconUrl}
-                                label="GP"
-                                size={13}
-                                decorative
-                                className="mi2-sprite"
-                              />
-                            )}
-                            <span>{formatCompact(liveReport.true_net_gp_per_hr)}</span>
-                            <span className="text-[10px] font-normal text-[var(--mi2-text-dim)]">/hr</span>
-                          </span>
-                          <span className="text-[10px] text-[var(--mi2-emerald)]">
-                            {formatCompact(liveReport.effective_target_xp_per_hr)} XP/h
-                          </span>
+                          {isCombatOrSlayer && simXpPerHr !== null ? (
+                            <>
+                              <span className="font-semibold text-[var(--mi2-emerald)]">
+                                {formatCompact(simXpPerHr)} XP/h
+                              </span>
+                              {simGpPerHr !== null && (
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[10px] ${
+                                    simGpPerHr >= 0
+                                      ? "text-[var(--mi2-gold)]"
+                                      : "text-[var(--mi2-crimson)]"
+                                  }`}
+                                >
+                                  {gpIconUrl && (
+                                    <GameIcon
+                                      iconUrl={gpIconUrl}
+                                      label="GP"
+                                      size={11}
+                                      decorative
+                                      className="mi2-sprite"
+                                    />
+                                  )}
+                                  <span>{formatCompact(simGpPerHr)}/hr</span>
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {simGpPerHr !== null && (
+                                <span
+                                  className={`inline-flex items-center gap-1 font-semibold ${
+                                    simGpPerHr >= 0
+                                      ? "text-[var(--mi2-gold)]"
+                                      : "text-[var(--mi2-crimson)]"
+                                  }`}
+                                >
+                                  {gpIconUrl && (
+                                    <GameIcon
+                                      iconUrl={gpIconUrl}
+                                      label="GP"
+                                      size={13}
+                                      decorative
+                                      className="mi2-sprite"
+                                    />
+                                  )}
+                                  <span>{formatCompact(simGpPerHr)}</span>
+                                  <span className="text-[10px] font-normal text-[var(--mi2-text-dim)]">
+                                    /hr
+                                  </span>
+                                </span>
+                              )}
+                              {simXpPerHr !== null && (
+                                <span className="text-[10px] text-[var(--mi2-emerald)]">
+                                  {formatCompact(simXpPerHr)} XP/h
+                                </span>
+                              )}
+                            </>
+                          )}
                         </div>
                       ) : (
                         <div className="flex flex-col items-end">
@@ -1037,7 +1544,9 @@ export function SkillMethodsWidget({
                               Drop Pool ({row.dropCount})
                             </span>
                           ) : (
-                            <span className="text-[var(--mi2-text-dim)]">Click to sim</span>
+                            <span className="text-[10.5px] text-[var(--mi2-text-dim)]">
+                              {isCombatOrSlayer ? "Auto-simming…" : "Pending sim…"}
+                            </span>
                           )}
                           {baseXpPerHr !== null && (
                             <span className="text-[10px] text-[var(--mi2-text-dim)]">

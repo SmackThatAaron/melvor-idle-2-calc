@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Melvor Idle 2 simulation engine: stat/modifier aggregator with provenance, Auto-Eat, skill & combat simulators"
 
+[features]
+# Audit only. Compare filtered queries with a complete stat breakdown on each call.
+verify-stat-selection = []
+
 [dependencies]
 mi2-data = { path = "../mi2-data" }
 rand_core.workspace = true

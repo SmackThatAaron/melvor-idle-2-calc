@@ -18,7 +18,6 @@ import { Fragment, useId, useMemo, useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
 import {
   formatCompact,
-  formatGp,
   formatHours,
   shortEntityId,
 } from "../../lib/format";
@@ -36,6 +35,7 @@ import type {
   SourceKind,
 } from "../../lib/types";
 import { SourceDropdown } from "./SourceDropdown";
+import { StepGp } from "./StepGp";
 import { resolveIconForEntity } from "./TargetPicker";
 
 export interface SupplyTreeTableProps {
@@ -228,7 +228,46 @@ export function sourceKindToAutoEquipTarget(
   return null;
 }
 
+export function ranchingInputLabel(parent: NodeReport | undefined, itemId: string, catalog: CatalogIndexDto | null) {
+  const kind = parent?.source_kind;
+  if (typeof kind !== "object" || !("Passive" in kind) || kind.Passive.skill_id !== "MelvorBase:Ranching") return;
+  const animal = catalog?.ranching_animals.find((a) => a.id === kind.Passive.recipe_id);
+  if (animal?.eats?.some((i) => i.item_id === itemId)) return "Required feed";
+  if (animal?.treats?.some((i) => i.item_id === itemId)) return "Optional treat";
+}
+
+export function coveredByStock(node: NodeReport) {
+  const supplied = node.qty_from_bank + node.qty_from_side_drops;
+  // Per-trial averages can differ by rounding even when stock covered every draw.
+  return node.qty_demanded > 0 && supplied > 0 && supplied >= node.qty_demanded * (1 - 1e-9)
+    && node.qty_farmed === 0 && node.actions_completed === 0
+    && node.active_hours === 0 && node.passive_wall_hours === 0;
+}
+
+function unusedBranch(node: NodeReport): boolean {
+  return node.qty_demanded === 0 && node.qty_from_bank === 0 && node.qty_from_side_drops === 0
+    && node.qty_farmed === 0 && node.qty_produced === 0 && node.actions_completed === 0
+    && node.active_hours === 0 && node.passive_wall_hours === 0
+    && node.direct_gp_cost === 0 && node.banked_gp_cost === 0 && node.non_self_farmed_consumable_gp_cost === 0
+    && (node.earned_gp ?? 0) === 0 && (node.surplus_gp ?? 0) === 0
+    && !node.cycle_detected && !node.lethal_oneshot_warning && node.death_probability === 0
+    && node.requirement_status === "Unlocked"
+    && Object.values(node.xp_by_skill).every((xp) => xp === 0)
+    && Object.values(node.byproducts_produced).every((qty) => qty === 0)
+    && (node.drops ?? []).every((drop) => drop.total_qty === 0)
+    && node.consumables.every((c) => c.total_consumed === 0 && !c.depleted_mid_run)
+    && node.children.every(unusedBranch);
+}
+
+export function visibleSupplyChildren(node: NodeReport) {
+  const covered = coveredByStock(node);
+  return node.children.filter((child) =>
+    !(covered || child.selection_reason === "StockSupplement") || !unusedBranch(child),
+  );
+}
+
 interface FlatTreeRow {
+  parent?: NodeReport;
   node: NodeReport;
   depth: number;
 }
@@ -277,11 +316,11 @@ export function SupplyTreeTable({
 
   const rows = useMemo<FlatTreeRow[]>(() => {
     const out: FlatTreeRow[] = [];
-    const visit = (node: NodeReport, depth: number) => {
-      out.push({ node, depth });
+    const visit = (node: NodeReport, depth: number, parent?: NodeReport) => {
+      out.push({ node, depth, parent });
       if (!collapsed.has(node.node_path_key)) {
-        for (const child of node.children) {
-          visit(child, depth + 1);
+        for (const child of visibleSupplyChildren(node)) {
+          visit(child, depth + 1, node);
         }
       }
     };
@@ -292,9 +331,10 @@ export function SupplyTreeTable({
   const allCollapsibleKeys = useMemo(() => {
     const keys: string[] = [];
     const walk = (node: NodeReport) => {
-      if (node.children.length > 0) {
+      const children = visibleSupplyChildren(node);
+      if (children.length > 0) {
         keys.push(node.node_path_key);
-        for (const c of node.children) walk(c);
+        for (const c of children) walk(c);
       }
     };
     walk(report.root);
@@ -328,11 +368,6 @@ export function SupplyTreeTable({
               Cycle Detected (broken safely via fallback)
             </span>
           )}
-          {report.warnings.length > 0 && (
-            <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-200">
-              {report.warnings[0]}
-            </span>
-          )}
         </div>
 
         {allCollapsibleKeys.length > 0 && (
@@ -354,6 +389,12 @@ export function SupplyTreeTable({
           </div>
         )}
       </div>
+
+      {report.warnings.length > 0 && (
+        <ul aria-label="Supply warnings" className="space-y-1 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          {[...new Set(report.warnings)].map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      )}
 
       {/* Active Player Buffs Strip (strictly what the player actually has equipped/unlocked) */}
       {(report.active_buffs?.length ?? 0) > 0 && (
@@ -387,7 +428,7 @@ export function SupplyTreeTable({
         <table className="w-full min-w-[920px] border-separate border-spacing-0 text-left text-xs">
           <caption id={captionId} className="visually-hidden">
             Supply-chain breakdown table showing recursive dependencies, acquisition sources,
-            consumable depletion controls, time, XP, and GP cost
+            consumable depletion controls, time, XP, and net GP
           </caption>
           <thead className="sticky top-0 z-10 bg-[var(--mi2-rail)] text-[10.5px] font-semibold tracking-wider text-[var(--mi2-text-dim)] uppercase">
             <tr>
@@ -410,19 +451,21 @@ export function SupplyTreeTable({
                 Skill XP
               </th>
               <th scope="col" className="border-b border-[var(--mi2-border)] px-3 py-2.5 text-right">
-                GP / Input Cost
+                Net GP
               </th>
             </tr>
           </thead>
 
           <tbody>
-            {rows.map(({ node, depth }) => {
-              const hasChildren = node.children.length > 0;
+            {rows.map(({ node, depth, parent }) => {
+              const hasChildren = visibleSupplyChildren(node).length > 0;
+              const inputLabel = ranchingInputLabel(parent, node.item_id, catalog);
               const isCollapsed = collapsed.has(node.node_path_key);
               const override = nodeOverrides[node.node_path_key];
               const iconUrl = resolveIconForEntity(catalog, node.item_id, node.skill_id);
               const combatTarget = sourceKindToCombatTarget(node.source_kind, catalog);
-              const autoEquipTarget = sourceKindToAutoEquipTarget(node, catalog);
+              const extraBatch = node.selection_reason === "StockSupplement";
+              const autoEquipTarget = !extraBatch && sourceKindToAutoEquipTarget(node, catalog);
 
               const byproductIds = Object.keys(node.byproducts_produced).filter(
                 (id) => (node.byproducts_produced[id] ?? 0) > 0,
@@ -433,17 +476,15 @@ export function SupplyTreeTable({
               const partialByproductsKept =
                 keptByproductCount > 0 && keptByproductCount < byproductIds.length;
 
-              const isUseBankStock = node.source_kind === "UseBankStock";
-              const bankFirstDefault = report.mode !== "SteadyState" && depth > 0;
+              const isUseBankStock = node.source_kind === "UseBankStock" || (report.mode === "MaxFromStock" && depth > 0);
+              const bankFirstDefault = depth > 0 && (report.mode === "SteadyState"
+                ? !!chainRequest.use_bank_for_submaterials
+                : !chainRequest.self_supply_quantity);
               const bankFirstActive = isUseBankStock
                 ? true
                 : (override?.use_bank_first ?? (node.qty_from_bank > 0 || bankFirstDefault));
 
               const totalXp = Object.values(node.xp_by_skill).reduce((a, b) => a + b, 0);
-              const totalCostGp =
-                node.direct_gp_cost +
-                node.banked_gp_cost +
-                node.non_self_farmed_consumable_gp_cost;
 
               const isLocked = node.requirement_status !== "Unlocked";
               const isAutoEquipping = autoEquippingPathKey === node.node_path_key;
@@ -498,6 +539,7 @@ export function SupplyTreeTable({
                       <div className="min-w-0">
                         <div className="font-semibold text-slate-100">{node.display_name}</div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                          {inputLabel && <span className="text-sky-200">{inputLabel}</span>}
                           {node.is_self_sustain_consumable && (
                             <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
                               Self-Sustain
@@ -546,21 +588,22 @@ export function SupplyTreeTable({
                     </div>
                     <div className="mt-0.5 space-y-0.5 text-[10px] text-slate-400">
                       {node.qty_from_bank > 0 && (
-                        <div className="text-sky-300">Bank: {formatCompact(node.qty_from_bank)}</div>
+                        <div className="text-sky-300">Bank used: {formatCompact(node.qty_from_bank)}</div>
                       )}
                       {node.qty_from_side_drops > 0 && (
                         <div className="text-emerald-300">
-                          Side: {formatCompact(node.qty_from_side_drops)}
+                          Drops: {formatCompact(node.qty_from_side_drops)}
                         </div>
                       )}
                       {node.qty_farmed > 0 && (
-                        <div>Farm: {formatCompact(node.qty_farmed)}</div>
+                        <div>To source: {formatCompact(node.qty_farmed)}</div>
                       )}
                     </div>
                   </td>
 
                   {/* Column 3: Interactive SourceDropdown or Static TargetActivity Badge */}
                   <td className="border-b border-slate-800/70 px-3 py-2.5">
+                    {coveredByStock(node) && <div className="mb-1 text-sky-300">Stock covers all · source unused</div>}
                     {node.selection_reason === "TargetActivity" ? (
                       <div
                         data-testid={`static-source-badge-${node.node_path_key}`}
@@ -646,6 +689,7 @@ export function SupplyTreeTable({
                                     key={dm.value}
                                     type="button"
                                     aria-pressed={active}
+                                    disabled={extraBatch}
                                     onClick={() =>
                                       onChangeConsumableMode(node, cons.item_id, dm.value)
                                     }
@@ -672,9 +716,11 @@ export function SupplyTreeTable({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={isUseBankStock}
+                          disabled={isUseBankStock || report.mode === "MaxFromStock"}
                           title={
-                            isUseBankStock
+                            report.mode === "MaxFromStock"
+                              ? "Max From Stock uses the materials you already have"
+                              : isUseBankStock
                               ? "Already using bank stock as this node's active source"
                               : undefined
                           }
@@ -825,26 +871,9 @@ export function SupplyTreeTable({
                     </div>
                   </td>
 
-                  {/* Column 7: Net GP / Input Cost */}
+                  {/* Column 7: Net GP */}
                   <td className="border-b border-slate-800/70 px-3 py-2.5 text-right tabular-nums">
-                    <div
-                      className={`font-semibold ${
-                        totalCostGp > 0 ? "text-amber-300" : "text-slate-400"
-                      }`}
-                    >
-                      {totalCostGp > 0 ? `-${formatGp(totalCostGp)}` : "0 GP"}
-                    </div>
-                    <div className="mt-0.5 space-y-0.5 text-[10px] text-slate-400">
-                      {node.direct_gp_cost > 0 && (
-                        <div>Shop: {formatGp(node.direct_gp_cost)}</div>
-                      )}
-                      {node.banked_gp_cost > 0 && (
-                        <div>Bank: {formatGp(node.banked_gp_cost)}</div>
-                      )}
-                      {node.non_self_farmed_consumable_gp_cost > 0 && (
-                        <div>Cons: {formatGp(node.non_self_farmed_consumable_gp_cost)}</div>
-                      )}
-                    </div>
+                    <StepGp node={node} report={report} />
                   </td>
                 </tr>
                 {isDropPoolOpen && (

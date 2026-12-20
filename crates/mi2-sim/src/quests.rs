@@ -38,6 +38,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuestStatus {
     Completed,
+    Claimable,
     InProgress,
     Available,
     Locked,
@@ -121,6 +122,14 @@ pub struct QuestObjectivePlan {
     pub combat_advisory: Option<QuestCombatAdvisory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thieving_advisory: Option<ThievingSafetyAdvisory>,
+}
+
+impl QuestObjectivePlan {
+    fn unpriced_target(&self) -> bool {
+        !self.is_satisfied
+            && self.estimated_hours == 0.0
+            && (self.calculator_target.is_some() || self.kind == "Agility")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -746,58 +755,71 @@ fn quick_target_eta_hours(
             };
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x9E37_79B9);
             let res = simulate_skill_trial(catalog, profile, &loadout, sa, &cfg, &mut rng);
-            let h = res.elapsed_hours.max(1e-6);
-            let rate = if let Some(iid) = item_filter {
-                let prod = res.total_produced(iid) as f64 / h;
-                if prod > 1e-6 {
-                    prod
-                } else {
-                    (res.actions_completed as f64 / h).max(1.0) * 0.1
-                }
-            } else {
-                res.actions_completed as f64 / h
-            };
-            if rate > 1e-6 {
-                (qty as f64) / rate
-            } else {
-                0.25
+            let completed = item_filter.map_or(res.actions_completed, |id| res.total_produced(id));
+            if completed == 0 || res.deaths > 0 || res.elapsed_hours <= 0.0 {
+                return 0.0;
             }
+            qty as f64 * res.elapsed_hours / completed as f64
         }
         ChainTarget::Passive(PassiveTarget::Farming { recipe_id }) => catalog
             .farming_recipes
             .get(recipe_id)
-            .map_or(0.5, |r| (r.base_interval / 3_600_000.0).max(0.1)),
-        _ => 0.15,
+            .filter(|r| {
+                evaluate_requirements(
+                    &catalog.effective_farming_recipe_requirements(r),
+                    profile,
+                    catalog,
+                )
+                .is_unlocked()
+            })
+            .map_or(0.0, |r| r.base_interval / 3_600_000.0),
+        _ => 0.0,
     }
 }
 
-fn resolve_item_best_target(catalog: &GameCatalog, item_id: &str) -> ChainTarget {
-    // Prefer direct Artisan / Herblore / Cooking / Farming / Woodcutting / Mining recipe if unique
-    if let Some(r) = catalog
-        .artisan_recipes
-        .values()
-        .find(|r| r.products.iter().any(|p| p.item_id == item_id))
-    {
+fn resolve_item_best_target(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    item_id: &str,
+) -> ChainTarget {
+    // Prefer an accessible direct recipe. Otherwise keep item lookup available.
+    if let Some(r) = catalog.artisan_recipes.values().find(|r| {
+        r.products.iter().any(|p| p.item_id == item_id)
+            && evaluate_requirements(
+                &catalog.effective_artisan_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+    }) {
         return ChainTarget::SkillAction(SkillActionTarget::Artisan {
             skill_id: r.skill_id.clone(),
             recipe_id: r.id.clone(),
             alternative_reward_mode_id: None,
         });
     }
-    if let Some(r) = catalog
-        .herblore_recipes
-        .values()
-        .find(|r| r.products.iter().any(|p| p.item_id == item_id))
-    {
+    if let Some(r) = catalog.herblore_recipes.values().find(|r| {
+        r.products.iter().any(|p| p.item_id == item_id)
+            && evaluate_requirements(
+                &catalog.effective_herblore_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+    }) {
         return ChainTarget::SkillAction(SkillActionTarget::Herblore {
             recipe_id: r.id.clone(),
         });
     }
-    if let Some(r) = catalog
-        .cooking_recipes
-        .values()
-        .find(|r| r.products.iter().any(|p| p.item_id == item_id))
-    {
+    if let Some(r) = catalog.cooking_recipes.values().find(|r| {
+        r.products.iter().any(|p| p.item_id == item_id)
+            && evaluate_requirements(
+                &catalog.effective_cooking_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+    }) {
         return ChainTarget::SkillAction(SkillActionTarget::Cooking {
             recipe_id: r.id.clone(),
         });
@@ -842,7 +864,7 @@ pub fn plan_quest_progression(
     //    compute the fastest XP/hr training method for each deficit skill ONCE in parallel!
     let mut deficit_skills: BTreeSet<String> = BTreeSet::new();
     for q in &playable {
-        if profile.completed_quests.contains(&q.id) {
+        if profile.completed_quests.contains(&q.id) || profile.claimable_quests.contains(&q.id) {
             continue;
         }
         for r in q
@@ -879,7 +901,8 @@ pub fn plan_quest_progression(
                 return Err(SimError::Cancelled);
             }
 
-            let is_completed = profile.completed_quests.contains(&q.id);
+            let claimed = profile.completed_quests.contains(&q.id);
+            let is_completed = claimed || profile.claimable_quests.contains(&q.id);
             let active_step = profile.active_quest_steps.get(&q.id).copied();
 
             let mut prereqs: Vec<String> = Vec::new();
@@ -897,8 +920,10 @@ pub fn plan_quest_progression(
                 }
             }
 
-            let status = if is_completed {
+            let status = if claimed {
                 QuestStatus::Completed
+            } else if is_completed {
+                QuestStatus::Claimable
             } else if active_step.is_some() {
                 QuestStatus::InProgress
             } else if unmet_prereqs.is_empty()
@@ -1025,14 +1050,14 @@ pub fn plan_quest_progression(
                             need
                         };
                         let (iname, icon) = item_name_and_icon(catalog, &ci.item_id);
-                        let target = resolve_item_best_target(catalog, &ci.item_id);
+                        let target = resolve_item_best_target(catalog, profile, &ci.item_id);
                         let eta = if step_done || rem == 0 {
                             0.0
                         } else {
                             quick_target_eta_hours(catalog, profile, &target, rem, Some(&ci.item_id))
                         };
                         step_h += eta;
-                        let detail = if bank >= need {
+                        let detail = if rem == 0 {
                             format!("In Bank: {bank} / {need} (Ready to turn in)")
                         } else if bank > 0 {
                             format!("In Bank: {bank} / {need} (Need {rem} more)")
@@ -1047,7 +1072,7 @@ pub fn plan_quest_progression(
                             target_quantity: need,
                             owned_in_bank: bank,
                             remaining_quantity: rem,
-                            is_satisfied: step_done || bank >= need,
+                            is_satisfied: step_done || rem == 0,
                             estimated_hours: eta,
                             calculator_target: Some(target),
                             combat_advisory: None,
@@ -1255,7 +1280,7 @@ pub fn plan_quest_progression(
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
                                     let bank = profile.owned_pool.consumable_quantity(iid);
-                                    let target = resolve_item_best_target(catalog, iid);
+                                    let target = resolve_item_best_target(catalog, profile, iid);
                                     let eta = if step_done {
                                         0.0
                                     } else {
@@ -1463,7 +1488,7 @@ pub fn plan_quest_progression(
                                     } else if let Some(ref t) = target {
                                         quick_target_eta_hours(catalog, profile, t, max_p, None)
                                     } else {
-                                        0.1
+                                        0.0
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
@@ -1659,7 +1684,19 @@ pub fn plan_quest_progression(
                     }
                 }
 
-                if !step_done {
+                // The numeric report uses zero for unpriced work. Keep this distinct
+                // from satisfied goals and expose partial totals to the player.
+                for objective in objectives.iter_mut().filter(|o| o.unpriced_target()) {
+                    objective.detail.push_str(" · ETA unavailable for current profile");
+                }
+                if step_done {
+                    step_h = 0.;
+                    for objective in &mut objectives {
+                        objective.remaining_quantity = 0;
+                        objective.is_satisfied = true;
+                        objective.estimated_hours = 0.;
+                    }
+                } else {
                     execution_hours += step_h;
                 }
 
@@ -1707,11 +1744,19 @@ pub fn plan_quest_progression(
                 .iter()
                 .filter(|r| r.is_required)
                 .all(|r| r.is_met);
+            let incomplete_timing = steps_out
+                .iter()
+                .flat_map(|s| &s.objectives)
+                .any(QuestObjectivePlan::unpriced_target);
             let ready_to_start = matches!(status, QuestStatus::InProgress | QuestStatus::Available)
-                && all_req_skills_met;
+                && all_req_skills_met
+                && !incomplete_timing;
 
             // Fast-path tips
             let mut fast_path_tips: Vec<String> = Vec::new();
+            if incomplete_timing {
+                fast_path_tips.push("Timing is incomplete. Check objectives marked ETA unavailable before starting.".to_string());
+            }
             if !unmet_prereqs.is_empty() {
                 fast_path_tips.push(format!(
                     "Finish prerequisite quest(s) first: {}.",
@@ -1753,6 +1798,14 @@ pub fn plan_quest_progression(
                     "All skill & combat checks passed — you can rush this quest right now!"
                         .to_string(),
                 );
+            }
+            if is_completed {
+                fast_path_tips.clear();
+                combat_advisories.clear();
+                thieving_advisories.clear();
+                if !claimed {
+                    fast_path_tips.push("Claim the reward in game to unlock dependent quests.".into());
+                }
             }
 
             let total_estimated_hours = if is_completed {
@@ -1812,9 +1865,12 @@ pub fn plan_quest_progression(
 
     let next_recommended_quest_id = quests
         .iter()
-        .find(|q| q.status == QuestStatus::InProgress)
-        .or_else(|| quests.iter().find(|q| q.status == QuestStatus::Available))
-        .or_else(|| quests.iter().find(|q| q.status != QuestStatus::Completed))
+        .filter(|q| q.status == QuestStatus::Claimable || q.ready_to_start)
+        .min_by_key(|q| match q.status {
+            QuestStatus::Claimable => 0,
+            QuestStatus::InProgress => 1,
+            _ => 2,
+        })
         .map(|q| q.quest_id.clone());
 
     Ok(QuestProgressionReport {

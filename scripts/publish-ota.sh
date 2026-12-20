@@ -117,7 +117,7 @@ if [[ "$SKIP_LINUX_BUILD" -eq 0 ]]; then
 fi
 
 BUNDLE_DIR="$REPO_ROOT/target/release/bundle/appimage"
-APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name '*.AppImage' ! -name '*.sig' | head -n 1)"
+APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name "*_${VERSION}_amd64.AppImage" -print -quit)"
 APPIMAGE_SIG_PATH="${APPIMAGE_PATH}.sig"
 if [[ -z "$APPIMAGE_PATH" || ! -f "$APPIMAGE_PATH" || ! -f "$APPIMAGE_SIG_PATH" ]]; then
   echo "ERROR: Signed Linux AppImage (.AppImage + .sig) not found in $BUNDLE_DIR" >&2
@@ -154,7 +154,7 @@ if [[ "$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR" ]]; then
 fi
 
 if [[ -n "$WINDOWS_DIR" ]]; then
-  WIN_EXE_SRC="$(find "$WINDOWS_DIR" -maxdepth 2 -type f -name '*-setup.exe' ! -name '*.sig' | head -n 1)"
+  WIN_EXE_SRC="$(find "$WINDOWS_DIR" -maxdepth 2 -type f -name "*_${VERSION}_x64-setup.exe" -print -quit)"
   WIN_SIG_SRC="${WIN_EXE_SRC}.sig"
   if [[ -z "$WIN_EXE_SRC" || ! -f "$WIN_EXE_SRC" || ! -f "$WIN_SIG_SRC" ]]; then
     echo "ERROR: Signed Windows installer (*-setup.exe + .sig) not found in $WINDOWS_DIR" >&2
@@ -234,7 +234,7 @@ if win_art:
         </a>
       </div>
       <div class="notes">
-        <strong>First-time setup:</strong> Run the installer (if Windows SmartScreen prompts for an indie app, click <em>More info &rarr; Run anyway</em>). It auto-detects your Steam Melvor Idle 2 install and imports your own local save file. Future updates install automatically in-app.
+        Run the installer and open the calculator. It looks for your Steam installation. Use <strong>Profile &amp; Loadouts</strong> to import a local save.
       </div>
       <div class="checksum mono">SHA-256: {wsha_esc}</div>
       <div class="links">
@@ -499,8 +499,8 @@ page = f"""<!doctype html>
       <ol>
         <li>Install and launch <strong>Melvor Idle 2 Calculator</strong>.</li>
         <li>Click <strong>Sync from Steam</strong> to read your local Melvor Idle 2 game files (strictly read-only &mdash; never modifies game files).</li>
-        <li>Click <strong>Import .sav</strong> in the sidebar to import your own Melvor Idle 2 character save. No personal saves are bundled with the download.</li>
-        <li>Future releases are signed cryptographically and delivered automatically over HTTPS from <span class="mono">melvor.ardynt.net</span>.</li>
+        <li>Open your profile and choose <strong>Import .sav</strong> to load your character. No personal saves are bundled with the download.</li>
+        <li>Open <strong>App updates</strong> in the footer to review changes and choose when to install and restart.</li>
       </ol>
       <div class="links">
         <a href="/latest.json">OTA Manifest (latest.json)</a>

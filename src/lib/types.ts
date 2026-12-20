@@ -2,7 +2,7 @@
 // across `mi2-pck`, `mi2-data`, `mi2-save`, `mi2-sim`, and `mi2-tauri`.
 
 export const PROFILE_SCHEMA_VERSION = 1;
-export const MAX_LIVE_SKILL_LEVEL = 120;
+export const MAX_LIVE_SKILL_LEVEL = 99;
 export const HUNTING_JOURNAL_LEVEL_CAP = 25;
 
 // ==================== Core Data & Schema Primitives ====================
@@ -159,6 +159,16 @@ export interface Requirement {
   kind: RequirementKind;
 }
 
+export function skillRequirementLevel(reqs: Requirement[], skillId: string): number {
+  let level = 1;
+  for (const {kind} of reqs) {
+    if (kind && typeof kind === "object" && "Level" in kind && kind.Level.skill_id === skillId) {
+      level = Math.max(level,kind.Level.level);
+    }
+  }
+  return level;
+}
+
 export interface UnmetRequirement {
   kind: string;
   description: string;
@@ -264,7 +274,13 @@ export interface SlayerPreferences {
   enemy_loadouts: Record<string, SkillLoadout>;
 }
 
+export type FarmingCrop =
+  | { state: "growing"; ticks_left: number }
+  | { state: "regrowing"; ticks_left: number; regrows_remaining: number }
+  | { state: "ready"; item_id: string; quantity: number; regrows_remaining: number };
+
 export interface FarmingPlotAssignment {
+  crop?: FarmingCrop | null;
   recipe_id?: string | null;
   providing_bonuses: boolean;
   is_growing?: boolean | null;
@@ -300,7 +316,34 @@ export interface RanchingEnclosureAssignment {
   auto_buy_animals: string[];
 }
 
+export interface RanchingSnapshot {
+  maintenance_ticks: number | null;
+  food_ticks: number | null;
+  product_ticks: number | null;
+  treat_ticks: number | null;
+  lands: Record<string, {
+    enclosure_id: string;
+    maintenance: number;
+    custom_ticks: number | null;
+    animals: Array<{
+      animal_id: string;
+      variant_id: string | null;
+      active_treats: string[];
+      is_sick: boolean;
+      hunger: number;
+      safety: number;
+      satisfaction: number;
+      wants_pets: boolean;
+      pet_count: number;
+      lifespan_ticks: number;
+      variant_ticks: number;
+      pet_ticks: number;
+    }>;
+  }>;
+}
+
 export interface RanchingProfileState {
+  snapshot?: RanchingSnapshot | null;
   unlocked_lands: string[];
   enclosures: Record<string, RanchingEnclosureAssignment>;
   discovered_variants: Record<string, number>;
@@ -328,7 +371,9 @@ export interface PlayerProfile {
   source_save_version?: number | null;
   skills: Record<string, SkillProgress>;
   shop_purchases: Record<string, number>;
+  /** Quests with claimed rewards that satisfy completion requirements. */
   completed_quests: string[];
+  claimable_quests?: string[];
   active_quest_steps: Record<string, number>;
   mastery_guild_ranks: Record<string, string[]>;
   mastery_guild_task_progress?: Record<string, Record<string, MasteryTaskProgress>>;
@@ -366,6 +411,7 @@ export interface PlayerProfile {
   thieving_heist_bonuses: string[];
   preferred_sources: Record<string, string>;
   keep_items?: string[];
+  locked_bank_items?: string[];
   is_demo: boolean;
   owned_pool: OwnedPool;
   skill_loadouts: Record<string, SkillLoadout>;
@@ -467,6 +513,7 @@ export type ObjectiveMetric =
 export type ProgressionMode = "Dynamic" | "FrozenSnapshot";
 
 export type SourceKind =
+  | { SellItem: { item_id: string; harvest_source_id: string } }
   | { Gathering: { skill_id: string; recipe_id: string } }
   | { Recipe: { skill_id: string; recipe_id: string } }
   | { Passive: { skill_id: string; recipe_id: string } }
@@ -487,6 +534,7 @@ export type SourceSelectionReason =
   | "AutoOptimized"
   | "ExplicitOverride"
   | "PreferredSource"
+  | "StockSupplement"
   | "CycleFallback"
   | "TargetActivity";
 
@@ -521,6 +569,8 @@ export interface ChainRequest {
   steady_state_hours?: number;
   target_skill_id?: string | null;
   use_bank_for_submaterials?: boolean;
+  self_supply_quantity?: boolean;
+  fund_gp?: boolean;
 }
 
 export interface HistogramBin {
@@ -678,6 +728,10 @@ export interface NodeReport {
   actions_completed: number;
   xp_by_skill: Record<string, number>;
   direct_gp_cost: number;
+  /** Currency earned at this step, excluding any GP goal already in output_gp. */
+  earned_gp?: number;
+  /** Sell value of this step's spare products after internal use and keep rules. */
+  surplus_gp?: number;
   banked_gp_cost: number;
   non_self_farmed_consumable_gp_cost: number;
   byproducts_produced: Record<string, number>;
@@ -699,6 +753,8 @@ export interface BlockStockRequirement {
   item_id: string;
   display_name: string;
   kind: string;
+  assumed_supply?: boolean;
+  mean_consumed?: number;
   mean_needed: number;
   p90_needed: number;
   available_at_block_start: number;
@@ -706,7 +762,37 @@ export interface BlockStockRequirement {
   has_p90_shortfall: boolean;
 }
 
+export interface AfkShopOrder {
+  purchase_id: string;
+  name: string;
+  count: number;
+  paid: Record<string, number>;
+  received: Record<string, number>;
+  assumed_gp: number;
+}
+
+export interface BlockSupplies {
+  mean: Record<string, number>;
+  recommended: Record<string, number>;
+  available: Record<string, number>;
+  stocked_starts?: number;
+  replay_trials?: number;
+  covered: number;
+  trials: number;
+  meets_target: boolean;
+  lethal_hit: boolean;
+  deaths: number;
+  calibration_deaths?: number;
+  prep_spent?: Record<string, number>;
+  extra_spent?: Record<string, number>;
+  mean_prep_hours?: number | null;
+  prep_hours?: number | null;
+  extra_prep_hours?: number | null;
+  warnings: string[];
+}
+
 export interface SessionBlockAssignment {
+  supplies?: BlockSupplies | null;
   block_index: number;
   block_hours: number;
   effective_cap_hours: number;
@@ -716,6 +802,8 @@ export interface SessionBlockAssignment {
   activity_label: string;
   is_input_bounded: boolean;
   active_hours_used: number;
+  completed_actions?: number;
+  lethal_hit?: boolean;
   idle_waste_hours: number;
   offline_cap_waste_hours: number;
   stall_reason?: string | null;
@@ -739,6 +827,7 @@ export interface AfkScheduleEvaluation {
   xp_by_skill_per_day: Record<string, number>;
   passive_wall_hours_aligned: number;
   p90_shortfall_warnings: string[];
+  shop_orders?: AfkShopOrder[];
   max_death_probability: number;
 }
 
@@ -756,6 +845,7 @@ export interface AfkScheduleReport {
   xp_by_skill_per_day: Record<string, number>;
   passive_wall_hours_aligned: number;
   p90_shortfall_warnings: string[];
+  shop_orders?: AfkShopOrder[];
   max_death_probability: number;
   baseline_evaluation?: AfkScheduleEvaluation | null;
   idle_waste_saved_hours: number;
@@ -767,6 +857,8 @@ export interface AfkScheduleReport {
 export interface ChainSimulationReport {
   stage: number;
   trials_completed: number;
+  goal_completed_trials?: number | null;
+  blocked_reason?: string | null;
   target: ChainTarget;
   mode: CalcMode;
   denominator: RateDenominator;
@@ -774,8 +866,10 @@ export interface ChainSimulationReport {
   target_skill_id?: string | null;
   any_cycle_detected: boolean;
   output_quantity: number;
+  output_is_actions?: boolean;
   active_hours: number;
   passive_wall_hours: number;
+  wall_clock_hours?: number;
   denominator_hours: number;
   output_gp: number;
   byproduct_gp: number;
@@ -820,6 +914,8 @@ export interface AlternativePreview {
   requirement_status: RequirementStatus;
   is_current_selection: boolean;
   cycle_detected: boolean;
+  blocked_reason?: string | null;
+  wall_clock_hours?: number;
   active_hours: number;
   passive_wall_hours: number;
   denominator_hours: number;
@@ -839,7 +935,24 @@ export interface ChainStepSummary {
   depth: number;
 }
 
+export interface StockEstimate {
+  /** A shorter, separately priced period before replenishment begins. */
+  before_restock?: boolean;
+  quoted_elapsed_hours?: number;
+  target_xp?: number;
+  actions?: number;
+  output_quantity: number;
+  output_is_actions: boolean;
+  elapsed_hours: number;
+  active_hours: number;
+  net_gp_per_hr: number;
+  suppliers: string[];
+}
+
 export interface CraftUpOption {
+  calculator_settings?: RankingCalculatorSettings | null;
+  loadout_node_key?: string | null;
+  recommended_loadout?: SkillLoadout | null;
   target: ChainTarget;
   skill_id: string;
   target_id: string;
@@ -850,11 +963,31 @@ export interface CraftUpOption {
   delta_gp_per_hr: number;
   is_endless: boolean;
   sustainable_hours?: number | null;
+  stock_warning?: string | null;
+  stock_estimate?: StockEstimate | null;
   chain_steps?: ChainStepSummary[];
   is_best_stop: boolean;
 }
 
+export interface RankingCalculatorSettings {
+  mode: CalcMode;
+  use_bank_for_submaterials?: boolean;
+  objective: ObjectiveMetric;
+  denominator: RateDenominator;
+  progression_mode: ProgressionMode;
+  afk_schedule: AfkSchedule;
+  steady_state_hours: number;
+  preview_locked: boolean;
+  fund_gp: boolean;
+}
+
 export interface SkillRankingRow {
+  training_breaks?: { actions: number; elapsed_hours: number; target_xp: number }[];
+  blocked_reason?: string | null;
+  stock_warning?: string | null;
+  stock_estimate?: StockEstimate | null;
+  calculator_settings?: RankingCalculatorSettings | null;
+  combat_xp_per_hr?: Record<string, number>;
   target: ChainTarget;
   skill_id: string;
   target_id: string;
@@ -867,6 +1000,7 @@ export interface SkillRankingRow {
   step_only_xp_per_hr: number;
   step_only_gp_per_hr: number;
   kills_per_hr?: number | null;
+  actions_per_hr?: number | null;
   death_probability: number;
   lethal_oneshot_warning: boolean;
   active_hours: number;
@@ -877,10 +1011,13 @@ export interface SkillRankingRow {
   afk_stall_warning: boolean;
   is_endless?: boolean;
   sustainable_hours?: number | null;
+  bank_limited_actions?: number | null;
+  bank_target_xp?: number | null;
   uses_bank_stock?: boolean;
   drops?: ActivityDropSummary[];
   active_buffs?: ActiveBuffSummary[];
   auto_selected_badge?: string | null;
+  loadout_node_key?: string | null;
   recommended_loadout?: SkillLoadout | null;
   chain_steps?: ChainStepSummary[];
   craft_up_options?: CraftUpOption[];
@@ -1036,6 +1173,7 @@ export interface CombatLabRequest {
 export interface CombatLabReport {
   target: CombatTarget;
   trials_completed: number;
+  window?: CombatLabWindowSummary;
   loadout_used: SkillLoadout;
   encounter_summary?: CombatEncounterSummary | null;
   dungeon_waves: DungeonWaveSummary[];
@@ -1069,6 +1207,21 @@ export interface CombatLabReport {
   slayer_effective_extension_cost?: number | null;
   slayer_min_task_length?: number | null;
   slayer_max_task_length?: number | null;
+}
+
+export interface CombatLabWindowSummary {
+  duration_hours: number;
+  average_kills: number;
+  average_clears: number;
+  average_food_consumed: number;
+  average_death_hours: number | null;
+  hit_death_trials: number;
+  stalled_trials: number;
+  food_starting_quantity: number | null;
+  food_depleted_trials: number;
+  food_stock_p95?: number | null;
+  food_full_window_mean?: number | null;
+  food_budget_trials?: number;
 }
 
 export interface RankingRequest {
@@ -1140,9 +1293,14 @@ export type SimChannel =
   | "chain"
   | "rankings"
   | "alternatives"
+  | "upgrade_roi"
+  | "mastery_rush"
+  | "quest_progression"
+  | "seed_finder"
   | "combat_lab"
   | "afk_schedule"
   | "auto_equip"
+  | "planner"
   | "prewarm"
   | "all";
 
@@ -1291,7 +1449,7 @@ export interface MasteryRushTaskRow {
   thieving_advisory?: ThievingSafetyAdvisory | null;
 }
 
-export type QuestStatus = "Completed" | "InProgress" | "Available" | "Locked";
+export type QuestStatus = "Completed" | "Claimable" | "InProgress" | "Available" | "Locked";
 
 export interface QuestProgressionRequest {
   profile: PlayerProfile;
@@ -1456,6 +1614,14 @@ export interface CurrencySummaryDto {
   display_priority: number;
 }
 
+export interface FoodModifier {
+  stat: { stats_type: string; name: string };
+  value: number;
+  local_context?: { DamageType?: string | null } | null;
+  condition?: { kind: string; data: { Category?: string | null; Area?: string | null } } | null;
+  scaling?: { kind: string } | null;
+}
+
 export interface ItemSummaryDto {
   id: string;
   display_name: string;
@@ -1482,6 +1648,12 @@ export interface ItemSummaryDto {
   ammo_type: string | null;
   required_ammo_type?: string | null;
   base_healing: number | null;
+  food_scope?: string | null;
+  food_modifiers?: FoodModifier[];
+  equipment_effects?: string[];
+  toolbelt_effects?: string[];
+  special_attacks?: string[];
+  equipment_ratings?: { label: string; value: number; unit: string }[];
   can_equip_quantity: boolean;
   equipment_requirements: Requirement[];
   toolbelt_requirements: Requirement[];
@@ -1519,6 +1691,7 @@ export interface RecipeSummaryDto {
   target: ChainTarget;
   product_item_ids: string[];
   ingredient_item_ids: string[];
+  ingredients?: ItemQty[];
   base_experience: number;
   base_interval: number;
   requirements: Requirement[];
@@ -1781,6 +1954,8 @@ export interface RanchingAnimalSummaryDto {
   base_variant: string | null;
   variants: string[];
   products: ItemQty[];
+  eats?: ItemQty[];
+  treats?: Array<ItemQty & { satisfaction?: number }>;
   requirements: Requirement[];
 }
 
@@ -1853,6 +2028,12 @@ export interface WeaponTypeSummaryDto {
 }
 
 export interface CatalogIndexDto {
+  planner_output_only?: string[];
+  statistic_inputs?: {
+    gates: Record<string, string[]>;
+    mastery: Record<string, Record<string, string[]>>;
+    unreferenced_activity_timers?: string[];
+  } | null;
   namespace: string;
   fingerprint: GameFingerprint | null;
   skills: SkillSummaryDto[];
@@ -1907,7 +2088,7 @@ export interface CatalogIndexDto {
 
 // ==================== Shared Frontend Shell Contracts (Tasks 10–12) ====================
 
-export type WorkspaceTab = "calculator" | "rankings" | "quests" | "profile" | "combat";
+export type WorkspaceTab = "planner" | "calculator" | "rankings" | "quests" | "seeds" | "profile" | "combat";
 
 export type TrialDepth = 2000 | 10000;
 
@@ -2055,6 +2236,16 @@ export function buildDefaultSkills(
   return skills;
 }
 
+export function normalizeLiveSkillLevels(profile: PlayerProfile): PlayerProfile {
+  const skills = { ...profile.skills };
+  for (const [id, progress] of Object.entries(skills)) {
+    if (progress.level > MAX_LIVE_SKILL_LEVEL) {
+      skills[id] = { ...progress, level: MAX_LIVE_SKILL_LEVEL };
+    }
+  }
+  return { ...profile, skills };
+}
+
 export function createDefaultProfile(
   id: string,
   name: string,
@@ -2108,6 +2299,7 @@ export function createDefaultProfile(
     thieving_heist_bonuses: [],
     preferred_sources: {},
     keep_items: [],
+    locked_bank_items: [],
     is_demo: false,
     owned_pool: {
       owned_items: [],
@@ -2156,6 +2348,14 @@ export function getEffectiveConsumableQty(pool: OwnedPool, itemId: string): numb
     return pool.consumable_quantities[itemId] ?? 0;
   }
   return pool.bank_quantities[itemId] ?? 0;
+}
+
+/** Keep an explicit zero. Older imports can use either spelling of gold. */
+export function currencyBalance(pool: OwnedPool, id: string): number | undefined {
+  const balances = pool.currencies;
+  if (id === "MelvorBase:GoldPieces") return balances[id] ?? balances["MelvorBase:GP"];
+  if (id === "MelvorBase:GP") return balances[id] ?? balances["MelvorBase:GoldPieces"];
+  return balances[id];
 }
 
 export interface LocalRequirementEvaluation {
@@ -2330,7 +2530,7 @@ function evaluateSingleRequirement(
     };
   }
   if ("Level" in k) {
-    const cur = profile.skills[k.Level.skill_id]?.level ?? 1;
+    const cur = Math.min(MAX_LIVE_SKILL_LEVEL, profile.skills[k.Level.skill_id]?.level ?? 1);
     const name = labelForId(k.Level.skill_id, catalog);
     return {
       met: cur >= k.Level.level,
@@ -2348,6 +2548,9 @@ function evaluateSingleRequirement(
   if ("QuestComplete" in k) {
     const met = profile.completed_quests.includes(k.QuestComplete.quest_id);
     const name = labelForId(k.QuestComplete.quest_id, catalog);
+    if (!met && profile.claimable_quests?.includes(k.QuestComplete.quest_id)) {
+      return { met, reason: `Claim rewards for ${name}` };
+    }
     return { met, reason: `Quest: ${name}` };
   }
   if ("QuestStepActive" in k) {
@@ -2655,6 +2858,85 @@ function evaluateSingleRequirement(
     };
   }
   return { met: false, reason: "Requirement unmet" };
+}
+
+export interface SeedCatalogEntry {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  category_id: string;
+  category_name: string;
+  farming_level: number;
+  crop_name: string;
+  seeds_per_plant: number;
+  bank_quantity: number;
+  shop_gp_per_seed?: number | null;
+}
+
+export interface SeedTargetQty {
+  item_id: string;
+  quantity: number;
+}
+
+export interface SeedFinderRequest {
+  profile: PlayerProfile;
+  targets: SeedTargetQty[];
+  use_bank_stock?: boolean;
+  allow_shop_purchases?: boolean;
+  include_locked?: boolean;
+  min_thieving_success_chance?: number | null;
+}
+
+export interface SeedYieldDetail {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  rate_per_hr: number;
+  expected_quantity: number;
+  via_container?: string | null;
+}
+
+export interface SeedPlanStep {
+  activity_id: string;
+  activity_name: string;
+  skill_id: string;
+  skill_name: string;
+  icon: string;
+  target?: ChainTarget | null;
+  combat_target?: CombatTarget | null;
+  hours: number;
+  is_shop_purchase: boolean;
+  shop_gp_cost: number;
+  shop_purchases_count: number;
+  is_unlocked: boolean;
+  lock_reason?: string | null;
+  safety_warning?: string | null;
+  thieving_advisory?: ThievingSafetyAdvisory | null;
+  yields: SeedYieldDetail[];
+}
+
+export interface SeedGoalSummary {
+  item_id: string;
+  display_name: string;
+  icon: string;
+  requested_quantity: number;
+  bank_quantity: number;
+  needed_quantity: number;
+  expected_obtained: number;
+  best_single_source_name?: string | null;
+  best_single_source_rate_per_hr: number;
+  best_single_source_hours?: number | null;
+  unobtainable_reason?: string | null;
+}
+
+export interface SeedFinderReport {
+  total_hours: number;
+  naive_separate_hours: number;
+  hours_saved_by_bundling: number;
+  total_shop_gp_cost: number;
+  steps: SeedPlanStep[];
+  seed_summaries: SeedGoalSummary[];
+  alternative_sources: SeedPlanStep[];
 }
 
 /**

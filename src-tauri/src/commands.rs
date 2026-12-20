@@ -21,6 +21,7 @@ use mi2_sim::mastery::{
     MasteryRushReport, MasteryRushRequest, plan_mastery_rush as sim_plan_mastery_rush,
 };
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
+use mi2_sim::planner::{PlannerReport, PlannerRequest};
 use mi2_sim::quests::{
     QuestProgressionReport, QuestProgressionRequest,
     plan_quest_progression as sim_plan_quest_progression,
@@ -30,6 +31,10 @@ use mi2_sim::runner::{
     UpgradeRoiReport, UpgradeRoiRequest,
 };
 use mi2_sim::schedule::AfkScheduleReport;
+use mi2_sim::seeds::{
+    SeedCatalogEntry, SeedFinderReport, SeedFinderRequest,
+    list_farming_seeds as sim_list_farming_seeds, plan_seed_finder as sim_plan_seed_finder,
+};
 use mi2_sim::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 use serde::{Deserialize, Serialize};
 use tempfile::Builder as TempFileBuilder;
@@ -122,6 +127,10 @@ impl AppPaths {
         self.cache_dir.join("icons")
     }
 
+    pub fn sim_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("sim_cache")
+    }
+
     pub fn platform_default() -> Result<Self, String> {
         let cache_dir = dirs::cache_dir()
             .ok_or_else(|| "could not resolve platform cache directory".to_string())?
@@ -146,6 +155,7 @@ pub struct AppState {
     paths: AppPaths,
     sync_mutex: Mutex<()>,
     profile_mutex: Mutex<()>,
+    sim_cache_mutex: Mutex<()>,
     catalog_state: RwLock<Option<CatalogSnapshot>>,
     sync_status: RwLock<SyncStatusDto>,
     settings: RwLock<AppSettings>,
@@ -167,6 +177,7 @@ impl AppState {
             paths,
             sync_mutex: Mutex::new(()),
             profile_mutex: Mutex::new(()),
+            sim_cache_mutex: Mutex::new(()),
             catalog_state: RwLock::new(None),
             sync_status: RwLock::new(initial_status),
             settings: RwLock::new(settings),
@@ -588,6 +599,16 @@ impl AppState {
         Ok(rep)
     }
 
+    pub fn plan_route_with_token(
+        &self,
+        req: PlannerRequest,
+        token: SimJobToken,
+    ) -> Result<PlannerReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
+        mi2_sim::planner::plan_route(&runner, &req, &token).map_err(|e| e.to_string())
+    }
+
     pub fn plan_mastery_rush_with_token(
         &self,
         req: MasteryRushRequest,
@@ -673,6 +694,66 @@ impl AppState {
             for ri in &mut q.reward_items {
                 resolve_str(&mut ri.icon);
             }
+        }
+        Ok(rep)
+    }
+
+    pub fn list_farming_seeds_core(
+        &self,
+        profile: PlayerProfile,
+    ) -> Result<Vec<SeedCatalogEntry>, String> {
+        let (catalog, _) = self.require_catalog()?;
+        let mut entries = sim_list_farming_seeds(&catalog, &profile);
+        for entry in &mut entries {
+            if let Some(url) =
+                crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &entry.icon)
+            {
+                entry.icon = url;
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn plan_seed_finder_with_token(
+        &self,
+        req: SeedFinderRequest,
+        token: SimJobToken,
+    ) -> Result<SeedFinderReport, String> {
+        let (catalog, cache) = self.require_catalog()?;
+        let mut rep = sim_plan_seed_finder(&catalog, &req, Some(&cache), &token)
+            .map_err(|e| e.to_string())?;
+        let resolve_str = |s: &mut String| {
+            if let Some(url) = crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, s) {
+                *s = url;
+            }
+        };
+        let resolve_opt = |opt: &mut Option<String>| {
+            if let Some(icon) = opt.as_deref()
+                && let Some(url) =
+                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
+            {
+                *opt = Some(url);
+            }
+        };
+        let resolve_step = |step: &mut mi2_sim::seeds::SeedPlanStep| {
+            resolve_str(&mut step.icon);
+            for y in &mut step.yields {
+                resolve_str(&mut y.icon);
+            }
+            if let Some(ta) = step.thieving_advisory.as_mut() {
+                for sug in &mut ta.suggestions {
+                    resolve_opt(&mut sug.icon);
+                }
+            }
+        };
+        for st in &mut rep.steps {
+            resolve_step(st);
+        }
+        for st in &mut rep.alternative_sources {
+            resolve_step(st);
+        }
+        for s in &mut rep.seed_summaries {
+            resolve_str(&mut s.icon);
         }
         Ok(rep)
     }
@@ -800,6 +881,65 @@ impl AppState {
 
     pub fn cancel_sim_core(&self, channel: SimChannel) -> CancelSimDto {
         self.jobs.cancel(channel)
+    }
+
+    fn sim_cache_bucket_path(&self, bucket: &str) -> Result<PathBuf, String> {
+        let trimmed = bucket.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid {
+            return Err(format!("invalid simulation cache bucket name `{bucket}`"));
+        }
+        Ok(self.paths.sim_cache_dir().join(format!("{trimmed}.json")))
+    }
+
+    pub fn load_sim_cache_bucket_core(&self, bucket: &str) -> Result<Option<String>, String> {
+        let path = self.sim_cache_bucket_path(bucket)?;
+        let _guard = self
+            .sim_cache_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match fs::read_to_string(&path) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    pub fn save_sim_cache_bucket_core(&self, bucket: &str, payload: &str) -> Result<(), String> {
+        let path = self.sim_cache_bucket_path(bucket)?;
+        let _guard = self
+            .sim_cache_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = self.paths.sim_cache_dir();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut tmp = TempFileBuilder::new()
+            .prefix(".mi2-simcache-")
+            .suffix(".tmp")
+            .tempfile_in(&dir)
+            .map_err(|e| e.to_string())?;
+        tmp.write_all(payload.as_bytes())
+            .map_err(|e| e.to_string())?;
+        tmp.flush().map_err(|e| e.to_string())?;
+        tmp.persist(&path).map_err(|e| e.error.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_sim_cache_bucket_core(&self, bucket: &str) -> Result<(), String> {
+        let path = self.sim_cache_bucket_path(bucket)?;
+        let _guard = self
+            .sim_cache_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -959,13 +1099,20 @@ pub async fn start_chain_sim(
     })
 }
 
+const CHANNEL_PREVIEW_ALTERNATIVES: SimChannel = SimChannel::Alternatives;
+const CHANNEL_UPGRADE_ROI: SimChannel = SimChannel::UpgradeRoi;
+const CHANNEL_SKILL_RANKINGS: SimChannel = SimChannel::Rankings;
+const CHANNEL_MASTERY_RUSH: SimChannel = SimChannel::MasteryRush;
+const CHANNEL_QUEST_PROGRESSION: SimChannel = SimChannel::QuestProgression;
+const CHANNEL_SEED_FINDER: SimChannel = SimChannel::SeedFinder;
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn preview_alternatives(
     state: tauri::State<'_, Arc<AppState>>,
     req: ChainRequest,
     node_path: Vec<String>,
 ) -> Result<Vec<AlternativePreview>, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Alternatives);
+    let token = state.jobs().bump_next_token(CHANNEL_PREVIEW_ALTERNATIVES);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.preview_alternatives_with_token(req, node_path, token)).await
 }
@@ -976,7 +1123,7 @@ pub async fn start_skill_rankings(
     state: tauri::State<'_, Arc<AppState>>,
     req: RankingRequest,
 ) -> Result<JobStartedDto, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let token = state.jobs().bump_next_token(CHANNEL_SKILL_RANKINGS);
     let st = Arc::clone(state.inner());
     let sink: Arc<dyn SimEventSink> = Arc::new(TauriEventSink::new(app));
     let started =
@@ -991,7 +1138,7 @@ pub async fn evaluate_upgrade_roi(
     state: tauri::State<'_, Arc<AppState>>,
     req: UpgradeRoiRequest,
 ) -> Result<UpgradeRoiReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Alternatives);
+    let token = state.jobs().bump_next_token(CHANNEL_UPGRADE_ROI);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
 }
@@ -1064,11 +1211,27 @@ pub async fn prewarm_upgrade_roi(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn plan_route(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: PlannerRequest,
+    background: bool,
+) -> Result<PlannerReport, String> {
+    let channel = if background {
+        SimChannel::Prewarm
+    } else {
+        SimChannel::Planner
+    };
+    let token = state.jobs().bump_next_token(channel);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_route_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn plan_mastery_rush(
     state: tauri::State<'_, Arc<AppState>>,
     req: MasteryRushRequest,
 ) -> Result<MasteryRushReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let token = state.jobs().bump_next_token(CHANNEL_MASTERY_RUSH);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
 }
@@ -1088,7 +1251,7 @@ pub async fn plan_quest_progression(
     state: tauri::State<'_, Arc<AppState>>,
     req: QuestProgressionRequest,
 ) -> Result<QuestProgressionReport, String> {
-    let token = state.jobs().bump_next_token(SimChannel::Rankings);
+    let token = state.jobs().bump_next_token(CHANNEL_QUEST_PROGRESSION);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
 }
@@ -1101,6 +1264,25 @@ pub async fn prewarm_quest_progression(
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
     run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_farming_seeds(
+    state: tauri::State<'_, Arc<AppState>>,
+    profile: PlayerProfile,
+) -> Result<Vec<SeedCatalogEntry>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.list_farming_seeds_core(profile)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn plan_seed_finder(
+    state: tauri::State<'_, Arc<AppState>>,
+    req: SeedFinderRequest,
+) -> Result<SeedFinderReport, String> {
+    let token = state.jobs().bump_next_token(CHANNEL_SEED_FINDER);
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.plan_seed_finder_with_token(req, token)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1137,4 +1319,56 @@ pub fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64,
     };
     window.set_zoom(clamped).map_err(|e| e.to_string())?;
     Ok(clamped)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn load_sim_cache_bucket(
+    state: tauri::State<'_, Arc<AppState>>,
+    bucket: String,
+) -> Result<Option<String>, String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.load_sim_cache_bucket_core(&bucket)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn save_sim_cache_bucket(
+    state: tauri::State<'_, Arc<AppState>>,
+    bucket: String,
+    payload: String,
+) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.save_sim_cache_bucket_core(&bucket, &payload)).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_sim_cache_bucket(
+    state: tauri::State<'_, Arc<AppState>>,
+    bucket: String,
+) -> Result<(), String> {
+    let st = Arc::clone(state.inner());
+    run_blocking(move || st.delete_sim_cache_bucket_core(&bucket)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn independent_foreground_commands_use_distinct_sim_channels() {
+        let channels = [
+            CHANNEL_PREVIEW_ALTERNATIVES,
+            CHANNEL_UPGRADE_ROI,
+            CHANNEL_SKILL_RANKINGS,
+            CHANNEL_MASTERY_RUSH,
+            CHANNEL_QUEST_PROGRESSION,
+            CHANNEL_SEED_FINDER,
+        ];
+        let unique: HashSet<SimChannel> = channels.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            channels.len(),
+            "ROI, Alternatives, Rankings, MasteryRush, QuestProgression, and SeedFinder must each own an isolated SimChannel"
+        );
+    }
 }

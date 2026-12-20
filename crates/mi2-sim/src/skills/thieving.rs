@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
 use mi2_data::GameCatalog;
 use mi2_data::profile::{PlayerProfile, SkillLoadout};
-use mi2_data::requirements::evaluate_requirements;
+use mi2_data::requirements::{
+    Requirement, RequirementKind, evaluate_requirements, partition_condition_group,
+};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
@@ -253,6 +257,112 @@ pub(crate) fn simulate_thieving(
         return rt.finish(stats);
     };
 
+    // CanThieveRecipe checks access on the selected target only. Same-area
+    // bonus rolls intentionally use the narrower checks in build_same_area_caches.
+    let can_thieve = |rt: &mut SimRuntime<'_>| {
+        if cfg.ignore_unlock_requirements {
+            return true;
+        }
+        // Requirements read the profile, while the trial may have a different
+        // loadout and removes depleted lockpicks from its working copy.
+        if rt.working_profile.skill_loadouts.get(target.skill_id()) != Some(&rt.working_loadout) {
+            rt.working_profile
+                .to_mut()
+                .skill_loadouts
+                .insert(target.skill_id().into(), rt.working_loadout.clone());
+        }
+        let met =
+            |reqs: &[_]| evaluate_requirements(reqs, &rt.working_profile, catalog).is_unlocked();
+        met(&recipe.requirements)
+            && met(&recipe.access_requirements)
+            && catalog
+                .thieving_locations
+                .get(&recipe.category)
+                .is_none_or(|loc| met(&loc.requirements))
+            && catalog
+                .skills
+                .get("MelvorBase:Thieving")
+                .is_none_or(|skill| met(&skill.requirements))
+    };
+    if !can_thieve(&mut rt) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+
+    // Track active required ToolbeltItemEquipped access consumables so multi-unit
+    // stacks update working_loadout / can_thieve on crossing min - 1 and record
+    // startup + preserved-use peaks accurately across batches.
+    let mut required_access_consumers: Vec<(String, u64, u64, bool)> = Vec::new();
+    if !cfg.ignore_unlock_requirements {
+        let mut by_item: BTreeMap<String, u64> = BTreeMap::new();
+        let groups = [
+            Some(recipe.requirements.as_slice()),
+            Some(recipe.access_requirements.as_slice()),
+            catalog
+                .thieving_locations
+                .get(&recipe.category)
+                .map(|loc| loc.requirements.as_slice()),
+            catalog
+                .skills
+                .get("MelvorBase:Thieving")
+                .map(|skill| skill.requirements.as_slice()),
+        ];
+        for reqs in groups.into_iter().flatten() {
+            if reqs.is_empty() {
+                continue;
+            }
+            let (and_entries, or_groups) = partition_condition_group(reqs);
+            let mut record = |req: &Requirement| {
+                if let RequirementKind::ToolbeltItemEquipped {
+                    skill_id,
+                    item_id,
+                    quantity,
+                } = &req.kind
+                    && skill_id == "MelvorBase:Thieving"
+                    && rt.has_active_consumer(item_id)
+                {
+                    let min_q = u64::from((*quantity).max(1));
+                    by_item
+                        .entry(item_id.clone())
+                        .and_modify(|v| *v = (*v).max(min_q))
+                        .or_insert(min_q);
+                }
+            };
+            for req in and_entries {
+                record(req);
+            }
+            for or_group in or_groups {
+                let permanently_met = or_group.iter().any(|r| {
+                    let is_active_consumer = matches!(
+                        &r.kind,
+                        RequirementKind::ToolbeltItemEquipped {
+                            skill_id,
+                            item_id,
+                            ..
+                        } if skill_id == "MelvorBase:Thieving" && rt.has_active_consumer(item_id)
+                    );
+                    !is_active_consumer
+                        && evaluate_requirements(
+                            std::slice::from_ref(r),
+                            &rt.working_profile,
+                            catalog,
+                        )
+                        .is_unlocked()
+                });
+                if !permanently_met {
+                    for req in or_group {
+                        record(req);
+                    }
+                }
+            }
+        }
+        for (item_id, min_q) in by_item {
+            rt.set_consumable_min_required(&item_id, min_q);
+            required_access_consumers.push((item_id, min_q, 0, false));
+        }
+    }
+
     rt.init_auto_eat();
     let mut cache = build_thieving_cache(&rt, recipe);
     let mut same_area_caches =
@@ -264,6 +374,10 @@ pub(crate) fn simulate_thieving(
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            if !can_thieve(&mut rt) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
             cache = build_thieving_cache(&rt, recipe);
             same_area_caches =
                 build_same_area_caches(&rt, recipe, cache.same_area_pickpocket_chance);
@@ -335,6 +449,11 @@ pub(crate) fn simulate_thieving(
             }
         }
 
+        for (item_id, min_q, before, met_before) in &mut required_access_consumers {
+            *before = rt.consumables_consumed.get(item_id).copied().unwrap_or(0);
+            *met_before = rt.consumer_meets_min(item_id, *min_q);
+        }
+
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:ThievingActionPerformed",
@@ -348,6 +467,15 @@ pub(crate) fn simulate_thieving(
             },
             rng,
         );
+
+        for (item_id, min_q, before, met_before) in &required_access_consumers {
+            if *met_before {
+                let after = rt.consumables_consumed.get(item_id).copied().unwrap_or(0);
+                if *min_q > 1 || after == *before {
+                    rt.record_required_consumable_peak(item_id, *before, *min_q);
+                }
+            }
+        }
 
         if died_and_stop {
             break;

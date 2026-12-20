@@ -7,4 +7,5 @@
 tools/inspect-dll/bin/
 tools/inspect-dll/obj/
 *.log
+__pycache__/
 .DS_Store

@@ -32,10 +32,15 @@ pub enum SimChannel {
     Chain,
     Rankings,
     Alternatives,
+    UpgradeRoi,
+    MasteryRush,
+    QuestProgression,
+    SeedFinder,
     CombatLab,
     AfkSchedule,
     AutoEquip,
     Prewarm,
+    Planner,
     All,
 }
 
@@ -270,10 +275,15 @@ pub struct JobCoordinator {
     chain: Arc<ChannelControl>,
     rankings: Arc<ChannelControl>,
     alternatives: Arc<ChannelControl>,
+    upgrade_roi: Arc<ChannelControl>,
+    mastery_rush: Arc<ChannelControl>,
+    quest_progression: Arc<ChannelControl>,
+    seed_finder: Arc<ChannelControl>,
     combat_lab: Arc<ChannelControl>,
     afk_schedule: Arc<ChannelControl>,
     auto_equip: Arc<ChannelControl>,
     prewarm: Arc<ChannelControl>,
+    planner: Arc<ChannelControl>,
 }
 
 impl Default for JobCoordinator {
@@ -288,10 +298,15 @@ impl JobCoordinator {
             chain: Arc::new(ChannelControl::new()),
             rankings: Arc::new(ChannelControl::new()),
             alternatives: Arc::new(ChannelControl::new()),
+            upgrade_roi: Arc::new(ChannelControl::new()),
+            mastery_rush: Arc::new(ChannelControl::new()),
+            quest_progression: Arc::new(ChannelControl::new()),
+            seed_finder: Arc::new(ChannelControl::new()),
             combat_lab: Arc::new(ChannelControl::new()),
             afk_schedule: Arc::new(ChannelControl::new()),
             auto_equip: Arc::new(ChannelControl::new()),
             prewarm: Arc::new(ChannelControl::new()),
+            planner: Arc::new(ChannelControl::new()),
         }
     }
 
@@ -300,22 +315,32 @@ impl JobCoordinator {
             SimChannel::Chain | SimChannel::All => &self.chain,
             SimChannel::Rankings => &self.rankings,
             SimChannel::Alternatives => &self.alternatives,
+            SimChannel::UpgradeRoi => &self.upgrade_roi,
+            SimChannel::MasteryRush => &self.mastery_rush,
+            SimChannel::QuestProgression => &self.quest_progression,
+            SimChannel::SeedFinder => &self.seed_finder,
             SimChannel::CombatLab => &self.combat_lab,
             SimChannel::AfkSchedule => &self.afk_schedule,
             SimChannel::AutoEquip => &self.auto_equip,
             SimChannel::Prewarm => &self.prewarm,
+            SimChannel::Planner => &self.planner,
         }
     }
 
-    fn all_controls(&self) -> [&Arc<ChannelControl>; 7] {
+    fn all_controls(&self) -> [&Arc<ChannelControl>; 12] {
         [
             &self.chain,
             &self.rankings,
             &self.alternatives,
+            &self.upgrade_roi,
+            &self.mastery_rush,
+            &self.quest_progression,
+            &self.seed_finder,
             &self.combat_lab,
             &self.afk_schedule,
             &self.auto_equip,
             &self.prewarm,
+            &self.planner,
         ]
     }
 
@@ -695,6 +720,85 @@ pub(crate) fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRank
             for step in &mut opt.chain_steps {
                 rewrite_icon_field(catalog, &mut step.icon);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_channels_isolate_unrelated_jobs_and_all_cancels_every_channel() {
+        let jobs = JobCoordinator::new();
+
+        // ROI and Alternatives must not cancel one another.
+        let roi_tok = jobs.bump_next_token(SimChannel::UpgradeRoi);
+        let alt_tok = jobs.bump_next_token(SimChannel::Alternatives);
+        assert!(!roi_tok.is_cancelled());
+        assert!(!alt_tok.is_cancelled());
+
+        let _ = jobs.cancel(SimChannel::Alternatives);
+        assert!(alt_tok.is_cancelled());
+        assert!(!roi_tok.is_cancelled());
+
+        // Rankings, MasteryRush, QuestProgression, and SeedFinder must all be isolated.
+        let rank_tok = jobs.bump_next_token(SimChannel::Rankings);
+        let mastery_tok = jobs.bump_next_token(SimChannel::MasteryRush);
+        let quest_tok = jobs.bump_next_token(SimChannel::QuestProgression);
+        let seed_tok = jobs.bump_next_token(SimChannel::SeedFinder);
+
+        let _ = jobs.cancel(SimChannel::Rankings);
+        assert!(rank_tok.is_cancelled());
+        assert!(!mastery_tok.is_cancelled());
+        assert!(!quest_tok.is_cancelled());
+        assert!(!seed_tok.is_cancelled());
+
+        let _ = jobs.bump_next_token(SimChannel::MasteryRush);
+        assert!(mastery_tok.is_cancelled());
+        assert!(!quest_tok.is_cancelled());
+        assert!(!seed_tok.is_cancelled());
+
+        let _ = jobs.bump_next_token(SimChannel::QuestProgression);
+        assert!(quest_tok.is_cancelled());
+        assert!(!seed_tok.is_cancelled());
+
+        // SimChannel::All must cancel every channel including the newly isolated ones.
+        let all_channels = [
+            SimChannel::Chain,
+            SimChannel::Rankings,
+            SimChannel::Alternatives,
+            SimChannel::UpgradeRoi,
+            SimChannel::MasteryRush,
+            SimChannel::QuestProgression,
+            SimChannel::SeedFinder,
+            SimChannel::CombatLab,
+            SimChannel::AfkSchedule,
+            SimChannel::AutoEquip,
+            SimChannel::Prewarm,
+            SimChannel::Planner,
+        ];
+        let tokens: Vec<_> = all_channels
+            .iter()
+            .map(|&ch| (ch, jobs.bump_next_token(ch)))
+            .collect();
+        let _ = jobs.cancel(SimChannel::All);
+        for (ch, tok) in tokens {
+            assert!(
+                tok.is_cancelled(),
+                "SimChannel::All must cancel channel {ch:?}"
+            );
+        }
+
+        // Verify serde snake_case wire names match TypeScript SimChannel.
+        for (ch, wire) in [
+            (SimChannel::UpgradeRoi, "\"upgrade_roi\""),
+            (SimChannel::MasteryRush, "\"mastery_rush\""),
+            (SimChannel::QuestProgression, "\"quest_progression\""),
+            (SimChannel::SeedFinder, "\"seed_finder\""),
+        ] {
+            assert_eq!(serde_json::to_string(&ch).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<SimChannel>(wire).unwrap(), ch);
         }
     }
 }

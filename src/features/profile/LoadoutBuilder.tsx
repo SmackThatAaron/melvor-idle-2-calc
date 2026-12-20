@@ -1,6 +1,8 @@
 import { AlertTriangle, RotateCcw, Sparkles, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { ItemStats } from "../../components/ItemStats";
+import { foodStats } from "../../lib/itemStats";
 import { GameIcon } from "../../components/GameIcon";
 import {
   formatCompact,
@@ -1215,6 +1217,7 @@ export function LoadoutBuilder({
                       </option>
                     ))}
                   </select>
+                  <ItemStats item={equippedItem} />
                 </div>
               );
             })}
@@ -1299,6 +1302,7 @@ export function LoadoutBuilder({
                           </option>
                         ))}
                       </select>
+                      <ItemStats item={equippedItem} />
                     </div>
                   );
                 })}
@@ -1608,6 +1612,7 @@ export function LoadoutBuilder({
                     return (
                       <option key={it.id} value={it.id}>
                         {it.display_name}
+                        {field === "food" && foodStats(it) ? ` · ${foodStats(it)}` : ""}
                         {qty > 0 ? ` (${formatCompact(qty)})` : ""}
                         {unlocked ? "" : " [Locked]"}
                       </option>
@@ -1615,6 +1620,16 @@ export function LoadoutBuilder({
                   })}
                 </select>
 
+                {cfg && field === "food" && (
+                  <div>
+                    <ItemStats item={itemMap.get(cfg.item_id)} />
+                    {itemMap.get(cfg.item_id)?.food_modifiers?.length ? (
+                      <p className="mt-1 text-[11px] text-slate-400">
+                        Bonuses apply in the listed skill while selected and in stock.
+                      </p>
+                    ) : null}
+                  </div>
+                )}
                 {cfg && (
                   <div className="space-y-2 pt-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">

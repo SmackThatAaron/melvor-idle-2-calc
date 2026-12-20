@@ -3,7 +3,15 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { RankingSelection } from "../../rankings/RankingsView";
+import { rankedGear, writePlan } from "../savedPlan";
+import { loadWidgetLayout } from "../../../lib/widgetLayout";
+import { buildProfileCatalogFingerprint, buildPlannerCacheKey, buildRankingsCacheKey, clearSimCache, setCachedRankings, storePlanner } from "../../../lib/simCache";
+import { beginBackgroundSim, hasActiveForegroundSim } from "../../../lib/simScheduler";
+import { initialSpecificRoute, rememberedRoutes, type PlannerReport } from "../../../lib/planner";
+import { formatHours } from "../../../lib/format";
 import { App } from "../../../App";
+import { goalOutputSummary, goalShortfall, preparationXpSummary } from "../goalOutputSummary";
 import type {
   AfkScheduleReport,
   AlternativePreview,
@@ -17,15 +25,23 @@ import type {
   NodeReport,
   PlayerProfile,
   SimProgressState,
+  SkillRankingRow,
   SourceSelectionReason,
   SyncStatusDto,
 } from "../../../lib/types";
-import { createDefaultProfile, createEmptySkillLoadout } from "../../../lib/types";
+import { createDefaultProfile, createEmptySkillLoadout, standardXpForLevel } from "../../../lib/types";
 import { AfkTimelineTab } from "../AfkTimelineTab";
 import { CalculatorView } from "../CalculatorView";
+import { SourceDropdown } from "../SourceDropdown";
+import { PlanTable } from "../PlanTable";
 import { HistogramDrawer } from "../HistogramDrawer";
 import { SkillMethodsWidget } from "../SkillMethodsWidget";
-import { sourceKindToAutoEquipTarget } from "../SupplyTreeTable";
+import { estimateTrainingGoal } from "../trainingRates";
+import { TrainingMethods, type TrainingSort } from "../TrainingMethods";
+import { CompanionGoal } from "../CompanionGoal";
+import { KpiStrip } from "../KpiStrip";
+import { describeChainTarget, TargetPicker } from "../TargetPicker";
+import { SupplyTreeTable, visibleSupplyChildren, sourceKindToAutoEquipTarget } from "../SupplyTreeTable";
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
@@ -1111,6 +1127,7 @@ function buildMockAlternatives(): AlternativePreview[] {
 }
 
 function renderCalculator(options?: {
+  rankingSelection?: RankingSelection;
   previewLocked?: boolean;
   initialTarget?: ChainTarget | null;
   onOpenCombatLab?: (target: CombatTarget) => void;
@@ -1137,6 +1154,7 @@ function renderCalculator(options?: {
         profile={profile}
         syncStatus={syncStatus}
         denominator="ActiveTime"
+        rankingSelection={options?.rankingSelection}
         previewLocked={options?.previewLocked ?? false}
         trialDepth={2000}
         selectedTarget={target}
@@ -1184,6 +1202,108 @@ beforeEach(() => {
 });
 
 describe("Task 11: Supply-Chain Calculator Workspace", () => {
+  it.for(["legacy", "unchanged", "changed profile", "changed catalog"])(
+    "resumes plan (%s) with manual pins and only matching gear",
+    async (scenario, { onTestFinished }) => {
+      const storage = new Map<string, string>();
+      vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const catalog = buildMockCatalog();
+      const profile = buildMockProfile(catalog);
+      profile.owned_pool.owned_items = ["OldHat"];
+      const gear = { ...createEmptySkillLoadout(), equipment: { Head: "OldHat" } };
+      const pin = { source_id: "mine", use_bank_first: true };
+      const mode = { TargetQuantity: 37 };
+      writePlan(profile.id, {
+        target: { Item: { item_id: "MelvorBase:BronzeBar" } }, mode, selfSupply: true,
+        fingerprint: catalog.fingerprint!.melvor_base_md5,
+        loadoutFingerprint: scenario === "legacy" ? undefined : buildProfileCatalogFingerprint(profile, catalog),
+        objective: "FastestTime", progressionMode: "Dynamic", keepByproducts: ["ore"],
+        nodeOverrides: {
+          ore: { ...pin, loadout: gear },
+          ...rankedGear({ Item: { item_id: "MelvorBase:BronzeBar" } }, "MelvorBase:Smithing", "root", gear),
+        },
+        denominator: "ActiveTime", previewLocked: false, trialDepth: 2000, baseline: null,
+      });
+      if (scenario === "changed catalog") catalog.fingerprint!.binary_size++;
+      const requests: ChainRequest[] = [];
+      mockInvoke.mockImplementation(async (cmd: string, args: { req: ChainRequest }) => {
+        if (cmd === "start_skill_rankings") return { job_id: 1 };
+        if (cmd === "start_chain_sim") return { job_id: requests.push(args.req) + 1 };
+        return null;
+      });
+      function Harness({ current }: { current: PlayerProfile }) {
+        const [target, setTarget] = useState<ChainTarget | null>(null);
+        return <CalculatorView catalog={catalog} profile={current} syncStatus={buildMockSyncStatus(catalog)}
+          denominator="ActiveTime" previewLocked={false} trialDepth={2000} rememberPlan
+          widgetLayout={loadWidgetLayout("companion")} selectedTarget={target} onSelectTarget={setTarget}
+          onChangeProfile={vi.fn()} onSaveProfile={vi.fn()} onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()}
+        />;
+      }
+      const mounted = render(<Harness current={profile} />);
+      const current = scenario === "changed profile" ? buildMockProfile(catalog) : structuredClone(profile);
+      mounted.rerender(<Harness current={current} />);
+      await userEvent.setup().click(await screen.findByRole("button", { name: /Resume plan/ }));
+      await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+      expect(requests[0].mode).toEqual(mode);
+      expect(requests[0].node_overrides).toEqual(scenario === "unchanged"
+        ? { ore: { ...pin, loadout: gear }, root: { loadout: gear } }
+        : { ore: pin });
+      expect(requests[0].profile.skill_loadouts).toEqual(scenario === "unchanged"
+        ? { ...current.skill_loadouts, "MelvorBase:Smithing": gear }
+        : current.skill_loadouts);
+    },
+  );
+
+  it("retires applied and pending Auto-Equip on changed same-ID imports only", async ({ onTestFinished }) => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    profile.owned_pool.owned_items = ["OldHat"];
+    const target = { Item: { item_id: "MelvorBase:BronzeBar" } };
+    const path = "MelvorBase:BronzeBar/MelvorBase:CopperOre";
+    const gear = { ...createEmptySkillLoadout(), equipment: { Head: "OldHat" } };
+    const result = { recommended_loadout: gear, slot_diffs: [], delta_xp_per_hr: 0, delta_net_gp_per_hr: 0 };
+    const requests: ChainRequest[] = [];
+    let finish: (() => void) | undefined;
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd: string, args: { req: ChainRequest }) => {
+      if (cmd === "start_chain_sim") return { job_id: requests.push(args.req) };
+      if (cmd === "run_auto_equip") {
+        if (++calls === 1) return result;
+        return new Promise(resolve => { finish = () => resolve(result); });
+      }
+      return null;
+    });
+    const view = (current: PlayerProfile) => <CalculatorView
+      catalog={catalog} profile={current} syncStatus={buildMockSyncStatus(catalog)}
+      denominator="ActiveTime" previewLocked={false} trialDepth={2000} rememberPlan
+      selectedTarget={target} onSelectTarget={vi.fn()} onChangeProfile={vi.fn()}
+      onSaveProfile={vi.fn()} onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()}
+    />;
+    const mounted = render(view(profile));
+    await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    act(() => emitTauriEvent("sim:complete", { job_id: requests.length, trials_completed: 2000, report: buildMockReport() }));
+    const equip = async () => userEvent.setup().click(within(await screen.findByTestId("tree-row-" + path))
+      .getByRole("button", { name: /Auto-Equip/i }));
+    await equip();
+    await screen.findByText(/Auto-Equip applied/);
+    await waitFor(() => expect(requests.at(-1)?.node_overrides?.[path]?.loadout).toEqual(gear));
+    mounted.rerender(view({ ...profile }));
+    expect(screen.getByText(/Auto-Equip applied/)).toBeInTheDocument();
+    await equip();
+    expect(finish).toBeDefined();
+    const changed = buildMockProfile(catalog);
+    mounted.rerender(view(changed));
+    await act(async () => { finish!(); });
+    await waitFor(() => expect(requests.at(-1)?.profile).toBe(changed));
+    for (const req of requests.filter(r => r.profile === changed)) expect(req.node_overrides).toEqual({});
+    expect(screen.queryByText(/Auto-Equip applied/)).toBeNull();
+    expect(storage.get("mi2.plan.v1.main")).not.toContain("OldHat");
+  });
+
   it("test_source_dropdown_displays_live_inline_deltas_and_swaps_source", async () => {
     const user = userEvent.setup();
     let nextJobId = 1;
@@ -1197,7 +1317,9 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
         return { job_id: jobId };
       }
       if (cmd === "preview_alternatives") {
-        return buildMockAlternatives();
+        const choices = buildMockAlternatives();
+        choices.find(c => c.source_kind === "UseBankStock")!.blocked_reason = "Insufficient Copper Ore.";
+        return choices;
       }
       return null;
     });
@@ -1240,6 +1362,9 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     // Renders unlocked alternatives with inline Δ Time, Δ XP/hr, Δ GP/hr, Δ Death % pills
     expect(within(dropdownPanel).getByText("Kill Copper Golem")).toBeInTheDocument();
     expect(within(dropdownPanel).getByText("Use Bank Stock")).toBeInTheDocument();
+    const stock = within(dropdownPanel).getByRole("button", { name: /Use Bank Stock.*Insufficient Copper Ore/i });
+    expect(stock).not.toHaveTextContent("Δ Time");
+    expect(stock).not.toHaveTextContent("GP/hr");
     expect(within(dropdownPanel).getByText(/-48m/i)).toBeInTheDocument();
     expect(within(dropdownPanel).getByText(/\+5,500 XP\/hr/i)).toBeInTheDocument();
     expect(within(dropdownPanel).getByText(/\+6,250 GP\/hr/i)).toBeInTheDocument();
@@ -1566,8 +1691,9 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     const searchInput = screen.getByRole("combobox", { name: /Search target/i });
     await user.click(searchInput);
     await user.type(searchInput, "Dragon Bar");
-    expect(screen.getByText("Smelt Dragon Bar")).toBeInTheDocument();
-    expect(screen.getByText(/Smithing Lv 95/i)).toBeInTheDocument();
+    const targets = within(screen.getByRole("listbox", { name: "Available targets" }));
+    const dragonBar = targets.getByRole("option", { name: /Smelt Dragon Bar/i });
+    expect(within(dragonBar).getByText(/Smithing Lv 95/i)).toBeInTheDocument();
     await user.clear(searchInput);
     await user.keyboard("{Escape}");
 
@@ -1660,13 +1786,16 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       emitTauriEvent("sim:complete", {
         job_id: activeJob,
         trials_completed: 2000,
-        report: buildMockReport({
-          copperIsCombat: true,
-          copperSourceId: "combat:MelvorBase:CopperGolem",
-          copperSourceLabel: "Kill Copper Golem",
-          deathProbability: 0.08,
-          cycleDetected: true,
-        }),
+        report: {
+          ...buildMockReport({
+            copperIsCombat: true,
+            copperSourceId: "combat:MelvorBase:CopperGolem",
+            copperSourceLabel: "Kill Copper Golem",
+            deathProbability: 0.08,
+            cycleDetected: true,
+          }),
+          warnings: ["Trial interrupted", "Missing 20 Copper Ore", "Missing 20 Copper Ore"],
+        },
       });
     });
 
@@ -1677,6 +1806,9 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(within(copperRow).getByText(/Cycle Detected/i)).toBeInTheDocument();
     expect(within(copperRow).getByText(/Shared Stock/i)).toBeInTheDocument();
     expect(screen.getByText(/Lethal One-Shot Risk/i)).toBeInTheDocument();
+    const warnings = within(screen.getByRole("list", { name: "Supply warnings" }));
+    expect(warnings.getByText("Trial interrupted")).toBeInTheDocument();
+    expect(warnings.getByText("Missing 20 Copper Ore")).toBeInTheDocument();
 
     // Open HistogramDrawer & check Mean/P50/P10/P90 + Cost Ledger
     await user.click(screen.getByRole("button", { name: /Distributions & Ledger/i }));
@@ -1852,9 +1984,11 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
 
     render(<App />);
 
-    // Navigate to Calculator tab and pick a quick-start target to start Job 1
-    await user.click(await screen.findByRole("tab", { name: /^Calculator$/i }));
-    await user.click(await screen.findByRole("button", { name: /Smelt Bronze Bar/i }));
+    // Open the item planner from the XP Calculator to start Job 1.
+    await user.click(await screen.findByRole("tab", { name: /^XP Calculator$/i }));
+    await user.click(await screen.findByRole("button", { name: /Plan an item/ }));
+    await user.type(await screen.findByRole("combobox", { name: "Search target" }), "Smelt Bronze");
+    await user.click(await screen.findByRole("option", { name: /Smelt Bronze Bar/i }));
 
     await waitFor(() => {
       expect(nextJobId).toBe(2);
@@ -2074,6 +2208,59 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(chainRequests[2].keep_byproducts).toEqual([]);
   });
 
+  it("checks joint stock separately from lethal hits and switches receipts with the baseline", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const afk = buildMockAfkScheduleReport();
+    afk.blocks[1].completed_actions = 800.5;
+    afk.blocks[1].lethal_hit = true;
+    afk.blocks[1].supplies = {
+      mean: { Flux: 7 }, recommended: { Flux: 10 }, available: { Flux: 4 },
+      covered: 96, trials: 100, meets_target: false, lethal_hit: true, deaths: 1,
+      stocked_starts: 3, replay_trials: 8,
+      prep_spent: { "MelvorBase:GP": 50 }, extra_spent: { "MelvorBase:GP": 25 },
+      mean_prep_hours: 1, prep_hours: 1.5, extra_prep_hours: 0.5, warnings: ["Check armour"],
+    };
+    const order = { purchase_id: "pack", name: "Flux pack", count: 2,
+      paid: { "MelvorBase:GP": 50 }, received: { Flux: 6 }, assumed_gp: 0 };
+    afk.shop_orders = [order];
+    afk.baseline_evaluation!.shop_orders = [{ ...order, name: "Baseline pack", assumed_gp: 8 }];
+    render(<AfkTimelineTab chainRequest={{ profile, target: buildMockReport().target }}
+      report={{ ...buildMockReport(), afk_schedule_report: afk }} profile={profile}
+      catalog={catalog} onOpenAfkScheduleModal={vi.fn()} />);
+    expect(screen.getByText(/96\/100 independent trials.*Supply target met/)).toBeVisible();
+    expect(screen.getByText(/3\/8 simulated starts.*Prepare the shortfall/)).toBeVisible();
+    expect(screen.getByText(/single hit can be lethal.*Deaths in validation: 1/)).toBeVisible();
+    expect(screen.getByText("Check armour")).toBeVisible();
+    expect(screen.getByText("Lethal hit possible")).toBeVisible();
+    expect(screen.getByText(/Average completed actions 800.50/)).toBeVisible();
+    expect(screen.getByText(/Average output · 950 Bronze Bar/)).toBeVisible();
+    expect(screen.getByText(/Buffer above mean.*3 Flux/)).toBeVisible();
+    expect(screen.getByText(/Prep payments.*50 GP.*Extra over mean 25 GP/)).toBeVisible();
+    expect(screen.getByText(/Extra 30m over mean/)).toBeVisible();
+    expect(screen.getByRole("row", { name: "Flux 4 7 10 6" })).toBeVisible();
+    expect(screen.getByText(/Paid 50 GP.*Received 6 Flux/)).toBeVisible();
+    expect(screen.queryByText("Safe")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Unbalanced Baseline" }));
+    expect(screen.getByText(/Baseline pack/)).toBeVisible();
+    expect(screen.getByText(/Assumed GP 8/)).toBeVisible();
+    expect(screen.queryByText(/Flux pack|Check armour/)).toBeNull();
+  });
+
+  it("hides prior AFK forecasts while a changed bank is being simulated", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = buildMockReport().target;
+    const view = (p: PlayerProfile) => <AfkTimelineTab chainRequest={{ profile: p, target, mode: "SteadyState" }}
+      report={null} profile={p} catalog={catalog} onOpenAfkScheduleModal={vi.fn()} />;
+    mockInvoke.mockResolvedValueOnce(buildMockAfkScheduleReport()).mockImplementation(() => new Promise(() => {}));
+    const { rerender } = render(view(profile));
+    expect(await screen.findByText(/124\.0K XP\/day/)).toBeVisible();
+    rerender(view({ ...profile, owned_pool: { ...profile.owned_pool, currencies: { "MelvorBase:GP": 456 } } }));
+    expect(screen.queryByText(/124\.0K XP\/day/)).toBeNull();
+    expect(screen.getByText(/Auto-balancing/)).toBeVisible();
+  });
+
   it("Finding #5: AfkTimelineTab invalidates in-flight optimizeAfkSchedule when report.afk_schedule_report arrives", async () => {
     const user = userEvent.setup();
     let nextJobId = 1;
@@ -2108,6 +2295,10 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     await user.click(await screen.findByRole("tab", { name: /AFK Timeline/i }));
     await waitFor(() => {
       expect(resolveStaleOptimize).not.toBeNull();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("optimize_afk_schedule", {
+      req: expect.objectContaining({ chain_request: expect.objectContaining({ fund_gp: true, use_bank_for_submaterials: true }) }),
     });
 
     // Switch mode to AFK Schedule -> Job 2 completes WITH fresh report.afk_schedule_report (124.0K XP/day)
@@ -2305,6 +2496,95 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(within(shopRow).queryByRole("button", { name: /Auto-Equip/i })).not.toBeInTheDocument();
   });
 
+  it("keeps a prior chain unpinnable after cancellation before stage one", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = { Item: { item_id: "MelvorBase:BronzeBar" } };
+    let jobId = 0;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "start_chain_sim" ? { job_id: ++jobId } : null);
+    const view = (player: PlayerProfile, cancelGeneration = 0) => (
+      <CalculatorView catalog={catalog} profile={player} selectedTarget={target}
+        cancelGeneration={cancelGeneration} syncStatus={buildMockSyncStatus(catalog)}
+        denominator="ActiveTime" previewLocked={false} trialDepth={2000}
+        onSelectTarget={vi.fn()} onChangeProfile={vi.fn()} onSaveProfile={vi.fn()}
+        onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()} />
+    );
+    const { rerender } = render(view(profile));
+    await waitFor(() => expect(jobId).toBe(1));
+    act(() => emitTauriEvent("sim:complete", {
+      job_id: 1, trials_completed: 2000, report: buildMockReport(),
+    }));
+    const pin = () => screen.getByRole("button", { name: /pin baseline/i });
+    expect(pin()).toBeEnabled();
+    const changed = { ...profile, owned_pool: { ...profile.owned_pool, owned_items: ["Sword"] } };
+    rerender(view(changed));
+    await waitFor(() => expect(jobId).toBe(2));
+    rerender(view(changed, 1));
+    expect(screen.getByText(/Previous simulation/)).toBeInTheDocument();
+    expect(pin()).toBeDisabled();
+  });
+
+  it.each([true, false])("ignores prior safe XP rankings with exact target match %s", exact => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const enemy = "MelvorBase:CopperGolem";
+    for (const prior of [true, false]) {
+      const key = buildRankingsCacheKey({
+        profile: prior ? { ...profile, owned_pool: { ...profile.owned_pool, owned_items: ["Sword"] } } : profile,
+        skill_id: "MelvorBase:Combat", schedule_aware: false, preview_locked: false,
+        use_bank_stock: true, optimize_owned_gear: true, include_craft_ups: !prior,
+        objective: prior ? "EffectiveTargetXpPerHr" : "TrueNetGpPerHr",
+      }, catalog);
+      setCachedRankings(key, profile.id, [{
+        target_id: enemy, target: { Combat: exact ? { Enemy: enemy } :
+          { EnemyInArea: { enemy_id: enemy, area_id: "MelvorBase:Cavern" } } },
+        lethal_oneshot_warning: !prior, death_probability: 0, active_hours: 1,
+        effective_target_xp_per_hr: prior ? 5000 : 500, kills_per_hr: 10, true_net_gp_per_hr: 5,
+      } as SkillRankingRow]);
+    }
+    render(<SkillMethodsWidget catalog={catalog} profile={profile} activeSkillId="MelvorBase:Combat"
+      previewLocked={false} selectedTarget={null} onSelectTarget={vi.fn()} mode="SteadyState"
+      onChangeMode={vi.fn()} objective="TrueNetGpPerHr" report={null} />);
+    expect(screen.getByText("Hit risk")).toBeInTheDocument();
+    expect(screen.queryByText("Safe")).toBeNull();
+  });
+
+  it("hides mounted reports after shop edits and ignores late events across profiles", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = { Item: { item_id: "MelvorBase:BronzeBar" } };
+    let jobId = 0;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "start_chain_sim" ? { job_id: ++jobId } : null);
+    const view = (player: PlayerProfile) => (
+      <CalculatorView catalog={catalog} profile={player} selectedTarget={target}
+        syncStatus={buildMockSyncStatus(catalog)} denominator="ActiveTime" previewLocked={false}
+        trialDepth={2000} onSelectTarget={vi.fn()} onChangeProfile={vi.fn()}
+        onSaveProfile={vi.fn()} onOpenAfkSchedule={vi.fn()} onOpenCombatLab={vi.fn()} />
+    );
+    const { rerender } = render(view(profile));
+    await waitFor(() => expect(jobId).toBe(1));
+    const emit = (event: string, id: number) => act(() => {
+      emitTauriEvent(event, { job_id: id, trials_completed: 2000, report: buildMockReport() });
+    });
+    const row = () => screen.queryByTestId("tree-row-MelvorBase:BronzeBar");
+    emit("sim:complete", 1);
+    expect(row()).toBeInTheDocument();
+    const edited = { ...profile, shop_purchases: { Upgrade: 1 } };
+    rerender(view(edited));
+    expect(row()).toBeNull();
+    await waitFor(() => expect(jobId).toBe(2));
+    emit("sim:stage1", 2);
+    expect(row()).toBeInTheDocument();
+    rerender(view({ ...edited, id: "other" }));
+    emit("sim:complete", 2);
+    expect(row()).toBeNull();
+    await waitFor(() => expect(jobId).toBe(3));
+    emit("sim:complete", 3);
+    expect(row()).toBeInTheDocument();
+  });
+
   it("Finding #7: target switch immediately clears stale Target A report and error before Target B finishes", async () => {
     const user = userEvent.setup();
     let nextJobId = 1;
@@ -2368,6 +2648,101 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(screen.getByTestId("tree-row-MelvorBase:CopperOre")).toBeInTheDocument();
   });
 
+  it.each(["WallClockMax", "ActiveTime"] as const)("labels %s XP and warns about stock-only gathering without changing pins", async denominator => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport();
+    const node = { ...report.root.children[0], selection_reason: "ExplicitOverride" as const };
+    const [mine, combat] = buildMockAlternatives();
+    const conversion: AlternativePreview = { ...combat, source_id: "open", label: "Open chest",
+      source_kind: { Openable: { container_item_id: "chest" } } };
+    mockInvoke.mockResolvedValue([mine, combat, conversion]);
+    const select = vi.fn();
+    const save = vi.fn();
+    render(<SourceDropdown node={node} catalog={catalog} previewLocked={false}
+      chainRequest={{ profile, target: report.target, mode: "MaxFromStock", denominator }}
+      onSelectSource={select} onSavePreferredSource={save} />);
+    expect(screen.getByText(/Cannot replenish/)).toBeVisible();
+    await user.click(screen.getByRole("button"));
+    const panel = within(await screen.findByTestId(`source-dropdown-panel-${node.node_path_key}`));
+    expect(await panel.findByText(denominator === "WallClockMax" ? /^Elapsed: .*XP\/hr/ : /^Active: .*XP\/hr/)).toBeVisible();
+    expect(panel.getAllByText(/Cannot replenish/)).toHaveLength(2);
+    expect(select).not.toHaveBeenCalled();
+    await user.click(panel.getByRole("button", { name: /Open chest/ }));
+    expect(select).toHaveBeenCalledWith("open");
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("shows only GP from the manual sale and uses the harvested item icon", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport();
+    const ore = report.root.children[0];
+    const node: NodeReport = {
+      ...ore,
+      item_id: "MelvorBase:GoldPieces",
+      source_kind: { SellItem: { item_id: ore.item_id, harvest_source_id: ore.source_id } },
+      source_label: "Sell Copper Ore for GP",
+      skill_id: null,
+      qty_produced: 125,
+      qty_from_bank: 100,
+      qty_from_side_drops: 5,
+      actions_completed: 4,
+      children: [ore],
+    };
+    render(<SourceDropdown node={node} catalog={catalog} previewLocked={false}
+      chainRequest={{ profile, target: report.target, mode: report.mode, fund_gp: true }}
+      onSelectSource={vi.fn()} onSavePreferredSource={vi.fn()} />);
+    expect(screen.getByText(/4 sold for 20 GP/)).toHaveTextContent("Bank stock stays untouched");
+    expect(screen.getByRole("button").querySelector("img")?.src).toContain("copper_ore.webp");
+  });
+
+  it.each(["MelvorBase:GoldPieces", "MelvorBase:GP"])("shows effective stock and bank usage for a %s wallet", (goldId) => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport();
+    const ore = report.root.children[0];
+    profile.owned_pool.bank_quantities[ore.item_id] = 900;
+    profile.owned_pool.consumable_quantities[ore.item_id] = 150;
+    profile.owned_pool.currencies[goldId] = 725;
+    report.root.children = [ore, {
+      ...ore,
+      item_id: "MelvorBase:GoldPieces",
+      node_path_key: "MelvorBase:BronzeBar/MelvorBase:GoldPieces",
+      display_name: "Gold Pieces",
+      source_kind: "UseBankStock",
+      source_label: "Bank",
+      qty_demanded: 500,
+      qty_from_bank: 500,
+      qty_from_side_drops: 0,
+    }];
+    render(
+      <PlanTable
+        report={report}
+        chainRequest={{ profile, target: report.target, mode: report.mode, fund_gp: true }}
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        reportMatchesRequest
+        nodeOverrides={{}}
+        keepByproducts={[]}
+        autoEquippingPathKey={null}
+        onSwapSource={vi.fn()}
+        onSavePreferredSource={vi.fn()}
+        onToggleBankFirst={vi.fn()}
+        onChangeConsumableMode={vi.fn()}
+        onToggleKeepByproduct={vi.fn()}
+        onAutoEquipNode={vi.fn()}
+        onInspectNodeStats={vi.fn()}
+        onOpenCombatLab={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Use banked Copper Ore first" }))
+      .toHaveTextContent("150 120 used");
+    expect(screen.getByText("500 used").closest("td")).toHaveTextContent("725 500 used");
+  });
+
   it("defaults progressionMode to FrozenSnapshot in SteadyState and Dynamic in goal modes while preserving manual toggles", async () => {
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
@@ -2408,6 +2783,14 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(seenRequests[0].mode).toBe("SteadyState");
     expect(seenRequests[0].progression_mode).toBe("FrozenSnapshot");
 
+    expect(seenRequests[0].fund_gp).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Target Qty" }));
+    await waitFor(() => {
+      expect(seenRequests.at(-1)).toMatchObject({
+        mode: { TargetQuantity: expect.any(Number) }, fund_gp: true,
+      });
+    });
+
     // 2. Switching to TargetLevel switches progressionMode automatically to Dynamic
     await user.click(screen.getByRole("button", { name: /Target Level/i }));
     await waitFor(() => {
@@ -2416,9 +2799,26 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
           (r) =>
             typeof r.mode === "object" &&
             "TargetLevel" in r.mode &&
+            r.fund_gp === true &&
             r.progression_mode === "Dynamic",
         ),
       ).toBe(true);
+    });
+
+    const levelInput = screen.getByLabelText("Level:");
+    expect(levelInput).toHaveAttribute("max", "99");
+    expect(levelInput).toHaveAccessibleDescription(/Max 99/);
+    await user.clear(levelInput);
+    await user.type(levelInput, "120");
+    await user.tab();
+    expect(levelInput).toHaveValue(99);
+    await user.click(screen.getByRole("button", { name: "Target +XP" }));
+    expect(screen.getByLabelText("+XP:")).not.toHaveAttribute("max");
+
+    await waitFor(() => {
+      expect(seenRequests.at(-1)).toMatchObject({
+        mode: { TargetXp: expect.any(Object) }, fund_gp: true,
+      });
     });
 
     // 3. Manually toggling progressionMode to FrozenSnapshot is preserved when switching modes
@@ -2428,7 +2828,42 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       const last = seenRequests[seenRequests.length - 1];
       expect(typeof last.mode === "object" && "TargetDuration" in last.mode).toBe(true);
       expect(last.progression_mode).toBe("FrozenSnapshot");
+      expect(last.fund_gp).toBe(false);
     });
+    await user.click(screen.getByRole("button", { name: "Max From Stock" }));
+    await waitFor(() => {
+      expect(seenRequests.at(-1)).toMatchObject({ mode: "MaxFromStock", fund_gp: false });
+    });
+  });
+
+  it("hides the quoted stock warning when the objective or ingredient source changes", async () => {
+    const user = userEvent.setup();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_chain_sim") return { job_id: 1 };
+      if (cmd === "preview_alternatives") return buildMockAlternatives();
+      return null;
+    });
+    renderCalculator({ rankingSelection: {
+      activity: "Smelt Bronze Bar", skillId: "MelvorBase:Smithing", legacy: false, bankFirst: true,
+      stockWarning: "Copper runs out.",
+      settings: {
+        mode: { TargetQuantity: 500 }, objective: "TotalXpPerHr", denominator: "WallClockMax",
+        progression_mode: "FrozenSnapshot", afk_schedule: { Repeating: [4, 8] },
+        steady_state_hours: 12, preview_locked: false, fund_gp: false,
+      },
+    } });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", expect.anything()));
+    act(() => emitTauriEvent("sim:complete", { job_id: 1, trials_completed: 2000, report: buildMockReport() }));
+    const warning = /Original estimate · Copper runs out/;
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Optimize"), "FastestTime");
+    expect(screen.queryByText(warning)).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Optimize"), "TotalXpPerHr");
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    const copper = screen.getByTestId("tree-row-MelvorBase:BronzeBar/MelvorBase:CopperOre");
+    await user.click(within(copper).getByRole("button", { name: /Mine Copper Ore/i }));
+    await user.click(await screen.findByRole("button", { name: /Use Bank Stock/i }));
+    expect(screen.queryByText(warning)).toBeNull();
   });
 
   it("Wave E2: SourceDropdown portals to document.body, supports Reset to Auto & Star toggle clearing overrides, and renders static badge on TargetActivity", async () => {
@@ -2623,6 +3058,9 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       expect(startedModes).toHaveLength(2);
     });
     expect(startedModes[1]).toBe("AfkSchedule");
+    expect(mockInvoke).toHaveBeenCalledWith("start_chain_sim", {
+      req: expect.objectContaining({ mode: "AfkSchedule", fund_gp: true }),
+    });
 
     // Cancel while call 2 is STILL pending -> resolving call 2 must immediately invoke cancel_sim("chain")
     await user.click(screen.getByRole("button", { name: /^Cancel$/i }));
@@ -2775,7 +3213,14 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(svg.querySelectorAll("rect")).toHaveLength(2);
   });
 
-  it("shows Next Mastery Tier inside the per-skill view, locks to the active skill, and opens any step directly in Calculator", async () => {
+  it("shows Next Mastery Tier inside the per-skill view, locks to the active skill, and opens any step directly in Calculator", async ({ onTestFinished }) => {
+    const history = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => history.get(key) ?? null,
+      setItem: (key: string, value: string) => history.set(key, value),
+      removeItem: (key: string) => history.delete(key),
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
     const user = userEvent.setup();
     const catalog = buildMockCatalog();
     const profile = buildMockProfile(catalog);
@@ -2926,10 +3371,10 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
       return null;
     });
 
-    render(
+    const methods = (player: PlayerProfile) => (
       <SkillMethodsWidget
         catalog={catalog}
-        profile={profile}
+        profile={player}
         previewLocked={false}
         activeSkillId="MelvorBase:Mining"
         selectedTarget={null}
@@ -2938,11 +3383,12 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
         onChangeMode={vi.fn()}
         objective="TrueNetGpPerHr"
         report={null}
-      />,
+      />
     );
 
+    const { rerender } = render(methods(profile));
     await user.click(screen.getByRole("tab", { name: /Next Mastery Tier/i }));
-    expect(await screen.findByText(/Fastest Path to Skilled Miner/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Suggested route to Skilled Miner/i)).toBeInTheDocument();
     expect(screen.getByTestId("mastery-rush-bundle-1")).toHaveTextContent(
       /Same spot · 2 simultaneous tasks/i,
     );
@@ -2950,6 +3396,53 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(screen.getByText("Obtain 1 Clay Shard")).toBeInTheDocument();
     expect(screen.getByText(/\+10% Ore Doubling/i)).toBeInTheDocument();
     expect(seenMasterySkillIds).toContain("MelvorBase:Mining");
+    expect(screen.getByText("Training and supply prep")).toBeInTheDocument();
+    const limits = initialSpecificRoute(profile, catalog, {
+      Mastery: { skill_id: "MelvorBase:Mining", rank_id: null, min_thieving_success_chance: null },
+    });
+    const schedule = (deep: boolean, hours: number): PlannerReport => {
+      const route = {
+        label: "Mine Clay", hours, manual_switches: 3, check_ins: 2,
+        next_interaction_hours: 2, wait_hours: 1.5, setup_hours: 0,
+        upgrades: [], warnings: [], completed: 24, trials: 24, p10: hours, p90: hours,
+        final_levels: {}, buffers: [], phases: [], crafts: [], steps: [],
+      };
+      return {
+        deep, fastest: route, fewer_switches: deep ? { ...route, hours: hours * 1.04, manual_switches: 1 } : null,
+        alternatives: [], warnings: [], combat: [], evaluated: 2, validated: 2, rejected: [],
+      };
+    };
+    const quick = { ...limits, profile, deep: false };
+    const deepKey = buildPlannerCacheKey({ ...quick, deep: true }, catalog);
+    expect(screen.queryByLabelText("Scheduled rank plan")).toBeNull();
+    expect(screen.getByText("rate estimate")).toBeInTheDocument();
+    const masteryTab = () => screen.getByRole("tab", { name: /Next Mastery Tier/i });
+    expect(masteryTab()).toHaveTextContent("by rate");
+    let finish!: () => void;
+    act(() => { finish = beginBackgroundSim(deepKey); });
+    expect(screen.getByText(/Checking supplies and schedule/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Estimate with my schedule" })).toBeNull();
+    act(() => finish());
+    expect(mockInvoke.mock.calls.some(([name]) => name === "plan_route")).toBe(false);
+    const estimate = () => user.click(screen.getByRole("button", { name: "Estimate with my schedule" }));
+    mockInvoke.mockRejectedValueOnce(new Error("schedule unavailable"));
+    await estimate();
+    expect(await screen.findByText(/schedule unavailable/)).toBeInTheDocument();
+    expect(hasActiveForegroundSim()).toBe(false);
+    mockInvoke.mockResolvedValueOnce(schedule(false, 6));
+    await estimate();
+    expect(mockInvoke).toHaveBeenCalledWith("plan_route", { req: quick, background: false });
+    expect(rememberedRoutes(profile.id)[0]).toEqual(limits);
+    expect(screen.getByLabelText("Scheduled rank plan")).toHaveTextContent(formatHours(6));
+    act(() => { storePlanner(deepKey, profile, schedule(true, 5)); });
+    const scheduled = screen.getByLabelText("Scheduled rank plan");
+    expect(masteryTab()).toHaveTextContent(`${formatHours(5.2)} incl. waits`);
+    expect(scheduled).toHaveTextContent(formatHours(5.2));
+    expect(scheduled).toHaveTextContent(`Includes ${formatHours(1.5)} waiting`);
+    expect(scheduled).toHaveTextContent(`Fastest option · ${formatHours(5)}`);
+    expect(scheduled).toHaveTextContent("Refined");
+    expect(scheduled).toHaveTextContent("Fewer switches · 1 within 5%");
+    expect(mockInvoke.mock.calls.filter(([name]) => name === "plan_route")).toHaveLength(2);
     // Redundant skill dropdown must be hidden when locked inside the per-skill view
     expect(screen.queryByLabelText(/Mastery rush skill/i)).not.toBeInTheDocument();
 
@@ -2958,5 +3451,587 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     expect(onSelectTarget).toHaveBeenCalledWith({
       SkillAction: { Mining: { recipe_id: "MelvorBase:Clay" } },
     });
+
+    rerender(methods({ ...profile, afk_schedule: { Repeating: [] } }));
+    expect(await screen.findByText(/Set positive AFK windows/)).toBeInTheDocument();
+    expect(masteryTab()).not.toHaveTextContent(/by rate|incl. waits/);
+    expect(screen.queryByRole("button", { name: "Estimate with my schedule" })).toBeNull();
+    const changed: PlayerProfile = { ...profile, afk_schedule: { Repeating: [4, 8] } };
+    rerender(methods(changed));
+    await screen.findByRole("button", { name: "Estimate with my schedule" });
+    let resolveQuote!: (report: PlannerReport) => void;
+    mockInvoke.mockImplementationOnce(() => new Promise<PlannerReport>((resolve) => { resolveQuote = resolve; }));
+    await estimate();
+    expect(hasActiveForegroundSim()).toBe(true);
+    rerender(methods(profile));
+    await act(async () => resolveQuote(schedule(false, 12)));
+    expect(hasActiveForegroundSim()).toBe(false);
+    expect(screen.getByLabelText("Scheduled rank plan")).toHaveTextContent(formatHours(5.2));
+    rerender(methods(changed));
+    await screen.findByRole("button", { name: "Estimate with my schedule" });
+    expect(screen.queryByLabelText("Scheduled rank plan")).toBeNull();
+
+    // A failed quick replay must not present its rate estimate as an ETA.
+    // The deeper search uses the same bank, exclusions and AFK windows.
+    const changedQuick = { ...quick, profile: changed };
+    act(() => storePlanner(buildPlannerCacheKey(changedQuick, catalog), changed, {
+      ...schedule(false, 12),
+      fastest: null,
+      rejected: ["Finished 4/5 replays. Insufficient food.", "A different route was unsafe."],
+    }));
+    expect(masteryTab()).not.toHaveTextContent(/by rate|incl. waits/);
+    expect(screen.getByText(/Finished 4\/5 replays/)).toBeInTheDocument();
+    await user.click(screen.getByText(/Other blocked routes/));
+    expect(screen.getByText(/A different route was unsafe/)).toBeVisible();
+    mockInvoke.mockResolvedValueOnce(schedule(true, 5));
+    await user.click(screen.getByRole("button", { name: "Try a deeper search" }));
+    expect(mockInvoke).toHaveBeenCalledWith("plan_route", {
+      req: { ...changedQuick, deep: true }, background: false,
+    });
+    expect(screen.getByLabelText("Scheduled rank plan")).toHaveTextContent("Refined");
+    expect(hasActiveForegroundSim()).toBe(false);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") throw new Error("refresh failed");
+      return null;
+    });
+    rerender(methods({ ...profile, owned_pool: { ...profile.owned_pool, owned_items: ["Pick"] } }));
+    expect(screen.queryByLabelText("Scheduled rank plan")).toBeNull();
+    expect(await screen.findByText(/refresh failed/)).toBeInTheDocument();
+    expect(screen.getByText(/Outdated plan/)).toBeInTheDocument();
+    expect(screen.queryByTestId("mastery-rush-cache-badge")).toBeNull();
+    rerender(methods({ ...profile, shop_purchases: { Upgrade: 1 } }));
+    expect(await screen.findByText(/refresh failed/)).toBeInTheDocument();
+    expect(screen.queryByText(/Suggested route to Skilled Miner/)).toBeNull();
+    expect(screen.queryByText(/Outdated plan/)).toBeNull();
+    expect(screen.queryByTestId("mastery-rush-cache-badge")).toBeNull();
+  });
+});
+
+describe("Production estimates for training goals", () => {
+  it("counts XP from intermediate smelting and sorts on time including later supplies", async () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const recipe = catalog.recipes.find(r => r.id === "MelvorBase:BronzeBarRecipe")!;
+    const skillId = recipe.skill_id;
+    const level = 45;
+    profile.skills[skillId].xp = standardXpForLevel(level) - 14_000;
+    const quick: SkillRankingRow = {
+      target: recipe.target, target_id: recipe.id, skill_id: skillId, display_name: "Plate", icon: "",
+      requirement_status: "Unlocked", active_hours: 500 / 60, passive_wall_hours: 0,
+      actions_per_hr: 60, effective_target_xp_per_hr: 600, total_combined_xp_per_hr: 600,
+      step_only_xp_per_hr: 600, true_net_gp_per_hr: 100, step_only_gp_per_hr: 100,
+      death_probability: 0, lethal_oneshot_warning: false, afk_stall_warning: false, rank_score: 600,
+      is_endless: false, sustainable_hours: 1400 / 60, bank_target_xp: 14_000, uses_bank_stock: true,
+      training_breaks: [{ actions: 600, elapsed_hours: 10, target_xp: 6000 }],
+      stock_estimate: {
+        quoted_elapsed_hours: 500 / 60, elapsed_hours: 1400 / 60, active_hours: 1400 / 60,
+        actions: 1000, target_xp: 14_000, output_quantity: 1000, output_is_actions: false,
+        net_gp_per_hr: 100, suppliers: ["Smelt bar"],
+      },
+    };
+    expect(estimateTrainingGoal(quick, skillId, 5000)).toMatchObject({ actions: 500, limited: false });
+    expect(estimateTrainingGoal(quick, skillId, 6000)).toMatchObject({ actions: 600, hours: 10, limited: false });
+    expect(estimateTrainingGoal(quick, skillId, 6020)).toMatchObject({ actions: 601, limited: false });
+    expect(estimateTrainingGoal(quick, skillId, 9500)).toMatchObject({ actions: 775, limited: false });
+    expect(estimateTrainingGoal(quick, skillId, 14_000)).toMatchObject({ actions: 1000, limited: false });
+    expect(estimateTrainingGoal(quick, skillId, 14_001).limited).toBe(true);
+
+    const slow = { ...quick, display_name: "Slow harvest", target_id: "harvest", training_breaks: [],
+      target: { Item: { item_id: "harvest" } }, effective_target_xp_per_hr: 1200,
+      stock_estimate: { ...quick.stock_estimate!, elapsed_hours: 48 },
+      sustainable_hours: 48 };
+    const pending = { ...quick, display_name: "Short stack", target_id: "short",
+      target: { Item: { item_id: "short" } }, bank_target_xp: 5000, stock_estimate: null };
+    const onSort = vi.fn();
+    const view = (sort: TrainingSort) => (
+      <TrainingMethods catalog={catalog} profile={profile} rows={[slow, pending, quick]}
+        sort={sort} onSort={onSort} skillId={skillId} bank onChangeBank={vi.fn()}
+        showLocked={false} onShowLocked={vi.fn()} level={level} onLevel={vi.fn()}
+        onPlan={vi.fn()} onMastery={vi.fn()} pending={false} cancelled={false} error={null}
+        onRefresh={vi.fn()} onCancel={vi.fn()} search="" onSearch={vi.fn()} />
+    );
+    const { rerender } = render(view({ key: "xp", descending: true }));
+    const rows = () => screen.getAllByRole("row").slice(1);
+    expect(rows()[0]).toHaveTextContent("Slow harvest");
+    fireEvent.click(screen.getByRole("button", { name: "To level 45" }));
+    expect(onSort).toHaveBeenCalledWith({ key: "time", descending: false });
+    rerender(view(onSort.mock.calls[0][0]));
+    expect(rows()[0]).toHaveTextContent("Plate");
+    expect(rows()[0]).toHaveTextContent("23h 20m");
+    expect(rows()[0]).toHaveTextContent("≈ 1,000 crafts");
+    expect(within(rows()[0]).getByText(/Longer run · 600(\.0)? XP\/hr/))
+      .toHaveAttribute("title", expect.stringContaining("14,000 target XP"));
+    expect(rows()[2]).toHaveTextContent("Restock");
+    rerender(view({ key: "time", descending: true }));
+    expect(rows()[0]).toHaveTextContent("Slow harvest");
+    expect(rows()[2]).toHaveTextContent("Restock");
+  });
+
+  it("applies each nested supply cost only after using that ingredient's ready stock", () => {
+    const skill = "MelvorBase:Smithing";
+    const row = {
+      target: { Item: { item_id: "plate" } }, skill_id: skill, is_endless: false,
+      actions_per_hr: 100 * 60 / 230, effective_target_xp_per_hr: 600,
+      active_hours: 230 / 60, sustainable_hours: 230 / 60, bank_target_xp: 2300,
+      training_breaks: [
+        { actions: 20, elapsed_hours: 20 / 60, target_xp: 200 },
+        { actions: 50, elapsed_hours: 80 / 60, target_xp: 800 },
+      ],
+    } as SkillRankingRow;
+    for (const n of [1, 19, 20, 21, 49, 50, 51, 75, 100]) {
+      const minutes = n + Math.max(0, n - 20) + Math.max(0, n - 50);
+      const goal = estimateTrainingGoal(row, skill, minutes * 10);
+      expect(goal.actions).toBe(n);
+      expect(goal.hours).toBeCloseTo(minutes / 60);
+      expect(goal.limited).toBe(false);
+      expect(goal.basis).toBe(n <= 20 ? "Before restock" : "Includes restock");
+    }
+    expect(estimateTrainingGoal(row, skill, 2301).limited).toBe(true);
+  });
+
+  it("charges for oil after the first 450 plates on both sides of the 500-plate quote", () => {
+    const skill = "MelvorBase:Smithing";
+    const row = {
+      target: { Item: { item_id: "plate" } }, skill_id: skill, is_endless: false,
+      actions_per_hr: 500 / 75, effective_target_xp_per_hr: 5000 / 75,
+      active_hours: 75, sustainable_hours: 600, bank_target_xp: 10000,
+      training_breaks: [{ actions: 450, elapsed_hours: 22.5, target_xp: 4500 }],
+      stock_estimate: {
+        quoted_elapsed_hours: 75, elapsed_hours: 600, active_hours: 600,
+        actions: 1000, target_xp: 10000, output_quantity: 1000, output_is_actions: false,
+        net_gp_per_hr: 10, suppliers: ["Mine Oil"],
+      },
+    } as SkillRankingRow;
+    for (const n of [1, 449, 450, 451, 499, 500, 501, 999, 1000]) {
+      const goal = estimateTrainingGoal(row, skill, n * 10);
+      expect(goal.limited).toBe(false);
+      expect(goal.actions).toBe(n);
+      expect(goal.hours).toBeCloseTo(n / 20 + Math.max(0, n - 450));
+    }
+    expect(estimateTrainingGoal(row, skill, 10001).limited).toBe(true);
+  });
+
+  it("prices an initial stack separately and crosses into a funded restock only inside the simulated order", () => {
+    const skill = "MelvorBase:Hunting";
+    const row = {
+      target: { Item: { item_id: "pelt" } }, skill_id: skill, is_endless: false,
+      actions_per_hr: 50, effective_target_xp_per_hr: 500, sustainable_hours: 0.25,
+      bank_target_xp: 250, stock_estimate: { before_restock: true, quoted_elapsed_hours: 2,
+        actions: 25, target_xp: 250, elapsed_hours: 0.25 },
+    } as SkillRankingRow;
+    expect(estimateTrainingGoal(row, skill, 100)).toEqual({
+      hours: 0.1, actions: 10, limited: false, basis: "Before restock",
+    });
+    expect(estimateTrainingGoal(row, skill, 625)).toEqual({
+      hours: 1.125, actions: 63, limited: false, basis: "Includes restock",
+    });
+    expect(estimateTrainingGoal(row, skill, 1001).limited).toBe(true);
+    expect(estimateTrainingGoal({ ...row, stock_warning: "Death" }, skill, 625).limited).toBe(true);
+    expect(estimateTrainingGoal({ ...row, sustainable_hours: 0.2 }, skill, 625).limited).toBe(true);
+  });
+
+  it("renders the methods widget from the active profile alone without import comparisons", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    profile.id = "save_rates";
+    profile.source_save_version = 1;
+    const clock = "MelvorBase:SmithingTotalTimeSpent";
+    profile.simple_statistics = { [clock]: 1_800_000 };
+    profile.skills["MelvorBase:Smithing"].xp += 750;
+    const view = (id: string) => (
+      <SkillMethodsWidget catalog={catalog} profile={profile} activeSkillId={id}
+        previewLocked={false} selectedTarget={null}
+        onSelectTarget={vi.fn()} mode="SteadyState" onChangeMode={vi.fn()}
+        objective="EffectiveTargetXpPerHr" report={null} />
+    );
+    const { rerender } = render(view("MelvorBase:Smithing"));
+    expect(screen.queryByText(/Between imports/)).toBeNull();
+    rerender(view("MelvorBase:Mining"));
+    expect(screen.queryByText(/Between imports/)).toBeNull();
+  });
+
+  it("checks Attack XP and stock against the chosen skill even when the ranking covers all combat", ({ onTestFinished }) => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const enemy = "MelvorBase:CopperGolem";
+    const key = buildRankingsCacheKey({
+      profile, skill_id: "MelvorBase:Combat", schedule_aware: false, preview_locked: false,
+      use_bank_stock: true, optimize_owned_gear: true, include_craft_ups: false,
+      objective: "EffectiveTargetXpPerHr",
+    }, catalog);
+    const target = { Combat: { Enemy: enemy } };
+    setCachedRankings(key, profile.id, [{
+      target_id: enemy, target, skill_id: "MelvorBase:Combat",
+      display_name: "Copper Golem", icon: "", requirement_status: "Unlocked",
+      total_combined_xp_per_hr: 5000, step_only_xp_per_hr: 5000, step_only_gp_per_hr: 5,
+      passive_wall_hours: 0, afk_stall_warning: false, rank_score: 5000,
+      lethal_oneshot_warning: false, death_probability: 0, active_hours: 1,
+      effective_target_xp_per_hr: 5000, kills_per_hr: 10, true_net_gp_per_hr: 5,
+      is_endless: false, sustainable_hours: 1, bank_target_xp: 5000,
+      combat_xp_per_hr: { "MelvorBase:Attack": 500, "MelvorBase:Hitpoints": 4500 },
+    }]);
+    const view = (report: ChainSimulationReport | null) => (
+      <SkillMethodsWidget catalog={catalog} profile={profile} activeSkillId="MelvorBase:Attack"
+        previewLocked={false} selectedTarget={report ? target : null} onSelectTarget={vi.fn()}
+        mode={{ TargetLevel: { target_level: 31 } }} onChangeMode={vi.fn()}
+        objective="EffectiveTargetXpPerHr" report={report} />
+    );
+    const { rerender } = render(view(null));
+    const row = () => screen.getByTestId("skill-method-row-" + enemy);
+    expect(row()).toHaveTextContent("Restock after " + formatHours(1));
+    expect(row()).toHaveTextContent(/500(\.0)? XP\/h/);
+    rerender(view({ ...buildMockReport(), target, effective_target_xp_per_hr: 6000,
+      xp_per_hr_by_skill: { "MelvorBase:Attack": 800, "MelvorBase:Hitpoints": 5200 } }));
+    expect(row()).toHaveTextContent(/800(\.0)? XP\/h/);
+    expect(row()).not.toHaveTextContent("Restock after");
+  });
+
+  it("shows elapsed time for the selected method and distinguishes partial work from finishing", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const recipe = catalog.recipes.find(r => r.id === "MelvorBase:BronzeBarRecipe")!;
+    const report = buildMockReport({ activeHours: 1 });
+    report.target = recipe.target;
+    report.mode = { TargetLevel: { target_level: 60 } };
+    report.wall_clock_hours = 4;
+    report.passive_wall_hours = 0;
+    report.root.actions_completed = 240;
+    report.goal_completed_trials = report.trials_completed;
+    const view = (quote: ChainSimulationReport) => (
+      <SkillMethodsWidget catalog={catalog} profile={profile} activeSkillId="MelvorBase:Smithing"
+        previewLocked={false} selectedTarget={recipe.target} onSelectTarget={vi.fn()}
+        mode={quote.mode} onChangeMode={vi.fn()} objective="TrueNetGpPerHr" report={quote} />
+    );
+    const { rerender } = render(view(report));
+    const row = () => screen.getByTestId("skill-method-row-MelvorBase:BronzeBarRecipe");
+    expect(row()).toHaveTextContent(formatHours(4));
+    expect(row()).toHaveTextContent("To Lv 60 · incl. waits");
+    expect(row()).toHaveTextContent("240");
+    rerender(view({ ...report, mode: { TargetQuantity: 240 } }));
+    expect(row()).toHaveTextContent(/For 240.*incl. waits/i);
+    rerender(view({ ...report, goal_completed_trials: 0 }));
+    expect(row()).toHaveTextContent("Incomplete · incl. waits");
+    expect(row()).not.toHaveTextContent("To Lv 60");
+    rerender(view({ ...report, mode: "SteadyState", blocked_reason: "Missing copper." }));
+    expect(row()).toHaveTextContent("Unavailable");
+    expect(row()).toHaveTextContent("Missing copper.");
+  });
+
+  it("attributes nested preparation XP to the selected objective", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport();
+    report.objective = "EffectiveTargetXpPerHr";
+    expect(preparationXpSummary(report)).toBeNull();
+    const ore = report.root.children[0];
+    report.root.children = [{
+      ...ore, display_name: "Iron Bar", xp_by_skill: { "MelvorBase:Smithing": 30_000 }, children: [ore],
+    }];
+    report.xp_by_skill["MelvorBase:Smithing"] = 55_000;
+    render(<CompanionGoal {...{ catalog, profile, report }} target={report.target} mode={report.mode}
+      onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={3} stale={false} />);
+    const detail = screen.getByText(/Preparing supplies earned/);
+    expect(detail).toHaveTextContent("30,000 of 55,000 Smithing XP");
+    expect(detail).toHaveTextContent("Iron Bar");
+    expect(detail).toHaveTextContent("Fastest Time");
+    report.objective = "TotalXpPerHr";
+    expect(preparationXpSummary(report)).toContain("42,400 of 67,400 total XP");
+    expect(preparationXpSummary({ ...report, blocked_reason: "Missing ore" })).toBeNull();
+    expect(preparationXpSummary({ ...report, objective: "TrueNetGpPerHr" })).toBeNull();
+  });
+
+  it("explains dominant extra GP for a successful supply-chain order in both result views", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = { ...buildMockReport(), byproduct_gp: 65_250, goal_completed_trials: 2000 };
+    const view = (quote: ChainSimulationReport, stale = false) => (
+      <>
+        <CompanionGoal catalog={catalog} profile={profile} report={quote} target={quote.target}
+          mode={quote.mode} onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()}
+          onOptions={vi.fn()} steps={2} stale={stale} />
+        <KpiStrip report={quote} denominator={quote.denominator} isStage1Preview={false}
+          onOpenHistogram={vi.fn()} onOpenStatInspector={vi.fn()} stale={stale} />
+      </>
+    );
+    const { rerender } = render(view(report));
+    const breakdown = /Before costs, finished items are worth/;
+    for (const label of ["Current plan", "Headline simulation KPIs"]) {
+      const detail = within(screen.getByRole("region", { name: label })).getByText(breakdown);
+      expect(detail).toHaveTextContent("finished items are worth 40,000 GP");
+      expect(detail).toHaveTextContent("Extra drops and earned GP add 65,250 GP");
+      expect(detail).toHaveTextContent("Choose Fastest Time if you only need the items.");
+    }
+
+    rerender(view({ ...report, mode: "SteadyState" }));
+    expect(screen.getAllByText(/For this simulated batch/)).toHaveLength(2);
+    rerender(view(report, true));
+    expect(screen.queryByText(breakdown)).not.toBeInTheDocument();
+    const excluded: Partial<ChainSimulationReport>[] = [
+      { blocked_reason: "Missing ore" },
+      { goal_completed_trials: 1999 },
+      { output_quantity: 0 },
+      { output_gp: 0 },
+      { byproduct_gp: 0 },
+      { byproduct_gp: report.output_gp },
+      { root: { ...report.root, children: [] } },
+      { objective: "FastestTime" },
+      { mode: "MaxFromStock" },
+      { target: { Currency: { currency_id: "MelvorBase:GoldPieces" } } },
+      { output_is_actions: true },
+    ];
+    for (const overrides of excluded) {
+      rerender(view({ ...report, ...overrides }));
+      expect(screen.queryByText(breakdown)).not.toBeInTheDocument();
+    }
+  });
+
+  it("explains blocked rates even when preparation earned XP and GP", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport({ activeHours: 1 });
+    report.mode = "SteadyState";
+    report.true_net_gp_per_hr = 33333;
+    report.effective_target_xp_per_hr = 44444;
+    report.total_combined_xp_per_hr = 55555;
+    report.blocked_reason = "Deaths interrupted Thieving while obtaining String.";
+    render(<CompanionGoal {...{ catalog, profile, report }} target={report.target} mode={report.mode}
+      onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={5} stale={false} />);
+    expect(screen.getByText(/Deaths interrupted Thieving/)).toHaveTextContent("Hourly rates are unavailable");
+    expect(screen.getByText(/GP per attempt/)).toBeInTheDocument();
+    expect(screen.queryByText("33,333")).not.toBeInTheDocument();
+    expect(screen.queryByText("44,444")).not.toBeInTheDocument();
+    expect(screen.queryByText("55,555")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes failed attempts from a time to completion", () => {
+    const report = buildMockReport();
+    report.mode = { TargetLevel: { target_level: 60 } };
+    report.goal_completed_trials = 0;
+    report.trials_completed = 64;
+    expect(goalShortfall(report)).toContain("Goal reached in 0 of 64 trials");
+    expect(goalOutputSummary(report)).toMatch(/^Per attempt/);
+    report.goal_completed_trials = 64;
+    expect(goalShortfall(report)).toBeNull();
+  });
+
+  it("distinguishes actions and actual yields, including overshoot", () => {
+    const report = buildMockReport();
+    report.mode = { TargetLevel: { target_level: 30 } };
+    report.root.actions_completed = 1148;
+    report.root.qty_demanded = 2337.83;
+    report.output_quantity = 2338.83;
+    expect(goalOutputSummary(report)).toBe("Expected 1,148 crafts · 2,339 items produced");
+    report.mode = { TargetXp: { xp_gain: 4592 } };
+    expect(goalOutputSummary(report)).toContain("1,148 crafts");
+    report.root.source_kind = { Openable: { container_item_id: "chest" } };
+    expect(goalOutputSummary(report)).toBeNull();
+  });
+
+  it("labels productless Artisan orders as crafts before a simulation report arrives", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const target = { SkillAction: { Artisan: {
+      skill_id: "MelvorBase:Smithing", recipe_id: "MelvorBase:ShipKeelRepair",
+    } } };
+    catalog.recipes.push({
+      ...catalog.recipes[0], id: target.SkillAction.Artisan.recipe_id,
+      display_name: "Ship Keel Repair", target, product_item_ids: [],
+    });
+    const mode = { TargetQuantity: 100 };
+    render(<>
+      <CompanionGoal {...{ catalog, profile, target, mode }} report={null}
+        onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={0} stale={false} />
+      <TargetPicker {...{ catalog, profile, mode }} selectedTarget={target}
+        onSelectTarget={vi.fn()} onChangeMode={vi.fn()} previewLocked={false}
+        progressionMode="Dynamic" onChangeProgressionMode={vi.fn()}
+        objective="FastestTime" onChangeObjective={vi.fn()} onRunNow={vi.fn()} isRunning={false} />
+    </>);
+    expect(screen.getByRole("heading", { name: "Ship Keel Repair" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Target crafts" })).toHaveValue("100");
+    expect(screen.getByRole("spinbutton", { name: "Target crafts" })).toHaveValue(100);
+    expect(screen.queryByText(/\d GP/)).not.toBeInTheDocument();
+  });
+
+  it("labels alternative reward orders as crafts without claiming a normal item yield", () => {
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const report = buildMockReport();
+    const target = { SkillAction: { Artisan: {
+      skill_id: "MelvorBase:Smithing", recipe_id: "MelvorBase:BronzeBarRecipe",
+      alternative_reward_mode_id: "MelvorBase:SacrificialAnvil",
+    } } };
+    report.target = target;
+    report.mode = { TargetQuantity: 100 };
+    report.root.actions_completed = 100;
+    report.output_quantity = 100;
+    report.output_is_actions = true;
+    render(<CompanionGoal {...{ catalog, profile, target, report }} mode={report.mode}
+      onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={5} stale={false} />);
+    expect(screen.getByLabelText("Target crafts")).toHaveValue("100");
+    expect(screen.getByText("Expected 100 crafts")).toBeInTheDocument();
+    expect(screen.queryByText(/items produced/)).not.toBeInTheDocument();
+    expect(goalOutputSummary({ ...report, mode: { TargetXp: { xp_gain: 500 } } }))
+      .toBe("Expected 100 crafts");
+  });
+});
+
+describe("Ranching product and stock presentation", () => {
+  function beePlan() {
+    const catalog = buildMockCatalog();
+    const target = { Passive: { Ranching: { animal_id: "bee" } } };
+    catalog.items.push(
+      { ...catalog.items[0], id: "honey", display_name: "Honey", icon_url: "honey.png" },
+      { ...catalog.items[0], id: "wax", display_name: "Beeswax", icon_url: "wax.png" },
+    );
+    catalog.ranching_animals.push({
+      id: "bee", display_name: "Bee", icon_url: null, base_variant: null, variants: [],
+      products: [{ item_id: "honey", quantity: 1 }, { item_id: "wax", quantity: 1 }],
+      eats: [{ item_id: "feed", quantity: 1 }], treats: [{ item_id: "flower", quantity: 1 }],
+      requirements: [],
+    });
+    catalog.recipes.push({ ...catalog.recipes[0], target, display_name: "Bee",
+      product_item_ids: ["wax", "honey"], skill_id: "MelvorBase:Ranching" });
+    const report = buildMockReport();
+    report.target = target;
+    report.wall_clock_hours = 31.5;
+    report.target_skill_id = "MelvorBase:Ranching";
+    report.root.source_kind = { Passive: { skill_id: "MelvorBase:Ranching", recipe_id: "bee" } };
+    const idle: NodeReport = {
+      ...report.root.children[0], qty_demanded: 0, qty_from_bank: 0, qty_from_side_drops: 0,
+      qty_farmed: 0, qty_produced: 0, actions_completed: 0, active_hours: 0, xp_by_skill: {},
+      banked_gp_cost: 0, non_self_farmed_consumable_gp_cost: 0, byproducts_produced: {},
+      consumables: [], shared_stock_items: [], item_id: "seed", display_name: "Seed", node_path_key: "seed",
+    };
+    report.root.children = [
+      { ...idle, item_id: "flower", display_name: "Flower", node_path_key: "flower",
+        qty_demanded: 10, qty_from_bank: 10, qty_produced: 10,
+        children: [{ ...idle, children: [{ ...idle, node_path_key: "nest", display_name: "Nest" }] }] },
+      { ...report.root.children[0], item_id: "feed", display_name: "Grain" },
+    ];
+    return { catalog, report, target, profile: buildMockProfile(catalog) };
+  }
+
+  it("uses catalog product order and honors an explicit byproduct", () => {
+    const { catalog, target, profile, report } = beePlan();
+    expect(describeChainTarget(target, catalog)).toMatchObject({ label: "Honey", iconUrl: "honey.png" });
+    expect(describeChainTarget({ Passive: { Ranching: { animal_id: "bee", target_item_id: "wax" } } }, catalog))
+      .toMatchObject({ label: "Beeswax", iconUrl: "wax.png" });
+    render(<CompanionGoal {...{ catalog, profile, target, report }} mode={{ TargetQuantity: 100 }}
+      onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={5} stale={false} />);
+    expect(screen.getByRole("heading", { name: "Honey" })).toBeInTheDocument();
+    expect(screen.getByText("3 steps")).toBeInTheDocument();
+    expect(screen.getByText("Honey quantity")).toBeInTheDocument();
+    expect(screen.getByLabelText("Target quantity")).toHaveValue("100");
+    expect(screen.getByText("Active time")).toBeInTheDocument();
+    expect(screen.getByText(/Elapsed including waits/)).toHaveTextContent(formatHours(31.5));
+  });
+
+  it.each([{ Table: PlanTable }, { Table: SupplyTreeTable }])("keeps stocked inputs editable in $Table.name", ({ Table }) => {
+    const { catalog, profile, report, target } = beePlan();
+    render(<Table {...{ catalog, profile, report }} chainRequest={{ profile, target, mode: report.mode }}
+      previewLocked={false} reportMatchesRequest nodeOverrides={{}} keepByproducts={[]} autoEquippingPathKey={null}
+      onSwapSource={vi.fn()} onSavePreferredSource={vi.fn()} onToggleBankFirst={vi.fn()}
+      onChangeConsumableMode={vi.fn()} onToggleKeepByproduct={vi.fn()} onAutoEquipNode={vi.fn()}
+      onInspectNodeStats={vi.fn()} onOpenCombatLab={vi.fn()} />);
+    const row = within(screen.getByText("Optional treat").closest("tr")!);
+    expect(row.getByText(/Stock covers all/)).toBeInTheDocument();
+    expect(row.getByText(/10 used|Bank used: 10/)).toBeInTheDocument();
+    expect(row.getByRole("button", { name: /Mining|Mine Copper/ })).toBeEnabled();
+    const feed = within(screen.getByText("Required feed").closest("tr")!);
+    expect(feed.getByText(/830 to source|To source: 830/)).toBeInTheDocument();
+    expect(feed.queryByText(/Stock covers all/)).toBeNull();
+    expect(screen.queryByText(/^(Seed|Nest)$/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Collapse Flower/ })).toBeNull();
+  });
+
+  it.each([{ Table: PlanTable }, { Table: SupplyTreeTable }])("shows additional stock batches separately in $Table.name", ({ Table }) => {
+    const { catalog, profile, report, target } = beePlan();
+    report.mode = "MaxFromStock";
+    const primary = report.root.children[1];
+    const extra: NodeReport = {
+      ...primary, source_label: "Alternate recipe", selection_reason: "StockSupplement",
+      source_kind: { Recipe: { skill_id: "MelvorBase:Smithing", recipe_id: "alt" } },
+      node_path_key: "stock:alt", node_path: ["honey", "stock:alt"], children: [],
+    };
+    const unused: NodeReport = { ...report.root.children[0].children[0],
+      selection_reason: "StockSupplement", source_label: "Unused recipe", children: [] };
+    report.root.children = [primary, extra, unused];
+    render(<Table {...{ catalog, profile, report }} chainRequest={{ profile, target, mode: report.mode }}
+      previewLocked={false} reportMatchesRequest nodeOverrides={{}} keepByproducts={[]} autoEquippingPathKey={null}
+      onSwapSource={vi.fn()} onSavePreferredSource={vi.fn()} onToggleBankFirst={vi.fn()}
+      onChangeConsumableMode={vi.fn()} onToggleKeepByproduct={vi.fn()} onAutoEquipNode={vi.fn()}
+      onInspectNodeStats={vi.fn()} onOpenCombatLab={vi.fn()} />);
+    const row = within(screen.getByText("Additional batch").closest("tr")!);
+    expect(row.getByText("Alternate recipe")).toBeVisible();
+    expect(row.queryByRole("button", { name: /Alternate recipe/ })).toBeNull();
+    expect(screen.queryByText(/Unused recipe/)).toBeNull();
+    expect(screen.getByRole("button", { name: /Mining|Mine Copper/ })).toBeEnabled();
+  });
+
+  describe.each([{ Table: PlanTable }, { Table: SupplyTreeTable }])("$Table.name net GP", ({ Table }) => {
+    it.each([
+      { legacy: false, goalNet: "+39,500", treatNet: "+1,697,625" },
+      { legacy: true, goalNet: "+1,739,500", treatNet: "-2,375" },
+    ])("reconciles goal and ingredient amounts with the headline (legacy: $legacy)",
+      ({ legacy, goalNet, treatNet }) => {
+        const { catalog, profile, report, target } = beePlan();
+        const [flower] = report.root.children;
+        flower.qty_from_bank = 4;
+        flower.qty_farmed = 6;
+        flower.active_hours = 1;
+        flower.direct_gp_cost = 200;
+        flower.banked_gp_cost = 1_200;
+        flower.non_self_farmed_consumable_gp_cost = 975;
+        if (!legacy) {
+          flower.earned_gp = 10_000;
+          flower.surplus_gp = 1_690_000;
+        }
+        report.root.children = [flower];
+        report.direct_gp = 700;
+        report.byproduct_gp = 1_700_000;
+
+        render(
+          <>
+            <CompanionGoal {...{ catalog, profile, report, target }} mode={report.mode}
+              onMode={vi.fn()} selfSupply={false} onSupply={vi.fn()} onOptions={vi.fn()} steps={2} stale={false} />
+            <Table {...{ catalog, profile, report }} chainRequest={{ profile, target, mode: report.mode }}
+              previewLocked={false} reportMatchesRequest nodeOverrides={{}} keepByproducts={[]} autoEquippingPathKey={null}
+              onSwapSource={vi.fn()} onSavePreferredSource={vi.fn()} onToggleBankFirst={vi.fn()}
+              onChangeConsumableMode={vi.fn()} onToggleKeepByproduct={vi.fn()} onAutoEquipNode={vi.fn()}
+              onInspectNodeStats={vi.fn()} onOpenCombatLab={vi.fn()} />
+          </>,
+        );
+        const goal = within(screen.getByText("Output value +40,000").closest("tr")!);
+        const treat = within(screen.getByText("Optional treat").closest("tr")!);
+        expect(screen.getByText("1,737,125 GP total")).toBeInTheDocument();
+        expect(goal.getByText(goalNet)).toBeVisible();
+        expect(treat.getByText(treatNet)).toBeVisible();
+        expect(treat.getByText("Direct cost -200")).toBeVisible();
+        expect(treat.getByText("Bank cost -1,200")).toBeVisible();
+        expect(treat.getByText("Consumable cost -975")).toBeVisible();
+        expect(treat.queryByText(/Output value/)).toBeNull();
+        if (legacy) {
+          expect(goal.getByText("Plan drops and earned GP +1,700,000")).toBeVisible();
+          expect(screen.getAllByText(/Plan drops and earned GP/)).toHaveLength(1);
+        } else {
+          expect(goal.queryByText(/Earned GP|Surplus sales/)).toBeNull();
+          expect(treat.getByText("Earned GP +10,000")).toBeVisible();
+          expect(treat.getByText("Surplus sales +1,690,000")).toBeVisible();
+        }
+      });
+  });
+
+  it("keeps uncertain and failed routes, including work deeper in an idle branch", () => {
+    const flower = beePlan().report.root.children[0];
+    const seed = flower.children[0];
+    expect(visibleSupplyChildren({ ...flower, qty_from_bank: 0 })).toEqual([seed]);
+    for (const change of [{ qty_demanded: 1 }, { active_hours: 1 }, { cycle_detected: true }, { earned_gp: 1 }, { surplus_gp: 1 }]) {
+      Object.assign(seed.children[0], change);
+      expect(visibleSupplyChildren(flower)).toEqual([seed]);
+      Object.assign(seed.children[0], { qty_demanded: 0, active_hours: 0, cycle_detected: false, earned_gp: 0, surplus_gp: 0 });
+    }
   });
 });

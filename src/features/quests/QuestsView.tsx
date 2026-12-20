@@ -11,22 +11,29 @@ import {
   Sparkles,
   Swords,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { GameIcon } from "../../components/GameIcon";
 import {
   ThievingAdvisoryBadge,
   ThievingMinSuccessFilterBar,
 } from "../../components/ThievingAdvisoryCard";
-import { formatCompact, formatHours } from "../../lib/format";
+import { formatCompact, formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
-import { planQuestProgression } from "../../lib/ipc";
+import { cancelSim, planQuestProgression } from "../../lib/ipc";
 import {
   buildQuestProgressionCacheKey,
+  formatCacheAge,
   getCachedQuestProgression,
   setCachedQuestProgression,
   subscribeSimCache,
 } from "../../lib/simCache";
+import {
+  acquireForegroundSim,
+  isKeyComputingInBackground,
+  subscribeBackgroundSimKey,
+  type ForegroundReleaseFn,
+} from "../../lib/simScheduler";
 import type {
   CatalogIndexDto,
   ChainTarget,
@@ -40,7 +47,7 @@ import type {
 export interface QuestsViewProps {
   catalog: CatalogIndexDto | null;
   profile: PlayerProfile;
-  onOpenTargetInCalculator: (target: ChainTarget) => void;
+  onOpenTargetInCalculator: (target: ChainTarget, quantity?: number) => void;
   onOpenCombatTarget: (target: CombatTarget) => void;
 }
 
@@ -52,6 +59,11 @@ function statusBadge(status: QuestStatus, stepIdx: number, totalSteps: number) {
       return {
         label: "Completed",
         cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
+      };
+    case "Claimable":
+      return {
+        label: "Reward claimable",
+        cls: "border-violet-400/45 bg-violet-500/15 text-violet-200",
       };
     case "InProgress":
       return {
@@ -80,32 +92,121 @@ export function QuestsView({
   const [useBankStock, setUseBankStock] = useState(true);
   const [minThievingSuccess, setMinThievingSuccess] = useState(0.85);
   const [filter, setFilter] = useState<QuestFilter>("all");
-  const [report, setReport] = useState<QuestProgressionReport | null>(null);
+  const [reportBundle, setReportBundle] = useState<{
+    cacheKey: string;
+    profileId: string;
+    report: QuestProgressionReport;
+    cachedAtMs: number | null;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedQuestId, setSelectedQuestId] = useState<string | null>(null);
 
+  const isMountedRef = useRef(true);
+  const loadingRef = useRef(false);
+  const reqSeqRef = useRef(0);
+  const attachedBgKeyRef = useRef<string | null>(null);
+  const foregroundReleaseRef = useRef<ForegroundReleaseFn | null>(null);
+
+  const releaseForegroundSlot = useCallback(() => {
+    if (foregroundReleaseRef.current) {
+      const release = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = null;
+      release();
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      const wasLoading = loadingRef.current;
+      isMountedRef.current = false;
+      loadingRef.current = false;
+      reqSeqRef.current += 1;
+      attachedBgKeyRef.current = null;
+      releaseForegroundSlot();
+      if (wasLoading) {
+        void cancelSim("quest_progression").catch(() => {});
+      }
+    };
+  }, [releaseForegroundSlot]);
+
   const cacheKey = useMemo(
     () =>
-      buildQuestProgressionCacheKey(
-        profile,
-        catalog,
-        useBankStock,
-        minThievingSuccess,
-      ),
+      catalog
+        ? buildQuestProgressionCacheKey(
+            profile,
+            catalog,
+            useBankStock,
+            minThievingSuccess,
+          )
+        : null,
     [profile, catalog, useBankStock, minThievingSuccess],
   );
 
+  const matchedBundle =
+    cacheKey &&
+    reportBundle &&
+    reportBundle.cacheKey === cacheKey &&
+    reportBundle.profileId === profile.id
+      ? reportBundle
+      : null;
+  const report = matchedBundle?.report ?? null;
+  const cachedAtMs = matchedBundle?.cachedAtMs ?? null;
+
   const loadQuests = useCallback(
     async (forceRefresh = false) => {
-      if (!forceRefresh) {
-        const cached = getCachedQuestProgression(cacheKey);
-        if (cached) {
-          setReport(cached.value);
-          setError(null);
-          return;
-        }
+      if (!catalog || !cacheKey) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setReportBundle(null);
+        setError(null);
+        setLoading(false);
+        return;
       }
+      const exact = getCachedQuestProgression(cacheKey);
+      if (!forceRefresh && exact && exact.profileId === profile.id) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        releaseForegroundSlot();
+        setReportBundle({
+          cacheKey,
+          profileId: profile.id,
+          report: exact.value,
+          cachedAtMs: exact.savedAtMs,
+        });
+        setError(null);
+        setLoading(false);
+        return;
+      }
+      if (forceRefresh && exact && exact.profileId === profile.id) {
+        setReportBundle({
+          cacheKey,
+          profileId: profile.id,
+          report: exact.value,
+          cachedAtMs: exact.savedAtMs,
+        });
+      } else {
+        setReportBundle(null);
+      }
+      if (!forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = cacheKey;
+        loadingRef.current = false;
+        releaseForegroundSlot();
+        setLoading(true);
+        setError(null);
+        return;
+      }
+      attachedBgKeyRef.current = null;
+      const seq = ++reqSeqRef.current;
+      const release = acquireForegroundSim();
+      const prevRelease = foregroundReleaseRef.current;
+      foregroundReleaseRef.current = release;
+      prevRelease?.();
+      loadingRef.current = true;
       setLoading(true);
       setError(null);
       try {
@@ -114,33 +215,95 @@ export function QuestsView({
           use_bank_stock: useBankStock,
           min_thieving_success_chance: minThievingSuccess,
         });
-        setCachedQuestProgression(cacheKey, profile.id, res);
-        setReport(res);
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const stored = setCachedQuestProgression(cacheKey, profile.id, res);
+        setReportBundle({
+          cacheKey,
+          profileId: profile.id,
+          report: res,
+          cachedAtMs: stored.savedAtMs,
+        });
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/cancel/i.test(msg)) {
+          setError(msg);
+        }
+        if (!exact || exact.profileId !== profile.id) {
+          setReportBundle(null);
+        }
       } finally {
-        setLoading(false);
+        if (foregroundReleaseRef.current === release) {
+          foregroundReleaseRef.current = null;
+        }
+        release();
+        if (isMountedRef.current && seq === reqSeqRef.current) {
+          loadingRef.current = false;
+          setLoading(false);
+        }
       }
     },
-    [cacheKey, profile, useBankStock, minThievingSuccess],
+    [cacheKey, catalog, profile, useBankStock, minThievingSuccess, releaseForegroundSlot],
   );
+
+  useEffect(() => {
+    if (!cacheKey) return;
+    return subscribeSimCache((bucket, key) => {
+      if (bucket !== "quests" || key !== cacheKey) return;
+      const cached = getCachedQuestProgression(cacheKey);
+      if (cached && cached.profileId === profile.id && isMountedRef.current) {
+        reqSeqRef.current += 1;
+        attachedBgKeyRef.current = null;
+        releaseForegroundSlot();
+        setReportBundle({
+          cacheKey,
+          profileId: profile.id,
+          report: cached.value,
+          cachedAtMs: cached.savedAtMs,
+        });
+        setLoading(false);
+        setError(null);
+      }
+    });
+  }, [cacheKey, profile.id, releaseForegroundSlot]);
+
+  // Recover if an attached background prewarm job ends/cancels/is preempted without populating cache.
+  useEffect(() => {
+    if (!cacheKey) return;
+    return subscribeBackgroundSimKey((activeBgKey) => {
+      if (attachedBgKeyRef.current !== cacheKey || activeBgKey === cacheKey) return;
+      attachedBgKeyRef.current = null;
+      const seq = reqSeqRef.current;
+      queueMicrotask(() => {
+        if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        const cached = getCachedQuestProgression(cacheKey);
+        if (cached && cached.profileId === profile.id) {
+          reqSeqRef.current += 1;
+          setReportBundle({
+            cacheKey,
+            profileId: profile.id,
+            report: cached.value,
+            cachedAtMs: cached.savedAtMs,
+          });
+          setLoading(false);
+          setError(null);
+          return;
+        }
+        void loadQuests(false);
+      });
+    });
+  }, [cacheKey, profile.id, loadQuests]);
 
   useEffect(() => {
     void loadQuests(false);
   }, [loadQuests]);
 
-  useEffect(() => {
-    return subscribeSimCache(() => {
-      const cached = getCachedQuestProgression(cacheKey);
-      if (cached) {
-        setReport(cached.value);
-      }
-    });
-  }, [cacheKey]);
-
   // Default selection to the active/next recommended quest
   useEffect(() => {
-    if (!report || report.quests.length === 0) return;
+    if (!report || report.quests.length === 0) {
+      setSelectedQuestId(null);
+      return;
+    }
     setSelectedQuestId((prev) => {
       if (prev && report.quests.some((q) => q.quest_id === prev)) return prev;
       return report.next_recommended_quest_id ?? report.quests[0]?.quest_id ?? null;
@@ -195,11 +358,10 @@ export function QuestsView({
             </div>
             <div>
               <h1 className="text-lg font-semibold text-slate-100">
-                Questing &amp; Fast Progression Guide
+                Quests
               </h1>
               <p className="text-xs text-slate-400">
-                Live step tracking from your save · fastest skill leveling paths, Combat &amp;
-                Auto-Eat gear prep, bank turn-ins, and Thieving stealth checks
+                Check your next objective and plan what’s missing.
               </p>
             </div>
           </div>
@@ -214,10 +376,23 @@ export function QuestsView({
               />
               Use Bank Stock
             </label>
+            {cachedAtMs !== null && !loading && (
+              <span
+                data-testid="quests-cache-badge"
+                className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10.5px] font-medium text-emerald-200"
+              >
+                Cached · {formatCacheAge(cachedAtMs)}
+              </span>
+            )}
+            {cachedAtMs !== null && loading && (
+              <span className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-1 text-[10.5px] font-medium text-sky-200">
+                Updating cached…
+              </span>
+            )}
             <button
               type="button"
               onClick={() => void loadQuests(true)}
-              disabled={loading}
+              disabled={loading || !catalog}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -292,9 +467,10 @@ export function QuestsView({
                     {nextQuest.display_name}
                   </div>
                   <div className="mt-0.5 text-xs text-slate-300">
-                    {nextQuest.category_name} · Step{" "}
-                    {Math.min(nextQuest.current_step_index + 1, nextQuest.total_steps)}/
-                    {nextQuest.total_steps} · Est. {formatHours(nextQuest.total_estimated_hours)}
+                    {nextQuest.category_name} ·{" "}
+                    {nextQuest.status === "Claimable"
+                      ? "Claim the reward in game"
+                      : `Step ${Math.min(nextQuest.current_step_index + 1, nextQuest.total_steps)}/${nextQuest.total_steps} · Est. ${formatHours(nextQuest.total_estimated_hours)}`}
                   </div>
                 </div>
                 <ArrowRight className="h-4 w-4 shrink-0 text-amber-300" />
@@ -347,7 +523,7 @@ export function QuestsView({
                     {badge.label}
                   </span>
                 </div>
-                {q.status !== "Completed" && (
+                {q.status !== "Completed" && q.status !== "Claimable" && (
                   <div className="flex items-center justify-between text-[11px] text-slate-400">
                     <span className="inline-flex items-center gap-1">
                       <Clock className="h-3 w-3" />
@@ -417,7 +593,11 @@ export function QuestsView({
                     )}
                   </div>
 
-                  {selectedQuest.status !== "Completed" && (
+                  {selectedQuest.status === "Claimable" ? (
+                    <p className="text-sm text-violet-200">
+                      All steps are done. Claim the reward in game to unlock dependent quests.
+                    </p>
+                  ) : selectedQuest.status !== "Completed" && (
                     <div className="flex gap-2 text-right">
                       <div className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2">
                         <div className="text-[10px] uppercase tracking-wider text-slate-400">
@@ -742,11 +922,11 @@ export function QuestsView({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        onOpenTargetInCalculator(obj.calculator_target!)
+                                        onOpenTargetInCalculator(obj.calculator_target!, obj.kind==="Provide" && !obj.is_satisfied ? obj.remaining_quantity : undefined)
                                       }
                                       className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25"
                                     >
-                                      Calculator
+                                      {obj.kind==="Provide" && !obj.is_satisfied ? `Plan ${formatNumber(obj.remaining_quantity)} more` : "XP Calculator"}
                                     </button>
                                   )
                                 )}

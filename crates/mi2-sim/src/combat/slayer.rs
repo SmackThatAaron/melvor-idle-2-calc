@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout};
 use mi2_data::requirements::{Requirement, RequirementKind, evaluate_requirements};
@@ -10,8 +10,9 @@ use crate::combat::cache::{
     MicroBracketCache, apply_bootstrapped_sample_to_session, can_safely_bootstrap_next,
 };
 use crate::combat::tick::{
-    ActiveConsumableMask, CombatSessionState, EncounterSample, build_fight_snapshot,
-    run_enemy_encounter, summarize_snapshot,
+    ActiveConsumableMask, CombatSessionState, EncounterSample, apply_initial_imbuement_requirement,
+    record_slayer_kill_reward_requirements, record_slayer_master_stat_requirements,
+    run_enemy_encounter,
 };
 use crate::combat::{
     CombatSimConfig, CombatStopReason, SlayerEnemyBreakdown, SlayerStopCondition, SlayerTaskOutcome,
@@ -165,6 +166,23 @@ pub fn run_slayer_master_trial(
     cfg: &CombatSimConfig,
     rng: &mut Xoshiro256PlusPlus,
 ) -> SlayerTaskOutcome {
+    run_slayer_with_debits(catalog, profile, master_id, stop, cache, cfg, rng, None)
+}
+
+/// The schedule seeds overrides into one shared wallet before the first task.
+/// Capture actual withdrawals before discarding the session. Two enemy kits
+/// can use the same item with different depletion settings.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_slayer_with_debits(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    master_id: &str,
+    stop: SlayerStopCondition,
+    cache: Option<&MicroBracketCache>,
+    cfg: &CombatSimConfig,
+    rng: &mut Xoshiro256PlusPlus,
+    debits: Option<&mut std::collections::BTreeMap<String, u64>>,
+) -> SlayerTaskOutcome {
     let mut out = SlayerTaskOutcome {
         master_id: master_id.to_string(),
         ..SlayerTaskOutcome::default()
@@ -272,6 +290,93 @@ pub fn run_slayer_master_trial(
         init_hp.max(10),
         &task_cfg,
     );
+    // Pre-seed applicable per-enemy overrides before any encounter can deposit
+    // loot, so a later kit switch adds drops on top of the starting override.
+    // Re-sync default Auto-Eat stock and consumable mask immediately afterward
+    // so shared items never split-brain against `session.item_stocks`.
+    let mut preseeded_any = false;
+    for (enemy_id, _) in &available_pool {
+        if has_non_skipped && skip_set.contains(enemy_id) {
+            continue;
+        }
+        if let Some(ov_loadout) = profile.slayer_preferences.enemy_loadouts.get(enemy_id) {
+            if let Some(f) = &ov_loadout.food {
+                session.seed_override_stock_once(f);
+                preseeded_any = true;
+            }
+            if let Some(a) = &ov_loadout.ammo {
+                session.seed_override_stock_once(a);
+                preseeded_any = true;
+            }
+            if let Some(p) = &ov_loadout.potion {
+                session.seed_override_stock_once(p);
+                preseeded_any = true;
+            }
+            for c in ov_loadout.extra_consumables.values() {
+                session.seed_override_stock_once(c);
+                preseeded_any = true;
+            }
+        }
+    }
+    if preseeded_any {
+        session.auto_eat.food_remaining = session
+            .base_loadout
+            .food
+            .as_ref()
+            .map_or(0, |f| session.stock_of(&f.item_id));
+        session.mask = ActiveConsumableMask::initial_from_stocks(
+            catalog,
+            &session.profile,
+            &session.base_loadout,
+            &session.item_stocks,
+            session.prayer_points_remaining,
+            &task_cfg,
+        );
+        session.invalidate_snapshots();
+    }
+
+    let goals = match &stop {
+        SlayerStopCondition::MasteryTasks(goals) => Some(goals.as_slice()),
+        _ => None,
+    };
+    let Ok(tracker) = super::guild::Tracker::new(catalog, cfg.mastery_skill_id.as_deref(), goals) else {
+        out.stop_reason = CombatStopReason::InvalidTarget; return out;
+    };
+    session.guild = tracker;
+    let level_goal = match &stop {
+        SlayerStopCondition::TargetSlayerLevel(level) => Some(("MelvorBase:Slayer", *level)),
+        SlayerStopCondition::TargetSkillLevel {
+            skill_id,
+            target_level,
+        } => Some((skill_id.as_str(), *target_level)),
+        _ => None,
+    };
+    // Probe overrides without seeding their inventory in the live trial.
+    let can_train = |profile: &PlayerProfile, skill: &str| {
+        skill == "MelvorBase:Slayer"
+            || available_pool.iter().any(|(id, area)| {
+                let loadout = profile.loadout_for_enemy(id);
+                let mut probe =
+                    CombatSessionState::new(catalog, profile, &loadout, init_hp.max(10), &task_cfg);
+                probe.can_train(
+                    catalog,
+                    &catalog.enemies[id],
+                    Some(area),
+                    false,
+                    &task_cfg,
+                    skill,
+                )
+            })
+    };
+    if let Some((skill, level)) = level_goal
+        && (!session.set_level_goal(skill, level, cfg)
+            || (!session.level_goal_reached && !can_train(profile, skill)))
+    {
+        out.stop_reason = CombatStopReason::InvalidTarget;
+        return out;
+    }
+    let mut checked_prayer_points = session.prayer_points_remaining;
+    let mut consumed_by_item: BTreeMap<String, u64> = BTreeMap::new();
 
     let mut slayer_coins_balance = profile.owned_pool.currency(&master.reward_currency);
     let max_ticks_cap =
@@ -283,10 +388,12 @@ pub fn run_slayer_master_trial(
         _ => None,
     };
 
-    let mut encounters_attempted: u64 = 0;
-
     // Main Slayer Task Loop
     loop {
+        if cfg.cancelled() {
+            out.stop_reason = CombatStopReason::Cancelled;
+            break;
+        }
         if let Some(reason) = check_slayer_stop(&stop, &out, &session, max_ticks_cap) {
             out.stop_reason = reason;
             break;
@@ -305,6 +412,19 @@ pub fn run_slayer_master_trial(
             );
             def_mask.effective_loadout(&default_combat_loadout)
         };
+        record_slayer_master_stat_requirements(
+            catalog,
+            &session.profile,
+            &default_combat_loadout,
+            &task_cfg,
+            &mut out.required_items,
+            &mut out.required_prayer_points,
+            &consumed_by_item,
+            out.prayer_points_consumed,
+            &mut out.food_required_by_item,
+            &out.food_consumed_by_item,
+            &out.items_looted,
+        );
         let sl_stats = compute_slayer_master_stats(
             catalog,
             &session.profile,
@@ -376,27 +496,20 @@ pub fn run_slayer_master_trial(
             break;
         };
 
-        // Check analytical lethal warning for this assigned enemy
+        // Resolve the active player style, stance and ammo for this assignment.
         let first_stance = enemy
             .stances
             .first()
             .map(|s| s.stance_id.as_str())
             .unwrap_or("MelvorBase:Stab");
-        let check_snap = build_fight_snapshot(
+        let check_snap = session.get_or_build_snapshot(
             catalog,
-            &session.profile,
-            &session.base_loadout,
-            &session.mask,
             enemy,
             first_stance,
             Some(&assigned_area_id),
             false,
             &task_cfg,
         );
-        let summary = summarize_snapshot(catalog, &check_snap);
-        if summary.lethal_oneshot_warning {
-            out.lethal_oneshot_warning = true;
-        }
         // Compute per-task Slayer XP/Coins/TaskDoubling using the ACTIVE per-monster loadout +
         // style, stance, combat_area_id, and enemy_id, refreshing mid-task if mask, active bonus
         // events, or Slayer level change!
@@ -430,23 +543,43 @@ pub fn run_slayer_master_trial(
         let mut aborted_trial = false;
 
         while task_progress < task_length {
+            if cfg.cancelled() {
+                out.stop_reason = CombatStopReason::Cancelled;
+                aborted_trial = true;
+                break;
+            }
             if let Some(reason) = check_slayer_stop(&stop, &out, &session, max_ticks_cap) {
                 out.stop_reason = reason;
                 aborted_trial = true;
                 break;
             }
 
-            let remaining_ticks = duration_target_ticks
-                .map(|t| t.saturating_sub(out.elapsed_ticks))
-                .or_else(|| Some(max_ticks_cap.saturating_sub(out.elapsed_ticks)));
+            if let Some(("MelvorBase:Prayer", _)) = level_goal
+                && session.prayer_points_remaining != checked_prayer_points
+                && session.mask.active_prayer_slots.is_empty()
+            {
+                checked_prayer_points = session.prayer_points_remaining;
+                if !can_train(&session.profile, "MelvorBase:Prayer") {
+                    out.stop_reason = CombatStopReason::CannotAttackDepleted;
+                    aborted_trial = true;
+                    break;
+                }
+            }
+
+            let remaining_ticks = Some(
+                duration_target_ticks
+                    .map_or(max_ticks_cap, |t| t.min(max_ticks_cap))
+                    .saturating_sub(out.elapsed_ticks),
+            );
 
             // Try MicroBracketCache when safe and remaining duration comfortably exceeds 1 encounter
             let mut used_cache_here = false;
-            let cache_eligible = session.active_astrology_bonus_event.is_none()
+            let cache_eligible = session.guild.is_none()
+                && session.active_astrology_bonus_event.is_none()
                 && session.active_rare_bonus_event.is_none()
                 && session.player_effects.player.is_empty()
                 && session.mask.food_active;
-            let sample: EncounterSample = if cache_eligible
+            let mut sample: EncounterSample = if cache_eligible
                 && let Some(c) = cache
                 && let Some(entry) = c.get_or_populate(
                     catalog,
@@ -456,17 +589,20 @@ pub fn run_slayer_master_trial(
                     false,
                     &task_cfg,
                 )
-                && can_safely_bootstrap_next(&session, &entry)
+                && can_safely_bootstrap_next(catalog, &session, &entry)
                 && remaining_ticks.is_none_or(|rem| rem > entry.max_sample_ticks.saturating_mul(2))
                 && let Some(drawn) = entry.draw_sample(rng)
+                && !super::cache::sample_crosses_level_boundary(&session, drawn, &task_cfg)
             {
-                let cloned = drawn.clone();
-                apply_bootstrapped_sample_to_session(
+                let mut cloned = drawn.clone();
+                cloned.roll_loot(catalog, &enemy.drops, rng);
+                apply_initial_imbuement_requirement(
                     &mut session,
-                    &cloned,
                     entry.snapshot.as_ref(),
-                    &task_cfg,
+                    &mut out.required_items,
+                    &consumed_by_item,
                 );
+                apply_bootstrapped_sample_to_session(catalog, &mut session, &cloned, &entry, &task_cfg);
                 used_cache_here = true;
                 out.used_cache = true;
                 cloned
@@ -485,46 +621,116 @@ pub fn run_slayer_master_trial(
                 s
             };
             let _ = used_cache_here;
+            let emptied = super::food::settle_costs(
+                &mut session,
+                &mut sample,
+                &mut out.items_looted,
+                &mut out.food_from_loot,
+            );
+            out.food_exhausted |= emptied || sample.food_exhaustion_death;
 
-            encounters_attempted += 1;
+            // Track exact external `Deplete`-mode debits under the active encounter kit
+            // so mixed `Deplete`/`Infinite` Slayer loadouts never corrupt stock ledgers.
+            if sample.food_consumed > 0
+                && let Some(food) = session
+                    .base_loadout
+                    .food
+                    .as_ref()
+                    .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
+            {
+                *out.finite_item_debits
+                    .entry(food.item_id.clone())
+                    .or_default() += sample.food_consumed;
+            }
+            if sample.ammo_consumed > 0
+                && let Some(ammo_id) = check_snap
+                    .player_ammo_item_id
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
+                && super::resolved_loadout_ammo_depletes(catalog, &session.base_loadout, &ammo_id)
+            {
+                *out.finite_item_debits.entry(ammo_id).or_default() += sample.ammo_consumed;
+            }
+            if session.base_loadout.rune_depletion_mode == DepletionMode::Deplete {
+                for (k, &v) in &sample.runes_consumed {
+                    if v > 0 {
+                        *out.finite_item_debits.entry(k.clone()).or_default() += v;
+                    }
+                }
+            }
+            for (k, &v) in &sample.consumables_consumed {
+                if v == 0 {
+                    continue;
+                }
+                let mode = session
+                    .base_loadout
+                    .potion
+                    .as_ref()
+                    .filter(|p| p.item_id == *k)
+                    .map(|p| p.depletion_mode)
+                    .or_else(|| {
+                        session
+                            .base_loadout
+                            .extra_consumables
+                            .values()
+                            .find(|c| c.item_id == *k)
+                            .map(|c| c.depletion_mode)
+                    })
+                    .unwrap_or(DepletionMode::Deplete);
+                if mode == DepletionMode::Deplete {
+                    *out.finite_item_debits.entry(k.clone()).or_default() += v;
+                }
+            }
+            if session.base_loadout.prayer_depletion_mode == DepletionMode::Deplete {
+                out.finite_prayer_points_consumed = out
+                    .finite_prayer_points_consumed
+                    .saturating_add(sample.prayer_points_consumed);
+            }
+
+            out.encounters_attempted += 1;
+            out.player_attacks_performed += sample.player_attacks_performed;
             out.elapsed_ticks += sample.elapsed_ticks;
+            out.lethal_oneshot_warning |= sample.lethal_oneshot_warning;
+            out.inherent_lethal_oneshot_warning |= sample.inherent_lethal_oneshot_warning;
             out.auto_eat_triggers += sample.auto_eat_triggers;
             out.food_eaten += sample.food_eaten;
             out.food_consumed += sample.food_consumed;
-            if sample.food_consumed > 0
+            if (sample.food_required > 0 || sample.food_consumed > 0)
                 && let Some(food_id) = session
                     .base_loadout
                     .food
                     .as_ref()
                     .map(|f| f.item_id.as_str())
             {
-                *out.food_consumed_by_item
-                    .entry(food_id.to_string())
-                    .or_insert(0) += sample.food_consumed;
+                let prior = out.food_consumed_by_item.get(food_id).copied().unwrap_or(0);
+                let peak = out.food_required_by_item.entry(food_id.to_string()).or_default();
+                *peak = (*peak).max(prior.saturating_add(sample.food_required));
+                if sample.food_consumed > 0 {
+                    out.food_consumed_by_item.insert(food_id.to_string(), prior + sample.food_consumed);
+                }
             }
+            for (k, &peak) in &sample.required_items {
+                let prior = consumed_by_item.get(k).copied().unwrap_or(0);
+                let entry = out.required_items.entry(k.clone()).or_default();
+                *entry = (*entry).max(prior.saturating_add(peak));
+            }
+            for (k, &qty) in &sample.items_consumed {
+                *consumed_by_item.entry(k.clone()).or_insert(0) += qty;
+            }
+            out.required_prayer_points = out
+                .required_prayer_points
+                .max(out.prayer_points_consumed.saturating_add(sample.required_prayer_points));
             out.prayer_points_consumed += sample.prayer_points_consumed;
             out.ammo_consumed += sample.ammo_consumed;
             if sample.ammo_consumed > 0
                 && let Some(ammo_id) = check_snap
                     .player_ammo_item_id
-                    .as_deref()
-                    .or_else(|| {
-                        session
-                            .base_loadout
-                            .ammo
-                            .as_ref()
-                            .map(|a| a.item_id.as_str())
-                    })
-                    .or_else(|| {
-                        session
-                            .base_loadout
-                            .equipment
-                            .get("MelvorBase:Ammo")
-                            .map(String::as_str)
-                    })
+                    .clone()
+                    .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
             {
                 *out.ammo_consumed_by_item
-                    .entry(ammo_id.to_string())
+                    .entry(ammo_id)
                     .or_insert(0) += sample.ammo_consumed;
             }
             for (k, &v) in &sample.runes_consumed {
@@ -533,6 +739,19 @@ pub fn run_slayer_master_trial(
             for (k, &v) in &sample.consumables_consumed {
                 *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
             }
+            let prior_food_loot = check_snap
+                .configured_supplies
+                .food
+                .as_ref()
+                .filter(|f| f.has_passive_bonuses && f.affects_slayer_kill_rewards)
+                .and_then(|f| {
+                    out.items_looted
+                        .get(&f.item_id)
+                        .copied()
+                        .filter(|&n| n > 0)
+                        .map(|n| BTreeMap::from([(f.item_id.clone(), n)]))
+                })
+                .unwrap_or_default();
             for (k, &v) in &sample.items_looted {
                 *out.items_looted.entry(k.clone()).or_insert(0) += v;
             }
@@ -547,12 +766,15 @@ pub fn run_slayer_master_trial(
             }
 
             if !sample.survived {
+                super::food::deposit_loot(catalog, &mut session, &sample);
                 out.deaths += 1;
                 if sample.food_exhaustion_death {
                     out.food_exhaustion_deaths += 1;
                 }
                 if sample.lethal_oneshot_death {
                     out.lethal_oneshot_warning = true;
+                    out.inherent_lethal_oneshot_warning = true;
+                    out.lethal_oneshot_deaths += 1;
                 }
                 if let Some(b) = out.per_enemy.get_mut(&assigned_enemy_id) {
                     b.deaths += 1;
@@ -565,16 +787,28 @@ pub fn run_slayer_master_trial(
                 continue;
             }
             if sample.stalled_cannot_attack {
+                super::food::deposit_loot(catalog, &mut session, &sample);
                 out.stop_reason = CombatStopReason::CannotAttackDepleted;
                 aborted_trial = true;
                 break;
             }
             if sample.kills == 0 {
+                super::food::deposit_loot(catalog, &mut session, &sample);
                 // Duration cap hit mid-fight
                 continue;
             }
 
             // Recompute per-kill Slayer reward stats if mask, active bonus events, or Slayer level changed mid-task!
+            record_slayer_kill_reward_requirements(
+                &check_snap,
+                &mut out.required_items,
+                &mut out.required_prayer_points,
+                &consumed_by_item,
+                out.prayer_points_consumed,
+                &mut out.food_required_by_item,
+                &out.food_consumed_by_item,
+                &prior_food_loot,
+            );
             let cur_sl_level = session.profile.skill_level("MelvorBase:Slayer");
             if session.mask != last_sl_mask
                 || session.active_astrology_bonus_event != last_sl_astro
@@ -632,6 +866,10 @@ pub fn run_slayer_master_trial(
                 b.slayer_coins_gross += total_coins;
             }
 
+            // Deposit this kill's food loot after kill-reward stats so Kill 1's own
+            // reward calculation stays consistent with `prior_food_loot`.
+            super::food::deposit_loot(catalog, &mut session, &sample);
+
             if task_progress >= task_length {
                 task_completed = true;
             }
@@ -656,6 +894,8 @@ pub fn run_slayer_master_trial(
         - out.slayer_coins_spent_extensions as i64;
     out.final_slayer_coins = slayer_coins_balance;
 
+    out.restore_food_totals();
+    out.food_required = out.food_required_by_item.values().sum();
     if out.elapsed_hours > 0.0 {
         out.kills_per_hr = (out.total_kills as f64) / out.elapsed_hours;
         out.slayer_xp_per_hr = out.slayer_xp_gained / out.elapsed_hours;
@@ -664,13 +904,30 @@ pub fn run_slayer_master_trial(
         out.food_per_hr = (out.food_consumed as f64) / out.elapsed_hours;
         out.prayer_points_per_hr = (out.prayer_points_consumed as f64) / out.elapsed_hours;
     }
-    if encounters_attempted > 0 {
-        out.death_probability = (out.deaths as f64) / (encounters_attempted as f64);
+    if out.encounters_attempted > 0 {
+        out.death_probability = (out.deaths as f64) / (out.encounters_attempted as f64);
     }
     for (sid, prog) in &session.profile.skills {
         out.final_skill_levels.insert(sid.clone(), prog.level);
     }
+    if let Some(debits) = debits {
+        for (id, &qty) in &out.finite_item_debits {
+            if qty > 0 {
+                debits.insert(id.clone(), qty);
+            }
+        }
+        if out.finite_prayer_points_consumed > 0 {
+            debits.insert(
+                "MelvorBase:PrayerPoints".to_owned(),
+                out.finite_prayer_points_consumed,
+            );
+        }
+    }
     out.milestones = session.milestones;
+    if let Some(mut tracker) = session.guild {
+        out.mastery_risk = tracker.risk.take();
+        out.mastery_increments = tracker.finish();
+    }
 
     // Also record gross slayer reward currency in currency_looted
     if out.slayer_coins_gross > 0 {
@@ -729,6 +986,7 @@ fn switch_session_loadout(
         session.prayer_points_remaining,
         cfg,
     );
+    session.imbuement_activation_checked = false;
     session.invalidate_snapshots();
 }
 
@@ -738,6 +996,12 @@ fn check_slayer_stop(
     session: &CombatSessionState,
     max_ticks_cap: u64,
 ) -> Option<CombatStopReason> {
+    if session.guild_done() {
+        return Some(CombatStopReason::MasteryReached);
+    }
+    if session.level_goal_reached {
+        return Some(CombatStopReason::TargetLevelReached);
+    }
     if out.elapsed_ticks >= max_ticks_cap {
         return Some(CombatStopReason::MaxDurationSafetyCap);
     }
@@ -781,22 +1045,8 @@ fn check_slayer_stop(
                 None
             }
         }
-        SlayerStopCondition::TargetSlayerLevel(lvl) => {
-            if session.profile.skill_level("MelvorBase:Slayer") >= *lvl {
-                Some(CombatStopReason::TargetLevelReached)
-            } else {
-                None
-            }
-        }
-        SlayerStopCondition::TargetSkillLevel {
-            skill_id,
-            target_level,
-        } => {
-            if session.profile.skill_level(skill_id) >= *target_level {
-                Some(CombatStopReason::TargetLevelReached)
-            } else {
-                None
-            }
-        }
+        SlayerStopCondition::MasteryTasks(_)
+        | SlayerStopCondition::TargetSlayerLevel(_)
+        | SlayerStopCondition::TargetSkillLevel { .. } => None,
     }
 }
