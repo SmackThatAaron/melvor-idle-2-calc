@@ -87,6 +87,42 @@ pub struct MasteryRankSummary {
     pub reward_summaries: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasteryBankInput {
+    pub item_id: String,
+    pub item_name: String,
+    pub icon: String,
+    pub qty_needed: u64,
+    pub qty_from_bank: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasteryPrepStep {
+    pub item_id: String,
+    pub item_name: String,
+    pub icon: String,
+    pub source_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    /// `"cook"` | `"craft"` | `"gather"` | `"shop"` | `"passive"` | `"combat"` | `"bank"`
+    pub kind: String,
+    pub qty_needed: u64,
+    pub qty_from_bank: u64,
+    pub qty_to_produce: u64,
+    pub hours: f64,
+    pub is_passive: bool,
+    pub gp_cost: f64,
+    pub depth: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_item_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ChainTarget>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MasteryRushTaskRow {
     pub task_id: String,
@@ -124,6 +160,14 @@ pub struct MasteryRushTaskRow {
     pub(crate) supply_bill: supplies::Bill,
     pub includes_upstream_crafting: bool,
     pub upstream_time_share: f64,
+    #[serde(default)]
+    pub active_hours: f64,
+    #[serde(default)]
+    pub prep_hours: f64,
+    #[serde(default)]
+    pub bank_inputs: Vec<MasteryBankInput>,
+    #[serde(default)]
+    pub prep_steps: Vec<MasteryPrepStep>,
     pub in_recommended_plan: bool,
     /// Cumulative hours/points along `recommended_steps`.
     pub cumulative_hours: f64,
@@ -2768,7 +2812,8 @@ fn precompute_skill_activity_rates(
                         simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
                     let h = res.elapsed_hours.max(1e-6);
 
-                    let mut inputs = supplies::Inputs::from_trial(&res, hunting, h);
+                    let mut inputs =
+                        supplies::Inputs::from_trial(&res, Some(&loadout), hunting, hazardous, h);
                     if hazardous && let Some(food) = loadout.food.as_ref().filter(|s| s.enabled) {
                         let id = &food.item_id;
                         *inputs.per_hour.entry(id.clone()).or_default() += res.food_consumed as f64 / h;
@@ -4333,7 +4378,28 @@ pub fn plan_mastery_rush(
     cache: Option<&MicroBracketCache>,
     token: &SimJobToken,
 ) -> Result<MasteryRushReport, SimError> {
-    plan_mastery_with_handoff_cost(catalog, req, cache, token, 0., &ProbeBook::for_job(token), &Default::default(), 0.)
+    plan_mastery_rush_with_progress(catalog, req, cache, token, &|_, _, _| {})
+}
+
+/// Same as [`plan_mastery_rush`], emitting `(done, total, phase)` progress updates.
+pub fn plan_mastery_rush_with_progress(
+    catalog: &GameCatalog,
+    req: &MasteryRushRequest,
+    cache: Option<&MicroBracketCache>,
+    token: &SimJobToken,
+    on_progress: &(dyn Fn(usize, usize, &str) + Sync),
+) -> Result<MasteryRushReport, SimError> {
+    plan_mastery_with_handoff_cost_and_progress(
+        catalog,
+        req,
+        cache,
+        token,
+        0.,
+        &ProbeBook::for_job(token),
+        &Default::default(),
+        0.,
+        on_progress,
+    )
 }
 
 /// A positive cost proposes a different set of task groups for the planner.
@@ -4348,6 +4414,31 @@ pub(crate) fn plan_mastery_with_handoff_cost(
     probes: &ProbeBook,
     initial_ranch: &crate::passive::RanchContinuation,
     initial_hours: f64,
+) -> Result<MasteryRushReport, SimError> {
+    plan_mastery_with_handoff_cost_and_progress(
+        catalog,
+        req,
+        cache,
+        token,
+        handoff_cost,
+        probes,
+        initial_ranch,
+        initial_hours,
+        &|_, _, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_mastery_with_handoff_cost_and_progress(
+    catalog: &GameCatalog,
+    req: &MasteryRushRequest,
+    cache: Option<&MicroBracketCache>,
+    token: &SimJobToken,
+    handoff_cost: f64,
+    probes: &ProbeBook,
+    initial_ranch: &crate::passive::RanchContinuation,
+    initial_hours: f64,
+    on_progress: &(dyn Fn(usize, usize, &str) + Sync),
 ) -> Result<MasteryRushReport, SimError> {
     if token.is_cancelled() {
         return Err(SimError::Cancelled);
@@ -4531,6 +4622,7 @@ pub(crate) fn plan_mastery_with_handoff_cost(
     }
     let mut ranching = initial_ranch.clone();
     grant_projected_ranks(catalog, &mut working_profile, skill_id, &all_ranks, earned_points);
+    on_progress(0, tasks.len(), "Computing activity rates…");
     let rates = probes.guild.rates(
         catalog,
         &working_profile,
@@ -4572,7 +4664,8 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                                     done_ids: &HashSet<String>,
                                     include_locked_rows: bool,
                                     ceiling: f64,
-                                    elapsed_hours: f64|
+                                    elapsed_hours: f64,
+                                    emit_chunk_progress: bool|
      -> (Vec<MasteryRushTaskRow>, Vec<f64>) {
         // Only simultaneous alternatives are independent. Commit changes and
         // rebuild the order cache between stages. Indexed chunks preserve task
@@ -4583,6 +4676,8 @@ pub(crate) fn plan_mastery_with_handoff_cost(
             }
             priced_profile = Some(eval_profile.clone());
         }
+        let scored_count = std::sync::atomic::AtomicUsize::new(0);
+        let total_tasks = tasks.len();
         let score_chunk = |chunk: &[&MasteryGuildTask]| {
             let mut out_rows: Vec<MasteryRushTaskRow> = Vec::new();
             let mut out_xp: Vec<f64> = Vec::new();
@@ -4850,6 +4945,10 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                     },
                     includes_upstream_crafting: supply_bill.hours > 0.0,
                     upstream_time_share: supply_bill.hours / estimated_hours.max(1e-12),
+                    active_hours: if active_hours.is_finite() { active_hours } else { 0.0 },
+                    prep_hours: supply_bill.hours,
+                    bank_inputs: supply_bill.bank_inputs.clone(),
+                    prep_steps: supply_bill.prep_steps.clone(),
                     supply_bill,
                     in_recommended_plan: false,
                     cumulative_hours: 0.0,
@@ -4859,6 +4958,13 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                     xp_gained_during_step: 0.0,
                     thieving_advisory: best_act.and_then(|a| a.thieving_advisory.clone()),
                 });
+            }
+            if emit_chunk_progress {
+                let done = scored_count
+                    .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(chunk.len())
+                    .min(total_tasks);
+                on_progress(done, total_tasks, "Scoring mastery tasks…");
             }
             (out_rows, out_xp, prices.pilots.blocked_inputs)
         };
@@ -5003,6 +5109,7 @@ pub(crate) fn plan_mastery_with_handoff_cost(
         req.include_locked,
         f64::INFINITY,
         initial_hours,
+        true,
     );
     let initially_ready_ids: HashSet<String> = rows
         .iter()
@@ -5103,6 +5210,10 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                                 supply_bill: Default::default(),
                                 includes_upstream_crafting: false,
                                 upstream_time_share: 0.0,
+                                active_hours: 0.0,
+                                prep_hours: 0.0,
+                                bank_inputs: Vec::new(),
+                                prep_steps: Vec::new(),
                                 in_recommended_plan: true,
                                 cumulative_hours: cum_h,
                                 cumulative_points: cum_pts,
@@ -5121,6 +5232,11 @@ pub(crate) fn plan_mastery_with_handoff_cost(
             }
 
             if stage > 0 {
+                on_progress(
+                    tasks.len(),
+                    tasks.len(),
+                    &format!("Optimizing route (pass {})…", stage + 1),
+                );
                 refresh_rates |= grant_projected_ranks(
                     catalog, &mut working_profile, skill_id, &all_ranks, earned_points + cum_pts,
                 );
@@ -5143,7 +5259,7 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                 loop {
                     let scored = score_tasks_at_state(
                         &working_profile, &ranching, &working_rates, &working_goal_prog,
-                        &completed_in_plan, true, limit, initial_hours + cum_h,
+                        &completed_in_plan, true, limit, initial_hours + cum_h, false,
                     );
                     if token.is_cancelled() {
                         return Err(SimError::Cancelled);
@@ -5212,6 +5328,7 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                     incremental_bill.actions =
                         (incremental_bill.actions - previous_bill.actions).max(0.);
                     incremental_bill.hours = (incremental_bill.hours - previous_bill.hours).max(0.);
+                    incremental_bill.subtract_breakdown(&previous_bill);
                     if let Some((animal, xp)) = &mut incremental_bill.journal
                         && let Some((prev, prev_xp)) = &previous_bill.journal
                         && prev == animal
@@ -5289,6 +5406,16 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                     let mut step_row = stage_rows[ridx].clone();
                     step_row.in_recommended_plan = true;
                     incremental_bill.active_hours = active_inc;
+                    step_row.active_hours = active_inc;
+                    step_row.prep_hours = incremental_bill.hours;
+                    step_row.includes_upstream_crafting = incremental_bill.hours > 0.0;
+                    step_row.upstream_time_share = if inc_h > 1e-12 {
+                        (incremental_bill.hours / inc_h).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    step_row.bank_inputs = incremental_bill.bank_inputs.clone();
+                    step_row.prep_steps = incremental_bill.prep_steps.clone();
                     step_row.supply_bill = incremental_bill;
                     step_row.incremental_hours = inc_h;
                     step_row.cumulative_hours = cum_h;
@@ -5450,6 +5577,10 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                             hours_per_point: -1.0,
                             includes_upstream_crafting: supply_bill.hours > 0.0,
                             upstream_time_share: supply_bill.hours / bridge_h,
+                            active_hours: supply_bill.active_hours,
+                            prep_hours: supply_bill.hours,
+                            bank_inputs: supply_bill.bank_inputs.clone(),
+                            prep_steps: supply_bill.prep_steps.clone(),
                             supply_bill,
                             in_recommended_plan: true,
                             cumulative_hours: cum_h,

@@ -2875,14 +2875,7 @@ fn build_snapshot_and_summary_with_cfg(
     Some((snap, sum))
 }
 
-pub(crate) fn scaled_effective_min_hit(min_hit: i64, max_hit: i64, effective_max_hit: i64) -> f64 {
-    if effective_max_hit <= 0 || max_hit <= 0 {
-        0.0
-    } else {
-        ((min_hit.max(0) as f64) * (effective_max_hit as f64) / (max_hit as f64))
-            .min(effective_max_hit as f64)
-    }
-}
+pub(crate) use crate::combat::scaled_effective_min_hit;
 
 /// Instant (~40 µs) analytical evaluation of a Combat loadout against an Enemy or Dungeon using
 /// the exact 1:1 `CombatEncounterSummary` stats, expected kill/clear time, food/ammo/rune burn,
@@ -2898,27 +2891,15 @@ fn analytical_combat_loadout_metrics(
 ) -> LoadoutMetrics {
     // Verify player can actually attack (e.g. Ranged weapon with compatible ammo, including thrown weapons)
     let resolved_ammo = crate::combat::resolved_loadout_ammo_id(catalog, loadout);
-    if let Some(wid) = loadout.equipment.get("MelvorBase:Weapon")
-        && let Some(it) = catalog.items.get(wid)
-        && let Some(wp) = &it.capabilities.weapon
-        && let Some(req_ammo) = wp.required_ammo_type.as_deref()
-    {
-        let ammo_ok = resolved_ammo
-            .as_deref()
-            .and_then(|aid| catalog.items.get(aid))
-            .and_then(|ait| ait.capabilities.equipment.as_ref())
-            .and_then(|aeq| aeq.ammo_type.as_deref())
-            == Some(req_ammo);
-        if !ammo_ok {
-            return LoadoutMetrics {
-                xp_per_hr: 0.0,
-                net_gp_per_hr: 0.0,
-                actions_per_hr: 0.0,
-                death_probability: 1.0,
-                lethal_oneshot_warning: analytical_lethal,
-                safety_margin_hp: worst_safety_margin,
-            };
-        }
+    if !crate::combat::loadout_has_compatible_ammo(catalog, loadout) {
+        return LoadoutMetrics {
+            xp_per_hr: 0.0,
+            net_gp_per_hr: 0.0,
+            actions_per_hr: 0.0,
+            death_probability: 1.0,
+            lethal_oneshot_warning: analytical_lethal,
+            safety_margin_hp: worst_safety_margin,
+        };
     }
 
     let food_unit_gp = loadout
@@ -2942,33 +2923,14 @@ fn analytical_combat_loadout_metrics(
         let (snap, sum) =
             build_snapshot_and_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)?;
         let shared = &snap.shared;
-        if sum.player_effective_max_hit <= 0 || sum.player_hit_chance <= 0.0 {
-            return None;
-        }
-        let eff_min = scaled_effective_min_hit(
-            sum.player_snapshot.min_hit,
-            sum.player_snapshot.max_hit,
-            sum.player_effective_max_hit,
-        );
-        let avg_hit = 0.5 * (eff_min + sum.player_effective_max_hit as f64);
-        let crit_mult = 1.0
-            + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
-                * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
-        let p_int_s = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-        let p_dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
-        if p_dps <= 1e-6 {
+        let est = crate::combat::analytical_encounter_estimate(&sum);
+        if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
             return None;
         }
         let enemy_hp = sum.enemy_snapshot.max_hitpoints.max(1) as f64;
-        let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
-            0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
-        } else {
-            0.0
-        };
-        let enemy_ehp = (enemy_hp + ward_ehp).max(1.0);
-        let fight_s = enemy_ehp / p_dps;
-        let spawn_s = (sum.spawn_interval_ms / 1000.0).max(0.0);
-        let total_s = fight_s + spawn_s;
+        let p_int_s = est.attack_interval_s;
+        let fight_s = est.fight_seconds;
+        let total_s = est.kill_seconds;
 
         // Incoming damage taken -> food burn and analytical death probability (accounts for
         // Armour/Evasion hit chance, Protection/DR lethal hit range, and no-food drain).

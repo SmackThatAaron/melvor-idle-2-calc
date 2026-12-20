@@ -19,7 +19,13 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub fn from_trial(res: &SkillTrialOutcome, hunting: bool, hours: f64) -> Self {
+    pub fn from_trial(
+        res: &SkillTrialOutcome,
+        loadout: Option<&SkillLoadout>,
+        include_all_consumables: bool,
+        hazardous: bool,
+        hours: f64,
+    ) -> Self {
         let rates = |m: &BTreeMap<String, u64>| {
             m.iter()
                 .map(|(k, &v)| (k.clone(), v as f64 / hours))
@@ -27,9 +33,26 @@ impl Inputs {
         };
         let mut per_hour: BTreeMap<_, _> = rates(&res.ingredients_consumed);
         per_hour.extend(rates(&res.currency_spent));
-        if hunting {
+        let self_sustain_ids: BTreeSet<&str> = if !include_all_consumables
+            && let Some(lo) = loadout
+        {
+            lo.bait
+                .iter()
+                .chain(&lo.potion)
+                .chain(&lo.trap)
+                .chain(lo.food.iter().filter(|_| !hazardous))
+                .chain(lo.extra_consumables.values())
+                .filter(|s| s.enabled && s.depletion_mode == DepletionMode::SelfSustain)
+                .map(|s| s.item_id.as_str())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if include_all_consumables || !self_sustain_ids.is_empty() {
             for (id, &n) in &res.consumables_consumed {
-                *per_hour.entry(id.clone()).or_default() += n as f64 / hours;
+                if include_all_consumables || self_sustain_ids.contains(id.as_str()) {
+                    *per_hour.entry(id.clone()).or_default() += n as f64 / hours;
+                }
             }
         }
         let mut minimum = Stock::new();
@@ -54,12 +77,14 @@ impl Inputs {
             minimum.insert(id.clone(), set);
             reserve.insert(id.clone(), peak.saturating_sub(spent) as f64);
         }
-        if hunting {
+        if include_all_consumables || !self_sustain_ids.is_empty() {
             for (id, &peak) in &res.preserved_consumable_peaks {
-                let spent = res.consumables_consumed.get(id).copied().unwrap_or(0);
-                per_hour.entry(id.clone()).or_default();
-                minimum.insert(id.clone(), 1);
-                reserve.insert(id.clone(), peak.saturating_sub(spent) as f64);
+                if include_all_consumables || self_sustain_ids.contains(id.as_str()) {
+                    let spent = res.consumables_consumed.get(id).copied().unwrap_or(0);
+                    per_hour.entry(id.clone()).or_default();
+                    minimum.insert(id.clone(), 1);
+                    reserve.insert(id.clone(), peak.saturating_sub(spent) as f64);
+                }
             }
         }
         Self {
@@ -173,9 +198,282 @@ pub(crate) struct Bill {
     pub returned: Stock,
     pub purchases: Stock,
     pub detail: Vec<String>,
+    pub bank_inputs: Vec<MasteryBankInput>,
+    pub prep_steps: Vec<MasteryPrepStep>,
     pub journal: Option<(String, f64)>,
 }
+
+fn entity_name(catalog: &GameCatalog, id: &str) -> String {
+    catalog
+        .currencies
+        .get(id)
+        .map(|c| c.display_name.clone())
+        .unwrap_or_else(|| item_name(catalog, id))
+}
+
+fn entity_icon(catalog: &GameCatalog, id: &str) -> String {
+    catalog
+        .currencies
+        .get(id)
+        .map(|c| c.icon.clone())
+        .or_else(|| catalog.items.get(id).map(|i| i.icon.clone()))
+        .unwrap_or_default()
+}
+
+fn prep_step_kind(source: &mi2_data::acquisition::SourceKind) -> &'static str {
+    use mi2_data::acquisition::SourceKind;
+    match source {
+        SourceKind::UseBankStock
+        | SourceKind::QuestReward { .. }
+        | SourceKind::MasteryGuildReward { .. } => "bank",
+        SourceKind::ShopPurchase { .. } => "shop",
+        SourceKind::Passive { .. } => "passive",
+        SourceKind::CombatDrop { .. }
+        | SourceKind::DungeonReward { .. }
+        | SourceKind::CombatAreaReward { .. }
+        | SourceKind::SlayerMaster { .. } => "combat",
+        SourceKind::Recipe { skill_id, .. } | SourceKind::Gathering { skill_id, .. }
+            if skill_id == "MelvorBase:Cooking" =>
+        {
+            "cook"
+        }
+        SourceKind::Recipe { .. } | SourceKind::RewardMode { .. } => "craft",
+        SourceKind::Gathering { .. }
+        | SourceKind::Openable { .. }
+        | SourceKind::BuryItem { .. }
+        | SourceKind::SellItem { .. }
+        | SourceKind::AgilityReward { .. } => "gather",
+    }
+}
+
+fn prep_step_key(step: &MasteryPrepStep) -> (&str, &str, &str, u8, Option<&str>) {
+    (
+        step.item_id.as_str(),
+        step.source_label.as_str(),
+        step.kind.as_str(),
+        step.depth,
+        step.parent_item_id.as_deref(),
+    )
+}
+
+fn merge_prep_steps(dest: &mut Vec<MasteryPrepStep>, incoming: Vec<MasteryPrepStep>) {
+    for step in incoming {
+        if let Some(existing) = dest.iter_mut().find(|cur| prep_step_key(cur) == prep_step_key(&step))
+        {
+            existing.qty_needed = existing.qty_needed.saturating_add(step.qty_needed);
+            existing.qty_from_bank = existing.qty_from_bank.saturating_add(step.qty_from_bank);
+            existing.qty_to_produce = existing.qty_to_produce.saturating_add(step.qty_to_produce);
+            existing.hours += step.hours;
+            existing.gp_cost += step.gp_cost;
+            existing.is_passive |= step.is_passive;
+        } else {
+            dest.push(step);
+        }
+    }
+}
+
+fn collect_prep_steps(
+    catalog: &GameCatalog,
+    plan: &crate::chain::ResolvedDagPlan,
+    sample: &crate::chain::ChainTrialSample,
+    scale_factor: f64,
+) -> Vec<MasteryPrepStep> {
+    use mi2_data::acquisition::SourceKind;
+    struct Ctx<'a> {
+        catalog: &'a GameCatalog,
+        plan: &'a crate::chain::ResolvedDagPlan,
+        sample: &'a crate::chain::ChainTrialSample,
+        scale_factor: f64,
+    }
+    fn visit(
+        ctx: &Ctx<'_>,
+        node_idx: usize,
+        depth: u8,
+        parent: Option<(&str, &str)>,
+        visited: &mut [bool],
+        out: &mut Vec<MasteryPrepStep>,
+    ) {
+        let Ctx {
+            catalog,
+            plan,
+            sample,
+            scale_factor,
+        } = *ctx;
+        if node_idx >= plan.nodes.len() || node_idx >= sample.node_samples.len() || visited[node_idx]
+        {
+            return;
+        }
+        visited[node_idx] = true;
+        let node = &plan.nodes[node_idx];
+        let result = &sample.node_samples[node_idx];
+        let qty_needed = (result.qty_demanded * scale_factor).round().max(0.0) as u64;
+        let qty_from_bank = (result.qty_from_bank * scale_factor).round().max(0.0) as u64;
+        let qty_to_produce = ((result.qty_produced - result.qty_from_bank - result.qty_from_side_drops)
+            .max(0.0)
+            * scale_factor)
+            .round()
+            .max(0.0) as u64;
+        let hours = result.active_hours.max(result.passive_wall_hours) * scale_factor;
+        let gp_cost = result.direct_gp_cost * scale_factor;
+        let is_bank = matches!(node.source_kind, SourceKind::UseBankStock);
+        let should_emit = if depth == 0 {
+            qty_to_produce > 0 || qty_from_bank > 0 || hours > 0.0 || gp_cost > 0.0
+        } else if is_bank {
+            qty_from_bank > 0
+        } else {
+            qty_to_produce > 0 || hours > 0.0 || gp_cost > 0.0
+        };
+        let label = entity_name(catalog, &node.item_id);
+        if should_emit {
+            let skill_name = node.skill_id.as_deref().map(|sid| {
+                catalog
+                    .skills
+                    .get(sid)
+                    .map_or_else(|| short_id(sid).to_string(), |s| s.display_name.clone())
+            });
+            let target = if node.is_currency {
+                Some(ChainTarget::Currency {
+                    currency_id: node.item_id.clone(),
+                })
+            } else if catalog.items.contains_key(&node.item_id) {
+                Some(ChainTarget::Item {
+                    item_id: node.item_id.clone(),
+                })
+            } else {
+                None
+            };
+            let source_label = if is_bank {
+                format!("{label} (from bank)")
+            } else if node.source_label.trim().is_empty() {
+                label.clone()
+            } else {
+                node.source_label.clone()
+            };
+            out.push(MasteryPrepStep {
+                item_id: node.item_id.clone(),
+                item_name: label.clone(),
+                icon: entity_icon(catalog, &node.item_id),
+                source_label,
+                skill_id: node.skill_id.clone(),
+                skill_name,
+                kind: prep_step_kind(&node.source_kind).to_string(),
+                qty_needed,
+                qty_from_bank,
+                qty_to_produce,
+                hours,
+                is_passive: result.passive_wall_hours > result.active_hours
+                    || matches!(node.source_kind, SourceKind::Passive { .. }),
+                gp_cost,
+                depth,
+                parent_item_id: parent.map(|(id, _)| id.to_owned()),
+                parent_item_name: parent.map(|(_, name)| name.to_owned()),
+                target,
+            });
+        }
+        let next_depth = depth.saturating_add(1);
+        for &child_idx in &node.children {
+            visit(
+                ctx,
+                child_idx,
+                next_depth,
+                Some((&node.item_id, &label)),
+                visited,
+                out,
+            );
+        }
+    }
+    let mut visited = vec![false; plan.nodes.len()];
+    let mut out = Vec::new();
+    let ctx = Ctx {
+        catalog,
+        plan,
+        sample,
+        scale_factor,
+    };
+    visit(&ctx, plan.root_idx, 0, None, &mut visited, &mut out);
+    out
+}
+
 impl Bill {
+    pub fn subtract_breakdown(&mut self, previous: &Self) {
+        for prev in &previous.bank_inputs {
+            if let Some(cur) = self
+                .bank_inputs
+                .iter_mut()
+                .find(|entry| entry.item_id == prev.item_id)
+            {
+                cur.qty_needed = cur.qty_needed.saturating_sub(prev.qty_needed);
+                cur.qty_from_bank = cur.qty_from_bank.saturating_sub(prev.qty_from_bank);
+            }
+        }
+        self.bank_inputs.retain(|entry| entry.qty_from_bank > 0);
+        struct Rem {
+            needed: u64,
+            from_bank: u64,
+            to_produce: u64,
+            hours: f64,
+            gp: f64,
+        }
+        impl Rem {
+            fn has_any(&self) -> bool {
+                self.needed > 0
+                    || self.from_bank > 0
+                    || self.to_produce > 0
+                    || self.hours > 1e-12
+                    || self.gp > 1e-12
+            }
+            fn deduct_from(&mut self, cur: &mut MasteryPrepStep) {
+                let dn = cur.qty_needed.min(self.needed);
+                cur.qty_needed -= dn;
+                self.needed -= dn;
+                let db = cur.qty_from_bank.min(self.from_bank);
+                cur.qty_from_bank -= db;
+                self.from_bank -= db;
+                let dp = cur.qty_to_produce.min(self.to_produce);
+                cur.qty_to_produce -= dp;
+                self.to_produce -= dp;
+                let dh = cur.hours.min(self.hours).max(0.0);
+                cur.hours = (cur.hours - dh).max(0.0);
+                self.hours = (self.hours - dh).max(0.0);
+                let dg = cur.gp_cost.min(self.gp).max(0.0);
+                cur.gp_cost = (cur.gp_cost - dg).max(0.0);
+                self.gp = (self.gp - dg).max(0.0);
+            }
+        }
+        for prev in &previous.prep_steps {
+            let mut rem = Rem {
+                needed: prev.qty_needed,
+                from_bank: prev.qty_from_bank,
+                to_produce: prev.qty_to_produce,
+                hours: prev.hours,
+                gp: prev.gp_cost,
+            };
+            for pass in 0..3 {
+                if !rem.has_any() {
+                    break;
+                }
+                for cur in &mut self.prep_steps {
+                    if !rem.has_any() {
+                        break;
+                    }
+                    let matches = match pass {
+                        0 => prep_step_key(cur) == prep_step_key(prev),
+                        1 => {
+                            cur.item_id == prev.item_id
+                                && cur.depth == prev.depth
+                                && cur.parent_item_id == prev.parent_item_id
+                        }
+                        _ => cur.item_id == prev.item_id,
+                    };
+                    if matches {
+                        rem.deduct_from(cur);
+                    }
+                }
+            }
+        }
+        self.prep_steps
+            .retain(|entry| entry.qty_to_produce > 0 || entry.qty_from_bank > 0 || entry.hours > 1e-9);
+    }
     /// Captures finite equipment costs on the activities used to make
     /// supplies. A self-sustained input already has its own funded node.
     fn charge_active_consumables(
@@ -764,6 +1062,7 @@ impl<'a> Estimator<'a> {
             if nested {
                 guaranteed_change(self.catalog, plan, &sample, &mut bill.returned);
             }
+            bill.prep_steps = collect_prep_steps(self.catalog, plan, &sample, 1.0);
             Some(bill)
         };
         let mut bill = if reusable {
@@ -775,7 +1074,15 @@ impl<'a> Estimator<'a> {
         } else {
             run()?
         };
-        bill.hours *= total as f64 / sampled as f64;
+        let scale_factor = total as f64 / sampled as f64;
+        bill.hours *= scale_factor;
+        for step in &mut bill.prep_steps {
+            step.qty_needed = (step.qty_needed as f64 * scale_factor).round().max(0.0) as u64;
+            step.qty_from_bank = (step.qty_from_bank as f64 * scale_factor).round().max(0.0) as u64;
+            step.qty_to_produce = (step.qty_to_produce as f64 * scale_factor).round().max(0.0) as u64;
+            step.hours *= scale_factor;
+            step.gp_cost *= scale_factor;
+        }
         for n in bill.stock.values_mut().chain(bill.purchases.values_mut()) {
             *n = u64::try_from((*n as u128 * total).div_ceil(sampled)).ok()?;
         }
@@ -810,6 +1117,13 @@ impl<'a> Estimator<'a> {
             let have = self.available(id).saturating_sub(held).min(qty);
             if have > 0 {
                 bill.stock.insert(balance.to_owned(), held + have);
+                bill.bank_inputs.push(MasteryBankInput {
+                    item_id: id.clone(),
+                    item_name: entity_name(self.catalog, id),
+                    icon: entity_icon(self.catalog, id),
+                    qty_needed: qty,
+                    qty_from_bank: have,
+                });
             }
             let need = qty - have;
             if need > 0 {
@@ -866,6 +1180,7 @@ impl<'a> Estimator<'a> {
             // Separate supplies must be ready before execution. Independent
             // passive prerequisites within one chain already overlap there.
             bill.hours += extra.hours;
+            merge_prep_steps(&mut bill.prep_steps, extra.prep_steps);
         }
         for (id, n) in deliveries {
             if n > 0 {
@@ -1415,6 +1730,8 @@ pub(super) mod batch_tests {
                 currency_spent: Stock::from([("coins".into(), 15)]),
                 ..Default::default()
             },
+            None,
+            false,
             false,
             1.,
         );

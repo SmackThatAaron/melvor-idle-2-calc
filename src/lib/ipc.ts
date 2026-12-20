@@ -16,6 +16,7 @@ import type {
   CombatLabRequest,
   DiscoveredSave,
   JobStartedDto,
+  MasteryProgressPayload,
   MasteryRushReport,
   MasteryRushRequest,
   PlayerProfile,
@@ -283,6 +284,12 @@ export function onPrewarmProgress(
   handler: (payload: PrewarmProgressPayload) => void,
 ): Promise<UnlistenFn> {
   return safeListen<PrewarmProgressPayload>("prewarm:progress", handler);
+}
+
+export function onMasteryProgress(
+  handler: (payload: MasteryProgressPayload) => void,
+): Promise<UnlistenFn> {
+  return safeListen<MasteryProgressPayload>("mastery:progress", handler);
 }
 
 export function setWebviewZoom(scale: number): Promise<number> {

@@ -1566,20 +1566,12 @@ impl<'a> SimRuntime<'a> {
         {
             ctx.active_rare_bonus_events = vec![active.event_id.clone()];
         }
-        let combat_stats = aggregate_stats(
+        let max_hp = crate::stats::compute_player_max_hp(
             self.catalog,
             &self.working_profile,
             &self.working_loadout,
             &ctx,
         );
-        let hp_level = self
-            .working_profile
-            .skill_level("MelvorBase:Hitpoints")
-            .max(1);
-        let base_hp = f64::from(hp_level) * 10.0;
-        let pct = combat_stats.component_value("MelvorBase:Character", "PercentMaxHitpoints");
-        let flat = combat_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints");
-        let max_hp = (base_hp * (1.0 + pct) + flat).floor().max(1.0);
         self.cached_max_hp = Some(max_hp);
         max_hp
     }

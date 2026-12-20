@@ -79,19 +79,35 @@ const RANKING_PREWARM_SPECS: RankingPrewarmSpec[] = [
     skill_id: null,
     objective: "TrueNetGpPerHr",
     use_bank_stock: true,
-    weight: 0.34,
+    weight: 0.27,
   },
   {
     label: "Money Guide (No Bank)",
     skill_id: null,
     objective: "TrueNetGpPerHr",
     use_bank_stock: false,
-    weight: 0.34,
+    weight: 0.27,
   },
 ];
 
 const ROI_STEP_WEIGHT = 0.04;
-const MASTERY_STEP_WEIGHT = 0.06;
+const MASTERY_STEP_WEIGHT = 0.20;
+
+function resolveMasterySkillIdForPrewarm(
+  catalog: CatalogIndexDto,
+  skillId: string | null | undefined,
+): string | null {
+  if (!skillId) return null;
+  const ranks = catalog.mastery_guild_ranks ?? [];
+  if (ranks.length > 0) {
+    if (ranks.some((r) => r.skill_id === skillId)) return skillId;
+    const summary = catalog.skills?.find((s) => s.id === skillId);
+    if (summary?.is_combat && ranks.some((r) => r.skill_id === "MelvorBase:Combat")) {
+      return "MelvorBase:Combat";
+    }
+  }
+  return skillId;
+}
 
 /** Resolves the exact list of skills that have Mastery Guild ranks in the synced catalog. */
 function collectMasteryPrewarmSkills(
@@ -227,7 +243,7 @@ export async function prewarmProfileCache(opts: {
   )!;
 
   const rawMasterySkills = collectMasteryPrewarmSkills(catalog);
-  const prioritizedSkillId = priority?.activeSkillId ?? null;
+  const prioritizedSkillId = resolveMasterySkillIdForPrewarm(catalog, priority?.activeSkillId);
   const orderedMasterySkills = prioritizedSkillId
     ? [
         ...rawMasterySkills.filter((s) => s.id === prioritizedSkillId),
@@ -402,6 +418,98 @@ export async function prewarmProfileCache(opts: {
   };
 
   let questStepDone = false;
+  let masteryStepDone = false;
+
+  const runRankingSpec = async (item: (typeof builtRankingSpecs)[number]): Promise<boolean> => {
+    if (isAborted()) {
+      onStatus(null);
+      return false;
+    }
+
+    const existing = !forceRefresh ? getCachedRankings(item.cacheKey) : null;
+    if (existing) {
+      skippedCached += 1;
+      completedSteps += 1;
+      if (item.spec.skill_id === null && item.spec.use_bank_stock) {
+        topBankTarget = pickTopRow(existing.value)?.target ?? null;
+      } else if (item.spec.skill_id === null && !item.spec.use_bank_stock) {
+        topNoBankTarget = pickTopRow(existing.value)?.target ?? null;
+      }
+      return true;
+    }
+
+    activeLabel = item.spec.label;
+    activeStepWeight = item.spec.weight;
+    emitProgress(0, 0, "Starting…");
+    const releaseBackground = beginBackgroundSim(item.cacheKey);
+
+    try {
+      const rows = await prewarmSkillRankings(item.req);
+      if (!canPublish()) {
+        onStatus(null);
+        return false;
+      }
+      if (!Array.isArray(rows)) {
+        return true;
+      }
+      setCachedRankings(item.cacheKey, profile.id, rows);
+      populated += 1;
+      completedSteps += 1;
+      completedWeight += item.spec.weight;
+      if (item.spec.skill_id === null && item.spec.use_bank_stock) {
+        topBankTarget = pickTopRow(rows)?.target ?? null;
+      } else if (item.spec.skill_id === null && !item.spec.use_bank_stock) {
+        topNoBankTarget = pickTopRow(rows)?.target ?? null;
+      }
+      return true;
+    } catch {
+      if (isAborted() || !canPublish()) {
+        onStatus(null);
+        return false;
+      }
+      completedSteps += 1;
+      completedWeight += item.spec.weight;
+      return true;
+    } finally {
+      releaseBackground();
+    }
+  };
+
+  const runMasteryStep = async () => {
+    if (masteryStepDone || isAborted() || !hasMasteryStep) return;
+    masteryStepDone = true;
+    if (masteryUncachedCount === 0) {
+      skippedCached += builtMasterySpecs.length;
+      completedSteps += 1;
+      return;
+    }
+    activeLabel = "Mastery Rush (All Skills)";
+    activeStepWeight = MASTERY_STEP_WEIGHT;
+    for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
+      if (isAborted()) break;
+      const m = builtMasterySpecs[idx];
+      if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
+        skippedCached += 1;
+        continue;
+      }
+      emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
+      const releaseBackground = beginBackgroundSim(m.cacheKey);
+      try {
+        const report = await prewarmMasteryRush(m.req);
+        if (!canPublish()) break;
+        if (report && typeof report.skill_id === "string") {
+          setCachedMasteryRush(m.cacheKey, profile.id, report);
+          populated += 1;
+        }
+      } catch {
+        // Keep prewarming remaining skills even if one skill fails
+      } finally {
+        releaseBackground();
+      }
+    }
+    completedSteps += 1;
+    completedWeight += MASTERY_STEP_WEIGHT;
+  };
 
   try {
     for (const [key, req] of routes) {
@@ -432,57 +540,23 @@ export async function prewarmProfileCache(opts: {
       questStepDone = true;
     }
 
-    for (const item of builtRankingSpecs) {
-      if (isAborted()) {
-        onStatus(null);
-        return { populated, skippedCached };
+    if (priority?.activeTab === "rankings") {
+      for (const item of builtRankingSpecs) {
+        if (!(await runRankingSpec(item))) return { populated, skippedCached };
       }
-
-      const existing = !forceRefresh ? getCachedRankings(item.cacheKey) : null;
-      if (existing) {
-        skippedCached += 1;
-        completedSteps += 1;
-        if (item.spec.skill_id === null && item.spec.use_bank_stock) {
-          topBankTarget = pickTopRow(existing.value)?.target ?? null;
-        } else if (item.spec.skill_id === null && !item.spec.use_bank_stock) {
-          topNoBankTarget = pickTopRow(existing.value)?.target ?? null;
-        }
-        continue;
+    } else {
+      // On calculator/default views: warm fast Combat rankings first, then ALL Mastery Rush
+      // plans (active skill #1!) before the longer Money Guide scans.
+      for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id === "MelvorBase:Combat")) {
+        if (!(await runRankingSpec(item))) return { populated, skippedCached };
       }
-
-      activeLabel = item.spec.label;
-      activeStepWeight = item.spec.weight;
-      emitProgress(0, 0, "Starting…");
-      const releaseBackground = beginBackgroundSim(item.cacheKey);
-
-      try {
-        const rows = await prewarmSkillRankings(item.req);
-        if (!canPublish()) {
-          onStatus(null);
-          return { populated, skippedCached };
-        }
-        if (!Array.isArray(rows)) {
-          onStatus(null);
-          return { populated, skippedCached };
-        }
-        setCachedRankings(item.cacheKey, profile.id, rows);
-        populated += 1;
-        completedSteps += 1;
-        completedWeight += item.spec.weight;
-        if (item.spec.skill_id === null && item.spec.use_bank_stock) {
-          topBankTarget = pickTopRow(rows)?.target ?? null;
-        } else if (item.spec.skill_id === null && !item.spec.use_bank_stock) {
-          topNoBankTarget = pickTopRow(rows)?.target ?? null;
-        }
-      } catch {
-        onStatus(null);
-        return { populated, skippedCached };
-      } finally {
-        releaseBackground();
+      await runMasteryStep();
+      for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id !== "MelvorBase:Combat")) {
+        if (!(await runRankingSpec(item))) return { populated, skippedCached };
       }
     }
 
-    // Step 5: Prewarm Upgrades ROI for the top Use-Bank and No-Bank methods
+    // Prewarm Upgrades ROI for the top Use-Bank and No-Bank methods
     if (!isAborted()) {
       const roiTargets: Array<{ target: ChainTarget; useBank: boolean }> = [];
       if (topBankTarget) {
@@ -525,55 +599,24 @@ export async function prewarmProfileCache(opts: {
               populated += 1;
             }
           } catch {
-            break;
-          } finally {
-            releaseBackground();
-          }
-        }
-        completedSteps += 1;
-        completedWeight += ROI_STEP_WEIGHT;
-      } else {
-        completedSteps += 1;
-        completedWeight += ROI_STEP_WEIGHT;
-      }
-    }
-
-    // Step 6: Prewarm Next Mastery Unlock Rush plans across every skill
-    if (!isAborted() && hasMasteryStep) {
-      if (masteryUncachedCount === 0) {
-        skippedCached += builtMasterySpecs.length;
-        completedSteps += 1;
-      } else {
-        activeLabel = "Mastery Rush (All Skills)";
-        activeStepWeight = MASTERY_STEP_WEIGHT;
-        for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
-          if (isAborted()) break;
-          const m = builtMasterySpecs[idx];
-          if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
-            skippedCached += 1;
+            if (isAborted() || !canPublish()) break;
             continue;
-          }
-          emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
-          const releaseBackground = beginBackgroundSim(m.cacheKey);
-          try {
-            const report = await prewarmMasteryRush(m.req);
-            if (!canPublish()) break;
-            if (report && typeof report.skill_id === "string") {
-              setCachedMasteryRush(m.cacheKey, profile.id, report);
-              populated += 1;
-            }
-          } catch {
-            // Keep prewarming remaining skills even if one skill fails
           } finally {
             releaseBackground();
           }
         }
         completedSteps += 1;
-        completedWeight += MASTERY_STEP_WEIGHT;
+        completedWeight += ROI_STEP_WEIGHT;
+      } else {
+        completedSteps += 1;
+        completedWeight += ROI_STEP_WEIGHT;
       }
     }
 
-    // Step 7: Prewarm Quest Progression Planner (fast ~30ms pass)
+    // Prewarm Next Mastery Unlock Rush plans if rankings tab deferred it
+    await runMasteryStep();
+
+    // Prewarm Quest Progression Planner (fast ~30ms pass)
     if (!questStepDone) {
       await runQuestStep();
     }

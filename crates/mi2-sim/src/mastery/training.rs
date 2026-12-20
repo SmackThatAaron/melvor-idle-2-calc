@@ -864,7 +864,7 @@ fn hunting(
             })
             .unwrap();
         let mut measured = ActivityRate {
-            inputs: supplies::Inputs::from_trial(&out, true, out.elapsed_hours),
+            inputs: supplies::Inputs::from_trial(&out, None, true, false, out.elapsed_hours),
             xp_per_hr: out
                 .xp_gained
                 .get(target.skill_id())

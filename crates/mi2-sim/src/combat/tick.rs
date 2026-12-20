@@ -869,13 +869,13 @@ pub fn compute_live_stats(
     let hp_level_id = style_def
         .map(|s| s.max_hitpoints_level.as_str())
         .unwrap_or("MelvorBase:Hitpoints");
-    let base_max_hp = mod_levels.get(hp_level_id).copied().unwrap_or(10) * 10;
-    let max_hp = (((base_max_hp as f64)
-        * (1.0 + s_mods.percent_max_hitpoints + d_mods.percent_max_hitpoints)
-        + s_mods.flat_max_hitpoints
-        + d_mods.flat_max_hitpoints)
-        .floor() as i64)
-        .max(1);
+    let hp_level = mod_levels.get(hp_level_id).copied().unwrap_or(10);
+    let base_max_hp = hp_level * 10;
+    let max_hp = crate::stats::compute_max_hitpoints_from_values(
+        u32::try_from(hp_level.max(0)).unwrap_or(u32::MAX),
+        s_mods.flat_max_hitpoints + d_mods.flat_max_hitpoints,
+        s_mods.percent_max_hitpoints + d_mods.percent_max_hitpoints,
+    );
 
     // Ward & Armour
     let ward_stat_id = style_def

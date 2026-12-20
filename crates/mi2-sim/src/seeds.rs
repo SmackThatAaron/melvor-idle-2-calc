@@ -1124,31 +1124,11 @@ pub fn plan_seed_finder(
                         Some(area_id.as_str()),
                         false,
                     )?;
-                    let eff_max = sum.player_effective_max_hit.max(0) as f64;
-                    let eff_min = if sum.player_snapshot.max_hit > 0 && eff_max > 0.0 {
-                        ((sum.player_snapshot.min_hit as f64) * eff_max
-                            / (sum.player_snapshot.max_hit as f64))
-                            .clamp(1.0, eff_max)
-                    } else {
-                        0.0
-                    };
-                    let avg_hit = 0.5 * (eff_min + eff_max);
-                    let crit_mult = 1.0
-                        + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
-                            * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
-                    let p_int_s = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-                    let p_dps =
-                        (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
-                    if p_dps <= 1e-6 {
+                    let est = crate::combat::analytical_encounter_estimate(&sum);
+                    if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
                         return None;
                     }
-                    let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
-                        0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
-                    } else {
-                        0.0
-                    };
-                    let ehp = (sum.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
-                    let kill_s = (ehp / p_dps) + (sum.spawn_interval_ms / 1000.0).max(0.0);
+                    let kill_s = est.kill_seconds;
                     let kph = 3600.0 / kill_s.max(0.2);
                     let items_per_hr = compute_analytical_combat_drops(
                         catalog,
@@ -1236,31 +1216,11 @@ pub fn plan_seed_finder(
                             ) else {
                                 continue;
                             };
-                            let eff_max = sum.player_effective_max_hit.max(0) as f64;
-                            let eff_min = if sum.player_snapshot.max_hit > 0 && eff_max > 0.0 {
-                                ((sum.player_snapshot.min_hit as f64) * eff_max
-                                    / (sum.player_snapshot.max_hit as f64))
-                                    .clamp(1.0, eff_max)
-                            } else {
-                                0.0
-                            };
-                            let avg_hit = 0.5 * (eff_min + eff_max);
-                            let crit_mult = 1.0
-                                + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
-                                    * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
-                            let p_int_s = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-                            let p_dps =
-                                (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
-                            if p_dps <= 1e-6 {
+                            let est = crate::combat::analytical_encounter_estimate(&sum);
+                            if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
                                 return None;
                             }
-                            let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
-                                0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
-                            } else {
-                                0.0
-                            };
-                            let ehp = (sum.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
-                            let kill_s = (ehp / p_dps) + (sum.spawn_interval_ms / 1000.0).max(0.0);
+                            let kill_s = est.kill_seconds;
                             let w = if uniform { 1.0 } else { we.weight.max(0.0) } / denom;
                             wave_avg_kill_s += kill_s * w;
                             any_valid = true;

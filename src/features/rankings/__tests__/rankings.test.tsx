@@ -1826,4 +1826,180 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     expect(masteryCalls).toBe(0);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("renders live solving progress card and visible prep breakdown with deduplicated bundle totals", async () => {
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("hero-mastery-prep", "Mastery Prep", catalog);
+    const skillId = "MelvorBase:Cooking";
+    const prepReport: MasteryRushReport = {
+      ...makeMasteryReport(skillId, "Skilled Chef"),
+      skill_name: "Cooking",
+      total_rush_hours: 0.25,
+      recommended_steps: [
+        {
+          task_id: "cook_200_bp",
+          category_id: "Novice",
+          category_name: "Novice",
+          points: 1,
+          title: "Cook 200 Banana Pancake",
+          detail: "Banana Pancake (3000/hr)",
+          current_progress: 0,
+          target_progress: 200,
+          remaining_progress: 200,
+          status: "Ready",
+          best_activity_name: "Banana Pancake",
+          best_activity_target: { SkillAction: { Cooking: { recipe_id: "bp" } } },
+          progress_per_hour: 3000,
+          estimated_hours: 0.1,
+          incremental_hours: 0.1,
+          active_hours: 0.05,
+          prep_hours: 0.05,
+          points_per_hour: 10,
+          hours_per_point: 0.1,
+          includes_upstream_crafting: true,
+          upstream_time_share: 0.5,
+          in_recommended_plan: true,
+          cumulative_hours: 0.1,
+          cumulative_points: 1,
+          bank_inputs: [
+            {
+              item_id: "banana",
+              item_name: "Banana",
+              icon: "",
+              qty_needed: 130,
+              qty_from_bank: 130,
+            },
+          ],
+          prep_steps: [
+            {
+              item_id: "sweet_dough",
+              item_name: "Sweet Dough",
+              icon: "",
+              source_label: "Cook Sweet Dough",
+              skill_id: "MelvorBase:Cooking",
+              skill_name: "Cooking",
+              kind: "cook",
+              qty_needed: 60,
+              qty_from_bank: 0,
+              qty_to_produce: 60,
+              hours: 0.05,
+              is_passive: false,
+              gp_cost: 0,
+              depth: 0,
+              target: { Item: { item_id: "sweet_dough" } },
+            },
+            {
+              item_id: "flour",
+              item_name: "Flour",
+              icon: "",
+              source_label: "Flour (from bank)",
+              kind: "bank",
+              qty_needed: 60,
+              qty_from_bank: 60,
+              qty_to_produce: 0,
+              hours: 0,
+              is_passive: false,
+              gp_cost: 0,
+              depth: 1,
+              parent_item_id: "sweet_dough",
+              parent_item_name: "Sweet Dough",
+            },
+          ],
+        },
+        {
+          task_id: "cook_350_pancakes",
+          category_id: "Novice",
+          category_name: "Novice",
+          points: 1,
+          title: "Cook 350 Pancakes",
+          detail: "Banana Pancake (3000/hr)",
+          current_progress: 0,
+          target_progress: 350,
+          remaining_progress: 350,
+          status: "Ready",
+          best_activity_name: "Banana Pancake",
+          best_activity_target: { SkillAction: { Cooking: { recipe_id: "bp" } } },
+          progress_per_hour: 3000,
+          estimated_hours: 0.15,
+          incremental_hours: 0.15,
+          active_hours: 0.1,
+          prep_hours: 0.05,
+          points_per_hour: 6.67,
+          hours_per_point: 0.15,
+          includes_upstream_crafting: true,
+          upstream_time_share: 0.33,
+          in_recommended_plan: true,
+          cumulative_hours: 0.25,
+          cumulative_points: 2,
+          bank_inputs: [
+            {
+              item_id: "banana",
+              item_name: "Banana",
+              icon: "",
+              qty_needed: 96,
+              qty_from_bank: 96,
+            },
+          ],
+          prep_steps: [
+            {
+              item_id: "sweet_dough",
+              item_name: "Sweet Dough",
+              icon: "",
+              source_label: "Cook Sweet Dough",
+              skill_id: "MelvorBase:Cooking",
+              skill_name: "Cooking",
+              kind: "cook",
+              qty_needed: 48,
+              qty_from_bank: 0,
+              qty_to_produce: 48,
+              hours: 0.05,
+              is_passive: false,
+              gp_cost: 0,
+              depth: 0,
+              target: { Item: { item_id: "sweet_dough" } },
+            },
+          ],
+        },
+      ],
+    };
+
+    let resolveMastery!: (r: MasteryRushReport) => void;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "plan_mastery_rush") {
+        return new Promise<MasteryRushReport>((resolve) => {
+          resolveMastery = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const onOpenTarget = vi.fn();
+    render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+        onOpenTargetInCalculator={onOpenTarget}
+      />,
+    );
+
+    const progressCard = await screen.findByTestId("mastery-rush-progress");
+    expect(progressCard).toHaveTextContent(/Calculating mastery tasks/i);
+
+    await act(async () => {
+      resolveMastery(prepReport);
+    });
+
+    const bundle = await screen.findByTestId("mastery-rush-bundle-1");
+    expect(bundle).toHaveTextContent(/15m total/i);
+    expect(bundle).toHaveTextContent(/9m active · 6m prep/i);
+    expect(bundle).toHaveTextContent(/at 15m total here/i);
+    const prepBox = within(bundle).getByTestId("mastery-prep-breakdown");
+    expect(prepBox).toHaveTextContent(/Cook Sweet Dough/i);
+    expect(prepBox).toHaveTextContent(/×108/);
+    expect(prepBox).toHaveTextContent(/Flour \(from bank\)/i);
+    expect(prepBox).toHaveTextContent(/Banana/);
+    expect(prepBox).toHaveTextContent(/×226/);
+    expect(within(prepBox).getByRole("button", { name: "Open" })).toBeInTheDocument();
+  });
 });

@@ -78,6 +78,7 @@ impl DagOptimizer<'_> {
                 &mut Vec::new(),
                 0,
                 demand,
+                None,
             );
             self.quantity_sensitive |= sensitive;
             if req.objective == ObjectiveMetric::FastestTime {

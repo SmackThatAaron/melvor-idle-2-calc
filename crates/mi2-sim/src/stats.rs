@@ -4050,3 +4050,29 @@ pub struct AutoEatOutcome {
     pub lethal_oneshot: bool,
     pub food_exhausted: bool,
 }
+
+/// Canonical Melvor Idle 2 Max Hitpoints formula:
+/// `max(1, floor((base_hp_level * 10) * (1 + percent_max_hp) + flat_max_hp))`.
+#[inline]
+pub fn compute_max_hitpoints_from_values(
+    base_hp_level: u32,
+    flat_max_hp: f64,
+    percent_max_hp: f64,
+) -> i64 {
+    let base_hp = f64::from(base_hp_level) * 10.0;
+    ((base_hp * (1.0 + percent_max_hp) + flat_max_hp).floor() as i64).max(1)
+}
+
+/// Canonical player Max Hitpoints helper evaluated against the supplied combat `ModifierContext`.
+pub fn compute_player_max_hp(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    ctx: &ModifierContext,
+) -> f64 {
+    let combat_stats = aggregate_stats(catalog, profile, loadout, ctx);
+    let hp_level = profile.skill_level("MelvorBase:Hitpoints").max(1);
+    let flat_hp = combat_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints");
+    let pct_hp = combat_stats.component_value("MelvorBase:Character", "PercentMaxHitpoints");
+    compute_max_hitpoints_from_values(hp_level, flat_hp, pct_hp) as f64
+}

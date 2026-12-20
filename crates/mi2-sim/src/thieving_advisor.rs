@@ -110,12 +110,7 @@ fn compute_player_max_hp(
     let mut ctx = ModifierContext::for_combat();
     ctx.time_weather = Some(profile.time_weather.clone());
     ctx.require_consumable_stock = true;
-    let combat_stats = aggregate_stats(catalog, profile, loadout, &ctx);
-    let hp_lvl = f64::from(profile.skill_level("MelvorBase:Hitpoints").max(1));
-    let base_hp = hp_lvl * 10.0;
-    let flat_hp = combat_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints");
-    let pct_hp = combat_stats.component_value("MelvorBase:Character", "PercentMaxHitpoints");
-    (base_hp * (1.0 + pct_hp) + flat_hp).floor().max(1.0)
+    crate::stats::compute_player_max_hp(catalog, profile, loadout, &ctx)
 }
 
 /// Evaluates exact Thieving success rate, food/Auto-Eat safety, stealth deficit vs

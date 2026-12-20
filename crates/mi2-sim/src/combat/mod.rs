@@ -242,6 +242,112 @@ pub struct CombatEncounterSummary {
     pub no_death_penalty: bool,
 }
 
+/// Canonical scaled effective min hit given a character's base `(min_hit, max_hit)` and
+/// resistance-adjusted `effective_max_hit`.
+#[inline]
+pub fn scaled_effective_min_hit(min_hit: i64, max_hit: i64, effective_max_hit: i64) -> f64 {
+    if effective_max_hit <= 0 || max_hit <= 0 {
+        0.0
+    } else {
+        ((min_hit.max(0) as f64) * (effective_max_hit as f64) / (max_hit as f64))
+            .min(effective_max_hit as f64)
+    }
+}
+
+/// Shared analytical combat encounter pacing & Ward-adjusted EHP metrics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnalyticalEncounterEstimate {
+    pub effective_min_hit: f64,
+    pub avg_hit: f64,
+    pub crit_mult: f64,
+    pub attack_interval_s: f64,
+    pub raw_dps: f64,
+    pub ward_ehp: f64,
+    pub enemy_ehp: f64,
+    pub effective_dps: f64,
+    pub fight_seconds: f64,
+    pub spawn_seconds: f64,
+    pub kill_seconds: f64,
+}
+
+/// Computes canonical analytical DPS, Ward EHP, and kill time from a [`CombatEncounterSummary`].
+pub fn analytical_encounter_estimate(sum: &CombatEncounterSummary) -> AnalyticalEncounterEstimate {
+    let eff_min = scaled_effective_min_hit(
+        sum.player_snapshot.min_hit,
+        sum.player_snapshot.max_hit,
+        sum.player_effective_max_hit,
+    );
+    let eff_max = sum.player_effective_max_hit.max(0) as f64;
+    let avg_hit = 0.5 * (eff_min + eff_max);
+    let crit_mult = 1.0
+        + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
+            * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
+    let attack_interval_s = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
+    let raw_dps = if sum.player_effective_max_hit <= 0 || sum.player_hit_chance <= 0.0 {
+        0.0
+    } else {
+        (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / attack_interval_s
+    };
+    let enemy_hp = sum.enemy_snapshot.max_hitpoints.max(1) as f64;
+    let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
+        0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+    } else {
+        0.0
+    };
+    let enemy_ehp = (enemy_hp + ward_ehp).max(1.0);
+    let effective_dps = if raw_dps > 0.0 {
+        raw_dps * (enemy_hp / enemy_ehp)
+    } else {
+        0.0
+    };
+    let fight_seconds = if raw_dps > 1e-6 {
+        enemy_ehp / raw_dps
+    } else {
+        f64::INFINITY
+    };
+    let spawn_seconds = (sum.spawn_interval_ms / 1000.0).max(0.0);
+    let kill_seconds = if fight_seconds.is_finite() {
+        fight_seconds + spawn_seconds
+    } else {
+        f64::INFINITY
+    };
+    AnalyticalEncounterEstimate {
+        effective_min_hit: eff_min,
+        avg_hit,
+        crit_mult,
+        attack_interval_s,
+        raw_dps,
+        ward_ehp,
+        enemy_ehp,
+        effective_dps,
+        fight_seconds,
+        spawn_seconds,
+        kill_seconds,
+    }
+}
+
+/// Returns `true` if `loadout`'s equipped weapon either requires no ammo or resolves to a
+/// compatible ammo item (including self-ammo thrown weapons).
+pub fn loadout_has_compatible_ammo(catalog: &GameCatalog, loadout: &SkillLoadout) -> bool {
+    let Some(wid) = loadout.equipment.get("MelvorBase:Weapon") else {
+        return true;
+    };
+    let Some(req_ammo) = catalog
+        .items
+        .get(wid)
+        .and_then(|it| it.capabilities.weapon.as_ref())
+        .and_then(|wp| wp.required_ammo_type.as_deref())
+    else {
+        return true;
+    };
+    resolved_loadout_ammo_id(catalog, loadout)
+        .as_deref()
+        .and_then(|aid| catalog.items.get(aid))
+        .and_then(|ait| ait.capabilities.equipment.as_ref())
+        .and_then(|aeq| aeq.ammo_type.as_deref())
+        == Some(req_ammo)
+}
+
 /// Complete outcome of a single Combat or Dungeon simulation trial.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CombatTrialOutcome {

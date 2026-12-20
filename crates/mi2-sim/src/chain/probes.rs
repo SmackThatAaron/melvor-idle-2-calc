@@ -677,7 +677,7 @@ pub(super) fn passive(
         }) {
             Arc::clone(&hit.result)
         } else {
-            if rows.len() >= 96 {
+            if rows.len() >= 512 {
                 rows.pop_front();
             }
             let result = PassiveCell::default();

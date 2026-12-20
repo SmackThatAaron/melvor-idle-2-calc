@@ -20,7 +20,7 @@ import {
 } from "../../components/ThievingAdvisoryCard";
 import { formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon, getSkillIconUrl } from "../../lib/gameIcons";
-import { cancelSim, planMasteryRush, planRoute } from "../../lib/ipc";
+import { cancelSim, onMasteryProgress, planMasteryRush, planRoute } from "../../lib/ipc";
 import { initialSpecificRoute, rememberRoute, type PlannerGoal } from "../../lib/planner";
 import {
   buildMasteryRushCacheKey,
@@ -43,6 +43,9 @@ import {
 import type {
   CatalogIndexDto,
   ChainTarget,
+  MasteryBankInput,
+  MasteryPrepStep,
+  MasteryProgressPayload,
   MasteryRushReport,
   MasteryRushRequest,
   MasteryRushTaskRow,
@@ -282,6 +285,176 @@ function ScheduledMasteryTime({ request, catalog }: {
   );
 }
 
+function mergeBankInputs(steps: MasteryRushTaskRow[]): MasteryBankInput[] {
+  const merged = new Map<string, MasteryBankInput>();
+  for (const step of steps) {
+    for (const input of step.bank_inputs ?? []) {
+      const existing = merged.get(input.item_id);
+      if (existing) {
+        existing.qty_needed += input.qty_needed;
+        existing.qty_from_bank += input.qty_from_bank;
+      } else {
+        merged.set(input.item_id, { ...input });
+      }
+    }
+  }
+  return [...merged.values()].filter((b) => b.qty_from_bank > 0);
+}
+
+function prepStepKey(p: MasteryPrepStep): string {
+  return JSON.stringify([p.item_id, p.source_label, p.kind, p.depth, p.parent_item_id ?? null]);
+}
+
+function mergePrepSteps(steps: MasteryRushTaskRow[]): MasteryPrepStep[] {
+  const merged = new Map<string, MasteryPrepStep>();
+  for (const step of steps) {
+    for (const prep of step.prep_steps ?? []) {
+      const key = prepStepKey(prep);
+      const existing = merged.get(key);
+      if (existing) {
+        existing.qty_needed += prep.qty_needed;
+        existing.qty_from_bank += prep.qty_from_bank;
+        existing.qty_to_produce += prep.qty_to_produce;
+        existing.hours += prep.hours;
+        existing.gp_cost += prep.gp_cost;
+        existing.is_passive ||= prep.is_passive;
+      } else {
+        merged.set(key, { ...prep });
+      }
+    }
+  }
+  return [...merged.values()];
+}
+
+function PrepBreakdownBox({
+  title,
+  prepSteps,
+  bankInputs,
+  currentSkillId,
+  onOpenTargetInCalculator,
+}: {
+  title: string;
+  prepSteps: MasteryPrepStep[];
+  bankInputs: MasteryBankInput[];
+  currentSkillId: string;
+  onOpenTargetInCalculator?: (target: ChainTarget) => void;
+}) {
+  if (prepSteps.length === 0 && bankInputs.length === 0) return null;
+  const actionCount = prepSteps.filter((p) => p.kind !== "bank").length;
+  return (
+    <div
+      data-testid="mastery-prep-breakdown"
+      className="mt-2 rounded-lg border border-sky-500/25 bg-sky-950/20 px-2.5 py-2 text-[11px]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-semibold text-sky-200">
+        <span>
+          {title}
+          {actionCount > 0 && ` (${actionCount} ${actionCount === 1 ? "step" : "steps"})`}
+        </span>
+      </div>
+      {prepSteps.length > 0 && (
+        <ul className="mt-1.5 space-y-1">
+          {prepSteps.map((prep) => {
+            const isBank = prep.kind === "bank";
+            const isSameSkill = !isBank && prep.skill_id === currentSkillId;
+            const qty = isBank ? prep.qty_from_bank : prep.qty_to_produce;
+            return (
+              <li
+                key={prepStepKey(prep)}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded px-1.5 py-0.5 ${
+                  isBank
+                    ? "text-[var(--mi2-text-dim)]"
+                    : "bg-[var(--mi2-bg)]/45 text-[var(--mi2-text)]"
+                }`}
+                style={{ paddingLeft: `${6 + Math.min(prep.depth, 4) * 14}px` }}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {prep.icon && (
+                    <GameIcon
+                      iconUrl={prep.icon}
+                      label={prep.item_name}
+                      size={14}
+                      decorative
+                      className="mi2-sprite shrink-0"
+                    />
+                  )}
+                  <span className="truncate font-medium">
+                    {prep.source_label}
+                    {qty > 0 && (
+                      <span className="mi2-mono ml-1 text-[10.5px] opacity-90">
+                        ×{formatNumber(qty)}
+                        {isBank ? " from bank" : ""}
+                      </span>
+                    )}
+                    {!isBank && prep.qty_from_bank > 0 && (
+                      <span className="mi2-mono ml-1 text-[10px] text-[var(--mi2-text-dim)]">
+                        ({formatNumber(prep.qty_from_bank)} bank)
+                      </span>
+                    )}
+                  </span>
+                  {isSameSkill && prep.skill_name && (
+                    <span className="rounded border border-amber-400/40 bg-amber-500/15 px-1 py-0.2 text-[9.5px] font-semibold text-amber-200">
+                      {prep.skill_name}
+                    </span>
+                  )}
+                  {prep.is_passive && !isBank && (
+                    <span className="rounded border border-indigo-400/40 bg-indigo-500/15 px-1 py-0.2 text-[9.5px] font-semibold text-indigo-200">
+                      Passive
+                    </span>
+                  )}
+                </div>
+                <div className="mi2-mono flex shrink-0 items-center gap-2 text-[10.5px] tabular-nums">
+                  {!isBank && prep.hours > 1e-6 && (
+                    <span className="text-sky-200">{formatHours(prep.hours)}</span>
+                  )}
+                  {!isBank && prep.gp_cost > 0 && (
+                    <span className="text-[#f5d388]">{formatNumber(Math.ceil(prep.gp_cost))} GP</span>
+                  )}
+                  {!isBank && prep.target && onOpenTargetInCalculator && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenTargetInCalculator(prep.target!);
+                      }}
+                      className="rounded border border-[var(--mi2-border-strong)] bg-[var(--mi2-surface)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--mi2-text-muted)] hover:border-sky-400/50 hover:text-sky-200"
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {bankInputs.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--mi2-text-muted)]">
+          <span className="font-semibold text-[var(--mi2-text-dim)]">From bank:</span>
+          {bankInputs.map((b) => (
+            <span
+              key={b.item_id}
+              className="inline-flex items-center gap-1 rounded border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/50 px-1.5 py-0.2"
+            >
+              {b.icon && (
+                <GameIcon
+                  iconUrl={b.icon}
+                  label={b.item_name}
+                  size={12}
+                  decorative
+                  className="mi2-sprite shrink-0"
+                />
+              )}
+              <span>{b.item_name}</span>
+              <span className="mi2-mono">×{formatNumber(b.qty_from_bank)}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MasteryRushPanel({
   catalog,
   profile,
@@ -369,6 +542,9 @@ export function MasteryRushPanel({
   }) | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<MasteryProgressPayload | null>(null);
+  const [solveElapsedSec, setSolveElapsedSec] = useState(0);
+  const [isAttachedBg, setIsAttachedBg] = useState(false);
 
   const reqSeqRef = useRef(0);
   const attachedBgKeyRef = useRef<string | null>(null);
@@ -460,15 +636,19 @@ export function MasteryRushPanel({
       if (!forceRefresh && lookup && !lookup.isPrior) {
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        setIsAttachedBg(false);
         releaseForegroundSlot();
         setError(null);
         setLoading(false);
+        setLiveProgress(null);
         return;
       }
 
       if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = currentCacheKey;
+        setIsAttachedBg(true);
+        setLiveProgress(null);
         releaseForegroundSlot();
         setLoading(true);
         setError(null);
@@ -476,6 +656,8 @@ export function MasteryRushPanel({
       }
 
       attachedBgKeyRef.current = null;
+      setIsAttachedBg(false);
+      setLiveProgress(null);
       const seq = ++reqSeqRef.current;
       const release = acquireForegroundSim();
       const prevRelease = foregroundReleaseRef.current;
@@ -505,6 +687,8 @@ export function MasteryRushPanel({
         if (isMountedRef.current && seq === reqSeqRef.current) {
           loadingRef.current = false;
           setLoading(false);
+          setLiveProgress(null);
+          setIsAttachedBg(false);
         }
       }
     },
@@ -549,6 +733,39 @@ export function MasteryRushPanel({
       });
     });
   }, [currentCacheKey, profile.id, runPlanner]);
+
+  // Listen for live mastery solver progress events for the currently viewed skill
+  useEffect(() => {
+    if (!effectiveSkillId) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onMasteryProgress((payload) => {
+      if (!active || payload.skill_id !== effectiveSkillId) return;
+      setLiveProgress(payload);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [effectiveSkillId]);
+
+  useEffect(() => {
+    if (!loading || report) {
+      setSolveElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setSolveElapsedSec(0);
+    const id = window.setInterval(() => {
+      setSolveElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [loading, report]);
 
   useEffect(() => {
     void runPlanner(false);
@@ -614,22 +831,39 @@ export function MasteryRushPanel({
       sharedPriorityFish: string | null;
       hasMixedPriorityFish: boolean;
       totalSpotHours: number;
+      totalActiveHours: number;
+      totalPrepHours: number;
       totalSpotPoints: number;
       startIndex: number;
       steps: MasteryRushTaskRow[];
+      stepRunningHours: number[];
+      bankInputs: MasteryBankInput[];
+      prepSteps: MasteryPrepStep[];
     }> = [];
     const spotKeyOf = (s: MasteryRushTaskRow): string => {
       const tgt = s.best_activity_target;
       return JSON.stringify([tgt, s.best_activity_name ?? s.task_id]);
     };
+    const stepSplit = (s: MasteryRushTaskRow) => {
+      const prep = s.prep_hours ?? 0;
+      const active =
+        s.active_hours != null && (s.active_hours > 0 || prep > 0 || s.incremental_hours === 0)
+          ? s.active_hours
+          : Math.max(0, s.incremental_hours - prep);
+      return { active, prep };
+    };
     for (let i = 0; i < steps.length; i += 1) {
       const s = steps[i];
       const actKey = spotKeyOf(s);
+      const { active, prep } = stepSplit(s);
       const last = bundles[bundles.length - 1];
       if (last && last.key === actKey) {
         last.steps.push(s);
         last.totalSpotHours += s.incremental_hours;
+        last.totalActiveHours += active;
+        last.totalPrepHours += prep;
         last.totalSpotPoints += s.points;
+        last.stepRunningHours.push(last.totalSpotHours);
         const fish = s.priority_fish_name ?? null;
         if (fish && last.sharedPriorityFish && fish !== last.sharedPriorityFish) {
           last.hasMixedPriorityFish = true;
@@ -646,11 +880,20 @@ export function MasteryRushPanel({
           sharedPriorityFish: s.priority_fish_name ?? null,
           hasMixedPriorityFish: false,
           totalSpotHours: s.incremental_hours,
+          totalActiveHours: active,
+          totalPrepHours: prep,
           totalSpotPoints: s.points,
           startIndex: i,
           steps: [s],
+          stepRunningHours: [s.incremental_hours],
+          bankInputs: [],
+          prepSteps: [],
         });
       }
+    }
+    for (const bundle of bundles) {
+      bundle.bankInputs = mergeBankInputs(bundle.steps);
+      bundle.prepSteps = mergePrepSteps(bundle.steps);
     }
     return bundles;
   }, [report?.recommended_steps]);
@@ -827,6 +1070,41 @@ export function MasteryRushPanel({
           className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
         >
           Failed to plan Mastery rush: {error}
+        </div>
+      )}
+
+      {loading && !report && (
+        <div
+          data-testid="mastery-rush-progress"
+          aria-live="polite"
+          className="mi2-card space-y-2 border-[var(--mi2-gold-border)] bg-[var(--mi2-bg)]/75 p-4 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 font-semibold text-[#f5d388]">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              {isAttachedBg
+                ? "Waiting for background pre-calculation…"
+                : liveProgress?.phase || "Calculating mastery tasks and supply chains…"}
+            </span>
+            <span className="mi2-mono text-[11px] text-[var(--mi2-text-muted)] tabular-nums">
+              {!isAttachedBg && liveProgress && liveProgress.total > 0
+                ? `${liveProgress.done} / ${liveProgress.total} · `
+                : ""}
+              {solveElapsedSec}s
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--mi2-surface)]">
+            {!isAttachedBg && liveProgress && liveProgress.total > 0 ? (
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[var(--mi2-gold)] to-[var(--mi2-emerald)] transition-[width] duration-200"
+                style={{
+                  width: `${Math.max(4, Math.min(100, Math.round((liveProgress.done / liveProgress.total) * 100)))}%`,
+                }}
+              />
+            ) : (
+              <div className="h-full w-2/5 animate-pulse rounded-full bg-[var(--mi2-gold)]/70" />
+            )}
+          </div>
         </div>
       )}
 
@@ -1049,6 +1327,13 @@ export function MasteryRushPanel({
                                 <ThievingAdvisoryBadge advisory={step.thieving_advisory} />
                               </div>
                             )}
+                            <PrepBreakdownBox
+                              title="Prep needed"
+                              prepSteps={step.prep_steps ?? []}
+                              bankInputs={step.bank_inputs ?? []}
+                              currentSkillId={report.skill_id}
+                              onOpenTargetInCalculator={onOpenTargetInCalculator}
+                            />
                           </div>
                         </div>
 
@@ -1058,6 +1343,15 @@ export function MasteryRushPanel({
                               <Clock className="h-3 w-3" aria-hidden="true" />
                               <span>+{formatHours(step.incremental_hours)}</span>
                             </div>
+                            {(step.prep_hours ?? 0) > 1e-6 && (
+                              <div className="mi2-mono text-[10px] text-sky-200">
+                                {formatHours(
+                                  step.active_hours ??
+                                    Math.max(0, step.incremental_hours - (step.prep_hours ?? 0)),
+                                )}{" "}
+                                {report.skill_name.toLowerCase()} · {formatHours(step.prep_hours ?? 0)} prep
+                              </div>
+                            )}
                             <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
                               Cumul: {formatHours(step.cumulative_hours)} · +{step.cumulative_points}{" "}
                               pts
@@ -1122,6 +1416,11 @@ export function MasteryRushPanel({
                                   Priority Fish: {bundle.sharedPriorityFish}
                                 </span>
                               )}
+                              {bundle.totalPrepHours > 1e-6 && bundle.totalSpotHours > 1e-6 && (
+                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+                                  incl. {Math.round((bundle.totalPrepHours / bundle.totalSpotHours) * 100)}% prep
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1130,8 +1429,17 @@ export function MasteryRushPanel({
                           <div className="text-right tabular-nums">
                             <div className="mi2-mono flex items-center justify-end gap-1 text-xs font-bold text-[var(--mi2-emerald)]">
                               <Clock className="h-3 w-3" aria-hidden="true" />
-                              <span>{formatHours(bundle.totalSpotHours)} at spot</span>
+                              <span>
+                                {formatHours(bundle.totalSpotHours)}{" "}
+                                {bundle.totalPrepHours > 1e-6 ? "total" : "at spot"}
+                              </span>
                             </div>
+                            {bundle.totalPrepHours > 1e-6 && (
+                              <div className="mi2-mono text-[10px] text-sky-200">
+                                {formatHours(bundle.totalActiveHours)} active ·{" "}
+                                {formatHours(bundle.totalPrepHours)} prep
+                              </div>
+                            )}
                             <div className="mi2-mono text-[10px] text-[var(--mi2-text-dim)]">
                               Cumul: {formatHours(lastStep.cumulative_hours)} · +
                               {lastStep.cumulative_points} pts
@@ -1201,12 +1509,19 @@ export function MasteryRushPanel({
                                     : `+${formatHours(step.incremental_hours)} more`}
                                 </span>
                                 <div className="text-[10px] text-[var(--mi2-text-dim)]">
-                                  at {formatHours(step.estimated_hours)} total here
+                                  at {formatHours(bundle.stepRunningHours[subIdx])} total here
                                 </div>
                               </div>
                             </div>
                           );
                         })}
+                        <PrepBreakdownBox
+                          title="Prep needed for this spot"
+                          prepSteps={bundle.prepSteps}
+                          bankInputs={bundle.bankInputs}
+                          currentSkillId={report.skill_id}
+                          onOpenTargetInCalculator={onOpenTargetInCalculator}
+                        />
                       </div>
                     </div>
                   );

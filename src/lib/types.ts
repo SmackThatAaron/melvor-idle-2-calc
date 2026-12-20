@@ -1416,6 +1416,34 @@ export interface MasteryRankSummary {
   reward_summaries: string[];
 }
 
+export interface MasteryBankInput {
+  item_id: string;
+  item_name: string;
+  icon: string;
+  qty_needed: number;
+  qty_from_bank: number;
+}
+
+export interface MasteryPrepStep {
+  item_id: string;
+  item_name: string;
+  icon: string;
+  source_label: string;
+  skill_id?: string | null;
+  skill_name?: string | null;
+  kind: "cook" | "craft" | "gather" | "shop" | "passive" | "combat" | "bank" | string;
+  qty_needed: number;
+  qty_from_bank: number;
+  qty_to_produce: number;
+  hours: number;
+  is_passive: boolean;
+  gp_cost: number;
+  depth: number;
+  parent_item_id?: string | null;
+  parent_item_name?: string | null;
+  target?: ChainTarget | null;
+}
+
 export interface MasteryRushTaskRow {
   task_id: string;
   category_id: string;
@@ -1440,6 +1468,10 @@ export interface MasteryRushTaskRow {
   hours_per_point: number;
   includes_upstream_crafting: boolean;
   upstream_time_share: number;
+  active_hours?: number;
+  prep_hours?: number;
+  bank_inputs?: MasteryBankInput[];
+  prep_steps?: MasteryPrepStep[];
   in_recommended_plan: boolean;
   cumulative_hours: number;
   cumulative_points: number;
@@ -1593,6 +1625,13 @@ export interface PrewarmProgressPayload {
   done: number;
   total: number;
   current_name: string;
+}
+
+export interface MasteryProgressPayload {
+  skill_id: string;
+  done: number;
+  total: number;
+  phase: string;
 }
 
 // ==================== Catalog Index DTOs ====================

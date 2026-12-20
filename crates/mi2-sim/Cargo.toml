@@ -21,4 +21,5 @@ thiserror.workspace = true
 [dev-dependencies]
 mi2-pck = { path = "../mi2-pck" }
 mi2-save = { path = "../mi2-save" }
+proptest = "1"
 tempfile.workspace = true

@@ -631,33 +631,18 @@ fn evaluate_quest_combat_advisory(
     );
 
     let (safe, lethal, max_hit, ae_thresh, kill_time_s) = if let Some(s) = &sum {
-        let eff_max = s.player_effective_max_hit.max(0) as f64;
-        let eff_min = if s.player_snapshot.max_hit > 0 && eff_max > 0.0 {
-            ((s.player_snapshot.min_hit as f64) * eff_max / (s.player_snapshot.max_hit as f64))
-                .clamp(1.0, eff_max)
+        let est = crate::combat::analytical_encounter_estimate(s);
+        let kill_s = if est.raw_dps > 1e-6 && est.kill_seconds.is_finite() {
+            est.kill_seconds
         } else {
-            0.0
+            120.0 + est.spawn_seconds
         };
-        let avg_hit = 0.5 * (eff_min + eff_max);
-        let crit_mult = 1.0
-            + s.player_snapshot.crit_chance.clamp(0.0, 1.0)
-                * (s.player_snapshot.crit_multiplier - 1.0).max(0.0);
-        let p_int_s = (s.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-        let p_dps = (s.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
-        let ward_ehp = if s.enemy_snapshot.max_ward > 0 {
-            0.5 * (s.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
-        } else {
-            0.0
-        };
-        let ehp = (s.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
-        let fight_s = if p_dps > 1e-6 { ehp / p_dps } else { 120.0 };
-        let spawn_s = (s.spawn_interval_ms / 1000.0).max(0.0);
         (
-            !s.lethal_oneshot_warning && p_dps > 1e-6,
+            !s.lethal_oneshot_warning && est.raw_dps > 1e-6,
             s.lethal_oneshot_warning,
             s.enemy_worst_case_hit.max(s.enemy_effective_max_hit),
             s.auto_eat_threshold_hp,
-            fight_s + spawn_s,
+            kill_s,
         )
     } else {
         (false, true, 0, 0.0, 60.0)

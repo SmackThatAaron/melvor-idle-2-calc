@@ -1853,6 +1853,36 @@ describe("Simulation Cache, Craft-Up Chains, Combat Mob Filters & Expanded ROI",
     expect(prewarmOrder[0]).toEqual({ skill_id: null, use_bank_stock: true });
     expect(prewarmOrder[1]).toEqual({ skill_id: null, use_bank_stock: false });
 
+    // On calculator tab, warm Combat rankings, then ALL Mastery Rush skills (active skill #1!)
+    // BEFORE the two Money Guide scans.
+    invalidateSimCacheForProfile(profile.id);
+    const calcCallOrder: string[] = [];
+    const origImpl = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "prewarm_skill_rankings") {
+        const req = (args as { req?: { skill_id?: string | null; use_bank_stock?: boolean } })?.req;
+        calcCallOrder.push(`rk:${req?.skill_id ?? "all"}:${req?.use_bank_stock ? "bank" : "nobank"}`);
+      } else if (cmd === "prewarm_mastery_rush") {
+        const req = (args as { req?: { skill_id?: string } })?.req;
+        calcCallOrder.push(`mr:${req?.skill_id ?? ""}`);
+      }
+      return origImpl ? origImpl(cmd, args) : null;
+    });
+    await prewarmProfileCache({
+      profile,
+      catalog,
+      previewLocked: false,
+      priority: { activeTab: "calculator", activeSkillId: "MelvorBase:Crafting" },
+      isCancelled: () => false,
+      onStatus: () => {},
+    });
+    const firstMasteryIdx = calcCallOrder.findIndex((c) => c.startsWith("mr:"));
+    const firstMoneyIdx = calcCallOrder.findIndex((c) => c.startsWith("rk:all:"));
+    expect(calcCallOrder[0]).toBe("rk:MelvorBase:Combat:bank");
+    expect(firstMasteryIdx).toBeGreaterThan(0);
+    expect(firstMasteryIdx).toBeLessThan(firstMoneyIdx);
+    expect(calcCallOrder[firstMasteryIdx]).toBe("mr:MelvorBase:Crafting");
+
     // 2. Foreground preemption: pausing background prewarm on RankingsView launch and resuming after completion
     invalidateSimCacheForProfile(profile.id);
     let pauseCount = 0;

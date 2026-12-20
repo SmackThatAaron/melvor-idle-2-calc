@@ -18,7 +18,8 @@ use mi2_save::{DiscoveredSave, discover_local_saves as scan_local_saves, import_
 use mi2_sim::chain::{ChainRequest, ChainSimulationReport};
 use mi2_sim::combat::MicroBracketCache;
 use mi2_sim::mastery::{
-    MasteryRushReport, MasteryRushRequest, plan_mastery_rush as sim_plan_mastery_rush,
+    MasteryRushReport, MasteryRushRequest,
+    plan_mastery_rush_with_progress as sim_plan_mastery_rush_with_progress,
 };
 use mi2_sim::optimizer::{AutoEquipGoal, AutoEquipResult, AutoEquipTarget};
 use mi2_sim::planner::{PlannerReport, PlannerRequest};
@@ -613,10 +614,17 @@ impl AppState {
         &self,
         req: MasteryRushRequest,
         token: SimJobToken,
+        on_progress: impl Fn(usize, usize, &str) + Sync,
     ) -> Result<MasteryRushReport, String> {
         let (catalog, cache) = self.require_catalog()?;
-        let mut rep = sim_plan_mastery_rush(&catalog, &req, Some(&cache), &token)
-            .map_err(|e| e.to_string())?;
+        let mut rep = sim_plan_mastery_rush_with_progress(
+            &catalog,
+            &req,
+            Some(&cache),
+            &token,
+            &on_progress,
+        )
+        .map_err(|e| e.to_string())?;
         let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
             for sug in &mut adv.suggestions {
                 if let Some(icon) = sug.icon.as_deref()
@@ -637,6 +645,20 @@ impl AppState {
                     crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, icon)
             {
                 row.best_activity_icon = Some(url);
+            }
+            for input in &mut row.bank_inputs {
+                if let Some(url) =
+                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &input.icon)
+                {
+                    input.icon = url;
+                }
+            }
+            for prep in &mut row.prep_steps {
+                if let Some(url) =
+                    crate::icon_protocol::resolve_icon_url(&catalog.icon_manifest, &prep.icon)
+                {
+                    prep.icon = url;
+                }
             }
             if let Some(adv) = row.thieving_advisory.as_mut() {
                 resolve_thiev_icons(adv);
@@ -1228,12 +1250,31 @@ pub async fn plan_route(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn plan_mastery_rush(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     req: MasteryRushRequest,
 ) -> Result<MasteryRushReport, String> {
+    use tauri::Emitter;
     let token = state.jobs().bump_next_token(CHANNEL_MASTERY_RUSH);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
+    let emit_token = token.clone();
+    let skill_id = req.skill_id.clone();
+    run_blocking(move || {
+        st.plan_mastery_rush_with_token(req, token, move |done, total, phase| {
+            if !emit_token.is_cancelled() {
+                let _ = app.emit(
+                    crate::jobs::EVENT_MASTERY_PROGRESS,
+                    crate::jobs::MasteryProgressPayload {
+                        skill_id: skill_id.clone(),
+                        done,
+                        total,
+                        phase: phase.to_string(),
+                    },
+                );
+            }
+        })
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1243,7 +1284,7 @@ pub async fn prewarm_mastery_rush(
 ) -> Result<MasteryRushReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_mastery_rush_with_token(req, token)).await
+    run_blocking(move || st.plan_mastery_rush_with_token(req, token, |_, _, _| {})).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

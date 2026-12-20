@@ -6160,28 +6160,8 @@ fn analytical_enemy_preset_score(
     if sum.lethal_oneshot_warning {
         return (true, f64::NEG_INFINITY);
     }
-    if sum.player_effective_max_hit <= 0 || sum.player_hit_chance <= 0.0 {
-        return (false, 0.0);
-    }
-    let eff_min = crate::optimizer::scaled_effective_min_hit(
-        sum.player_snapshot.min_hit,
-        sum.player_snapshot.max_hit,
-        sum.player_effective_max_hit,
-    );
-    let avg_hit = 0.5 * (eff_min + sum.player_effective_max_hit as f64);
-    let crit_mult = 1.0
-        + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
-            * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
-    let interval_sec = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-    let raw_dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / interval_sec;
-    let enemy_hp = sum.enemy_snapshot.max_hitpoints.max(1) as f64;
-    let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
-        0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
-    } else {
-        0.0
-    };
-    let ehp_ratio = enemy_hp / (enemy_hp + ward_ehp).max(1.0);
-    (false, raw_dps * ehp_ratio)
+    let est = crate::combat::analytical_encounter_estimate(&sum);
+    (false, est.effective_dps)
 }
 
 fn analytical_dungeon_preset_score(

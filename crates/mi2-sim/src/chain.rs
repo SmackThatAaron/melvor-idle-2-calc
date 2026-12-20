@@ -2348,7 +2348,31 @@ pub(crate) fn source_kind_to_combat_target(
 
 const MAX_FINITE_MEMO_TOTAL: usize = 4_096;
 const MAX_FINITE_EVAL_BUDGET: usize = 4_096;
+const MAX_FINITE_DEMAND_DEPTH: usize = 12;
 const MAX_HUNTING_FINITE_DEPTH: u8 = 2;
+
+fn fastest_time_candidate_priority(kind: &SourceKind) -> u8 {
+    match kind {
+        SourceKind::UseBankStock => 0,
+        SourceKind::Gathering { skill_id, .. }
+            if skill_id != "MelvorBase:Hunting" && skill_id != "MelvorBase:Thieving" =>
+        {
+            1
+        }
+        SourceKind::ShopPurchase { .. } | SourceKind::SellItem { .. } => 2,
+        SourceKind::Recipe { .. } | SourceKind::RewardMode { .. } => 3,
+        SourceKind::BuryItem { .. } => 4,
+        SourceKind::Passive { .. } => 5,
+        SourceKind::AgilityReward { .. } => 6,
+        SourceKind::Gathering { skill_id, .. } if skill_id == "MelvorBase:Thieving" => 7,
+        SourceKind::CombatDrop { .. }
+        | SourceKind::DungeonReward { .. }
+        | SourceKind::SlayerMaster { .. } => 9,
+        SourceKind::Openable { .. } => 10,
+        SourceKind::Gathering { .. } => 11, // Hunting (multi-setup) last
+        _ => 12,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DepRate {
@@ -3378,6 +3402,8 @@ struct DagOptimizer<'a> {
     /// Price only the missing portion of a finite bill. The replenishment
     /// comparison can also consider methods that rely on a future restock.
     price_shortfall: bool,
+    /// Guard preventing recursive unconstrained currency memo seeding.
+    seeding_currency: bool,
 }
 
 /// Quotes for the acquisition of Hunting supplies. A trap can require a hunt
@@ -3397,7 +3423,10 @@ impl DagOptimizer<'_> {
         let mut new = false;
         for (_, kit) in choices {
             for slot in [&kit.trap, &kit.bait].into_iter().flatten() {
-                new |= self.hunting.requested.insert(slot.item_id.clone());
+                if !self.hunting.requested.contains(&slot.item_id) {
+                    self.hunting.requested.insert(slot.item_id.clone());
+                    new = true;
+                }
             }
         }
         if !new || self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH {
@@ -3414,7 +3443,7 @@ impl DagOptimizer<'_> {
         let mut round = 0;
         loop {
             let ids = self.hunting.requested.clone();
-            self.hunting.contexts = contexts::Contexts::default();
+            self.hunting.contexts.clear();
             self.item_memo.clear();
             self.curr_memo.clear();
             let mut better = Vec::new();
@@ -3447,7 +3476,7 @@ impl DagOptimizer<'_> {
             self.hunting.quotes.extend(better);
         }
         self.hunting.depth = prev_depth;
-        self.hunting.contexts = contexts::Contexts::default();
+        self.hunting.contexts.clear();
         self.item_memo = items;
         self.curr_memo = currencies;
         self.finite_item_memo = finite_items;
@@ -3492,6 +3521,7 @@ impl<'a> DagOptimizer<'a> {
             standalone_cache: HashMap::new(),
             time_price: 0.0,
             price_shortfall: true,
+            seeding_currency: false,
         }
     }
 
@@ -3602,6 +3632,24 @@ impl<'a> DagOptimizer<'a> {
         }
     }
 
+    fn fastest_time_lower_bound(&self, est: &UnitEstimate) -> f64 {
+        match self.req.denominator {
+            RateDenominator::WallClockMax => est.active_hours.max(est.passive_hours),
+            // Under ActiveTime, adding a small active input can reduce denominator_hours
+            // from passive_hours to active_hours, so only active_hours is monotone.
+            RateDenominator::ActiveTime => est.active_hours,
+        }
+    }
+
+    fn is_time_pruned(&self, est: &UnitEstimate, time_bound: Option<f64>) -> bool {
+        time_bound.is_some_and(|bound| {
+            !est.feasible()
+                || est.unsafe_input
+                || est.uses_bank_fallback
+                || self.fastest_time_lower_bound(est) > bound + 1e-6
+        })
+    }
+
     fn estimate_bank_unit(
         &mut self,
         item_id: &str,
@@ -3639,6 +3687,117 @@ impl<'a> DagOptimizer<'a> {
     /// Returns `(estimate, used_items, used_sources, hit_external_cycle, qty_sensitive)` where
     /// `hit_external_cycle` is `true` if any cycle check pruned against an ancestor outside `item_id`.
     #[allow(clippy::too_many_arguments)]
+    fn standalone_probe_for_candidate(
+        &mut self,
+        item_id: &str,
+        cand: &CandidateSource,
+        path_key: Option<&str>,
+        ov: Option<&ChainNodeOverride>,
+        reward_kind: Option<&SourceKind>,
+        reward_mode_id: Option<&str>,
+        setup: Option<&SkillLoadout>,
+        finite_demand: Option<FiniteDemand>,
+    ) -> (StandaloneProbeResult, bool) {
+        let cache_ov_key = path_key
+            .and_then(|pk| find_override_key(self.req, pk, item_id))
+            .or_else(|| {
+                (path_key.is_none() && self.req.node_overrides.contains_key(item_id))
+                    .then_some(item_id)
+            })
+            .unwrap_or("")
+            .to_string();
+        let passive_quantity = finite_demand
+            .filter(|_| self.price_shortfall)
+            .and_then(|fd| passive_quote_quantity(self.catalog, &cand.kind, item_id, fd.units));
+        let cache_key = (
+            item_id.to_string(),
+            cand.source_id.clone(),
+            cache_ov_key,
+            setup.map(hunt_key),
+            passive_quantity,
+        );
+        let computed = if let Some(hit) = self.standalone_cache.get(&cache_key) {
+            hit.clone()
+        } else if let Some(hit) = self
+            .order_prices
+            .as_ref()
+            .and_then(|p| p.get(&self.target_skill_id))
+            .and_then(|map| map.get(&cache_key))
+        {
+            self.standalone_cache.insert(cache_key, hit.clone());
+            hit.clone()
+        } else {
+            let loadout = setup.cloned().unwrap_or_else(|| {
+                effective_loadout_for_source(
+                    self.catalog,
+                    &self.req.profile,
+                    &cand.kind,
+                    cand.skill_id.as_deref(),
+                    ov,
+                    None,
+                    access::is_goal_procurement_mode(&self.req.mode),
+                )
+            });
+            let fishing_prio = match &self.req.target {
+                ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                    recipe_id,
+                    priority_product_id,
+                }) if matches!(
+                    &cand.kind,
+                    SourceKind::Gathering {
+                        skill_id,
+                        recipe_id: rid
+                    } if skill_id == "MelvorBase:Fishing" && rid == recipe_id
+                ) =>
+                {
+                    priority_product_id.as_deref()
+                }
+                _ => Some(item_id),
+            };
+            let artisan_mode = match &self.req.target {
+                ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                    recipe_id,
+                    alternative_reward_mode_id,
+                    ..
+                }) if matches!(
+                    &cand.kind,
+                    SourceKind::Recipe { recipe_id: rid, .. } if rid == recipe_id
+                ) =>
+                {
+                    alternative_reward_mode_id.as_deref()
+                }
+                _ => None,
+            };
+            let computed = estimate_source_unit_standalone(
+                self.catalog,
+                self.req,
+                &loadout,
+                reward_kind.unwrap_or(&cand.kind),
+                item_id,
+                cand.expected_quantity_per_action,
+                self.target_skill_id.as_deref(),
+                &self.schedule,
+                ov,
+                fishing_prio,
+                reward_mode_id.or(artisan_mode),
+                reward_mode_id.is_some(),
+                false,
+                passive_quantity,
+                self.probes.as_ref(),
+            );
+            if let Some(shared) = self.order_prices.as_mut() {
+                shared
+                    .entry(self.target_skill_id.clone())
+                    .or_default()
+                    .insert(cache_key.clone(), computed.clone());
+            }
+            self.standalone_cache.insert(cache_key, computed.clone());
+            computed
+        };
+        (computed, passive_quantity.is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate_unit(
         &mut self,
         item_id: &str,
@@ -3648,6 +3807,7 @@ impl<'a> DagOptimizer<'a> {
         ancestor_sources: &mut Vec<String>,
         proper_anc_items_len: usize,
         finite_demand: Option<FiniteDemand>,
+        time_bound: Option<f64>,
     ) -> (UnitEstimate, Vec<String>, Vec<String>, bool, bool) {
         if self.probes.as_ref().and_then(probes::Scope::token).is_some_and(|t|t.is_cancelled()) {
             return (UnitEstimate { active_hours:f64::INFINITY, ..Default::default() },vec![],vec![],false,false);
@@ -3670,11 +3830,76 @@ impl<'a> DagOptimizer<'a> {
                 self.quantity_sensitive |= price.4;
                 return price;
             }
-            let mut best = None;
+            let mut best: Option<contexts::Subprice> = None;
             let mut best_score = f64::NEG_INFINITY;
             let mut external = false;
             let mut qty_sens = finite_demand.is_some();
             let setups = self.kits(animal);
+            if let Some(bound) = time_bound
+                && !self.optimistic_hunts
+                && self.hunting.depth < MAX_HUNTING_FINITE_DEPTH
+                && !setups.is_empty()
+            {
+                let price_order = finite_demand.is_some()
+                    && self.price_shortfall
+                    && self.req.objective != ObjectiveMetric::BestAfkSchedule;
+                let any_viable = setups.iter().any(|(_, kit)| {
+                    let adjusted;
+                    let kit = if ov.is_some() {
+                        adjusted = effective_loadout_for_source(
+                            self.catalog,
+                            &self.req.profile,
+                            &cand.kind,
+                            Some(skill_id),
+                            ov,
+                            Some(kit.clone()),
+                            false,
+                        );
+                        &adjusted
+                    } else {
+                        kit
+                    };
+                    let (mut est, _, _) = self
+                        .standalone_probe_for_candidate(
+                            item_id,
+                            cand,
+                            path_key,
+                            ov,
+                            None,
+                            None,
+                            Some(kit),
+                            finite_demand,
+                        )
+                        .0;
+                    if let Some(fd) = finite_demand
+                        && price_order
+                        && est.units_per_action > 1.0
+                    {
+                        let scale = batch_scale_for_demand(
+                            self.catalog,
+                            &cand.kind,
+                            item_id,
+                            est.units_per_action,
+                            fd.units,
+                        );
+                        est.active_hours *= scale;
+                        est.passive_hours *= scale;
+                    }
+                    !self.is_time_pruned(&est, Some(bound))
+                });
+                if !any_viable {
+                    return (
+                        UnitEstimate {
+                            active_hours: 1e9,
+                            ..UnitEstimate::default()
+                        },
+                        vec![item_id.to_string()],
+                        vec![cand.source_id.clone()],
+                        false,
+                        finite_demand.is_some(),
+                    );
+                }
+            }
             if !self.optimistic_hunts {
                 self.price_hunting_supplies(&setups);
             }
@@ -3688,9 +3913,25 @@ impl<'a> DagOptimizer<'a> {
                 } else {
                     kit
                 };
+                let local_bound = if self.req.objective == ObjectiveMetric::FastestTime {
+                    let best_bound = best.as_ref().and_then(|entry| {
+                        (best_score > -1e20
+                            && !entry.0.uses_bank_fallback
+                            && !entry.0.unpriced_hunt)
+                            .then_some(-best_score)
+                    });
+                    match (time_bound, best_bound) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                } else {
+                    None
+                };
                 let mut entry = self.evaluate_with_setup(
                     item_id, cand, path_key, ancestor_items, ancestor_sources, proper_anc_items_len,
-                    Some(kit), finite_demand,
+                    Some(kit), finite_demand, local_bound,
                 );
                 external |= entry.3;
                 qty_sens |= entry.4;
@@ -3707,7 +3948,7 @@ impl<'a> DagOptimizer<'a> {
                 entry
             } else {
                 self.evaluate_with_setup(item_id, cand, path_key, ancestor_items,
-                    ancestor_sources, proper_anc_items_len, None, finite_demand)
+                    ancestor_sources, proper_anc_items_len, None, finite_demand, time_bound)
             };
             if track {
                 self.hunting.contexts.leave(item_id, Some(&cand.source_id), self.hunting.depth,
@@ -3716,7 +3957,7 @@ impl<'a> DagOptimizer<'a> {
             return price;
         }
         self.evaluate_with_setup(item_id, cand, path_key, ancestor_items,
-            ancestor_sources, proper_anc_items_len, None, finite_demand)
+            ancestor_sources, proper_anc_items_len, None, finite_demand, time_bound)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3730,6 +3971,7 @@ impl<'a> DagOptimizer<'a> {
         proper_anc_items_len: usize,
         setup: Option<&SkillLoadout>,
         finite_demand: Option<FiniteDemand>,
+        time_bound: Option<f64>,
     ) -> (UnitEstimate, Vec<String>, Vec<String>, bool, bool) {
         let lookup_path = path_key.unwrap_or(item_id);
         let ov = find_override(self.req, lookup_path, item_id);
@@ -3797,89 +4039,18 @@ impl<'a> DagOptimizer<'a> {
                 );
             }
         }
-        let cache_ov_key = path_key
-            .and_then(|pk| find_override_key(self.req, pk, item_id))
-            .or_else(|| (path_key.is_none() && self.req.node_overrides.contains_key(item_id)).then_some(item_id))
-            .unwrap_or("")
-            .to_string();
-        let passive_quantity = finite_demand.filter(|_| self.price_shortfall)
-            .and_then(|fd| passive_quote_quantity(self.catalog, &cand.kind, item_id, fd.units));
-        sub_qty_sensitive |= passive_quantity.is_some();
-        let cache_key = (item_id.to_string(), cand.source_id.clone(), cache_ov_key, setup.map(hunt_key), passive_quantity);
-        let (mut est, item_deps, curr_deps) =
-            if let Some(hit) = self.standalone_cache.get(&cache_key) {
-                hit.clone()
-            } else if let Some(hit) = self.order_prices.as_ref()
-                .and_then(|p| p.get(&self.target_skill_id))
-                .and_then(|map| map.get(&cache_key))
-            {
-                self.standalone_cache.insert(cache_key, hit.clone());
-                hit.clone()
-            } else {
-                let loadout = setup.cloned().unwrap_or_else(|| effective_loadout_for_source(
-                    self.catalog,
-                    &self.req.profile,
-                    &cand.kind,
-                    cand.skill_id.as_deref(),
-                    ov,
-                    None,
-                    access::is_goal_procurement_mode(&self.req.mode),
-                ));
-                let fishing_prio = match &self.req.target {
-                    ChainTarget::SkillAction(SkillActionTarget::Fishing {
-                        recipe_id,
-                        priority_product_id,
-                    }) if matches!(
-                        &cand.kind,
-                        SourceKind::Gathering {
-                            skill_id,
-                            recipe_id: rid
-                        } if skill_id == "MelvorBase:Fishing" && rid == recipe_id
-                    ) =>
-                    {
-                        priority_product_id.as_deref()
-                    }
-                    _ => Some(item_id),
-                };
-                let artisan_mode = match &self.req.target {
-                    ChainTarget::SkillAction(SkillActionTarget::Artisan {
-                        recipe_id,
-                        alternative_reward_mode_id,
-                        ..
-                    }) if matches!(
-                        &cand.kind,
-                        SourceKind::Recipe { recipe_id: rid, .. } if rid == recipe_id
-                    ) =>
-                    {
-                        alternative_reward_mode_id.as_deref()
-                    }
-                    _ => None,
-                };
-                let computed = estimate_source_unit_standalone(
-                    self.catalog,
-                    self.req,
-                    &loadout,
-                    reward_kind.as_ref().unwrap_or(&cand.kind),
-                    item_id,
-                    cand.expected_quantity_per_action,
-                    self.target_skill_id.as_deref(),
-                    &self.schedule,
-                    ov,
-                    fishing_prio,
-                    reward_mode_id.or(artisan_mode),
-                    reward_mode_id.is_some(),
-                    false,
-                    passive_quantity,
-                    self.probes.as_ref(),
-                );
-                if let Some(shared) = self.order_prices.as_mut() {
-                    shared.entry(self.target_skill_id.clone())
-                        .or_default()
-                        .insert(cache_key.clone(), computed.clone());
-                }
-                self.standalone_cache.insert(cache_key, computed.clone());
-                computed
-            };
+        let ((mut est, item_deps, curr_deps), used_passive_qty) = self
+            .standalone_probe_for_candidate(
+                item_id,
+                cand,
+                path_key,
+                ov,
+                reward_kind.as_ref(),
+                reward_mode_id,
+                setup,
+                finite_demand,
+            );
+        sub_qty_sensitive |= used_passive_qty;
 
         if !est.feasible() {
             return (
@@ -3932,6 +4103,19 @@ impl<'a> DagOptimizer<'a> {
             }
         }
 
+        if self.is_time_pruned(&est, time_bound) {
+            return (
+                UnitEstimate {
+                    active_hours: 1e9,
+                    ..UnitEstimate::default()
+                },
+                vec![item_id.to_string()],
+                vec![cand.source_id.clone()],
+                false,
+                sub_qty_sensitive || finite_demand.is_some(),
+            );
+        }
+
         let mut used_items = vec![item_id.to_string()];
         let mut used_sources = vec![cand.source_id.clone()];
         let mut hit_external_cycle = false;
@@ -3971,7 +4155,7 @@ impl<'a> DagOptimizer<'a> {
                 let depth = ancestor_items.len();
                 ancestor_items.push(dep_id.clone());
                 let (value, items, sources, external, sub_sens) = self.evaluate_candidate_unit(
-                    &dep_id, &harvest, child_path.as_deref(), ancestor_items, ancestor_sources, depth, child_fd,
+                    &dep_id, &harvest, child_path.as_deref(), ancestor_items, ancestor_sources, depth, child_fd, None,
                 );
                 ancestor_items.pop();
                 hit_external_cycle |= external;
@@ -3984,6 +4168,19 @@ impl<'a> DagOptimizer<'a> {
                     steady_qty
                 };
                 est.add_input(&value, add_qty);
+                if self.is_time_pruned(&est, time_bound) {
+                    ancestor_sources.pop();
+                    return (
+                        UnitEstimate {
+                            active_hours: 1e9,
+                            ..UnitEstimate::default()
+                        },
+                        used_items,
+                        used_sources,
+                        hit_external_cycle,
+                        sub_qty_sensitive || finite_demand.is_some(),
+                    );
+                }
                 continue;
             }
             if let Some(fd) = finite_demand {
@@ -4052,6 +4249,19 @@ impl<'a> DagOptimizer<'a> {
                     extend_unique_strs(&mut used_items, &dep_items);
                     extend_unique_strs(&mut used_sources, &dep_sources);
                     est.add_input(&dep_est, steady_qty);
+                    if self.is_time_pruned(&est, time_bound) {
+                        ancestor_sources.pop();
+                        return (
+                            UnitEstimate {
+                                active_hours: 1e9,
+                                ..UnitEstimate::default()
+                            },
+                            used_items,
+                            used_sources,
+                            hit_external_cycle,
+                            sub_qty_sensitive || finite_demand.is_some(),
+                        );
+                    }
                     continue;
                 }
                 if hunting_input && self.optimistic_hunts {
@@ -4100,6 +4310,19 @@ impl<'a> DagOptimizer<'a> {
                         extend_unique_strs(&mut used_items, &quote.used_items);
                         extend_unique_strs(&mut used_sources, &quote.used_sources);
                         est.add_input(&quote.estimate, add_qty);
+                        if self.is_time_pruned(&est, time_bound) {
+                            ancestor_sources.pop();
+                            return (
+                                UnitEstimate {
+                                    active_hours: 1e9,
+                                    ..UnitEstimate::default()
+                                },
+                                used_items,
+                                used_sources,
+                                hit_external_cycle,
+                                sub_qty_sensitive || finite_demand.is_some(),
+                            );
+                        }
                     } else {
                         est.active_hours = 1e9;
                         hit_external_cycle |= quote.is_some();
@@ -4125,6 +4348,19 @@ impl<'a> DagOptimizer<'a> {
                 extend_unique_strs(&mut used_items, &dep_items);
                 extend_unique_strs(&mut used_sources, &dep_sources);
                 est.add_input(&dep_est, add_qty);
+                if self.is_time_pruned(&est, time_bound) {
+                    ancestor_sources.pop();
+                    return (
+                        UnitEstimate {
+                            active_hours: 1e9,
+                            ..UnitEstimate::default()
+                        },
+                        used_items,
+                        used_sources,
+                        hit_external_cycle,
+                        sub_qty_sensitive || finite_demand.is_some(),
+                    );
+                }
                 continue;
             }
             let qty = steady_qty;
@@ -4181,6 +4417,19 @@ impl<'a> DagOptimizer<'a> {
                     extend_unique_strs(&mut used_items, &quote.used_items);
                     extend_unique_strs(&mut used_sources, &quote.used_sources);
                     est.add_input(&quote.estimate, qty);
+                    if self.is_time_pruned(&est, time_bound) {
+                        ancestor_sources.pop();
+                        return (
+                            UnitEstimate {
+                                active_hours: 1e9,
+                                ..UnitEstimate::default()
+                            },
+                            used_items,
+                            used_sources,
+                            hit_external_cycle,
+                            sub_qty_sensitive || finite_demand.is_some(),
+                        );
+                    }
                     continue;
                 }
                 if !pinned && (self.hunting.depth >= MAX_HUNTING_FINITE_DEPTH || quote.is_none())
@@ -4213,6 +4462,19 @@ impl<'a> DagOptimizer<'a> {
             extend_unique_strs(&mut used_items, &dep_items);
             extend_unique_strs(&mut used_sources, &dep_sources);
             est.add_input(&dep_est, qty);
+            if self.is_time_pruned(&est, time_bound) {
+                ancestor_sources.pop();
+                return (
+                    UnitEstimate {
+                        active_hours: 1e9,
+                        ..UnitEstimate::default()
+                    },
+                    used_items,
+                    used_sources,
+                    hit_external_cycle,
+                    sub_qty_sensitive || finite_demand.is_some(),
+                );
+            }
         }
         for dep in curr_deps {
             let steady_qty = dep.steady_rate();
@@ -4289,6 +4551,19 @@ impl<'a> DagOptimizer<'a> {
                     extend_unique_strs(&mut used_items, &dep_items);
                     extend_unique_strs(&mut used_sources, &dep_sources);
                     est.add_input(&dep_est, steady_qty);
+                    if self.is_time_pruned(&est, time_bound) {
+                        ancestor_sources.pop();
+                        return (
+                            UnitEstimate {
+                                active_hours: 1e9,
+                                ..UnitEstimate::default()
+                            },
+                            used_items,
+                            used_sources,
+                            hit_external_cycle,
+                            sub_qty_sensitive || finite_demand.is_some(),
+                        );
+                    }
                     continue;
                 }
                 let child_fd = FiniteDemand {
@@ -4316,6 +4591,19 @@ impl<'a> DagOptimizer<'a> {
                     shortfall_u64 as f64 / fd.units
                 };
                 est.add_input(&dep_est, add_qty);
+                if self.is_time_pruned(&est, time_bound) {
+                    ancestor_sources.pop();
+                    return (
+                        UnitEstimate {
+                            active_hours: 1e9,
+                            ..UnitEstimate::default()
+                        },
+                        used_items,
+                        used_sources,
+                        hit_external_cycle,
+                        sub_qty_sensitive || finite_demand.is_some(),
+                    );
+                }
                 continue;
             }
             // Compare the cost of earning only the expected shortfall. The
@@ -4347,6 +4635,19 @@ impl<'a> DagOptimizer<'a> {
             extend_unique_strs(&mut used_items, &dep_items);
             extend_unique_strs(&mut used_sources, &dep_sources);
             est.add_input(&dep_est, qty);
+            if self.is_time_pruned(&est, time_bound) {
+                ancestor_sources.pop();
+                return (
+                    UnitEstimate {
+                        active_hours: 1e9,
+                        ..UnitEstimate::default()
+                    },
+                    used_items,
+                    used_sources,
+                    hit_external_cycle,
+                    sub_qty_sensitive || finite_demand.is_some(),
+                );
+            }
         }
         ancestor_sources.pop();
         (est, used_items, used_sources, hit_external_cycle, sub_qty_sensitive)
@@ -4375,12 +4676,51 @@ impl<'a> DagOptimizer<'a> {
                 qty_sens,
             );
         }
+        // Downgrade budget-exhausted finite demand before steady memo / context lookup
+        // so subsequent diamond calls reuse steady_map and hunting.contexts instead of
+        // re-evaluating exponentially.
+        let mut downgraded = false;
+        let finite_demand = match finite_demand {
+            Some(_)
+                if self.finite_eval_budget == 0
+                    || ancestor_items.len() >= MAX_FINITE_DEMAND_DEPTH =>
+            {
+                self.quantity_sensitive = true;
+                downgraded = true;
+                if let Some((cached, _)) = self.lookup_memo(
+                    item_id,
+                    false,
+                    ancestor_items,
+                    ancestor_sources,
+                    None,
+                ) {
+                    return (
+                        cached.estimate.clone(),
+                        cached.used_items.clone(),
+                        cached.used_sources.clone(),
+                        false,
+                        true,
+                    );
+                }
+                None
+            }
+            other => other,
+        };
         // Reuse only steady prices in one fixed round of Hunting quotes.
         // Remaining order size and path-specific pins bypass this shortcut.
-        let track = !ancestor_items.is_empty() && finite_demand.is_none()
-            && (self.hunting.depth > 0 || !self.hunting.quotes.is_empty() || self.has_path_overrides)
+        let track = !ancestor_items.is_empty()
+            && finite_demand.is_none()
             && !self.pinned_branch(item_id, path_key);
-        if track && let Some(price) = self.hunting.contexts.enter(item_id, None, self.hunting.depth, ancestor_items, ancestor_sources) {
+        if track
+            && let Some(mut price) = self.hunting.contexts.enter(
+                item_id,
+                None,
+                self.hunting.depth,
+                ancestor_items,
+                ancestor_sources,
+            )
+        {
+            price.4 |= downgraded;
             self.quantity_sensitive |= price.4;
             return price;
         }
@@ -4397,10 +4737,19 @@ impl<'a> DagOptimizer<'a> {
             finite_demand,
         );
         ancestor_items.pop();
-        let price = (est, used_items, used_sources, hit_ext, qty_sens);
+        let mut price = (est, used_items, used_sources, hit_ext, qty_sens);
         if track {
-            self.hunting.contexts.leave(item_id, None, self.hunting.depth, ancestor_items, ancestor_sources, &price);
+            self.hunting.contexts.leave(
+                item_id,
+                None,
+                self.hunting.depth,
+                ancestor_items,
+                ancestor_sources,
+                &price,
+            );
         }
+        price.4 |= downgraded;
+        self.quantity_sensitive |= price.4;
         price
     }
 
@@ -4427,6 +4776,83 @@ impl<'a> DagOptimizer<'a> {
                 qty_sens,
             );
         }
+        let mut downgraded = false;
+        let finite_demand = match finite_demand {
+            Some(_)
+                if self.finite_eval_budget == 0
+                    || ancestor_items.len() >= MAX_FINITE_DEMAND_DEPTH =>
+            {
+                self.quantity_sensitive = true;
+                downgraded = true;
+                if let Some((cached, _)) = self.lookup_memo(
+                    currency_id,
+                    true,
+                    ancestor_items,
+                    ancestor_sources,
+                    None,
+                ) {
+                    return (
+                        cached.estimate.clone(),
+                        cached.used_items.clone(),
+                        cached.used_sources.clone(),
+                        false,
+                        true,
+                    );
+                }
+                None
+            }
+            other => other,
+        };
+        let track = !ancestor_items.is_empty()
+            && finite_demand.is_none()
+            && !self.pinned_branch(currency_id, path_key);
+        if track
+            && let Some(mut price) = self.hunting.contexts.enter_currency(
+                currency_id,
+                self.hunting.depth,
+                ancestor_items,
+                ancestor_sources,
+            )
+        {
+            price.4 |= downgraded;
+            self.quantity_sensitive |= price.4;
+            return price;
+        }
+        if finite_demand.is_none()
+            && !self.seeding_currency
+            && !self.has_path_overrides
+            && !ancestor_items.is_empty()
+            && !self.curr_memo.contains_key(currency_id)
+        {
+            let saved = self.hunting.contexts.pause_tracking();
+            self.seeding_currency = true;
+            let _ = self.best_unit_for_currency(
+                currency_id,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None,
+            );
+            self.seeding_currency = false;
+            self.hunting.contexts.resume_tracking(saved);
+            if let Some((cached, qty_sens)) = self.lookup_memo(
+                currency_id,
+                true,
+                ancestor_items,
+                ancestor_sources,
+                None,
+            ) {
+                let sens = qty_sens || downgraded;
+                let est = cached.estimate.clone();
+                let used_items = cached.used_items.clone();
+                let used_sources = cached.used_sources.clone();
+                if track {
+                    self.hunting.contexts.pop_and_merge();
+                }
+                self.quantity_sensitive |= sens;
+                return (est, used_items, used_sources, false, sens);
+            }
+        }
         let candidates = self.candidates(currency_id, true, path_key);
         ancestor_items.push(currency_id.to_string());
         let (_, est, used_items, used_sources, hit_ext, qty_sens) = self.pick_best_candidate(
@@ -4440,7 +4866,19 @@ impl<'a> DagOptimizer<'a> {
             finite_demand,
         );
         ancestor_items.pop();
-        (est, used_items, used_sources, hit_ext, qty_sens)
+        let mut price = (est, used_items, used_sources, hit_ext, qty_sens);
+        if track {
+            self.hunting.contexts.leave_currency(
+                currency_id,
+                self.hunting.depth,
+                ancestor_items,
+                ancestor_sources,
+                &price,
+            );
+        }
+        price.4 |= downgraded;
+        self.quantity_sensitive |= price.4;
+        price
     }
 
     fn lookup_memo(
@@ -4579,10 +5017,28 @@ impl<'a> DagOptimizer<'a> {
         }
 
         // Bound distinct finite-demand cache misses on pathological diamond graphs.
+        let mut downgraded = false;
         let finite_demand = match finite_demand {
             Some(fd) if !is_root => {
-                if self.finite_eval_budget == 0 {
+                if self.finite_eval_budget == 0 || proper_anc_len >= MAX_FINITE_DEMAND_DEPTH {
                     self.quantity_sensitive = true;
+                    downgraded = true;
+                    if let Some((cached, _)) = self.lookup_memo(
+                        item_id,
+                        is_currency,
+                        &ancestor_items[..proper_anc_len],
+                        ancestor_sources,
+                        None,
+                    ) {
+                        return (
+                            cached.source_id.clone(),
+                            cached.estimate.clone(),
+                            cached.used_items.clone(),
+                            cached.used_sources.clone(),
+                            false,
+                            true,
+                        );
+                    }
                     None
                 } else {
                     self.finite_eval_budget -= 1;
@@ -4593,9 +5049,10 @@ impl<'a> DagOptimizer<'a> {
         };
 
         let mut hit_external_cycle = false;
-        let mut sub_qty_sensitive = finite_demand.is_some_and(|fd| {
-            !fd.bank_drawn && available_stock(&self.req.profile, item_id, is_currency) > 0
-        });
+        let mut sub_qty_sensitive = downgraded
+            || finite_demand.is_some_and(|fd| {
+                !fd.bank_drawn && available_stock(&self.req.profile, item_id, is_currency) > 0
+            });
 
         // Priority 1: Respect `req.node_overrides` source pin if non-cyclic
         if let Some(ov_sid) = find_override(self.req, path_key.unwrap_or(item_id), item_id)
@@ -4622,6 +5079,7 @@ impl<'a> DagOptimizer<'a> {
                         ancestor_sources,
                         proper_anc_len,
                         finite_demand,
+                        None,
                     );
                 let any_ext = hit_external_cycle || sub_hit_ext;
                 sub_qty_sensitive |= cand_sens;
@@ -4679,6 +5137,7 @@ impl<'a> DagOptimizer<'a> {
                         ancestor_sources,
                         proper_anc_len,
                         finite_demand,
+                        None,
                     );
                 let any_ext = hit_external_cycle || sub_hit_ext;
                 sub_qty_sensitive |= cand_sens;
@@ -4785,8 +5244,26 @@ impl<'a> DagOptimizer<'a> {
             );
         }
 
+        if self.req.objective == ObjectiveMetric::FastestTime {
+            repeatable.sort_by(|a, b| {
+                fastest_time_candidate_priority(&a.kind)
+                    .cmp(&fastest_time_candidate_priority(&b.kind))
+                    .then_with(|| a.source_id.cmp(&b.source_id))
+            });
+        }
+
         let mut best: Option<(MemoUnitResult, f64)> = None;
         for cand in repeatable {
+            let time_bound = if self.req.objective == ObjectiveMetric::FastestTime {
+                best.as_ref().and_then(|(entry, score)| {
+                    (*score > -1e20
+                        && !entry.estimate.uses_bank_fallback
+                        && !entry.estimate.unpriced_hunt)
+                        .then_some(-*score)
+                })
+            } else {
+                None
+            };
             let (est, used_items, used_sources, sub_hit_ext, cand_sens) =
                 self.evaluate_candidate_unit(
                     item_id,
@@ -4796,6 +5273,7 @@ impl<'a> DagOptimizer<'a> {
                     ancestor_sources,
                     proper_anc_len,
                     finite_demand,
+                    time_bound,
                 );
             if sub_hit_ext {
                 hit_external_cycle = true;
@@ -6340,13 +6818,13 @@ fn expand_dag_node(
         let proper = ancestor_items.len();
         ancestor_items.push(item_id.clone());
         let (mut estimate, _, _, _, _) = optimizer.evaluate_candidate_unit(
-            &item_id, &cand, Some(&path_key), ancestor_items, ancestor_sources, proper, node_fd,
+            &item_id, &cand, Some(&path_key), ancestor_items, ancestor_sources, proper, node_fd, None,
         );
         if optimizer.optimistic_hunts && estimate.unpriced_hunt {
             optimizer.optimistic_hunts = false;
             optimizer.clear_memo();
             let (est, _, _, _, _) = optimizer.evaluate_candidate_unit(
-                &item_id, &cand, Some(&path_key), ancestor_items, ancestor_sources, proper, node_fd,
+                &item_id, &cand, Some(&path_key), ancestor_items, ancestor_sources, proper, node_fd, None,
             );
             estimate = est;
         }
@@ -12251,5 +12729,467 @@ mod tests {
         // A single 25-completion loot sample cannot contain exactly 3.5 seeds.
         let seconds = est.active_hours * 3600.;
         assert!((seconds - 50. / 3.5).abs() < 1e-9, "{seconds}");
+    }
+
+    #[test]
+    fn budget_exhausted_finite_demand_reuses_steady_memo_and_contexts() {
+        let catalog = GameCatalog::default();
+        let req = ChainRequest::new(PlayerProfile::default(), ChainTarget::default());
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+        opt.finite_eval_budget = 0;
+
+        let fd = Some(FiniteDemand {
+            units: 5.0,
+            bank_drawn: true,
+        });
+        let parent = vec!["ParentItem".to_string()];
+
+        // 1. Hits steady item_memo / curr_memo even when quantity_invariant == false.
+        let memo_sentinel = MemoUnitResult {
+            source_id: "memo_sentinel".into(),
+            estimate: UnitEstimate {
+                active_hours: 42.0,
+                ..UnitEstimate::default()
+            },
+            used_items: vec!["ItemX".into()],
+            used_sources: vec!["memo_sentinel".into()],
+            quantity_invariant: false,
+        };
+        opt.item_memo.insert("ItemX".into(), memo_sentinel.clone());
+        opt.curr_memo.insert(
+            "CurrX".into(),
+            MemoUnitResult {
+                used_items: vec!["CurrX".into()],
+                ..memo_sentinel
+            },
+        );
+
+        let (item_est, _, _, _, item_sens) =
+            opt.best_unit_for_item("ItemX", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(item_est.active_hours, 42.0);
+        assert!(item_sens);
+        assert!(opt.quantity_sensitive);
+
+        opt.quantity_sensitive = false;
+        let (curr_est, _, _, _, curr_sens) =
+            opt.best_unit_for_currency("CurrX", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(curr_est.active_hours, 42.0);
+        assert!(curr_sens);
+        assert!(opt.quantity_sensitive);
+
+        // 2. Misses steady memo -> hits hunting.contexts without recomputing or tainting.
+        opt.item_memo.clear();
+        opt.curr_memo.clear();
+        opt.quantity_sensitive = false;
+        let ctx_price = (
+            UnitEstimate {
+                active_hours: 77.0,
+                ..UnitEstimate::default()
+            },
+            vec!["ItemY".into()],
+            vec!["ctx_sentinel".into()],
+            false,
+            false,
+        );
+        assert!(opt.hunting.contexts.enter("ItemY", None, 0, &parent, &[]).is_none());
+        opt.hunting
+            .contexts
+            .leave("ItemY", None, 0, &parent, &[], &ctx_price);
+        assert!(opt.hunting.contexts.enter_currency("CurrY", 0, &parent, &[]).is_none());
+        opt.hunting
+            .contexts
+            .leave_currency("CurrY", 0, &parent, &[], &ctx_price);
+
+        let (item_ctx, _, _, _, item_ctx_sens) =
+            opt.best_unit_for_item("ItemY", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(item_ctx.active_hours, 77.0);
+        assert!(item_ctx_sens);
+        assert!(opt.quantity_sensitive);
+
+        opt.quantity_sensitive = false;
+        let (curr_ctx, _, _, _, curr_ctx_sens) =
+            opt.best_unit_for_currency("CurrY", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(curr_ctx.active_hours, 77.0);
+        assert!(curr_ctx_sens);
+        assert!(opt.quantity_sensitive);
+
+        // Steady callers still see untainted qty_sens == false from Contexts.
+        opt.quantity_sensitive = false;
+        let (clean_item, _, _, _, clean_item_sens) =
+            opt.best_unit_for_item("ItemY", None, &mut parent.clone(), &mut vec![], None);
+        assert_eq!(clean_item.active_hours, 77.0);
+        assert!(!clean_item_sens);
+        let (clean_curr, _, _, _, clean_curr_sens) =
+            opt.best_unit_for_currency("CurrY", None, &mut parent.clone(), &mut vec![], None);
+        assert_eq!(clean_curr.active_hours, 77.0);
+        assert!(!clean_curr_sens);
+
+        // 3. Cold downgraded call stores untainted qty_sens == false in Contexts.
+        let (cold_est, _, _, _, cold_sens) =
+            opt.best_unit_for_item("ColdItem", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(cold_est.active_hours, 1e9);
+        assert!(cold_sens);
+        let stored = opt
+            .hunting
+            .contexts
+            .enter("ColdItem", None, 0, &parent, &[])
+            .expect("cold downgraded call must populate hunting.contexts");
+        assert!(!stored.4, "Contexts entry must not be tainted with downgraded=true");
+
+        let (cold_curr_est, _, _, _, cold_curr_sens) =
+            opt.best_unit_for_currency("ColdCurr", None, &mut parent.clone(), &mut vec![], fd);
+        assert_eq!(cold_curr_est.active_hours, 1e9);
+        assert!(cold_curr_sens);
+        assert!(
+            opt.curr_memo.contains_key("ColdCurr"),
+            "cold downgraded currency call must seed curr_memo"
+        );
+        let (_, _, _, _, steady_curr_sens) =
+            opt.best_unit_for_currency("ColdCurr", None, &mut parent.clone(), &mut vec![], None);
+        assert!(!steady_curr_sens, "seeded curr_memo entry must not be tainted with downgraded=true");
+    }
+
+    #[test]
+    fn fastest_time_branch_and_bound_prunes_slower_sources_and_preserves_ties() {
+        let mut catalog = GameCatalog::default();
+        let make_item = |id: &str| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities::default(),
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        };
+        catalog.items.insert("Test:Target".into(), make_item("Test:Target"));
+        catalog.items.insert("Test:DeepMat".into(), make_item("Test:DeepMat"));
+
+        let make_recipe = |id: &str, interval_ms: f64, out: &str, reqs: Vec<ItemQty>| {
+            mi2_data::ArtisanRecipe {
+                id: id.into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: id.into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: interval_ms,
+                steps: 1,
+                ingredients: CostBundle {
+                    items: reqs,
+                    currencies: Vec::new(),
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: out.into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+                goal_categories: Vec::new(),
+            }
+        };
+        catalog
+            .artisan_recipes
+            .insert("Test:aa_fast".into(), make_recipe("Test:aa_fast", 2_000.0, "Test:Target", vec![]));
+        catalog.artisan_recipes.insert(
+            "Test:bb_slow".into(),
+            make_recipe(
+                "Test:bb_slow",
+                10_000.0,
+                "Test:Target",
+                vec![ItemQty {
+                    item_id: "Test:DeepMat".into(),
+                    quantity: 1,
+                }],
+            ),
+        );
+        catalog
+            .artisan_recipes
+            .insert("Test:zz_fast".into(), make_recipe("Test:zz_fast", 2_000.0, "Test:Target", vec![]));
+        catalog.artisan_recipes.insert(
+            "Test:deep_mat".into(),
+            make_recipe("Test:deep_mat", 3_000.0, "Test:DeepMat", vec![]),
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut req = ChainRequest::new(
+            PlayerProfile::default(),
+            ChainTarget::Item {
+                item_id: "Test:Target".into(),
+            },
+        );
+        req.objective = ObjectiveMetric::FastestTime;
+        req.denominator = RateDenominator::WallClockMax;
+        req.mode = CalcMode::TargetQuantity(1);
+        req.self_supply_quantity = true;
+
+        let candidates = catalog
+            .acquisition_index
+            .sources_for_item("Test:Target", &req.profile, false);
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|c| !matches!(c.kind, SourceKind::UseBankStock))
+                .count(),
+            3
+        );
+
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+        let (winner, est, _, _, _, _) = opt.pick_best_candidate(
+            "Test:Target",
+            false,
+            &candidates,
+            true,
+            Some("Test:Target"),
+            &mut vec!["Test:Target".into()],
+            &mut vec![],
+            None,
+        );
+        assert_eq!(winner, "recipe:MelvorBase:Smithing:Test:aa_fast");
+        assert!((est.active_hours * 3600.0 - 2.0).abs() < 1e-6);
+        assert!(
+            opt.standalone_cache
+                .keys()
+                .any(|k| k.1 == "recipe:MelvorBase:Smithing:Test:bb_slow"),
+            "slower recipe should be standalone-priced"
+        );
+        assert!(
+            !opt.standalone_cache.keys().any(|k| k.0 == "Test:DeepMat"),
+            "slower recipe's dependency should be pruned before expansion"
+        );
+    }
+
+    #[test]
+    fn deep_finite_demand_falls_back_to_steady_memo_and_contexts() {
+        let catalog = GameCatalog::default();
+        let req = ChainRequest::new(PlayerProfile::default(), ChainTarget::default());
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+        opt.finite_eval_budget = 100;
+
+        let fd = Some(FiniteDemand {
+            units: 5.0,
+            bank_drawn: true,
+        });
+        let deep_ancestors: Vec<String> = (0..MAX_FINITE_DEMAND_DEPTH)
+            .map(|i| format!("Anc{i}"))
+            .collect();
+
+        // 1. Steady memo hit without consuming finite_eval_budget.
+        let memo_sentinel = MemoUnitResult {
+            source_id: "deep_memo".into(),
+            estimate: UnitEstimate {
+                active_hours: 11.0,
+                ..UnitEstimate::default()
+            },
+            used_items: vec!["DeepItem".into()],
+            used_sources: vec!["deep_memo".into()],
+            quantity_invariant: false,
+        };
+        opt.item_memo.insert("DeepItem".into(), memo_sentinel.clone());
+        opt.curr_memo.insert(
+            "DeepCurr".into(),
+            MemoUnitResult {
+                used_items: vec!["DeepCurr".into()],
+                ..memo_sentinel
+            },
+        );
+        let (est_i, _, _, _, sens_i) =
+            opt.best_unit_for_item("DeepItem", None, &mut deep_ancestors.clone(), &mut vec![], fd);
+        assert_eq!(est_i.active_hours, 11.0);
+        assert!(sens_i);
+        assert_eq!(opt.finite_eval_budget, 100);
+
+        let (est_c, _, _, _, sens_c) = opt.best_unit_for_currency(
+            "DeepCurr",
+            None,
+            &mut deep_ancestors.clone(),
+            &mut vec![],
+            fd,
+        );
+        assert_eq!(est_c.active_hours, 11.0);
+        assert!(sens_c);
+        assert_eq!(opt.finite_eval_budget, 100);
+
+        // 2. Context hit without consuming finite_eval_budget.
+        opt.item_memo.clear();
+        opt.curr_memo.clear();
+        let ctx_price = (
+            UnitEstimate {
+                active_hours: 23.0,
+                ..UnitEstimate::default()
+            },
+            vec!["DeepCtxItem".into()],
+            vec!["deep_ctx".into()],
+            false,
+            false,
+        );
+        assert!(
+            opt.hunting
+                .contexts
+                .enter("DeepCtxItem", None, 0, &deep_ancestors, &[])
+                .is_none()
+        );
+        opt.hunting
+            .contexts
+            .leave("DeepCtxItem", None, 0, &deep_ancestors, &[], &ctx_price);
+        assert!(
+            opt.hunting
+                .contexts
+                .enter_currency("DeepCtxCurr", 0, &deep_ancestors, &[])
+                .is_none()
+        );
+        opt.hunting
+            .contexts
+            .leave_currency("DeepCtxCurr", 0, &deep_ancestors, &[], &ctx_price);
+
+        let (ci, _, _, _, csi) = opt.best_unit_for_item(
+            "DeepCtxItem",
+            None,
+            &mut deep_ancestors.clone(),
+            &mut vec![],
+            fd,
+        );
+        assert_eq!(ci.active_hours, 23.0);
+        assert!(csi);
+        assert_eq!(opt.finite_eval_budget, 100);
+
+        let (cc, _, _, _, csc) = opt.best_unit_for_currency(
+            "DeepCtxCurr",
+            None,
+            &mut deep_ancestors.clone(),
+            &mut vec![],
+            fd,
+        );
+        assert_eq!(cc.active_hours, 23.0);
+        assert!(csc);
+        assert_eq!(opt.finite_eval_budget, 100);
+    }
+
+    #[test]
+    fn currency_under_ancestors_seeds_curr_memo_without_polluting_outer_context() {
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            mi2_data::Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "Gold Pieces".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        let make_item = |id: &str, sell_gp: i64| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: sell_gp,
+            },
+            capabilities: mi2_data::ItemCapabilities::default(),
+            bank_tags: Vec::new(),
+            ignore_completion: false,
+        };
+        catalog.items.insert("Test:FastLog".into(), make_item("Test:FastLog", 10));
+        catalog
+            .items
+            .insert("Test:AncestorOre".into(), make_item("Test:AncestorOre", 1));
+        catalog.woodcutting_recipes.insert(
+            "Test:Tree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "Test:Tree".into(),
+                display_name: "Tree".into(),
+                icon: String::new(),
+                category: Some("MelvorBase:Trees".into()),
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                product: ItemQty {
+                    item_id: "Test:FastLog".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: Vec::new(),
+                random_products_per_cut: Vec::new(),
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.mining_recipes.insert(
+            "Test:OreNode".into(),
+            mi2_data::MiningRecipe {
+                id: "Test:OreNode".into(),
+                display_name: "OreNode".into(),
+                icon: String::new(),
+                category: Some("MelvorBase:Ore".into()),
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 5_000.0,
+                base_product_chance: 1.0,
+                product: ItemQty {
+                    item_id: "Test:AncestorOre".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: Vec::new(),
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: Vec::new(),
+                display_requirements: Vec::new(),
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut req = ChainRequest::new(PlayerProfile::default(), ChainTarget::default());
+        req.mode = CalcMode::TargetQuantity(1);
+        req.fund_gp = true;
+        req.objective = ObjectiveMetric::FastestTime;
+        req.denominator = RateDenominator::WallClockMax;
+
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+        assert!(opt.hunting.contexts.enter("Outer", None, 0, &[], &[]).is_none());
+
+        let (est1, _, _, hit_ext1, _) = opt.best_unit_for_currency(
+            "MelvorBase:GoldPieces",
+            None,
+            &mut vec!["Test:AncestorOre".into()],
+            &mut vec![],
+            None,
+        );
+        assert!(est1.feasible());
+        assert!(!hit_ext1);
+        assert!(opt.curr_memo.contains_key("MelvorBase:GoldPieces"));
+        assert!(opt.hunting.contexts.tracking().is_some());
+        assert!(
+            !opt.hunting
+                .contexts
+                .tracking()
+                .unwrap()
+                .has_item("Test:AncestorOre")
+        );
+
+        let seeded_hours = opt.curr_memo["MelvorBase:GoldPieces"].estimate.active_hours;
+        let (est2, _, _, _, _) = opt.best_unit_for_currency(
+            "MelvorBase:GoldPieces",
+            None,
+            &mut vec!["OtherAncestor".into()],
+            &mut vec![],
+            None,
+        );
+        assert_eq!(est2.active_hours, seeded_hours);
+        assert_eq!(est1.active_hours, seeded_hours);
     }
 }

@@ -729,3 +729,345 @@ fn projected_rank_rewards_are_spendable_once() {
     assert_eq!(profile.owned_pool.consumable_quantity("BLog"), 2);
     assert!(profile.mastery_guild_bonuses.contains("reward"));
 }
+
+#[test]
+fn multi_tier_prep_steps_and_linked_subtraction_preserve_totals() {
+    use mi2_data::{
+        ArtisanRecipe, ChanceItemQty, CostBundle, ItemQty, acquisition::AcquisitionIndex,
+    };
+    let skill = "MelvorBase:Smithing";
+    let mut catalog = GameCatalog::default();
+    for id in ["wheat", "flour", "dough", "pancake"] {
+        catalog.items.insert(id.into(), item(id));
+    }
+    let make_recipe = |id: &str, rskill: &str, ing: Option<(&str, i64)>, prod: &str, ms: f64| {
+        ArtisanRecipe {
+            id: id.into(),
+            skill_id: rskill.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: ms,
+            steps: 1,
+            ingredients: CostBundle {
+                items: ing
+                    .map(|(item_id, quantity)| ItemQty {
+                        item_id: item_id.into(),
+                        quantity,
+                    })
+                    .into_iter()
+                    .collect(),
+                currencies: vec![],
+            },
+            products: vec![ChanceItemQty {
+                item_id: prod.into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        }
+    };
+    // wheat (1s) -> flour (2s) -> dough (3s) -> pancake (4s)
+    catalog.artisan_recipes.insert(
+        "r_wheat".into(),
+        make_recipe("r_wheat", skill, None, "wheat", 1000.0),
+    );
+    catalog.artisan_recipes.insert(
+        "r_flour".into(),
+        make_recipe("r_flour", skill, Some(("wheat", 1)), "flour", 2000.0),
+    );
+    catalog.artisan_recipes.insert(
+        "r_dough".into(),
+        make_recipe("r_dough", skill, Some(("flour", 1)), "dough", 3000.0),
+    );
+    catalog.artisan_recipes.insert(
+        "r_pancake".into(),
+        make_recipe("r_pancake", skill, Some(("dough", 1)), "pancake", 4000.0),
+    );
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    add_task(
+        &mut catalog,
+        skill,
+        "t1",
+        json!({"Type":"MelvorBase:ArtisanCreateRecipe","Data":{"Recipe":"r_pancake","MaxProgress":2}}),
+    );
+    add_task(
+        &mut catalog,
+        skill,
+        "t2",
+        json!({"Type":"MelvorBase:ArtisanCreateRecipe","Data":{"Recipe":"r_pancake","MaxProgress":5}}),
+    );
+    catalog
+        .mastery_guild_tasks
+        .get_mut("t2")
+        .unwrap()
+        .linked_task = Some("t1".into());
+
+    // Empty bank: 5 pancakes = 20s active + 5*(3+2+1)s = 30s prep -> 50s total
+    let rep_empty = rush(&catalog, skill);
+    assert_eq!(rep_empty.recommended_steps.len(), 2);
+    let total_active_s: f64 = rep_empty
+        .recommended_steps
+        .iter()
+        .map(|s| s.active_hours * 3600.0)
+        .sum();
+    let total_prep_s: f64 = rep_empty
+        .recommended_steps
+        .iter()
+        .map(|s| s.prep_hours * 3600.0)
+        .sum();
+    assert!((total_active_s - 20.0).abs() < 1e-4, "{total_active_s}");
+    assert!((total_prep_s - 30.0).abs() < 1e-4, "{total_prep_s}");
+    for step in &rep_empty.recommended_steps {
+        assert!(
+            ((step.active_hours + step.prep_hours) - step.incremental_hours).abs() < 1e-9,
+            "{step:#?}"
+        );
+    }
+    let dough_qty: u64 = rep_empty
+        .recommended_steps
+        .iter()
+        .flat_map(|s| &s.prep_steps)
+        .filter(|p| p.item_id == "dough" && p.kind != "bank")
+        .map(|p| p.qty_to_produce)
+        .sum();
+    let flour_qty: u64 = rep_empty
+        .recommended_steps
+        .iter()
+        .flat_map(|s| &s.prep_steps)
+        .filter(|p| p.item_id == "flour" && p.kind != "bank")
+        .map(|p| p.qty_to_produce)
+        .sum();
+    let wheat_qty: u64 = rep_empty
+        .recommended_steps
+        .iter()
+        .flat_map(|s| &s.prep_steps)
+        .filter(|p| p.item_id == "wheat" && p.kind != "bank")
+        .map(|p| p.qty_to_produce)
+        .sum();
+    assert_eq!(dough_qty, 5);
+    assert_eq!(flour_qty, 5);
+    assert_eq!(wheat_qty, 5);
+    assert!(
+        rep_empty.recommended_steps[0]
+            .prep_steps
+            .iter()
+            .any(|p| p.item_id == "dough" && p.depth == 0)
+    );
+    assert!(
+        rep_empty.recommended_steps[0]
+            .prep_steps
+            .iter()
+            .any(|p| p.item_id == "flour" && p.depth == 1)
+    );
+    assert!(
+        rep_empty.recommended_steps[0]
+            .prep_steps
+            .iter()
+            .any(|p| p.item_id == "wheat" && p.depth == 2)
+    );
+
+    // Partial bank: 1 dough and 2 flour on hand -> emits bank_inputs for dough and bank leaf for flour
+    let mut profile = PlayerProfile::default();
+    profile.owned_pool.set_bank_quantity("dough", 1);
+    profile.owned_pool.set_bank_quantity("flour", 2);
+    let rep_bank = rush_with(&catalog, skill, profile);
+    assert!(
+        rep_bank.recommended_steps[0]
+            .bank_inputs
+            .iter()
+            .any(|b| b.item_id == "dough" && b.qty_from_bank == 1)
+    );
+    let flour_banked: u64 = rep_bank
+        .recommended_steps
+        .iter()
+        .flat_map(|s| &s.prep_steps)
+        .filter(|p| p.item_id == "flour")
+        .map(|p| p.qty_from_bank)
+        .sum();
+    let flour_crafted: u64 = rep_bank
+        .recommended_steps
+        .iter()
+        .flat_map(|s| &s.prep_steps)
+        .filter(|p| p.item_id == "flour")
+        .map(|p| p.qty_to_produce)
+        .sum();
+    assert_eq!(flour_banked, 2, "{:#?}", rep_bank.recommended_steps);
+    assert_eq!(flour_crafted, 2, "{:#?}", rep_bank.recommended_steps);
+    let bank_prep_s: f64 = rep_bank
+        .recommended_steps
+        .iter()
+        .map(|s| s.prep_hours * 3600.0)
+        .sum();
+    // 4 dough (12s) + 2 flour (4s) + 2 wheat (2s) = 18s
+    assert!((bank_prep_s - 18.0).abs() < 1e-4, "{bank_prep_s}");
+}
+
+#[test]
+fn non_hunting_self_sustain_consumables_are_priced_in_inputs_and_prep_steps() {
+    use mi2_data::{
+        ArtisanRecipe, ChanceItemQty, CostBundle, ItemQty, ToolbeltCapability,
+        acquisition::AcquisitionIndex,
+        profile::{ConsumableSlotConfig, DepletionMode},
+    };
+    let skill = "MelvorBase:Smithing";
+    let mut catalog = GameCatalog::default();
+    for id in ["bar", "potion"] {
+        catalog.items.insert(id.into(), item(id));
+    }
+    catalog
+        .items
+        .get_mut("potion")
+        .unwrap()
+        .capabilities
+        .toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "potion".into(),
+        requirements: vec![],
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![],
+    });
+    catalog.artisan_recipes.insert(
+        "r_potion".into(),
+        ArtisanRecipe {
+            id: "r_potion".into(),
+            skill_id: skill.into(),
+            display_name: "Potion".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 5000.0,
+            steps: 1,
+            ingredients: CostBundle::default(),
+            products: vec![ChanceItemQty {
+                item_id: "potion".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        },
+    );
+    catalog.artisan_recipes.insert(
+        "r_bar".into(),
+        ArtisanRecipe {
+            id: "r_bar".into(),
+            skill_id: skill.into(),
+            display_name: "Bar".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 1000.0,
+            steps: 1,
+            ingredients: CostBundle {
+                items: vec![],
+                currencies: vec![],
+            },
+            products: vec![ChanceItemQty {
+                item_id: "bar".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+            goal_categories: vec![],
+        },
+    );
+    let _ = ItemQty {
+        item_id: String::new(),
+        quantity: 0,
+    };
+    catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+    let outcome = SkillTrialOutcome {
+        actions_completed: 4,
+        consumables_consumed: std::collections::BTreeMap::from([("potion".into(), 4)]),
+        ..Default::default()
+    };
+    let loadout = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new("potion", DepletionMode::SelfSustain)),
+        ..Default::default()
+    };
+    let inputs = supplies::Inputs::from_trial(&outcome, Some(&loadout), false, false, 1.0);
+    assert_eq!(inputs.per_hour.get("potion").copied(), Some(4.0));
+    let deplete_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new("potion", DepletionMode::Deplete)),
+        ..Default::default()
+    };
+    let depleted_inputs =
+        supplies::Inputs::from_trial(&outcome, Some(&deplete_lo), false, false, 1.0);
+    assert!(!depleted_inputs.per_hour.contains_key("potion"));
+    let profile = PlayerProfile::default();
+    let token = SimJobToken::new();
+    let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
+    let bill = prices.quote(&inputs, 1.0).unwrap();
+    assert!((bill.hours * 3600.0 - 20.0).abs() < 1e-4, "{bill:#?}");
+    assert!(bill.prep_steps.iter().any(|p| p.item_id == "potion" && p.qty_to_produce == 4));
+}
+
+#[test]
+fn subtract_breakdown_deducts_bank_to_craft_transition_without_double_count() {
+    let mk = |source_label: &str, kind: &str, qty_needed: u64, qty_from_bank: u64, qty_to_produce: u64, hours: f64| {
+        MasteryPrepStep {
+            item_id: "flour".into(),
+            item_name: "Flour".into(),
+            icon: String::new(),
+            source_label: source_label.into(),
+            skill_id: (kind != "bank").then(|| "MelvorBase:Cooking".into()),
+            skill_name: (kind != "bank").then(|| "Cooking".into()),
+            kind: kind.into(),
+            qty_needed,
+            qty_from_bank,
+            qty_to_produce,
+            hours,
+            is_passive: false,
+            gp_cost: 0.0,
+            depth: 1,
+            parent_item_id: Some("dough".into()),
+            parent_item_name: Some("Dough".into()),
+            target: None,
+        }
+    };
+    let step1 = supplies::Bill {
+        prep_steps: vec![mk("Flour (from bank)", "bank", 2, 2, 0, 0.0)],
+        ..Default::default()
+    };
+    let mut step2 = supplies::Bill {
+        prep_steps: vec![mk("Mill Flour", "craft", 4, 2, 2, 4.0 / 3600.0)],
+        ..Default::default()
+    };
+    step2.subtract_breakdown(&step1);
+    assert_eq!(step2.prep_steps.len(), 1, "{:#?}", step2.prep_steps);
+    let flour = &step2.prep_steps[0];
+    assert_eq!(flour.qty_needed, 2);
+    assert_eq!(flour.qty_from_bank, 0);
+    assert_eq!(flour.qty_to_produce, 2);
+    assert!((flour.hours * 3600.0 - 4.0).abs() < 1e-6);
+    assert_eq!(step1.prep_steps[0].qty_from_bank + flour.qty_from_bank, 2);
+
+    // Also handle supplier change across different depth/parent (item_id fallback).
+    let prev_alt = supplies::Bill {
+        prep_steps: vec![MasteryPrepStep {
+            depth: 2,
+            parent_item_id: Some("batter".into()),
+            ..mk("Buy Flour", "shop", 1, 0, 1, 0.0)
+        }],
+        ..Default::default()
+    };
+    let mut cur_alt = supplies::Bill {
+        prep_steps: vec![mk("Mill Flour", "craft", 3, 0, 3, 6.0 / 3600.0)],
+        ..Default::default()
+    };
+    cur_alt.subtract_breakdown(&prev_alt);
+    assert_eq!(cur_alt.prep_steps[0].qty_to_produce, 2);
+    assert_eq!(cur_alt.prep_steps[0].qty_needed, 2);
+}
