@@ -287,6 +287,39 @@ fn clear_loadout_quantity_overrides(loadout: &mut SkillLoadout) {
     }
 }
 
+pub(super) fn normalize_self_sustain_to_deplete(loadout: &mut SkillLoadout) {
+    for slot in [
+        &mut loadout.food,
+        &mut loadout.potion,
+        &mut loadout.bait,
+        &mut loadout.trap,
+        &mut loadout.ammo,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(loadout.extra_consumables.values_mut())
+    {
+        if slot.depletion_mode == DepletionMode::SelfSustain {
+            slot.depletion_mode = DepletionMode::Deplete;
+        }
+    }
+    if loadout.rune_depletion_mode == DepletionMode::SelfSustain {
+        loadout.rune_depletion_mode = DepletionMode::Deplete;
+    }
+    if loadout.prayer_depletion_mode == DepletionMode::SelfSustain {
+        loadout.prayer_depletion_mode = DepletionMode::Deplete;
+    }
+}
+
+fn normalize_profile_self_sustain_to_deplete(profile: &mut PlayerProfile) {
+    for lo in profile.skill_loadouts.values_mut() {
+        normalize_self_sustain_to_deplete(lo);
+    }
+    for lo in profile.slayer_preferences.enemy_loadouts.values_mut() {
+        normalize_self_sustain_to_deplete(lo);
+    }
+}
+
 pub(crate) fn make_infinite_consumables_loadout(
     catalog: &GameCatalog,
     loadout: &SkillLoadout,
@@ -491,6 +524,9 @@ fn is_halting_deplete_consumable(
     item_id: &str,
     ignore_unlock_requirements: bool,
 ) -> bool {
+    let mut norm = loadout.clone();
+    normalize_self_sustain_to_deplete(&mut norm);
+    let loadout = &norm;
     if target_can_take_damage(target)
         && loadout.food.as_ref().is_some_and(|c| {
             c.enabled && c.item_id == item_id && c.depletion_mode == DepletionMode::Deplete
@@ -691,7 +727,7 @@ pub fn evaluate_afk_schedule_plan(
     let offline_cap = effective_offline_cap_hours(schedule, profile);
     let trials = trials.clamp(4, 256);
 
-    let mut state = Ledgers::new(CycleState::new(catalog, profile, assignments), trials);
+    let mut state = Ledgers::new(CycleState::new(catalog, profile, assignments, false), trials);
 
     let mut block_reports = Vec::with_capacity(block_durations.len());
     let mut all_warnings = Vec::new();
@@ -847,56 +883,179 @@ fn simulate_single_block(
     } else {
         None
     };
-    if offers.supplies(&step.node_path_key)
-        && let ChainTarget::SkillAction(target) = &step.target
-    {
+    // After `check_block` preserves `SelfSustain` full-window checks, replay finite debits,
+    // shop auto-buys, and P90 shortfall tracking identically to `Deplete`.
+    normalize_self_sustain_to_deplete(&mut block_loadout);
+    if offers.supplies(&step.node_path_key) {
         // A funded, checked order takes precedence over one independent
         // projection. Failed full orders fall back to an affordable prefix.
         let checked = supplies.as_ref().filter(|s| s.meets_target);
-        let cfg = SkillSimConfig {
-            stop_condition: StopCondition::DurationHours(effective_cap),
-            progression_mode: ProgressionMode::FrozenSnapshot,
-            max_duration_hours: effective_cap + 0.5,
-            enforce_ingredient_stock: false,
-            ignore_unlock_requirements: preview_locked,
-            time_weather: Some(state.profile.time_weather.clone()),
-            cancel_token: Some(token.clone()),
-            ..Default::default()
-        };
-        for state in &mut ledgers.states {
-            if checked.is_some_and(|stock| offers.try_buy_exact(catalog, state, &stock.recommended))
-            {
-                state.sync_balances();
-                continue;
-            }
-            offers.buy_for_actions(catalog, state, |profile, limit| {
-                if token.is_cancelled() {
-                    return Err(SimError::Cancelled);
-                }
-                let mut settings = cfg.clone();
-                if let Some(actions) = limit {
-                    settings.stop_condition = StopCondition::Actions(actions);
-                }
-                let probe = simulate_skill_trial(
-                    catalog,
-                    profile,
-                    &inf_loadout,
-                    target,
-                    &settings,
-                    &mut Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E),
-                );
-                if probe.stop_reason == StopReason::Cancelled {
-                    return Err(SimError::Cancelled);
-                }
-                let mut inputs = crate::stock::skill_costs(&probe);
-                for (id, qty) in crate::stock::skill_consumables(&probe, &block_loadout) {
-                    if is_step_deplete_item(catalog, &block_loadout, &id) && offers.provides(&id) {
-                        *inputs.entry(id).or_default() += qty;
+        match &step.target {
+            ChainTarget::SkillAction(target) => {
+                let cfg = SkillSimConfig {
+                    stop_condition: StopCondition::DurationHours(effective_cap),
+                    progression_mode: ProgressionMode::FrozenSnapshot,
+                    max_duration_hours: effective_cap + 0.5,
+                    enforce_ingredient_stock: false,
+                    ignore_unlock_requirements: preview_locked,
+                    time_weather: Some(state.profile.time_weather.clone()),
+                    cancel_token: Some(token.clone()),
+                    ..Default::default()
+                };
+                for state in &mut ledgers.states {
+                    if checked
+                        .is_some_and(|stock| offers.try_buy_exact(catalog, state, &stock.recommended))
+                    {
+                        state.sync_balances();
+                        continue;
                     }
+                    offers.buy_for_actions(catalog, state, |profile, limit| {
+                        if token.is_cancelled() {
+                            return Err(SimError::Cancelled);
+                        }
+                        let mut settings = cfg.clone();
+                        if let Some(actions) = limit {
+                            settings.stop_condition = StopCondition::Actions(actions);
+                        }
+                        let probe = simulate_skill_trial(
+                            catalog,
+                            profile,
+                            &inf_loadout,
+                            target,
+                            &settings,
+                            &mut Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E),
+                        );
+                        if probe.stop_reason == StopReason::Cancelled {
+                            return Err(SimError::Cancelled);
+                        }
+                        let mut inputs = crate::stock::skill_costs(&probe);
+                        for (id, qty) in crate::stock::skill_consumables(&probe, &block_loadout) {
+                            if is_step_deplete_item_with_unlocks(
+                                catalog,
+                                Some(profile),
+                                &block_loadout,
+                                &id,
+                                preview_locked,
+                            ) && offers.provides(&id)
+                            {
+                                *inputs.entry(id).or_default() += qty;
+                            }
+                        }
+                        Ok((probe.actions_completed, inputs))
+                    })?;
+                    state.sync_balances();
                 }
-                Ok((probe.actions_completed, inputs))
-            })?;
-            state.sync_balances();
+            }
+            ChainTarget::Combat(ct) => {
+                let cfg = CombatSimConfig {
+                    cancel_token: Some(token.clone()),
+                    progression_mode: ProgressionMode::FrozenSnapshot,
+                    stop_on_death: false,
+                    max_duration_hours: effective_cap + 0.5,
+                    time_weather: Some(state.profile.time_weather.clone()),
+                    ignore_unlock_requirements: preview_locked,
+                    ..CombatSimConfig::default()
+                };
+                for state in &mut ledgers.states {
+                    if checked
+                        .is_some_and(|stock| offers.try_buy_exact(catalog, state, &stock.recommended))
+                    {
+                        state.sync_balances();
+                        continue;
+                    }
+                    offers.buy_for_actions(catalog, state, |profile, limit| {
+                        if token.is_cancelled() {
+                            return Err(SimError::Cancelled);
+                        }
+                        let mut probe_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E);
+                        let (done, paid) = if let Some(actions) = limit {
+                            let stop = match ct {
+                                CombatTarget::Dungeon(_) => CombatStopCondition::DungeonClears(actions),
+                                _ => CombatStopCondition::Kills(actions),
+                            };
+                            let mut probe_prof = profile.clone();
+                            if matches!(ct, CombatTarget::SlayerMaster(_)) {
+                                for kit in probe_prof.slayer_preferences.enemy_loadouts.values_mut() {
+                                    *kit = make_infinite_consumables_loadout(catalog, kit);
+                                }
+                            }
+                            let res = crate::combat::simulate_combat_trial_with_config(
+                                catalog,
+                                &probe_prof,
+                                &inf_loadout,
+                                ct,
+                                stop,
+                                cache,
+                                &cfg,
+                                &mut probe_rng,
+                            )
+                            .into_inventory();
+                            if res.stop_reason == CombatStopReason::Cancelled {
+                                return Err(SimError::Cancelled);
+                            }
+                            let mut paid = res.food_consumed_by_item.clone();
+                            crate::stock::add(&mut paid, &res.ammo_consumed_by_item);
+                            crate::stock::add(&mut paid, &res.runes_consumed);
+                            crate::stock::add(&mut paid, &res.consumables_consumed);
+                            let done = match ct {
+                                CombatTarget::Dungeon(_) => res.dungeon_clears,
+                                _ => res.kills,
+                            };
+                            (done, paid)
+                        } else {
+                            let draw = fight::Draw::run(
+                                catalog,
+                                profile,
+                                &inf_loadout,
+                                ct,
+                                effective_cap,
+                                cache,
+                                &cfg,
+                                &mut probe_rng,
+                                true,
+                            );
+                            if draw.result.stop_reason == CombatStopReason::Cancelled {
+                                return Err(SimError::Cancelled);
+                            }
+                            let done = match ct {
+                                CombatTarget::Dungeon(_) => draw.result.dungeon_clears,
+                                _ => draw.result.kills,
+                            };
+                            (done, draw.paid)
+                        };
+                        let mut inputs = ScheduleStock::new();
+                        for (id, qty) in paid {
+                            if qty == 0 || !offers.provides(&id) {
+                                continue;
+                            }
+                            let finite = is_step_deplete_item_with_unlocks(
+                                catalog,
+                                Some(profile),
+                                &block_loadout,
+                                &id,
+                                preview_locked,
+                            ) || fight::enemy_kits(catalog, profile, &step.target, preview_locked)
+                                .any(|kit| {
+                                    let mut kn = kit.clone();
+                                    normalize_self_sustain_to_deplete(&mut kn);
+                                    is_step_deplete_item_with_unlocks(
+                                        catalog,
+                                        Some(profile),
+                                        &kn,
+                                        &id,
+                                        preview_locked,
+                                    )
+                                });
+                            if finite {
+                                *inputs.entry(id).or_default() += qty;
+                            }
+                        }
+                        Ok((done, inputs))
+                    })?;
+                    state.sync_balances();
+                }
+            }
+            _ => {}
         }
     }
     if let Some(order) = &mut supplies {
@@ -1128,7 +1287,15 @@ fn simulate_single_block(
                     let state = ledgers.trial(t);
                     let inv = &state.inventory;
                     let prayer_points = state.available_currency(PRAYER_POINTS_CURRENCY);
-                    let block_profile = &state.profile;
+                    let block_profile_owned;
+                    let block_profile = if matches!(ct, CombatTarget::SlayerMaster(_)) {
+                        let mut p = state.profile.clone();
+                        normalize_profile_self_sustain_to_deplete(&mut p);
+                        block_profile_owned = p;
+                        &block_profile_owned
+                    } else {
+                        &state.profile
+                    };
                     let draw = fight::Draw::run(
                         catalog,
                         block_profile,
@@ -1307,6 +1474,7 @@ fn simulate_single_block(
         step,
         block_index,
         block_hours,
+        preview_locked,
     );
 
     if inherent_lethal_hit {
@@ -1378,6 +1546,7 @@ pub(crate) fn extract_schedule_candidates(
     catalog: &GameCatalog,
     plan: &ResolvedDagPlan,
     max_block_hours: f64,
+    preview_locked: bool,
 ) -> (Vec<ScheduleStepCandidate>, Option<usize>, BTreeSet<String>) {
     let mut shop_items = BTreeSet::new();
     for node in &plan.nodes {
@@ -1434,26 +1603,26 @@ pub(crate) fn extract_schedule_candidates(
         // - Has finite `Deplete` food/ammo/trap/runes that can run out within `max_block_hours`.
         let costs = source_direct_costs(catalog, &node.source_kind);
         let has_ingredient = costs.items.iter().any(|i| i.quantity > 0);
+        let mut norm_lo = node.loadout.clone();
+        normalize_self_sustain_to_deplete(&mut norm_lo);
         let food_bounded = target_can_take_damage(&target)
-            && node
-                .loadout
+            && norm_lo
                 .food
                 .as_ref()
                 .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete);
         let ammo_bounded = matches!(&target, ChainTarget::Combat(_))
-            && resolved_ammo_item_id(catalog, &node.loadout)
-                .is_some_and(|aid| is_ammo_deplete(catalog, &node.loadout, &aid));
-        let rune_bounded = node.loadout.rune_depletion_mode == DepletionMode::Deplete
+            && resolved_ammo_item_id(catalog, &norm_lo)
+                .is_some_and(|aid| is_ammo_deplete(catalog, &norm_lo, &aid));
+        let rune_bounded = norm_lo.rune_depletion_mode == DepletionMode::Deplete
             && crate::combat::resolved_loadout_spell_id(
                 catalog,
                 Some(&plan.active_working_profile),
-                &node.loadout,
-                false,
+                &norm_lo,
+                preview_locked,
             )
             .is_some();
         let trap_bounded = matches!(&target, ChainTarget::SkillAction(st) if st.skill_id() == "MelvorBase:Hunting")
-            && node
-                .loadout
+            && norm_lo
                 .trap
                 .as_ref()
                 .is_some_and(|c| c.enabled && c.depletion_mode == DepletionMode::Deplete);
@@ -1606,8 +1775,16 @@ fn profile_step_fast(
                     .entry(f.item_id.clone())
                     .or_insert(res.food_consumed);
             }
+            let mut norm_lo = step.loadout.clone();
+            normalize_self_sustain_to_deplete(&mut norm_lo);
             for (cid, q) in cons_all {
-                if is_step_deplete_item(catalog, &step.loadout, &cid) {
+                if is_step_deplete_item_with_unlocks(
+                    catalog,
+                    Some(base_profile),
+                    &norm_lo,
+                    &cid,
+                    preview_locked,
+                ) {
                     *fp.consumed_deplete_per_hr.entry(cid.clone()).or_insert(0.0) += q as f64 / h;
                 }
                 gp -= (q as f64 * item_opportunity_value_gp(catalog, &cid)) / h;
@@ -1696,22 +1873,28 @@ fn profile_step_fast(
                     gp -= q as f64 / h;
                 }
             }
+            let mut norm_lo = step.loadout.clone();
+            normalize_self_sustain_to_deplete(&mut norm_lo);
             let finite = |id: &str| {
                 is_step_deplete_item_with_unlocks(
                     catalog,
                     Some(base_profile),
-                    &step.loadout,
+                    &norm_lo,
                     id,
                     preview_locked,
-                ) || fight::enemy_kits(catalog, base_profile, &step.target).any(|kit| {
-                    is_step_deplete_item_with_unlocks(
-                        catalog,
-                        Some(base_profile),
-                        kit,
-                        id,
-                        preview_locked,
-                    )
-                })
+                ) || fight::enemy_kits(catalog, base_profile, &step.target, preview_locked).any(
+                    |kit| {
+                        let mut kn = kit.clone();
+                        normalize_self_sustain_to_deplete(&mut kn);
+                        is_step_deplete_item_with_unlocks(
+                            catalog,
+                            Some(base_profile),
+                            &kn,
+                            id,
+                            preview_locked,
+                        )
+                    },
+                )
             };
             if res.prayer_points_consumed > 0 && finite(PRAYER_POINTS_CURRENCY) {
                 fp.prayer_points_consumed_per_hr += res.prayer_points_consumed as f64 / h;
@@ -1799,6 +1982,7 @@ fn fast_evaluate_assignment(
     assignment: &[usize],
     root_step_idx: usize,
     target_skill_id: Option<&str>,
+    preview_locked: bool,
 ) -> FastPlanScore {
     let mut inv = start.stock.clone();
     let mut orders = ScheduleStock::new();
@@ -1879,7 +2063,7 @@ fn fast_evaluate_assignment(
                     &step.target,
                     &step.loadout,
                     cid,
-                    false,
+                    preview_locked,
                 ) {
                     stock_run_h = stock_run_h.min(run_h);
                 }
@@ -2051,6 +2235,7 @@ fn compute_continuous_balanced_blocks(
     passive_supplied: &BTreeSet<String>,
     root_step_idx: usize,
     total_hours: f64,
+    preview_locked: bool,
 ) -> Option<(Vec<f64>, Vec<usize>)> {
     if candidates.len() < 2 || root_step_idx >= candidates.len() || total_hours <= 1e-6 {
         return None;
@@ -2102,7 +2287,7 @@ fn compute_continuous_balanced_blocks(
                                 &step.target,
                                 &step.loadout,
                                 id,
-                                false,
+                                preview_locked,
                             )
                         })
                         .map(|(id, &r)| (id.as_str(), r * h_i)),
@@ -2117,7 +2302,7 @@ fn compute_continuous_balanced_blocks(
                         &step.target,
                         &step.loadout,
                         id,
-                        false,
+                        preview_locked,
                     )
                 })
                 .map(|(id, &r)| (id.as_str(), r * h_i));
@@ -2323,10 +2508,15 @@ pub(crate) fn optimize_afk_schedule_for_plan(
     let max_block = blocks.iter().copied().fold(0.0_f64, f64::max);
 
     let (candidates, explicit_root_idx, shop_items) =
-        extract_schedule_candidates(catalog, plan, max_block);
+        extract_schedule_candidates(catalog, plan, max_block, req.preview_locked);
     let offers = Offers::new(catalog, plan, req);
     let trials = req.stage1_trials.clamp(8, 24);
-    let mut base = CycleState::new(catalog, &plan.active_working_profile, &candidates);
+    let mut base = CycleState::new(
+        catalog,
+        &plan.active_working_profile,
+        &candidates,
+        req.preview_locked,
+    );
     base.profile.afk_schedule = schedule.clone();
     if candidates.is_empty() {
         let run = ProductionRun {
@@ -2411,6 +2601,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
             &[root_step_idx],
             root_step_idx,
             plan.target_skill_id.as_deref(),
+            req.preview_locked,
         );
         let needs_delivery = passive_root
             && source_direct_costs(catalog, &root.source_kind)
@@ -2545,6 +2736,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
             &passive_supplied,
             root_step_idx,
             cycle_hours,
+            req.preview_locked,
         )
     } else {
         None
@@ -2574,6 +2766,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
                 &cur,
                 root_step_idx,
                 plan.target_skill_id.as_deref(),
+                req.preview_locked,
             );
             let sc = score_fast_plan(&eval, req, passive_root);
             if best_score.as_ref().is_none_or(|best| sc > *best) {
@@ -2609,6 +2802,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
                 &cur,
                 root_step_idx,
                 plan.target_skill_id.as_deref(),
+                req.preview_locked,
             ),
             req,
             passive_root,
@@ -2641,6 +2835,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
                             &cur,
                             root_step_idx,
                             plan.target_skill_id.as_deref(),
+                            req.preview_locked,
                         ),
                         req,
                         passive_root,
@@ -2899,7 +3094,7 @@ mod timing_tests {
         let arrivals =
             [0.25, 0.75, 1.5].map(|hour| (hour, ScheduleStock::from([("Flour".into(), 1)])));
         let mut state = Ledgers::new(
-            CycleState::new(&GameCatalog::default(), &PlayerProfile::default(), &[]),
+            CycleState::new(&GameCatalog::default(), &PlayerProfile::default(), &[], false),
             1,
         );
         state.states[0].passive.deliveries = arrivals.into();

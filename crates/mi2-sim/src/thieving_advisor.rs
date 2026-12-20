@@ -61,6 +61,7 @@ pub struct ThievingSafetyAdvisory {
 fn extract_thieving_mods(
     mods: &[ComponentModifier],
     recipe: &ThievingRecipe,
+    allow_template_placeholder: bool,
 ) -> (f64, f64, f64, f64) {
     let mut flat_stealth = 0.0;
     let mut pct_stealth = 0.0;
@@ -83,6 +84,7 @@ fn extract_thieving_mods(
                         || id == recipe.category
                         || recipe.recipe_type.as_deref() == Some(id)
                         || id == "MelvorBase:Thieving"
+                        || (allow_template_placeholder && id == "Placeholder:Placeholder")
                 })
             }),
         };
@@ -109,11 +111,11 @@ fn compute_player_max_hp(
     ctx.time_weather = Some(profile.time_weather.clone());
     ctx.require_consumable_stock = true;
     let combat_stats = aggregate_stats(catalog, profile, loadout, &ctx);
-    let hp_lvl = f64::from(profile.skill_level("MelvorBase:Hitpoints").max(10));
+    let hp_lvl = f64::from(profile.skill_level("MelvorBase:Hitpoints").max(1));
     let base_hp = hp_lvl * 10.0;
-    let flat_hp = combat_stats.component_value("MelvorBase:Hitpoints", "FlatMaxHitpoints");
-    let pct_hp = combat_stats.component_value("MelvorBase:Hitpoints", "PercentMaxHitpoints");
-    combine_group_a(base_hp, flat_hp, pct_hp).floor().max(100.0)
+    let flat_hp = combat_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints");
+    let pct_hp = combat_stats.component_value("MelvorBase:Character", "PercentMaxHitpoints");
+    (base_hp * (1.0 + pct_hp) + flat_hp).floor().max(1.0)
 }
 
 /// Evaluates exact Thieving success rate, food/Auto-Eat safety, stealth deficit vs
@@ -186,23 +188,37 @@ pub fn evaluate_thieving_advisory(
 
     let pct_mult = (1.0 + pct_stealth).max(0.1);
     let levels_needed_for_threshold = if stealth_needed_for_threshold > 0 {
-        ((stealth_needed_for_threshold as f64) / pct_mult)
+        ((required_stealth_for_threshold / pct_mult - (f64::from(thieving_lvl) + flat_stealth))
+            - 1e-9)
             .ceil()
             .max(1.0) as u32
     } else {
         0
     };
     let levels_needed_for_100 = if stealth_needed_for_100 > 0 {
-        ((stealth_needed_for_100 as f64) / pct_mult).ceil().max(1.0) as u32
+        ((required_stealth_for_100 / pct_mult - (f64::from(thieving_lvl) + flat_stealth)) - 1e-9)
+            .ceil()
+            .max(1.0) as u32
     } else {
         0
     };
 
     // Food & Auto-Eat safety evaluation
     let max_hitpoints = compute_player_max_hp(catalog, profile, loadout);
-    let ae_cfg = stats.build_auto_eat_config(catalog, loadout, max_hitpoints);
-    let auto_eat_threshold_hp = max_hitpoints * ae_cfg.threshold_fraction;
-    let food_equipped_name = loadout
+    let has_usable_food = loadout.food.as_ref().is_some_and(|f| {
+        f.enabled
+            && (f.depletion_mode != mi2_data::profile::DepletionMode::Deplete
+                || f.quantity_override.unwrap_or_else(|| {
+                    profile.owned_pool.consumable_quantity(&f.item_id)
+                }) > 0)
+    });
+    let mut effective_loadout = loadout.clone();
+    if !has_usable_food {
+        effective_loadout.food = None;
+    }
+    let ae_cfg = stats.build_auto_eat_config(catalog, &effective_loadout, max_hitpoints);
+    let auto_eat_threshold_hp = ae_cfg.threshold_hp();
+    let food_equipped_name = effective_loadout
         .food
         .as_ref()
         .filter(|f| f.enabled)
@@ -222,18 +238,21 @@ pub fn evaluate_thieving_advisory(
     let needs_food =
         success_chance < 0.9999 && recipe.damage > 0 && damage_avoidance_chance < 0.9999;
 
-    let estimated_food_per_hr = if needs_food && ae_cfg.food_healing > 0.0 {
-        let effective_heal = ae_cfg.food_healing * ae_cfg.efficiency;
-        let raw_food = damage_per_hr / effective_heal.max(1.0);
+    let raw_effective_heal = ae_cfg.auto_eat_healing();
+    let headroom = (ae_cfg.max_hp.max(1.0) - auto_eat_threshold_hp).max(1.0);
+    let capped_effective_heal = raw_effective_heal.min(headroom);
+    let estimated_food_per_hr = if needs_food && capped_effective_heal > 0.0 {
+        let raw_food = damage_per_hr / capped_effective_heal;
         raw_food * (1.0 - ae_cfg.food_preservation_chance.clamp(0.0, 1.0))
     } else {
         0.0
     };
 
     let lethal_oneshot_warning = needs_food
-        && (food_equipped_name.is_none()
+        && (!has_usable_food
             || ae_cfg.threshold_fraction <= 0.0
-            || (recipe.damage as f64) >= auto_eat_threshold_hp);
+            || raw_effective_heal <= 0.0
+            || (recipe.damage as f64) > ae_cfg.safe_max_hit());
 
     let meets_threshold = success_chance + 1e-6 >= threshold;
 
@@ -275,7 +294,7 @@ pub fn evaluate_thieving_advisory(
                 continue;
             }
             let owned_mods: Vec<ComponentModifier> = mods.into_iter().cloned().collect();
-            let (fs, ps, da, sa) = extract_thieving_mods(&owned_mods, recipe);
+            let (fs, ps, da, sa) = extract_thieving_mods(&owned_mods, recipe, false);
             if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
@@ -340,33 +359,43 @@ pub fn evaluate_thieving_advisory(
             });
         }
 
-        // Thieving Distractions not yet owned
-        for dist in catalog.thieving_distractions.values() {
-            if let Some(sp_id) = &dist.linked_shop_purchase
-                && profile.shop_purchases.get(sp_id).copied().unwrap_or(0) > 0
-            {
-                continue;
+        // Location-scoped Thieving Distractions not yet active (matching `stats.rs`)
+        if let Some(loc) = catalog.thieving_locations.get(&recipe.category) {
+            for dist_id in &loc.available_distractions {
+                let Some(dist) = catalog.thieving_distractions.get(dist_id) else {
+                    continue;
+                };
+                let derived_ok = (!dist.requirements.is_empty()
+                    || dist.linked_shop_purchase.is_some())
+                    && dist
+                        .linked_shop_purchase
+                        .as_deref()
+                        .is_none_or(|p| profile.shop_purchase_count(p) > 0)
+                    && evaluate_requirements(&dist.requirements, profile, catalog).is_unlocked();
+                if profile.thieving_distractions.contains(dist_id) || derived_ok {
+                    continue;
+                }
+                let (fs, ps, da, sa) = extract_thieving_mods(&dist.bonuses, recipe, true);
+                if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
+                    continue;
+                }
+                let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
+                suggestions.push(ThievingStealthSuggestion {
+                    kind: "Distraction".to_string(),
+                    id: dist.id.clone(),
+                    display_name: dist.display_name.clone(),
+                    icon: None,
+                    flat_stealth: fs,
+                    percent_stealth: ps,
+                    damage_avoidance: da,
+                    stun_avoidance: sa,
+                    estimated_stealth_gain: est_gain,
+                    owned: false,
+                    bank_quantity: 0,
+                    currently_equipped: false,
+                    status_label: "Unlock Thieving Distraction".to_string(),
+                });
             }
-            let (fs, ps, da, sa) = extract_thieving_mods(&dist.bonuses, recipe);
-            if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
-                continue;
-            }
-            let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
-            suggestions.push(ThievingStealthSuggestion {
-                kind: "Distraction".to_string(),
-                id: dist.id.clone(),
-                display_name: dist.display_name.clone(),
-                icon: None,
-                flat_stealth: fs,
-                percent_stealth: ps,
-                damage_avoidance: da,
-                stun_avoidance: sa,
-                estimated_stealth_gain: est_gain,
-                owned: false,
-                bank_quantity: 0,
-                currently_equipped: false,
-                status_label: "Unlock Thieving Distraction".to_string(),
-            });
         }
 
         // Shop purchases with stealth/safety mods not yet bought
@@ -377,12 +406,17 @@ pub fn evaluate_thieving_advisory(
             let Some(bonuses) = &sp.provides.bonuses else {
                 continue;
             };
-            let (fs, ps, da, sa) = extract_thieving_mods(&bonuses.component, recipe);
+            let (fs, ps, da, sa) = extract_thieving_mods(&bonuses.component, recipe, false);
             if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
             let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
-            let unlocked = evaluate_requirements(&sp.requirements, profile, catalog).is_unlocked();
+            let unlocked = evaluate_requirements(
+                &catalog.effective_shop_purchase_requirements(sp),
+                profile,
+                catalog,
+            )
+            .is_unlocked();
             suggestions.push(ThievingStealthSuggestion {
                 kind: "Shop".to_string(),
                 id: sp.id.clone(),
@@ -502,5 +536,274 @@ pub fn evaluate_thieving_advisory(
         damage_per_hr,
         summary_badge,
         suggestions,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        ComponentModifier, Item, ModifierBundle, StatKey, ThievingDistraction, ThievingLocation,
+    };
+
+    #[test]
+    fn advisory_uses_character_hp_safe_max_hit_stock_check_levels_and_template_distractions() {
+        let mut catalog = GameCatalog::default();
+        catalog.thieving_locations.insert(
+            "loc:Town".into(),
+            ThievingLocation {
+                id: "loc:Town".into(),
+                display_name: "Town".into(),
+                icon: String::new(),
+                available_distractions: vec!["dist:Town".into()],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.thieving_locations.insert(
+            "loc:Other".into(),
+            ThievingLocation {
+                id: "loc:Other".into(),
+                display_name: "Other".into(),
+                icon: String::new(),
+                available_distractions: vec!["dist:Other".into()],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.thieving_distractions.insert(
+            "dist:Town".into(),
+            ThievingDistraction {
+                id: "dist:Town".into(),
+                display_name: "Town Distraction".into(),
+                bonuses: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ThievingAction".into(),
+                        name: "FlatStealth".into(),
+                    },
+                    value: 15.0,
+                    local_context: Some(serde_json::json!({ "Category": "Placeholder:Placeholder" })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                requirements: vec![],
+                linked_shop_purchase: Some("sp:Town".into()),
+            },
+        );
+        catalog.thieving_distractions.insert(
+            "dist:Other".into(),
+            ThievingDistraction {
+                id: "dist:Other".into(),
+                display_name: "Other Distraction".into(),
+                bonuses: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ThievingAction".into(),
+                        name: "FlatStealth".into(),
+                    },
+                    value: 99.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                requirements: vec![],
+                linked_shop_purchase: None,
+            },
+        );
+        catalog.items.insert(
+            "i:HpRing".into(),
+            Item {
+                id: "i:HpRing".into(),
+                display_name: "HP Ring".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 0,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Ring".into(),
+                        occupies_slots: vec![],
+                        requirements: vec![],
+                        stats: Default::default(),
+                        bonuses: Some(ModifierBundle {
+                            component: vec![
+                                ComponentModifier {
+                                    stat: StatKey {
+                                        stats_type: "MelvorBase:Character".into(),
+                                        name: "FlatMaxHitpoints".into(),
+                                    },
+                                    value: 200.0,
+                                    local_context: None,
+                                    from_context: None,
+                                    condition: None,
+                                    scaling: None,
+                                },
+                                ComponentModifier {
+                                    stat: StatKey {
+                                        stats_type: "MelvorBase:Character".into(),
+                                        name: "PercentMaxHitpoints".into(),
+                                    },
+                                    value: 0.10,
+                                    local_context: None,
+                                    from_context: None,
+                                    condition: None,
+                                    scaling: None,
+                                },
+                                ComponentModifier {
+                                    stat: StatKey {
+                                        stats_type: "MelvorBase:ThievingAction".into(),
+                                        name: "PercentStealth".into(),
+                                    },
+                                    value: 0.25,
+                                    local_context: None,
+                                    from_context: None,
+                                    condition: None,
+                                    scaling: None,
+                                },
+                            ],
+                            ..Default::default()
+                        }),
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        consumes_on: vec![],
+                        ammo_type: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.items.insert(
+            "i:Food".into(),
+            Item {
+                id: "i:Food".into(),
+                display_name: "Bread".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 0,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    food: Some(mi2_data::FoodCapability {
+                        base_healing: 100,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let recipe = ThievingRecipe {
+            id: "th:Man".into(),
+            display_name: "Man".into(),
+            icon: String::new(),
+            category: "loc:Town".into(),
+            recipe_type: None,
+            base_experience: 10.0,
+            base_interval: 3000.0,
+            stages: 1,
+            perception: 15.0,
+            damage: 188,
+            base_currency_loot_chance: 0.0,
+            currency_reward: None,
+            base_common_loot_chance: 0.0,
+            common_drop_table: vec![],
+            base_rare_loot_chance: 0.0,
+            rare_drop_table: vec![],
+            completion_drop_table: vec![],
+            heist_bonuses: vec![],
+            requirements: vec![],
+            access_requirements: vec![],
+            display_requirements: vec![],
+        };
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 50);
+        profile.set_skill_level("MelvorBase:Thieving", 10);
+        profile.owned_pool.owned_items.insert("i:HpRing".into());
+        profile.owned_pool.set_consumable_quantity("i:Food", 10);
+        // Enable Auto-Eat I (25% threshold, 80% limit, 60% eff) via global bonuses or direct shop.
+        catalog.shop_purchases.insert(
+            "sp:AE".into(),
+            mi2_data::ShopPurchase {
+                id: "sp:AE".into(),
+                display_name: "AE".into(),
+                icon: String::new(),
+                description: None,
+                subcategory: String::new(),
+                costs: Default::default(),
+                provides: mi2_data::ShopProvides {
+                    bonuses: Some(ModifierBundle {
+                        component: vec![
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatThreshold".into(),
+                                },
+                                value: 0.25,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatLimit".into(),
+                                },
+                                value: 0.80,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                            ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:Character".into(),
+                                    name: "AutoEatEfficiency".into(),
+                                },
+                                value: 0.60,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                allow_bulk_purchase: false,
+                default_buy_limit: 1,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        profile.shop_purchases.insert("sp:AE".into(), 1);
+        let mut lo = SkillLoadout::default();
+        lo.equipment.insert("MelvorBase:Ring".into(), "i:HpRing".into());
+        lo.food = Some(mi2_data::profile::ConsumableSlotConfig::new(
+            "i:Food",
+            mi2_data::profile::DepletionMode::Deplete,
+        ));
+        let adv = evaluate_thieving_advisory(&catalog, &profile, &lo, &recipe, 1.0);
+        assert_eq!(adv.max_hitpoints, 750.0, "Group B on MelvorBase:Character");
+        assert!(!adv.lethal_oneshot_warning, "damage 188 == safe_max_hit 188");
+        assert_eq!(adv.levels_needed_for_100, 2, "Lv 12 * 1.25 = 15");
+        assert!(adv.suggestions.iter().any(|s| s.id == "dist:Town"));
+        assert!(!adv.suggestions.iter().any(|s| s.id == "dist:Other"));
+
+        // Zero stock on Deplete food triggers lethal warning.
+        profile.owned_pool.set_consumable_quantity("i:Food", 0);
+        let adv_empty = evaluate_thieving_advisory(&catalog, &profile, &lo, &recipe, 1.0);
+        assert!(adv_empty.lethal_oneshot_warning);
     }
 }

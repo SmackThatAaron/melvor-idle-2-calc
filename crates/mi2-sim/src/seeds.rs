@@ -27,6 +27,7 @@ use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillSimConfig, StopCondition, simulate_skill_trial,
 };
+use crate::stats::{ModifierContext, aggregate_stats};
 use crate::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 
 fn default_true() -> bool {
@@ -666,6 +667,7 @@ pub fn plan_seed_finder(
     let mut remaining_needed = needed_qty.clone();
 
     if req.allow_shop_purchases {
+        let mut shop_bought: BTreeMap<String, u64> = BTreeMap::new();
         for sid in &requested_order {
             let need = remaining_needed.get(sid).copied().unwrap_or(0);
             if need == 0 {
@@ -696,8 +698,9 @@ pub fn plan_seed_finder(
                     continue;
                 }
                 // Check buy limit if finite (> 0)
-                let bought = profile.shop_purchases.get(&sp.id).copied().unwrap_or(0) as i64;
-                if sp.default_buy_limit > 0 && bought >= sp.default_buy_limit {
+                let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0))
+                    .saturating_add(shop_bought.get(&sp.id).copied().unwrap_or(0));
+                if sp.default_buy_limit > 0 && bought >= sp.default_buy_limit as u64 {
                     continue;
                 }
                 let mut ev_per_buy = 0.0_f64;
@@ -730,12 +733,14 @@ pub fn plan_seed_finder(
 
             if let Some((_, sp, ev_per_buy, via)) = best_shop {
                 let mut buys_needed = (need as f64 / ev_per_buy).ceil().max(1.0) as u64;
-                let bought = profile.shop_purchases.get(&sp.id).copied().unwrap_or(0) as u64;
+                let bought = u64::from(profile.shop_purchases.get(&sp.id).copied().unwrap_or(0))
+                    .saturating_add(shop_bought.get(&sp.id).copied().unwrap_or(0));
                 if sp.default_buy_limit > 0 {
                     let avail = (sp.default_buy_limit as u64).saturating_sub(bought);
                     buys_needed = buys_needed.min(avail);
                 }
                 if buys_needed > 0 {
+                    *shop_bought.entry(sp.id.clone()).or_default() += buys_needed;
                     let gp_each: f64 = sp
                         .costs
                         .currencies
@@ -766,7 +771,7 @@ pub fn plan_seed_finder(
                         if per_buy > 1e-9 {
                             let obtained = per_buy * (buys_needed as f64);
                             if let Some(rem) = remaining_needed.get_mut(rsid) {
-                                *rem = rem.saturating_sub(obtained.floor() as u64);
+                                *rem = rem.saturating_sub((obtained + 1e-9).floor() as u64);
                             }
                             let item = catalog.items.get(rsid);
                             yields.push(SeedYieldDetail {
@@ -1119,8 +1124,15 @@ pub fn plan_seed_finder(
                         Some(area_id.as_str()),
                         false,
                     )?;
-                    let avg_hit =
-                        0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+                    let eff_max = sum.player_effective_max_hit.max(0) as f64;
+                    let eff_min = if sum.player_snapshot.max_hit > 0 && eff_max > 0.0 {
+                        ((sum.player_snapshot.min_hit as f64) * eff_max
+                            / (sum.player_snapshot.max_hit as f64))
+                            .clamp(1.0, eff_max)
+                    } else {
+                        0.0
+                    };
+                    let avg_hit = 0.5 * (eff_min + eff_max);
                     let crit_mult = 1.0
                         + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
                             * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
@@ -1130,9 +1142,12 @@ pub fn plan_seed_finder(
                     if p_dps <= 1e-6 {
                         return None;
                     }
-                    let ehp =
-                        (sum.enemy_snapshot.max_hitpoints + sum.enemy_snapshot.max_ward).max(1)
-                            as f64;
+                    let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
+                        0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+                    } else {
+                        0.0
+                    };
+                    let ehp = (sum.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
                     let kill_s = (ehp / p_dps) + (sum.spawn_interval_ms / 1000.0).max(0.0);
                     let kph = 3600.0 / kill_s.max(0.2);
                     let items_per_hr = compute_analytical_combat_drops(
@@ -1221,8 +1236,15 @@ pub fn plan_seed_finder(
                             ) else {
                                 continue;
                             };
-                            let avg_hit =
-                                0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+                            let eff_max = sum.player_effective_max_hit.max(0) as f64;
+                            let eff_min = if sum.player_snapshot.max_hit > 0 && eff_max > 0.0 {
+                                ((sum.player_snapshot.min_hit as f64) * eff_max
+                                    / (sum.player_snapshot.max_hit as f64))
+                                    .clamp(1.0, eff_max)
+                            } else {
+                                0.0
+                            };
+                            let avg_hit = 0.5 * (eff_min + eff_max);
                             let crit_mult = 1.0
                                 + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
                                     * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
@@ -1232,9 +1254,12 @@ pub fn plan_seed_finder(
                             if p_dps <= 1e-6 {
                                 return None;
                             }
-                            let ehp =
-                                (sum.enemy_snapshot.max_hitpoints + sum.enemy_snapshot.max_ward).max(1)
-                                    as f64;
+                            let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
+                                0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+                            } else {
+                                0.0
+                            };
+                            let ehp = (sum.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
                             let kill_s = (ehp / p_dps) + (sum.spawn_interval_ms / 1000.0).max(0.0);
                             let w = if uniform { 1.0 } else { we.weight.max(0.0) } / denom;
                             wave_avg_kill_s += kill_s * w;
@@ -1256,9 +1281,25 @@ pub fn plan_seed_finder(
                         return None;
                     }
                     let clears_per_hr = 3600.0 / total_clear_s;
+                    let mut loot_ctx = ModifierContext::for_combat()
+                        .with_combat_area(dungeon_id.as_str());
+                    loot_ctx.time_weather = Some(profile.time_weather.clone());
+                    let loot_stats = aggregate_stats(catalog, profile, &combat_loadout, &loot_ctx);
+                    let item_double = loot_stats
+                        .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
+                        .clamp(0.0, 1.0);
+                    let buriable_double = loot_stats
+                        .component_value("MelvorBase:CombatLoot", "BuriableDoublingChance")
+                        .clamp(0.0, 1.0);
                     let mut items_per_hr = drop_pool_expected_items(&dungeon.rewards);
-                    for rate in items_per_hr.values_mut() {
-                        *rate *= clears_per_hr;
+                    for (iid, rate) in &mut items_per_hr {
+                        let buriable = catalog
+                            .items
+                            .get(iid)
+                            .is_some_and(|i| i.capabilities.bury.is_some());
+                        let mult = (1.0 + item_double)
+                            * if buriable { 1.0 + buriable_double } else { 1.0 };
+                        *rate *= clears_per_hr * mult;
                     }
                     let seed_rates = project_items_to_seeds(&items_per_hr, &target_set, &openable_map);
                     if seed_rates.is_empty() {
@@ -1295,12 +1336,15 @@ pub fn plan_seed_finder(
         return Err(SimError::Cancelled);
     }
 
-    // Prefer safe candidates; only fall back to lethal candidates for seeds with NO safe source.
+    // Prefer safe candidates; only fall back to lethal candidates for remaining-needed seeds
+    // with NO safe source, and prevent lethal fallback candidates from supplying safe-covered seeds.
     let mut safe_covered_seeds: BTreeSet<String> = BTreeSet::new();
     for c in &evaluated {
         if !c.is_lethal {
             for sid in c.seed_rates.keys() {
-                safe_covered_seeds.insert(sid.clone());
+                if remaining_needed.get(sid).copied().unwrap_or(0) > 0 {
+                    safe_covered_seeds.insert(sid.clone());
+                }
             }
         }
     }
@@ -1309,9 +1353,10 @@ pub fn plan_seed_finder(
         .iter()
         .filter(|c| {
             !c.is_lethal
-                || c.seed_rates
-                    .keys()
-                    .any(|sid| !safe_covered_seeds.contains(sid))
+                || c.seed_rates.keys().any(|sid| {
+                    remaining_needed.get(sid).copied().unwrap_or(0) > 0
+                        && !safe_covered_seeds.contains(sid)
+                })
         })
         .collect();
 
@@ -1337,7 +1382,13 @@ pub fn plan_seed_finder(
         .map(|c| {
             coverable_seeds
                 .iter()
-                .map(|sid| c.seed_rates.get(sid).map_or(0.0, |(r, _)| *r))
+                .map(|sid| {
+                    if c.is_lethal && safe_covered_seeds.contains(sid) {
+                        0.0
+                    } else {
+                        c.seed_rates.get(sid).map_or(0.0, |(r, _)| *r)
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -1426,6 +1477,9 @@ pub fn plan_seed_finder(
 
         let mut best_single: Option<(&SeedSourceCandidate, f64)> = None;
         for cand in &solver_candidates {
+            if cand.is_lethal && safe_covered_seeds.contains(sid) {
+                continue;
+            }
             if let Some(&(rate, _)) = cand.seed_rates.get(sid)
                 && rate > 1e-9
                 && best_single.is_none_or(|(_, br)| rate > br)
@@ -1483,6 +1537,9 @@ pub fn plan_seed_finder(
             let score: f64 = requested_order
                 .iter()
                 .map(|sid| {
+                    if c.is_lethal && safe_covered_seeds.contains(sid) {
+                        return 0.0;
+                    }
                     let need = needed_qty[sid].max(1) as f64;
                     c.seed_rates.get(sid).map_or(0.0, |(r, _)| r / need)
                 })
@@ -1707,5 +1764,425 @@ mod tests {
                 s.needed_quantity
             );
         }
+    }
+
+    #[test]
+    fn seed_finder_fixes_doubling_immunity_lethal_filter_and_shop_limits() {
+        use mi2_data::{
+            Attack, AttackChance, CombatStatsBlock, ComponentModifier, CostBundle, CurrencyQty,
+            DropPool, Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, FarmingPlot, FarmingRecipe,
+            Item, ItemCapabilities, ItemQty, ItemRange, ModifierBundle, OpenableCapability,
+            ShopProvides, ShopPurchase, StatKey, WeightedItemDrop,
+        };
+        use serde_json::json;
+
+        let make_item = |id: &str| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+            capabilities: ItemCapabilities::default(),
+        };
+
+        let mut catalog = GameCatalog::default();
+        for sid in ["test:SeedA", "test:SeedB", "test:Pack"] {
+            catalog.items.insert(sid.into(), make_item(sid));
+        }
+        // Pack yields SeedB with 1/49 expected value (tests ULP floor of 49 * (1/49)).
+        catalog.items.get_mut("test:Pack").unwrap().capabilities.openable =
+            Some(OpenableCapability {
+                always_drops: vec![],
+                drop_table: vec![
+                    WeightedItemDrop {
+                        item_id: "test:SeedB".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                        weight: 1.0,
+                    },
+                    WeightedItemDrop {
+                        item_id: "test:SeedA".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                        weight: 48.0,
+                    },
+                ],
+                requirements: vec![],
+            });
+        for (rid, sid) in [("r:A", "test:SeedA"), ("r:B", "test:SeedB")] {
+            catalog.farming_recipes.insert(
+                rid.into(),
+                FarmingRecipe {
+                    id: rid.into(),
+                    display_name: rid.into(),
+                    icon: String::new(),
+                    category: "cat:Herb".into(),
+                    base_experience: 1.0,
+                    base_interval: 1000.0,
+                    product: ItemQty {
+                        item_id: sid.into(),
+                        quantity: 1,
+                    },
+                    ingredients: Default::default(),
+                    disease_value_adjuster: 0.0,
+                    pest_value_adjuster: 0.0,
+                    automation_costs: Default::default(),
+                    automation_requirements: vec![],
+                    free_auto_watering_requirements: vec![],
+                    regrows: 0,
+                    regrow_interval: 0.0,
+                    grown_interval: 0.0,
+                    bonuses_when_grown: None,
+                    can_water: None,
+                    can_compost: None,
+                    attracts_disease: None,
+                    attracts_pests: None,
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        catalog.farming_plots.insert(
+            "p:1".into(),
+            FarmingPlot {
+                id: "p:1".into(),
+                display_name: "p1".into(),
+                category: "cat:Herb".into(),
+                costs: Default::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        // Limited pack shop (limit 49 -> exactly 1.0 SeedB expected via ULP guard)
+        catalog.shop_purchases.insert(
+            "shop:Pack".into(),
+            ShopPurchase {
+                id: "shop:Pack".into(),
+                display_name: "Pack".into(),
+                description: None,
+                icon: String::new(),
+                subcategory: String::new(),
+                provides: ShopProvides {
+                    items: vec![ItemQty {
+                        item_id: "test:Pack".into(),
+                        quantity: 1,
+                    }],
+                    ..Default::default()
+                },
+                costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 1,
+                    }],
+                },
+                allow_bulk_purchase: true,
+                default_buy_limit: 49,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.attacks.insert(
+            "test:Weak".into(),
+            Attack {
+                id: "test:Weak".into(),
+                display_name: "Weak".into(),
+                damage_type: Some("MelvorBase:Normal".into()),
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: vec![],
+                on_hit_effects: vec![],
+            },
+        );
+        catalog.attacks.insert(
+            "test:Lethal".into(),
+            Attack {
+                id: "test:Lethal".into(),
+                display_name: "Lethal".into(),
+                damage_type: Some("MelvorBase:Normal".into()),
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 500 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: vec![],
+                on_hit_effects: vec![],
+            },
+        );
+        let mk_enemy = |id: &str, atk: &str, drops: Vec<ItemRange>| Enemy {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 10)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![],
+            drops: DropPool {
+                fixed_items: drops,
+                ..Default::default()
+            },
+            attacks: vec![AttackChance {
+                attack_id: atk.into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        };
+        catalog.enemies.insert(
+            "e:Safe".into(),
+            mk_enemy(
+                "e:Safe",
+                "test:Weak",
+                vec![ItemRange {
+                    item_id: "test:SeedA".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                }],
+            ),
+        );
+        catalog.enemies.insert(
+            "e:Lethal".into(),
+            mk_enemy(
+                "e:Lethal",
+                "test:Lethal",
+                vec![
+                    ItemRange {
+                        item_id: "test:SeedA".into(),
+                        min_quantity: 100,
+                        max_quantity: 100,
+                    },
+                    ItemRange {
+                        item_id: "test:SeedB".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    },
+                ],
+            ),
+        );
+        catalog.enemies.insert(
+            "e:Immune".into(),
+            Enemy {
+                passives: vec!["test:Immune".into()],
+                ..mk_enemy(
+                    "e:Immune",
+                    "test:Weak",
+                    vec![ItemRange {
+                        item_id: "test:SeedA".into(),
+                        min_quantity: 1000,
+                        max_quantity: 1000,
+                    }],
+                )
+            },
+        );
+        catalog.combat_passives.insert(
+            "test:Immune".into(),
+            mi2_data::CombatPassive {
+                id: "test:Immune".into(),
+                display_name: "Immune".into(),
+                modifiers: ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Target".into(),
+                            name: "ImmunityFrom".into(),
+                        },
+                        value: 1.0,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.combat_areas.insert(
+            "a:1".into(),
+            mi2_data::CombatArea {
+                id: "a:1".into(),
+                display_name: "Area".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["e:Safe".into(), "e:Lethal".into(), "e:Immune".into()],
+                rewards: None,
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.dungeons.insert(
+            "d:Bonus".into(),
+            Dungeon {
+                id: "d:Bonus".into(),
+                display_name: "Bonus Dungeon".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "e:Safe".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                }],
+                rewards: DropPool {
+                    fixed_items: vec![ItemRange {
+                        item_id: "test:SeedA".into(),
+                        min_quantity: 2,
+                        max_quantity: 2,
+                    }],
+                    ..Default::default()
+                },
+                passives: vec!["test:Doubling".into()],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.combat_passives.insert(
+            "test:Doubling".into(),
+            mi2_data::CombatPassive {
+                id: "test:Doubling".into(),
+                display_name: "Doubling".into(),
+                modifiers: ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:CombatLoot".into(),
+                            name: "ItemDoublingChance".into(),
+                        },
+                        value: 0.5,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Loot" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 20);
+        profile.set_skill_level("MelvorBase:Attack", 20);
+        profile.set_skill_level("MelvorBase:Strength", 20);
+        // Shop buys 49 packs -> 1.0 SeedB (via ULP guard) + 48 SeedA, hitting limit 49.
+        // Remaining SeedA must NOT pull in e:Lethal even though e:Lethal drops SeedB.
+        let req = SeedFinderRequest {
+            profile,
+            targets: vec![
+                SeedTargetQty {
+                    item_id: "test:SeedB".into(),
+                    quantity: 1,
+                },
+                SeedTargetQty {
+                    item_id: "test:SeedA".into(),
+                    quantity: 100,
+                },
+            ],
+            use_bank_stock: false,
+            allow_shop_purchases: true,
+            include_locked: true,
+            min_thieving_success_chance: None,
+        };
+        let rep = plan_seed_finder(&catalog, &req, None, &SimJobToken::new()).expect("seed plan");
+        assert!(
+            !rep.steps.iter().any(|s| s.activity_id.contains("e:Lethal")),
+            "lethal source must not hijack safe SeedA when SeedB is already covered: {:?}",
+            rep.steps
+        );
+        assert!(
+            !rep.steps.iter().any(|s| s.activity_id.contains("e:Immune")),
+            "immune enemy must never be chosen: {:?}",
+            rep.steps
+        );
+        let shop_qty: u64 = rep
+            .steps
+            .iter()
+            .filter(|s| s.is_shop_purchase)
+            .map(|s| s.shop_purchases_count)
+            .sum();
+        assert_eq!(shop_qty, 49, "cumulative shop buy limit must cap at 49");
+
+        // Verify d:Bonus applies exact +50% ItemDoublingChance (2 * 1.5 = 3.0 vs e:Safe's 1.0 -> 3.0x rate).
+        let d_rate = rep
+            .steps
+            .iter()
+            .chain(rep.alternative_sources.iter())
+            .find(|s| s.activity_id.contains("d:Bonus"))
+            .and_then(|s| s.yields.iter().find(|y| y.item_id == "test:SeedA"))
+            .map(|y| y.rate_per_hr)
+            .expect("d:Bonus yields SeedA");
+        let safe_rate = rep
+            .steps
+            .iter()
+            .chain(rep.alternative_sources.iter())
+            .find(|s| s.activity_id.contains("e:Safe"))
+            .and_then(|s| s.yields.iter().find(|y| y.item_id == "test:SeedA"))
+            .map(|y| y.rate_per_hr)
+            .expect("e:Safe yields SeedA");
+        assert!(
+            (d_rate / safe_rate - 3.0).abs() < 0.05,
+            "d:Bonus must apply 1.5x doubling on 2 base SeedA vs e:Safe's 1 (got d={d_rate}, safe={safe_rate})"
+        );
+
+        // Subcase: allow_shop_purchases = false keeps e:Lethal in solver_candidates for SeedB,
+        // so rate_matrix zeroing AND best_single lethal-guarding MUST prevent e:Lethal from
+        // claiming safe-covered SeedA.
+        let mut req_no_shop = req.clone();
+        req_no_shop.allow_shop_purchases = false;
+        let rep2 = plan_seed_finder(&catalog, &req_no_shop, None, &SimJobToken::new())
+            .expect("seed plan without shop");
+        assert!(
+            rep2.steps.iter().any(|s| s.activity_id.contains("e:Lethal")),
+            "e:Lethal is the only SeedB source without shop"
+        );
+        assert!(
+            rep2.steps.iter().any(|s| s.activity_id.contains("d:Bonus") || s.activity_id.contains("e:Safe")),
+            "rate_matrix must zero lethal fallback for safe-covered SeedA so safe source still runs: {:?}",
+            rep2.steps
+        );
+        let seed_a_summary = rep2
+            .seed_summaries
+            .iter()
+            .find(|s| s.item_id == "test:SeedA")
+            .expect("SeedA summary");
+        assert!(
+            seed_a_summary
+                .best_single_source_name
+                .as_deref()
+                .is_some_and(|n| !n.contains("Lethal")),
+            "best_single for safe-covered SeedA must not pick lethal source: {seed_a_summary:?}"
+        );
     }
 }

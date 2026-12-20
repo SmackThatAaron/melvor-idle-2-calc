@@ -329,6 +329,8 @@ pub struct CombatTrialOutcome {
     pub direct_simulated_encounters: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encounter_summary: Option<CombatEncounterSummary>,
+    #[serde(skip)]
+    pub pre_depletion_auto_eat: Option<crate::stats::AutoEatConfig>,
     pub final_stats: AggregatedStats,
 }
 
@@ -657,6 +659,9 @@ fn simulate_from_start(
                         rng,
                     );
                     last_snap_mask = Some(snap.mask.clone());
+                    if snap.mask.food_active {
+                        out.pre_depletion_auto_eat = Some(snap.auto_eat_cfg.clone());
+                    }
                     last_snap = Some(snap);
                     out.direct_simulated_encounters += 1;
                     s
@@ -808,6 +813,9 @@ fn simulate_from_start(
                     );
                     if let Some(s_snap) = snap {
                         last_snap_mask = Some(s_snap.mask.clone());
+                        if s_snap.mask.food_active {
+                            out.pre_depletion_auto_eat = Some(s_snap.auto_eat_cfg.clone());
+                        }
                         last_snap = Some(s_snap);
                     }
                     out.direct_simulated_encounters += 1;
@@ -848,6 +856,11 @@ fn simulate_from_start(
         CombatTarget::SlayerMaster(_) => unreachable!(),
     }
 
+    if out.pre_depletion_auto_eat.is_none()
+        && let Some(snap) = last_snap.as_ref()
+    {
+        out.pre_depletion_auto_eat = Some(snap.auto_eat_cfg.clone());
+    }
     // A window can end on the tick a finite supply (e.g. food or prayer) depletes, before
     // the next snapshot rebuild. Refresh final_stats / encounter_summary for post-trial state
     // without letting this post-stop snapshot raise a false lethal_oneshot_warning.

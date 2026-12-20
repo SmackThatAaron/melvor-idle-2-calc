@@ -246,6 +246,7 @@ pub(super) struct Price {
     pub lethal_oneshot_warning: bool,
     pub items_looted: BTreeMap<String, u64>,
     pub gross_food_consumed: BTreeMap<String, u64>,
+    pub expected_food_consumed: BTreeMap<String, f64>,
     pub currency_looted: BTreeMap<String, u64>,
     pub xp_gained: BTreeMap<String, f64>,
     pub charges: BTreeMap<String, u64>,
@@ -257,6 +258,28 @@ pub(super) struct Price {
 impl Price {
     fn for_loadout(catalog: &GameCatalog, out: CombatTrialOutcome, loadout: &SkillLoadout) -> Self {
         let gross_food_consumed = out.food_consumed_by_item.clone();
+        let mut expected_food_consumed = BTreeMap::new();
+        if let Some(food_cfg) = loadout.food.as_ref().filter(|f| f.enabled) {
+            let ae = out.pre_depletion_auto_eat.clone().unwrap_or_else(|| {
+                let max_hp = out
+                    .encounter_summary
+                    .as_ref()
+                    .map(|s| s.player_snapshot.max_hitpoints as f64)
+                    .unwrap_or(100.0);
+                out.final_stats.build_auto_eat_config(catalog, loadout, max_hp)
+            });
+            let headroom = (ae.max_hp.max(1.0) - ae.threshold_hp()).max(1.0);
+            let eff_heal = ae.auto_eat_healing().min(headroom);
+            let net_hp_loss = (out.total_damage_taken_by_player as f64
+                - out.total_lifesteal_healed as f64
+                - out.total_effect_healing as f64)
+                .max(0.0);
+            if eff_heal > 0.0 {
+                let expected =
+                    (net_hp_loss / eff_heal) * (1.0 - ae.food_preservation_chance.clamp(0.0, 1.0));
+                expected_food_consumed.insert(food_cfg.item_id.clone(), expected);
+            }
+        }
         let out = out.into_inventory();
         let factor = |stat| {
             1.0 + out
@@ -273,6 +296,7 @@ impl Price {
             charges: super::combat_charges(catalog, loadout, &out),
             items_looted: out.items_looted,
             gross_food_consumed,
+            expected_food_consumed,
             currency_looted: out.currency_looted,
             xp_gained: out.xp_gained,
             item_factor: factor("ItemDoublingChance"),

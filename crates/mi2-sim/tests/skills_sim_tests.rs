@@ -4088,6 +4088,13 @@ fn test_real_melvor_base_live_potions_deplete_and_mastery_guild_hints() {
     for skill_id in catalog.skills.keys() {
         profile.set_skill_level(skill_id, 50);
     }
+    // Unlock HerbloreCatalyst's Astrology prerequisite so SpikemossLeaf is genuinely active.
+    profile
+        .astrology_constellations
+        .entry("MelvorBase:Qimican".to_string())
+        .or_default()
+        .unlocked_major_nodes
+        .insert("MelvorBase:QimicanMajor1".to_string());
 
     let unlocked = |requirements: Vec<Requirement>| {
         mi2_data::requirements::evaluate_requirements(&requirements, &profile, catalog)
@@ -5562,5 +5569,361 @@ fn test_wave_b_astrology_can_occur_slot_and_non_meta_counting() {
             .get("MelvorBase:BonusEv")
             .copied(),
         Some(1)
+    );
+}
+
+#[test]
+fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
+    use mi2_data::{
+        AgilityCourse, AgilityCoursePath, AgilityObstacle, HerbloreRecipe, HuntingAnimal,
+        HuntingLocation, ToolbeltSlot,
+    };
+    use mi2_data::requirements::{Requirement, RequirementKind};
+
+    // 1. HuntingJournalLevel terminates in FrozenSnapshot, rejects > cap, and Surveying awards XP.
+    let mut h_cat = GameCatalog::default();
+    h_cat.hunting_locations.insert(
+        "loc:Survey".into(),
+        HuntingLocation {
+            id: "loc:Survey".into(),
+            display_name: "Survey".into(),
+            icon: String::new(),
+            base_survey_interval: 1000.0,
+            base_surveying_experience: 5.0,
+            base_insights_chance: 0.0,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    h_cat.hunting_animals.insert(
+        "ani:Fox".into(),
+        HuntingAnimal {
+            id: "ani:Fox".into(),
+            display_name: "Fox".into(),
+            icon: String::new(),
+            location: "loc:Survey".into(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: vec![],
+            trap_type: None,
+            base_experience: 10.0,
+            log_to_journal: true,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 30.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![],
+            surveying_products: vec![],
+            rare_species: vec![],
+            base_rare_species_chance: 0.0,
+            enable_trapless: false,
+            trapless_bonuses: vec![],
+            trapless_requirements: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    let mut h_prof = PlayerProfile::default();
+    h_prof.set_skill_level("MelvorBase:Hunting", 1);
+    let mut frozen_cfg = default_cfg(StopCondition::HuntingJournalLevel(2));
+    frozen_cfg.progression_mode = ProgressionMode::FrozenSnapshot;
+    let h_out = simulate_skill_trial(
+        &h_cat,
+        &h_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Hunting {
+            animal_id: "ani:Fox".into(),
+        },
+        &frozen_cfg,
+        &mut Xoshiro256PlusPlus::seed_from_u64(1),
+    );
+    assert_eq!(h_out.stop_reason, StopReason::ActionsReached);
+    assert!(h_out.elapsed_hours < 1.0, "FrozenSnapshot HuntingJournalLevel(2) must stop quickly");
+    assert!(
+        h_out.xp_gained.get("MelvorBase:Hunting").copied().unwrap_or(0.0) >= 15.0,
+        "Surveying must add +5 XP on top of trapping +10 XP, got {:?}",
+        h_out.xp_gained
+    );
+
+    let inv_out = simulate_skill_trial(
+        &h_cat,
+        &h_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Hunting {
+            animal_id: "ani:Fox".into(),
+        },
+        &default_cfg(StopCondition::HuntingJournalLevel(26)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(1),
+    );
+    assert_eq!(inv_out.stop_reason, StopReason::InvalidTarget);
+
+    // 2. Multi-reward Agility obstacle breaks on first matching slice so ItemA is obtainable,
+    //    and shortcut/skip consumable depletion refreshes AgilityCache before Obstacle 1 runs.
+    let mut a_cat = GameCatalog::default();
+    for id in ["i:A", "i:B"] {
+        a_cat.items.insert(id.into(), make_item(id, id, 1));
+    }
+    let mut ag_pot = make_item("pot:AgSpeed", "Ag Speed Potion", 1);
+    ag_pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:AgilityPotion".into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            component: vec![comp_mod(
+                "MelvorBase:AgilityAction",
+                "PercentInterval",
+                -0.5,
+                "MelvorBase:Agility",
+                "Action",
+            )],
+            ..Default::default()
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:AgilityObstacleAttempted".into(),
+            data: json!({
+                "Component": { "Entity": "MelvorBase:Agility", "Component": "Action" }
+            }),
+        }],
+    });
+    a_cat.items.insert(ag_pot.id.clone(), ag_pot);
+    a_cat.agility_obstacles.insert(
+        "obs:1".into(),
+        AgilityObstacle {
+            id: "obs:1".into(),
+            display_name: "Obs 1".into(),
+            icon: String::new(),
+            base_interval: 1000.0,
+            technique: None,
+            difficulty: 0.0,
+            damage: 0.0,
+            is_trap: false,
+            shortcut_costs: None,
+            shortcut_requirements: vec![],
+        },
+    );
+    a_cat.agility_obstacles.insert(
+        "obs:2".into(),
+        AgilityObstacle {
+            id: "obs:2".into(),
+            display_name: "Obs 2".into(),
+            icon: String::new(),
+            base_interval: 2000.0,
+            technique: None,
+            difficulty: 0.0,
+            damage: 0.0,
+            is_trap: false,
+            shortcut_costs: None,
+            shortcut_requirements: vec![],
+        },
+    );
+    a_cat.agility_course_paths.insert(
+        "path:1".into(),
+        AgilityCoursePath {
+            id: "path:1".into(),
+            display_name: "Path".into(),
+            obstacles: vec!["obs:1".into()],
+            base_experience: 1.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: vec![
+                ChanceItemQty { item_id: "i:A".into(), quantity: 1, chance: 0.25, is_collectable: false },
+                ChanceItemQty { item_id: "i:B".into(), quantity: 1, chance: 0.25, is_collectable: false },
+            ],
+        },
+    );
+    a_cat.agility_course_paths.insert(
+        "path:Shortcut".into(),
+        AgilityCoursePath {
+            id: "path:Shortcut".into(),
+            display_name: "Shortcut Path".into(),
+            obstacles: vec!["obs:1".into(), "obs:2".into()],
+            base_experience: 1.0,
+            base_technique_experience: 0.0,
+            random_obstacle_products: vec![],
+        },
+    );
+    a_cat.agility_courses.insert(
+        "course:1".into(),
+        AgilityCourse {
+            id: "course:1".into(),
+            display_name: "Course".into(),
+            icon: String::new(),
+            location: String::new(),
+            paths: vec!["path:1".into(), "path:Shortcut".into()],
+            entry_cost: None,
+            completion_rewards: None,
+            timed_completion_rewards: vec![],
+            gives_technique_xp: false,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    let mut a_prof = PlayerProfile::default();
+    a_prof.set_skill_level("MelvorBase:Agility", 99);
+    let a_out = simulate_skill_trial(
+        &a_cat,
+        &a_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Agility {
+            course_id: "course:1".into(),
+            path_id: "path:1".into(),
+        },
+        &default_cfg(StopCondition::Actions(200)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(42),
+    );
+    assert!(
+        a_out.total_produced("i:A") > 0,
+        "non-final Agility obstacle reward i:A must be obtainable after adding break;"
+    );
+
+    // Shortcut obs:1 consumes the 1-charge speed potion; obs:2 must run at unbuffed 2.0s, not 1.0s.
+    a_prof.agility_shortcuts.insert("obs:1".into());
+    a_prof.owned_pool.set_bank_quantity("pot:AgSpeed", 1);
+    let a_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new("pot:AgSpeed", DepletionMode::Deplete)),
+        ..Default::default()
+    };
+    let sc_out = simulate_skill_trial(
+        &a_cat,
+        &a_prof,
+        &a_lo,
+        &SkillActionTarget::Agility {
+            course_id: "course:1".into(),
+            path_id: "path:Shortcut".into(),
+        },
+        &default_cfg(StopCondition::Actions(1)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(7),
+    );
+    assert_eq!(sc_out.consumables_consumed.get("pot:AgSpeed").copied().unwrap_or(0), 1);
+    assert!(
+        (sc_out.elapsed_hours * 3600.0 - 2.0).abs() < 0.05,
+        "obs:2 must run at refreshed unbuffed 2.0s after shortcut obs:1 depleted potion, got {:.3}s",
+        sc_out.elapsed_hours * 3600.0
+    );
+
+    // 3. Locked ToolbeltSlot potion must not drain charges.
+    let mut tb_cat = GameCatalog::default();
+    let mut pot = make_item("pot:Locked", "Locked Potion", 1);
+    pot.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:Potion".into(),
+        requirements: vec![],
+        bonuses: None,
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:GlobalActionPerformed".into(),
+            data: json!({}),
+        }],
+    });
+    tb_cat.items.insert(pot.id.clone(), pot);
+    tb_cat.toolbelt_slots.insert(
+        "MelvorBase:MiningPotion".into(),
+        ToolbeltSlot {
+            id: "MelvorBase:MiningPotion".into(),
+            display_name: "Mining Potion".into(),
+            fits_type: "MelvorBase:Potion".into(),
+            skill_id: Some("MelvorBase:Mining".into()),
+            unlock_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Mining".into(),
+                    level: 50,
+                },
+            }],
+        },
+    );
+    tb_cat.mining_recipes.insert(
+        "g:Ore".into(),
+        MiningRecipe {
+            id: "g:Ore".into(),
+            display_name: "Ore".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 1.0,
+            base_interval: 1000.0,
+            base_product_chance: 1.0,
+            product: ItemQty { item_id: "i:Ore".into(), quantity: 1 },
+            random_products_per_hit: vec![],
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    tb_cat.items.insert("i:Ore".into(), make_item("i:Ore", "Ore", 1));
+    let mut tb_prof = PlayerProfile::default();
+    tb_prof.set_skill_level("MelvorBase:Mining", 1);
+    tb_prof.owned_pool.set_bank_quantity("pot:Locked", 10);
+    let tb_lo = SkillLoadout {
+        potion: Some(ConsumableSlotConfig::new("pot:Locked", DepletionMode::Deplete)),
+        ..Default::default()
+    };
+    let tb_out = simulate_skill_trial(
+        &tb_cat,
+        &tb_prof,
+        &tb_lo,
+        &SkillActionTarget::Mining {
+            recipe_id: "g:Ore".into(),
+        },
+        &default_cfg(StopCondition::Actions(5)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(7),
+    );
+    assert_eq!(
+        tb_out.consumables_consumed.get("pot:Locked").copied().unwrap_or(0),
+        0,
+        "locked ToolbeltSlot potion must not drain charges"
+    );
+
+    // 4. Herblore records preserved_cost_peaks during Preparing/Heating/Stirring before Bottling.
+    let mut hb_cat = GameCatalog::default();
+    hb_cat.items.insert("i:Herb".into(), make_item("i:Herb", "Herb", 1));
+    hb_cat.items.insert("i:P".into(), make_item("i:P", "Potion", 1));
+    hb_cat.herblore_recipes.insert(
+        "hb:1".into(),
+        HerbloreRecipe {
+            id: "hb:1".into(),
+            display_name: "P".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: None,
+            potency: None,
+            potion_class: None,
+            base_experience: 1.0,
+            base_preparing_interval: 3000.0,
+            base_heating_interval: 3000.0,
+            base_stirring_interval: 3000.0,
+            base_bottling_interval: 2100.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty { item_id: "i:Herb".into(), quantity: 1 }],
+                currencies: vec![],
+            },
+            products: vec![ChanceItemQty { item_id: "i:P".into(), quantity: 1, chance: 1.0, is_collectable: false }],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    let mut hb_prof = PlayerProfile::default();
+    hb_prof.set_skill_level("MelvorBase:Herblore", 1);
+    let hb_out = simulate_skill_trial(
+        &hb_cat,
+        &hb_prof,
+        &SkillLoadout::default(),
+        &SkillActionTarget::Herblore {
+            recipe_id: "hb:1".into(),
+        },
+        &default_cfg(StopCondition::DurationHours(5.0 / 3600.0)),
+        &mut Xoshiro256PlusPlus::seed_from_u64(9),
+    );
+    assert!(
+        hb_out.preserved_cost_peaks.get("i:Herb").copied().unwrap_or(0) >= 1,
+        "Herblore Preparing/Heating/Stirring must record cost peaks, got {:?}",
+        hb_out.preserved_cost_peaks
     );
 }

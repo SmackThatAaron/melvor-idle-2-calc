@@ -881,6 +881,7 @@ impl<'a> SimRuntime<'a> {
             &working_profile,
             &mut working_loadout,
             enforce_ingredients,
+            cfg.ignore_unlock_requirements,
         );
         let bait_stock = working_loadout
             .bait
@@ -1245,8 +1246,27 @@ impl<'a> SimRuntime<'a> {
             | StopCondition::AstrologyObservation { .. }
             | StopCondition::AgilityTechnique { .. } => {
                 let done = match &self.cfg.stop_condition {
-                    StopCondition::HuntingJournalLevel(level) => self.working_profile.hunting_journal
-                        .get(&self.target_id).is_some_and(|entry| entry.journal_level >= *level),
+                    StopCondition::HuntingJournalLevel(level) => {
+                        if self.cfg.progression_mode == ProgressionMode::Dynamic {
+                            self.working_profile
+                                .hunting_journal
+                                .get(&self.target_id)
+                                .is_some_and(|entry| entry.journal_level >= *level)
+                        } else {
+                            let base_xp = self
+                                .working_profile
+                                .hunting_journal
+                                .get(&self.target_id)
+                                .map_or(0.0, |entry| entry.journal_xp.max(hunting_journal_xp_for_level(entry.journal_level)));
+                            base_xp
+                                + self
+                                    .hunting_journal_xp_gained
+                                    .get(&self.target_id)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                >= hunting_journal_xp_for_level(*level)
+                        }
+                    }
                     StopCondition::HuntingSpecies { species_id, count } => {
                         self.starting_profile.hunting_species_statistic(hunting::TRAPPED, species_id)
                             + self.hunting_traps_by_species.get(species_id).copied().unwrap_or(0) as f64 >= *count as f64

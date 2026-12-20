@@ -781,6 +781,7 @@ pub(crate) fn simulate_herblore(
 
         match phase {
             HerblorePhase::Preparing => {
+                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -795,6 +796,7 @@ pub(crate) fn simulate_herblore(
                 phase = HerblorePhase::Heating;
             }
             HerblorePhase::Heating => {
+                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -809,6 +811,7 @@ pub(crate) fn simulate_herblore(
                 phase = HerblorePhase::Stirring;
             }
             HerblorePhase::Stirring => {
+                rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",

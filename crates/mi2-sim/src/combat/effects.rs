@@ -206,7 +206,7 @@ pub enum RelativeTarget {
     TargetChar,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EffectKind {
     Stun,
     DamageOverTime,

@@ -77,12 +77,13 @@ impl CycleState {
         catalog: &GameCatalog,
         profile: &PlayerProfile,
         steps: &[ScheduleStepCandidate],
+        preview_locked: bool,
     ) -> Self {
         let mut inventory = profile.owned_pool.bank_quantities.clone();
         inventory.extend(profile.owned_pool.consumable_quantities.clone());
         let mut profile = profile.clone();
         for step in steps {
-            for kit in fight::enemy_kits(catalog, &profile, &step.target) {
+            for kit in fight::enemy_kits(catalog, &profile, &step.target, preview_locked) {
                 apply_loadout_inventory_overrides(&mut inventory, kit);
             }
         }
@@ -269,6 +270,7 @@ impl DemandRows {
         self.rows.push(paid);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn describe(
         &self,
         catalog: &GameCatalog,
@@ -277,6 +279,7 @@ impl DemandRows {
         step: &ScheduleStepCandidate,
         block: usize,
         hours: f64,
+        preview_locked: bool,
     ) -> (Vec<BlockStockRequirement>, Vec<String>) {
         let mut requirements = Vec::new();
         let mut warnings = Vec::new();
@@ -294,7 +297,7 @@ impl DemandRows {
             let ingredient = self.ingredients.contains(id);
             let prof = &ledgers.states[0].profile;
             let kit_uses_rune = |kit: &SkillLoadout| -> bool {
-                crate::combat::resolved_loadout_spell_id(catalog, Some(prof), kit, false)
+                crate::combat::resolved_loadout_spell_id(catalog, Some(prof), kit, preview_locked)
                     .as_deref()
                     .and_then(|sid| catalog.magic_spells.get(sid))
                     .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == *id))
@@ -306,21 +309,24 @@ impl DemandRows {
             };
             let known_rune = self.runes.contains(id)
                 || kit_uses_rune(setup)
-                || fight::enemy_kits(catalog, prof, &step.target).any(kit_uses_rune);
+                || fight::enemy_kits(catalog, prof, &step.target, preview_locked)
+                    .any(kit_uses_rune);
             let is_finite_on = |kit: &SkillLoadout| -> bool {
-                is_step_deplete_item_with_unlocks(catalog, Some(prof), kit, id, false)
+                let mut norm = kit.clone();
+                normalize_self_sustain_to_deplete(&mut norm);
+                is_step_deplete_item_with_unlocks(catalog, Some(prof), &norm, id, preview_locked)
                     || (known_rune
-                        && kit.rune_depletion_mode == DepletionMode::Deplete
-                        && kit_uses_rune(kit))
+                        && norm.rune_depletion_mode == DepletionMode::Deplete
+                        && kit_uses_rune(&norm))
             };
-            let kit = fight::enemy_kits(catalog, prof, &step.target)
+            let kit = fight::enemy_kits(catalog, prof, &step.target, preview_locked)
                 .find(|kit| is_finite_on(kit))
                 .unwrap_or(setup);
             let finite = ingredient || is_finite_on(kit);
             let kind_kit = if is_finite_on(kit) {
                 kit
             } else {
-                fight::enemy_kits(catalog, prof, &step.target)
+                fight::enemy_kits(catalog, prof, &step.target, preview_locked)
                     .find(|k| {
                         k.food.as_ref().is_some_and(|c| c.item_id == *id)
                             || k.potion.as_ref().is_some_and(|c| c.item_id == *id)
@@ -359,7 +365,14 @@ impl DemandRows {
             } else if ingredient {
                 "Input"
             } else {
-                consumable_kind_label(catalog, Some(prof), kind_kit, id, known_rune, false)
+                consumable_kind_label(
+                    catalog,
+                    Some(prof),
+                    kind_kit,
+                    id,
+                    known_rune,
+                    preview_locked,
+                )
             };
             let name = item_display_name(catalog, id);
             if shortfall > 1e-6 {

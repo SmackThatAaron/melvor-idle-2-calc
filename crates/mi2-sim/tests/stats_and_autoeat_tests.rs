@@ -2330,14 +2330,14 @@ fn test_combat_conditions_2h_offhand_and_toolbelt_set_isolation() {
         0.10,
         1e-9
     ));
-    // Bitmask: Melee(2) + Powerful(4) + DarkAreas(8) + SlayerTask(16) + Prayer(32) + Gust(64) = 126 (Offhand bit 1 is FALSE!)
+    // Bitmask: Melee(2) + Powerful(4) + DarkAreas(8) + SlayerTask(16) + Prayer(32) = 62 (Offhand bit 1 and Gust bit 64 are FALSE under Melee!)
     assert!(approx_eq(
         stats_2h.component_value("MelvorBase:Character", "FlatMaxHit"),
-        126.0,
+        62.0,
         1e-9
     ));
 
-    // Swap to OakShield in Offhand (without 2H weapon) -> Offhand bit 1 turns TRUE (127)!
+    // Swap to OakShield in Offhand (without 2H weapon) -> Offhand bit 1 turns TRUE (63), Gust bit 64 stays FALSE under Melee!
     loadout.equipment.remove("MelvorBase:Weapon");
     loadout.equipment.insert(
         "MelvorBase:Offhand".to_string(),
@@ -2346,7 +2346,16 @@ fn test_combat_conditions_2h_offhand_and_toolbelt_set_isolation() {
     let stats_shield = aggregate_stats(&catalog, &profile, &loadout, &ctx);
     assert!(approx_eq(
         stats_shield.component_value("MelvorBase:Character", "FlatMaxHit"),
-        127.0,
+        63.0,
+        1e-9
+    ));
+
+    let magic_ctx = ctx.clone().with_combat_style("MelvorBase:Magic");
+    let stats_magic = aggregate_stats(&catalog, &profile, &loadout, &magic_ctx);
+    // Bitmask: Offhand(1) + Powerful(4) + DarkAreas(8) + SlayerTask(16) + Prayer(32) + Gust(64) = 125 (Melee bit 2 is FALSE, Gust bit 64 turns TRUE!)
+    assert!(approx_eq(
+        stats_magic.component_value("MelvorBase:Character", "FlatMaxHit"),
+        125.0,
         1e-9
     ));
 }
@@ -4259,4 +4268,289 @@ fn test_wave_b_stats_trap_compat_context_sets_food_cross_comp_farming_and_clampi
             1e-9
         ));
     }
+}
+
+#[test]
+fn combat_xp_and_loadout_contexts_do_not_leak() {
+    use mi2_data::{
+        AttackStance, CombatArea, ElementalBonus, Imbuement, MagicSpell, WeaponCapability,
+    };
+
+    let mut catalog = GameCatalog::default();
+    catalog.combat_areas.insert(
+        "MelvorBase:DarkArea".into(),
+        CombatArea {
+            id: "MelvorBase:DarkArea".into(),
+            display_name: "Dark".into(),
+            icon: String::new(),
+            category: "MelvorBase:DarkAreas".into(),
+            difficulty: None,
+            darkness: 10,
+            enemies: vec![],
+            rewards: None,
+            passives: vec![],
+            effect: None,
+            unlock_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.attack_stances.insert(
+        "MelvorBase:Stab".into(),
+        AttackStance {
+            id: "MelvorBase:Stab".into(),
+            display_name: "Stab".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Melee".into(),
+            accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+            evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+            experience_gain: vec![],
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".into(),
+                        name: "FlatMaxHit".into(),
+                    },
+                    value: 99.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    catalog.imbuements.insert(
+        "test:Imb".into(),
+        Imbuement {
+            id: "test:Imb".into(),
+            display_name: "Imb".into(),
+            icon: String::new(),
+            element: "MelvorBase:Fire".into(),
+            rune_costs: vec![],
+            unlock_requirements: vec![],
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".into(),
+                        name: "FlatMaxHit".into(),
+                    },
+                    value: 40.0,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    catalog.magic_spells.insert(
+        "test:AirSpell".into(),
+        MagicSpell {
+            id: "test:AirSpell".into(),
+            display_name: "Air".into(),
+            icon: String::new(),
+            book: "MelvorBase:Standard".into(),
+            element: "MelvorBase:Air".into(),
+            stats: CombatStatsBlock::default(),
+            rune_costs: vec![],
+            unlock_requirements: vec![],
+            attack_override: None,
+        },
+    );
+    catalog.elemental_bonuses.insert(
+        "test:FireVsEarth".into(),
+        ElementalBonus {
+            id: "test:FireVsEarth".into(),
+            display_name: "Fire vs Earth".into(),
+            player_element: "MelvorBase:Fire".into(),
+            enemy_element: "MelvorBase:Earth".into(),
+            is_positive_for_player: true,
+            bonuses: Some(ModifierBundle {
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".into(),
+                        name: "PercentMaxHit".into(),
+                    },
+                    value: 0.15,
+                    local_context: Some(json!({
+                        "Component": { "Entity": "MelvorBase:Combat", "Component": "Player" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                ..Default::default()
+            }),
+        },
+    );
+    let mut sword = empty_item("test:FireSword", "Fire Sword");
+    sword.capabilities.weapon = Some(WeaponCapability {
+        weapon_type: "test:Sword".into(),
+        damage_type: "MelvorBase:Normal".into(),
+        elements: vec!["MelvorBase:Fire".into()],
+        required_ammo_type: None,
+    });
+    catalog.items.insert(sword.id.clone(), sword);
+    catalog.shop_purchases.insert(
+        "test:BlueMoon".into(),
+        ShopPurchase {
+            id: "test:BlueMoon".into(),
+            display_name: "Blue Moon".into(),
+            description: None,
+            icon: String::new(),
+            subcategory: String::new(),
+            provides: ShopProvides::default(),
+            costs: CostBundle::default(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    catalog.shop_purchases.insert(
+        "test:XPBoost".into(),
+        ShopPurchase {
+            id: "test:XPBoost".into(),
+            display_name: "XP".into(),
+            description: None,
+            icon: String::new(),
+            subcategory: String::new(),
+            provides: ShopProvides {
+                bonuses: Some(ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Experience".into(),
+                            name: "PercentXPGained".into(),
+                        },
+                        value: 0.05,
+                        local_context: Some(json!({ "Component": null })),
+                        from_context: Some(json!({
+                            "Type": "MelvorBase:CombatExperience",
+                            "Data": { "Component": { "Entity": "MelvorBase:Combat", "Component": "ExperienceGain" } }
+                        })),
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            costs: CostBundle::default(),
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile.shop_purchases.insert("test:XPBoost".into(), 1);
+    let mut loadout = SkillLoadout::default();
+    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:FireSword".into());
+    loadout.attack_stance = Some("MelvorBase:Stab".into());
+    loadout.magic_spell = Some("test:AirSpell".into());
+    loadout.magic_imbuement = Some("test:Imb".into());
+
+    // 1. Combat::ExperienceGain boosts Attack XP, NOT Prayer or Slayer XP.
+    let mut atk_ctx = ModifierContext::for_combat().with_combat_area("MelvorBase:DarkArea");
+    atk_ctx.experience_skill_id = Some("MelvorBase:Attack".into());
+    let mut pray_ctx = atk_ctx.clone();
+    pray_ctx.experience_skill_id = Some("MelvorBase:Prayer".into());
+    let mut slayer_ctx = atk_ctx.clone();
+    slayer_ctx.experience_skill_id = Some("MelvorBase:Slayer".into());
+    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &atk_ctx).compute_xp_to_add(100.0).final_value, 105.0, 1e-6));
+    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &pray_ctx).compute_xp_to_add(100.0).final_value, 100.0, 1e-6));
+    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &slayer_ctx).compute_xp_to_add(100.0).final_value, 100.0, 1e-6));
+
+    // 2. Melee loadout ignores leftover magic_spell and uses weapon Fire element (+15% vs Earth).
+    let mut melee_ctx = ModifierContext::for_combat();
+    melee_ctx.enemy_element = Some("MelvorBase:Earth".into());
+    let melee_stats = aggregate_stats(&catalog, &profile, &loadout, &melee_ctx);
+    assert!(approx_eq(melee_stats.component_value("MelvorBase:Character", "PercentMaxHit"), 0.15, 1e-9));
+
+    // 3. Enemy context ignores player's loadout.attack_stance and loadout.magic_imbuement.
+    let enemy_stats = aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_enemy());
+    assert!(approx_eq(enemy_stats.component_value("MelvorBase:Character", "FlatMaxHit"), 0.0, 1e-9));
+
+    // 4. ModifierContext::for_skill("Prayer" | "Slayer") also omits Combat::ExperienceGain.
+    let pray_skill_ctx =
+        ModifierContext::for_skill("MelvorBase:Prayer").with_combat_area("MelvorBase:DarkArea");
+    let slayer_skill_ctx =
+        ModifierContext::for_skill("MelvorBase:Slayer").with_combat_area("MelvorBase:DarkArea");
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &loadout, &pray_skill_ctx)
+            .compute_xp_to_add(100.0)
+            .final_value,
+        100.0,
+        1e-6
+    ));
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &loadout, &slayer_skill_ctx)
+            .compute_xp_to_add(100.0)
+            .final_value,
+        100.0,
+        1e-6
+    ));
+
+    // 5. Magic weapon with attack_stance = None still resolves loadout.magic_spell under for_combat().
+    catalog.weapon_types.insert(
+        "test:StaffType".into(),
+        mi2_data::WeaponType {
+            id: "test:StaffType".into(),
+            display_name: "Staff".into(),
+            stances: vec!["test:Cast".into()],
+        },
+    );
+    catalog.attack_stances.insert(
+        "test:Cast".into(),
+        AttackStance {
+            id: "test:Cast".into(),
+            display_name: "Cast".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Magic".into(),
+            accuracy_stat: String::new(),
+            evasion_stat: String::new(),
+            experience_gain: vec![],
+            bonuses: None,
+        },
+    );
+    catalog.items.insert(
+        "test:Staff".into(),
+        Item {
+            id: "test:Staff".into(),
+            display_name: "Staff".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GP".into(),
+                quantity: 0,
+            },
+            capabilities: ItemCapabilities {
+                weapon: Some(WeaponCapability {
+                    weapon_type: "test:StaffType".into(),
+                    damage_type: "MelvorBase:Normal".into(),
+                    elements: vec!["MelvorBase:Fire".into()],
+                    required_ammo_type: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        },
+    );
+    let mut magic_lo = SkillLoadout::default();
+    magic_lo.equipment.insert("MelvorBase:Weapon".into(), "test:Staff".into());
+    magic_lo.magic_spell = Some("test:AirSpell".into());
+    let mut magic_ctx = ModifierContext::for_combat();
+    magic_ctx.enemy_element = Some("MelvorBase:Earth".into());
+    // Weapon-inferred Magic style activates AirSpell, overriding the Fire staff element so FireVsEarth (+0.15) is 0.0.
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &magic_lo, &magic_ctx)
+            .component_value("MelvorBase:Character", "PercentMaxHit"),
+        0.0,
+        1e-9
+    ));
 }

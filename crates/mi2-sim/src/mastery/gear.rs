@@ -94,7 +94,7 @@ fn qualifies(skill: &str, stance: &AttackStance) -> bool {
         "MelvorBase:Attack" => stance.combat_style == "MelvorBase:Melee",
         "MelvorBase:Strength" => matches!(
             stance.id.as_str(),
-            "MelvorBase:Crush" | "MelvorBase:Powerful"
+            "MelvorBase:Crush" | "MelvorBase:Slash" | "MelvorBase:Powerful"
         ),
         "MelvorBase:Defence" => matches!(
             stance.id.as_str(),
@@ -757,5 +757,20 @@ mod tests {
             );
         }
         assert_eq!(p.loadout_for_skill(COMBAT), base);
+    }
+
+    #[test]
+    fn strength_qualifies_slash_stance() {
+        let slash = AttackStance {
+            id: "MelvorBase:Slash".into(),
+            display_name: "Slash".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Melee".into(),
+            accuracy_stat: "MelvorBase:SlashAttackBonus".into(),
+            evasion_stat: "MelvorBase:SlashDefenceBonus".into(),
+            experience_gain: vec![],
+            bonuses: None,
+        };
+        assert!(qualifies("MelvorBase:Strength", &slash));
     }
 }

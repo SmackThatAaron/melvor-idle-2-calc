@@ -576,14 +576,36 @@ fn target_fights<'a>(
             .enemies
             .get(enemy_id)
             .ok_or_else(|| SimError::InvalidTarget(format!("Unknown enemy {enemy_id}")))?;
-        if !evaluate_requirements(&enemy.requirements, profile, catalog).is_unlocked() {
+        if !evaluate_requirements(&catalog.effective_enemy_requirements(enemy), profile, catalog)
+            .is_unlocked()
+        {
             return Err(SimError::InvalidTarget(format!(
                 "Requirements for {} are unmet",
                 enemy.display_name
             )));
         }
-        if let Some(area) = area.and_then(|id| catalog.combat_areas.get(id))
-            && !evaluate_requirements(&area.unlock_requirements, profile, catalog).is_unlocked()
+        let is_dungeon = area.is_some_and(|id| catalog.dungeons.contains_key(id));
+        if is_dungeon {
+            if let Some(dungeon) = area.and_then(|id| catalog.dungeons.get(id))
+                && !evaluate_requirements(
+                    &catalog.effective_dungeon_requirements(dungeon),
+                    profile,
+                    catalog,
+                )
+                .is_unlocked()
+            {
+                return Err(SimError::InvalidTarget(format!(
+                    "Requirements for {} are unmet",
+                    dungeon.display_name
+                )));
+            }
+        } else if let Some(area) = area.and_then(|id| catalog.combat_areas.get(id))
+            && !evaluate_requirements(
+                &catalog.effective_combat_area_requirements(area),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
         {
             return Err(SimError::InvalidTarget(format!(
                 "Requirements for {} are unmet",
@@ -593,7 +615,7 @@ fn target_fights<'a>(
         Ok(vec![Fight {
             enemy,
             area,
-            is_dungeon: false,
+            is_dungeon,
         }])
     };
     match target {
@@ -613,7 +635,12 @@ fn target_fights<'a>(
                 .dungeons
                 .get(id)
                 .ok_or_else(|| SimError::InvalidTarget(format!("Unknown dungeon {id}")))?;
-            if !evaluate_requirements(&dungeon.unlock_requirements, profile, catalog).is_unlocked()
+            if !evaluate_requirements(
+                &catalog.effective_dungeon_requirements(dungeon),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
             {
                 return Err(SimError::InvalidTarget(format!(
                     "Requirements for {} are unmet",
@@ -1855,5 +1882,65 @@ mod tests {
             .collect();
         assert_eq!(seeds.len(), 5 * MAX_TRIALS);
         assert!(!seeds.contains(&(u64::MAX - 8)));
+    }
+
+    #[test]
+    fn enemy_in_area_referencing_dungeon_sets_is_dungeon_and_checks_reqs() {
+        let mut catalog = GameCatalog::default();
+        catalog.enemies.insert(
+            "e:Boss".into(),
+            mi2_data::Enemy {
+                id: "e:Boss".into(),
+                display_name: "Boss".into(),
+                icon: String::new(),
+                levels: BTreeMap::new(),
+                stats: Default::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: Default::default(),
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.dungeons.insert(
+            "d:Dark".into(),
+            mi2_data::Dungeon {
+                id: "d:Dark".into(),
+                display_name: "Dark Dungeon".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 100,
+                waves: vec![],
+                rewards: Default::default(),
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![mi2_data::requirements::Requirement {
+                    is_or: false,
+                    kind: mi2_data::requirements::RequirementKind::Level {
+                        skill_id: "MelvorBase:Attack".into(),
+                        level: 50,
+                    },
+                }],
+                display_requirements: vec![],
+            },
+        );
+        let target = CombatTarget::EnemyInArea {
+            enemy_id: "e:Boss".into(),
+            area_id: "d:Dark".into(),
+        };
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 10);
+        assert!(target_fights(&catalog, &profile, &target).is_err());
+
+        profile.set_skill_level("MelvorBase:Attack", 60);
+        let fights = target_fights(&catalog, &profile, &target).expect("unlocked dungeon fight");
+        assert_eq!(fights.len(), 1);
+        assert!(fights[0].is_dungeon);
+        assert_eq!(fights[0].area, Some("d:Dark"));
     }
 }

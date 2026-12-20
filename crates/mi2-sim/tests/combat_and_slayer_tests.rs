@@ -8225,3 +8225,192 @@ fn net_negative_food_supplier_is_rejected() {
         .unwrap();
     assert_eq!(rep.root.source_id, "enemy:test:SlowDropper");
 }
+
+#[test]
+fn triggered_stun_passive_raises_worst_case_hit_and_smooth_food_pricing_and_combat_xp_rate() {
+    use mi2_data::acquisition::AcquisitionIndex;
+    use mi2_sim::chain::{CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator};
+    use mi2_sim::runner::{SimJobToken, SimRunner};
+    use std::sync::Arc;
+
+    // 1. Triggered Stun passive (+10% PercentDamageTaken) raises enemy_worst_case_hit.
+    let mut stun_cat = bruiser_catalog();
+    stun_cat.combat_passives.insert(
+        "test:OpeningStun".into(),
+        CombatPassive {
+            id: "test:OpeningStun".into(),
+            display_name: "Opening Stun".into(),
+            modifiers: ModifierBundle {
+                combat_effect: vec![json!({
+                    "Character": { "Entity": "MelvorBase:Combat", "Component": "Enemy" },
+                    "Modifier": {
+                        "Effect": { "Type": "MelvorBase:Stun", "Data": { "Effect": "test:StunEff", "Configuration": { "Turns": 1 } } },
+                        "Trigger": { "Type": "MelvorBase:AtStartOfFight", "Data": {} },
+                        "AppliesTo": "Target"
+                    },
+                    "Chance": 1.0
+                })],
+                ..Default::default()
+            },
+        },
+    );
+    stun_cat.stun_effects.insert(
+        "test:StunEff".into(),
+        serde_json::from_value(json!({
+            "id": "test:StunEff",
+            "display_name": "Stun",
+            "icon": "",
+            "is_positive": false,
+            "default_turns": 1,
+            "modifiers": [comp_mod("MelvorBase:Character", "PercentDamageTaken", 0.10, char_ctx("Player"))]
+        }))
+        .unwrap(),
+    );
+    let mut base_cat = bruiser_catalog();
+    stun_cat.attacks.insert("test:Hit100".into(), {
+        Attack {
+            id: "test:Hit100".into(),
+            display_name: "Hit100".into(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{ "Character": "Attacker", "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 100 } } }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: vec![],
+            on_hit_effects: vec![],
+        }
+    });
+    base_cat.attacks.insert("test:Hit100".into(), stun_cat.attacks["test:Hit100"].clone());
+    stun_cat.enemies.get_mut("MelvorBase:SafeBruiser").unwrap().attacks = vec![AttackChance {
+        attack_id: "test:Hit100".into(),
+        chance: 1.0,
+    }];
+    base_cat.enemies.get_mut("MelvorBase:SafeBruiser").unwrap().attacks = vec![AttackChance {
+        attack_id: "test:Hit100".into(),
+        chance: 1.0,
+    }];
+    stun_cat.enemies.get_mut("MelvorBase:SafeBruiser").unwrap().passives.push("test:OpeningStun".into());
+    let p_stun = combat_profile(40);
+    let mut lo_stun = SkillLoadout::default();
+    lo_stun.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestSword".into());
+    lo_stun.attack_stance = Some("MelvorBase:Stab".into());
+    lo_stun.food = Some(ConsumableSlotConfig::new("MelvorBase:TestFood", DepletionMode::Infinite));
+    let s_base = build_encounter_summary(&base_cat, &p_stun, &lo_stun, "MelvorBase:SafeBruiser", None, false).unwrap();
+    let s_stun = build_encounter_summary(&stun_cat, &p_stun, &lo_stun, "MelvorBase:SafeBruiser", None, false).unwrap();
+    assert!(
+        s_stun.enemy_worst_case_hit > s_base.enemy_worst_case_hit,
+        "triggered Stun passive must raise worst-case hit ({} vs {})",
+        s_stun.enemy_worst_case_hit,
+        s_base.enemy_worst_case_hit
+    );
+
+    // 2. Smooth combat food-drop pricing: 50% preservation, 1 drop/kill, <1 expected burn/kill
+    // stays viable even on a seed where discrete preservation fails (gross_eaten > 5).
+    const FOOD: &str = "MelvorBase:TestFood";
+    let mut food_cat = bruiser_catalog();
+    food_cat.items.get_mut(FOOD).unwrap().capabilities.food = Some(FoodCapability {
+        base_healing: 50,
+        bonuses: Some(ModifierBundle {
+            component: vec![comp_mod("MelvorBase:CombatFood", "FoodPreservationChance", 0.50, json!({"Component":{"Entity":"MelvorBase:Combat","Component":"Food"}}))],
+            ..Default::default()
+        }),
+        bonuses_component: Some(mi2_data::ComponentRef {
+            entity: "MelvorBase:Combat".into(),
+            component: "Food".into(),
+        }),
+    });
+    food_cat.attacks.insert(
+        "test:Hit78".into(),
+        Attack {
+            id: "test:Hit78".into(),
+            display_name: "Hit78".into(),
+            damage_type: None,
+            hits: vec![json!({
+                "Count": 1,
+                "Interval": 1,
+                "Damage": [{ "Character": "Attacker", "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 78 } } }]
+            })],
+            is_avoidable: false,
+            pre_hit_effects: vec![],
+            on_hit_effects: vec![],
+        },
+    );
+    let fast = food_cat.enemies.get_mut("MelvorBase:SafeBruiser").unwrap();
+    fast.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 1)]);
+    // 1800ms enemy attack lands once before TestSword's 2000ms one-shot kill:
+    // 5 kills deal 5 * 78 = 390 dmg -> 1 Auto-Eat of 7 food (> 5 drops) vs 3.9 expected (< 5 drops).
+    fast.stats.stats.insert("MelvorBase:AttackInterval".into(), 1800.0);
+    fast.attacks = vec![AttackChance { attack_id: "test:Hit78".into(), chance: 1.0 }];
+    fast.drops.fixed_items = vec![ItemRange { item_id: FOOD.into(), min_quantity: 1, max_quantity: 1 }];
+    let mut slow = fast.clone();
+    slow.id = "test:SlowFood".into();
+    slow.levels = BTreeMap::from([("MelvorBase:Hitpoints".into(), 500)]);
+    slow.stats.stats.insert("MelvorBase:AttackInterval".into(), 300_000.0);
+    food_cat.enemies.insert("test:SlowFood".into(), slow);
+    food_cat.acquisition_index = AcquisitionIndex::build(&food_cat);
+    let food_cat = Arc::new(food_cat);
+
+    let mut fp = combat_profile(50);
+    fp.owned_pool.set_bank_quantity(FOOD, 1_000);
+    let mut flo = SkillLoadout::default();
+    flo.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:TestSword".into());
+    flo.attack_stance = Some("MelvorBase:Stab".into());
+    flo.food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Deplete));
+    fp.skill_loadouts.insert("MelvorBase:Combat".into(), flo.clone());
+    let f_runner = SimRunner::new(food_cat, fp.clone());
+    let mut f_req = ChainRequest::new(fp.clone(), ChainTarget::Item { item_id: FOOD.into() });
+    f_req.mode = CalcMode::TargetQuantity(5);
+    f_req.objective = ObjectiveMetric::FastestTime;
+    f_req.denominator = RateDenominator::WallClockMax;
+    f_req.stage1_trials = 1;
+    f_req.stage2_trials = 1;
+    f_req.node_overrides.insert(FOOD.into(), ChainNodeOverride { use_bank_first: Some(false), ..Default::default() });
+    let f_rep = f_runner.run_chain_two_stage(&f_req, &SimJobToken::new(), |_| {}).unwrap();
+    assert_eq!(f_rep.root.source_id, "enemy:MelvorBase:SafeBruiser");
+
+    // 3. CalcMode::TargetLevel on Combat reports primary combat skill XP/hr, not sum with HP/Prayer.
+    let mut xp_cat = bruiser_catalog();
+    xp_cat.skills.insert(
+        "MelvorBase:Attack".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Attack".into(),
+            display_name: "Attack".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: true,
+            requirements: vec![],
+        },
+    );
+    xp_cat.enemies.get_mut("MelvorBase:SafeBruiser").unwrap().stats.stats.insert("MelvorBase:AttackInterval".into(), 300_000.0);
+    xp_cat.acquisition_index = AcquisitionIndex::build(&xp_cat);
+    let mut xp_p = fp;
+    xp_p.skill_loadouts.get_mut("MelvorBase:Combat").unwrap().food = Some(ConsumableSlotConfig::new(FOOD, DepletionMode::Infinite));
+    let xp_runner = SimRunner::new(Arc::new(xp_cat), xp_p.clone());
+    let mut xp_req = ChainRequest::new(xp_p, ChainTarget::Combat(CombatTarget::Enemy("MelvorBase:SafeBruiser".into())));
+    xp_req.mode = CalcMode::TargetLevel {
+        skill_id: Some("MelvorBase:Combat".into()),
+        target_level: 51,
+    };
+    xp_req.objective = ObjectiveMetric::FastestTime;
+    xp_req.denominator = RateDenominator::WallClockMax;
+    xp_req.stage1_trials = 1;
+    xp_req.stage2_trials = 1;
+    let xp_rep = xp_runner.run_chain_two_stage(&xp_req, &SimJobToken::new(), |_| {}).unwrap();
+    let atk_xp = xp_rep.xp_by_skill.get("MelvorBase:Attack").copied().unwrap_or(0.0);
+    let hp_xp = xp_rep.xp_by_skill.get("MelvorBase:Hitpoints").copied().unwrap_or(0.0);
+    assert!(
+        hp_xp > 0.0 && atk_xp > 0.0,
+        "expected Attack & Hitpoints XP, got {:?} (denom_h={}, root_src={})",
+        xp_rep.xp_by_skill,
+        xp_rep.denominator_hours,
+        xp_rep.root.source_id
+    );
+    let expected_rate = atk_xp / xp_rep.denominator_hours;
+    assert!(
+        (xp_rep.effective_target_xp_per_hr - expected_rate).abs() < 1.0,
+        "TargetLevel on Combat must report primary Attack XP/hr ({expected_rate:.1}), got {:.1}",
+        xp_rep.effective_target_xp_per_hr
+    );
+}

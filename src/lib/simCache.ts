@@ -35,7 +35,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 35;
+const CACHE_VERSION = 36;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 

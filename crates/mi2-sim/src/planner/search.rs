@@ -1130,6 +1130,10 @@ impl Search {
                             .map(|(_, m)| m),
                     );
                 }
+                let mut raw: Vec<(ChainTarget, Option<SkillLoadout>, String, Option<f64>)> = raw
+                    .into_iter()
+                    .map(|(t, lo, lbl)| (t, lo, lbl, None))
+                    .collect();
                 if catalog.skills[skill].is_combat && skill != "MelvorBase:Slayer" && pin.is_none()
                 {
                     for option in upgrades::combat_training_options(catalog, profile, skill) {
@@ -1137,6 +1141,7 @@ impl Search {
                             ChainTarget::Combat(option.target),
                             Some(option.loadout),
                             option.label,
+                            Some(option.xp_per_hr),
                         ));
                     }
                 }
@@ -1146,11 +1151,11 @@ impl Search {
                     - profile.skills.get(skill).map_or(0., |s| s.xp.max(standard_xp_for_level(s.level)));
                 let mut scored: Vec<_> = raw
                     .into_par_iter()
-                    .filter_map(|(target, setup, label)| {
+                    .filter_map(|(target, setup, label, preset_xp_hr)| {
                         if ctx.token.is_cancelled() {
                             return None;
                         }
-                        let mut score = 0.;
+                        let mut score = preset_xp_hr.unwrap_or(0.);
                         let mut funded = true;
                         if let ChainTarget::SkillAction(t) = &target {
                             let mut lo = setup
@@ -1190,6 +1195,35 @@ impl Search {
                                 });
                         } else if let ChainTarget::Passive(t) = &target {
                             (score, funded) = passive::score(ctx, path, t, skill, need_xp)?;
+                        } else if preset_xp_hr.is_none()
+                            && let ChainTarget::Combat(CombatTarget::SlayerMaster(mid)) = &target
+                        {
+                            let srep = crate::combat::simulate_slayer_master_trial_with_config(
+                                catalog,
+                                profile,
+                                mid,
+                                crate::combat::SlayerStopCondition::DurationHours(0.25),
+                                None,
+                                &crate::combat::CombatSimConfig {
+                                    cancel_token: Some(ctx.token.clone()),
+                                    progression_mode: ProgressionMode::FrozenSnapshot,
+                                    stop_on_death: true,
+                                    max_duration_hours: 0.5,
+                                    time_weather: Some(profile.time_weather.clone()),
+                                    populate_bracket_cache: false,
+                                    ..crate::combat::CombatSimConfig::default()
+                                },
+                                &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+                            );
+                            let xp = srep.xp_gained.get(skill).copied().unwrap_or_default();
+                            if srep.stop_reason == crate::combat::CombatStopReason::Cancelled
+                                || srep.deaths > 0
+                                || xp <= 0.
+                                || srep.elapsed_hours <= 0.
+                            {
+                                return None;
+                            }
+                            score = xp / srep.elapsed_hours;
                         }
                         Some((target, setup, label, score, funded))
                     })

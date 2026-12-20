@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::combat::effects::{
     AttackEffectSpec, CombatEffectConditionContext, CombatEffectModifierBinding,
     CombatEffectTriggerKind, CombatEffectsStore, CombatSide, ConfiguredEffectSpec, DynamicCharMods,
-    EffectTickEvent, FormulaRollInput, ParsedDamageEntry, RelativeTarget,
+    EffectKind, EffectTickEvent, FormulaRollInput, ParsedDamageEntry, RelativeTarget,
     collect_combat_effect_modifiers, compute_dynamic_char_mods, lookup_combat_effect,
     matches_on_attack_trigger, matches_when_attacked_trigger, max_damage_entry, roll_damage_entry,
 };
@@ -542,7 +542,7 @@ pub struct ConsumableTriggerItem {
 /// configuration. Rebuilt only on enemy/stance change, level-up, or consumable/prayer/imbuement depletion.
 #[derive(Debug, Clone)]
 pub struct FightStaticSnapshot {
-    pub(super) shared: Arc<FightSnapshotShared>,
+    pub(crate) shared: Arc<FightSnapshotShared>,
     // Buffers and active flags are local to the encounter, even on a cache hit.
     pub player_prayers: Vec<ActivePrayerRuntime>,
 }
@@ -3322,8 +3322,48 @@ fn compute_enemy_worst_case_hit_shared(
         last_attack_damage_dealt: e_stats.max_hitpoints,
     };
 
-    // Check whether enemy attacks can apply Stun/Freeze that raises Player PercentDamageTaken
-    let mut stun_extra_taken = 0.0_f64;
+    // Check whether enemy/player attacks or triggered combat effects can apply Stun/Sleep/Freeze/
+    // Melding/Stacking debuffs that raise Player PercentDamageTaken. Distinct effects coexist and
+    // stack additively; stacking/DoT/Bleed/RandomMagnitude effects scale up to max stacks.
+    let mut extra_taken_by_effect: BTreeMap<(EffectKind, String), f64> = BTreeMap::new();
+    let mut consider_effect = |effect: &ConfiguredEffectSpec| {
+        if let Some(def) = lookup_combat_effect(catalog, effect.kind, &effect.effect_id) {
+            let per_stack_delta: f64 = def
+                .modifiers
+                .iter()
+                .filter(|m| {
+                    m.stat.stats_type == "MelvorBase:Character"
+                        && m.stat.name == "PercentDamageTaken"
+                })
+                .map(|m| m.value)
+                .sum();
+            if per_stack_delta <= 0.0 {
+                return;
+            }
+            let max_stacks = match effect.kind {
+                EffectKind::RandomMagnitude => {
+                    let lo = effect.min_stacks.or(def.default_min_stacks).unwrap_or(1);
+                    effect
+                        .max_stacks
+                        .or(def.default_max_stacks)
+                        .unwrap_or(lo)
+                        .max(lo)
+                        .max(1) as f64
+                }
+                EffectKind::Stacking | EffectKind::DamageOverTime | EffectKind::Bleed => {
+                    def.max_stacks.unwrap_or(1).max(1) as f64
+                }
+                _ => 1.0,
+            };
+            let scaled = per_stack_delta * max_stacks;
+            let entry = extra_taken_by_effect
+                .entry((effect.kind, effect.effect_id.clone()))
+                .or_insert(0.0);
+            if scaled > *entry {
+                *entry = scaled;
+            }
+        }
+    };
     for atk_entry in &snap.enemy_attacks {
         for eff in atk_entry
             .attack
@@ -3331,26 +3371,43 @@ fn compute_enemy_worst_case_hit_shared(
             .iter()
             .chain(atk_entry.attack.on_hit_effects.iter())
         {
-            if eff.applies_to == RelativeTarget::TargetChar
-                && eff.chance > 0.0
-                && let Some(def) =
-                    lookup_combat_effect(catalog, eff.effect.kind, &eff.effect.effect_id)
-            {
-                let taken_delta: f64 = def
-                    .modifiers
-                    .iter()
-                    .filter(|m| {
-                        m.stat.stats_type == "MelvorBase:Character"
-                            && m.stat.name == "PercentDamageTaken"
-                    })
-                    .map(|m| m.value)
-                    .sum();
-                if taken_delta > stun_extra_taken {
-                    stun_extra_taken = taken_delta;
-                }
+            if eff.applies_to == RelativeTarget::TargetChar && eff.chance > 0.0 {
+                consider_effect(&eff.effect);
             }
         }
     }
+    for atk_entry in &snap.player_attacks {
+        for eff in atk_entry
+            .attack
+            .pre_hit_effects
+            .iter()
+            .chain(atk_entry.attack.on_hit_effects.iter())
+        {
+            if eff.applies_to == RelativeTarget::SelfChar && eff.chance > 0.0 {
+                consider_effect(&eff.effect);
+            }
+        }
+    }
+    for b in &snap.combat_effect_triggers {
+        if b.owner == CombatSide::Player && matches!(b.trigger, CombatEffectTriggerKind::OnDeath) {
+            continue;
+        }
+        if matches!(
+            b.trigger,
+            CombatEffectTriggerKind::FoodEaten {
+                is_auto_eat: Some(false)
+            }
+        ) {
+            continue;
+        }
+        if ((b.owner == CombatSide::Enemy && b.applies_to == RelativeTarget::TargetChar)
+            || (b.owner == CombatSide::Player && b.applies_to == RelativeTarget::SelfChar))
+            && b.chance > 0.0
+        {
+            consider_effect(&b.effect);
+        }
+    }
+    let stun_extra_taken: f64 = extra_taken_by_effect.values().sum();
 
     let mut worst = 0i64;
     for atk_entry in &snap.enemy_attacks {

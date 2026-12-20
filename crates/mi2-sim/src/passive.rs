@@ -725,15 +725,28 @@ pub(crate) fn detect_farming_plot_global_buff(
     }
     let mult = if assignment.providing_bonuses {
         1.0
+    } else if assignment.is_growing == Some(false) {
+        return None;
     } else {
+        let plot_cat = catalog
+            .farming_plots
+            .get(plot_id)
+            .and_then(|p| catalog.farming_categories.get(&p.category))
+            .or_else(|| catalog.farming_categories.get(&recipe.category));
+        let can_water = plot_cat.is_none_or(|c| c.can_water);
+        let can_compost = plot_cat.is_none_or(|c| c.can_compost);
         let mut plot_ctx = ModifierContext::for_skill("MelvorBase:Farming")
             .with_farming_plot(plot_id)
             .with_recipe(recipe_id)
             .with_category(&recipe.category)
             .with_time_weather(profile.time_weather.clone())
             .with_displace_global_buffs(true);
-        plot_ctx.farming_watered = assignment.auto_water;
-        plot_ctx.farming_compost_item_id = assignment.compost_item_id.clone();
+        plot_ctx.farming_watered =
+            can_water && (assignment.is_watered || assignment.auto_water);
+        plot_ctx.farming_compost_item_id = can_compost
+            .then(|| assignment.compost_item_id.clone())
+            .flatten();
+        plot_ctx.suppress_profile_compost = !can_compost;
         let loadout = profile.loadout_for_skill("MelvorBase:Farming");
         let stats = aggregate_stats(catalog, profile, &loadout, &plot_ctx);
         stats
@@ -4559,8 +4572,11 @@ fn simulate_farming_allocation(
                 } else {
                     plots[p_idx].in_providing_bonuses = true;
                     let grown_h = plots[p_idx].active_stats().grown_hours;
-                    plots[p_idx].next_event_time =
-                        advance_passive_timer(ev_time, grown_h, &plan.schedule, offline_cap);
+                    plots[p_idx].next_event_time = if grown_h > 0.0 {
+                        advance_passive_timer(ev_time, grown_h, &plan.schedule, offline_cap)
+                    } else {
+                        f64::INFINITY
+                    };
                 }
                 continue;
             }
@@ -5305,7 +5321,9 @@ fn simulate_grain_mill_allocation(
         }
         let Some(tick_t) = next_grain_tick else {
             let refill_t = next_checkin_at_or_after(t, &plan.schedule, lag);
-            if refill_t > horizon_end + TIME_EPS {
+            if refill_t > horizon_end + TIME_EPS
+                || (demand.duration_hours_cap.is_some() && refill_t >= horizon_end - TIME_EPS)
+            {
                 break;
             }
             t = refill_t;
@@ -6004,7 +6022,12 @@ fn simulate_ranching_allocation(
             animals.extend(
                 pen.animals
                     .iter()
-                    .filter(|a| a.animal_id == animal_id)
+                    .filter(|a| {
+                        a.animal_id == animal_id
+                            && !(a.lifespan_ticks > 0.0
+                                && counter_origin + (a.lifespan_ticks.ceil() - 1.0) / 60.0
+                                    <= TIME_EPS)
+                    })
                     .take(*animal_limit as usize)
                     .map(|a| snapshot::animal(a, animal, counter_origin, resume)),
             );
@@ -6238,6 +6261,7 @@ fn simulate_ranching_allocation(
     // Continuous-mode pending manual check-in timestamps per enclosure (rebuy, repair, petting)
     debug_assert_eq!(pending_manual_rebuy.len(), enclosures.len());
     let mut updates = Vec::new();
+    let mut hit_horizon = false;
 
     while events < MAX_PASSIVE_EVENTS {
         if events.is_multiple_of(256) && stop.cancelled() {break;}
@@ -6304,6 +6328,7 @@ fn simulate_ranching_allocation(
         }
 
         if !next_t.is_finite() || next_t > horizon_end + TIME_EPS {
+            hit_horizon = next_t > horizon_end + TIME_EPS;
             break;
         }
         if next_t > run_until + TIME_EPS {
@@ -6941,7 +6966,12 @@ fn simulate_ranching_allocation(
     }
 
     let reached_goal = stop.reached(catalog, outcome, product_ticks, animal_minutes_alive);
-    if target_qty == 0 && demand.duration_hours_cap.is_some() && events < MAX_PASSIVE_EVENTS && !reached_goal {
+    if hit_horizon
+        && (target_qty == 0 || produced_primary < target_qty)
+        && demand.duration_hours_cap.is_some()
+        && events < MAX_PASSIVE_EVENTS
+        && !reached_goal
+    {
         animal_minutes_alive = animal_minutes_alive.saturating_add(animal_minutes_between(
             &enclosures,
             last_time,
@@ -7830,5 +7860,239 @@ mod phase_and_terminal_tests {
         assert_eq!(b2.ingredients_consumed["apple"], 2);
         assert_eq!(b1.products["Meat"] + b2.products["Meat"], unsplit.products["Meat"]);
         assert_eq!(b2.successor_ranching, unsplit.successor_ranching);
+    }
+
+    #[test]
+    fn detect_farming_plot_global_buff_skips_empty_and_respects_watering() {
+        use mi2_data::profile::FarmingPlotAssignment;
+        use mi2_data::{ComponentModifier, FarmingPlot, StatKey};
+
+        let mut catalog = GameCatalog::default();
+        catalog.farming_categories.insert(
+            "cat:Flower".into(),
+            FarmingCategory {
+                id: "cat:Flower".into(),
+                display_name: "Flower".into(),
+                icon: String::new(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                can_water: true,
+                can_compost: false,
+                attracts_disease: false,
+                attracts_pests: false,
+                watering_modifier_template: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:FarmingAction".into(),
+                        name: "PercentBonusesWhileGrowing".into(),
+                    },
+                    value: 0.5,
+                    local_context: Some(serde_json::json!({
+                        "Component": { "Entity": "MelvorBase:Farming", "Component": "Passive" }
+                    })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_plots.insert(
+            "p:Flower".into(),
+            FarmingPlot {
+                id: "p:Flower".into(),
+                display_name: "Flower Plot".into(),
+                category: "cat:Flower".into(),
+                costs: CostBundle::default(),
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.farming_recipes.insert(
+            "r:Rose".into(),
+            FarmingRecipe {
+                id: "r:Rose".into(),
+                display_name: "Rose".into(),
+                icon: String::new(),
+                category: "cat:Flower".into(),
+                base_experience: 1.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "i:Rose".into(),
+                    quantity: 1,
+                },
+                ingredients: CostBundle::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: CostBundle::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: Some(ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Experience".into(),
+                            name: "PercentXPGained".into(),
+                        },
+                        value: 0.05,
+                        local_context: None,
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                }),
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.farming.plot_assignments.insert(
+            "p:Flower".into(),
+            FarmingPlotAssignment {
+                recipe_id: Some("r:Rose".into()),
+                providing_bonuses: false,
+                is_growing: Some(false),
+                is_watered: true,
+                auto_water: false,
+                ..Default::default()
+            },
+        );
+        assert!(detect_farming_plot_global_buff(&catalog, &profile, "p:Flower").is_none());
+
+        profile
+            .farming
+            .plot_assignments
+            .get_mut("p:Flower")
+            .unwrap()
+            .is_growing = Some(true);
+        let buff = detect_farming_plot_global_buff(&catalog, &profile, "p:Flower")
+            .expect("manually watered growing plot must detect displaced buff");
+        assert!((buff.multiplier - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn expired_imported_ranching_animal_is_replaced_at_start_hours() {
+        use mi2_data::profile::{
+            RanchingAnimalSnapshot, RanchingEnclosureAssignment, RanchingLandSnapshot,
+            RanchingSnapshot,
+        };
+        use mi2_data::{RanchingAnimal, RanchingEnclosure};
+
+        let pig = "MelvorBase:Pig";
+        let mut catalog = GameCatalog::default();
+        catalog.ranching_animals.insert(
+            pig.into(),
+            RanchingAnimal {
+                id: pig.into(),
+                display_name: "Pig".into(),
+                display_name_plural: None,
+                icon: String::new(),
+                category: None,
+                base_experience: 1.0,
+                purchase_costs: CostBundle::default(),
+                base_variant_interval: 0.0,
+                lifespan_interval: 7_200_000.0,
+                product_interval: 3_600_000.0,
+                base_variant: None,
+                variants: vec![],
+                products: vec![ItemQty {
+                    item_id: "i:Meat".into(),
+                    quantity: 2,
+                }],
+                eats: vec![],
+                treats: vec![],
+                requires_pets: false,
+                pack_satisfaction_bonuses: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "enc:1".into(),
+            RanchingEnclosure {
+                id: "enc:1".into(),
+                display_name: "Pen".into(),
+                icon: String::new(),
+                animals: vec![pig.into()],
+                animal_limit: 1,
+                costs: CostBundle::default(),
+                upgrades_to: None,
+                requirements: vec![],
+                display_requirements: vec![],
+                category: None,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.ranching.unlocked_lands.insert("land:1".into());
+        profile.ranching.enclosures.insert(
+            "land:1".into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "enc:1".into(),
+                animals: vec![mi2_data::profile::RanchingAnimalSlot {
+                    animal_id: pig.into(),
+                    variant_id: None,
+                    count: 1,
+                }],
+                // auto_buy disabled so only start_hours initial restocking can fill the pen.
+                ..Default::default()
+            },
+        );
+        profile.ranching.snapshot = Some(RanchingSnapshot {
+            maintenance_ticks: None,
+            food_ticks: None,
+            product_ticks: None,
+            treat_ticks: None,
+            lands: BTreeMap::from([(
+                "land:1".into(),
+                RanchingLandSnapshot {
+                    enclosure_id: "enc:1".into(),
+                    maintenance: 1.0,
+                    custom_ticks: Some(120),
+                    animals: vec![RanchingAnimalSnapshot {
+                        animal_id: pig.into(),
+                        variant_id: None,
+                        active_treats: Default::default(),
+                        is_sick: false,
+                        hunger: 1.0,
+                        safety: 1.0,
+                        satisfaction: 0.0,
+                        wants_pets: false,
+                        pet_count: 0,
+                        lifespan_ticks: 2.1, // dies at 122s, before start_hours = 180s
+                        variant_ticks: 0.0,
+                        pet_ticks: 0.0,
+                    }],
+                },
+            )]),
+        });
+        let schedule = AfkSchedule::Repeating(vec![8.0]);
+        let demand = PassiveDemand::ranching(pig, None, 0).with_duration_hours(2.0);
+        let plan = partition_passive_slots(&catalog, &profile, &[demand], &schedule, true);
+        let out = simulate_passive_goal_at(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(19),
+            &crate::runner::SimJobToken::new(),
+            None,
+            180.0 / 3600.0,
+        )
+        .expect("simulate ranching");
+        assert!(
+            out.products.get("i:Meat").copied().unwrap_or(0) >= 1,
+            "expired imported animal must be filtered out at start_hours so a fresh pig stocks and produces Meat, got {:?}",
+            out.products
+        );
+        assert_eq!(
+            out.ranching_animal_minutes_alive.get(pig).copied().unwrap_or(0),
+            120
+        );
     }
 }

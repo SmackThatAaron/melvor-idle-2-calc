@@ -23,7 +23,7 @@ use crate::chain::{
     ChainTarget, ChainTrialSample, DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric,
     RateDenominator, aggregate_chain_trials, compute_distribution_summary,
     estimate_bank_craft_limit, find_plan_node_by_path, is_gp_currency,
-    item_opportunity_value_gp, item_sell_price_gp, simulate_chain_trial,
+    item_opportunity_value_gp, simulate_chain_trial,
     source_can_produce_item, probes::ProbeBook, resolve_dag_plan_with_probes,
 };
 use crate::combat::tick::{
@@ -1736,10 +1736,15 @@ impl SimRunner {
         let target_label = baseline.root.display_name.clone();
         let root_skill = baseline.root.skill_id.clone();
         let root_loadout = baseline.root.loadout_used.clone().unwrap_or_else(|| {
-            root_skill
-                .as_deref()
-                .map(|s| req.profile.loadout_for_skill(s))
-                .unwrap_or_default()
+            match &req.target {
+                ChainTarget::Combat(
+                    CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
+                ) => req.profile.loadout_for_enemy(eid),
+                _ => root_skill
+                    .as_deref()
+                    .map(|s| req.profile.loadout_for_skill(s))
+                    .unwrap_or_default(),
+            }
         });
 
         // Build a fast stat-probe ModifierContext matching the root activity so we can eliminate
@@ -1759,9 +1764,19 @@ impl SimRunner {
                 | SkillActionTarget::Artisan { recipe_id, .. }
                 | SkillActionTarget::Cooking { recipe_id }
                 | SkillActionTarget::Herblore { recipe_id }
-                | SkillActionTarget::Firemaking { recipe_id }
-                | SkillActionTarget::Thieving { recipe_id } => {
+                | SkillActionTarget::Firemaking { recipe_id } => {
                     probe_ctx = probe_ctx.with_recipe(recipe_id);
+                }
+                SkillActionTarget::Thieving { recipe_id } => {
+                    probe_ctx = probe_ctx.with_recipe(recipe_id);
+                    if let Some(tr) = self.catalog.thieving_recipes.get(recipe_id) {
+                        probe_ctx = probe_ctx
+                            .with_category(&tr.category)
+                            .with_location(&tr.category);
+                        if let Some(rt) = &tr.recipe_type {
+                            probe_ctx.recipe_type = Some(rt.clone());
+                        }
+                    }
                 }
                 SkillActionTarget::Hunting { animal_id } => {
                     probe_ctx = probe_ctx.with_hunting_animal(animal_id);
@@ -1769,7 +1784,26 @@ impl SimRunner {
                 SkillActionTarget::Astrology { constellation_id } => {
                     probe_ctx = probe_ctx.with_recipe(constellation_id);
                 }
-                SkillActionTarget::Agility { .. } => {}
+                SkillActionTarget::Agility { course_id, .. } => {
+                    probe_ctx = probe_ctx.with_recipe(course_id);
+                }
+            }
+        } else if let ChainTarget::Combat(ct) = &req.target {
+            match ct {
+                CombatTarget::Enemy(eid) => {
+                    if let Some(aid) = find_enemy_area(&self.catalog, eid) {
+                        probe_ctx = probe_ctx.with_combat_area(aid);
+                    }
+                }
+                CombatTarget::EnemyInArea { area_id, .. } => {
+                    probe_ctx = probe_ctx.with_combat_area(area_id);
+                }
+                CombatTarget::Dungeon(did) => {
+                    probe_ctx = probe_ctx.with_combat_area(did);
+                }
+                CombatTarget::SlayerMaster(_) => {
+                    probe_ctx = probe_ctx.with_fighting_slayer_task(true);
+                }
             }
         }
         let base_stats = aggregate_stats(&self.catalog, &req.profile, &root_loadout, &probe_ctx);
@@ -2052,7 +2086,7 @@ impl SimRunner {
                                 constellation_name: None,
                                 cost_label: format!("Agility Shortcut · {cost_label}"),
                                 cost_gp,
-                                has_unpriced_currency: false,
+                                has_unpriced_currency: has_non_gp_currency(sc),
                                 affordable_now: affordable,
                                 craft_item_id: None,
                                 upgraded_profile: up,
@@ -2299,11 +2333,9 @@ impl SimRunner {
                 .clone()
                 .unwrap_or_else(|| "MelvorBase:Combat".to_string())
         };
-        let mut equip_candidates_added = 0usize;
+        let is_combat_target = matches!(req.target, ChainTarget::Combat(_));
+        let mut equip_candidates: Vec<(f64, RoiCandidate)> = Vec::new();
         for item in self.catalog.items.values() {
-            if equip_candidates_added >= 32 {
-                break;
-            }
             if req.profile.owned_pool.owned_items.contains(&item.id)
                 || req.profile.owned_pool.bank_quantity(&item.id) > 0
                 || root_loadout.equipment.values().any(|id| id == &item.id)
@@ -2320,17 +2352,28 @@ impl SimRunner {
                 if !tb.can_equip_quantity
                     && tb.consumes_on.is_empty()
                     && !tb.fits_in_slot.is_empty()
-                    && !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
-                        .contains(&tb.fits_in_slot.as_str())
                     && evaluate_requirements_with_lookup(&tb.requirements, &req.profile, &lookup)
                         .is_unlocked()
+                    && let Some((slot_id, _)) = self.catalog.toolbelt_slots.iter().find(|(sid, sd)| {
+                        !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS.contains(&sid.as_str())
+                            && (sid.as_str() == tb.fits_in_slot || sd.fits_type == tb.fits_in_slot)
+                            && sd
+                                .skill_id
+                                .as_deref()
+                                .is_none_or(|sk| sk == loadout_slot_key.as_str())
+                            && evaluate_requirements_with_lookup(
+                                &sd.unlock_requirements,
+                                &req.profile,
+                                &lookup,
+                            )
+                            .is_unlocked()
+                    })
                 {
-                    up_loadout
-                        .toolbelt
-                        .insert(tb.fits_in_slot.clone(), item.id.clone());
+                    up_loadout.toolbelt.insert(slot_id.clone(), item.id.clone());
                     placed = true;
                 }
             }
+            let mut combat_stat_score = 0.0_f64;
             if !placed
                 && let Some(eq) = &item.capabilities.equipment
                 && !eq.can_equip_quantity
@@ -2350,6 +2393,12 @@ impl SimRunner {
                         sd.fits_type == eq.equipment_type
                             && !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
                                 .contains(&sd.id.as_str())
+                            && evaluate_requirements_with_lookup(
+                                &sd.unlock_requirements,
+                                &req.profile,
+                                &lookup,
+                            )
+                            .is_unlocked()
                     })
                     .map(|sd| sd.id.clone());
                 if let Some(slot_id) = target_slot {
@@ -2375,6 +2424,20 @@ impl SimRunner {
                     for s in remove_slots {
                         up_loadout.equipment.remove(&s);
                     }
+                    if is_combat_target {
+                        combat_stat_score = eq.stats.stats.values().map(|v| v.abs()).sum::<f64>()
+                            + eq.stats.power_ratings.values().map(|v| v.abs()).sum::<f64>()
+                            + eq.stats
+                                .protection_ratings
+                                .values()
+                                .map(|v| v.abs())
+                                .sum::<f64>()
+                            + if item.capabilities.weapon.is_some() {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                    }
                     up_loadout.equipment.insert(slot_id, item.id.clone());
                     placed = true;
                 }
@@ -2383,9 +2446,11 @@ impl SimRunner {
                 continue;
             }
 
-            // Fast stat-probe check before checking acquisition sources
+            // Fast stat-probe check before checking acquisition sources; keep standard Combat
+            // weapons/armour/shields that act through `eq.stats` or `weapon` capability.
             let up_stats = aggregate_stats(&self.catalog, &req.profile, &up_loadout, &probe_ctx);
-            if !stats_differ(&base_stats, &up_stats) {
+            let has_mod_diff = stats_differ(&base_stats, &up_stats);
+            if !has_mod_diff && combat_stat_score <= 0.0 {
                 continue;
             }
 
@@ -2475,26 +2540,56 @@ impl SimRunner {
                 .bank_quantities
                 .entry(item.id.clone())
                 .or_insert(0) += 1;
+            if let ChainTarget::Combat(
+                CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
+            ) = &req.target
+            {
+                up.slayer_preferences
+                    .enemy_loadouts
+                    .insert(eid.clone(), up_loadout.clone());
+            }
             up.skill_loadouts
                 .insert(loadout_slot_key.clone(), up_loadout);
             let uid = format!("equip:{}", item.id);
             if seen_upgrade_ids.insert(uid.clone()) {
-                equip_candidates_added += 1;
-                candidates.push(RoiCandidate {
-                    upgrade_id: uid,
-                    display_name: item.display_name.clone(),
-                    icon: item.icon.clone(),
-                    kind: UpgradeKind::EquipmentUpgrade,
-                    constellation_name: None,
-                    cost_label,
-                    cost_gp,
-                    has_unpriced_currency,
-                    affordable_now: affordable,
-                    craft_item_id,
-                    upgraded_profile: up,
-                });
+                let mut priority = combat_stat_score;
+                if has_mod_diff {
+                    priority += 100.0;
+                    for (k, v) in &up_stats.global_stats {
+                        let base_v = base_stats.global_stats.get(k).map_or(0.0, |b| b.final_value);
+                        priority += (v.final_value - base_v).abs();
+                    }
+                    for (k, v) in &up_stats.component_stats {
+                        let base_v = base_stats
+                            .component_stats
+                            .get(k)
+                            .map_or(0.0, |b| b.final_value);
+                        priority += (v.final_value - base_v).abs();
+                    }
+                }
+                equip_candidates.push((
+                    priority,
+                    RoiCandidate {
+                        upgrade_id: uid,
+                        display_name: item.display_name.clone(),
+                        icon: item.icon.clone(),
+                        kind: UpgradeKind::EquipmentUpgrade,
+                        constellation_name: None,
+                        cost_label,
+                        cost_gp,
+                        has_unpriced_currency,
+                        affordable_now: affordable,
+                        craft_item_id,
+                        upgraded_profile: up,
+                    },
+                ));
             }
         }
+        equip_candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.upgrade_id.cmp(&b.1.upgrade_id))
+        });
+        candidates.extend(equip_candidates.into_iter().take(32).map(|(_, c)| c));
 
         let candidates_evaluated = candidates.len();
         let evaluated: Result<Vec<Option<UpgradeRoiEntry>>, SimError> = candidates
@@ -2578,8 +2673,6 @@ impl SimRunner {
                     None
                 } else if delta_gp > 1e-6 && (final_cost_gp > 0.0 || craft_hours > 0.0) {
                     Some(craft_hours + (final_cost_gp / delta_gp))
-                } else if craft_hours > 0.0 {
-                    Some(craft_hours)
                 } else {
                     None
                 };
@@ -2968,7 +3061,7 @@ impl SimRunner {
 
                     let mut gross_gp = 0.0;
                     for (iid, &q) in &r.items_looted {
-                        gross_gp += q as f64 * item_sell_price_gp(&self.catalog, iid);
+                        gross_gp += q as f64 * item_opportunity_value_gp(&self.catalog, iid);
                     }
                     for (cid, &q) in &r.currency_looted {
                         if is_gp_currency(cid) {
@@ -3231,7 +3324,7 @@ impl SimRunner {
 
                     let mut gross_gp = 0.0;
                     for (iid, &q) in &r.items_looted {
-                        gross_gp += q as f64 * item_sell_price_gp(&self.catalog, iid);
+                        gross_gp += q as f64 * item_opportunity_value_gp(&self.catalog, iid);
                     }
                     for (cid, &q) in &r.currency_looted {
                         if is_gp_currency(cid) {
@@ -4395,6 +4488,15 @@ impl SimRunner {
             } else {
                 cand.skill_id.clone()
             };
+            if let ChainTarget::Combat(
+                CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
+            ) = &target
+            {
+                eval_profile
+                    .slayer_preferences
+                    .enemy_loadouts
+                    .insert(eid.clone(), lo.clone());
+            }
             eval_profile.skill_loadouts.insert(slot_key, lo.clone());
         }
         let mut req = ChainRequest::new(eval_profile.clone(), target.clone());
@@ -4815,6 +4917,16 @@ impl SimRunner {
         };
 
         // 1. Instant analytical safety + DPS screen across owned Combat presets
+        let enemy_override_loadout = (presets.len() == 1
+            && presets[0].is_equipped_baseline
+            && presets[0].style_label == "Equipped")
+            .then(|| match ct {
+                CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
+                    Some(profile.loadout_for_enemy(eid))
+                }
+                _ => None,
+            })
+            .flatten();
         let mut best_preset_idx: Option<usize> = None;
         let mut best_preset_score = f64::NEG_INFINITY;
         let mut all_lethal = !matches!(ct, CombatTarget::SlayerMaster(_));
@@ -4823,11 +4935,12 @@ impl SimRunner {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
+            let screen_lo = enemy_override_loadout.as_ref().unwrap_or(&preset.loadout);
             let (is_lethal, dps_score) = match ct {
                 CombatTarget::Enemy(eid) => analytical_enemy_preset_score(
                     &self.catalog,
                     profile,
-                    &preset.loadout,
+                    screen_lo,
                     eid,
                     None,
                     &cfg,
@@ -4835,7 +4948,7 @@ impl SimRunner {
                 CombatTarget::EnemyInArea { enemy_id, area_id } => analytical_enemy_preset_score(
                     &self.catalog,
                     profile,
-                    &preset.loadout,
+                    screen_lo,
                     enemy_id,
                     Some(area_id),
                     &cfg,
@@ -4843,7 +4956,7 @@ impl SimRunner {
                 CombatTarget::Dungeon(did) => analytical_dungeon_preset_score(
                     &self.catalog,
                     profile,
-                    &preset.loadout,
+                    screen_lo,
                     did,
                     &cfg,
                 ),
@@ -4910,7 +5023,7 @@ impl SimRunner {
         }
 
         let chosen = &presets[best_preset_idx.unwrap_or(0)];
-        let loadout = &chosen.loadout;
+        let loadout = enemy_override_loadout.as_ref().unwrap_or(&chosen.loadout);
         let resolved_ammo = crate::combat::resolved_loadout_ammo_id(&self.catalog, loadout);
 
         // 2. Fast kill-bounded tick-accurate Combat MC (6 trials)
@@ -4922,13 +5035,57 @@ impl SimRunner {
         let mut kph_sum = 0.0;
         let mut clear_hr_sum = 0.0;
         let mut xp_hr_sum = 0.0;
+        let mut target_xp_hr_sum = 0.0;
         let mut combat_xp_per_hr = BTreeMap::<String, f64>::new();
         let mut loot_gp_hr_sum = 0.0;
         let mut cons_gp_hr_sum = 0.0;
         let mut deaths = 0usize;
         let mut lethal = false;
 
-        let exact_ev_per_unit = exact_combat_target_loot_ev_gp(&self.catalog, ct, kept_items);
+        let mut loot_ctx = ModifierContext::for_combat();
+        loot_ctx.time_weather = Some(profile.time_weather.clone());
+        match ct {
+            CombatTarget::Enemy(eid) => {
+                if let Some(aid) = find_enemy_area(&self.catalog, eid) {
+                    loot_ctx = loot_ctx.with_combat_area(aid);
+                }
+            }
+            CombatTarget::EnemyInArea { area_id, .. } => {
+                loot_ctx = loot_ctx.with_combat_area(area_id);
+            }
+            CombatTarget::Dungeon(did) => {
+                loot_ctx = loot_ctx.with_combat_area(did);
+            }
+            CombatTarget::SlayerMaster(_) => {
+                loot_ctx = loot_ctx.with_fighting_slayer_task(true);
+            }
+        }
+        let loot_stats = aggregate_stats(&self.catalog, profile, loadout, &loot_ctx);
+        let loot_mults = (
+            1.0 + loot_stats
+                .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
+                .clamp(0.0, 1.0),
+            1.0 + loot_stats
+                .component_value("MelvorBase:CombatLoot", "BuriableDoublingChance")
+                .clamp(0.0, 1.0),
+            1.0 + loot_stats
+                .component_value("MelvorBase:CombatLoot", "CurrencyDoublingChance")
+                .clamp(0.0, 1.0),
+        );
+        let exact_ev_per_unit =
+            exact_combat_target_loot_ev_gp(&self.catalog, ct, kept_items, loot_mults);
+
+        let target_xp_for_map = |xp_map: &BTreeMap<String, f64>| -> f64 {
+            if cand.skill_id == "MelvorBase:Combat" {
+                xp_map
+                    .iter()
+                    .filter(|(sid, _)| self.catalog.skills.get(*sid).is_some_and(|s| s.is_combat))
+                    .map(|(_, v)| *v)
+                    .sum()
+            } else {
+                xp_map.get(&cand.skill_id).copied().unwrap_or(0.0)
+            }
+        };
 
         for t in 0..n_trials {
             if token.is_cancelled() {
@@ -4950,6 +5107,7 @@ impl SimRunner {
                 let h = srep.elapsed_hours.max(1e-6);
                 kph_sum += srep.total_kills as f64 / h;
                 xp_hr_sum += srep.xp_gained.values().sum::<f64>() / h;
+                target_xp_hr_sum += target_xp_for_map(&srep.xp_gained) / h;
                 for (skill, xp) in &srep.xp_gained {
                     *combat_xp_per_hr.entry(skill.clone()).or_default() += xp / h;
                 }
@@ -4985,6 +5143,7 @@ impl SimRunner {
                 kph_sum += res.kills_per_hr;
                 clear_hr_sum += res.dungeon_clears_per_hr;
                 xp_hr_sum += res.xp_gained.values().sum::<f64>() / h;
+                target_xp_hr_sum += target_xp_for_map(&res.xp_gained) / h;
                 for (skill, xp) in &res.xp_gained {
                     *combat_xp_per_hr.entry(skill.clone()).or_default() += xp / h;
                 }
@@ -5037,6 +5196,7 @@ impl SimRunner {
             kph_sum * inv_n
         };
         let xp_hr = xp_hr_sum * inv_n;
+        let target_xp_hr = target_xp_hr_sum * inv_n;
         for rate in combat_xp_per_hr.values_mut() {
             *rate *= inv_n;
         }
@@ -5058,10 +5218,11 @@ impl SimRunner {
         } else {
             match objective {
                 ObjectiveMetric::TrueNetGpPerHr => net_gp_hr,
-                ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr => xp_hr,
+                ObjectiveMetric::EffectiveTargetXpPerHr => target_xp_hr,
+                ObjectiveMetric::TotalXpPerHr => xp_hr,
                 ObjectiveMetric::FastestTime => kph,
                 ObjectiveMetric::BestAfkSchedule => {
-                    afk_utility(xp_hr * 24., net_gp_hr * 24., 0., death_prob, lethal)
+                    afk_utility(target_xp_hr * 24., net_gp_hr * 24., 0., death_prob, lethal)
                 }
             }
         };
@@ -5079,7 +5240,7 @@ impl SimRunner {
             icon: cand.icon.clone(),
             requirement_status: cand.requirement_status.clone(),
             true_net_gp_per_hr: net_gp_hr,
-            effective_target_xp_per_hr: xp_hr,
+            effective_target_xp_per_hr: target_xp_hr,
             total_combined_xp_per_hr: xp_hr,
             combat_xp_per_hr,
             step_only_xp_per_hr: xp_hr,
@@ -5226,6 +5387,17 @@ fn analyze_chain_sustainability(
         }
     }
 
+    let mut shared_bank_draws: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    let has_explicit_override = |lo: Option<&SkillLoadout>, item_id: &str| -> bool {
+        lo.is_some_and(|l| {
+            [&l.food, &l.potion, &l.bait, &l.trap, &l.ammo]
+                .into_iter()
+                .flatten()
+                .chain(l.extra_consumables.values())
+                .any(|c| c.enabled && c.item_id == item_id && c.quantity_override.is_some())
+        })
+    };
+
     #[allow(clippy::too_many_arguments)]
     fn walk(
         catalog: &GameCatalog,
@@ -5237,10 +5409,13 @@ fn analyze_chain_sustainability(
         is_endless: &mut bool,
         uses_bank_stock: &mut bool,
         unobtainable: &mut bool,
+        shared_bank_draws: &mut BTreeMap<String, (f64, u64)>,
+        has_explicit_override: &impl Fn(Option<&SkillLoadout>, &str) -> bool,
         cap_hours: &mut impl FnMut(f64),
     ) {
         if !is_root {
-            let is_currency = is_gp_currency(&node.item_id) || catalog.currencies.contains_key(&node.item_id);
+            let is_currency =
+                is_gp_currency(&node.item_id) || catalog.currencies.contains_key(&node.item_id);
             let actual_avail = if is_currency {
                 profile.owned_pool.currency(&node.item_id).max(0) as u64
             } else {
@@ -5258,7 +5433,11 @@ fn analyze_chain_sustainability(
                     } else {
                         *uses_bank_stock = true;
                         if node.qty_from_bank > 1e-9 && denom_hours > 1e-9 {
-                            cap_hours((actual_avail as f64 / node.qty_from_bank) * denom_hours);
+                            let entry = shared_bank_draws
+                                .entry(node.item_id.clone())
+                                .or_insert((0.0, actual_avail));
+                            entry.0 += node.qty_from_bank;
+                            entry.1 = entry.1.min(actual_avail);
                         }
                     }
                 }
@@ -5269,7 +5448,11 @@ fn analyze_chain_sustainability(
                 if node.qty_farmed <= 1e-9 {
                     *is_endless = false;
                     if denom_hours > 1e-9 {
-                        cap_hours((actual_avail as f64 / node.qty_from_bank) * denom_hours);
+                        let entry = shared_bank_draws
+                            .entry(node.item_id.clone())
+                            .or_insert((0.0, actual_avail));
+                        entry.0 += node.qty_from_bank;
+                        entry.1 = entry.1.min(actual_avail);
                     }
                 }
             } else if node.qty_demanded > 0.5
@@ -5291,9 +5474,15 @@ fn analyze_chain_sustainability(
             {
                 *is_endless = false;
                 *uses_bank_stock = true;
-                // A loadout's runtime covers just this step. The ranking
-                // also includes the time spent preparing the supplies.
-                cap_hours(denom_hours * (cons.starting_stock as f64 / cons.total_consumed));
+                if has_explicit_override(node.loadout_used.as_ref(), &cons.item_id) {
+                    cap_hours(denom_hours * (cons.starting_stock as f64 / cons.total_consumed));
+                } else {
+                    let entry = shared_bank_draws
+                        .entry(cons.item_id.clone())
+                        .or_insert((0.0, cons.starting_stock));
+                    entry.0 += cons.total_consumed;
+                    entry.1 = entry.1.min(cons.starting_stock);
+                }
             }
         }
 
@@ -5308,6 +5497,8 @@ fn analyze_chain_sustainability(
                 is_endless,
                 uses_bank_stock,
                 unobtainable,
+                shared_bank_draws,
+                has_explicit_override,
                 cap_hours,
             );
         }
@@ -5323,8 +5514,17 @@ fn analyze_chain_sustainability(
         &mut is_endless,
         &mut uses_bank_stock,
         &mut unobtainable,
+        &mut shared_bank_draws,
+        &has_explicit_override,
         &mut cap_hours,
     );
+    if rep.denominator_hours > 1e-9 {
+        for (total_used, avail) in shared_bank_draws.into_values() {
+            if total_used > 1e-9 {
+                cap_hours((avail as f64 / total_used) * rep.denominator_hours);
+            }
+        }
+    }
 
     if unobtainable {
         is_endless = false;
@@ -5960,13 +6160,28 @@ fn analytical_enemy_preset_score(
     if sum.lethal_oneshot_warning {
         return (true, f64::NEG_INFINITY);
     }
-    let avg_hit = 0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+    if sum.player_effective_max_hit <= 0 || sum.player_hit_chance <= 0.0 {
+        return (false, 0.0);
+    }
+    let eff_min = crate::optimizer::scaled_effective_min_hit(
+        sum.player_snapshot.min_hit,
+        sum.player_snapshot.max_hit,
+        sum.player_effective_max_hit,
+    );
+    let avg_hit = 0.5 * (eff_min + sum.player_effective_max_hit as f64);
     let crit_mult = 1.0
         + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
             * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
     let interval_sec = (sum.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
-    let dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / interval_sec;
-    (false, dps)
+    let raw_dps = (sum.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / interval_sec;
+    let enemy_hp = sum.enemy_snapshot.max_hitpoints.max(1) as f64;
+    let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
+        0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+    } else {
+        0.0
+    };
+    let ehp_ratio = enemy_hp / (enemy_hp + ward_ehp).max(1.0);
+    (false, raw_dps * ehp_ratio)
 }
 
 fn analytical_dungeon_preset_score(
@@ -5998,6 +6213,9 @@ fn analytical_dungeon_preset_score(
             if is_lethal {
                 return (true, f64::NEG_INFINITY);
             }
+            if dps <= 0.0 {
+                return (false, 0.0);
+            }
             dps_sum += dps;
             wave_count += 1;
         }
@@ -6013,19 +6231,30 @@ fn exact_drop_pool_ev_gp(
     catalog: &GameCatalog,
     pool: &mi2_data::DropPool,
     kept_items: &BTreeSet<String>,
+    loot_mults: (f64, f64, f64),
 ) -> f64 {
+    let (item_mult, buriable_mult, curr_mult) = loot_mults;
     let mut ev = 0.0;
     for c in &pool.fixed_currencies {
         if is_gp_currency(&c.currency_id) {
-            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64;
+            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64 * curr_mult;
         }
     }
     for fi in &pool.fixed_items {
         if kept_items.contains(&fi.item_id) {
             continue;
         }
+        let mult = if catalog
+            .items
+            .get(&fi.item_id)
+            .is_some_and(|i| i.capabilities.bury.is_some())
+        {
+            item_mult * buriable_mult
+        } else {
+            item_mult
+        };
         let avg_qty = 0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
-        ev += avg_qty * item_opportunity_value_gp(catalog, &fi.item_id);
+        ev += avg_qty * mult * item_opportunity_value_gp(catalog, &fi.item_id);
     }
     for dt in &pool.item_tables {
         let chance = dt.chance.clamp(0.0, 1.0);
@@ -6040,10 +6269,20 @@ fn exact_drop_pool_ev_gp(
             if row.weight <= 0.0 || kept_items.contains(&row.item_id) {
                 continue;
             }
+            let mult = if catalog
+                .items
+                .get(&row.item_id)
+                .is_some_and(|i| i.capabilities.bury.is_some())
+            {
+                item_mult * buriable_mult
+            } else {
+                item_mult
+            };
             let avg_qty = 0.5 * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
             ev += chance
                 * (row.weight / total_w)
                 * avg_qty
+                * mult
                 * item_opportunity_value_gp(catalog, &row.item_id);
         }
     }
@@ -6054,27 +6293,17 @@ fn exact_combat_target_loot_ev_gp(
     catalog: &GameCatalog,
     target: &CombatTarget,
     kept_items: &BTreeSet<String>,
+    loot_mults: (f64, f64, f64),
 ) -> f64 {
     match target {
         CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
             catalog.enemies.get(eid).map_or(0.0, |e| {
-                exact_drop_pool_ev_gp(catalog, &e.drops, kept_items)
+                exact_drop_pool_ev_gp(catalog, &e.drops, kept_items, loot_mults)
             })
         }
-        CombatTarget::Dungeon(did) => {
-            let Some(d) = catalog.dungeons.get(did) else {
-                return 0.0;
-            };
-            let mut total = exact_drop_pool_ev_gp(catalog, &d.rewards, kept_items);
-            for wave in &d.waves {
-                for we in &wave.enemies {
-                    if let Some(e) = catalog.enemies.get(&we.enemy_id) {
-                        total += exact_drop_pool_ev_gp(catalog, &e.drops, kept_items);
-                    }
-                }
-            }
-            total
-        }
+        CombatTarget::Dungeon(did) => catalog.dungeons.get(did).map_or(0.0, |d| {
+            exact_drop_pool_ev_gp(catalog, &d.rewards, kept_items, loot_mults)
+        }),
         CombatTarget::SlayerMaster(_) => 0.0,
     }
 }
@@ -6192,6 +6421,121 @@ mod slayer_screen_tests {
             if id == "f" { 5.0 } else { 2.0 }
         });
         assert_eq!(gp, (0.0, 16.0));
+    }
+
+    #[test]
+    fn dungeon_loot_ev_excludes_wave_drops_and_applies_doubling() {
+        use super::*;
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "i:Drop".into(),
+            mi2_data::Item {
+                id: "i:Drop".into(),
+                display_name: "Drop".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 100,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.enemies.insert(
+            "e:Wave".into(),
+            mi2_data::Enemy {
+                id: "e:Wave".into(),
+                display_name: "Wave".into(),
+                icon: String::new(),
+                levels: BTreeMap::new(),
+                stats: Default::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "i:Drop".into(),
+                        min_quantity: 50,
+                        max_quantity: 50,
+                    }],
+                    ..Default::default()
+                },
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.dungeons.insert(
+            "d:Test".into(),
+            mi2_data::Dungeon {
+                id: "d:Test".into(),
+                display_name: "Test".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![mi2_data::DungeonWave {
+                    enemies: vec![mi2_data::DungeonWaveEnemy {
+                        enemy_id: "e:Wave".into(),
+                        weight: 1.0,
+                    }],
+                    count: 3,
+                }],
+                rewards: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "i:Drop".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    }],
+                    ..Default::default()
+                },
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let ev = exact_combat_target_loot_ev_gp(
+            &catalog,
+            &CombatTarget::Dungeon("d:Test".into()),
+            &BTreeSet::new(),
+            (1.5, 1.0, 1.0),
+        );
+        assert!((ev - 150.0).abs() < 1e-9, "got {ev}");
+    }
+
+    #[test]
+    fn shared_dag_sustainability_sums_shared_bank_draws() {
+        use super::*;
+        let catalog = GameCatalog::default();
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_bank_quantity("i:Coal", 100);
+        let child_draw = |key: &str| NodeReport {
+            node_path_key: key.into(),
+            item_id: "i:Coal".into(),
+            source_kind: SourceKind::UseBankStock,
+            qty_demanded: 50.0,
+            qty_from_bank: 50.0,
+            ..Default::default()
+        };
+        let rep = ChainSimulationReport {
+            denominator_hours: 1.0,
+            output_quantity: 1.0,
+            root: NodeReport {
+                node_path_key: "root".into(),
+                actions_completed: 1.0,
+                children: vec![child_draw("a"), child_draw("b")],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sus = analyze_chain_sustainability(&catalog, &profile, &rep, None, true);
+        assert_eq!(sus.sustainable_hours, Some(1.0));
     }
 }
 

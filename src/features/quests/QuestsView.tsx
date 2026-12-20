@@ -686,7 +686,7 @@ export function QuestsView({
                   <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
                     {selectedQuest.skill_requirements.map((sr) => (
                       <div
-                        key={sr.skill_id}
+                        key={`${sr.skill_id}:${sr.is_required ? "req" : "rec"}:${sr.required_level}`}
                         className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 ${
                           sr.is_met
                             ? "border-emerald-500/30 bg-emerald-500/5"

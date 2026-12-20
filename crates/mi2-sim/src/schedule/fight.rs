@@ -9,24 +9,72 @@ pub(super) fn enemy_kits<'a>(
     catalog: &'a GameCatalog,
     profile: &'a PlayerProfile,
     target: &ChainTarget,
+    ignore_unlock_requirements: bool,
 ) -> impl Iterator<Item = &'a SkillLoadout> {
     let master = match target {
         ChainTarget::Combat(CombatTarget::SlayerMaster(id)) => catalog.slayer_masters.get(id),
         _ => None,
     };
     let global_skips = &profile.slayer_preferences.global_skip_enemies;
-    let master_blocked = master
-        .and_then(|m| profile.slayer_preferences.masters.get(&m.id))
-        .map(|p| &p.blocked_enemies);
+    let master_cfg = master.and_then(|m| profile.slayer_preferences.masters.get(&m.id));
+    let master_area_enemies: BTreeSet<&str> = master
+        .into_iter()
+        .flat_map(|m| &m.areas)
+        .filter_map(|id| catalog.combat_areas.get(id))
+        .flat_map(|area| area.enemies.iter().map(String::as_str))
+        .collect();
+    let max_blocks = match master {
+        Some(m) if !m.block_slots.is_empty() => {
+            if ignore_unlock_requirements {
+                m.block_slots.len()
+            } else {
+                m.block_slots
+                    .iter()
+                    .filter(|slot| {
+                        slot.unlock_requirements.is_empty()
+                            || mi2_data::requirements::evaluate_requirements(
+                                &slot.unlock_requirements,
+                                profile,
+                                catalog,
+                            )
+                            .is_unlocked()
+                    })
+                    .count()
+            }
+        }
+        _ => master_cfg.map_or(0, |c| c.blocked_enemies.len()),
+    };
+    let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
+    if let Some(cfg) = master_cfg {
+        for eid in &cfg.blocked_enemies {
+            if !master_area_enemies.contains(eid.as_str()) {
+                continue;
+            }
+            if blocked_effective.len() < max_blocks {
+                blocked_effective.insert(eid.clone());
+            }
+        }
+    }
     let is_demo = profile.is_demo;
+    let has_non_skipped = master_area_enemies.iter().any(|id| {
+        !blocked_effective.contains(*id)
+            && !global_skips.contains(*id)
+            && !(is_demo
+                && catalog.enemies.get(*id).is_some_and(|e| {
+                    e.requirements.iter().any(|r| {
+                        matches!(r.kind, mi2_data::requirements::RequirementKind::DemoLocked)
+                    })
+                }))
+    });
+    let keep_skipped = !has_non_skipped || master.is_some_and(|m| m.reroll_cost.quantity > 0);
     master
         .into_iter()
         .flat_map(|m| &m.areas)
         .filter_map(|id| catalog.combat_areas.get(id))
         .flat_map(|area| &area.enemies)
         .filter(move |id| {
-            !global_skips.contains(*id)
-                && !master_blocked.is_some_and(|b| b.contains(*id))
+            (keep_skipped || !global_skips.contains(*id))
+                && !blocked_effective.contains(*id)
                 && !(is_demo
                     && catalog.enemies.get(*id).is_some_and(|e| {
                         e.requirements.iter().any(|r| {

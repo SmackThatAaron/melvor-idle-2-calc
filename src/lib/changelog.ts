@@ -15,6 +15,18 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.11",
+    date: "2026-12-20",
+    title: "Deep simulator accuracy audit across combat, skills, optimizer, schedule, mastery & planner",
+    highlights: [
+      "Combat safety & stats: worst-case hit calculation now sums distinct triggered vulnerability debuffs and matches exact per-effect stack caps, Prayer/Slayer XP no longer inherits Combat XP bonuses, Magic spells resolve from equipped staves/wands even without an explicit stance, and enemy stat contexts stay isolated from player loadout gear.",
+      "Auto-Equip & Combat Lab: analytical combat screening now accounts for Dungeon wave counts (without fabricated wave-enemy loot), immunity-scaled hit ranges, exact Ward EHP, loot doubling multipliers, food headroom/preservation, rune/ammo preservation, non-Magic imbuements, per-damage flat XP plus kill bonus XP, and all Combat sub-skills.",
+      "Rankings, Upgrade ROI & Supply Chains: Stage-1 combat rankings separate Slayer/target XP from total XP, honor per-enemy Slayer loadouts, value Dungeon Chests/openables properly, fix toolbelt/equipment slot matching and payback math, sum shared DAG bank draws for sustainability, and cap smooth food-dropper reuse at Auto-Eat headroom using pre-depletion stats.",
+      "AFK Schedule & Mastery Rush: Combat steps now auto-buy shop supplies, Self-Sustain consumables debit and trigger shop/shortfall checks properly across multi-block schedules, shop quoting buys partial prefixes even for non-uniform needs, Agility Mastery skips lethal paths, multi-stage milestones carry over cumulative stats mid-plan, Strength accepts Slash weapons, and level-unlock bridges cover Slayer/Prayer/Magic/Ranching enclosures.",
+      "Skills, Passive, Quests, Seed Finder & Thieving: Hunting journal targets/surveying XP, Agility obstacle rewards/cache refreshes, locked-at-start toolbelt consumables, Herblore cost peaks, Farming/Grain Mill/Ranching edge cases, Quest/Seed Finder combat & doubling checks (plus duplicate React key fix), Thieving Character HP/safe max hit/template distractions/headroom, and Route Planner Combat/Slayer XP sorting are all fixed. Cache bumped to v36.",
+    ],
+  },
+  {
     version: "0.1.10",
     date: "2026-12-20",
     title: "Companion layout, simulator accuracy, and stock-routing fixes",

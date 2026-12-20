@@ -148,7 +148,7 @@ fn build_encounter_summary_with_cfg(
 }
 
 fn normalize_loadout_skill_id(skill_id: String) -> String {
-    if skill_id == "MelvorBase:Slayer" {
+    if crate::stats::is_combat_skill(&skill_id) {
         "MelvorBase:Combat".to_string()
     } else {
         skill_id
@@ -2787,16 +2787,31 @@ pub(crate) fn combat_presets(
     presets
 }
 
-fn analytical_drop_pool_ev_gp(catalog: &GameCatalog, pool: &mi2_data::DropPool) -> f64 {
+fn analytical_drop_pool_ev_gp(
+    catalog: &GameCatalog,
+    pool: &mi2_data::DropPool,
+    item_mult: f64,
+    buriable_mult: f64,
+    currency_mult: f64,
+) -> f64 {
     let mut ev = 0.0;
     for c in &pool.fixed_currencies {
         if is_gp_currency(&c.currency_id) {
-            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64;
+            ev += 0.5 * (c.min_quantity.max(0) + c.max_quantity.max(0)) as f64 * currency_mult;
         }
     }
     for fi in &pool.fixed_items {
         let avg_qty = 0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
-        ev += avg_qty * item_opportunity_value_gp(catalog, &fi.item_id);
+        let mult = if catalog
+            .items
+            .get(&fi.item_id)
+            .is_some_and(|i| i.capabilities.bury.is_some())
+        {
+            item_mult * buriable_mult
+        } else {
+            item_mult
+        };
+        ev += avg_qty * mult * item_sell_price_gp(catalog, &fi.item_id);
     }
     for dt in &pool.item_tables {
         let chance = dt.chance.clamp(0.0, 1.0);
@@ -2809,13 +2824,64 @@ fn analytical_drop_pool_ev_gp(catalog: &GameCatalog, pool: &mi2_data::DropPool) 
                 continue;
             }
             let avg_qty = 0.5 * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
+            let mult = if catalog
+                .items
+                .get(&row.item_id)
+                .is_some_and(|i| i.capabilities.bury.is_some())
+            {
+                item_mult * buriable_mult
+            } else {
+                item_mult
+            };
             ev += chance
                 * (row.weight / total_w)
                 * avg_qty
-                * item_opportunity_value_gp(catalog, &row.item_id);
+                * mult
+                * item_sell_price_gp(catalog, &row.item_id);
         }
     }
     ev
+}
+
+fn build_snapshot_and_summary_with_cfg(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+    cfg: &CombatSimConfig,
+) -> Option<(crate::combat::tick::FightStaticSnapshot, CombatEncounterSummary)> {
+    let enemy = catalog.enemies.get(enemy_id)?;
+    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
+    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
+    let stance_id = enemy
+        .stances
+        .first()
+        .map(|s| s.stance_id.as_str())
+        .unwrap_or("MelvorBase:Stab");
+    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, cfg);
+    let snap = build_fight_snapshot(
+        catalog,
+        profile,
+        loadout,
+        &mask,
+        enemy,
+        stance_id,
+        resolved_area,
+        is_dungeon,
+        cfg,
+    );
+    let sum = summarize_snapshot(catalog, &snap);
+    Some((snap, sum))
+}
+
+pub(crate) fn scaled_effective_min_hit(min_hit: i64, max_hit: i64, effective_max_hit: i64) -> f64 {
+    if effective_max_hit <= 0 || max_hit <= 0 {
+        0.0
+    } else {
+        ((min_hit.max(0) as f64) * (effective_max_hit as f64) / (max_hit as f64))
+            .min(effective_max_hit as f64)
+    }
 }
 
 /// Instant (~40 µs) analytical evaluation of a Combat loadout against an Enemy or Dungeon using
@@ -2855,14 +2921,6 @@ fn analytical_combat_loadout_metrics(
         }
     }
 
-    let food_heal = loadout
-        .food
-        .as_ref()
-        .filter(|f| f.enabled)
-        .and_then(|f| catalog.items.get(&f.item_id))
-        .and_then(|it| it.capabilities.food.as_ref())
-        .map(|f| f.base_healing.max(1) as f64)
-        .unwrap_or(0.0);
     let food_unit_gp = loadout
         .food
         .as_ref()
@@ -2871,47 +2929,28 @@ fn analytical_combat_loadout_metrics(
     let ammo_unit_gp = resolved_ammo
         .as_deref()
         .map_or(0.0, |aid| item_opportunity_value_gp(catalog, aid));
-    let resolved_spell = crate::combat::resolved_loadout_spell_id(
-        catalog,
-        Some(profile),
-        loadout,
-        cfg.ignore_unlock_requirements,
-    );
-    let spell_cast_gp = resolved_spell
-        .as_deref()
-        .and_then(|sid| catalog.magic_spells.get(sid))
-        .map_or(0.0, |sp| {
-            sp.rune_costs
-                .iter()
-                .map(|rc| {
-                    rc.quantity.max(0) as f64 * item_opportunity_value_gp(catalog, &rc.item_id)
-                })
-                .sum()
-        })
-        + if resolved_spell.is_some() {
-            loadout
-                .magic_imbuement
-                .as_deref()
-                .and_then(|iid| catalog.imbuements.get(iid))
-                .map_or(0.0, |imb| {
-                    imb.rune_costs
-                        .iter()
-                        .map(|rc| {
-                            rc.quantity.max(0) as f64
-                                * item_opportunity_value_gp(catalog, &rc.item_id)
-                        })
-                        .sum()
-                })
-        } else {
-            0.0
-        };
 
-    let eval_one_enemy = |enemy_id: &str,
-                          area_id: Option<&str>|
-     -> Option<(f64, f64, f64, f64, f64)> {
-        let sum =
-            build_encounter_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)?;
-        let avg_hit = 0.5 * (sum.player_snapshot.min_hit + sum.player_effective_max_hit) as f64;
+    struct EnemyMetrics {
+        total_s: f64,
+        xp_per_kill: f64,
+        cost_per_kill: f64,
+        death_risk: f64,
+        loot_mults: (f64, f64, f64),
+    }
+
+    let eval_one_enemy = |enemy_id: &str, area_id: Option<&str>| -> Option<EnemyMetrics> {
+        let (snap, sum) =
+            build_snapshot_and_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)?;
+        let shared = &snap.shared;
+        if sum.player_effective_max_hit <= 0 || sum.player_hit_chance <= 0.0 {
+            return None;
+        }
+        let eff_min = scaled_effective_min_hit(
+            sum.player_snapshot.min_hit,
+            sum.player_snapshot.max_hit,
+            sum.player_effective_max_hit,
+        );
+        let avg_hit = 0.5 * (eff_min + sum.player_effective_max_hit as f64);
         let crit_mult = 1.0
             + sum.player_snapshot.crit_chance.clamp(0.0, 1.0)
                 * (sum.player_snapshot.crit_multiplier - 1.0).max(0.0);
@@ -2920,8 +2959,13 @@ fn analytical_combat_loadout_metrics(
         if p_dps <= 1e-6 {
             return None;
         }
-        let enemy_ehp =
-            (sum.enemy_snapshot.max_hitpoints + sum.enemy_snapshot.max_ward).max(1) as f64;
+        let enemy_hp = sum.enemy_snapshot.max_hitpoints.max(1) as f64;
+        let ward_ehp = if sum.enemy_snapshot.max_ward > 0 {
+            0.5 * (sum.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+        } else {
+            0.0
+        };
+        let enemy_ehp = (enemy_hp + ward_ehp).max(1.0);
         let fight_s = enemy_ehp / p_dps;
         let spawn_s = (sum.spawn_interval_ms / 1000.0).max(0.0);
         let total_s = fight_s + spawn_s;
@@ -2930,18 +2974,29 @@ fn analytical_combat_loadout_metrics(
         // Armour/Evasion hit chance, Protection/DR lethal hit range, and no-food drain).
         let e_int_s = (sum.enemy_snapshot.attack_interval_ms / 1000.0).max(0.2);
         let e_hit_chance = sum.enemy_hit_chance.clamp(0.0, 1.0);
-        let e_avg_hit = 0.5 * (sum.enemy_snapshot.min_hit + sum.enemy_effective_max_hit) as f64;
+        let e_eff_min = scaled_effective_min_hit(
+            sum.enemy_snapshot.min_hit,
+            sum.enemy_snapshot.max_hit,
+            sum.enemy_effective_max_hit,
+        );
+        let e_avg_hit = 0.5 * (e_eff_min + sum.enemy_effective_max_hit as f64);
         let e_dps = (e_hit_chance * e_avg_hit) / e_int_s;
         let net_dmg_taken =
-            (e_dps * fight_s - enemy_ehp * sum.player_snapshot.lifesteal.max(0.0)).max(0.0);
+            (e_dps * fight_s - enemy_hp * sum.player_snapshot.lifesteal.max(0.0)).max(0.0);
+        let ae = &shared.auto_eat_cfg;
+        let raw_food_heal = ae.auto_eat_healing();
+        let food_headroom = (ae.max_hp.max(1.0) - ae.threshold_hp()).max(1.0);
+        let food_heal = raw_food_heal.min(food_headroom);
         let food_cost = if food_heal > 0.0 {
-            (net_dmg_taken / food_heal) * food_unit_gp
+            (net_dmg_taken / food_heal)
+                * (1.0 - ae.food_preservation_chance.clamp(0.0, 1.0))
+                * food_unit_gp
         } else {
             0.0
         };
         let death_risk = if sum.lethal_oneshot_warning {
             let span =
-                (sum.enemy_worst_case_hit as f64 - sum.enemy_snapshot.min_hit as f64).max(1.0);
+                (sum.enemy_worst_case_hit as f64 - e_eff_min).max(1.0);
             let lethal_frac =
                 ((sum.enemy_worst_case_hit as f64 - sum.auto_eat_safe_max_hit).max(0.0) / span)
                     .clamp(0.05, 1.0);
@@ -2957,15 +3012,52 @@ fn analytical_combat_loadout_metrics(
             0.0
         };
         let attacks = fight_s / p_int_s;
-        let attack_cost = attacks * (ammo_unit_gp + spell_cast_gp);
-        let xp_per_kill = enemy_ehp * 0.4 * 1.33; // Proportional to Melvor base combat + HP XP
-        Some((
+        let ammo_cost =
+            ammo_unit_gp * (1.0 - shared.player_ammo_preservation.clamp(0.0, 1.0));
+        let spell_rune_cost: f64 = shared
+            .player_spell_rune_costs
+            .iter()
+            .map(|rc| rc.quantity.max(0) as f64 * item_opportunity_value_gp(catalog, &rc.item_id))
+            .sum::<f64>()
+            * (1.0 - shared.player_spell_rune_preservation.clamp(0.0, 1.0));
+        let imb_rune_cost: f64 = shared
+            .player_imbuement_rune_costs
+            .iter()
+            .map(|rc| rc.quantity.max(0) as f64 * item_opportunity_value_gp(catalog, &rc.item_id))
+            .sum::<f64>()
+            * (1.0 - shared.player_imbuement_rune_preservation.clamp(0.0, 1.0));
+        let attack_cost = attacks * (ammo_cost + spell_rune_cost + imb_rune_cost);
+        let bonus_equiv = 4.0 * (sum.enemy_snapshot.base_armour as f64)
+            + 50.0 * (sum.enemy_snapshot.base_max_ward as f64);
+        let xp_per_kill = if shared.player_damage_xp_rates.is_empty() {
+            enemy_hp * 0.4 * 1.33
+        } else {
+            shared
+                .player_damage_xp_rates
+                .iter()
+                .map(|(_, base_rate, flat_xp, pct_xp)| {
+                    let dmg_xp = ((base_rate + flat_xp) * (1.0 + pct_xp)).max(0.0) * enemy_hp;
+                    let kill_bonus = if bonus_equiv > 0.0 {
+                        ((base_rate * bonus_equiv + flat_xp) * (1.0 + pct_xp)).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    dmg_xp + kill_bonus
+                })
+                .sum()
+        };
+        let loot_mults = (
+            1.0 + shared.player_loot_item_double.clamp(0.0, 1.0),
+            1.0 + shared.player_loot_buriable_double.clamp(0.0, 1.0),
+            1.0 + shared.player_loot_currency_double.clamp(0.0, 1.0),
+        );
+        Some(EnemyMetrics {
             total_s,
             xp_per_kill,
-            food_cost + attack_cost,
+            cost_per_kill: food_cost + attack_cost,
             death_risk,
-            enemy_ehp,
-        ))
+            loot_mults,
+        })
     };
 
     match target {
@@ -2974,7 +3066,13 @@ fn analytical_combat_loadout_metrics(
                 CombatTarget::EnemyInArea { area_id, .. } => Some(area_id.as_str()),
                 _ => None,
             };
-            let Some((total_s, xp_kill, cost_kill, death_risk, _)) = eval_one_enemy(eid, area_id)
+            let Some(EnemyMetrics {
+                total_s,
+                xp_per_kill: xp_kill,
+                cost_per_kill: cost_kill,
+                death_risk,
+                loot_mults: (im, bm, cm),
+            }) = eval_one_enemy(eid, area_id)
             else {
                 return LoadoutMetrics {
                     xp_per_hr: 0.0,
@@ -2989,7 +3087,7 @@ fn analytical_combat_loadout_metrics(
             let loot_ev = catalog
                 .enemies
                 .get(eid)
-                .map_or(0.0, |e| analytical_drop_pool_ev_gp(catalog, &e.drops));
+                .map_or(0.0, |e| analytical_drop_pool_ev_gp(catalog, &e.drops, im, bm, cm));
             LoadoutMetrics {
                 xp_per_hr: kph * xp_kill,
                 net_gp_per_hr: kph * (loot_ev - cost_kill),
@@ -3006,18 +3104,52 @@ fn analytical_combat_loadout_metrics(
             let mut total_s = 0.0;
             let mut total_xp = 0.0;
             let mut total_cost = 0.0;
-            let mut total_loot = analytical_drop_pool_ev_gp(catalog, &d.rewards);
             let mut max_death = 0.0_f64;
+            let mut reward_mults = (1.0, 1.0, 1.0);
             for wave in &d.waves {
+                if wave.count == 0 || wave.enemies.is_empty() {
+                    continue;
+                }
+                let wave_count = f64::from(wave.count);
                 let wave_total_w: f64 = wave.enemies.iter().map(|we| we.weight.max(0.0)).sum();
                 if wave_total_w <= 0.0 {
+                    let we = &wave.enemies[0];
+                    let Some(EnemyMetrics {
+                        total_s: s,
+                        xp_per_kill: xp,
+                        cost_per_kill: cost,
+                        death_risk: dr,
+                        loot_mults: mults,
+                    }) = eval_one_enemy(&we.enemy_id, Some(did))
+                    else {
+                        return LoadoutMetrics {
+                            xp_per_hr: 0.0,
+                            net_gp_per_hr: 0.0,
+                            actions_per_hr: 0.0,
+                            death_probability: 1.0,
+                            lethal_oneshot_warning: analytical_lethal,
+                            safety_margin_hp: worst_safety_margin,
+                        };
+                    };
+                    total_s += s * wave_count;
+                    total_xp += xp * wave_count;
+                    total_cost += cost * wave_count;
+                    max_death = max_death.max(dr);
+                    reward_mults = mults;
                     continue;
                 }
                 for we in &wave.enemies {
                     if we.weight <= 0.0 {
                         continue;
                     }
-                    let Some((s, xp, cost, dr, _)) = eval_one_enemy(&we.enemy_id, Some(did)) else {
+                    let Some(EnemyMetrics {
+                        total_s: s,
+                        xp_per_kill: xp,
+                        cost_per_kill: cost,
+                        death_risk: dr,
+                        loot_mults: mults,
+                    }) = eval_one_enemy(&we.enemy_id, Some(did))
+                    else {
                         return LoadoutMetrics {
                             xp_per_hr: 0.0,
                             net_gp_per_hr: 0.0,
@@ -3028,15 +3160,20 @@ fn analytical_combat_loadout_metrics(
                         };
                     };
                     let prob = we.weight / wave_total_w;
-                    total_s += s * prob;
-                    total_xp += xp * prob;
-                    total_cost += cost * prob;
+                    total_s += s * prob * wave_count;
+                    total_xp += xp * prob * wave_count;
+                    total_cost += cost * prob * wave_count;
                     max_death = max_death.max(dr);
-                    if let Some(e) = catalog.enemies.get(&we.enemy_id) {
-                        total_loot += analytical_drop_pool_ev_gp(catalog, &e.drops) * prob;
-                    }
+                    reward_mults = mults;
                 }
             }
+            let total_loot = analytical_drop_pool_ev_gp(
+                catalog,
+                &d.rewards,
+                reward_mults.0,
+                reward_mults.1,
+                reward_mults.2,
+            );
             let clears_hr = 3600.0 / total_s.max(0.1);
             LoadoutMetrics {
                 xp_per_hr: clears_hr * total_xp,
@@ -3180,5 +3317,168 @@ mod tests {
         assert_eq!(loadout.equipment.get("MelvorBase:Weapon").map(String::as_str), Some("test:Greatsword"));
         assert!(!loadout.equipment.contains_key("MelvorBase:Offhand"));
         assert!(loadout.extra_consumables.is_empty());
+    }
+
+    #[test]
+    fn normalize_combat_skills_and_analytical_dungeon_immunity_ward_doubling() {
+        for sk in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+            "MelvorBase:Ranged",
+            "MelvorBase:Magic",
+            "MelvorBase:Prayer",
+            "MelvorBase:Slayer",
+        ] {
+            assert_eq!(normalize_loadout_skill_id(sk.into()), "MelvorBase:Combat");
+        }
+        assert_eq!(
+            normalize_loadout_skill_id("MelvorBase:Woodcutting".into()),
+            "MelvorBase:Woodcutting"
+        );
+        assert_eq!(scaled_effective_min_hit(50, 100, 0), 0.0);
+        assert!((scaled_effective_min_hit(50, 100, 40) - 20.0).abs() < 1e-9);
+
+        let mut catalog = GameCatalog::default();
+        let coin = mi2_data::Item {
+            id: "i:Loot".into(),
+            display_name: "Loot".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GP".into(),
+                quantity: 100,
+            },
+            capabilities: Default::default(),
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        catalog.items.insert("i:Loot".into(), coin);
+        catalog.attacks.insert(
+            "a:Weak".into(),
+            mi2_data::Attack {
+                id: "a:Weak".into(),
+                display_name: "Weak".into(),
+                damage_type: Some("MelvorBase:Normal".into()),
+                hits: vec![serde_json::json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: vec![],
+                on_hit_effects: vec![],
+            },
+        );
+        catalog.enemies.insert(
+            "e:Wave".into(),
+            mi2_data::Enemy {
+                id: "e:Wave".into(),
+                display_name: "Wave".into(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 10)]),
+                stats: mi2_data::CombatStatsBlock {
+                    stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                    ..Default::default()
+                },
+                damage_type: Some("MelvorBase:Normal".into()),
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "i:Loot".into(),
+                        min_quantity: 100,
+                        max_quantity: 100,
+                    }],
+                    ..Default::default()
+                },
+                attacks: vec![mi2_data::AttackChance {
+                    attack_id: "a:Weak".into(),
+                    chance: 1.0,
+                }],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.dungeons.insert(
+            "d:1".into(),
+            mi2_data::Dungeon {
+                id: "d:1".into(),
+                display_name: "D1".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![mi2_data::DungeonWave {
+                    enemies: vec![mi2_data::DungeonWaveEnemy {
+                        enemy_id: "e:Wave".into(),
+                        weight: 0.0,
+                    }],
+                    count: 5,
+                }],
+                rewards: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "i:Loot".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    }],
+                    ..Default::default()
+                },
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 20);
+        profile.set_skill_level("MelvorBase:Attack", 20);
+        profile.set_skill_level("MelvorBase:Strength", 20);
+        let lo = SkillLoadout::default();
+        let cfg = CombatSimConfig::default();
+        let single_m = analytical_combat_loadout_metrics(
+            &catalog,
+            &profile,
+            &lo,
+            &CombatTarget::Enemy("e:Wave".into()),
+            &cfg,
+            false,
+            100.0,
+        );
+        let dung_m = analytical_combat_loadout_metrics(
+            &catalog,
+            &profile,
+            &lo,
+            &CombatTarget::Dungeon("d:1".into()),
+            &cfg,
+            false,
+            100.0,
+        );
+        // Zero-weight wave falls back to enemies[0], multiplied by wave.count = 5 (so ~5x slower clears).
+        assert!(
+            dung_m.actions_per_hr > 0.0 && dung_m.actions_per_hr < single_m.actions_per_hr / 4.5,
+            "dungeon clears/hr ({}) must scale by wave.count=5 vs single ({})",
+            dung_m.actions_per_hr,
+            single_m.actions_per_hr
+        );
+        // Dungeon wave enemies drop NO loot -> only 100 GP chest reward per clear (NOT 10,100 GP!).
+        let expected_dung_gp_hr = dung_m.actions_per_hr * 100.0;
+        assert!(
+            (dung_m.net_gp_per_hr - expected_dung_gp_hr).abs() < 1e-3,
+            "dungeon must not count wave enemy drops: got {}, expected {}",
+            dung_m.net_gp_per_hr,
+            expected_dung_gp_hr
+        );
+        // Doubling multiplier scales sell EV.
+        let ev_doubled =
+            analytical_drop_pool_ev_gp(&catalog, &catalog.dungeons["d:1"].rewards, 1.5, 1.0, 1.0);
+        assert!((ev_doubled - 150.0).abs() < 1e-9);
     }
 }

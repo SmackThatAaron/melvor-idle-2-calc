@@ -1044,11 +1044,12 @@ fn finite_combat_loadout(loadout: &mut SkillLoadout) {
     loadout.prayer_depletion_mode = DepletionMode::Deplete;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CombatTrainingOption {
     pub target: CombatTarget,
     pub loadout: SkillLoadout,
     pub label: String,
+    pub xp_per_hr: f64,
     key: String,
 }
 
@@ -1257,6 +1258,11 @@ pub fn combat_training_options(
                 .get(WEAPON_SLOT)
                 .map_or("unarmed", String::as_str);
             let key = format!("{}:{}:{weapon}:{stance}", area.id, enemy.id);
+            let xp_per_hr = if trial.elapsed_hours > 0.0 {
+                gain / trial.elapsed_hours
+            } else {
+                0.0
+            };
             rated.push((
                 gain,
                 trial.starting_food_spent(),
@@ -1264,6 +1270,7 @@ pub fn combat_training_options(
                     target,
                     loadout: loadout.clone(),
                     label: format!("{} using {}", enemy.display_name, stance_name),
+                    xp_per_hr,
                     key,
                 },
             ));

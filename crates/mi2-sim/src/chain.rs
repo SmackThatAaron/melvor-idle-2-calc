@@ -3219,13 +3219,19 @@ fn estimate_source_unit_standalone(
         };
         // One lucky drop in five kills should not replace the table probability.
         // Apply the same two independent doubling rolls as roll_drop_pool.
+        let expected_eaten = out
+            .expected_food_consumed
+            .get(item_id)
+            .copied()
+            .unwrap_or_else(|| out.gross_food_consumed.get(item_id).copied().unwrap_or(0) as f64);
         let self_food_deducted = !is_activity_root
-            && out
-                .gross_food_consumed
-                .get(item_id)
-                .copied()
-                .unwrap_or(0)
-                > 0;
+            && (expected_eaten > 0.0
+                || out
+                    .gross_food_consumed
+                    .get(item_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0);
         let expected_qty = if is_activity_root {
             completions as f64
         } else if let Some(base) = expected_per_action_hint.filter(|&h| h > 0.0) {
@@ -3241,12 +3247,7 @@ fn estimate_source_unit_standalone(
                 out.item_factor
             };
             let gross = completions as f64 * base * multiplier;
-            let gross_eaten = out
-                .gross_food_consumed
-                .get(item_id)
-                .copied()
-                .unwrap_or(0) as f64;
-            (gross - gross_eaten).max(0.0)
+            (gross - expected_eaten).max(0.0)
         } else if self_food_deducted {
             let start_spent = out.charges.get(item_id).copied().unwrap_or(0) as f64;
             (produced - start_spent).max(0.0)
@@ -11499,7 +11500,7 @@ pub(crate) fn aggregate_chain_trials(
 
     // Resolve reporting target skill from `req.mode`'s explicit `skill_id` first, falling back to
     // `plan.target_skill_id`.
-    let report_target_skill_id: Option<String> = match &req.mode {
+    let mut report_target_skill_id: Option<String> = match &req.mode {
         CalcMode::TargetLevel {
             skill_id: Some(sid),
             ..
@@ -11510,6 +11511,14 @@ pub(crate) fn aggregate_chain_trials(
         } => Some(sid.clone()),
         _ => plan.target_skill_id.clone(),
     };
+    if matches!(req.mode, CalcMode::TargetLevel { .. })
+        && report_target_skill_id.as_deref() == Some("MelvorBase:Combat")
+    {
+        report_target_skill_id = Some(resolve_combat_primary_skill(
+            catalog,
+            &plan.nodes[plan.root_idx].loadout,
+        ));
+    }
 
     let target_xp_for_map = |map: &BTreeMap<String, f64>| -> f64 {
         match report_target_skill_id.as_deref() {

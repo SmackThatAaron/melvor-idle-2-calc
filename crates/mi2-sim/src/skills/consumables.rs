@@ -183,7 +183,53 @@ pub(super) fn prepare<'a>(
     profile: &PlayerProfile,
     loadout: &mut SkillLoadout,
     finite: bool,
+    ignore_unlock_requirements: bool,
 ) -> Vec<Consumer<'a>> {
+    let slot_unlocked = |slot_id: &str| -> bool {
+        if ignore_unlock_requirements || catalog.toolbelt_slots.is_empty() {
+            return true;
+        }
+        let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) else {
+            return false;
+        };
+        slot_def.unlock_requirements.is_empty()
+            || mi2_data::requirements::evaluate_requirements(
+                &slot_def.unlock_requirements,
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+    };
+    let potion_slot_unlocked = |item_id: &str| -> bool {
+        if ignore_unlock_requirements || catalog.toolbelt_slots.is_empty() {
+            return true;
+        }
+        let Some(tb) = catalog
+            .items
+            .get(item_id)
+            .and_then(|item| item.capabilities.toolbelt.as_ref())
+        else {
+            return true;
+        };
+        let matching: Vec<_> = catalog
+            .toolbelt_slots
+            .iter()
+            .filter(|(slot_id, slot_def)| {
+                *slot_id == &tb.fits_in_slot || slot_def.fits_type == tb.fits_in_slot
+            })
+            .map(|(_, slot_def)| slot_def)
+            .collect();
+        matching.is_empty()
+            || matching.iter().any(|slot_def| {
+                slot_def.unlock_requirements.is_empty()
+                    || mi2_data::requirements::evaluate_requirements(
+                        &slot_def.unlock_requirements,
+                        profile,
+                        catalog,
+                    )
+                    .is_unlocked()
+            })
+    };
     let rules = |id: &str| {
         catalog
             .items
@@ -198,6 +244,17 @@ pub(super) fn prepare<'a>(
             .iter_mut()
             .map(|(id, c)| (Slot::Extra(id.clone()), c)),
     ) {
+        let unlocked = match &slot {
+            Slot::Potion => potion_slot_unlocked(&cfg.item_id),
+            Slot::Extra(id) => {
+                !catalog.toolbelt_slots.contains_key(id) || slot_unlocked(id)
+            }
+            Slot::Toolbelt(id) => slot_unlocked(id),
+        };
+        if !unlocked {
+            cfg.enabled = false;
+            continue;
+        }
         let remaining = resolve_consumable_initial_stock(cfg, profile);
         if remaining == Some(0) {
             cfg.enabled = false;
@@ -225,6 +282,9 @@ pub(super) fn prepare<'a>(
                 .any(|c| c.item_id == *item)
         {
             return true;
+        }
+        if !slot_unlocked(slot) {
+            return false;
         }
         let rules = rules(item);
         if rules.is_empty() {

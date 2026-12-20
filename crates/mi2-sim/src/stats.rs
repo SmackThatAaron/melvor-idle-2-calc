@@ -856,7 +856,7 @@ struct TemplateBinding<'a> {
     component_override: Option<(&'a str, &'a str)>,
 }
 
-fn is_combat_skill(skill_id: &str) -> bool {
+pub(crate) fn is_combat_skill(skill_id: &str) -> bool {
     matches!(
         skill_id,
         "MelvorBase:Combat"
@@ -1014,10 +1014,18 @@ fn build_resolved_context<'a>(
             active_components.push(("MelvorBase:Farming", "GrainMill"));
             active_components.push(("MelvorBase:Farming", "GrainMillInventory"));
         } else if is_combat_skill(skill) {
-            add_combat_components(&mut active_components, ctx.is_enemy);
+            add_combat_components(
+                &mut active_components,
+                ctx.is_enemy,
+                Some(exp_skill.as_str()),
+            );
         }
     } else if ctx.component_ref.is_none() {
-        add_combat_components(&mut active_components, ctx.is_enemy);
+        add_combat_components(
+            &mut active_components,
+            ctx.is_enemy,
+            ctx.experience_skill_id.as_deref(),
+        );
         if let Some(exp_skill) = &ctx.experience_skill_id {
             active_components.push((exp_skill.as_str(), "Experience"));
         }
@@ -1132,13 +1140,39 @@ fn build_resolved_context<'a>(
     let attack_stance = ctx
         .attack_stance
         .clone()
-        .or_else(|| loadout.attack_stance.clone());
+        .or_else(|| (!ctx.is_enemy).then(|| loadout.attack_stance.clone()).flatten());
     let mut combat_style = ctx.combat_style.clone();
     if combat_style.is_none()
         && let Some(stance_id) = attack_stance.as_deref()
         && let Some(stance) = catalog.attack_stances.get(stance_id)
     {
         combat_style = Some(stance.combat_style.clone());
+    }
+    if !ctx.is_enemy && combat_style.is_none() {
+        let weapon_item_id = loadout
+            .equipment
+            .get("MelvorBase:Weapon")
+            .or_else(|| {
+                active_equipment_items.iter().find_map(|(slot_id, item_id)| {
+                    (!skip_duplicate_equip_slots.contains(slot_id)
+                        && catalog
+                            .items
+                            .get(item_id)
+                            .is_some_and(|i| i.capabilities.weapon.is_some()))
+                    .then_some(item_id)
+                })
+            });
+        if let Some(wcap) = weapon_item_id
+            .and_then(|wid| catalog.items.get(wid))
+            .and_then(|i| i.capabilities.weapon.as_ref())
+            && let Some(first_stance) = catalog
+                .weapon_types
+                .get(&wcap.weapon_type)
+                .and_then(|wt| wt.stances.first())
+            && let Some(stance) = catalog.attack_stances.get(first_stance)
+        {
+            combat_style = Some(stance.combat_style.clone());
+        }
     }
     let player_attack_stance = ctx.player_attack_stance.clone();
     let mut player_combat_style = ctx.player_combat_style.clone();
@@ -1157,7 +1191,18 @@ fn build_resolved_context<'a>(
         enemy_combat_style = Some(stance.combat_style.clone());
     }
 
-    let spell_id = ctx.spell_id.clone().or_else(|| loadout.magic_spell.clone());
+    let spell_id = ctx.spell_id.clone().or_else(|| {
+        (!ctx.is_enemy
+            && combat_style.as_deref().is_some_and(|st| {
+                catalog
+                    .combat_styles
+                    .get(st)
+                    .map(|cs| cs.uses_spells)
+                    .unwrap_or(st == "MelvorBase:Magic")
+            }))
+        .then(|| loadout.magic_spell.clone())
+        .flatten()
+    });
     let mut elements = BTreeSet::new();
     if let Some(el) = &ctx.element {
         elements.insert(el.clone());
@@ -1170,26 +1215,28 @@ fn build_resolved_context<'a>(
     }
     let mut damage_type = ctx.damage_type.clone();
     let mut ammo_type = ctx.ammo_type.clone();
-    for (slot_id, item_id) in active_equipment_items {
-        if skip_duplicate_equip_slots.contains(slot_id) {
-            continue;
-        }
-        if let Some(item) = catalog.items.get(item_id) {
-            if let Some(w) = &item.capabilities.weapon {
-                if damage_type.is_none() {
-                    damage_type = Some(w.damage_type.clone());
-                }
-                if elements.is_empty() {
-                    for el in &w.elements {
-                        elements.insert(el.clone());
+    if !ctx.is_enemy {
+        for (slot_id, item_id) in active_equipment_items {
+            if skip_duplicate_equip_slots.contains(slot_id) {
+                continue;
+            }
+            if let Some(item) = catalog.items.get(item_id) {
+                if let Some(w) = &item.capabilities.weapon {
+                    if damage_type.is_none() {
+                        damage_type = Some(w.damage_type.clone());
+                    }
+                    if elements.is_empty() {
+                        for el in &w.elements {
+                            elements.insert(el.clone());
+                        }
                     }
                 }
-            }
-            if ammo_type.is_none()
-                && let Some(eq) = &item.capabilities.equipment
-                && eq.ammo_type.is_some()
-            {
-                ammo_type.clone_from(&eq.ammo_type);
+                if ammo_type.is_none()
+                    && let Some(eq) = &item.capabilities.equipment
+                    && eq.ammo_type.is_some()
+                {
+                    ammo_type.clone_from(&eq.ammo_type);
+                }
             }
         }
     }
@@ -1461,7 +1508,11 @@ fn enrich_recipe_context(
     }
 }
 
-fn add_combat_components(active: &mut Vec<(&str, &str)>, is_enemy: bool) {
+fn add_combat_components(
+    active: &mut Vec<(&str, &str)>,
+    is_enemy: bool,
+    experience_skill_id: Option<&str>,
+) {
     active.push((
         "MelvorBase:Combat",
         if is_enemy { "Enemy" } else { "Player" },
@@ -1471,7 +1522,12 @@ fn add_combat_components(active: &mut Vec<(&str, &str)>, is_enemy: bool) {
     active.push(("MelvorBase:Combat", "Areas"));
     active.push(("MelvorBase:Combat", "MagicSpells"));
     active.push(("MelvorBase:Combat", "Prayer"));
-    active.push(("MelvorBase:Combat", "ExperienceGain"));
+    if !matches!(
+        experience_skill_id,
+        Some("MelvorBase:Prayer" | "MelvorBase:Slayer")
+    ) {
+        active.push(("MelvorBase:Combat", "ExperienceGain"));
+    }
     active.push(("MelvorBase:Combat", "Toolbelt"));
     if !is_enemy {
         active.push(("MelvorBase:Combat", "Equipment"));
@@ -3318,7 +3374,8 @@ fn aggregate_selected(
             &default_binding,
         );
     }
-    if let Some(imb_id) = loadout.magic_imbuement.as_deref()
+    if !ctx.is_enemy
+        && let Some(imb_id) = loadout.magic_imbuement.as_deref()
         && let Some(imb) = catalog.imbuements.get(imb_id)
         && let Some(bonuses) = &imb.bonuses
     {

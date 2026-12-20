@@ -255,6 +255,32 @@ impl<'a> Offers<'a> {
                 }
             }
         }
+        if best.is_none() {
+            let scale = needs.values().copied().max().unwrap_or(1);
+            if scale > 1 {
+                let (mut low, mut high) = (0u64, scale);
+                while high - low > 1 {
+                    let mid = low + (high - low) / 2;
+                    let scaled: ScheduleStock = needs
+                        .iter()
+                        .filter_map(|(id, &n)| {
+                            let q = ((u128::from(n) * u128::from(mid)) / u128::from(scale)) as u64;
+                            (q > 0).then(|| (id.clone(), q))
+                        })
+                        .collect();
+                    if scaled.is_empty() {
+                        low = mid;
+                        continue;
+                    }
+                    if let Some(order) = self.reserve_order(catalog, wallet, &scaled, 1, 1) {
+                        best = Some(order);
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+            }
+        }
         best
     }
     fn reserve_order(
@@ -487,5 +513,84 @@ impl Quote {
             }
             state.trade_value += trade_value(catalog, &id, delta);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coprime_needs_buys_affordable_partial_prefix() {
+        let mut catalog = GameCatalog::default();
+        let mk_item = |id: &str| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GP".into(),
+                quantity: 0,
+            },
+            capabilities: Default::default(),
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        catalog.items.insert("i:A".into(), mk_item("i:A"));
+        catalog.items.insert("i:B".into(), mk_item("i:B"));
+        let mk_shop = |id: &str, item: &str, cost: i64| ShopPurchase {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            description: None,
+            subcategory: String::new(),
+            costs: mi2_data::CostBundle {
+                items: vec![],
+                currencies: vec![mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: cost,
+                }],
+            },
+            provides: mi2_data::ShopProvides {
+                items: vec![mi2_data::ItemQty {
+                    item_id: item.into(),
+                    quantity: 1,
+                }],
+                ..Default::default()
+            },
+            allow_bulk_purchase: true,
+            default_buy_limit: 0,
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        let sp_a = mk_shop("sp:A", "i:A", 100);
+        let sp_b = mk_shop("sp:B", "i:B", 50);
+        let mut offers = Offers::default();
+        offers.by_item.insert("i:A", &sp_a);
+        offers.by_item.insert("i:B", &sp_b);
+
+        let mut profile = PlayerProfile::default();
+        profile.owned_pool.set_currency("MelvorBase:GP", 500);
+        let state = CycleState::new(&catalog, &profile, &[], false);
+        let wallet = Wallet {
+            profile: &state.profile,
+            stock: StockView::Replay(&state.inventory),
+        };
+        // Full order = 7*100 + 5*50 = 950 GP (> 500 GP), gcd(7,5) == 1.
+        let needs = ScheduleStock::from([("i:A".into(), 7), ("i:B".into(), 5)]);
+        let q = offers
+            .quote(&catalog, &wallet, &needs, 1)
+            .expect("coprime partial prefix must succeed");
+        let total_bought: u64 = q.orders.iter().map(|o| o.count).sum();
+        assert!(total_bought > 0 && total_bought < 12, "orders={:?}", q.orders);
+
+        // Non-coprime needs (gcd = 2, actions = 0) where attempt(1) = {A:5, B:3} = 650 GP > 500 GP.
+        let needs_even = ScheduleStock::from([("i:A".into(), 10), ("i:B".into(), 6)]);
+        let q_even = offers
+            .quote(&catalog, &wallet, &needs_even, 0)
+            .expect("non-coprime partial prefix must succeed when attempt(1) fails");
+        let total_even: u64 = q_even.orders.iter().map(|o| o.count).sum();
+        assert!(total_even > 0 && total_even < 8, "orders={:?}", q_even.orders);
     }
 }

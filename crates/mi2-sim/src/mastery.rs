@@ -1463,15 +1463,20 @@ fn analytical_rates(
                             })
                             .collect();
                         rewards.sort_by(|a, b| a.1.total_cmp(&b.1));
-                        // roll_new_obstacle_reward keeps iterating after a match.
-                        let total_p = rewards.iter().map(|r| r.1).sum::<f64>().min(1.0);
-                        if let Some((last_id, _, last_qty)) = rewards.pop() {
-                            *items_per_hr.entry(last_id).or_insert(0.0) += actions_hr
-                                * obs_weight
-                                * survive_prob
-                                * total_p
-                                * last_qty
-                                * (1.0 + doubling);
+                        // roll_new_obstacle_reward breaks on the first matching cumulative slice.
+                        let mut acc = 0.0_f64;
+                        for (item_id, chance, qty) in rewards {
+                            let next_acc = (acc + chance).min(1.0);
+                            let slice = (next_acc - acc).max(0.0);
+                            acc = next_acc;
+                            if slice > 0.0 {
+                                *items_per_hr.entry(item_id).or_insert(0.0) += actions_hr
+                                    * obs_weight
+                                    * survive_prob
+                                    * slice
+                                    * qty
+                                    * (1.0 + doubling);
+                            }
                         }
                     }
                 }
@@ -3889,19 +3894,29 @@ fn match_task_to_best_activity<'a>(
             }
             "MelvorBase:AgilityCourseStatistic" => {
                 if let Some(cid) = d_str("Course") {
+                    let unlocked_any = rates
+                        .iter()
+                        .any(|a| a.target_id == cid && a.actions_per_hr > 1e-6);
                     let scored: Vec<(&ActivityRate, f64)> = rates
                         .iter()
-                        .filter(|a| a.target_id == cid && a.actions_per_hr > 1e-6)
+                        .filter(|a| a.target_id == cid && a.actions_per_hr > 1e-6 && a.is_safe_combat)
                         .map(|a| (a, a.actions_per_hr))
                         .collect();
                     if let Some((best, laps_hr)) = pick_fastest(scored) {
                         let detail = format!("{} ({:.1} laps/hr)", best.display_name, laps_hr);
                         return (laps_hr, Some(best), MasteryTaskStatus::Ready, None, detail);
                     }
-                    let reason = format!(
-                        "{} is not yet unlocked",
-                        recipe_or_entity_name(catalog, cid)
-                    );
+                    let reason = if unlocked_any {
+                        format!(
+                            "No safe Agility path for {} with current HP/food",
+                            recipe_or_entity_name(catalog, cid)
+                        )
+                    } else {
+                        format!(
+                            "{} is not yet unlocked",
+                            recipe_or_entity_name(catalog, cid)
+                        )
+                    };
                     return (
                         0.0,
                         None,
@@ -3999,6 +4014,128 @@ fn match_task_to_best_activity<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn credit_incidental_task_progress(
+    catalog: &GameCatalog,
+    tasks: &[&mi2_data::MasteryGuildTask],
+    completed_in_plan: &HashSet<String>,
+    activity: &ActivityRate,
+    active_hours: f64,
+    actions: f64,
+    working_goal_prog: &mut HashMap<&str, (f64, f64, bool)>,
+    working_profile: &mut PlayerProfile,
+    group_steps: Option<&[(usize, f64)]>,
+    stage_rows: Option<&[MasteryRushTaskRow]>,
+) -> bool {
+    let mut replanned = false;
+    // Update cumulative activity statistics on `working_profile` unconditionally once per active
+    // step so mid-plan requirement unlocks (e.g., `SlayerMasterTasksCompleted` gating dungeons)
+    // still trigger even after all milestone tasks for that entity are complete.
+    if active_hours > 0.0 && activity.is_safe_combat && activity.actions_per_hr > 1e-6 {
+        match &activity.target {
+            ChainTarget::SkillAction(SkillActionTarget::Agility { course_id, .. }) => {
+                *working_profile
+                    .agility_course_statistics
+                    .entry("MelvorBase:AgilityCourseCompleted".to_string())
+                    .or_default()
+                    .entry(course_id.clone())
+                    .or_default() += active_hours * activity.actions_per_hr;
+            }
+            ChainTarget::Combat(CombatTarget::SlayerMaster(master_id)) => {
+                *working_profile
+                    .slayer_master_statistics
+                    .entry("MelvorBase:SlayerMasterTasksCompleted".to_string())
+                    .or_default()
+                    .entry(master_id.clone())
+                    .or_default() += active_hours * activity.actions_per_hr;
+            }
+            _ => {}
+        }
+    }
+    if active_hours > 0.0 {
+        for (ev, &ev_hr) in &activity.astrology_events_per_hr {
+            if ev_hr > 1e-6 {
+                *working_profile
+                    .astrology_event_statistics
+                    .entry("MelvorBase:AstrologyTimesEventObserved".to_string())
+                    .or_default()
+                    .entry(ev.clone())
+                    .or_default() += active_hours * ev_hr;
+            }
+        }
+    }
+
+    for task in tasks {
+        if completed_in_plan.contains(&task.id) {
+            continue;
+        }
+        let cond = task.condition_goal.as_ref();
+        let rate = task_rate(catalog, task, activity, 0.).or_else(|| {
+            let cond = cond?;
+            if activity.passive.is_some() {
+                return None;
+            }
+            match goal_type(cond) {
+                "MelvorBase:ItemStatistic" => {
+                    if !activity.earns_item_statistic(goal_str(cond, "Statistic")?) {
+                        return None;
+                    }
+                    activity.items_per_hr.get(goal_str(cond, "Item")?).copied()
+                }
+                "MelvorBase:AgilityCourseStatistic" => {
+                    let cid = goal_str(cond, "Course")?;
+                    (activity.target_id == cid
+                        && activity.is_safe_combat
+                        && activity.actions_per_hr > 1e-6)
+                        .then_some(activity.actions_per_hr)
+                }
+                "MelvorBase:SlayerMasterStatistic" => {
+                    let mid = goal_str(cond, "Master")?;
+                    (activity.target_id == mid
+                        && activity.is_safe_combat
+                        && activity.actions_per_hr > 1e-6)
+                        .then_some(activity.actions_per_hr)
+                }
+                "MelvorBase:AstrologyEventStatistic" => {
+                    let ev = goal_str(cond, "Event")?;
+                    activity
+                        .astrology_events_per_hr
+                        .get(ev)
+                        .copied()
+                        .filter(|&r| r > 1e-6)
+                }
+                _ => None,
+            }
+        });
+        let Some(rate) = rate else {
+            continue;
+        };
+        let Some((progress, max_progress, false)) = working_goal_prog.get_mut(task.id.as_str())
+        else {
+            continue;
+        };
+        let previous = *progress;
+        let gain = match task.goal.as_ref() {
+            Some(goal)
+                if matches!(
+                    goal_type(goal),
+                    "MelvorBase:HuntingTrapAnimal" | "MelvorBase:HuntingTrapAnimalLocation"
+                ) && !goal_bool(goal, "WithoutFail")
+                    && goal_str(goal, "Species").is_none() =>
+            {
+                actions
+            }
+            _ => active_hours * rate,
+        };
+        *progress = (*progress + gain).min(*max_progress);
+        if let (Some(steps), Some(rows)) = (group_steps, stage_rows) {
+            replanned |= *progress > previous
+                && !steps.iter().any(|(idx, _)| rows[*idx].task_id == task.id);
+        }
+    }
+    replanned
+}
+
 /// Finds the lowest skill level strictly above `current_level` that unlocks a new recipe/spot/course
 /// in `skill_id`, used by the dynamic level-progression Mastery Rush solver.
 fn find_next_skill_unlock_level(
@@ -4063,7 +4200,7 @@ fn find_next_skill_unlock_level(
         }
         "MelvorBase:Agility" => {
             for c in catalog.agility_courses.values() {
-                consider(&c.requirements);
+                consider(&catalog.effective_agility_course_requirements(c));
             }
         }
         "MelvorBase:Thieving" => {
@@ -4073,7 +4210,10 @@ fn find_next_skill_unlock_level(
         }
         "MelvorBase:Astrology" => {
             for c in catalog.astrology_constellations.values() {
-                consider(&c.requirements);
+                consider(&catalog.effective_astrology_constellation_requirements(c));
+            }
+            for n in catalog.astrology_nodes.values() {
+                consider(&n.unlock_requirements);
             }
         }
         "MelvorBase:Farming" => {
@@ -4083,7 +4223,45 @@ fn find_next_skill_unlock_level(
         }
         "MelvorBase:Ranching" => {
             for a in catalog.ranching_animals.values() {
-                consider(&a.requirements);
+                consider(&catalog.effective_ranching_animal_requirements(a));
+            }
+            for enc in catalog.ranching_enclosures.values() {
+                consider(&enc.requirements);
+            }
+        }
+        "MelvorBase:Slayer" => {
+            for m in catalog.slayer_masters.values() {
+                consider(&m.unlock_requirements);
+            }
+            for a in catalog.combat_areas.values() {
+                consider(&catalog.effective_combat_area_requirements(a));
+            }
+            for d in catalog.dungeons.values() {
+                consider(&catalog.effective_dungeon_requirements(d));
+            }
+        }
+        "MelvorBase:Prayer" => {
+            for p in catalog.prayers.values() {
+                consider(&p.unlock_requirements);
+            }
+        }
+        "MelvorBase:Magic" => {
+            for sp in catalog.magic_spells.values() {
+                consider(&sp.unlock_requirements);
+            }
+            for a in catalog.combat_areas.values() {
+                consider(&catalog.effective_combat_area_requirements(a));
+            }
+            for d in catalog.dungeons.values() {
+                consider(&catalog.effective_dungeon_requirements(d));
+            }
+        }
+        _ if crate::stats::is_combat_skill(skill_id) => {
+            for a in catalog.combat_areas.values() {
+                consider(&catalog.effective_combat_area_requirements(a));
+            }
+            for d in catalog.dungeons.values() {
+                consider(&catalog.effective_dungeon_requirements(d));
             }
         }
         _ => {
@@ -5093,44 +5271,19 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                                 && activity.priority_fish_name == current.priority_fish_name
                         })
                     {
-                        for task in &tasks {
-                            if completed_in_plan.contains(&task.id) {
-                                continue;
-                            }
-                            let Some((progress, max_progress, false)) =
-                                working_goal_prog.get_mut(task.id.as_str())
-                            else {
-                                continue;
-                            };
-                            let Some(rate) = task_rate(catalog, task, activity, 0.)
-                                .or_else(|| {
-                                    let cond = task.condition_goal.as_ref()?;
-                                    if activity.passive.is_some() || goal_type(cond) != "MelvorBase:ItemStatistic"
-                                        || !activity.earns_item_statistic(goal_str(cond, "Statistic")?)
-                                    {
-                                        return None;
-                                    }
-                                    activity.items_per_hr.get(goal_str(cond, "Item")?).copied()
-                                })
-                            else {
-                                continue;
-                            };
-                            let previous = *progress;
-                            let gain = match task.goal.as_ref() {
-                                Some(goal) if matches!(goal_type(goal),
-                                    "MelvorBase:HuntingTrapAnimal" | "MelvorBase:HuntingTrapAnimalLocation"
-                                ) && !goal_bool(goal, "WithoutFail")
-                                    && goal_str(goal, "Species").is_none() => incremental_bill.actions,
-                                _ => active_inc * rate,
-                            };
-                            *progress = (*progress + gain).min(*max_progress);
-                            // Keep tasks on another method up to date before committing
-                            // another group's precomputed duration.
-                            replanned |= *progress > previous
-                                && !group_steps
-                                    .iter()
-                                    .any(|(idx, _)| stage_rows[*idx].task_id == task.id);
-                        }
+                        let changed = credit_incidental_task_progress(
+                            catalog,
+                            &tasks,
+                            &completed_in_plan,
+                            activity,
+                            active_inc,
+                            incremental_bill.actions,
+                            &mut working_goal_prog,
+                            &mut working_profile,
+                            Some(&group_steps),
+                            Some(stage_rows),
+                        );
+                        replanned |= changed;
                     }
 
                     let mut step_row = stage_rows[ridx].clone();
@@ -5248,6 +5401,19 @@ pub(crate) fn plan_mastery_with_handoff_cost(
                             project_passive(
                                 catalog, &mut working_profile, &mut ranching, skill_id,
                                 &xp_act.target_id, outcome, &mut working_goal_prog,
+                            );
+                        } else if supply_bill.active_hours > 0.0 {
+                            credit_incidental_task_progress(
+                                catalog,
+                                &tasks,
+                                &completed_in_plan,
+                                xp_act,
+                                supply_bill.active_hours,
+                                supply_bill.actions,
+                                &mut working_goal_prog,
+                                &mut working_profile,
+                                None,
+                                None,
                             );
                         }
                         let mut detail =
@@ -5405,4 +5571,88 @@ pub(crate) fn plan_mastery_with_handoff_cost(
         recommended_steps,
         all_tasks: rows,
     })
+}
+
+#[cfg(test)]
+mod audit_phase2_tests {
+    use super::*;
+
+    #[test]
+    fn find_next_skill_unlock_level_covers_slayer_prayer_magic_and_enclosures() {
+        let mut catalog = GameCatalog::default();
+        let req_lvl = |sk: &str, level: u32| {
+            vec![mi2_data::requirements::Requirement {
+                is_or: false,
+                kind: mi2_data::requirements::RequirementKind::Level {
+                    skill_id: sk.into(),
+                    level,
+                },
+            }]
+        };
+        let zero_curr = || mi2_data::CurrencyQty {
+            currency_id: "MelvorBase:GP".into(),
+            quantity: 0,
+        };
+        catalog.slayer_masters.insert(
+            "sm:Allevia".into(),
+            mi2_data::SlayerMaster {
+                id: "sm:Allevia".into(),
+                display_name: "Allevia".into(),
+                icon: String::new(),
+                areas: vec![],
+                unlock_requirements: req_lvl("MelvorBase:Slayer", 10),
+                base_task_length: 10,
+                reroll_cost: zero_curr(),
+                block_slots: vec![],
+                block_cost: zero_curr(),
+                reward_currency: String::new(),
+            },
+        );
+        catalog.prayers.insert(
+            "pr:1".into(),
+            mi2_data::Prayer {
+                id: "pr:1".into(),
+                display_name: "P1".into(),
+                icon: String::new(),
+                fits_in_slot: String::new(),
+                bonuses: None,
+                cost: zero_curr(),
+                consumes_on: None,
+                unlock_requirements: req_lvl("MelvorBase:Prayer", 7),
+            },
+        );
+        catalog.magic_spells.insert(
+            "sp:1".into(),
+            mi2_data::MagicSpell {
+                id: "sp:1".into(),
+                display_name: "S1".into(),
+                icon: String::new(),
+                book: String::new(),
+                element: String::new(),
+                stats: Default::default(),
+                rune_costs: vec![],
+                unlock_requirements: req_lvl("MelvorBase:Magic", 5),
+                attack_override: None,
+            },
+        );
+        catalog.ranching_enclosures.insert(
+            "enc:1".into(),
+            mi2_data::RanchingEnclosure {
+                id: "enc:1".into(),
+                display_name: "E1".into(),
+                icon: String::new(),
+                animals: vec![],
+                animal_limit: 1,
+                costs: Default::default(),
+                upgrades_to: None,
+                requirements: req_lvl("MelvorBase:Ranching", 8),
+                display_requirements: vec![],
+                category: None,
+            },
+        );
+        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Slayer", 1), Some(10));
+        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Prayer", 1), Some(7));
+        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Magic", 1), Some(5));
+        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Ranching", 1), Some(8));
+    }
 }

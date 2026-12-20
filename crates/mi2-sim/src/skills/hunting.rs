@@ -144,6 +144,7 @@ struct HuntingCache {
     preservation_chance: f64,
     doubling_chance: f64,
     xp_per_trap: f64,
+    xp_per_survey: f64,
     products: Vec<HuntingProductSpec>,
     surveying_products: Vec<HuntingProductSpec>,
 }
@@ -213,6 +214,7 @@ impl SharedStats {
 struct AttemptStats<'a> {
     animal: &'a mi2_data::HuntingAnimal,
     survey_interval: f64,
+    base_survey_xp: f64,
     uses_fail_bonus: bool,
     shared: Option<&'a SharedStats>,
     variants: Vec<(u32, Arc<HuntingCache>)>,
@@ -224,6 +226,7 @@ impl<'a> AttemptStats<'a> {
         rt: &SimRuntime<'_>,
         animal: &'a mi2_data::HuntingAnimal,
         survey_interval: f64,
+        base_survey_xp: f64,
         shared: Option<&'a SharedStats>,
     ) -> Self {
         let uses_fail_bonus = !rt.working_loadout.trapless_enabled
@@ -237,6 +240,7 @@ impl<'a> AttemptStats<'a> {
         Self {
             animal,
             survey_interval,
+            base_survey_xp,
             uses_fail_bonus,
             shared,
             variants: Vec::new(),
@@ -264,6 +268,7 @@ impl<'a> AttemptStats<'a> {
                     rt,
                     self.animal,
                     self.survey_interval,
+                    self.base_survey_xp,
                     key,
                     preferred_bait_is_active(rt, self.animal),
                 )
@@ -296,6 +301,7 @@ fn build_hunting_cache(
     rt: &SimRuntime<'_>,
     animal: &mi2_data::HuntingAnimal,
     location_base_survey_interval: f64,
+    location_base_survey_xp: f64,
     trap_fail_count: u32,
     bait_active: bool,
 ) -> HuntingCache {
@@ -429,6 +435,14 @@ fn build_hunting_cache(
         stats.component_value("MelvorBase:HuntingAction", "PreservationChance");
     let doubling_chance = stats.component_value("MelvorBase:HuntingAction", "DoublingChance");
     let xp_per_trap = stats.compute_xp_to_add(animal.base_experience).final_value;
+    let xp_per_survey = if location_base_survey_xp > 0.0 {
+        stats
+            .compute_xp_to_add(location_base_survey_xp)
+            .final_value
+            .max(0.0)
+    } else {
+        0.0
+    };
 
     HuntingCache {
         stats,
@@ -447,6 +461,7 @@ fn build_hunting_cache(
         preservation_chance,
         doubling_chance,
         xp_per_trap,
+        xp_per_survey,
         products,
         surveying_products,
     }
@@ -458,7 +473,6 @@ fn build_hunting_cache(
 struct JournalProgress {
     level: u32,
     xp: f64,
-    gained: f64,
 }
 
 impl JournalProgress {
@@ -466,7 +480,9 @@ impl JournalProgress {
         if !animal.log_to_journal || !amount.is_finite() || amount <= 0.0 {
             return;
         }
-        self.gained += amount;
+        *rt.hunting_journal_xp_gained
+            .entry(animal.id.clone())
+            .or_default() += amount;
         if rt.cfg.progression_mode != ProgressionMode::Dynamic {
             return;
         }
@@ -556,6 +572,18 @@ pub(super) fn simulate_hunting(
         return rt.finish(stats);
     };
 
+    let max_journal_lvl = if animal.log_to_journal {
+        HUNTING_JOURNAL_LEVEL_CAP
+    } else {
+        1
+    };
+    if matches!(cfg.stop_condition, crate::skills::StopCondition::HuntingJournalLevel(lvl) if lvl > max_journal_lvl)
+    {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+
     // Ensure journal entry exists in working_profile (default discovered = true matching DLL).
     if !rt.working_profile.hunting_journal.contains_key(&animal.id) {
         rt.working_profile
@@ -565,10 +593,15 @@ pub(super) fn simulate_hunting(
             .or_default();
     }
 
-    let location_base_survey_interval = catalog
+    let (location_base_survey_interval, location_base_survey_xp) = catalog
         .hunting_locations
         .get(&animal.location)
-        .map_or(2000.0, |l| l.base_survey_interval.max(TICK_INTERVAL_MS));
+        .map_or((2000.0, 0.0), |l| {
+            (
+                l.base_survey_interval.max(TICK_INTERVAL_MS),
+                l.base_surveying_experience.max(0.0),
+            )
+        });
 
     let trapless_active = rt.working_loadout.trapless_enabled
         && animal.enable_trapless
@@ -592,6 +625,7 @@ pub(super) fn simulate_hunting(
                     &rt,
                     animal,
                     location_base_survey_interval,
+                    location_base_survey_xp,
                     0,
                     preferred_bait_is_active(&rt, animal),
                 );
@@ -612,6 +646,7 @@ pub(super) fn simulate_hunting(
                         &rt,
                         animal,
                         location_base_survey_interval,
+                        location_base_survey_xp,
                         0,
                         preferred_bait_is_active(&rt, animal),
                     );
@@ -623,6 +658,7 @@ pub(super) fn simulate_hunting(
                         &rt,
                         animal,
                         location_base_survey_interval,
+                        location_base_survey_xp,
                         0,
                         preferred_bait_is_active(&rt, animal),
                     );
@@ -633,7 +669,13 @@ pub(super) fn simulate_hunting(
     }
 
     let mut trap_fail_count: u32 = 0;
-    let mut attempts = AttemptStats::new(&rt, animal, location_base_survey_interval, shared);
+    let mut attempts = AttemptStats::new(
+        &rt,
+        animal,
+        location_base_survey_interval,
+        location_base_survey_xp,
+        shared,
+    );
     let cache = attempts.get(&mut rt, trap_fail_count);
 
     let mut state = HuntState::Surveying;
@@ -644,7 +686,6 @@ pub(super) fn simulate_hunting(
     let mut journal = JournalProgress {
         level: entry.journal_level.max(1),
         xp: entry.journal_xp,
-        gained: 0.,
     };
     let mut required_steps: i64 = if is_discovered {
         next_inclusive_i64(rng, cache.min_steps, cache.max_steps)
@@ -671,6 +712,10 @@ pub(super) fn simulate_hunting(
                     state = HuntState::Tracking;
                 } else {
                     survey_fails += 1;
+                }
+
+                if cache.xp_per_survey > 0.0 {
+                    rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_survey, rng);
                 }
 
                 if allow_surveying_products {
@@ -968,9 +1013,6 @@ pub(super) fn simulate_hunting(
             let peak = rt.preserved_consumable_peaks.entry(slot.item_id.clone()).or_default();
             *peak = (*peak).max(used.saturating_add(1));
         }
-    }
-    if journal.gained > 0. {
-        rt.hunting_journal_xp_gained.insert(animal.id.clone(), journal.gained);
     }
     let stats = attempts.finish(&mut rt, trap_fail_count);
     rt.finish(stats)

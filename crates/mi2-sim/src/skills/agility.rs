@@ -503,6 +503,7 @@ fn roll_new_obstacle_reward(
         acc += r.chance;
         if roll <= acc {
             picked = Some((r.item_id.clone(), r.quantity));
+            break;
         }
     }
     picked.map(|(item_id, qty)| (obs_idx, item_id, qty))
@@ -786,6 +787,11 @@ pub(crate) fn simulate_agility(
             if obs_idx + 1 < cache.obstacles.len() {
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
+                if rt.is_stats_dirty() {
+                    cache = build_agility_cache(&rt, course, path, &obstacles);
+                    check_timing = true;
+                    rt.clear_stats_dirty();
+                }
                 obs_idx += 1;
                 let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
                 if roll_chance(rng, skip_chance) {
@@ -806,6 +812,11 @@ pub(crate) fn simulate_agility(
                         emit_agility_obstacle_attempted(
                             &mut rt, course, path, &skip_oid, true, rng,
                         );
+                        if rt.is_stats_dirty() {
+                            cache = build_agility_cache(&rt, course, path, &obstacles);
+                            check_timing = true;
+                            rt.clear_stats_dirty();
+                        }
                         obs_idx += 1;
                     } else {
                         completed_via_shortcut = true;
@@ -869,6 +880,11 @@ pub(crate) fn simulate_agility(
             if obs_idx + 1 < cache.obstacles.len() {
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
+                if rt.is_stats_dirty() {
+                    cache = build_agility_cache(&rt, course, path, &obstacles);
+                    check_timing = true;
+                    rt.clear_stats_dirty();
+                }
                 obs_idx += 1;
                 let skip_chance = cache.obstacles[obs_idx].skip_obstacle_chance;
                 if roll_chance(rng, skip_chance) {
@@ -889,6 +905,11 @@ pub(crate) fn simulate_agility(
                         emit_agility_obstacle_attempted(
                             &mut rt, course, path, &skip_oid, true, rng,
                         );
+                        if rt.is_stats_dirty() {
+                            cache = build_agility_cache(&rt, course, path, &obstacles);
+                            check_timing = true;
+                            rt.clear_stats_dirty();
+                        }
                         obs_idx += 1;
                     } else {
                         obs_idx = cache.obstacles.len();

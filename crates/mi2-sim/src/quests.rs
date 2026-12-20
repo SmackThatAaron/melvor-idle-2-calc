@@ -268,30 +268,25 @@ fn category_label(cat_id: Option<&str>) -> String {
     }
 }
 
-fn estimate_enemy_combat_level(e: &mi2_data::Enemy) -> u32 {
-    let atk = e.levels.get("MelvorBase:Attack").copied().unwrap_or(1) as f64;
-    let str_l = e.levels.get("MelvorBase:Strength").copied().unwrap_or(1) as f64;
-    let def = e.levels.get("MelvorBase:Defence").copied().unwrap_or(1) as f64;
-    let hp = e.levels.get("MelvorBase:Hitpoints").copied().unwrap_or(10) as f64;
-    let rng = e.levels.get("MelvorBase:Ranged").copied().unwrap_or(1) as f64;
-    let mag = e.levels.get("MelvorBase:Magic").copied().unwrap_or(1) as f64;
-    let base = 0.25 * (def + hp);
-    let melee = 0.325 * (atk + str_l);
-    let ranged = 0.325 * (rng * 1.5);
-    let magic = 0.325 * (mag * 1.5);
-    (base + melee.max(ranged).max(magic)).floor().max(1.0) as u32
+fn estimate_enemy_combat_level(catalog: &GameCatalog, e: &mi2_data::Enemy) -> u32 {
+    crate::combat::tick::compute_enemy_combat_level(catalog, e)
 }
 
-fn infer_enemy_style(e: &mi2_data::Enemy) -> &'static str {
-    if let Some(dt) = e.damage_type.as_deref() {
-        if dt.contains("Ranged") {
-            return "Ranged";
-        }
-        if dt.contains("Magic") {
-            return "Magic";
-        }
-        if dt.contains("Melee") {
-            return "Melee";
+fn combat_style_label(style_id: &str) -> Option<&'static str> {
+    match style_id {
+        "MelvorBase:Melee" => Some("Melee"),
+        "MelvorBase:Ranged" => Some("Ranged"),
+        "MelvorBase:Magic" => Some("Magic"),
+        _ => None,
+    }
+}
+
+fn infer_enemy_style(catalog: &GameCatalog, e: &mi2_data::Enemy) -> &'static str {
+    for st in &e.stances {
+        if let Some(stance) = catalog.attack_stances.get(&st.stance_id)
+            && let Some(label) = combat_style_label(&stance.combat_style)
+        {
+            return label;
         }
     }
     let atk = e.levels.get("MelvorBase:Attack").copied().unwrap_or(1);
@@ -304,6 +299,19 @@ fn infer_enemy_style(e: &mi2_data::Enemy) -> &'static str {
     } else {
         "Melee"
     }
+}
+
+fn weapon_combat_style(catalog: &GameCatalog, item: &mi2_data::Item) -> Option<&'static str> {
+    let w = item.capabilities.weapon.as_ref()?;
+    let wt = catalog.weapon_types.get(&w.weapon_type)?;
+    for st_id in &wt.stances {
+        if let Some(stance) = catalog.attack_stances.get(st_id)
+            && let Some(label) = combat_style_label(&stance.combat_style)
+        {
+            return Some(label);
+        }
+    }
+    None
 }
 
 fn counter_style_for(enemy_style: &str) -> &'static str {
@@ -593,9 +601,12 @@ fn evaluate_quest_combat_advisory(
     enemy_id: &str,
     kills_required: u64,
     required_player_style: Option<&str>,
+    area_override: Option<&str>,
 ) -> Option<QuestCombatAdvisory> {
     let enemy = catalog.enemies.get(enemy_id)?;
-    let area_id = find_enemy_area(catalog, enemy_id).map(str::to_string);
+    let area_id = area_override
+        .map(str::to_string)
+        .or_else(|| find_enemy_area(catalog, enemy_id).map(str::to_string));
     let area_name = area_id.as_deref().and_then(|aid| {
         catalog
             .combat_areas
@@ -604,11 +615,11 @@ fn evaluate_quest_combat_advisory(
             .or_else(|| catalog.dungeons.get(aid).map(|d| d.display_name.clone()))
     });
     let combat_loadout = profile.loadout_for_skill("MelvorBase:Combat");
-    let enemy_style = infer_enemy_style(enemy);
+    let enemy_style = infer_enemy_style(catalog, enemy);
     let recommended_style = required_player_style
         .map(short_id)
         .unwrap_or_else(|| counter_style_for(enemy_style));
-    let enemy_cl = estimate_enemy_combat_level(enemy);
+    let enemy_cl = estimate_enemy_combat_level(catalog, enemy);
 
     let sum = build_encounter_summary(
         catalog,
@@ -620,13 +631,25 @@ fn evaluate_quest_combat_advisory(
     );
 
     let (safe, lethal, max_hit, ae_thresh, kill_time_s) = if let Some(s) = &sum {
-        let avg_hit = 0.5 * (s.player_snapshot.min_hit + s.player_effective_max_hit) as f64;
+        let eff_max = s.player_effective_max_hit.max(0) as f64;
+        let eff_min = if s.player_snapshot.max_hit > 0 && eff_max > 0.0 {
+            ((s.player_snapshot.min_hit as f64) * eff_max / (s.player_snapshot.max_hit as f64))
+                .clamp(1.0, eff_max)
+        } else {
+            0.0
+        };
+        let avg_hit = 0.5 * (eff_min + eff_max);
         let crit_mult = 1.0
             + s.player_snapshot.crit_chance.clamp(0.0, 1.0)
                 * (s.player_snapshot.crit_multiplier - 1.0).max(0.0);
         let p_int_s = (s.player_snapshot.attack_interval_ms / 1000.0).max(0.2);
         let p_dps = (s.player_hit_chance.clamp(0.0, 1.0) * avg_hit * crit_mult) / p_int_s;
-        let ehp = (s.enemy_snapshot.max_hitpoints + s.enemy_snapshot.max_ward).max(1) as f64;
+        let ward_ehp = if s.enemy_snapshot.max_ward > 0 {
+            0.5 * (s.enemy_snapshot.max_ward as f64 + 1.0) * avg_hit * crit_mult
+        } else {
+            0.0
+        };
+        let ehp = (s.enemy_snapshot.max_hitpoints.max(1) as f64) + ward_ehp;
         let fight_s = if p_dps > 1e-6 { ehp / p_dps } else { 120.0 };
         let spawn_s = (s.spawn_interval_ms / 1000.0).max(0.0);
         (
@@ -657,24 +680,19 @@ fn evaluate_quest_combat_advisory(
     }
 
     // Suggest an owned weapon matching `recommended_style` if current weapon doesn't match
-    let cur_weapon_dt = combat_loadout
+    let cur_weapon_style = combat_loadout
         .equipment
         .get("MelvorBase:Weapon")
         .and_then(|wid| catalog.items.get(wid))
-        .and_then(|i| i.capabilities.weapon.as_ref())
-        .map(|w| w.damage_type.as_str());
-    let cur_matches_style = cur_weapon_dt.is_some_and(|dt| dt.contains(recommended_style));
+        .and_then(|it| weapon_combat_style(catalog, it));
+    let cur_matches_style = cur_weapon_style == Some(recommended_style);
     if !cur_matches_style {
         let mut owned_weapons: Vec<&mi2_data::Item> = catalog
             .items
             .values()
             .filter(|it| {
                 profile.owned_pool.is_owned(&it.id)
-                    && it
-                        .capabilities
-                        .weapon
-                        .as_ref()
-                        .is_some_and(|w| w.damage_type.contains(recommended_style))
+                    && weapon_combat_style(catalog, it) == Some(recommended_style)
                     && it.capabilities.equipment.as_ref().is_none_or(|eq| {
                         evaluate_requirements(&eq.requirements, profile, catalog).is_unlocked()
                     })
@@ -772,7 +790,27 @@ fn quick_target_eta_hours(
                 )
                 .is_unlocked()
             })
-            .map_or(0.0, |r| r.base_interval / 3_600_000.0),
+            .map_or(0.0, |r| {
+                let has_plot_unlocks = !profile.farming.unlocked_plots.is_empty()
+                    || !profile.unlocked_farming_plots.is_empty();
+                let plots = catalog
+                    .farming_plots
+                    .values()
+                    .filter(|p| {
+                        p.category == r.category
+                            && if has_plot_unlocks {
+                                profile.is_farming_plot_unlocked(&p.id)
+                            } else {
+                                evaluate_requirements(&p.requirements, profile, catalog)
+                                    .is_unlocked()
+                            }
+                    })
+                    .count()
+                    .max(1) as u64;
+                let yield_per_batch = plots * (r.product.quantity.max(1) as u64);
+                let batches = qty.max(1).div_ceil(yield_per_batch);
+                batches as f64 * (r.base_interval / 3_600_000.0)
+            }),
         _ => 0.0,
     }
 }
@@ -939,8 +977,8 @@ pub fn plan_quest_progression(
                 active_step.unwrap_or(0) as usize
             };
 
-            // Skill requirements (merge required + recommended; deduplicate keeping highest req)
-            let mut skill_req_map: BTreeMap<String, (u32, bool)> = BTreeMap::new();
+            // Skill requirements (keep required and recommended levels distinct)
+            let mut skill_req_map: BTreeMap<String, (Option<u32>, Option<u32>)> = BTreeMap::new();
             for (r, is_req) in q
                 .visual_required
                 .conditions
@@ -950,21 +988,22 @@ pub fn plan_quest_progression(
                 .chain(q.visual_recommended.conditions.iter().map(|r| (r, false)))
             {
                 if let RequirementKind::Level { skill_id, level } = &r.kind {
-                    let entry = skill_req_map.entry(skill_id.clone()).or_insert((*level, is_req));
-                    if *level > entry.0 {
-                        entry.0 = *level;
+                    let entry = skill_req_map.entry(skill_id.clone()).or_insert((None, None));
+                    if is_req {
+                        entry.0 = Some(entry.0.map_or(*level, |v| v.max(*level)));
+                    } else {
+                        entry.1 = Some(entry.1.map_or(*level, |v| v.max(*level)));
                     }
-                    entry.1 = entry.1 || is_req;
                 }
             }
 
             let mut skill_requirements: Vec<QuestSkillRequirement> = Vec::new();
             let mut skill_prep_hours = 0.0_f64;
-            for (skill_id, (req_lv, is_required)) in skill_req_map {
-                let cur_lv = profile.skill_level(&skill_id).max(1);
+            let mut push_skill_req = |skill_id: &str, req_lv: u32, is_required: bool| {
+                let cur_lv = profile.skill_level(skill_id).max(1);
                 let cur_xp = profile
                     .skills
-                    .get(&skill_id)
+                    .get(skill_id)
                     .map_or(0.0, |s| s.xp.max(standard_xp_for_level(cur_lv)));
                 let target_xp = standard_xp_for_level(req_lv);
                 let is_met = cur_lv >= req_lv;
@@ -974,7 +1013,7 @@ pub fn plan_quest_progression(
                     (target_xp - cur_xp).max(0.0)
                 };
                 let best_m = if !is_met {
-                    best_xp_by_skill.get(&skill_id)
+                    best_xp_by_skill.get(skill_id)
                 } else {
                     None
                 };
@@ -992,10 +1031,10 @@ pub fn plan_quest_progression(
                 }
                 let skill_name = catalog
                     .skills
-                    .get(&skill_id)
-                    .map_or_else(|| short_id(&skill_id).to_string(), |s| s.display_name.clone());
+                    .get(skill_id)
+                    .map_or_else(|| short_id(skill_id).to_string(), |s| s.display_name.clone());
                 skill_requirements.push(QuestSkillRequirement {
-                    skill_id,
+                    skill_id: skill_id.to_string(),
                     skill_name,
                     current_level: cur_lv,
                     required_level: req_lv,
@@ -1008,6 +1047,16 @@ pub fn plan_quest_progression(
                     estimated_hours: est_h,
                     best_method_target: best_m.map(|m| m.target.clone()),
                 });
+            };
+            for (skill_id, (max_req, max_rec)) in skill_req_map {
+                if let Some(req_lv) = max_req {
+                    push_skill_req(&skill_id, req_lv, true);
+                }
+                if let Some(rec_lv) = max_rec
+                    && max_req.is_none_or(|r| rec_lv > r)
+                {
+                    push_skill_req(&skill_id, rec_lv, false);
+                }
             }
             skill_requirements.sort_by(|a, b| {
                 a.is_met
@@ -1031,6 +1080,7 @@ pub fn plan_quest_progression(
             let mut thieving_advisories: Vec<ThievingSafetyAdvisory> = Vec::new();
             let mut seen_enemies: BTreeSet<String> = BTreeSet::new();
             let mut seen_thiev: BTreeSet<String> = BTreeSet::new();
+            let mut remaining_bank: BTreeMap<String, u64> = BTreeMap::new();
             let mut execution_hours = 0.0_f64;
 
             for (sidx, st) in q.steps.iter().enumerate() {
@@ -1043,8 +1093,13 @@ pub fn plan_quest_progression(
                     // 1. Item Costs (Turn-ins)
                     for ci in &task.cost_items {
                         let need = ci.quantity.max(1) as u64;
-                        let bank = profile.owned_pool.consumable_quantity(&ci.item_id);
+                        let avail = remaining_bank
+                            .entry(ci.item_id.clone())
+                            .or_insert_with(|| profile.owned_pool.consumable_quantity(&ci.item_id));
+                        let bank = *avail;
                         let rem = if req.use_bank_stock {
+                            let used = if step_done { 0 } else { need.min(*avail) };
+                            *avail = avail.saturating_sub(used);
                             need.saturating_sub(bank)
                         } else {
                             need
@@ -1107,6 +1162,7 @@ pub fn plan_quest_progression(
                                         eid,
                                         max_p,
                                         req_style,
+                                        None,
                                     );
                                     let ename = catalog
                                         .enemies
@@ -1180,6 +1236,7 @@ pub fn plan_quest_progression(
                                                 &we.enemy_id,
                                                 max_p,
                                                 None,
+                                                Some(did),
                                             )
                                         });
                                     let eta = if step_done {
@@ -1208,8 +1265,10 @@ pub fn plan_quest_progression(
                                                     a.recommended_player_style,
                                                     if a.lethal_oneshot_warning {
                                                         "Lethal Risk!"
-                                                    } else {
+                                                    } else if a.safe_in_current_gear {
                                                         "Safe"
+                                                    } else {
+                                                        "Check gear/Auto-Eat"
                                                     }
                                                 )
                                             },
@@ -1881,4 +1940,378 @@ pub fn plan_quest_progression(
         next_recommended_quest_id,
         quests,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::{
+        Attack, AttackChance, AttackStance, CombatStatsBlock, ComponentModifier, CurrencyQty,
+        Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, EnemyStanceWeight, EquipmentCapability,
+        FarmingPlot, FarmingRecipe, Item, ItemCapabilities, ItemQty, ModifierBundle,
+        Quest, QuestStep, QuestStepTask, QuestVisualRequirements, Skill, StatKey, WeaponCapability,
+        WeaponType,
+    };
+    use mi2_data::requirements::{Requirement, RequirementKind};
+    use serde_json::json;
+
+    #[test]
+    fn quest_math_fixes_cl_styles_dungeon_farming_bank_and_req_split() {
+        let mut catalog = GameCatalog::default();
+        for (id, style) in [
+            ("MelvorBase:Stab", "MelvorBase:Melee"),
+            ("MelvorBase:Accurate", "MelvorBase:Ranged"),
+        ] {
+            catalog.attack_stances.insert(
+                id.into(),
+                AttackStance {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    combat_style: style.into(),
+                    accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+                    evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+                    experience_gain: vec![],
+                    bonuses: None,
+                },
+            );
+        }
+        catalog.weapon_types.insert(
+            "test:SwordType".into(),
+            WeaponType {
+                id: "test:SwordType".into(),
+                display_name: "Sword".into(),
+                stances: vec!["MelvorBase:Stab".into()],
+            },
+        );
+        catalog.items.insert(
+            "test:Sword".into(),
+            Item {
+                id: "test:Sword".into(),
+                display_name: "Sword".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 100,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec!["MelvorBase:Weapon".into()],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(WeaponCapability {
+                        weapon_type: "test:SwordType".into(),
+                        damage_type: "MelvorBase:Normal".into(),
+                        elements: vec![],
+                        required_ammo_type: None,
+                    }),
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.attacks.insert(
+            "test:Hit1".into(),
+            Attack {
+                id: "test:Hit1".into(),
+                display_name: "Hit".into(),
+                damage_type: Some("MelvorBase:Normal".into()),
+                hits: vec![json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 1 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: vec![],
+                on_hit_effects: vec![],
+            },
+        );
+        let enemy = Enemy {
+            id: "test:Ranger".into(),
+            display_name: "Ranger".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([
+                ("MelvorBase:Attack".into(), 40),
+                ("MelvorBase:Strength".into(), 40),
+                ("MelvorBase:Defence".into(), 40),
+                ("MelvorBase:Hitpoints".into(), 100),
+                ("MelvorBase:Ranged".into(), 40),
+            ]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 2000.0)]),
+                ..Default::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![EnemyStanceWeight {
+                stance_id: "MelvorBase:Accurate".into(),
+                weight: 1.0,
+            }],
+            drops: Default::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:Hit1".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        };
+        assert_eq!(estimate_enemy_combat_level(&catalog, &enemy), 29);
+        assert_eq!(infer_enemy_style(&catalog, &enemy), "Ranged");
+        assert_eq!(weapon_combat_style(&catalog, &catalog.items["test:Sword"]), Some("Melee"));
+        catalog.enemies.insert(enemy.id.clone(), enemy);
+
+        // Immune dungeon effect (FlatResistance 1.0 on Enemy)
+        catalog.combat_passives.insert(
+            "test:Immune".into(),
+            mi2_data::CombatPassive {
+                id: "test:Immune".into(),
+                display_name: "Immune".into(),
+                modifiers: ModifierBundle {
+                    component: vec![ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:Target".into(),
+                            name: "ImmunityFrom".into(),
+                        },
+                        value: 1.0,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Combat", "Component": "Enemy" }
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+        );
+        catalog.dungeons.insert(
+            "test:ImmDungeon".into(),
+            Dungeon {
+                id: "test:ImmDungeon".into(),
+                display_name: "Immune Vault".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![DungeonWave {
+                    enemies: vec![DungeonWaveEnemy {
+                        enemy_id: "test:Ranger".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                }],
+                rewards: Default::default(),
+                passives: vec!["test:Immune".into()],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 50);
+        profile.set_skill_level("MelvorBase:Attack", 50);
+        profile.set_skill_level("MelvorBase:Strength", 50);
+        profile.owned_pool.set_bank_quantity("test:Sword", 1);
+        let adv = evaluate_quest_combat_advisory(
+            &catalog,
+            &profile,
+            "test:Ranger",
+            1,
+            None,
+            Some("test:ImmDungeon"),
+        )
+        .expect("advisory");
+        assert!(!adv.safe_in_current_gear, "immune dungeon boss must not be marked safe");
+        assert_eq!(adv.combat_target, Some(CombatTarget::Dungeon("test:ImmDungeon".into())));
+        assert!(
+            adv.gear_tips.iter().any(|t| t.contains("Owned weapon ready: equip Sword")),
+            "expected owned Melee weapon tip, got {:?}",
+            adv.gear_tips
+        );
+
+        // Farming ETA scales by qty and unlocked plot count
+        for pid in ["p1", "p2"] {
+            catalog.farming_plots.insert(
+                pid.into(),
+                FarmingPlot {
+                    id: pid.into(),
+                    display_name: pid.into(),
+                    category: "cat:Herb".into(),
+                    costs: Default::default(),
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
+        }
+        catalog.farming_recipes.insert(
+            "r:Herb".into(),
+            FarmingRecipe {
+                id: "r:Herb".into(),
+                display_name: "Herb".into(),
+                icon: String::new(),
+                category: "cat:Herb".into(),
+                base_experience: 10.0,
+                base_interval: 3_600_000.0,
+                product: ItemQty {
+                    item_id: "i:Herb".into(),
+                    quantity: 1,
+                },
+                ingredients: Default::default(),
+                disease_value_adjuster: 0.0,
+                pest_value_adjuster: 0.0,
+                automation_costs: Default::default(),
+                automation_requirements: vec![],
+                free_auto_watering_requirements: vec![],
+                regrows: 0,
+                regrow_interval: 0.0,
+                grown_interval: 0.0,
+                bonuses_when_grown: None,
+                can_water: None,
+                can_compost: None,
+                attracts_disease: None,
+                attracts_pests: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let eta = quick_target_eta_hours(
+            &catalog,
+            &profile,
+            &ChainTarget::Passive(PassiveTarget::Farming {
+                recipe_id: "r:Herb".into(),
+            }),
+            10,
+            Some("i:Herb"),
+        );
+        assert!((eta - 5.0).abs() < 1e-9, "expected 5h for 10 herbs across 2 plots, got {eta}");
+
+        // Repeated cost_items decrement remaining bank stock + required vs recommended level split
+        catalog.skills.insert(
+            "MelvorBase:Woodcutting".into(),
+            Skill {
+                id: "MelvorBase:Woodcutting".into(),
+                display_name: "Woodcutting".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        catalog.items.insert(
+            "i:Log".into(),
+            Item {
+                id: "i:Log".into(),
+                display_name: "Log".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+                capabilities: Default::default(),
+            },
+        );
+        catalog.quests.insert(
+            "test:Q".into(),
+            Quest {
+                id: "test:Q".into(),
+                display_name: "Test Quest".into(),
+                description: None,
+                category: None,
+                step_count: 2,
+                ignore_completion: false,
+                requirements: vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::Level {
+                        skill_id: "MelvorBase:Woodcutting".into(),
+                        level: 20,
+                    },
+                }],
+                display_requirements: vec![],
+                visual_required: QuestVisualRequirements::default(),
+                visual_recommended: QuestVisualRequirements {
+                    conditions: vec![Requirement {
+                        is_or: false,
+                        kind: RequirementKind::Level {
+                            skill_id: "MelvorBase:Woodcutting".into(),
+                            level: 40,
+                        },
+                    }],
+                    custom_conditions: vec![],
+                },
+                steps: vec![
+                    QuestStep {
+                        id: "s1".into(),
+                        description: None,
+                        completed_description: None,
+                        tasks: vec![QuestStepTask {
+                            id: "t1".into(),
+                            goals: vec![],
+                            condition_goals: vec![],
+                            cost_items: vec![ItemQty {
+                                item_id: "i:Log".into(),
+                                quantity: 1,
+                            }],
+                            cost_currencies: vec![],
+                        }],
+                    },
+                    QuestStep {
+                        id: "s2".into(),
+                        description: None,
+                        completed_description: None,
+                        tasks: vec![QuestStepTask {
+                            id: "t2".into(),
+                            goals: vec![],
+                            condition_goals: vec![],
+                            cost_items: vec![ItemQty {
+                                item_id: "i:Log".into(),
+                                quantity: 1,
+                            }],
+                            cost_currencies: vec![],
+                        }],
+                    },
+                ],
+                rewards: Default::default(),
+            },
+        );
+        profile.set_skill_level("MelvorBase:Woodcutting", 30);
+        profile.owned_pool.set_bank_quantity("i:Log", 1);
+        let qrep = plan_quest_progression(
+            &catalog,
+            &QuestProgressionRequest {
+                profile,
+                use_bank_stock: true,
+                min_thieving_success_chance: None,
+            },
+            &SimJobToken::new(),
+        )
+        .expect("quest plan");
+        let qp = &qrep.quests[0];
+        assert!(
+            qp.skill_requirements.iter().filter(|r| r.is_required).all(|r| r.is_met),
+            "level 30 must meet required 20 despite recommended 40"
+        );
+        assert!(qp.skill_requirements.iter().any(|r| r.required_level == 20 && r.is_required));
+        assert!(qp.skill_requirements.iter().any(|r| r.required_level == 40 && !r.is_required));
+        assert_eq!(qp.steps[0].objectives[0].remaining_quantity, 0);
+        assert_eq!(qp.steps[1].objectives[0].remaining_quantity, 1);
+    }
 }
