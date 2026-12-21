@@ -75,6 +75,18 @@ fn build_same_area_caches(
         .collect()
 }
 
+/// Computes `ThievingActionStats.GetStealth`.
+pub fn compute_thieving_stealth(level: u32, flat: f64, pct: f64) -> f64 {
+    combine_group_a(f64::from(level), flat, pct)
+        .floor()
+        .max(0.0)
+}
+
+/// Computes `ThievingActionStats.GetSuccessChance`.
+pub fn compute_thieving_success_chance(perception: f64, stealth: f64) -> f64 {
+    ((100.0 + stealth) / (100.0 + perception)).clamp(0.0, 1.0)
+}
+
 fn build_thieving_cache(
     rt: &SimRuntime<'_>,
     recipe: &mi2_data::ThievingRecipe,
@@ -100,12 +112,10 @@ fn build_thieving_cache(
         .floor()
         .max(TICK_INTERVAL_MS);
 
-    let thieving_lvl = f64::from(rt.working_profile.skill_level("MelvorBase:Thieving").max(1));
+    let thieving_lvl = rt.working_profile.skill_level("MelvorBase:Thieving").max(1);
     let flat_stealth = stats.component_value("MelvorBase:ThievingAction", "FlatStealth");
     let pct_stealth = stats.component_value("MelvorBase:ThievingAction", "PercentStealth");
-    let stealth = combine_group_a(thieving_lvl, flat_stealth, pct_stealth)
-        .floor()
-        .max(0.0);
+    let stealth = compute_thieving_stealth(thieving_lvl, flat_stealth, pct_stealth);
 
     let flat_perc = stats.component_value("MelvorBase:ThievingAction", "FlatPerception");
     let pct_perc = stats.component_value("MelvorBase:ThievingAction", "PercentPerception");
@@ -113,7 +123,7 @@ fn build_thieving_cache(
         .floor()
         .max(0.0);
 
-    let success_chance = ((100.0 + stealth) / (100.0 + perception)).clamp(0.0, 1.0);
+    let success_chance = compute_thieving_success_chance(perception, stealth);
 
     let flat_stages = stats.component_value("MelvorBase:ThievingAction", "FlatStages");
     let max_stages = (recipe.stages + flat_stages.trunc() as i64).max(1);

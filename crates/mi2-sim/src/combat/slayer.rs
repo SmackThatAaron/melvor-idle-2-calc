@@ -114,9 +114,9 @@ fn compute_slayer_master_stats(
 
     let slayer_level = i64::from(profile.skill_level("MelvorBase:Slayer"));
     let base_len = i64::from(master.base_task_length);
-    let min_task_length = (((base_len as f64) * (1.0 + pct_len)) as i64).max(1);
+    let min_task_length = compute_slayer_min_task_length(base_len, pct_len);
     let max_task_length =
-        ((((base_len + 3 * slayer_level) as f64) * (1.0 + pct_len)) as i64).max(min_task_length);
+        compute_slayer_max_task_length(base_len, slayer_level, pct_len).max(min_task_length);
 
     let reroll_cost = (((master.reroll_cost.quantity as f64) * (1.0 + pct_reroll)) as i64).max(1);
     let block_cost = (((master.block_cost.quantity as f64) * (1.0 + pct_block)) as i64).max(1);
@@ -130,6 +130,20 @@ fn compute_slayer_master_stats(
         block_cost,
         extension_cost,
     }
+}
+
+/// Computes `SlayerTasksStats.MinTaskLength`.
+pub fn compute_slayer_min_task_length(base_task_length: i64, pct_task_length: f64) -> i64 {
+    (((base_task_length as f64) * (1.0 + pct_task_length)) as i64).max(1)
+}
+
+/// Computes `SlayerTasksStats.MaxTaskLength`.
+pub fn compute_slayer_max_task_length(
+    base_task_length: i64,
+    slayer_level: i64,
+    pct_task_length: f64,
+) -> i64 {
+    ((((base_task_length + 3 * slayer_level) as f64) * (1.0 + pct_task_length)) as i64).max(1)
 }
 
 /// Computes `SlayerTasksStats.RewardCurrency`:

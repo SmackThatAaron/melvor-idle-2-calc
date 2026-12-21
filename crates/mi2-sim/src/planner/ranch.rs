@@ -2137,4 +2137,403 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn investment_apply_validates_all_guard_paths_without_mutation() {
+        let mut cat = synthetic_catalog();
+        // Add a pure 2-cycle enclosure pair with no base enclosure.
+        let mut cyc_a = cat.ranching_enclosures["Pasture1"].clone();
+        cyc_a.id = "CycA".into();
+        cyc_a.display_name = "Cycle A".into();
+        cyc_a.upgrades_to = Some("CycB".into());
+        let mut cyc_b = cyc_a.clone();
+        cyc_b.id = "CycB".into();
+        cyc_b.display_name = "Cycle B".into();
+        cyc_b.upgrades_to = Some("CycA".into());
+        cat.ranching_enclosures.insert("CycA".into(), cyc_a);
+        cat.ranching_enclosures.insert("CycB".into(), cyc_b);
+
+        let inv = |action: Action, costs: CostBundle| Investment {
+            id: "test".into(),
+            label: "test".into(),
+            land: "Land1".into(),
+            costs,
+            count: 1,
+            action,
+        };
+        let assert_err = |action: Action, costs: CostBundle, p: &PlayerProfile, needle: &str| {
+            let mut copy = p.clone();
+            let err = inv(action, costs)
+                .apply(&cat, &mut copy)
+                .expect_err(needle);
+            assert!(
+                err.contains(needle),
+                "expected error containing {needle:?}, got {err:?}"
+            );
+            assert_eq!(copy, *p, "profile must not mutate on error ({needle})");
+        };
+
+        let empty_cost = CostBundle::default();
+        let land1_p1 = merge_costs(&[
+            &cat.ranching_lands["Land1"].costs,
+            &cat.ranching_enclosures["Pasture1"].costs,
+        ])
+        .unwrap();
+        let p1_cost = normalize_costs(&cat.ranching_enclosures["Pasture1"].costs).unwrap();
+        let p2_cost = normalize_costs(&cat.ranching_enclosures["Pasture2"].costs).unwrap();
+        let upg_cost =
+            normalize_costs(&cat.ranching_enclosure_upgrades["NightreedBedding"].costs).unwrap();
+
+        let base_p = profile_at_level(99);
+        // BuyLandAndBuild guards
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "MissingLand".into(),
+                enclosure: "Pasture1".into(),
+            },
+            empty_cost.clone(),
+            &base_p,
+            "Unknown Ranching land `MissingLand`",
+        );
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "MissingEnc".into(),
+            },
+            empty_cost.clone(),
+            &base_p,
+            "Unknown Ranching enclosure `MissingEnc`",
+        );
+        let mut unlocked_p = base_p.clone();
+        unlocked_p.ranching.unlocked_lands.insert("Land1".into());
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            land1_p1.clone(),
+            &unlocked_p,
+            "already unlocked",
+        );
+        let mut locked_with_rec = base_p.clone();
+        locked_with_rec.ranching.unlocked_lands.insert("Land2".into());
+        locked_with_rec.ranching.enclosures.insert(
+            "Land1".into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "Pasture1".into(),
+                ..RanchingEnclosureAssignment::default()
+            },
+        );
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            land1_p1.clone(),
+            &locked_with_rec,
+            "already has an enclosure record",
+        );
+        let mut land_req_p = base_p.clone();
+        land_req_p.skills.get_mut(RANCHING).unwrap().level = 1;
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land2".into(),
+                enclosure: "Pasture1".into(),
+            },
+            empty_cost.clone(),
+            &land_req_p,
+            "Requirements not met for Ranching land",
+        );
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "CycA".into(),
+            },
+            empty_cost.clone(),
+            &base_p,
+            "No base enclosure found for `Cycle A`",
+        );
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "Coop1".into(),
+            },
+            empty_cost.clone(),
+            &base_p,
+            "Requirements not met to build `Chicken Coop I`",
+        );
+        assert_err(
+            Action::BuyLandAndBuild {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            empty_cost.clone(),
+            &base_p,
+            "Stale or mismatched costs for buying",
+        );
+
+        // BuildEnclosure guards
+        assert_err(
+            Action::BuildEnclosure {
+                land: "MissingLand".into(),
+                enclosure: "Pasture1".into(),
+            },
+            empty_cost.clone(),
+            &unlocked_p,
+            "Unknown Ranching land `MissingLand`",
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "MissingEnc".into(),
+            },
+            empty_cost.clone(),
+            &unlocked_p,
+            "Unknown Ranching enclosure `MissingEnc`",
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            p1_cost.clone(),
+            &base_p,
+            "is not unlocked",
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "CycA".into(),
+            },
+            empty_cost.clone(),
+            &unlocked_p,
+            "No base enclosure found for `Cycle A`",
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Coop1".into(),
+            },
+            empty_cost.clone(),
+            &unlocked_p,
+            "Requirements not met to build `Chicken Coop I`",
+        );
+        let mut with_upg = unlocked_p.clone();
+        with_upg.ranching.enclosures.insert(
+            "Land1".into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "Pasture1".into(),
+                active_upgrades: BTreeSet::from(["AshenSupport".into()]),
+                ..RanchingEnclosureAssignment::default()
+            },
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Coop1".into(),
+            },
+            empty_cost.clone(),
+            &{
+                let mut p = with_upg.clone();
+                p.set_shop_purchase("GrainMill", 1);
+                p
+            },
+            "installed upgrades",
+        );
+        let mut with_empty_p1 = unlocked_p.clone();
+        with_empty_p1.ranching.enclosures.insert(
+            "Land1".into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "Pasture1".into(),
+                ..RanchingEnclosureAssignment::default()
+            },
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &with_empty_p1,
+            "use tier upgrade",
+        );
+        assert_err(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            empty_cost.clone(),
+            &unlocked_p,
+            "Stale or mismatched costs to build",
+        );
+
+        // UpgradeEnclosure guards
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "MissingLand".into(),
+                target: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &with_empty_p1,
+            "Unknown Ranching land `MissingLand`",
+        );
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "MissingEnc".into(),
+            },
+            empty_cost.clone(),
+            &with_empty_p1,
+            "Unknown Ranching enclosure `MissingEnc`",
+        );
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &base_p,
+            "is not unlocked",
+        );
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &unlocked_p,
+            "No built enclosure on",
+        );
+        let mut unknown_cur = unlocked_p.clone();
+        unknown_cur.ranching.enclosures.insert(
+            "Land1".into(),
+            RanchingEnclosureAssignment {
+                enclosure_id: "GhostPen".into(),
+                ..RanchingEnclosureAssignment::default()
+            },
+        );
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &unknown_cur,
+            "is unknown",
+        );
+        let mut low_req_upg = with_empty_p1.clone();
+        low_req_upg.skills.get_mut(RANCHING).unwrap().level = 1;
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture6".into(),
+            },
+            empty_cost.clone(),
+            &low_req_upg,
+            "Requirements not met to upgrade to",
+        );
+        let mut wrong_species = with_empty_p1.clone();
+        wrong_species
+            .ranching
+            .enclosures
+            .get_mut("Land1")
+            .unwrap()
+            .animals
+            .push(RanchingAnimalSlot {
+                animal_id: "Chicken".into(),
+                variant_id: None,
+                count: 1,
+            });
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture2".into(),
+            },
+            p2_cost.clone(),
+            &wrong_species,
+            "must preserve all current animals",
+        );
+        assert_err(
+            Action::UpgradeEnclosure {
+                land: "Land1".into(),
+                target: "Pasture2".into(),
+            },
+            empty_cost.clone(),
+            &with_empty_p1,
+            "Stale or mismatched costs to upgrade to",
+        );
+
+        // InstallUpgrade guards
+        assert_err(
+            Action::InstallUpgrade {
+                land: "MissingLand".into(),
+                upgrade: "NightreedBedding".into(),
+            },
+            upg_cost.clone(),
+            &with_empty_p1,
+            "Unknown Ranching land `MissingLand`",
+        );
+        assert_err(
+            Action::InstallUpgrade {
+                land: "Land1".into(),
+                upgrade: "MissingUpg".into(),
+            },
+            empty_cost.clone(),
+            &with_empty_p1,
+            "Unknown Ranching enclosure upgrade `MissingUpg`",
+        );
+        assert_err(
+            Action::InstallUpgrade {
+                land: "Land1".into(),
+                upgrade: "NightreedBedding".into(),
+            },
+            upg_cost.clone(),
+            &base_p,
+            "is not unlocked",
+        );
+        assert_err(
+            Action::InstallUpgrade {
+                land: "Land1".into(),
+                upgrade: "NightreedBedding".into(),
+            },
+            upg_cost.clone(),
+            &unlocked_p,
+            "No built enclosure on",
+        );
+        assert_err(
+            Action::InstallUpgrade {
+                land: "Land1".into(),
+                upgrade: "NightreedBedding".into(),
+            },
+            upg_cost.clone(),
+            &unknown_cur,
+            "is unknown",
+        );
+        assert_err(
+            Action::InstallUpgrade {
+                land: "Land1".into(),
+                upgrade: "NightreedBedding".into(),
+            },
+            empty_cost.clone(),
+            &with_empty_p1,
+            "Stale or mismatched costs for",
+        );
+
+        // Missing-ID helpers (ranch.rs:922, 956)
+        assert!(base_enclosure(&cat, "MissingEnc").is_none());
+        assert!(reachable_upgrade_tiers(&cat, "MissingEnc").is_empty());
+
+        // Valid BuildEnclosure succeeds on unlocked empty land.
+        let mut built = unlocked_p.clone();
+        inv(
+            Action::BuildEnclosure {
+                land: "Land1".into(),
+                enclosure: "Pasture1".into(),
+            },
+            p1_cost,
+        )
+        .apply(&cat, &mut built)
+        .expect("valid build");
+        assert_eq!(built.ranching.enclosures["Land1"].enclosure_id, "Pasture1");
+    }
 }

@@ -832,6 +832,21 @@ struct ComputedFarmingStats {
     xp_per_harvest: f64,
 }
 
+/// Computes `FarmingActionStats.GetProductQuantityAdjustment`.
+pub fn compute_farming_qty_adjustment(
+    disease_value: f64,
+    disease_prot: f64,
+    pest_value: f64,
+    pest_prot: f64,
+) -> f64 {
+    1.0 - ((pest_value - pest_prot).max(0.0) + (disease_value - disease_prot).max(0.0)) / 100.0
+}
+
+/// Computes `FarmingActionStats.GetRegrows`.
+pub fn compute_farming_regrows(base_regrows: i64, flat_regrows: f64) -> u32 {
+    ((base_regrows as f64) + flat_regrows).max(0.0) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_farming_plot_stats(
     catalog: &GameCatalog,
@@ -885,7 +900,7 @@ fn compute_farming_plot_stats(
         0.0
     };
     let flat_regrows = stats.component_value("MelvorBase:FarmingAction", "FlatRegrows");
-    let regrows = ((recipe.regrows as f64) + flat_regrows).max(0.0) as u32;
+    let regrows = compute_farming_regrows(recipe.regrows, flat_regrows);
 
     let disease_value = if category.attracts_disease {
         recipe.disease_value_adjuster + category.disease_value_adjuster
@@ -899,8 +914,7 @@ fn compute_farming_plot_stats(
     };
     let disease_prot = stats.component_value("MelvorBase:FarmingAction", "FlatDiseaseProtection");
     let pest_prot = stats.component_value("MelvorBase:FarmingAction", "FlatPestProtection");
-    let qty_adj =
-        1.0 - ((pest_value - pest_prot).max(0.0) + (disease_value - disease_prot).max(0.0)) / 100.0;
+    let qty_adj = compute_farming_qty_adjustment(disease_value, disease_prot, pest_value, pest_prot);
 
     let flat_prod = stats.component_value("MelvorBase:FarmingAction", "FlatProductQuantity");
     let pct_prod = stats.component_value("MelvorBase:FarmingAction", "PercentProductQuantity");

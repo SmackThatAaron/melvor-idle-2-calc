@@ -293,6 +293,43 @@ fn weapon_occupies_offhand(catalog: &GameCatalog, item_id: &str) -> bool {
         .is_some_and(|eq| eq.occupies_slots.iter().any(|s| s == "MelvorBase:Offhand"))
 }
 
+pub(crate) fn reconcile_attack_stance(
+    catalog: &GameCatalog,
+    loadout: &mut SkillLoadout,
+    base_loadout: &SkillLoadout,
+    prev_weapon_id: Option<&str>,
+) {
+    let weapon_id = loadout.equipment.get("MelvorBase:Weapon").map(String::as_str);
+    let weapon_type_id = match weapon_id {
+        Some(wid) => catalog
+            .items
+            .get(wid)
+            .and_then(|it| it.capabilities.weapon.as_ref())
+            .map(|wp| wp.weapon_type.as_str()),
+        // Unarmed (e.g. off-hand evicted a 2H weapon) falls back to Melee, matching combat/tick.rs.
+        None => Some("MelvorBase:Melee"),
+    };
+    if let Some(wt_id) = weapon_type_id {
+        if let Some(wt) = catalog.weapon_types.get(wt_id) {
+            if !wt.stances.is_empty()
+                && !loadout
+                    .attack_stance
+                    .as_ref()
+                    .is_some_and(|st| wt.stances.iter().any(|s| s == st))
+            {
+                loadout.attack_stance = base_loadout
+                    .attack_stance
+                    .as_ref()
+                    .filter(|st| wt.stances.iter().any(|s| s == *st))
+                    .cloned()
+                    .or_else(|| wt.stances.first().cloned());
+            }
+        } else if prev_weapon_id != weapon_id {
+            loadout.attack_stance = None;
+        }
+    }
+}
+
 pub(crate) fn equip_item_safely(
     catalog: &GameCatalog,
     loadout: &mut SkillLoadout,
@@ -303,6 +340,9 @@ pub(crate) fn equip_item_safely(
     if DISABLED_SLOT_IDS.contains(&slot_id) {
         return;
     }
+    let prev_weapon = loadout.equipment.get("MelvorBase:Weapon").cloned();
+    let mut weapon_changed = slot_id == "MelvorBase:Weapon";
+
     // Remove any currently equipped item whose occupies_slots covers `slot_id`
     let conflicting_slots: Vec<String> = loadout
         .equipment
@@ -320,6 +360,9 @@ pub(crate) fn equip_item_safely(
         })
         .collect();
     for s in conflicting_slots {
+        if s == "MelvorBase:Weapon" {
+            weapon_changed = true;
+        }
         if let Some(evicted) = loadout.equipment.remove(&s) {
             loadout
                 .extra_consumables
@@ -338,6 +381,9 @@ pub(crate) fn equip_item_safely(
     {
         for occ in &eq.occupies_slots {
             if occ != slot_id {
+                if occ == "MelvorBase:Weapon" {
+                    weapon_changed = true;
+                }
                 if let Some(evicted) = loadout.equipment.remove(occ) {
                     loadout
                         .extra_consumables
@@ -352,6 +398,11 @@ pub(crate) fn equip_item_safely(
     let prev_item = loadout
         .equipment
         .insert(slot_id.to_string(), item_id.to_string());
+
+    // Keep `loadout.attack_stance` valid whenever the weapon slot changes or is evicted.
+    if weapon_changed {
+        reconcile_attack_stance(catalog, loadout, base_loadout, prev_weapon.as_deref());
+    }
 
     // Keep `loadout.ammo` strictly synchronized when `"MelvorBase:Ammo"` changes
     if slot_id == "MelvorBase:Ammo" {
@@ -3442,5 +3493,186 @@ mod tests {
         let ev_doubled =
             analytical_drop_pool_ev_gp(&catalog, &catalog.dungeons["d:1"].rewards, 1.5, 1.0, 1.0);
         assert!((ev_doubled - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn equip_item_safely_reconciles_attack_stance_on_weapon_style_swap() {
+        use mi2_data::{
+            AttackStance, CombatStatsBlock, CurrencyQty, EquipmentCapability, Item,
+            ItemCapabilities, WeaponCapability, WeaponType,
+        };
+        let mut catalog = GameCatalog::default();
+        catalog.weapon_types.insert(
+            "MelvorBase:Melee".into(),
+            WeaponType {
+                id: "MelvorBase:Melee".into(),
+                display_name: "Melee".into(),
+                stances: vec!["MelvorBase:Stab".into(), "MelvorBase:Crush".into()],
+            },
+        );
+        catalog.weapon_types.insert(
+            "MelvorBase:Bow".into(),
+            WeaponType {
+                id: "MelvorBase:Bow".into(),
+                display_name: "Bow".into(),
+                stances: vec!["MelvorBase:Accurate".into()],
+            },
+        );
+        for (id, style) in [
+            ("MelvorBase:Stab", "MelvorBase:Melee"),
+            ("MelvorBase:Crush", "MelvorBase:Melee"),
+            ("MelvorBase:Accurate", "MelvorBase:Ranged"),
+        ] {
+            catalog.attack_stances.insert(
+                id.into(),
+                AttackStance {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    combat_style: style.into(),
+                    evasion_stat: String::new(),
+                    accuracy_stat: String::new(),
+                    bonuses: None,
+                    experience_gain: vec![],
+                },
+            );
+        }
+        let mk_weapon = |id: &str, wt: &str| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: ItemCapabilities {
+                equipment: Some(EquipmentCapability {
+                    equipment_type: "MelvorBase:CombatEquipment".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: vec![],
+                    stats: CombatStatsBlock::default(),
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                weapon: Some(WeaponCapability {
+                    weapon_type: wt.into(),
+                    damage_type: "MelvorBase:Physical".into(),
+                    elements: vec![],
+                    required_ammo_type: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        catalog
+            .items
+            .insert("w:sword1".into(), mk_weapon("w:sword1", "MelvorBase:Melee"));
+        catalog
+            .items
+            .insert("w:sword2".into(), mk_weapon("w:sword2", "MelvorBase:Melee"));
+        catalog
+            .items
+            .insert("w:bow".into(), mk_weapon("w:bow", "MelvorBase:Bow"));
+        catalog
+            .items
+            .insert("w:custom".into(), mk_weapon("w:custom", "CustomWand"));
+
+        let mut base = SkillLoadout::default();
+        base.equipment
+            .insert("MelvorBase:Weapon".into(), "w:sword1".into());
+        base.attack_stance = Some("MelvorBase:Crush".into());
+
+        // Same-style weapon swap preserves existing valid stance (`Crush`).
+        let mut lo = base.clone();
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Weapon", "w:sword2", &base);
+        assert_eq!(lo.attack_stance.as_deref(), Some("MelvorBase:Crush"));
+
+        // Cross-style swap (`Melee` -> `Bow`) switches stale `Crush` to `Accurate`.
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Weapon", "w:bow", &base);
+        assert_eq!(lo.attack_stance.as_deref(), Some("MelvorBase:Accurate"));
+
+        // Swapping back to Melee prefers `base_loadout.attack_stance` (`Crush`).
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Weapon", "w:sword2", &base);
+        assert_eq!(lo.attack_stance.as_deref(), Some("MelvorBase:Crush"));
+
+        // Swapping to an unregistered weapon type clears the stale stance so fallback detection applies.
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Weapon", "w:custom", &base);
+        assert_eq!(lo.attack_stance, None);
+
+        // Equipping an Offhand shield over a 2H bow evicts the weapon and reconciles the stance back to Melee.
+        let mut bow_2h = mk_weapon("w:bow_2h", "MelvorBase:Bow");
+        bow_2h.capabilities.equipment.as_mut().unwrap().occupies_slots =
+            vec!["MelvorBase:Weapon".into(), "MelvorBase:Offhand".into()];
+        catalog.items.insert("w:bow_2h".into(), bow_2h);
+        catalog.items.insert(
+            "s:shield".into(),
+            Item {
+                id: "s:shield".into(),
+                display_name: "Shield".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Offhand".into(),
+                        occupies_slots: vec!["MelvorBase:Offhand".into()],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Weapon", "w:bow_2h", &base);
+        assert_eq!(lo.attack_stance.as_deref(), Some("MelvorBase:Accurate"));
+        equip_item_safely(&catalog, &mut lo, "MelvorBase:Offhand", "s:shield", &base);
+        assert!(!lo.equipment.contains_key("MelvorBase:Weapon"));
+        assert_eq!(lo.attack_stance.as_deref(), Some("MelvorBase:Crush"));
+        // Without a Melee base stance, unarmed eviction falls back to the first Melee stance (`Stab`).
+        let mut ranged_base = base.clone();
+        ranged_base.attack_stance = Some("MelvorBase:Accurate".into());
+        let mut lo2 = ranged_base.clone();
+        equip_item_safely(&catalog, &mut lo2, "MelvorBase:Weapon", "w:bow_2h", &ranged_base);
+        assert_eq!(lo2.attack_stance.as_deref(), Some("MelvorBase:Accurate"));
+        equip_item_safely(&catalog, &mut lo2, "MelvorBase:Offhand", "s:shield", &ranged_base);
+        assert!(!lo2.equipment.contains_key("MelvorBase:Weapon"));
+        assert_eq!(lo2.attack_stance.as_deref(), Some("MelvorBase:Stab"));
+    }
+
+    #[test]
+    fn metric_key_partial_eq_and_partial_ord_match_ord() {
+        let keys = [
+            MetricKey::NegInf,
+            MetricKey::LargeNeg(-1e20),
+            MetricKey::Quantized(-5),
+            MetricKey::Quantized(5),
+            MetricKey::LargePos(1e20),
+            MetricKey::PosInf,
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                let ord = a.cmp(b);
+                assert_eq!(a.partial_cmp(b), Some(ord));
+                assert_eq!(*a == *b, i == j);
+                assert_eq!(*a < *b, i < j);
+            }
+        }
     }
 }

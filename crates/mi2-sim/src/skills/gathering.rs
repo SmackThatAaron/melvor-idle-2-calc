@@ -614,6 +614,13 @@ struct FishingCache {
     special_items: Vec<FishingSpecialSpec>,
 }
 
+/// Computes `FishingActionStats.ModifyInterval`.
+pub fn compute_fishing_interval_ms(base_ms: f64, flat_ms: f64, pct_ms: f64) -> f64 {
+    combine_group_a(base_ms, flat_ms, pct_ms)
+        .floor()
+        .max(TICK_INTERVAL_MS)
+}
+
 fn build_fishing_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::FishingRecipe) -> FishingCache {
     let mut ctx = rt
         .base_modifier_context()
@@ -628,12 +635,10 @@ fn build_fishing_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::FishingRecipe) ->
     let flat_max = stats.component_value("MelvorBase:FishingAction", "FlatMaxInterval");
     let pct_max = stats.component_value("MelvorBase:FishingAction", "PercentMaxInterval");
 
-    let min_interval_ms = combine_group_a(recipe.base_min_interval, flat_min, pct_min)
-        .floor()
-        .max(TICK_INTERVAL_MS);
-    let max_interval_ms = combine_group_a(recipe.base_max_interval, flat_max, pct_max)
-        .floor()
-        .max(min_interval_ms);
+    let min_interval_ms = compute_fishing_interval_ms(recipe.base_min_interval, flat_min, pct_min);
+    let max_interval_ms =
+        compute_fishing_interval_ms(recipe.base_max_interval, flat_max, pct_max)
+            .max(min_interval_ms);
 
     let flat_fish = stats.component_value("MelvorBase:FishingAction", "FlatFishChance");
     let inc_fish = stats.component_value("MelvorBase:FishingAction", "IncreasedFishChance");

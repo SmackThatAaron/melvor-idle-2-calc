@@ -103,6 +103,27 @@ pub fn compute_enemy_combat_level(catalog: &GameCatalog, enemy: &Enemy) -> u32 {
         .unwrap_or(1)
 }
 
+/// Computes `CharacterStats.CombatLevelStats.ComputeModifiedLevel`.
+pub fn compute_modified_combat_level(base_level: i64, flat_level: f64) -> i64 {
+    ((base_level as f64) + flat_level) as i64
+}
+
+/// Computes `CharacterStats.PowerRatingStats.ModifyPowerRating`.
+pub fn modify_power_rating(base_power: f64, flat: f64, pct: f64) -> i64 {
+    (((base_power + flat) * (1.0 + pct)) as i64).max(1)
+}
+
+/// Computes `CharacterStats.ProtectionRatingStats.ModifyPowerRating`.
+pub fn modify_protection_rating(base_prot: f64, flat: f64, pct: f64) -> i64 {
+    (((base_prot + flat) * (1.0 + pct)) as i64).max(0)
+}
+
+/// Computes `CharacterStats.ModifyAccuracyRating` from a precomputed base rating.
+pub fn modify_accuracy_rating(base_acc: i64, pct_acc: f64, darkness_penalty: i64) -> i64 {
+    let dark_mult = 1.0 - 0.05 * (darkness_penalty.clamp(0, 20) as f64);
+    ((((base_acc as f64) * (1.0 + pct_acc)).floor() * dark_mult) as i64).max(1)
+}
+
 /// Computes `CharacterStats.AccuracyRating` (`docs/formula-spec.md` §7.2):
 /// ```text
 /// baseAcc = floor((effAccLevel + 9) * (accStat + 64))
@@ -115,8 +136,18 @@ pub fn compute_accuracy_rating(
     darkness_penalty: i64,
 ) -> i64 {
     let base_acc = ((eff_level + 9.0) * (acc_stat + 64.0)).floor() as i64;
+    modify_accuracy_rating(base_acc, pct_acc, darkness_penalty)
+}
+
+/// Computes `CharacterStats.ModifyEvasionRating` from a precomputed base rating.
+pub fn modify_evasion_rating(
+    base_eva: i64,
+    flat_eva: f64,
+    pct_eva: f64,
+    darkness_penalty: i64,
+) -> i64 {
     let dark_mult = 1.0 - 0.05 * (darkness_penalty.clamp(0, 20) as f64);
-    ((((base_acc as f64) * (1.0 + pct_acc)).floor() * dark_mult) as i64).max(1)
+    ((((base_eva as f64) * (1.0 + pct_eva) + flat_eva).floor() * dark_mult) as i64).max(1)
 }
 
 /// Computes `CharacterStats.EvasionRating` (`docs/formula-spec.md` §7.2):
@@ -132,8 +163,27 @@ pub fn compute_evasion_rating(
     darkness_penalty: i64,
 ) -> i64 {
     let base_eva = ((eff_level + 9.0) * (eva_stat + 64.0)).floor() as i64;
-    let dark_mult = 1.0 - 0.05 * (darkness_penalty.clamp(0, 20) as f64);
-    ((((base_eva as f64) * (1.0 + pct_eva) + flat_eva).floor() * dark_mult) as i64).max(1)
+    modify_evasion_rating(base_eva, flat_eva, pct_eva, darkness_penalty)
+}
+
+/// Computes `CharacterStats.ComputeDarknessPenalty`.
+pub fn compute_darkness_penalty(
+    area_darkness: i64,
+    flat_darkness: f64,
+    pct_darkness: f64,
+    flat_light: f64,
+) -> i64 {
+    ((area_darkness as f64) * (1.0 + pct_darkness) + flat_darkness - flat_light) as i64
+}
+
+/// Computes `CharacterStats.ComputeCriticalHitChance`.
+pub fn compute_crit_chance(flat_crit_chance: f64) -> f64 {
+    flat_crit_chance.clamp(0.0, 1.0)
+}
+
+/// Computes `CharacterStats.ComputeCriticalHitMultiplier`.
+pub fn compute_crit_multiplier(flat_crit_multiplier: f64) -> f64 {
+    (1.5 + flat_crit_multiplier).max(1.0)
 }
 
 /// Computes `TargetCharacterStats.ComputeHitChance` (`docs/formula-spec.md` §7.2).
@@ -207,10 +257,14 @@ pub fn compute_attack_interval_ms(base_ms: i64, flat_ms: f64, pct_ms: f64) -> f6
         .max(COMBAT_MIN_INTERVAL_MS)
 }
 
+/// Computes `CombatActionStats.ModifySpawnInterval` (250 ms hard floor).
+pub fn modify_spawn_interval_ms(base_ms: f64, flat_ms: f64, pct_ms: f64) -> f64 {
+    (((base_ms * (1.0 + pct_ms) + flat_ms) as i64) as f64).max(COMBAT_MIN_INTERVAL_MS)
+}
+
 /// Computes `CombatActionStats.ModifySpawnInterval` (base 3000 ms, 250 ms hard floor).
 pub fn compute_spawn_interval_ms(flat_ms: f64, pct_ms: f64) -> f64 {
-    (((BASE_SPAWN_INTERVAL_MS * (1.0 + pct_ms) + flat_ms) as i64) as f64)
-        .max(COMBAT_MIN_INTERVAL_MS)
+    modify_spawn_interval_ms(BASE_SPAWN_INTERVAL_MS, flat_ms, pct_ms)
 }
 
 /// Computes `PrayerExperienceStats.ComputeBaseExperience` (`sqrt(3 + 0.2 * dmg * sumBaseCost)`).
@@ -846,7 +900,7 @@ pub fn compute_live_stats(
                 .get(lvl_id)
                 .copied()
                 .unwrap_or(0.0);
-        mod_levels.insert(lvl_id, ((base_l as f64) + flat_l) as i64);
+        mod_levels.insert(lvl_id, compute_modified_combat_level(base_l, flat_l));
     }
 
     let style_def = catalog.combat_styles.get(style_id);
@@ -861,8 +915,12 @@ pub fn compute_live_stats(
     let darkness_penalty = if is_enemy {
         0
     } else {
-        ((area_darkness as f64) * (1.0 + s_mods.percent_darkness) + s_mods.flat_darkness
-            - s_mods.flat_light) as i64
+        compute_darkness_penalty(
+            area_darkness,
+            s_mods.flat_darkness,
+            s_mods.percent_darkness,
+            s_mods.flat_light,
+        )
     };
 
     // Hitpoints
@@ -998,7 +1056,7 @@ pub fn compute_live_stats(
             + d_mods.flat_power_ratings.get(dt).copied().unwrap_or(0.0);
         let pct_pwr = s_mods.percent_power_ratings.get(dt).copied().unwrap_or(0.0)
             + d_mods.percent_power_ratings.get(dt).copied().unwrap_or(0.0);
-        let pwr = (((base_power + flat_pwr) * (1.0 + pct_pwr)) as i64).max(1);
+        let pwr = modify_power_rating(base_power, flat_pwr, pct_pwr);
         power_ratings.insert(dt.clone(), pwr);
 
         let base_prot = base_stats
@@ -1026,7 +1084,7 @@ pub fn compute_live_stats(
                 .get(dt)
                 .copied()
                 .unwrap_or(0.0);
-        let prot = (((base_prot + flat_prt) * (1.0 + pct_prt)) as i64).max(0);
+        let prot = modify_protection_rating(base_prot, flat_prt, pct_prt);
         protection_ratings.insert(dt.clone(), prot);
 
         flat_resistances.insert(
@@ -1049,9 +1107,9 @@ pub fn compute_live_stats(
         );
     }
 
-    let crit_chance = (s_mods.flat_crit_chance + d_mods.flat_crit_chance).clamp(0.0, 1.0);
+    let crit_chance = compute_crit_chance(s_mods.flat_crit_chance + d_mods.flat_crit_chance);
     let crit_multiplier =
-        (1.5 + s_mods.flat_crit_multiplier + d_mods.flat_crit_multiplier).max(1.0);
+        compute_crit_multiplier(s_mods.flat_crit_multiplier + d_mods.flat_crit_multiplier);
     let combat_level = compute_combat_level(catalog, base_levels, style_id);
 
     LiveCombatantStats {

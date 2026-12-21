@@ -319,7 +319,7 @@ impl Plans {
         cell
     }
 
-    fn get(
+    pub(super) fn get(
         &self,
         catalog: &GameCatalog,
         req: &ChainRequest,
@@ -920,6 +920,8 @@ impl Ledger {
             }
 
             // Reserve passive slots first, leaving independent active work free to run.
+            // Preserve continuation affinity for active steps at the same timestamp so
+            // gathering for multiple branches completes before switching to crafting.
             ready.sort_by_key(|&(index, _)| {
                 let non_passive = queued[index]
                     .step
@@ -927,8 +929,26 @@ impl Ledger {
                     .is_some_and(|s| !is_passive_step(&queued[index], s));
                 let occupies_skill = non_passive
                     && queued[index].step.as_ref().is_some_and(|s| s.active_hours > 0.);
-                (non_passive, occupies_skill, queued[index].passive_wave,
-                    if non_passive { priority.get(index).copied().unwrap_or(usize::MAX) } else { 0 }, index)
+                let continues_last = non_passive
+                    && queued[index].step.as_ref().is_some_and(|s| {
+                        working.last_setup.as_ref().is_some_and(|(a, k, ended)| {
+                            a == &s.activity_id
+                                && k == &s.setup_key
+                                && (time - *ended).abs() <= TIME_EPSILON
+                        })
+                    });
+                (
+                    non_passive,
+                    occupies_skill,
+                    queued[index].passive_wave,
+                    if non_passive {
+                        priority.get(index).copied().unwrap_or(usize::MAX)
+                    } else {
+                        0
+                    },
+                    !continues_last,
+                    index,
+                )
             });
             if let Some((index, supplied)) = ready.into_iter().next() {
                 pending.remove(&index);

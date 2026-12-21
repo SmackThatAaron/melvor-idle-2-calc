@@ -6,6 +6,13 @@ pub mod gathering;
 pub mod hunting;
 pub mod thieving;
 
+pub use artisan::{
+    compute_cooking_proficiency, compute_cooking_success_chance, compute_herblore_total_interval_ms,
+};
+pub use gathering::compute_fishing_interval_ms;
+pub use hunting::{compute_hunting_interval_ms, compute_hunting_tracking_steps};
+pub use thieving::{compute_thieving_stealth, compute_thieving_success_chance};
+
 use std::collections::BTreeMap;
 
 use mi2_data::profile::{

@@ -345,6 +345,8 @@ fn passive_options(ctx: &Context<'_>, rows: &[RankingCandidate], gaps: &Amounts)
         };
         let stocked = costs.items.iter().all(|i| {
             ctx.req.profile.owned_pool.consumable_quantity(&i.item_id) >= i.quantity.max(0) as u64
+        }) && costs.currencies.iter().all(|cur| {
+            ctx.req.profile.owned_pool.currency(&cur.currency_id) >= cur.quantity.max(0)
         });
         options.entry(t.skill_id().into()).or_default().push((
             stocked,

@@ -430,4 +430,45 @@ mod tests {
         assert_eq!(req_items.get("food:B").copied().unwrap_or(0), 0);
         assert_eq!(req_food.get("food:B").copied().unwrap_or(0), 0);
     }
+
+    #[test]
+    fn charges_falls_back_to_loadout_food_and_ammo_when_per_item_maps_empty() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "ammo:FallbackArrow".into(),
+            Item {
+                id: "ammo:FallbackArrow".into(),
+                display_name: "Fallback Arrow".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: ItemCapabilities::default(),
+                bank_tags: Vec::new(),
+                ignore_completion: false,
+            },
+        );
+        let outcome = super::super::CombatTrialOutcome {
+            food_consumed: 7,
+            ammo_consumed: 11,
+            ..Default::default()
+        };
+        let loadout = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(
+                "food:Fallback",
+                DepletionMode::Deplete,
+            )),
+            ammo: Some(ConsumableSlotConfig::new(
+                "ammo:FallbackArrow",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        let charges = outcome.charges(&catalog, &loadout);
+        assert_eq!(charges.get("food:Fallback").copied(), Some(7));
+        assert_eq!(charges.get("ammo:FallbackArrow").copied(), Some(11));
+    }
 }

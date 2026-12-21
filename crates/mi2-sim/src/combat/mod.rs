@@ -16,16 +16,21 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use batch::CombatBatch;
 pub use cache::{CombatLevelBracket, MicroBracketCache, MicroBracketEntry, MicroBracketKey};
-pub use slayer::{compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill};
+pub use slayer::{
+    compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill,
+    compute_slayer_max_task_length, compute_slayer_min_task_length,
+};
 pub(crate) use tick::{
     resolved_loadout_ammo_depletes, resolved_loadout_ammo_id, resolved_loadout_spell_id,
 };
 pub use tick::{
     build_encounter_summary, compute_accuracy_rating, compute_attack_interval_ms,
-    compute_combat_level, compute_enemy_combat_level, compute_evasion_rating,
-    compute_final_max_hit, compute_hit_chance, compute_magic_base_max_hit, compute_min_hit,
+    compute_combat_level, compute_crit_chance, compute_crit_multiplier, compute_darkness_penalty,
+    compute_enemy_combat_level, compute_evasion_rating, compute_final_max_hit, compute_hit_chance,
+    compute_magic_base_max_hit, compute_min_hit, compute_modified_combat_level,
     compute_prayer_base_xp, compute_resistance, compute_spawn_interval_ms,
-    compute_strength_base_max_hit,
+    compute_strength_base_max_hit, modify_accuracy_rating, modify_evasion_rating,
+    modify_power_rating, modify_protection_rating, modify_spawn_interval_ms,
 };
 
 use cache::{apply_bootstrapped_sample_to_session, can_safely_bootstrap_next};

@@ -2421,6 +2421,9 @@ impl SimRunner {
                             remove_slots.push(existing_slot.clone());
                         }
                     }
+                    let prev_weapon = up_loadout.equipment.get("MelvorBase:Weapon").cloned();
+                    let weapon_changed = slot_id == "MelvorBase:Weapon"
+                        || remove_slots.iter().any(|s| s == "MelvorBase:Weapon");
                     for s in remove_slots {
                         up_loadout.equipment.remove(&s);
                     }
@@ -2439,6 +2442,14 @@ impl SimRunner {
                             };
                     }
                     up_loadout.equipment.insert(slot_id, item.id.clone());
+                    if weapon_changed {
+                        crate::optimizer::reconcile_attack_stance(
+                            &self.catalog,
+                            &mut up_loadout,
+                            &root_loadout,
+                            prev_weapon.as_deref(),
+                        );
+                    }
                     placed = true;
                 }
             }

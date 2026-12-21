@@ -105,6 +105,17 @@ fn qualifies(skill: &str, stance: &AttackStance) -> bool {
     }
 }
 
+fn stance_priority(skill: &str, stance: &AttackStance) -> u8 {
+    match (skill, stance.id.as_str()) {
+        ("MelvorBase:Strength", "MelvorBase:Crush" | "MelvorBase:Powerful") => 0,
+        ("MelvorBase:Strength", "MelvorBase:Slash") => 1,
+        ("MelvorBase:Attack", "MelvorBase:Stab") => 0,
+        ("MelvorBase:Attack", "MelvorBase:Slash") => 1,
+        ("MelvorBase:Attack", _) => 2,
+        _ => 0,
+    }
+}
+
 fn stances<'a>(c: &'a GameCatalog, weapon: Option<&String>) -> &'a [String] {
     let ty = match weapon {
         None => "MelvorBase:Melee",
@@ -188,6 +199,27 @@ pub(super) fn alternatives(
             presets.push(preset);
         }
     }
+    if skill == "MelvorBase:Strength" {
+        let task_required = |stance: &AttackStance| {
+            matches!(
+                stance.id.as_str(),
+                "MelvorBase:Crush" | "MelvorBase:Powerful"
+            )
+        };
+        for price_refills in [false, true] {
+            for preset in combat_presets(c, profile, price_refills, task_required) {
+                if !presets.iter().any(|p| p.loadout == preset.loadout) {
+                    presets.push(preset);
+                }
+            }
+        }
+    } else if skill == "MelvorBase:Attack" {
+        for preset in combat_presets(c, profile, false, |s| s.id == "MelvorBase:Stab") {
+            if !presets.iter().any(|p| p.loadout == preset.loadout) {
+                presets.push(preset);
+            }
+        }
+    }
     // Try one per style before the second (defensive) preset for each.
     let mut seen = std::collections::BTreeSet::new();
     let mut candidates = Vec::new();
@@ -248,7 +280,14 @@ pub(super) fn alternatives(
             .filter_map(|id| c.attack_stances.get(id))
             .filter(|s| style.map_or_else(|| qualifies(skill, s), |id| s.combat_style == id))
             .collect::<Vec<_>>();
-        choices.sort_by_key(|s| Some(&s.id) != current);
+        choices.sort_by_key(|s| {
+            let prio = if skill == "MelvorBase:Strength" {
+                stance_priority(skill, s)
+            } else {
+                0
+            };
+            (prio, Some(&s.id) != current)
+        });
         if choices.is_empty() {
             continue;
         }
@@ -772,5 +811,115 @@ mod tests {
             bonuses: None,
         };
         assert!(qualifies("MelvorBase:Strength", &slash));
+    }
+
+    #[test]
+    fn strength_crush_weapon_survives_stronger_slash_baseline() {
+        let mut c = melee();
+        c.attack_stances.insert(
+            "MelvorBase:Slash".into(),
+            AttackStance {
+                id: "MelvorBase:Slash".into(),
+                display_name: "Slash".into(),
+                icon: String::new(),
+                combat_style: "MelvorBase:Melee".into(),
+                accuracy_stat: "MelvorBase:SlashAttackBonus".into(),
+                evasion_stat: "MelvorBase:SlashDefenceBonus".into(),
+                experience_gain: vec![],
+                bonuses: None,
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Scimitar".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Scimitar".into(),
+                display_name: "Scimitar".into(),
+                stances: vec!["MelvorBase:Slash".into()],
+            },
+        );
+        c.weapon_types.insert(
+            "MelvorBase:Mallet".into(),
+            mi2_data::WeaponType {
+                id: "MelvorBase:Mallet".into(),
+                display_name: "Mallet".into(),
+                stances: vec!["MelvorBase:Crush".into()],
+            },
+        );
+        c.equipment_slots.insert(
+            WEAPON.into(),
+            mi2_data::EquipmentSlot {
+                id: WEAPON.into(),
+                display_name: "Weapon".into(),
+                fits_type: "MelvorBase:Weapon".into(),
+                unlock_requirements: vec![],
+            },
+        );
+        let make_weapon = |id: &str, name: &str, wt: &str, bonus: f64| {
+            let mut stats = mi2_data::CombatStatsBlock::default();
+            stats
+                .stats
+                .insert("MelvorBase:MeleeStrengthBonus".into(), bonus);
+            mi2_data::Item {
+                id: id.into(),
+                display_name: name.into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Weapon".into(),
+                        occupies_slots: vec![],
+                        requirements: vec![],
+                        stats,
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![],
+                    }),
+                    weapon: Some(mi2_data::WeaponCapability {
+                        weapon_type: wt.into(),
+                        damage_type: "MelvorBase:Physical".into(),
+                        elements: vec![],
+                        required_ammo_type: None,
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            }
+        };
+        let slash_w = "MelvorBase:StrongScimitar";
+        let crush_w = "MelvorBase:WeakMallet";
+        c.items.insert(
+            slash_w.into(),
+            make_weapon(slash_w, "Strong Scimitar", "MelvorBase:Scimitar", 100.0),
+        );
+        c.items.insert(
+            crush_w.into(),
+            make_weapon(crush_w, "Weak Mallet", "MelvorBase:Mallet", 10.0),
+        );
+        let mut p = PlayerProfile::default();
+        p.owned_pool.mark_owned(slash_w);
+        p.owned_pool.mark_owned(crush_w);
+        let mut base = SkillLoadout::default();
+        base.equipment.insert(WEAPON.into(), slash_w.into());
+        p.skill_loadouts.insert(COMBAT.into(), base);
+
+        let kits = alternatives(&c, &p, "MelvorBase:Strength");
+        assert!(
+            kits.iter().any(|(_, lo)| {
+                lo.equipment.get(WEAPON).map(String::as_str) == Some(crush_w)
+                    && lo.attack_stance.as_deref() == Some("MelvorBase:Crush")
+            }),
+            "expected Weak Mallet in Crush stance among {kits:?}"
+        );
+        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Stab"]), 0);
+        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Slash"]), 1);
+        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Crush"]), 2);
     }
 }

@@ -297,6 +297,18 @@ impl<'a> AttemptStats<'a> {
     }
 }
 
+/// Computes `HuntingActionStats.ModifyInterval`.
+pub fn compute_hunting_interval_ms(base_ms: f64, flat_ms: f64, pct_ms: f64) -> f64 {
+    combine_group_a(base_ms, flat_ms, pct_ms)
+        .floor()
+        .max(TICK_INTERVAL_MS)
+}
+
+/// Computes `HuntingActionStats.ModifyTrackingSteps`.
+pub fn compute_hunting_tracking_steps(base_steps: f64, flat_steps: f64) -> i64 {
+    (base_steps + flat_steps).floor().max(1.0) as i64
+}
+
 fn build_hunting_cache(
     rt: &SimRuntime<'_>,
     animal: &mi2_data::HuntingAnimal,
@@ -316,13 +328,11 @@ fn build_hunting_cache(
 
     let stats = rt.aggregate(&ctx);
 
-    let survey_ms = combine_group_a(
+    let survey_ms = compute_hunting_interval_ms(
         location_base_survey_interval,
         stats.component_value("MelvorBase:HuntingAction", "FlatSurveyInterval"),
         stats.component_value("MelvorBase:HuntingAction", "PercentSurveyInterval"),
-    )
-    .floor()
-    .max(TICK_INTERVAL_MS);
+    );
 
     let flat_track = stats.component_value("MelvorBase:HuntingAction", "FlatTrackingInterval");
     let flat_min_track =
@@ -335,19 +345,16 @@ fn build_hunting_cache(
     let pct_max_track =
         stats.component_value("MelvorBase:HuntingAction", "PercentMaxTrackingInterval");
 
-    let min_track_ms = combine_group_a(
+    let min_track_ms = compute_hunting_interval_ms(
         animal.base_min_track_interval,
         flat_track + flat_min_track,
         pct_track + pct_min_track,
-    )
-    .floor()
-    .max(TICK_INTERVAL_MS);
-    let max_track_ms = combine_group_a(
+    );
+    let max_track_ms = compute_hunting_interval_ms(
         animal.base_max_track_interval,
         flat_track + flat_max_track,
         pct_track + pct_max_track,
     )
-    .floor()
     .max(min_track_ms);
 
     let flat_trap = stats.component_value("MelvorBase:HuntingAction", "FlatTrappingInterval");
@@ -361,30 +368,26 @@ fn build_hunting_cache(
     let pct_max_trap =
         stats.component_value("MelvorBase:HuntingAction", "PercentMaxTrappingInterval");
 
-    let min_trap_ms = combine_group_a(
+    let min_trap_ms = compute_hunting_interval_ms(
         animal.base_min_trap_interval,
         flat_trap + flat_min_trap,
         pct_trap + pct_min_trap,
-    )
-    .floor()
-    .max(TICK_INTERVAL_MS);
-    let max_trap_ms = combine_group_a(
+    );
+    let max_trap_ms = compute_hunting_interval_ms(
         animal.base_max_trap_interval,
         flat_trap + flat_max_trap,
         pct_trap + pct_max_trap,
     )
-    .floor()
     .max(min_trap_ms);
 
     let flat_steps = stats.component_value("MelvorBase:HuntingAction", "FlatTrackingSteps");
     let flat_min_steps = stats.component_value("MelvorBase:HuntingAction", "FlatMinTrackingSteps");
     let flat_max_steps = stats.component_value("MelvorBase:HuntingAction", "FlatMaxTrackingSteps");
-    let min_steps = ((animal.base_min_tracking_steps as f64) + flat_steps + flat_min_steps)
-        .floor()
-        .max(1.0) as i64;
-    let max_steps = ((animal.base_max_tracking_steps as f64) + flat_steps + flat_max_steps)
-        .floor()
-        .max(min_steps as f64) as i64;
+    let min_steps =
+        compute_hunting_tracking_steps(animal.base_min_tracking_steps as f64, flat_steps + flat_min_steps);
+    let max_steps =
+        compute_hunting_tracking_steps(animal.base_max_tracking_steps as f64, flat_steps + flat_max_steps)
+            .max(min_steps);
 
     let tracking_success_chance = combine_group_c(
         animal.base_track_success_chance,

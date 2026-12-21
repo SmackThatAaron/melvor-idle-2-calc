@@ -17,6 +17,10 @@ pub(super) fn enemy_kits<'a>(
     };
     let global_skips = &profile.slayer_preferences.global_skip_enemies;
     let master_cfg = master.and_then(|m| profile.slayer_preferences.masters.get(&m.id));
+    let skip_set: BTreeSet<String> = match master_cfg {
+        Some(cfg) => cfg.skipped_enemies.union(global_skips).cloned().collect(),
+        None => global_skips.clone(),
+    };
     let master_area_enemies: BTreeSet<&str> = master
         .into_iter()
         .flat_map(|m| &m.areas)
@@ -58,7 +62,7 @@ pub(super) fn enemy_kits<'a>(
     let is_demo = profile.is_demo;
     let has_non_skipped = master_area_enemies.iter().any(|id| {
         !blocked_effective.contains(*id)
-            && !global_skips.contains(*id)
+            && !skip_set.contains(*id)
             && !(is_demo
                 && catalog.enemies.get(*id).is_some_and(|e| {
                     e.requirements.iter().any(|r| {
@@ -73,7 +77,7 @@ pub(super) fn enemy_kits<'a>(
         .filter_map(|id| catalog.combat_areas.get(id))
         .flat_map(|area| &area.enemies)
         .filter(move |id| {
-            (keep_skipped || !global_skips.contains(*id))
+            (keep_skipped || !skip_set.contains(*id))
                 && !blocked_effective.contains(*id)
                 && !(is_demo
                     && catalog.enemies.get(*id).is_some_and(|e| {
@@ -261,5 +265,178 @@ mod tests {
                 (PRAYER_POINTS_CURRENCY.into(), 9)
             ])
         );
+    }
+
+    fn make_slayer_fixture(reroll_qty: i64) -> (GameCatalog, PlayerProfile) {
+        use mi2_data::requirements::{Requirement, RequirementKind};
+        use mi2_data::{
+            CombatArea, CombatStatsBlock, CurrencyQty, DropPool, Enemy, SlayerBlockSlot,
+            SlayerMaster,
+        };
+
+        let mut catalog = GameCatalog::default();
+        let make_enemy = |id: &str, demo_locked: bool| Enemy {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            levels: BTreeMap::new(),
+            stats: CombatStatsBlock::default(),
+            damage_type: None,
+            element: None,
+            stances: vec![],
+            drops: DropPool::default(),
+            attacks: vec![],
+            passives: vec![],
+            requirements: if demo_locked {
+                vec![Requirement {
+                    is_or: false,
+                    kind: RequirementKind::DemoLocked,
+                }]
+            } else {
+                vec![]
+            },
+            display_requirements: vec![],
+            ignore_completion: false,
+        };
+        for (id, demo_locked) in [("e_keep", false), ("e_skip", false), ("e_demo", true)] {
+            catalog.enemies.insert(id.into(), make_enemy(id, demo_locked));
+        }
+        catalog.combat_areas.insert(
+            "area".into(),
+            CombatArea {
+                id: "area".into(),
+                display_name: "Area".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["e_keep".into(), "e_skip".into(), "e_demo".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.slayer_masters.insert(
+            "master".into(),
+            SlayerMaster {
+                id: "master".into(),
+                display_name: "Master".into(),
+                icon: String::new(),
+                areas: vec!["area".into()],
+                unlock_requirements: vec![],
+                base_task_length: 10,
+                reroll_cost: CurrencyQty {
+                    currency_id: "MelvorBase:SlayerCoins".into(),
+                    quantity: reroll_qty,
+                },
+                block_slots: vec![
+                    SlayerBlockSlot {
+                        id: "slot0".into(),
+                        unlock_requirements: vec![],
+                    },
+                    SlayerBlockSlot {
+                        id: "slot1".into(),
+                        unlock_requirements: vec![Requirement {
+                            is_or: false,
+                            kind: RequirementKind::Level {
+                                skill_id: "MelvorBase:Slayer".into(),
+                                level: 99,
+                            },
+                        }],
+                    },
+                ],
+                block_cost: CurrencyQty {
+                    currency_id: "MelvorBase:SlayerCoins".into(),
+                    quantity: 100,
+                },
+                reward_currency: "MelvorBase:SlayerCoins".into(),
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        for id in ["e_keep", "e_skip", "e_demo"] {
+            let mut lo = SkillLoadout::default();
+            lo.equipment.insert("MelvorBase:Weapon".into(), id.into());
+            profile
+                .slayer_preferences
+                .enemy_loadouts
+                .insert(id.into(), lo);
+        }
+        (catalog, profile)
+    }
+
+    #[test]
+    fn enemy_kits_honor_master_skips_reroll_cost_demo_lock_and_block_slots() {
+        let weapon_ids = |c: &GameCatalog, p: &PlayerProfile| -> BTreeSet<String> {
+            enemy_kits(
+                c,
+                p,
+                &ChainTarget::Combat(CombatTarget::SlayerMaster("master".into())),
+                false,
+            )
+            .filter_map(|lo| lo.equipment.get("MelvorBase:Weapon").cloned())
+            .collect()
+        };
+
+        // Free-reroll master excludes per-master skipped_enemies (matching combat/slayer.rs).
+        let (catalog, mut profile) = make_slayer_fixture(0);
+        profile
+            .slayer_preferences
+            .masters
+            .entry("master".into())
+            .or_default()
+            .skipped_enemies
+            .insert("e_skip".into());
+        assert_eq!(
+            weapon_ids(&catalog, &profile),
+            BTreeSet::from(["e_keep".into(), "e_demo".into()])
+        );
+
+        // is_demo excludes DemoLocked enemies.
+        profile.is_demo = true;
+        assert_eq!(weapon_ids(&catalog, &profile), BTreeSet::from(["e_keep".into()]));
+
+        // Paid-reroll master keeps skipped enemies in the pool.
+        let (paid_catalog, mut paid_profile) = make_slayer_fixture(10);
+        paid_profile
+            .slayer_preferences
+            .masters
+            .entry("master".into())
+            .or_default()
+            .skipped_enemies
+            .insert("e_skip".into());
+        assert_eq!(
+            weapon_ids(&paid_catalog, &paid_profile),
+            BTreeSet::from(["e_keep".into(), "e_skip".into(), "e_demo".into()])
+        );
+
+        // If all non-blocked enemies are skipped, free-reroll master falls back to keeping them.
+        let (all_skip_cat, mut all_skip_prof) = make_slayer_fixture(0);
+        all_skip_prof.is_demo = true;
+        let cfg = all_skip_prof
+            .slayer_preferences
+            .masters
+            .entry("master".into())
+            .or_default();
+        cfg.skipped_enemies.insert("e_keep".into());
+        cfg.skipped_enemies.insert("e_skip".into());
+        assert_eq!(
+            weapon_ids(&all_skip_cat, &all_skip_prof),
+            BTreeSet::from(["e_keep".into(), "e_skip".into()])
+        );
+
+        // Only 1 block slot is unlocked (Slayer lv 1 < 99), so only the first valid block applies.
+        let (blk_cat, mut blk_prof) = make_slayer_fixture(10);
+        blk_prof.is_demo = true;
+        let cfg = blk_prof
+            .slayer_preferences
+            .masters
+            .entry("master".into())
+            .or_default();
+        cfg.blocked_enemies.insert("e_keep".into());
+        cfg.blocked_enemies.insert("e_skip".into());
+        assert_eq!(weapon_ids(&blk_cat, &blk_prof), BTreeSet::from(["e_skip".into()]));
     }
 }

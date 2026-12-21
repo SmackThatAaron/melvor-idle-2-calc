@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.12",
+    date: "2026-12-21",
+    title: "Mastery Rush prep breakdowns, Route Planner & stance fixes, and live DLL formula parity",
+    highlights: [
+      "Mastery Rush prep & reliability: prioritized Mastery Rush prewarm (mastery_model v8) with live progress streaming, recursive multi-tier prep breakdowns with active vs. prep time and bank inputs, non-Hunting Self-Sustain consumable pricing, fixed linked bank-to-craft double-counting, and automatic fallback retry when an auto-optimized combat supplier fails a pilot trial.",
+      "Route Planner & Supply Chains: consolidated bulk raw-material gathering across multi-step plans, preserved continuation affinity so multi-branch gathering finishes before switching to crafting, ordered multi-need procurement, and hardened DAG memo/pruning (currency context namespace, finite-demand depth downgrade, FastestTime branch-and-bound, and Hunting pre-screen).",
+      "Combat, Auto-Equip, Upgrade ROI & AFK Schedule: reconciled attack stances automatically on weapon-style swaps and 2H off-hand evictions across Auto-Equip and Upgrade ROI, prioritized Strength (Crush/Powerful) and Attack (Stab) stances in Mastery gear search, and honored per-master Slayer skipped enemies alongside global skips in AFK Schedule combat.",
+      "Live DLL formula parity & cache v37: verified 34 core combat, Slayer, skill, and Farming formula suites 1:1 against the live Melvor Idle 2 game DLL, expanded simulator test coverage across mi2-sim, and bumped simCache to v37.",
+    ],
+  },
+  {
     version: "0.1.11",
     date: "2026-12-20",
     title: "Deep simulator accuracy audit across combat, skills, optimizer, schedule, mastery & planner",

@@ -1873,3 +1873,166 @@ pub fn matches_when_attacked_trigger(
         WhenAttackedSubTrigger::WhenAttackEvaded => !was_hit,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn condition_context_evaluates_all_live_branches_and_scaling() {
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Strength", 42);
+        let slots = vec!["MelvorBase:Weapon".to_string(), "MelvorBase:Cape".to_string()];
+        let prayers = vec!["MelvorBase:BurstOfStrength".to_string()];
+        let ctx = CombatEffectConditionContext {
+            profile: Some(&profile),
+            player_style: "MelvorBase:Melee",
+            player_stance: "MelvorBase:Crush",
+            enemy_style: "MelvorBase:Magic",
+            enemy_stance: "MelvorBase:Offensive",
+            player_spell_id: Some("MelvorBase:FireBolt"),
+            combat_area_id: Some("MelvorBase:Forest"),
+            combat_area_category_id: Some("MelvorBase:Standard"),
+            fighting_slayer_task: true,
+            active_equipment_slots: &slots,
+            active_prayers: &prayers,
+            area_effect_magnitude: 1,
+        };
+
+        assert!(ctx.evaluate_condition(None));
+        assert!(ctx.evaluate_condition(Some(&json!({}))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingCombatStyle",
+            "Data": { "Component": { "Component": "Player" }, "Style": "MelvorBase:Melee" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingCombatStyle",
+            "Data": { "Component": { "Component": "Player" }, "Style": "MelvorBase:Ranged" }
+        }))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingCombatStyle",
+            "Data": { "Component": { "Component": "Enemy" }, "Style": "MelvorBase:Magic" }
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingStance",
+            "Data": { "Component": { "Component": "Player" }, "Stance": "MelvorBase:Crush" }
+        }))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingStance",
+            "Data": { "Component": { "Component": "Enemy" }, "Stance": "MelvorBase:Offensive" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CharacterUsingStance",
+            "Data": { "Component": { "Component": "Enemy" }, "Stance": "MelvorBase:Block" }
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CombatInArea",
+            "Data": { "Area": "MelvorBase:Forest" }
+        }))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CombatInArea",
+            "Data": { "Category": "MelvorBase:Standard" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CombatInArea",
+            "Data": { "Area": "MelvorBase:Desert" }
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:EquipmentSlotEquipped",
+            "Data": { "Slot": "MelvorBase:Cape" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:EquipmentSlotEquipped",
+            "Data": { "Slot": "MelvorBase:Ring" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:EquipmentSlotEquipped",
+            "Data": {}
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": {}
+        }))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": { "PlayerStyle": "MelvorBase:Melee" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": { "PlayerStyle": "MelvorBase:Magic" }
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:PrayerActive",
+            "Data": {}
+        }))));
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:PrayerActive",
+            "Data": { "Prayer": "MelvorBase:BurstOfStrength" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:PrayerActive",
+            "Data": { "Prayer": "MelvorBase:ClarityOfThought" }
+        }))));
+
+        assert!(ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:UsingSpell",
+            "Data": { "Spell": "MelvorBase:FireBolt" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:UsingSpell",
+            "Data": { "Spell": "MelvorBase:WaterBolt" }
+        }))));
+        assert!(!ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:UnknownCond",
+            "Data": {}
+        }))));
+
+        assert_eq!(ctx.evaluate_scaling(None), 1.0);
+        assert_eq!(ctx.evaluate_scaling(Some(&json!({}))), 1.0);
+        assert_eq!(
+            ctx.evaluate_scaling(Some(&json!({ "Type": "MelvorBase:Other" }))),
+            1.0
+        );
+        assert_eq!(
+            ctx.evaluate_scaling(Some(&json!({
+                "Type": "MelvorBase:Level",
+                "Data": { "Experience": { "Entity": "MelvorBase:Strength" } }
+            }))),
+            42.0
+        );
+
+        let no_ctx = CombatEffectConditionContext {
+            profile: None,
+            combat_area_id: None,
+            combat_area_category_id: None,
+            fighting_slayer_task: false,
+            active_prayers: &[],
+            ..ctx
+        };
+        assert!(!no_ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:CombatInArea",
+            "Data": { "Area": "MelvorBase:Forest" }
+        }))));
+        assert!(!no_ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:FightingSlayerTask",
+            "Data": {}
+        }))));
+        assert!(!no_ctx.evaluate_condition(Some(&json!({
+            "Type": "MelvorBase:PrayerActive",
+            "Data": {}
+        }))));
+        assert_eq!(
+            no_ctx.evaluate_scaling(Some(&json!({
+                "Type": "MelvorBase:Level",
+                "Data": { "Experience": { "Entity": "MelvorBase:Strength" } }
+            }))),
+            0.0
+        );
+    }
+}

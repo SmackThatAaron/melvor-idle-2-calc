@@ -149,11 +149,11 @@ fn cover_guild_level_gap(ctx: &Context<'_>, path: &mut Path, next: &supplies::Ba
     Ok(())
 }
 
-fn run_ops(ctx: &Context<'_>, prefix: &Path, ops: &[Op], seed: u64) -> Result<Path> {
+pub(super) fn run_ops(ctx: &Context<'_>, prefix: &Path, ops: &[Op], seed: u64) -> Result<Path> {
     let mut path = prefix.clone();
     for op in ops {
         let seed =
-            seed.wrapping_add((path.ops.len() - usize::from(path.bulk_prep.is_some())) as u64);
+            seed.wrapping_add(path.ops.len().saturating_sub(path.bulk_offset) as u64);
         if matches!(ctx.req.goal, Goal::Mastery { .. })
             && let Op::Skill(next) = op
         {
@@ -477,6 +477,7 @@ impl Context<'_> {
         funded.acquiring.remove(id);
         funded.phases.truncate(p.phases.len());
         funded.ops.truncate(p.ops.len());
+        funded.op_step_starts.truncate(p.op_step_starts.len());
         *p = funded;
         Ok(())
     }
@@ -1880,38 +1881,244 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
     Ok(calibrated)
 }
 
+fn is_safe_leaf_gathering_step(step: &TimedStep) -> bool {
+    step.passive_hours == 0.0
+        && step.inputs.is_empty()
+        && !matches!(
+            step.skill_id.as_str(),
+            "MelvorBase:Combat"
+                | "MelvorBase:Thieving"
+                | "MelvorBase:Agility"
+                | "MelvorBase:Hunting"
+        )
+}
+
+fn is_bulk_raw_segment_op(op: &Op) -> bool {
+    match op {
+        Op::Skill(_) | Op::Chain { .. } => true,
+        Op::Gate {
+            required: true,
+            actions,
+            ..
+        } => !actions.is_empty() && actions.iter().all(|a| matches!(a, Op::Skill(_))),
+        Op::Task(t) => !matches!(
+            t.execution(),
+            Some(ChainTarget::Combat(_) | ChainTarget::Passive(_))
+        ),
+        _ => false,
+    }
+}
+
 // Quote a single order at the first execution boundary. A locked source,
 // shortfall, or unexpectedly expensive batch leaves the staged route intact.
 fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
-    let Some(start) = path.ops.iter().position(|op| matches!(op, Op::Skill(_))) else {
+    if let Some(start) = path.ops.iter().position(|op| matches!(op, Op::Skill(_))) {
+        let mut mean = Stock::new();
+        let mut recommended = Stock::new();
+        let mut blocks = 0;
+        let mut eligible = true;
+        for op in &path.ops[start..] {
+            match op {
+                Op::Skill(b) => {
+                    if let Some(buf) = &b.buffer {
+                        blocks += 1;
+                        for (dst, src) in
+                            [(&mut mean, &buf.mean), (&mut recommended, &buf.recommended)]
+                        {
+                            for (id, n) in src {
+                                *dst.entry(id.clone()).or_default() += n;
+                            }
+                        }
+                    }
+                }
+                Op::Task(t)
+                    if !matches!(
+                        t.execution(),
+                        Some(ChainTarget::Combat(_) | ChainTarget::Passive(_))
+                    ) => {}
+                _ => {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if eligible
+            && blocks >= 2
+            && path.phases.iter().filter(|p| p.kind == "Prepare").count() >= 2
+        {
+            let mut ops = path.ops.clone();
+            ops.insert(start, Op::Bulk { mean, recommended });
+            return run_ops(ctx, &Path::new(ctx.req), &ops, SEED).map(Some);
+        }
+    }
+
+    // Generalized consolidation for Continuous / quick-mode / mixed spans
+    // (Skill, Chain, required Skill Gate, non-combat/non-passive Task).
+    let n_ops = path.ops.len();
+    if path.op_step_starts.len() != n_ops || n_ops == 0 {
         return Ok(None);
+    }
+    let op_range = |idx: usize| -> (usize, usize) {
+        let lo = path.op_step_starts[idx];
+        let hi = path
+            .op_step_starts
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(path.ledger.steps.len());
+        (lo, hi.max(lo))
     };
-    let mut mean = Stock::new();
-    let mut recommended = Stock::new();
-    let mut blocks = 0;
-    for op in &path.ops[start..] {
-        match op {
-            Op::Skill(b) => {
-                if let Some(buf) = &b.buffer {
-                    blocks += 1;
-                    for (dst, src) in [(&mut mean, &buf.mean), (&mut recommended, &buf.recommended)]
-                    {
-                        for (id, n) in src {
-                            *dst.entry(id.clone()).or_default() += n;
+    let is_prepare_step = |step_idx: usize| -> bool {
+        path.phases
+            .iter()
+            .any(|ph| ph.kind == "Prepare" && step_idx >= ph.start && step_idx < ph.end)
+    };
+    let mut insertions: Vec<(usize, Op)> = Vec::new();
+    let mut seg_start = 0;
+    while seg_start < n_ops {
+        if !is_bulk_raw_segment_op(&path.ops[seg_start]) {
+            seg_start += 1;
+            continue;
+        }
+        let mut seg_end = seg_start + 1;
+        while seg_end < n_ops && is_bulk_raw_segment_op(&path.ops[seg_end]) {
+            seg_end += 1;
+        }
+        let has_gate = path.ops[seg_start..seg_end]
+            .iter()
+            .any(|op| matches!(op, Op::Gate { .. }));
+        if seg_end - seg_start >= 2 || has_gate {
+            let (step_lo, _) = op_range(seg_start);
+            let (_, step_hi) = op_range(seg_end - 1);
+            let mut executed_outputs = BTreeSet::new();
+            for step_idx in step_lo..step_hi {
+                if !is_prepare_step(step_idx)
+                    && let Some(ps) = path.ledger.steps.get(step_idx)
+                {
+                    for (id, &qty) in &ps.step.outputs {
+                        if qty > 0 {
+                            executed_outputs.insert(id.clone());
                         }
                     }
                 }
             }
-            Op::Task(t) if !matches!(t.execution(), Some(ChainTarget::Combat(_) | ChainTarget::Passive(_))) => {}
-            _ => return Ok(None),
+            let mut items: Vec<String> = Vec::new();
+            let mut ops_with_prep: BTreeSet<usize> = BTreeSet::new();
+            let mut last_seen_step: BTreeMap<String, usize> = BTreeMap::new();
+            let mut has_split_activity = false;
+            for op_idx in seg_start..seg_end {
+                let (lo, hi) = op_range(op_idx);
+                for step_idx in lo..hi {
+                    let Some(ps) = path.ledger.steps.get(step_idx) else {
+                        continue;
+                    };
+                    let step = &ps.step;
+                    if let Some(&prev_idx) = last_seen_step.get(&step.activity_id)
+                        && prev_idx + 1 < step_idx
+                    {
+                        has_split_activity = true;
+                    }
+                    last_seen_step.insert(step.activity_id.clone(), step_idx);
+                    if !is_safe_leaf_gathering_step(step) {
+                        continue;
+                    }
+                    let in_prep = is_prepare_step(step_idx)
+                        || (matches!(path.ops[op_idx], Op::Gate { .. }) && step_idx + 1 < hi);
+                    if !in_prep {
+                        continue;
+                    }
+                    let mut added_for_step = false;
+                    for (id, &qty) in &step.outputs {
+                        if qty > 0 && !executed_outputs.contains(id) {
+                            if !items.contains(id) {
+                                items.push(id.clone());
+                            }
+                            added_for_step = true;
+                        }
+                    }
+                    if added_for_step {
+                        ops_with_prep.insert(op_idx);
+                    }
+                }
+            }
+            if !items.is_empty() && (has_split_activity || ops_with_prep.len() >= 2) {
+                insertions.push((
+                    seg_start,
+                    Op::BulkRaw {
+                        items,
+                        span_ops: path.ops[seg_start..seg_end].to_vec(),
+                    },
+                ));
+            }
         }
+        seg_start = seg_end;
     }
-    if blocks < 2 || path.phases.iter().filter(|p| p.kind == "Prepare").count() < 2 {
+    if insertions.is_empty() {
         return Ok(None);
     }
     let mut ops = path.ops.clone();
-    ops.insert(start, Op::Bulk { mean, recommended });
+    for (idx, bulk_op) in insertions.into_iter().rev() {
+        ops.insert(idx, bulk_op);
+    }
     run_ops(ctx, &Path::new(ctx.req), &ops, SEED).map(Some)
+}
+
+fn coalesce_adjacent_steps(steps: &mut Vec<PlanStep>, phases: &mut [Phase]) {
+    let mut i = 0;
+    while i + 1 < steps.len() {
+        let crosses_phase = phases
+            .iter()
+            .any(|ph| ph.start == i + 1 || ph.end == i + 1);
+        let can_merge = !crosses_phase && {
+            let a = &steps[i];
+            let b = &steps[i + 1];
+            a.step.activity_id == b.step.activity_id
+                && a.step.setup_key == b.step.setup_key
+                && a.step.skill_id == b.step.skill_id
+                && a.step.passive_hours == 0.0
+                && b.step.passive_hours == 0.0
+                && a.step.active_hours > 0.0
+                && b.step.active_hours > 0.0
+                && a.step.complete
+                && b.step.complete
+                && (b.start_hours - a.finish_hours).abs() <= 1e-6
+                && b.wait_hours <= 1e-6
+        };
+        if !can_merge {
+            i += 1;
+            continue;
+        }
+        let b = steps.remove(i + 1);
+        let a = &mut steps[i];
+        a.step.active_hours += b.step.active_hours;
+        a.step.actions = a.step.actions.saturating_add(b.step.actions);
+        a.step.sub_actions = a.step.sub_actions.saturating_add(b.step.sub_actions);
+        for (dst, src) in [
+            (&mut a.step.inputs, &b.step.inputs),
+            (&mut a.step.outputs, &b.step.outputs),
+            (&mut a.step.currencies_spent, &b.step.currencies_spent),
+            (&mut a.step.currencies_gained, &b.step.currencies_gained),
+            (&mut a.bank_withdrawals, &b.bank_withdrawals),
+        ] {
+            for (k, &v) in src {
+                let entry = dst.entry(k.clone()).or_default();
+                *entry = entry.saturating_add(v);
+            }
+        }
+        for (k, &v) in &b.step.xp_by_skill {
+            *a.step.xp_by_skill.entry(k.clone()).or_default() += v;
+        }
+        a.finish_hours = b.finish_hours;
+        a.next_interaction_hours = b.next_interaction_hours;
+        a.leftovers = b.leftovers;
+        for ph in phases.iter_mut() {
+            if ph.start > i + 1 {
+                ph.start -= 1;
+            }
+            if ph.end > i {
+                ph.end -= 1;
+            }
+        }
+    }
 }
 
 fn craft_estimates(catalog: &GameCatalog, successful: &[Path]) -> Vec<CraftEstimate> {
@@ -2066,6 +2273,7 @@ fn validate_with(
     p.warnings.extend(conditional);
     p.warnings.sort();
     p.warnings.dedup();
+    coalesce_adjacent_steps(&mut p.ledger.steps, &mut p.phases);
     Ok(Route {
         label: if p.bulk_prep.is_some() {
             format!("Bulk prep → {}", p.label())
@@ -2209,20 +2417,18 @@ pub(super) fn search(ctx: &Context<'_>) -> Result<PlannerReport> {
             }
         };
         let before = routes.len();
-        if ctx.req.deep {
-            let bulk = bulk_variant(ctx, &calibrated);
-            if let Ok(Some(batch)) = bulk {
-                total += 1;
-                s.evaluated += 1;
-                match validate(ctx, &batch) {
-                    Ok(r) => routes.push(r),
-                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                    Err(e) => s.reject(format!("Bulk preparation · {}", message(e))),
-                }
-            } else if let Err(err) = bulk {
-                ctx.check()?;
-                s.reject(format!("Staged preparation needed · {}", message(err)));
+        let bulk = bulk_variant(ctx, &calibrated);
+        if let Ok(Some(batch)) = bulk {
+            total += 1;
+            s.evaluated += 1;
+            match validate(ctx, &batch) {
+                Ok(r) => routes.push(r),
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(e) => s.reject(format!("Bulk preparation · {}", message(e))),
             }
+        } else if let Err(err) = bulk {
+            ctx.check()?;
+            s.reject(format!("Staged preparation needed · {}", message(err)));
         }
         total += 1;
         match validate(ctx, &calibrated) {

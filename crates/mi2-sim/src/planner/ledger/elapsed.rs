@@ -133,6 +133,7 @@ pub(crate) fn elapsed(
                 } else {
                     priority.get(index).copied().unwrap_or(usize::MAX)
                 },
+                !continue_active,
                 index,
             );
             if next.is_none_or(|old| key < old) {
@@ -144,7 +145,7 @@ pub(crate) fn elapsed(
         if progressed {
             continue;
         }
-        let (start, is_active, _, _, _, index) = next?;
+        let (start, is_active, _, _, _, _, index) = next?;
         let sample = &samples[index];
         let finish = if is_active {
             active_until = clock.work(start, sample.active_hours, &mut check_ins);

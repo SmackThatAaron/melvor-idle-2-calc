@@ -4051,6 +4051,18 @@ pub struct AutoEatOutcome {
     pub food_exhausted: bool,
 }
 
+/// Computes `ExperienceStats.ModifyBaseXP = max((base_xp + flat_xp) * (1.0 + pct_xp), 0.0)`.
+pub fn compute_base_xp_modified(base_xp: f64, flat_xp: f64, pct_xp: f64) -> f64 {
+    combine_group_a(base_xp, flat_xp, pct_xp).max(0.0)
+}
+
+/// Canonical Melvor Idle 2 Max Hitpoints formula:
+/// `max(1, floor(base_hp * (1 + percent_max_hp) + flat_max_hp))`.
+#[inline]
+pub fn compute_max_hitpoints(base_hp: i64, flat_max_hp: f64, percent_max_hp: f64) -> i64 {
+    (((base_hp as f64) * (1.0 + percent_max_hp) + flat_max_hp).floor() as i64).max(1)
+}
+
 /// Canonical Melvor Idle 2 Max Hitpoints formula:
 /// `max(1, floor((base_hp_level * 10) * (1 + percent_max_hp) + flat_max_hp))`.
 #[inline]
@@ -4059,8 +4071,7 @@ pub fn compute_max_hitpoints_from_values(
     flat_max_hp: f64,
     percent_max_hp: f64,
 ) -> i64 {
-    let base_hp = f64::from(base_hp_level) * 10.0;
-    ((base_hp * (1.0 + percent_max_hp) + flat_max_hp).floor() as i64).max(1)
+    compute_max_hitpoints(i64::from(base_hp_level) * 10, flat_max_hp, percent_max_hp)
 }
 
 /// Canonical player Max Hitpoints helper evaluated against the supplied combat `ModifierContext`.

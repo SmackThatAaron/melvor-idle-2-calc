@@ -407,6 +407,16 @@ struct CookingCache {
     xp_per_success: f64,
 }
 
+/// Computes `CookingActionStats.GetProficiency`.
+pub fn compute_cooking_proficiency(level: u32, flat: f64) -> f64 {
+    (f64::from(level) + flat).max(0.0)
+}
+
+/// Computes `CookingActionStats.GetSuccessChance`.
+pub fn compute_cooking_success_chance(proficiency: f64, difficulty: f64) -> f64 {
+    ((69.0 + proficiency) / (69.0 + difficulty)).clamp(0.0, 1.0)
+}
+
 fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) -> CookingCache {
     let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
     if let Some(cat) = &recipe.category {
@@ -422,12 +432,12 @@ fn build_cooking_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::CookingRecipe) ->
         .floor()
         .max(TICK_INTERVAL_MS);
 
-    let cooking_level = f64::from(rt.working_profile.skill_level("MelvorBase:Cooking").max(1));
+    let cooking_level = rt.working_profile.skill_level("MelvorBase:Cooking").max(1);
     let flat_prof = stats.component_value("MelvorBase:CookingAction", "FlatProficiency");
     let flat_diff = stats.component_value("MelvorBase:CookingAction", "FlatDifficulty");
-    let proficiency = (cooking_level + flat_prof).max(0.0);
+    let proficiency = compute_cooking_proficiency(cooking_level, flat_prof);
     let difficulty = (recipe.difficulty + flat_diff).max(0.0);
-    let success_chance = ((69.0 + proficiency) / (69.0 + difficulty)).clamp(0.0, 1.0);
+    let success_chance = compute_cooking_success_chance(proficiency, difficulty);
 
     let pct_cost = stats.component_value("MelvorBase:CookingAction", "PercentIngredientCost");
     let (item_costs, currency_costs) =
@@ -647,6 +657,17 @@ struct HerbloreCache {
     preservation_chance: f64,
     doubling_chance: f64,
     xp_per_bottle: f64,
+}
+
+/// Computes `HerbloreActionStats.GetInterval` (1 prepare + 1 heat + 1 stir + 10 bottles).
+/// Production Herblore simulates these exact `1 + 1 + 1 + HERBLORE_MAX_BOTTLED_COUNT` stages.
+pub fn compute_herblore_total_interval_ms(
+    prep_ms: f64,
+    heat_ms: f64,
+    stir_ms: f64,
+    bottle_ms: f64,
+) -> f64 {
+    prep_ms + heat_ms + stir_ms + bottle_ms * (HERBLORE_MAX_BOTTLED_COUNT as f64)
 }
 
 fn build_herblore_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::HerbloreRecipe) -> HerbloreCache {

@@ -189,6 +189,8 @@ struct Path {
     warnings: Vec<String>,
     buffers: Vec<Buffer>,
     bulk_prep: Option<BulkCost>,
+    bulk_offset: usize,
+    op_step_starts: Vec<usize>,
     upgrades: BTreeSet<String>,
     /// Keys of enclosing optional upgrades not yet committed to `upgrades`.
     reserved_upgrades: BTreeSet<String>,
@@ -212,6 +214,10 @@ enum Op {
     Bulk {
         mean: Stock,
         recommended: Stock,
+    },
+    BulkRaw {
+        items: Vec<String>,
+        span_ops: Vec<Op>,
     },
     Gate {
         skill: String,
@@ -272,6 +278,8 @@ impl Path {
             warnings: Vec::new(),
             buffers: Vec::new(),
             bulk_prep: None,
+            bulk_offset: 0,
+            op_step_starts: Vec::new(),
             upgrades: BTreeSet::new(),
             reserved_upgrades: BTreeSet::new(),
             optional_depth: 0,
@@ -706,6 +714,43 @@ impl Context<'_> {
                     prepared_hours,
                     extra_hours: (prepared_hours - mean_hours).max(0.),
                 });
+                p.bulk_offset += 1;
+            }
+            Op::BulkRaw { items, span_ops } => {
+                let base_seed =
+                    seed.wrapping_sub(p.ops.len().saturating_sub(p.bulk_offset) as u64);
+                let step_start = p.ledger.steps.len();
+                let probe = search::run_ops(self, p, span_ops, base_seed)?;
+                let mut target = Stock::new();
+                for s in &probe.ledger.steps[step_start..] {
+                    let step = &s.step;
+                    if step.passive_hours != 0.0
+                        || !step.inputs.is_empty()
+                        || matches!(
+                            step.skill_id.as_str(),
+                            "MelvorBase:Combat"
+                                | "MelvorBase:Thieving"
+                                | "MelvorBase:Agility"
+                                | "MelvorBase:Hunting"
+                        )
+                    {
+                        continue;
+                    }
+                    for id in items {
+                        if let Some(&qty) = step.outputs.get(id)
+                            && qty > 0
+                        {
+                            *target.entry(id.clone()).or_default() += qty;
+                        }
+                    }
+                }
+                for (id, qty) in &mut target {
+                    *qty = self.balance(&p.ledger.profile, id).saturating_add(*qty);
+                }
+                if !target.is_empty() {
+                    self.procure_in_order(p, items, &target, seed)?;
+                }
+                p.bulk_offset += 1;
             }
             Op::Gate {
                 skill,
@@ -734,6 +779,7 @@ impl Context<'_> {
                     Ok(())
                 })?;
                 p.ops.truncate(first);
+                p.op_step_starts.truncate(first);
                 if p.ledger.profile.skill_level(skill) < *level {
                     return Err(invalid("Prerequisite training fell short"));
                 }
@@ -862,6 +908,7 @@ impl Context<'_> {
             }
         }
         p.ops.push(op.clone());
+        p.op_step_starts.push(start);
         Ok(())
     }
 }

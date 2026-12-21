@@ -602,6 +602,31 @@ pub(super) struct Pilots {
     routes: HashMap<String, Route>,
 }
 
+fn failing_auto_source(
+    plan: &crate::chain::ResolvedDagPlan,
+    sample: &crate::chain::ChainTrialSample,
+) -> Option<String> {
+    use crate::chain::SourceSelectionReason;
+    use mi2_data::acquisition::SourceKind;
+    let is_auto = |node: &crate::chain::ResolvedDagNode| {
+        node.selection_reason == SourceSelectionReason::AutoOptimized
+            && !matches!(node.source_kind, SourceKind::UseBankStock)
+    };
+    plan.nodes
+        .iter()
+        .zip(&sample.node_samples)
+        .rev()
+        .find(|(node, res)| is_auto(node) && (res.died || res.lethal_oneshot_warning))
+        .or_else(|| {
+            plan.nodes
+                .iter()
+                .zip(&sample.node_samples)
+                .rev()
+                .find(|(node, res)| is_auto(node) && res.qty_produced + 1e-8 < res.qty_demanded)
+        })
+        .map(|(node, _)| node.source_id.clone())
+}
+
 fn route(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -807,12 +832,258 @@ impl<'a> Estimator<'a> {
         }
         reason
     }
+    fn evaluate_plan_bill(
+        &mut self,
+        req: &mut ChainRequest,
+        plan: &mut crate::chain::ResolvedDagPlan,
+        id: &str,
+        qty: u64,
+        reserved: &Stock,
+        reusable: bool,
+    ) -> Result<Bill, Option<String>> {
+        use mi2_data::acquisition::SourceKind;
+        // Scale the activity sample, never the number of shop packs or
+        // the finite stock underneath it. Even a one-output parent may
+        // consume a 100-unit child lot, possibly only after the bank runs out.
+        let unit = plan.est_unit_active_hours.max(plan.est_unit_passive_hours);
+        let probe = qty.min((0.25 / unit).clamp(1.0, 64.0) as u64).max(1);
+        let nested = plan.nodes.len() > 1;
+        let passive = plan.nodes.iter().any(|node| {
+            crate::chain::source_kind_to_passive_target(&node.source_kind, Some(&node.item_id))
+                .is_some()
+        });
+        // A finite boost may end between two actions, even in a leaf order.
+        // Leave its real balance intact so the activity can split there.
+        let root = &plan.nodes[plan.root_idx];
+        let real_units = nested
+            || passive
+            || (probe < qty
+                && ((!root.loadout.prayers.is_empty()
+                    && root.loadout.prayer_depletion_mode == DepletionMode::Deplete)
+                    || !crate::chain::collect_finite_deplete_consumables_for_profile(
+                        self.catalog,
+                        Some(self.profile),
+                        &root.loadout,
+                        &root.source_kind,
+                        false,
+                    )
+                    .is_empty()));
+        let pilot = if real_units { qty } else { probe };
+        plan.order_probe = (real_units && probe < qty).then_some(crate::chain::OrderProbe {
+            units: probe,
+            requested: qty,
+            check_survival: false,
+        });
+        plan.cancel_token = Some(self.token.clone());
+        let pack = match &plan.nodes[plan.root_idx].source_kind {
+            SourceKind::ShopPurchase { purchase_id } => {
+                self.catalog.shop_purchases.get(purchase_id)
+            }
+            _ => None,
+        };
+        let batch = match &plan.nodes[plan.root_idx].source_kind {
+            SourceKind::ShopPurchase { .. } => shop_purchase_yield(pack.ok_or(None)?, id).max(1),
+            SourceKind::Recipe { recipe_id, .. } => self
+                .catalog
+                .artisan_recipes
+                .get(recipe_id)
+                .and_then(|r| {
+                    let mut products = r.products.iter().filter(|p| p.item_id == id);
+                    let p = products.next()?;
+                    (products.next().is_none() && p.chance == 1. && p.quantity > 1)
+                        .then_some(p.quantity as u64)
+                })
+                .unwrap_or(1),
+            _ => 1,
+        };
+        let total = qty.div_ceil(batch) as u128;
+        let sampled = pilot.div_ceil(batch) as u128;
+        if let Some(pack) = pack
+            && total > remaining_shop_purchases(pack, self.profile, 0) as u128
+        {
+            return Err(None);
+        }
+        req.mode = CalcMode::TargetQuantity(pilot);
+        // Reserve and scale against the physical wallet key. Older saves can
+        // store the same gold under GP while recipes refer to GoldPieces.
+        let wallet = &self.profile.owned_pool.currencies;
+        let target_balance = currency_balance_key(wallet, id);
+        let scale_stock = |key: &str, n: u64| {
+            if !self.use_bank || key == target_balance {
+                0
+            } else {
+                let free = n.saturating_sub(reserved.get(key).copied().unwrap_or_default());
+                (free as u128 * sampled / total) as u64
+            }
+        };
+        let key = if reusable {
+            Some(Pilot {
+                item: id.to_owned(),
+                units: pilot,
+                // BTreeMap order and keys are fixed for this estimator.
+                balances: if self.use_bank {
+                    self.profile
+                        .owned_pool
+                        .bank_quantities
+                        .iter()
+                        .chain(&self.profile.owned_pool.consumable_quantities)
+                        .map(|(key, n)| scale_stock(key, *n))
+                        .chain(
+                            self.profile
+                                .owned_pool
+                                .currencies
+                                .iter()
+                                .map(|(key, n)| scale_stock(key, (*n).max(0) as u64)),
+                        )
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            })
+        } else {
+            None
+        };
+        let mut bill = if let Some(k) = &key
+            && let Some(cached) = self.pilots.samples.get(k)
+        {
+            cached.clone().ok_or(None)?
+        } else {
+            let mut run = || -> Result<Bill, Option<String>> {
+                let pool = &mut plan.active_working_profile.owned_pool;
+                pool.clone_from(&self.profile.owned_pool);
+                for stocks in [&mut pool.bank_quantities, &mut pool.consumable_quantities] {
+                    for (key, n) in stocks.iter_mut() {
+                        *n = scale_stock(key, *n);
+                    }
+                }
+                for (key, n) in &mut pool.currencies {
+                    *n = scale_stock(key, (*n).max(0) as u64) as i64;
+                }
+                let sample =
+                    simulate_chain_trial(self.catalog, req, plan, self.cache, req.seed, false);
+                if self.token.is_cancelled() {
+                    return Err(None);
+                }
+                if sample.incomplete
+                    || sample.died
+                    || sample.lethal_oneshot_warning
+                    || sample.output_quantity + 1e-8 < pilot as f64
+                {
+                    return Err(failing_auto_source(plan, &sample));
+                }
+                let mut bill = Bill {
+                    hours: if passive {
+                        crate::planner::ledger::passive_supply_hours(
+                            self.catalog,
+                            plan,
+                            &sample,
+                            self.token,
+                        )
+                        .ok_or(None)?
+                    } else {
+                        sample.denominator_hours
+                    },
+                    ..Default::default()
+                };
+                for (node, result) in plan.nodes.iter().zip(&sample.node_samples) {
+                    if let SourceKind::ShopPurchase { purchase_id } = &node.source_kind
+                        && result.actions_completed > 0.
+                    {
+                        *bill.purchases.entry(purchase_id.clone()).or_default() +=
+                            result.actions_completed as u64;
+                    }
+                    if result.replay_passive_slots.is_empty() {
+                        if matches!(node.source_kind, SourceKind::SlayerMaster { .. })
+                            || !result.replay_finite_debits.is_empty()
+                        {
+                            for (id, &qty) in &result.replay_finite_debits {
+                                if qty == 0 || node.self_sustain_items.contains(id) {
+                                    continue;
+                                }
+                                let stock = bill.stock.entry(id.clone()).or_default();
+                                *stock = stock.saturating_add(qty);
+                            }
+                        } else {
+                            bill.charge_active_consumables(
+                                self.catalog,
+                                self.profile,
+                                &node.loadout,
+                                &node.self_sustain_items,
+                                &result.consumables_consumed,
+                            );
+                        }
+                    }
+                    for (item, amount) in &result.replay_passive_consumables {
+                        if !node.child_for_consumable.contains_key(item) {
+                            let spent = bill.stock.entry(item.clone()).or_default();
+                            *spent = spent.saturating_add(*amount);
+                        }
+                    }
+                    if result.qty_from_bank > 0.0 {
+                        let balance = currency_balance_key(wallet, &node.item_id);
+                        *bill.stock.entry(balance.to_owned()).or_default() +=
+                            (result.qty_from_bank as u64)
+                                .saturating_sub(result.qty_returned_to_bank);
+                    }
+                }
+                if nested {
+                    guaranteed_change(self.catalog, plan, &sample, &mut bill.returned);
+                }
+                bill.prep_steps = collect_prep_steps(self.catalog, plan, &sample, 1.0);
+                Ok(bill)
+            };
+            match run() {
+                Ok(b) => {
+                    if let Some(k) = key {
+                        self.pilots.samples.insert(k, Some(b.clone()));
+                    }
+                    b
+                }
+                Err(None) => {
+                    if !self.token.is_cancelled()
+                        && let Some(k) = key
+                    {
+                        self.pilots.samples.insert(k, None);
+                    }
+                    return Err(None);
+                }
+                Err(Some(bad)) => return Err(Some(bad)),
+            }
+        };
+        let scale_factor = total as f64 / sampled as f64;
+        bill.hours *= scale_factor;
+        for step in &mut bill.prep_steps {
+            step.qty_needed = (step.qty_needed as f64 * scale_factor).round().max(0.0) as u64;
+            step.qty_from_bank = (step.qty_from_bank as f64 * scale_factor).round().max(0.0) as u64;
+            step.qty_to_produce =
+                (step.qty_to_produce as f64 * scale_factor).round().max(0.0) as u64;
+            step.hours *= scale_factor;
+            step.gp_cost *= scale_factor;
+        }
+        for n in bill.stock.values_mut().chain(bill.purchases.values_mut()) {
+            *n = u64::try_from((*n as u128 * total).div_ceil(sampled)).map_err(|_| None)?;
+        }
+        // A leaf order can share a smaller, scaled sample.
+        if !nested && let Some(pack) = pack {
+            for line in &pack.provides.items {
+                let delivered = (line.quantity.max(0) as u64).saturating_mul(total as u64);
+                let balance = bill.returned.entry(line.item_id.clone()).or_default();
+                *balance = balance.saturating_add(delivered);
+            }
+            if let Some(change) = bill.returned.get_mut(id) {
+                *change = change.saturating_sub(qty);
+            }
+            bill.returned.retain(|_, n| *n > 0);
+        }
+        Ok(bill)
+    }
+
     fn supply(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
         if self.token.is_cancelled() {
             return None;
         }
         // Fully banked tasks and input-free skills need no chain profile clone.
-        let req = self.req.get_or_insert_with(|| {
+        let mut req = self.req.take().unwrap_or_else(|| {
             let mut req = ChainRequest::new(self.profile.clone(), ChainTarget::default());
             // A frozen procurement run never reads the guild task table.
             // Ranks, rewards and all other requirements remain in the profile.
@@ -826,6 +1097,18 @@ impl<'a> Estimator<'a> {
             req.time_weather = Some(self.profile.time_weather.clone());
             req
         });
+        let out = self.supply_with_req(&mut req, id, qty, reserved);
+        self.req = Some(req);
+        out
+    }
+
+    fn supply_with_req(
+        &mut self,
+        req: &mut ChainRequest,
+        id: &str,
+        qty: u64,
+        reserved: &Stock,
+    ) -> Option<Bill> {
         let currency = self.catalog.currencies.contains_key(id);
         req.target = if currency {
             ChainTarget::Currency {
@@ -842,14 +1125,25 @@ impl<'a> Estimator<'a> {
         // prices never depend on order size. The optimizer records every
         // quantity-dependent comparison, including those of losing sources.
         // Reserved balances change the profile, so always resolve them anew.
-        let mut order_plan = None;
         let mut reusable = false;
-        let plan = if reserved.is_empty() {
-            use std::collections::hash_map::Entry;
-            let cached = match self.pilots.routes.entry(id.to_owned()) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    let first = route(self.catalog, req, self.probes, Some(&mut self.pilots.pricing))?;
+        let mut plan = if reserved.is_empty() {
+            match self.pilots.routes.remove(id) {
+                Some(Route::Stable(plan)) => {
+                    reusable = true;
+                    plan
+                }
+                Some(Route::Competing) => {
+                    self.pilots.routes.insert(id.to_owned(), Route::Competing);
+                    Box::new(route(
+                        self.catalog,
+                        req,
+                        self.probes,
+                        Some(&mut self.pilots.pricing),
+                    )?)
+                }
+                None => {
+                    let first =
+                        route(self.catalog, req, self.probes, Some(&mut self.pilots.pricing))?;
                     // A single root recipe can still have a quantity-sensitive
                     // subtree (e.g. a banked child whose Hunting setup or
                     // competing source is only priced once stock runs out).
@@ -874,231 +1168,69 @@ impl<'a> Estimator<'a> {
                                         == 1
                             }));
                     if stable {
-                        e.insert(Route::Stable(Box::new(first)))
+                        reusable = true;
                     } else {
-                        order_plan = Some(first);
-                        e.insert(Route::Competing)
+                        self.pilots.routes.insert(id.to_owned(), Route::Competing);
                     }
-                }
-            };
-            match cached {
-                Route::Stable(plan) => {
-                    reusable = true;
-                    plan.as_mut()
-                }
-                Route::Competing => {
-                    if order_plan.is_none() {
-                        order_plan = route(self.catalog, req, self.probes, Some(&mut self.pilots.pricing));
-                    }
-                    order_plan.as_mut()?
+                    Box::new(first)
                 }
             }
         } else {
             let mut adjusted = req.clone();
-            Bill { stock: reserved.clone(), ..Default::default() }
-                .commit(self.catalog, &mut adjusted.profile, &Bill::default());
-            order_plan = route(self.catalog, &adjusted, self.probes, None);
-            order_plan.as_mut()?
-        };
-        // Scale the activity sample, never the number of shop packs or
-        // the finite stock underneath it. Even a one-output parent may
-        // consume a 100-unit child lot, possibly only after the bank runs out.
-        let unit = plan.est_unit_active_hours.max(plan.est_unit_passive_hours);
-        let probe = qty.min((0.25 / unit).clamp(1.0, 64.0) as u64).max(1);
-        let nested = plan.nodes.len() > 1;
-        let passive = plan.nodes.iter().any(|node| crate::chain::source_kind_to_passive_target(
-            &node.source_kind, Some(&node.item_id),
-        ).is_some());
-        // A finite boost may end between two actions, even in a leaf order.
-        // Leave its real balance intact so the activity can split there.
-        let root = &plan.nodes[plan.root_idx];
-        let real_units = nested || passive || (probe < qty && (
-            (!root.loadout.prayers.is_empty()
-                && root.loadout.prayer_depletion_mode == DepletionMode::Deplete)
-            || !crate::chain::collect_finite_deplete_consumables_for_profile(
-                self.catalog,
-                Some(self.profile),
-                &root.loadout,
-                &root.source_kind,
-                false,
-            )
-            .is_empty()
-        ));
-        let pilot = if real_units { qty } else { probe };
-        plan.order_probe = (real_units && probe < qty).then_some(crate::chain::OrderProbe {
-            units: probe,
-            requested: qty,
-            check_survival: false,
-        });
-        plan.cancel_token = Some(self.token.clone());
-        let pack = match &plan.nodes[plan.root_idx].source_kind {
-            SourceKind::ShopPurchase { purchase_id } => {
-                self.catalog.shop_purchases.get(purchase_id)
+            Bill {
+                stock: reserved.clone(),
+                ..Default::default()
             }
-            _ => None,
+            .commit(self.catalog, &mut adjusted.profile, &Bill::default());
+            Box::new(route(self.catalog, &adjusted, self.probes, None)?)
         };
-        let batch = match &plan.nodes[plan.root_idx].source_kind {
-            SourceKind::ShopPurchase { .. } => shop_purchase_yield(pack?, id).max(1),
-            SourceKind::Recipe { recipe_id, .. } => self
-                .catalog
-                .artisan_recipes
-                .get(recipe_id)
-                .and_then(|r| {
-                    let mut products = r.products.iter().filter(|p| p.item_id == id);
-                    let p = products.next()?;
-                    (products.next().is_none() && p.chance == 1. && p.quantity > 1)
-                        .then_some(p.quantity as u64)
-                })
-                .unwrap_or(1),
-            _ => 1,
-        };
-        let total = qty.div_ceil(batch) as u128;
-        let sampled = pilot.div_ceil(batch) as u128;
-        if let Some(pack) = pack
-            && total > remaining_shop_purchases(pack, self.profile, 0) as u128
-        {
-            return None;
-        }
-        req.mode = CalcMode::TargetQuantity(pilot);
-        // Reserve and scale against the physical wallet key. Older saves can
-        // store the same gold under GP while recipes refer to GoldPieces.
-        let wallet = &self.profile.owned_pool.currencies;
-        let target_balance = currency_balance_key(wallet, id);
-        let scale_stock = |key: &str, n: u64| {
-            if !self.use_bank || key == target_balance {
-                0
-            } else {
-                let free = n.saturating_sub(reserved.get(key).copied().unwrap_or_default());
-                (free as u128 * sampled / total) as u64
-            }
-        };
-        let key = || Pilot {
-            item: id.to_owned(),
-            units: pilot,
-            // BTreeMap order and keys are fixed for this estimator.
-            balances: if self.use_bank {
-                self.profile
-                    .owned_pool
-                    .bank_quantities
-                    .iter()
-                    .chain(&self.profile.owned_pool.consumable_quantities)
-                    .map(|(key, n)| scale_stock(key, *n))
-                    .chain(
-                        self.profile
-                            .owned_pool
-                            .currencies
-                            .iter()
-                            .map(|(key, n)| scale_stock(key, (*n).max(0) as u64)),
-                    )
-                    .collect()
-            } else {
-                Vec::new()
-            },
-        };
-        let mut run = || {
-            let pool = &mut plan.active_working_profile.owned_pool;
-            pool.clone_from(&self.profile.owned_pool);
-            for stocks in [&mut pool.bank_quantities, &mut pool.consumable_quantities] {
-                for (key, n) in stocks.iter_mut() {
-                    *n = scale_stock(key, *n);
+        let first = self.evaluate_plan_bill(req, &mut plan, id, qty, reserved, reusable);
+        let mut bad_source = match first {
+            Ok(bill) => {
+                if reusable {
+                    self.pilots.routes.insert(id.to_owned(), Route::Stable(plan));
                 }
+                return Some(bill);
             }
-            for (key, n) in &mut pool.currencies {
-                *n = scale_stock(key, (*n).max(0) as u64) as i64;
-            }
-            let sample = simulate_chain_trial(self.catalog, req, plan, self.cache, req.seed, false);
-            if sample.incomplete || sample.died || sample.lethal_oneshot_warning
-                || sample.output_quantity + 1e-8 < pilot as f64 {
+            Err(None) => {
+                if reusable {
+                    self.pilots.routes.insert(id.to_owned(), Route::Stable(plan));
+                }
                 return None;
             }
-            let mut bill = Bill {
-                hours: if passive {
-                    crate::planner::ledger::passive_supply_hours(self.catalog, plan, &sample, self.token)?
-                } else {
-                    sample.denominator_hours
-                },
-                ..Default::default()
+            Err(Some(bad)) => bad,
+        };
+        if reserved.is_empty() {
+            self.pilots.routes.insert(id.to_owned(), Route::Competing);
+        }
+        let mut retry_probes = self
+            .probes
+            .cloned()
+            .unwrap_or_else(|| ProbeBook::for_job(self.token));
+        for _ in 0..4 {
+            if self.token.is_cancelled() || !retry_probes.avoided_sources.insert(bad_source) {
+                break;
+            }
+            let mut retry_req = req.clone();
+            retry_req.mode = CalcMode::TargetQuantity(qty);
+            if !reserved.is_empty() {
+                Bill {
+                    stock: reserved.clone(),
+                    ..Default::default()
+                }
+                .commit(self.catalog, &mut retry_req.profile, &Bill::default());
+            }
+            let Some(mut alt_plan) = route(self.catalog, &retry_req, Some(&retry_probes), None)
+            else {
+                break;
             };
-            for (node, result) in plan.nodes.iter().zip(&sample.node_samples) {
-                if let SourceKind::ShopPurchase { purchase_id } = &node.source_kind
-                    && result.actions_completed > 0.
-                {
-                    *bill.purchases.entry(purchase_id.clone()).or_default() +=
-                        result.actions_completed as u64;
-                }
-                if result.replay_passive_slots.is_empty() {
-                    if matches!(node.source_kind, SourceKind::SlayerMaster { .. })
-                        || !result.replay_finite_debits.is_empty()
-                    {
-                        for (id, &qty) in &result.replay_finite_debits {
-                            if qty == 0 || node.self_sustain_items.contains(id) {
-                                continue;
-                            }
-                            let stock = bill.stock.entry(id.clone()).or_default();
-                            *stock = stock.saturating_add(qty);
-                        }
-                    } else {
-                        bill.charge_active_consumables(
-                            self.catalog,
-                            self.profile,
-                            &node.loadout,
-                            &node.self_sustain_items,
-                            &result.consumables_consumed,
-                        );
-                    }
-                }
-                for (item, amount) in &result.replay_passive_consumables {
-                    if !node.child_for_consumable.contains_key(item) {
-                        let spent = bill.stock.entry(item.clone()).or_default();
-                        *spent = spent.saturating_add(*amount);
-                    }
-                }
-                if result.qty_from_bank > 0.0 {
-                    let balance = currency_balance_key(wallet, &node.item_id);
-                    *bill.stock.entry(balance.to_owned()).or_default() +=
-                        (result.qty_from_bank as u64).saturating_sub(result.qty_returned_to_bank);
-                }
+            match self.evaluate_plan_bill(&mut retry_req, &mut alt_plan, id, qty, reserved, false) {
+                Ok(bill) => return Some(bill),
+                Err(Some(next_bad)) => bad_source = next_bad,
+                Err(None) => break,
             }
-            if nested {
-                guaranteed_change(self.catalog, plan, &sample, &mut bill.returned);
-            }
-            bill.prep_steps = collect_prep_steps(self.catalog, plan, &sample, 1.0);
-            Some(bill)
-        };
-        let mut bill = if reusable {
-            self.pilots
-                .samples
-                .entry(key())
-                .or_insert_with(run)
-                .clone()?
-        } else {
-            run()?
-        };
-        let scale_factor = total as f64 / sampled as f64;
-        bill.hours *= scale_factor;
-        for step in &mut bill.prep_steps {
-            step.qty_needed = (step.qty_needed as f64 * scale_factor).round().max(0.0) as u64;
-            step.qty_from_bank = (step.qty_from_bank as f64 * scale_factor).round().max(0.0) as u64;
-            step.qty_to_produce = (step.qty_to_produce as f64 * scale_factor).round().max(0.0) as u64;
-            step.hours *= scale_factor;
-            step.gp_cost *= scale_factor;
         }
-        for n in bill.stock.values_mut().chain(bill.purchases.values_mut()) {
-            *n = u64::try_from((*n as u128 * total).div_ceil(sampled)).ok()?;
-        }
-        // A leaf order can share a smaller, scaled sample.
-        if !nested && let Some(pack) = pack {
-            for line in &pack.provides.items {
-                let delivered = (line.quantity.max(0) as u64).saturating_mul(total as u64);
-                let balance = bill.returned.entry(line.item_id.clone()).or_default();
-                *balance = balance.saturating_add(delivered);
-            }
-            if let Some(change) = bill.returned.get_mut(id) {
-                *change = change.saturating_sub(qty);
-            }
-            bill.returned.retain(|_, n| *n > 0);
-        }
-        Some(bill)
+        None
     }
     pub fn quote(&mut self, inputs: &Inputs, hours: f64) -> Option<Bill> {
         let mut bill = Bill::default();
@@ -2072,5 +2204,90 @@ pub(super) mod batch_tests {
             assert!((bill.hours * 3600. - 2. * qty as f64).abs() < 1e-6);
         }
         assert!(matches!(prices.pilots.routes["product"], Route::Stable(_)));
+    }
+
+    #[test]
+    fn supply_reuses_req_and_stable_plan_caches_none_and_preserves_smaller_orders() {
+        let token = SimJobToken::new();
+
+        // 1. Both req and Route::Stable Box<ResolvedDagPlan> are reused in place (no clone).
+        let cat_ok = fixture(false);
+        let empty = PlayerProfile::default();
+        let mut est = Estimator::new(&cat_ok, &empty, true, None, &token);
+        assert!(est.req.is_none());
+        let ok = est.supply("part", 5, &Stock::new()).expect("ok bill");
+        assert!((ok.hours * 3600. - 5.0).abs() < 1e-6);
+        assert!(est.req.is_some());
+        let req_ptr = est.req.as_ref().unwrap() as *const ChainRequest;
+        let plan_ptr = match &est.pilots.routes["part"] {
+            Route::Stable(p) => (&**p) as *const crate::chain::ResolvedDagPlan,
+            Route::Competing => panic!("expected Route::Stable"),
+        };
+        let ok2 = est.supply("part", 100, &Stock::new()).expect("second ok bill");
+        assert!((ok2.hours * 3600. - 5.0).abs() < 1e-6);
+        let plan_ptr_after = match &est.pilots.routes["part"] {
+            Route::Stable(p) => (&**p) as *const crate::chain::ResolvedDagPlan,
+            Route::Competing => panic!("expected Route::Stable"),
+        };
+        assert_eq!(plan_ptr_after, plan_ptr, "Route::Stable plan must be reused without cloning");
+        let miss = est.supply("nonexistent_item", 1, &Stock::new());
+        assert!(miss.is_none());
+        assert!(est.req.is_some());
+        assert_eq!(est.req.as_ref().unwrap() as *const ChainRequest, req_ptr);
+
+        // 2. Deterministic Err(None) failure (pinned stable shop route with 0 coins) caches
+        //    Some(None) in pilots.samples, keeps Route::Stable, and returns None from cache.
+        let cat_broke = pack_fixture(5);
+        let mut rich = PlayerProfile::default();
+        rich.owned_pool.set_currency("coins", 100);
+        let mut seed_req = ChainRequest::new(
+            rich,
+            ChainTarget::Item {
+                item_id: "part".into(),
+            },
+        );
+        seed_req.mode = CalcMode::TargetQuantity(20);
+        seed_req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+        seed_req.fund_gp = true;
+        let mut stable_plan =
+            route(&cat_broke, &seed_req, None, None).expect("funded pack route");
+        for node in &mut stable_plan.nodes {
+            node.selection_reason = crate::chain::SourceSelectionReason::ExplicitOverride;
+        }
+        let mut est_broke = Estimator::new(&cat_broke, &empty, true, None, &token);
+        est_broke
+            .pilots
+            .routes
+            .insert("part".into(), Route::Stable(Box::new(stable_plan)));
+        assert!(est_broke.supply("part", 20, &Stock::new()).is_none());
+        assert!(est_broke.req.is_some());
+        assert!(
+            matches!(est_broke.pilots.routes["part"], Route::Stable(_)),
+            "Err(None) must not downgrade Route::Stable"
+        );
+        assert!(
+            est_broke.pilots.samples.values().any(|v| v.is_none()),
+            "deterministic Err(None) must be cached as Some(None)"
+        );
+        let samples_after_first = est_broke.pilots.samples.len();
+        assert!(est_broke.supply("part", 20, &Stock::new()).is_none());
+        assert_eq!(est_broke.pilots.samples.len(), samples_after_first);
+
+        // 3. Even after a route is downgraded to Route::Competing (e.g. from a failing larger
+        //    order), subsequent orders re-resolve cleanly from scratch with zero sticky ban,
+        //    matching a fresh Estimator deterministically across worker orderings.
+        let mut est_comp = Estimator::new(&cat_ok, &empty, true, None, &token);
+        est_comp
+            .pilots
+            .routes
+            .insert("part".into(), Route::Competing);
+        let recovered = est_comp.supply("part", 5, &Stock::new()).expect("freshly re-resolved bill");
+        let fresh = Estimator::new(&cat_ok, &empty, true, None, &token)
+            .supply("part", 5, &Stock::new())
+            .expect("fresh bill");
+        assert!((recovered.hours - fresh.hours).abs() < 1e-9);
+        assert!((recovered.hours * 3600. - 5.0).abs() < 1e-6);
+        assert_eq!(recovered.stock, fresh.stock);
+        assert!(est_comp.req.is_some());
     }
 }

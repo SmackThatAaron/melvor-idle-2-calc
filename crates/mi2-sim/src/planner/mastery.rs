@@ -4,10 +4,8 @@ pub(super) mod fight;
 mod passive;
 use super::*;
 use crate::mastery::{MasteryRushRequest, MasteryRushTaskRow, plan_mastery_with_handoff_cost};
-use crate::skills::{SkillSimConfig, StopCondition, simulate_skill_trial};
+use crate::skills::StopCondition;
 use mi2_data::requirements::{RequirementKind, evaluate_requirements};
-use rand_core::SeedableRng;
-use rand_xoshiro::Xoshiro256PlusPlus;
 
 #[derive(Clone)]
 pub(super) struct Task {
@@ -368,43 +366,8 @@ impl Context<'_> {
             .unwrap_or_else(|| profile.loadout_for_skill(&t.skill));
         let guard = (row.estimated_hours * 12.).clamp(8., 10_000.);
         let actions = match cond["Type"].as_str() {
-            Some("MelvorBase:AgilityTechniqueLevel") => {
-                use crate::skills::agility_technique_xp_for_level;
-                let id = data["Technique"]
-                    .as_str()
-                    .ok_or_else(|| invalid("Missing guild technique"))?;
-                // Technique XP per completed lap is fixed for this path.
-                let cfg = SkillSimConfig {
-                    cancel_token: Some(self.token.clone()),
-                    stop_condition: StopCondition::Actions(1),
-                    max_duration_hours: guard,
-                    skill_level_cap: mi2_data::requirements::MAX_LIVE_SKILL_LEVEL,
-                    enforce_ingredient_stock: false,
-                    time_weather: Some(profile.time_weather.clone()),
-                    ..Default::default()
-                };
-                let lap = simulate_skill_trial(
-                    self.catalog(),
-                    profile,
-                    &setup,
-                    target,
-                    &cfg,
-                    &mut Xoshiro256PlusPlus::seed_from_u64(seed),
-                );
-                self.check()?;
-                let gain = lap
-                    .agility_technique_xp_gained
-                    .get(id)
-                    .copied()
-                    .filter(|xp| *xp > 0.)
-                    .ok_or_else(|| invalid(format!("{} gives no technique XP", row.title)))?;
-                let current = profile
-                    .agility_techniques
-                    .get(id)
-                    .map_or(0., |p| p.xp.max(agility_technique_xp_for_level(p.level)));
-                ((agility_technique_xp_for_level(row.target_progress as u32) - current) / gain)
-                    .ceil() as u64
-            }
+            // `MelvorBase:AgilityTechniqueLevel` is handled via `supply_bill.training`
+            // (intercepted unconditionally in `mastery::training::quote`).
             Some("MelvorBase:AgilityCourseStatistic") => (row.target_progress
                 - profile.agility_course_statistic(stat, target.target_id()))
             .ceil() as u64,

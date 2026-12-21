@@ -1686,3 +1686,538 @@ fn zero_upgrade_budget_equips_multiple_owned_gear_slots() {
         fast.label
     );
 }
+
+#[test]
+fn shared_ore_across_consecutive_level_methods_mines_once_in_quick_and_deep() {
+    let mut catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    add_skill(&mut catalog, SMITHING);
+    add_skill(&mut catalog, MINING);
+    add_gp(&mut catalog);
+    profile.set_skill_progress(SMITHING, 1, 0.0);
+    profile.set_skill_progress(MINING, 1, 0.0);
+    for id in ["test:IronOre", "test:Coal", "test:IronBar", "test:SteelBar"] {
+        catalog.items.insert(id.into(), make_item(id, 1));
+    }
+    catalog.mining_recipes.insert(
+        "test:MineIron".into(),
+        make_mining("test:MineIron", 1.0, 1_000.0, "test:IronOre"),
+    );
+    catalog.mining_recipes.insert(
+        "test:MineCoal".into(),
+        make_mining("test:MineCoal", 1.0, 1_000.0, "test:Coal"),
+    );
+    catalog.artisan_recipes.insert(
+        "test:IronBar".into(),
+        make_artisan(
+            "test:IronBar",
+            SMITHING,
+            45.0,
+            10_000.0,
+            vec![("test:IronOre", 1)],
+            vec![("test:IronBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:SteelBar".into(),
+        make_artisan(
+            "test:SteelBar",
+            SMITHING,
+            100.0,
+            1_000.0,
+            vec![("test:IronOre", 1), ("test:Coal", 1)],
+            vec![("test:SteelBar", 1)],
+            vec![level_req(SMITHING, 2, false)],
+        ),
+    );
+
+    let deep_req = PlannerRequest {
+        profile: profile.clone(),
+        goal: Goal::Level {
+            skill_id: SMITHING.into(),
+            level: 3,
+            pin: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let fast = solve(catalog.clone(), &deep_req)
+        .fastest
+        .expect("deep fastest route");
+    let mine_iron_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineIron"))
+        .collect();
+    assert_eq!(
+        mine_iron_steps.len(),
+        1,
+        "deep=true: MineIron should run once upfront, steps={:?}",
+        fast.steps
+            .iter()
+            .map(|s| (&s.step.activity_id, s.step.outputs.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(mine_iron_steps[0].step.outputs["test:IronOre"], 3);
+    assert_eq!(
+        fast.manual_switches, 3,
+        "deep=true: expected MineIron -> MineCoal -> IronBar -> SteelBar (3 switches), got {} ({:?})",
+        fast.manual_switches,
+        fast.steps
+            .iter()
+            .map(|s| (
+                &s.step.activity_id,
+                s.start_hours * 3600.0,
+                s.finish_hours * 3600.0
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!((fast.hours - 25.0 / 3600.0).abs() < EPS);
+
+    let quick_req = PlannerRequest {
+        profile,
+        goal: Goal::Level {
+            skill_id: SMITHING.into(),
+            level: 3,
+            pin: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: false,
+    };
+    let quick_fast = solve(catalog, &quick_req).fastest.expect("quick route");
+    assert_eq!(
+        quick_fast
+            .steps
+            .iter()
+            .filter(|s| s.step.activity_id.ends_with("MineIron"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn intermediate_bar_to_dagger_mines_copper_and_tin_once_without_presmelting() {
+    let mut catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    add_skill(&mut catalog, SMITHING);
+    add_skill(&mut catalog, MINING);
+    add_gp(&mut catalog);
+    profile.set_skill_progress(SMITHING, 1, 0.0);
+    profile.set_skill_progress(MINING, 1, 0.0);
+    for id in [
+        "test:CopperOre",
+        "test:TinOre",
+        "test:BronzeBar",
+        "test:BronzeDagger",
+    ] {
+        catalog.items.insert(id.into(), make_item(id, 1));
+    }
+    catalog.mining_recipes.insert(
+        "test:MineCopper".into(),
+        make_mining("test:MineCopper", 1.0, 1_000.0, "test:CopperOre"),
+    );
+    catalog.mining_recipes.insert(
+        "test:MineTin".into(),
+        make_mining("test:MineTin", 1.0, 1_000.0, "test:TinOre"),
+    );
+    catalog.artisan_recipes.insert(
+        "test:BronzeBar".into(),
+        make_artisan(
+            "test:BronzeBar",
+            SMITHING,
+            45.0,
+            10_000.0,
+            vec![("test:CopperOre", 1), ("test:TinOre", 1)],
+            vec![("test:BronzeBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:BronzeDagger".into(),
+        make_artisan(
+            "test:BronzeDagger",
+            SMITHING,
+            100.0,
+            1_000.0,
+            vec![("test:BronzeBar", 3)],
+            vec![("test:BronzeDagger", 1)],
+            vec![level_req(SMITHING, 2, false)],
+        ),
+    );
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Level {
+            skill_id: SMITHING.into(),
+            level: 3,
+            pin: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let report = solve(catalog, &req);
+    let fast = report.fastest.as_ref().expect("fastest route");
+    let copper_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineCopper"))
+        .collect();
+    let tin_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineTin"))
+        .collect();
+    assert_eq!(copper_steps.len(), 1);
+    assert_eq!(tin_steps.len(), 1);
+    assert_eq!(copper_steps[0].step.outputs["test:CopperOre"], 3);
+    assert_eq!(tin_steps[0].step.outputs["test:TinOre"], 3);
+    assert!(
+        !fast.phases.first().is_some_and(|ph| ph.label
+            == "Prepare supplies in bulk"
+            && fast.steps[ph.start..ph.end]
+                .iter()
+                .any(|s| s.step.activity_id.ends_with("BronzeBar"))),
+        "BronzeBar should not be pre-smelted inside initial bulk prep"
+    );
+}
+
+#[test]
+fn single_dag_item_goal_sharing_iron_ore_mines_once() {
+    let mut catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    add_skill(&mut catalog, SMITHING);
+    add_skill(&mut catalog, MINING);
+    add_gp(&mut catalog);
+    profile.set_skill_progress(SMITHING, 10, standard_xp_for_level(10));
+    profile.set_skill_progress(MINING, 10, standard_xp_for_level(10));
+    for id in [
+        "test:IronOre",
+        "test:Coal",
+        "test:IronBar",
+        "test:SteelBar",
+        "test:Widget",
+    ] {
+        catalog.items.insert(id.into(), make_item(id, 1));
+    }
+    catalog.mining_recipes.insert(
+        "test:MineIron".into(),
+        make_mining("test:MineIron", 1.0, 1_000.0, "test:IronOre"),
+    );
+    catalog.mining_recipes.insert(
+        "test:MineCoal".into(),
+        make_mining("test:MineCoal", 1.0, 1_000.0, "test:Coal"),
+    );
+    catalog.artisan_recipes.insert(
+        "test:IronBar".into(),
+        make_artisan(
+            "test:IronBar",
+            SMITHING,
+            10.0,
+            5_000.0,
+            vec![("test:IronOre", 2)],
+            vec![("test:IronBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:SteelBar".into(),
+        make_artisan(
+            "test:SteelBar",
+            SMITHING,
+            10.0,
+            5_000.0,
+            vec![("test:IronOre", 3), ("test:Coal", 1)],
+            vec![("test:SteelBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:Widget".into(),
+        make_artisan(
+            "test:Widget",
+            SMITHING,
+            20.0,
+            1_000.0,
+            vec![("test:IronBar", 1), ("test:SteelBar", 1)],
+            vec![("test:Widget", 1)],
+            vec![],
+        ),
+    );
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Item {
+            item_id: "test:Widget".into(),
+            quantity: 1,
+            final_bank: true,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: false,
+    };
+    let report = solve(catalog, &req);
+    let fast = report.fastest.as_ref().expect("fastest route");
+    let mine_iron_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineIron"))
+        .collect();
+    assert_eq!(mine_iron_steps.len(), 1);
+    assert_eq!(mine_iron_steps[0].step.outputs["test:IronOre"], 5);
+}
+
+#[test]
+fn mastery_tasks_sharing_ore_consolidate_mining_on_continuous() {
+    let mut catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    add_skill(&mut catalog, SMITHING);
+    add_skill(&mut catalog, MINING);
+    add_gp(&mut catalog);
+    profile.set_skill_progress(SMITHING, 10, standard_xp_for_level(10));
+    profile.set_skill_progress(MINING, 10, standard_xp_for_level(10));
+    for id in ["test:IronOre", "test:Coal", "test:IronBar", "test:SteelBar"] {
+        catalog.items.insert(id.into(), make_item(id, 1));
+    }
+    catalog.mining_recipes.insert(
+        "test:MineIron".into(),
+        make_mining("test:MineIron", 1.0, 1_000.0, "test:IronOre"),
+    );
+    catalog.mining_recipes.insert(
+        "test:MineCoal".into(),
+        make_mining("test:MineCoal", 1.0, 1_000.0, "test:Coal"),
+    );
+    catalog.artisan_recipes.insert(
+        "test:IronBar".into(),
+        make_artisan(
+            "test:IronBar",
+            SMITHING,
+            10.0,
+            5_000.0,
+            vec![("test:IronOre", 1)],
+            vec![("test:IronBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:SteelBar".into(),
+        make_artisan(
+            "test:SteelBar",
+            SMITHING,
+            10.0,
+            5_000.0,
+            vec![("test:IronOre", 1), ("test:Coal", 1)],
+            vec![("test:SteelBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.mastery_guild_ranks.insert(
+        "test:Apprentice".into(),
+        mi2_data::MasteryGuildRank {
+            id: "test:Apprentice".into(),
+            skill_id: Some(SMITHING.into()),
+            display_name: "Apprentice".into(),
+            point_percent_required: 1.0,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "test:TaskIron".into(),
+        mi2_data::MasteryGuildTask {
+            id: "test:TaskIron".into(),
+            skill_id: Some(SMITHING.into()),
+            category: "Novice".into(),
+            custom_description: None,
+            goal: Some(json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": { "Recipe": "test:IronBar", "MaxProgress": 2 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    catalog.mastery_guild_tasks.insert(
+        "test:TaskSteel".into(),
+        mi2_data::MasteryGuildTask {
+            id: "test:TaskSteel".into(),
+            skill_id: Some(SMITHING.into()),
+            category: "Novice".into(),
+            custom_description: None,
+            goal: Some(json!({
+                "Type": "MelvorBase:ArtisanCreateRecipe",
+                "Data": { "Recipe": "test:SteelBar", "MaxProgress": 1 }
+            })),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Mastery {
+            skill_id: SMITHING.into(),
+            rank_id: Some("test:Apprentice".into()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let report = solve(catalog, &req);
+    let fast = report.fastest.as_ref().expect("fastest mastery route");
+    let mine_iron_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineIron"))
+        .collect();
+    assert_eq!(mine_iron_steps.len(), 1);
+    assert_eq!(mine_iron_steps[0].step.outputs["test:IronOre"], 3);
+}
+
+#[test]
+fn upgrade_boundary_keeps_post_upgrade_mining_after_pickaxe_equip() {
+    let mut catalog = GameCatalog::default();
+    let mut profile = PlayerProfile::default();
+    add_skill(&mut catalog, SMITHING);
+    add_skill(&mut catalog, MINING);
+    add_gp(&mut catalog);
+    profile.set_skill_progress(SMITHING, 1, 0.0);
+    profile.set_skill_progress(MINING, 1, 0.0);
+    for id in ["test:IronOre", "test:IronBar", "test:SteelBar"] {
+        catalog.items.insert(id.into(), make_item(id, 1));
+    }
+    catalog.mining_recipes.insert(
+        "test:MineIron".into(),
+        make_mining("test:MineIron", 1.0, 10_000.0, "test:IronOre"),
+    );
+    catalog.artisan_recipes.insert(
+        "test:IronBar".into(),
+        make_artisan(
+            "test:IronBar",
+            SMITHING,
+            45.0,
+            10_000.0,
+            vec![("test:IronOre", 1)],
+            vec![("test:IronBar", 1)],
+            vec![],
+        ),
+    );
+    catalog.artisan_recipes.insert(
+        "test:SteelBar".into(),
+        make_artisan(
+            "test:SteelBar",
+            SMITHING,
+            200.0,
+            10_000.0,
+            vec![("test:IronOre", 20)],
+            vec![("test:SteelBar", 1)],
+            vec![level_req(SMITHING, 2, false)],
+        ),
+    );
+    catalog.toolbelt_slots.insert(
+        "test:PickSlot".into(),
+        ToolbeltSlot {
+            id: "test:PickSlot".into(),
+            display_name: "Pickaxe".into(),
+            skill_id: Some(SMITHING.into()),
+            fits_type: "MelvorBase:Pickaxe".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    let mut pick = make_item("test:FastPick", 1);
+    pick.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "test:PickSlot".into(),
+        can_equip_quantity: false,
+        bonuses: Some(ModifierBundle {
+            component: vec![
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:MiningAction".into(),
+                        name: "PercentMiningInterval".into(),
+                    },
+                    value: -0.9,
+                    local_context: Some(
+                        json!({"Component":{"Entity":MINING,"Component":"Action"}}),
+                    ),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+                ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ArtisanAction".into(),
+                        name: "PercentInterval".into(),
+                    },
+                    value: -0.9,
+                    local_context: Some(
+                        json!({"Component":{"Entity":SMITHING,"Component":"Action"}}),
+                    ),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                },
+            ],
+            ..Default::default()
+        }),
+        consumes_on: vec![],
+        requirements: vec![level_req(SMITHING, 2, false)],
+    });
+    catalog.items.insert("test:FastPick".into(), pick);
+    profile.owned_pool.mark_owned("test:FastPick");
+
+    let req = PlannerRequest {
+        profile,
+        goal: Goal::Level {
+            skill_id: SMITHING.into(),
+            level: 4,
+            pin: None,
+        },
+        max_upgrades: 1,
+        setup_hours: 0.0,
+        excluded_skills: BTreeSet::new(),
+        deep: true,
+    };
+    let report = solve(catalog, &req);
+    let fast = report.fastest.as_ref().expect("fastest route");
+    assert!(
+        fast.upgrades.iter().any(|u| u.contains("FastPick")),
+        "expected FastPick upgrade in {:?}",
+        fast.upgrades
+    );
+    let mine_iron_steps: Vec<_> = fast
+        .steps
+        .iter()
+        .filter(|s| s.step.activity_id.ends_with("MineIron"))
+        .collect();
+    assert!(
+        mine_iron_steps.len() >= 2,
+        "post-upgrade mining should stay split across FastPick equip, got {:?}",
+        fast.steps
+            .iter()
+            .map(|s| (
+                &s.step.activity_id,
+                s.start_hours * 3600.0,
+                s.finish_hours * 3600.0
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        fast.hours < 100.0 / 3600.0,
+        "FastPick should be equipped before mining SteelBar's 20 ore, got {}s ({:?})",
+        fast.hours * 3600.0,
+        fast.steps
+            .iter()
+            .map(|s| (
+                &s.step.activity_id,
+                s.start_hours * 3600.0,
+                s.finish_hours * 3600.0
+            ))
+            .collect::<Vec<_>>()
+    );
+}

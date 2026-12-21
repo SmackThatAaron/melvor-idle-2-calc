@@ -1412,3 +1412,505 @@ fn key_seed(key: &MicroBracketKey) -> u64 {
     key.hash(&mut h);
     h.finish() ^ 0x517C_C1B7_2722_0A95
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mi2_data::profile::{
+        ActiveAstrologyBonusEvent, ActiveRareBonusEvent, AgilityTechniqueProgress,
+        AstrologyConstellationState, FarmingPlotAssignment, HuntingAnimalProgress,
+        RanchingAnimalSlot, RanchingEnclosureAssignment,
+    };
+    use mi2_data::{
+        CombatArea, CombatStatsBlock, CurrencyQty, DropPool, Enemy, EquipmentCapability,
+        FoodCapability, Item, ItemCapabilities, ToolbeltCapability,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn hash_env_changes_for_every_profile_and_config_field() {
+        let base_profile = PlayerProfile::default();
+        let base_loadout = SkillLoadout::default();
+        let base_cfg = CombatSimConfig::default();
+        let base_mask = ActiveConsumableMask::initial(
+            &GameCatalog::default(),
+            &base_profile,
+            &base_loadout,
+            &base_cfg,
+        );
+        let base_key = build_bracket_key(
+            &base_profile,
+            &base_loadout,
+            &base_mask,
+            "e",
+            Some("a"),
+            false,
+            &base_cfg,
+        );
+        let base_hash = base_key.env_hash;
+
+        type Case = (&'static str, Box<dyn Fn(&mut PlayerProfile, &mut CombatSimConfig)>);
+        let cases: Vec<Case> = vec![
+            ("skills", Box::new(|p, _| p.set_skill_level("MelvorBase:Woodcutting", 50))),
+            ("shop_purchases", Box::new(|p, _| p.set_shop_purchase("shop:a", 1))),
+            ("completed_quests", Box::new(|p, _| p.complete_quest("quest:a"))),
+            (
+                "active_quest_steps",
+                Box::new(|p, _| {
+                    p.active_quest_steps.insert("quest:b".into(), 2);
+                }),
+            ),
+            (
+                "owned_pets",
+                Box::new(|p, _| {
+                    p.owned_pets.insert("pet:a".into());
+                }),
+            ),
+            (
+                "mastery_guild_bonuses",
+                Box::new(|p, _| {
+                    p.mastery_guild_bonuses.insert("bonus:a".into());
+                }),
+            ),
+            (
+                "mastery_guild_ranks",
+                Box::new(|p, _| {
+                    p.unlock_mastery_guild_rank("MelvorBase:Attack", "rank:1");
+                }),
+            ),
+            (
+                "astrology_minor_node",
+                Box::new(|p, _| {
+                    let mut st = AstrologyConstellationState {
+                        knowledge: 0.0,
+                        unlocked_minor_nodes: Default::default(),
+                        unlocked_major_nodes: Default::default(),
+                    };
+                    st.unlocked_minor_nodes.insert("minor:1".into());
+                    p.astrology_constellations.insert("const:1".into(), st);
+                }),
+            ),
+            (
+                "astrology_major_node",
+                Box::new(|p, _| {
+                    let mut st = AstrologyConstellationState {
+                        knowledge: 0.0,
+                        unlocked_minor_nodes: Default::default(),
+                        unlocked_major_nodes: Default::default(),
+                    };
+                    st.unlocked_major_nodes.insert("major:1".into());
+                    p.astrology_constellations.insert("const:1".into(), st);
+                }),
+            ),
+            (
+                "active_astrology_bonus_event",
+                Box::new(|p, _| {
+                    p.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
+                        event_id: "astro:ev".into(),
+                        charges_left: 10,
+                        is_activated: true,
+                    });
+                }),
+            ),
+            (
+                "active_rare_bonus_events",
+                Box::new(|p, _| {
+                    p.active_rare_bonus_events.insert(
+                        "MelvorBase:Combat".into(),
+                        ActiveRareBonusEvent {
+                            event_id: "rare:ev".into(),
+                            charges_left: 5,
+                            is_activated: true,
+                        },
+                    );
+                }),
+            ),
+            (
+                "agility_techniques",
+                Box::new(|p, _| {
+                    p.agility_techniques.insert(
+                        "tech:1".into(),
+                        AgilityTechniqueProgress { level: 5, xp: 10.0 },
+                    );
+                }),
+            ),
+            (
+                "agility_shortcuts",
+                Box::new(|p, _| {
+                    p.agility_shortcuts.insert("short:1".into());
+                }),
+            ),
+            (
+                "thieving_distractions",
+                Box::new(|p, _| {
+                    p.thieving_distractions.insert("dist:1".into());
+                }),
+            ),
+            (
+                "thieving_heist_bonuses",
+                Box::new(|p, _| {
+                    p.thieving_heist_bonuses.insert("hb:1".into());
+                }),
+            ),
+            (
+                "unlocked_ranching_enclosures",
+                Box::new(|p, _| {
+                    p.unlocked_ranching_enclosures
+                        .insert("land:1".into(), "enc:1".into());
+                }),
+            ),
+            (
+                "discovered_items",
+                Box::new(|p, _| {
+                    p.discovered_items.insert("item:1".into());
+                }),
+            ),
+            (
+                "hunting_journal",
+                Box::new(|p, _| {
+                    p.hunting_journal.insert(
+                        "animal:1".into(),
+                        HuntingAnimalProgress {
+                            discovered: true,
+                            journal_level: 3,
+                            journal_xp: 50.0,
+                        },
+                    );
+                }),
+            ),
+            (
+                "hunting_unique_rare_species_found",
+                Box::new(|p, _| p.hunting_unique_rare_species_found = 2),
+            ),
+            (
+                "hunting_unique_collectables_found",
+                Box::new(|p, _| p.hunting_unique_collectables_found = 3),
+            ),
+            (
+                "hunting_species_statistics",
+                Box::new(|p, _| {
+                    p.hunting_species_statistics
+                        .entry("stat:s".into())
+                        .or_default()
+                        .insert("species:1".into(), 1.0);
+                }),
+            ),
+            (
+                "item_statistics",
+                Box::new(|p, _| p.set_item_statistic("stat:i", "item:1", 4.0)),
+            ),
+            (
+                "simple_statistics",
+                Box::new(|p, _| {
+                    p.simple_statistics.insert("stat:simple".into(), 2.0);
+                }),
+            ),
+            (
+                "farming_displace",
+                Box::new(|p, _| p.farming.displace_global_buffs = true),
+            ),
+            (
+                "farming_plot_assignment",
+                Box::new(|p, _| {
+                    p.farming.plot_assignments.insert(
+                        "plot:1".into(),
+                        FarmingPlotAssignment {
+                            recipe_id: Some("crop:1".into()),
+                            ..FarmingPlotAssignment::default()
+                        },
+                    );
+                }),
+            ),
+            (
+                "farming_loadout",
+                Box::new(|p, _| {
+                    let mut lo = SkillLoadout::default();
+                    lo.equipment.insert("MelvorBase:Ring".into(), "ring:f".into());
+                    p.skill_loadouts.insert("MelvorBase:Farming".into(), lo);
+                }),
+            ),
+            (
+                "ranching_displace",
+                Box::new(|p, _| p.ranching.displace_global_buffs = true),
+            ),
+            (
+                "ranching_unlocked_lands",
+                Box::new(|p, _| {
+                    p.ranching.unlocked_lands.insert("land:1".into());
+                }),
+            ),
+            (
+                "ranching_unlocked_lands_mirror",
+                Box::new(|p, _| {
+                    p.unlocked_ranching_lands.insert("land:2".into());
+                }),
+            ),
+            (
+                "ranching_enclosure_animals",
+                Box::new(|p, _| {
+                    p.ranching.enclosures.insert(
+                        "land:1".into(),
+                        RanchingEnclosureAssignment {
+                            enclosure_id: "enc:1".into(),
+                            active_upgrades: ["upg:1".into()].into_iter().collect(),
+                            animals: vec![RanchingAnimalSlot {
+                                animal_id: "pig".into(),
+                                variant_id: Some("baby".into()),
+                                count: 2,
+                            }],
+                            auto_buy_animals: Default::default(),
+                        },
+                    );
+                }),
+            ),
+            (
+                "time_weather_pinned",
+                Box::new(|_, c| {
+                    c.time_weather = Some(TimeWeatherConfig::Pinned {
+                        day_segment: Some("Day".into()),
+                        weather_type: Some("Rain".into()),
+                    });
+                }),
+            ),
+        ];
+
+        for (label, mutate) in cases {
+            let mut p = base_profile.clone();
+            let mut c = base_cfg.clone();
+            mutate(&mut p, &mut c);
+            let k = build_bracket_key(&p, &base_loadout, &base_mask, "e", Some("a"), false, &c);
+            assert_ne!(k.env_hash, base_hash, "env_hash unchanged for field {label}");
+        }
+    }
+
+    #[test]
+    fn cache_bootstrap_guards_and_apply_debit_all_finite_consumables() {
+        let mut catalog = GameCatalog::default();
+        let make_item = |id: &str, caps: ItemCapabilities| Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: caps,
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        let trigger = mi2_data::TypedData {
+            kind: "MelvorBase:AttackPerformed".into(),
+            data: json!({}),
+        };
+        catalog.items.insert(
+            "food:1".into(),
+            make_item(
+                "food:1",
+                ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: 50,
+                        bonuses: None,
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "eq:charge".into(),
+            make_item(
+                "eq:charge",
+                ItemCapabilities {
+                    equipment: Some(EquipmentCapability {
+                        equipment_type: "MelvorBase:Ring".into(),
+                        occupies_slots: vec![],
+                        requirements: vec![],
+                        stats: CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![trigger.clone()],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "tb:charge".into(),
+            make_item(
+                "tb:charge",
+                ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:Lantern".into(),
+                        requirements: vec![],
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![trigger],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut e_levels = BTreeMap::new();
+        e_levels.insert("MelvorBase:Hitpoints".into(), 1u32);
+        let mut e_stats = CombatStatsBlock::default();
+        e_stats.stats.insert("MelvorBase:AttackInterval".into(), 60_000.0);
+        catalog.enemies.insert(
+            "enemy:1".into(),
+            Enemy {
+                id: "enemy:1".into(),
+                display_name: "Dummy".into(),
+                icon: String::new(),
+                levels: e_levels,
+                stats: e_stats,
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: DropPool::default(),
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "area:1".into(),
+            CombatArea {
+                id: "area:1".into(),
+                display_name: "Area".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["enemy:1".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.dungeons.insert(
+            "dung:1".into(),
+            mi2_data::Dungeon {
+                id: "dung:1".into(),
+                display_name: "Dung".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![mi2_data::DungeonWave {
+                    enemies: vec![mi2_data::DungeonWaveEnemy {
+                        enemy_id: "enemy:1".into(),
+                        weight: 1.0,
+                    }],
+                    count: 1,
+                }],
+                rewards: DropPool::default(),
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 99);
+        profile.set_skill_level("MelvorBase:Attack", 99);
+        profile.set_skill_level("MelvorBase:Strength", 99);
+        profile.owned_pool.set_bank_quantity("food:1", 100);
+        profile.owned_pool.set_bank_quantity("eq:charge", 100);
+        profile.owned_pool.set_bank_quantity("tb:charge", 100);
+        profile.owned_pool.set_bank_quantity("extra:1", 100);
+        profile.owned_pool.set_bank_quantity("rune:1", 100);
+        profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 100);
+
+        let mut loadout = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new("food:1", DepletionMode::Deplete)),
+            rune_depletion_mode: DepletionMode::Deplete,
+            prayer_depletion_mode: DepletionMode::Deplete,
+            ..Default::default()
+        };
+        loadout.equipment.insert("MelvorBase:Ring".into(), "eq:charge".into());
+        loadout.toolbelt.insert("MelvorBase:Lantern".into(), "tb:charge".into());
+        loadout.extra_consumables.insert(
+            "slot:extra".into(),
+            ConsumableSlotConfig::new("extra:1", DepletionMode::Deplete),
+        );
+
+        let cfg = CombatSimConfig::default();
+        let cache = MicroBracketCache::with_sample_count(8);
+        let session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
+        let e_entry = cache
+            .get_or_populate(&catalog, &session, "enemy:1", Some("area:1"), false, &cfg)
+            .expect("enemy bracket populates");
+        let d_entry = cache
+            .get_or_populate(&catalog, &session, "dung:1", Some("dung:1"), true, &cfg)
+            .expect("dungeon bracket populates");
+        assert!(!e_entry.samples.is_empty());
+        assert!(!d_entry.samples.is_empty());
+
+        // Exercise depletion guard branches and bootstrap application across food, prayer, runes, extras.
+        let mut synthetic_sample = EncounterSample {
+            survived: true,
+            kills: 1,
+            elapsed_ticks: 60,
+            food_consumed: 3,
+            food_required: 3,
+            prayer_points_consumed: 2,
+            required_prayer_points: 2,
+            ..EncounterSample::default()
+        };
+        synthetic_sample.runes_consumed.insert("rune:1".into(), 2);
+        synthetic_sample.consumables_consumed.insert("extra:1".into(), 4);
+        let mut synthetic_entry = MicroBracketEntry::from_samples(
+            vec![synthetic_sample.clone()],
+            e_entry.snapshot.clone(),
+            0,
+            100.0,
+        );
+        synthetic_entry.stationary_hp = Some(990.0);
+
+        let mut ok_session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
+        ok_session.auto_eat.current_hp = 990.0;
+        ok_session.hp_initialized = true;
+        assert!(can_safely_bootstrap_next(&catalog, &ok_session, &synthetic_entry));
+
+        apply_bootstrapped_sample_to_session(
+            &catalog,
+            &mut ok_session,
+            &synthetic_sample,
+            &synthetic_entry,
+            &cfg,
+        );
+        assert_eq!(ok_session.auto_eat.food_remaining, 97);
+        assert_eq!(ok_session.prayer_points_remaining, 98);
+        assert_eq!(ok_session.stock_of("rune:1"), 98);
+        assert_eq!(ok_session.stock_of("extra:1"), 96);
+
+        // Low extra_consumables stock must reject bootstrap.
+        let mut low_extra = profile.clone();
+        low_extra.owned_pool.set_bank_quantity("extra:1", 4);
+        let low_session = CombatSessionState::new(&catalog, &low_extra, &loadout, 990, &cfg);
+        assert!(!can_safely_bootstrap_next(&catalog, &low_session, &synthetic_entry));
+
+        // Low food stock must reject bootstrap.
+        let mut low_food = profile.clone();
+        low_food.owned_pool.set_bank_quantity("food:1", 2);
+        let low_food_session = CombatSessionState::new(&catalog, &low_food, &loadout, 990, &cfg);
+        assert!(!can_safely_bootstrap_next(&catalog, &low_food_session, &synthetic_entry));
+
+        // Active rare event must reject bootstrap.
+        let mut rare_session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
+        rare_session.active_rare_bonus_event = Some(ActiveRareBonusEvent {
+            event_id: "rare:ev".into(),
+            charges_left: 5,
+            is_activated: true,
+        });
+        assert!(!can_safely_bootstrap_next(&catalog, &rare_session, &synthetic_entry));
+    }
+}

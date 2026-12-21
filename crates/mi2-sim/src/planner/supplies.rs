@@ -564,6 +564,17 @@ impl Context<'_> {
         }
     }
     pub(super) fn procure(&self, p: &mut Path, needs: &Stock, seed: u64) -> Result<()> {
+        let order: Vec<String> = needs.keys().cloned().collect();
+        self.procure_in_order(p, &order, needs, seed)
+    }
+
+    pub(super) fn procure_in_order(
+        &self,
+        p: &mut Path,
+        order: &[String],
+        needs: &Stock,
+        seed: u64,
+    ) -> Result<()> {
         let start = p.ledger.steps.len();
         // Reserve the whole order up front and after each delivery. The
         // previous child may have produced several of the remaining stacks,
@@ -586,22 +597,37 @@ impl Context<'_> {
         };
         let mut held = Stock::new();
         reserve(&mut p.ledger.profile, &mut held);
-        for (i, (id, &n)) in needs.iter().enumerate() {
-            let missing = n.saturating_sub(held.get(id).copied().unwrap_or(0));
-            if missing == 0 {
-                continue;
+
+        let mut ordered_ids = Vec::with_capacity(needs.len());
+        let mut seen_ids = BTreeSet::new();
+        for id in order {
+            if needs.contains_key(id) && seen_ids.insert(id.as_str()) {
+                ordered_ids.push(id.clone());
             }
+        }
+        for id in needs.keys() {
+            if seen_ids.insert(id.as_str()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+
+        let acquire = |p: &mut Path,
+                       held: &mut Stock,
+                       id: &str,
+                       qty: u64,
+                       step_seed: u64|
+         -> Result<()> {
             let target = if is_currency(self.catalog(), &p.ledger.profile, id) {
                 ChainTarget::Currency {
-                    currency_id: id.clone(),
+                    currency_id: id.to_owned(),
                 }
             } else {
                 ChainTarget::Item {
-                    item_id: id.clone(),
+                    item_id: id.to_owned(),
                 }
             };
             let before = p.ledger.steps.len();
-            self.supply_chain(p, &target, missing, seed.wrapping_add(i as u64))?;
+            self.supply_chain(p, &target, qty, step_seed)?;
             if p.optional_depth > 0 && p.current_setup_hours() > self.req.setup_hours + 1e-9 {
                 return Err(invalid(format!(
                     "Preparing {} exceeds the setup budget",
@@ -611,11 +637,217 @@ impl Context<'_> {
             // Reservations prevent siblings spending each other's inputs.
             // The items still belong to the player on the visible timeline.
             for step in &mut p.ledger.steps[before..] {
-                for (key, qty) in &mut step.leftovers {
-                    *qty = qty.saturating_add(held.get(key).copied().unwrap_or_default());
+                for (key, amt) in &mut step.leftovers {
+                    *amt = amt.saturating_add(held.get(key).copied().unwrap_or_default());
                 }
             }
-            reserve(&mut p.ledger.profile, &mut held);
+            reserve(&mut p.ledger.profile, held);
+            Ok(())
+        };
+
+        let missing_entries: Vec<(String, u64)> = ordered_ids
+            .iter()
+            .filter_map(|id| {
+                let n = needs.get(id).copied().unwrap_or(0);
+                let miss = n.saturating_sub(held.get(id).copied().unwrap_or(0));
+                (miss > 0).then(|| (id.clone(), miss))
+            })
+            .collect();
+
+        // When multiple missing items share safe gatherable leaf inputs (e.g.
+        // Iron Bar + Steel Bar sharing Iron Ore), gather each shared leaf once
+        // up front and order remaining leaves before composites.
+        let mut final_order = ordered_ids;
+        if missing_entries.len() > 1 {
+            let mut leaves: Vec<String> = Vec::new();
+            let mut composites: Vec<String> = Vec::new();
+            let mut leaf_demand: BTreeMap<String, u64> = BTreeMap::new();
+            let mut leaf_users: BTreeMap<String, usize> = BTreeMap::new();
+            let mut leaf_first_seen: Vec<String> = Vec::new();
+            let mut direct_missing: BTreeMap<&str, u64> = BTreeMap::new();
+            for (id, miss) in &missing_entries {
+                direct_missing.insert(id.as_str(), *miss);
+            }
+            let mut preview_profile = p.ledger.profile.clone();
+            for loadout in preview_profile
+                .skill_loadouts
+                .values_mut()
+                .chain(preview_profile.slayer_preferences.enemy_loadouts.values_mut())
+            {
+                for slot in [
+                    &mut loadout.food,
+                    &mut loadout.potion,
+                    &mut loadout.bait,
+                    &mut loadout.trap,
+                    &mut loadout.ammo,
+                ]
+                .into_iter()
+                .filter_map(Option::as_mut)
+                .chain(loadout.extra_consumables.values_mut())
+                {
+                    if slot.depletion_mode == DepletionMode::Infinite {
+                        slot.depletion_mode = DepletionMode::Deplete;
+                    }
+                    slot.quantity_override = None;
+                }
+                if loadout.rune_depletion_mode == DepletionMode::Infinite {
+                    loadout.rune_depletion_mode = DepletionMode::Deplete;
+                }
+                if loadout.prayer_depletion_mode == DepletionMode::Infinite {
+                    loadout.prayer_depletion_mode = DepletionMode::Deplete;
+                }
+            }
+            let plans = if p.optional_depth > 0 {
+                self.plans.optional(&self.req.excluded_skills)
+            } else {
+                &self.plans
+            };
+            let mut leaf_set: BTreeSet<String> = BTreeSet::new();
+            for (id, miss) in &missing_entries {
+                if is_currency(self.catalog(), &preview_profile, id) {
+                    composites.push(id.clone());
+                    continue;
+                }
+                let mut req = ChainRequest::new(
+                    preview_profile.clone(),
+                    ChainTarget::Item {
+                        item_id: id.clone(),
+                    },
+                );
+                req.objective = ObjectiveMetric::FastestTime;
+                req.denominator = RateDenominator::WallClockMax;
+                req.use_bank_for_submaterials = true;
+                req.fund_gp = true;
+                req.mode = CalcMode::TargetQuantity(*miss);
+                req.progression_mode = Some(ProgressionMode::Dynamic);
+                req.afk_schedule = Some(self.req.profile.afk_schedule.clone());
+                let Ok(plan) = plans.get(self.catalog(), &req, Some(self.runner.cache())) else {
+                    composites.push(id.clone());
+                    continue;
+                };
+                if plan.nodes.len() == 1 {
+                    leaves.push(id.clone());
+                    leaf_set.insert(id.clone());
+                    *leaf_demand.entry(id.clone()).or_default() += *miss;
+                    *leaf_users.entry(id.clone()).or_default() += 1;
+                    if !leaf_first_seen.contains(id) {
+                        leaf_first_seen.push(id.clone());
+                    }
+                    continue;
+                }
+                composites.push(id.clone());
+                let has_safe_leaf_child = plan.nodes.iter().any(|n| {
+                    n.idx != plan.root_idx
+                        && !n.is_currency
+                        && !plan.nodes.iter().any(|c| c.parent_idx == Some(n.idx))
+                        && matches!(
+                            &n.source_kind,
+                            mi2_data::acquisition::SourceKind::Gathering { skill_id, .. }
+                                if !matches!(
+                                    skill_id.as_str(),
+                                    "MelvorBase:Thieving"
+                                        | "MelvorBase:Hunting"
+                                        | "MelvorBase:Agility"
+                                )
+                        )
+                });
+                if !has_safe_leaf_child {
+                    continue;
+                }
+                let sample = crate::chain::simulate_chain_trial_at(
+                    self.catalog(),
+                    &req,
+                    &plan,
+                    Some(self.runner.cache()),
+                    seed,
+                    false,
+                    crate::chain::PassiveStartSchedule::default(),
+                );
+                if sample.died || sample.incomplete {
+                    continue;
+                }
+                let mut seen_in_plan = BTreeSet::new();
+                for (node, outcome) in plan.nodes.iter().zip(&sample.node_samples) {
+                    if node.idx == plan.root_idx
+                        || node.is_currency
+                        || plan.nodes.iter().any(|c| c.parent_idx == Some(node.idx))
+                        || !matches!(
+                            &node.source_kind,
+                            mi2_data::acquisition::SourceKind::Gathering { skill_id, .. }
+                                if !matches!(
+                                    skill_id.as_str(),
+                                    "MelvorBase:Thieving"
+                                        | "MelvorBase:Hunting"
+                                        | "MelvorBase:Agility"
+                                )
+                        )
+                        || !outcome.replay_ingredients.is_empty()
+                        || outcome.passive_wall_hours > 0.0
+                        || outcome.active_hours <= 0.0
+                        || outcome.died
+                        || !outcome.consumables_consumed.is_empty()
+                    {
+                        continue;
+                    }
+                    let need = (outcome.qty_demanded - outcome.qty_from_side_drops).max(0.0).ceil() as u64;
+                    if need > 0 {
+                        *leaf_demand.entry(node.item_id.clone()).or_default() += need;
+                        if seen_in_plan.insert(node.item_id.clone()) {
+                            *leaf_users.entry(node.item_id.clone()).or_default() += 1;
+                        }
+                        if !leaf_first_seen.contains(&node.item_id) {
+                            leaf_first_seen.push(node.item_id.clone());
+                        }
+                    }
+                }
+            }
+            if p.optional_depth == 0 {
+                let mut shared_idx = 0_u64;
+                for leaf_id in &leaf_first_seen {
+                    if leaf_users.get(leaf_id).copied().unwrap_or(0) < 2 {
+                        continue;
+                    }
+                    let total_needed = leaf_demand.get(leaf_id).copied().unwrap_or(0);
+                    let have = self.balance(&p.ledger.profile, leaf_id);
+                    let extra = total_needed.saturating_sub(have);
+                    if extra > 0 {
+                        acquire(
+                            p,
+                            &mut held,
+                            leaf_id,
+                            extra,
+                            seed.wrapping_add(0x4C45_4146 + shared_idx),
+                        )?;
+                        shared_idx += 1;
+                    }
+                    // If leaf_id wasn't directly requested, direct_missing doesn't contain it,
+                    // so `reserve` leaves the entire gathered stack available in bank for composites.
+                    let _ = direct_missing.contains_key(leaf_id.as_str());
+                }
+            }
+            let _ = &leaf_set;
+            let mut reordered = Vec::with_capacity(final_order.len());
+            for id in leaves {
+                reordered.push(id);
+            }
+            for id in composites {
+                reordered.push(id);
+            }
+            for id in &final_order {
+                if !reordered.contains(id) {
+                    reordered.push(id.clone());
+                }
+            }
+            final_order = reordered;
+        }
+
+        for (i, id) in final_order.iter().enumerate() {
+            let n = needs.get(id).copied().unwrap_or(0);
+            let missing = n.saturating_sub(held.get(id).copied().unwrap_or(0));
+            if missing == 0 {
+                continue;
+            }
+            acquire(p, &mut held, id, missing, seed.wrapping_add(i as u64))?;
             let reserved = held.get(id).copied().unwrap_or(0);
             if reserved < n {
                 return Err(invalid(format!(
