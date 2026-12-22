@@ -16,6 +16,7 @@ use crate::combat::{
     simulate_combat_trial_with_config,
 };
 use crate::optimizer::{equip_item_safely, equip_toolbelt_safely, strip_toolbelt_potion_slots};
+use crate::runner::SimJobToken;
 use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillTrialOutcome, available_minor_nodes,
     simulate_astrology_to_knowledge,
@@ -651,7 +652,7 @@ pub fn discover_upgrades(
     excluded_skills: &BTreeSet<String>,
 ) -> Vec<UpgradeCandidate> {
     let mut memo = UpgradeMemo::default();
-    discover_upgrades_memo(catalog, profile, goal, excluded_skills, &mut memo)
+    discover_upgrades_memo(catalog, profile, goal, excluded_skills, &mut memo, None)
 }
 
 pub(super) fn discover_upgrades_memo(
@@ -660,10 +661,17 @@ pub(super) fn discover_upgrades_memo(
     goal: &ChainTarget,
     excluded_skills: &BTreeSet<String>,
     memo: &mut UpgradeMemo,
+    token: Option<&SimJobToken>,
 ) -> Vec<UpgradeCandidate> {
+    if token.is_some_and(SimJobToken::is_cancelled) {
+        return Vec::new();
+    }
     let scope = goal_scope(catalog, profile, goal);
     let mut candidates = Vec::new();
     for animal_id in scope.hunting_animals.iter().take(MAX_HUNTING_TARGETS) {
+        if token.is_some_and(SimJobToken::is_cancelled) {
+            return candidates;
+        }
         if let Some(animal) = catalog.hunting_animals.get(animal_id) {
             candidates.extend(hunting_setups(
                 catalog,
@@ -671,8 +679,12 @@ pub(super) fn discover_upgrades_memo(
                 animal,
                 excluded_skills,
                 &mut memo.training,
+                token,
             ));
         }
+    }
+    if token.is_some_and(SimJobToken::is_cancelled) {
+        return candidates;
     }
     if scope.skills.contains(COMBAT) {
         let stances = memo.combat_stance.get_or_insert_with(|| {
@@ -705,6 +717,9 @@ pub(super) fn discover_upgrades_memo(
         candidates.extend(astro.iter().cloned());
     }
     for skill_id in scope.skills.iter().take(MAX_SKILL_CONTEXTS) {
+        if token.is_some_and(SimJobToken::is_cancelled) {
+            return candidates;
+        }
         let gear = memo
             .gear
             .entry(skill_id.clone())
@@ -770,6 +785,7 @@ fn hunting_setups(
     animal: &HuntingAnimal,
     excluded: &BTreeSet<String>,
     training: &mut BTreeMap<String, Vec<CombatTrainingOption>>,
+    token: Option<&SimJobToken>,
 ) -> Vec<UpgradeCandidate> {
     if !unlocked(
         catalog,
@@ -828,10 +844,25 @@ fn hunting_setups(
                                 .collect()
                         }
                     } else {
+                        if token.is_some_and(SimJobToken::is_cancelled) {
+                            return candidates;
+                        }
+                        if !training.contains_key(&skill_id) {
+                            let computed = combat_training_options_with_token(
+                                catalog,
+                                profile,
+                                &skill_id,
+                                token,
+                            );
+                            if token.is_some_and(SimJobToken::is_cancelled) {
+                                return candidates;
+                            }
+                            training.insert(skill_id.clone(), computed);
+                        }
                         training
-                            .entry(skill_id.clone())
-                            .or_insert_with(|| combat_training_options(catalog, profile, &skill_id))
-                            .iter()
+                            .get(&skill_id)
+                            .into_iter()
+                            .flatten()
                             .take(2)
                             .map(|option| {
                                 (
@@ -1091,6 +1122,18 @@ pub fn combat_training_options(
     profile: &PlayerProfile,
     skill_id: &str,
 ) -> Vec<CombatTrainingOption> {
+    combat_training_options_with_token(catalog, profile, skill_id, None)
+}
+
+pub(crate) fn combat_training_options_with_token(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    skill_id: &str,
+    token: Option<&SimJobToken>,
+) -> Vec<CombatTrainingOption> {
+    if token.is_some_and(SimJobToken::is_cancelled) {
+        return Vec::new();
+    }
     let base = profile.loadout_for_skill(COMBAT);
     let weapon_slot = UpgradeSlot::Equipment(WEAPON_SLOT.into());
     let trainable = |stance_id: &str| {
@@ -1249,6 +1292,7 @@ pub fn combat_training_options(
     let config = CombatSimConfig {
         progression_mode: ProgressionMode::FrozenSnapshot,
         populate_bracket_cache: false,
+        cancel_token: token.cloned(),
         ..CombatSimConfig::default()
     };
     let selected_enemies: Vec<_> = enemy_indices
@@ -1264,6 +1308,9 @@ pub fn combat_training_options(
     let mut rated: Vec<_> = pairs
         .into_par_iter()
         .filter_map(|(loadout, (area, enemy))| {
+            if token.is_some_and(SimJobToken::is_cancelled) {
+                return None;
+            }
             let target = CombatTarget::EnemyInArea {
                 enemy_id: enemy.id.clone(),
                 area_id: area.id.clone(),
@@ -1279,6 +1326,9 @@ pub fn combat_training_options(
                 &config,
                 &mut rng,
             );
+            if token.is_some_and(SimJobToken::is_cancelled) {
+                return None;
+            }
             let gain = trial.xp_gained.get(skill_id).copied().unwrap_or(0.0);
             if trial.stop_reason != CombatStopReason::DurationReached
                 || trial.deaths > 0
@@ -1941,5 +1991,132 @@ mod weight_tests {
                 m.value
             );
         }
+    }
+
+    #[test]
+    fn cancelled_token_stops_combat_training_options_and_does_not_poison_memo() {
+        let catalog = GameCatalog::default();
+        let profile = PlayerProfile::default();
+        let cancelled = SimJobToken::new();
+        cancelled.cancel();
+
+        let opts =
+            combat_training_options_with_token(&catalog, &profile, "MelvorBase:Attack", Some(&cancelled));
+        assert!(opts.is_empty());
+
+        let mut memo = UpgradeMemo::default();
+        let upgs = discover_upgrades_memo(
+            &catalog,
+            &profile,
+            &ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: "MelvorBase:Duck".into(),
+            }),
+            &BTreeSet::new(),
+            &mut memo,
+            Some(&cancelled),
+        );
+        assert!(upgs.is_empty());
+        assert!(
+            memo.training.is_empty(),
+            "cancelled discover_upgrades_memo must not cache empty training options"
+        );
+    }
+
+    #[test]
+    fn hunting_setups_and_discover_upgrades_respect_cancellation_without_poisoning_memo() {
+        let mut catalog = GameCatalog::default();
+        catalog.attack_stances.insert(
+            "MelvorBase:Stab".into(),
+            mi2_data::AttackStance {
+                id: "MelvorBase:Stab".into(),
+                display_name: "Stab".into(),
+                icon: String::new(),
+                combat_style: "Melee".into(),
+                evasion_stat: String::new(),
+                accuracy_stat: String::new(),
+                experience_gain: vec![mi2_data::DamageExperienceGain {
+                    skill_id: "MelvorBase:Attack".into(),
+                    experience_per_damage: 4.0,
+                }],
+                bonuses: None,
+            },
+        );
+        let animal = HuntingAnimal {
+            id: "MelvorBase:Boar".into(),
+            display_name: "Boar".into(),
+            icon: String::new(),
+            location: String::new(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: vec![],
+            trap_type: None,
+            base_experience: 10.0,
+            log_to_journal: false,
+            base_journal_tracking_experience: 0.0,
+            base_journal_trapping_experience: 0.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![],
+            surveying_products: vec![],
+            rare_species: vec![],
+            base_rare_species_chance: 0.0,
+            enable_trapless: true,
+            trapless_bonuses: vec![],
+            trapless_requirements: vec![Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Attack".into(),
+                    level: 10,
+                },
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+        catalog.hunting_animals.insert(animal.id.clone(), animal.clone());
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Attack", 1);
+
+        let cancelled = SimJobToken::new();
+        cancelled.cancel();
+
+        // Direct call bypasses discover_upgrades_memo's entry guard and hits hunting_setups.
+        let mut training = BTreeMap::new();
+        let direct = hunting_setups(
+            &catalog,
+            &profile,
+            &animal,
+            &BTreeSet::new(),
+            &mut training,
+            Some(&cancelled),
+        );
+        assert!(direct.is_empty());
+        assert!(
+            training.is_empty(),
+            "cancelled hunting_setups must not insert into training memo"
+        );
+
+        let mut memo = UpgradeMemo::default();
+        let upgs = discover_upgrades_memo(
+            &catalog,
+            &profile,
+            &ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: animal.id.clone(),
+            }),
+            &BTreeSet::new(),
+            &mut memo,
+            Some(&cancelled),
+        );
+        assert!(upgs.is_empty());
+        assert!(memo.training.is_empty());
+        assert!(memo.combat_stance.is_none());
+        assert!(memo.astrology.is_empty());
+        assert!(memo.gear.is_empty());
     }
 }

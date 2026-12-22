@@ -2019,6 +2019,7 @@ export function CalculatorView({
         </p>
       )}
       {/* Target Search & Calculation Mode Controls */}
+      {(!companion || showOptions) && (
       <TargetPicker
         catalog={catalog}
         profile={profile}
@@ -2054,6 +2055,7 @@ export function CalculatorView({
         }
         isRunning={isRunning}
       />
+      )}
 
       </div>
       <PlannerLink

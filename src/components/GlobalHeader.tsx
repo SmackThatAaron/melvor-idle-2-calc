@@ -34,6 +34,7 @@ import { formatAfkScheduleSummary, formatNumber } from "../lib/format";
 import { getGameUiIcon, getSkillIconUrl, type GameUiIconKey } from "../lib/gameIcons";
 import { pickSteamDirectory } from "../lib/ipc";
 import type { PrewarmStatus } from "../lib/prewarmCache";
+import { useGlobalPrewarmStatus, useGlobalSimProgress } from "../lib/simProgressStore";
 import type {
   CatalogIndexDto,
   PlayerProfile,
@@ -79,7 +80,7 @@ export interface GlobalHeaderProps {
   onTogglePreviewLocked: () => void;
   trialDepth: TrialDepth;
   onChangeTrialDepth: (depth: TrialDepth) => void;
-  simProgress: SimProgressState | null;
+  simProgress?: SimProgressState | null;
   onCancelSim: () => void;
   prewarmStatus?: PrewarmStatus | null;
   onRefreshAllSims?: () => void;
@@ -167,7 +168,7 @@ export function GlobalHeader({
   onChangeTrialDepth,
   simProgress,
   onCancelSim,
-  prewarmStatus = null,
+  prewarmStatus,
   onRefreshAllSims,
   onCancelPrewarm,
   onOpenAfkSchedule,
@@ -734,8 +735,15 @@ export function GlobalHeader({
                   {PRESET_PILLS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
                 </select>
               </label>}
-              {layout === "companion" && onRefreshAllSims && catalog && <button className="forge-btn" disabled={prewarmStatus?.running}
-                onClick={() => {setSettingsOpen(false); onRefreshAllSims()}}>Refresh all simulations</button>}
+              {layout === "companion" && onRefreshAllSims && catalog && (
+                <CompanionRefreshButton
+                  prewarmStatusOverride={prewarmStatus}
+                  onRefresh={() => {
+                    setSettingsOpen(false);
+                    onRefreshAllSims();
+                  }}
+                />
+              )}
             </div>
           )}
           {updateState && onReviewUpdate && (
@@ -824,7 +832,7 @@ export function GlobalHeader({
   })();
 
   return (
-    <header className="sticky top-0 z-30 border-b border-[var(--mi2-border)] bg-[var(--mi2-bg)]/92 backdrop-blur-md">
+    <header className="sticky top-0 z-30 border-b border-[var(--mi2-border)] bg-[var(--mi2-bg)]">
       {layout === "companion" ? (
         <>
           <div className="game-header">
@@ -907,10 +915,11 @@ export function GlobalHeader({
               </span>
             </button>
           </div>}
-          {simProgress && <div role="status" className="job-line">
-            {simProgress.label} {Math.round(simProgress.fraction * 100)}% ({formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
-            <button aria-label="Cancel active simulation" onClick={onCancelSim}><XCircle size={16} /></button>
-          </div>}
+          <GlobalSimProgressIndicator
+            variant="companion"
+            simProgressOverride={simProgress}
+            onCancelSim={onCancelSim}
+          />
         </>
       ) : layout === "topbar" ? (
         <div className="flex h-12 items-center justify-between gap-3 px-4">
@@ -946,108 +955,19 @@ export function GlobalHeader({
 
           {/* Right: Live Progress, Active Override Chips, Layout Presets + Customize (Calculator), Settings Popover */}
           <div className="flex shrink-0 items-center gap-2">
-            {simProgress && (
-              <div
-                role="status"
-                className="inline-flex items-center gap-2 rounded-lg border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
-              >
-                <span>
-                  {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
-                  {formatNumber(simProgress.trialsCompleted)}/
-                  {formatNumber(simProgress.trialsTotal)})
-                </span>
-                <button
-                  type="button"
-                  onClick={onCancelSim}
-                  aria-label="Cancel active simulation"
-                  className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
-                >
-                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            )}
+            <GlobalSimProgressIndicator
+              variant="topbar"
+              simProgressOverride={simProgress}
+              onCancelSim={onCancelSim}
+            />
 
             {/* Active Background Prewarm Live Progress Meter / Refresh All Sims button */}
-            {prewarmStatus?.running ? (
-              <div
-                role="status"
-                data-testid="prewarm-status-pill"
-                className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/55 px-2.5 py-1 text-[11px] font-medium text-emerald-100 tabular-nums"
-              >
-                <RefreshCw
-                  className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-300"
-                  aria-hidden="true"
-                />
-                <div className="flex flex-col gap-0.5">
-                  <div className="flex items-center gap-1.5 leading-none">
-                    <span className="mi2-mono font-bold text-emerald-300">
-                      {prewarmStatus.overallPercent}%
-                    </span>
-                    <span className="text-emerald-100/95">
-                      {Math.min(prewarmStatus.completedSteps + 1, prewarmStatus.totalSteps)}/
-                      {prewarmStatus.totalSteps} · {prewarmStatus.currentLabel}
-                    </span>
-                    {prewarmStatus.stepTotal > 0 && (
-                      <span className="mi2-mono text-[10px] text-emerald-300/85">
-                        ({prewarmStatus.stepDone}/{prewarmStatus.stepTotal})
-                      </span>
-                    )}
-                    {prewarmStatus.etaSeconds != null && (
-                      <span className="mi2-mono text-[10px] text-amber-300/90">
-                        ~
-                        {prewarmStatus.etaSeconds >= 60
-                          ? `${Math.floor(prewarmStatus.etaSeconds / 60)}m ${prewarmStatus.etaSeconds % 60}s`
-                          : `${prewarmStatus.etaSeconds}s`}{" "}
-                        left
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div
-                      role="progressbar"
-                      aria-label="Simulation cache prewarm progress"
-                      aria-valuenow={prewarmStatus.overallPercent}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      className="h-1.5 w-36 overflow-hidden rounded-full bg-slate-900/90"
-                    >
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-amber-300 transition-[width] duration-150"
-                        style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
-                      />
-                    </div>
-                    {prewarmStatus.currentItemName && (
-                      <span className="max-w-[130px] truncate text-[10px] text-slate-400">
-                        {prewarmStatus.currentItemName}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                {onCancelPrewarm && (
-                  <button
-                    type="button"
-                    onClick={onCancelPrewarm}
-                    aria-label="Cancel background prewarm"
-                    className="ml-0.5 text-emerald-300 hover:text-[var(--mi2-crimson)]"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            ) : (
-              onRefreshAllSims &&
-              catalog && (
-                <button
-                  type="button"
-                  onClick={onRefreshAllSims}
-                  title="Recalculate and cache all Money Guides, Combat Leveling, and Upgrades ROI for your current character"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] transition hover:border-emerald-500/45 hover:text-emerald-200"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden md:inline">Refresh All Sims</span>
-                </button>
-              )
-            )}
+            <GlobalPrewarmStatusControl
+              prewarmStatusOverride={prewarmStatus}
+              catalogPresent={Boolean(catalog)}
+              onRefreshAllSims={onRefreshAllSims}
+              onCancelPrewarm={onCancelPrewarm}
+            />
 
             {/* Quiet override badges so defaults stay calm */}
             {previewLocked && (
@@ -1354,24 +1274,11 @@ export function GlobalHeader({
               <FolderSearch className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
 
-            {simProgress && (
-              <div
-                role="status"
-                className="inline-flex items-center gap-2 rounded-md border border-[var(--mi2-sky)]/40 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
-              >
-                <span>
-                  {simProgress.label} {Math.round(simProgress.fraction * 100)}%
-                </span>
-                <button
-                  type="button"
-                  onClick={onCancelSim}
-                  aria-label="Cancel active simulation"
-                  className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
-                >
-                  <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            )}
+            <GlobalSimProgressIndicator
+              variant="standalone"
+              simProgressOverride={simProgress}
+              onCancelSim={onCancelSim}
+            />
 
             {renderSettingsPopover()}
           </div>
@@ -1379,14 +1286,7 @@ export function GlobalHeader({
       )}
 
       {/* Full-width slim live progress bar along bottom edge of topbar while prewarming */}
-      {prewarmStatus?.running && (
-        <div className="h-[2.5px] w-full overflow-hidden bg-slate-900/80">
-          <div
-            className="h-full bg-teal-500 transition-[width] duration-150"
-            style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
-          />
-        </div>
-      )}
+      <GlobalPrewarmTopBar prewarmStatusOverride={prewarmStatus} />
 
       {/* Steam Folder Picker Modal */}
       <dialog
@@ -1548,5 +1448,208 @@ export function GlobalHeader({
         </div>
       </dialog>
     </header>
+  );
+}
+
+function GlobalSimProgressIndicator({
+  variant,
+  simProgressOverride,
+  onCancelSim,
+}: {
+  variant: "companion" | "topbar" | "standalone";
+  simProgressOverride?: SimProgressState | null;
+  onCancelSim: () => void;
+}) {
+  const storeProgress = useGlobalSimProgress();
+  const simProgress = simProgressOverride !== undefined ? simProgressOverride : storeProgress;
+  if (!simProgress) return null;
+
+  if (variant === "companion") {
+    return (
+      <div role="status" className="job-line">
+        {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
+        {formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
+        <button aria-label="Cancel active simulation" onClick={onCancelSim}>
+          <XCircle size={16} />
+        </button>
+      </div>
+    );
+  }
+  if (variant === "topbar") {
+    return (
+      <div
+        role="status"
+        className="inline-flex items-center gap-2 rounded-lg border border-[var(--mi2-sky)]/35 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
+      >
+        <span>
+          {simProgress.label} {Math.round(simProgress.fraction * 100)}% (
+          {formatNumber(simProgress.trialsCompleted)}/{formatNumber(simProgress.trialsTotal)})
+        </span>
+        <button
+          type="button"
+          onClick={onCancelSim}
+          aria-label="Cancel active simulation"
+          className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
+        >
+          <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div
+      role="status"
+      className="inline-flex items-center gap-2 rounded-md border border-[var(--mi2-sky)]/40 bg-[var(--mi2-sky)]/10 px-2.5 py-1 text-[11px] text-[#9ec5fc] tabular-nums"
+    >
+      <span>
+        {simProgress.label} {Math.round(simProgress.fraction * 100)}%
+      </span>
+      <button
+        type="button"
+        onClick={onCancelSim}
+        aria-label="Cancel active simulation"
+        className="text-[#9ec5fc] hover:text-[var(--mi2-crimson)]"
+      >
+        <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
+function CompanionRefreshButton({
+  prewarmStatusOverride,
+  onRefresh,
+}: {
+  prewarmStatusOverride?: PrewarmStatus | null;
+  onRefresh: () => void;
+}) {
+  const storeStatus = useGlobalPrewarmStatus();
+  const prewarmStatus =
+    prewarmStatusOverride !== undefined ? prewarmStatusOverride : storeStatus;
+  return (
+    <button className="forge-btn" disabled={prewarmStatus?.running} onClick={onRefresh}>
+      Refresh all simulations
+    </button>
+  );
+}
+
+function GlobalPrewarmStatusControl({
+  prewarmStatusOverride,
+  catalogPresent,
+  onRefreshAllSims,
+  onCancelPrewarm,
+}: {
+  prewarmStatusOverride?: PrewarmStatus | null;
+  catalogPresent: boolean;
+  onRefreshAllSims?: () => void;
+  onCancelPrewarm?: () => void;
+}) {
+  const storeStatus = useGlobalPrewarmStatus();
+  const prewarmStatus =
+    prewarmStatusOverride !== undefined ? prewarmStatusOverride : storeStatus;
+
+  if (prewarmStatus?.running) {
+    return (
+      <div
+        role="status"
+        data-testid="prewarm-status-pill"
+        className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/55 px-2.5 py-1 text-[11px] font-medium text-emerald-100 tabular-nums"
+      >
+        <RefreshCw
+          className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-300"
+          aria-hidden="true"
+        />
+        <div className="flex flex-col gap-0.5">
+          <div className="flex items-center gap-1.5 leading-none">
+            <span className="mi2-mono font-bold text-emerald-300">
+              {prewarmStatus.overallPercent}%
+            </span>
+            <span className="text-emerald-100/95">
+              {Math.min(prewarmStatus.completedSteps + 1, prewarmStatus.totalSteps)}/
+              {prewarmStatus.totalSteps} · {prewarmStatus.currentLabel}
+            </span>
+            {prewarmStatus.stepTotal > 0 && (
+              <span className="mi2-mono text-[10px] text-emerald-300/85">
+                ({prewarmStatus.stepDone}/{prewarmStatus.stepTotal})
+              </span>
+            )}
+            {prewarmStatus.etaSeconds != null && (
+              <span className="mi2-mono text-[10px] text-amber-300/90">
+                ~
+                {prewarmStatus.etaSeconds >= 60
+                  ? `${Math.floor(prewarmStatus.etaSeconds / 60)}m ${prewarmStatus.etaSeconds % 60}s`
+                  : `${prewarmStatus.etaSeconds}s`}{" "}
+                left
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <div
+              role="progressbar"
+              aria-label="Simulation cache prewarm progress"
+              aria-valuenow={prewarmStatus.overallPercent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="h-1.5 w-36 overflow-hidden rounded-full bg-slate-900/90"
+            >
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-amber-300 transition-[width] duration-150"
+                style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
+              />
+            </div>
+            {prewarmStatus.currentItemName && (
+              <span className="max-w-[130px] truncate text-[10px] text-slate-400">
+                {prewarmStatus.currentItemName}
+              </span>
+            )}
+          </div>
+        </div>
+        {onCancelPrewarm && (
+          <button
+            type="button"
+            onClick={onCancelPrewarm}
+            aria-label="Cancel background prewarm"
+            className="ml-0.5 text-emerald-300 hover:text-[var(--mi2-crimson)]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (onRefreshAllSims && catalogPresent) {
+    return (
+      <button
+        type="button"
+        onClick={onRefreshAllSims}
+        title="Recalculate and cache all Money Guides, Combat Leveling, and Upgrades ROI for your current character"
+        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--mi2-text-muted)] transition hover:border-emerald-500/45 hover:text-emerald-200"
+      >
+        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+        <span className="hidden md:inline">Refresh All Sims</span>
+      </button>
+    );
+  }
+
+  return null;
+}
+
+function GlobalPrewarmTopBar({
+  prewarmStatusOverride,
+}: {
+  prewarmStatusOverride?: PrewarmStatus | null;
+}) {
+  const storeStatus = useGlobalPrewarmStatus();
+  const prewarmStatus =
+    prewarmStatusOverride !== undefined ? prewarmStatusOverride : storeStatus;
+  if (!prewarmStatus?.running) return null;
+  return (
+    <div className="h-[2.5px] w-full overflow-hidden bg-slate-900/80">
+      <div
+        className="h-full bg-teal-500 transition-[width] duration-150"
+        style={{ width: `${Math.max(3, prewarmStatus.overallPercent)}%` }}
+      />
+    </div>
   );
 }

@@ -10,6 +10,11 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
+import {
+  baseActivityKey,
+  chainTargetKey as lookupChainTargetKey,
+  getCatalogLookup,
+} from "../../lib/catalogLookup";
 import { GameIcon } from "../../components/GameIcon";
 import { shortEntityId } from "../../lib/format";
 import {
@@ -118,91 +123,35 @@ export function isTier1DisabledEntity(
 }
 
 export function chainTargetKey(target: ChainTarget): string {
-  if ("Item" in target) return `Item:${target.Item.item_id}`;
-  if ("Currency" in target) return `Currency:${target.Currency.currency_id}`;
-  if ("Combat" in target) {
-    const ct = target.Combat;
-    if ("Enemy" in ct) return `Combat:Enemy:${ct.Enemy}`;
-    if ("EnemyInArea" in ct) {
-      return `Combat:EnemyInArea:${ct.EnemyInArea.enemy_id}:${ct.EnemyInArea.area_id}`;
-    }
-    if ("Dungeon" in ct) return `Combat:Dungeon:${ct.Dungeon}`;
-    return `Combat:SlayerMaster:${ct.SlayerMaster}`;
-  }
-  if ("SkillAction" in target) {
-    const sa = target.SkillAction;
-    if ("Woodcutting" in sa) return `SkillAction:Woodcutting:${sa.Woodcutting.recipe_id}`;
-    if ("Mining" in sa) return `SkillAction:Mining:${sa.Mining.recipe_id}`;
-    if ("Fishing" in sa) {
-      return `SkillAction:Fishing:${sa.Fishing.recipe_id}:${sa.Fishing.priority_product_id ?? ""}`;
-    }
-    if ("Artisan" in sa) {
-      return `SkillAction:Artisan:${sa.Artisan.skill_id}:${sa.Artisan.recipe_id}:${sa.Artisan.alternative_reward_mode_id ?? ""}`;
-    }
-    if ("Cooking" in sa) return `SkillAction:Cooking:${sa.Cooking.recipe_id}`;
-    if ("Herblore" in sa) return `SkillAction:Herblore:${sa.Herblore.recipe_id}`;
-    if ("Firemaking" in sa) return `SkillAction:Firemaking:${sa.Firemaking.recipe_id}`;
-    if ("Hunting" in sa) return `SkillAction:Hunting:${sa.Hunting.animal_id}`;
-    if ("Agility" in sa) return `SkillAction:Agility:${sa.Agility.course_id}:${sa.Agility.path_id}`;
-    if ("Thieving" in sa) return `SkillAction:Thieving:${sa.Thieving.recipe_id}`;
-    return `SkillAction:Astrology:${sa.Astrology.constellation_id}`;
-  }
-  const pa = target.Passive;
-  if ("Farming" in pa) return `Passive:Farming:${pa.Farming.recipe_id}`;
-  if ("GrainMill" in pa) return `Passive:GrainMill:${pa.GrainMill.recipe_id}`;
-  return `Passive:Ranching:${pa.Ranching.animal_id}:${pa.Ranching.target_item_id ?? ""}`;
+  return lookupChainTargetKey(target);
 }
 
 export function artisanModesForRecipe(catalog: CatalogIndexDto, skillId: string, recipeId: string) {
-  const recipe = catalog.recipes.find(
-    (r) => r.kind === "artisan" && r.skill_id === skillId && r.id === recipeId,
-  );
+  const lookup = getCatalogLookup(catalog);
+  const recipe = lookup.artisanRecipesBySkillAndId.get(`${skillId}::${recipeId}`);
   if (!recipe || isTier1DisabledEntity(recipe.id, recipe.display_name, recipe.category)) return [];
   const category = recipe.category;
-  return (catalog.artisan_reward_modes ?? []).filter((mode) => {
-    if (mode.skill_id !== skillId) return false;
+  return (lookup.artisanRewardModesBySkill.get(skillId) ?? []).filter((mode) => {
     if (category && mode.disallowed_categories.includes(category)) return false;
     return !mode.allowed_categories.length || (category != null && mode.allowed_categories.includes(category));
   });
-}
-
-function baseActivityKey(target: ChainTarget): string | null {
-  if ("SkillAction" in target) {
-    const sa = target.SkillAction;
-    if ("Woodcutting" in sa) return `sa:Woodcutting:${sa.Woodcutting.recipe_id}`;
-    if ("Mining" in sa) return `sa:Mining:${sa.Mining.recipe_id}`;
-    if ("Fishing" in sa) return `sa:Fishing:${sa.Fishing.recipe_id}`;
-    if ("Artisan" in sa) return `sa:Artisan:${sa.Artisan.skill_id}:${sa.Artisan.recipe_id}`;
-    if ("Cooking" in sa) return `sa:Cooking:${sa.Cooking.recipe_id}`;
-    if ("Herblore" in sa) return `sa:Herblore:${sa.Herblore.recipe_id}`;
-    if ("Firemaking" in sa) return `sa:Firemaking:${sa.Firemaking.recipe_id}`;
-    if ("Hunting" in sa) return `sa:Hunting:${sa.Hunting.animal_id}`;
-    if ("Agility" in sa) return `sa:Agility:${sa.Agility.course_id}:${sa.Agility.path_id}`;
-    if ("Thieving" in sa) return `sa:Thieving:${sa.Thieving.recipe_id}`;
-    return `sa:Astrology:${sa.Astrology.constellation_id}`;
-  }
-  if ("Passive" in target) {
-    const pa = target.Passive;
-    if ("Farming" in pa) return `pa:Farming:${pa.Farming.recipe_id}`;
-    if ("GrainMill" in pa) return `pa:GrainMill:${pa.GrainMill.recipe_id}`;
-    return `pa:Ranching:${pa.Ranching.animal_id}`;
-  }
-  return null;
 }
 
 export function recipeForTarget(target: ChainTarget | null, catalog: CatalogIndexDto | null) {
   if (!catalog || !target) return undefined;
   const baseKey = baseActivityKey(target);
   if (!baseKey) return undefined;
-  const exactKey = chainTargetKey(target);
-  return catalog.recipes.find((r) => chainTargetKey(r.target) === exactKey)
-    ?? catalog.recipes.find((r) => baseActivityKey(r.target) === baseKey);
+  const lookup = getCatalogLookup(catalog);
+  const exactKey = lookupChainTargetKey(target);
+  return lookup.recipesByExactTargetKey.get(exactKey)
+    ?? lookup.recipesByBaseActivityKey.get(baseKey);
 }
 
 function fallbackDescribeActivityTarget(
   target: ChainTarget,
   catalog: CatalogIndexDto | null,
 ): { label: string; subtitle: string; iconUrl: string | null } {
+  const lookup = catalog ? getCatalogLookup(catalog) : null;
   if ("SkillAction" in target) {
     const sa = target.SkillAction;
     if ("Woodcutting" in sa) {
@@ -228,7 +177,7 @@ function fallbackDescribeActivityTarget(
     }
     if ("Artisan" in sa) {
       const skillName =
-        catalog?.skills.find((s) => s.id === sa.Artisan.skill_id)?.display_name ??
+        lookup?.skillsById.get(sa.Artisan.skill_id)?.display_name ??
         shortEntityId(sa.Artisan.skill_id);
       return {
         label: shortEntityId(sa.Artisan.recipe_id),
@@ -258,7 +207,7 @@ function fallbackDescribeActivityTarget(
       };
     }
     if ("Hunting" in sa) {
-      const animal = catalog?.hunting_animals.find((a) => a.id === sa.Hunting.animal_id);
+      const animal = lookup?.huntingAnimalsById.get(sa.Hunting.animal_id);
       return {
         label: animal?.display_name ?? shortEntityId(sa.Hunting.animal_id),
         subtitle: "Hunting",
@@ -268,7 +217,7 @@ function fallbackDescribeActivityTarget(
       };
     }
     if ("Agility" in sa) {
-      const course = catalog?.agility_courses.find((c) => c.id === sa.Agility.course_id);
+      const course = lookup?.agilityCoursesById.get(sa.Agility.course_id);
       const path = course?.paths.find((p) => p.id === sa.Agility.path_id);
       return {
         label: course
@@ -289,9 +238,7 @@ function fallbackDescribeActivityTarget(
         iconUrl: resolveIconForEntity(catalog, sa.Thieving.recipe_id, "MelvorBase:Thieving"),
       };
     }
-    const constellation = catalog?.astrology_constellations.find(
-      (c) => c.id === sa.Astrology.constellation_id,
-    );
+    const constellation = lookup?.astrologyConstellationsById.get(sa.Astrology.constellation_id);
     return {
       label: constellation?.display_name ?? shortEntityId(sa.Astrology.constellation_id),
       subtitle: "Astrology",
@@ -316,7 +263,7 @@ function fallbackDescribeActivityTarget(
         iconUrl: resolveIconForEntity(catalog, pa.GrainMill.recipe_id, "MelvorBase:Farming"),
       };
     }
-    const animal = catalog?.ranching_animals.find((a) => a.id === pa.Ranching.animal_id);
+    const animal = lookup?.ranchingAnimalsById.get(pa.Ranching.animal_id);
     return {
       label: animal?.display_name ?? shortEntityId(pa.Ranching.animal_id),
       subtitle: "Ranching",
@@ -338,24 +285,25 @@ export function resolveIconForEntity(
   skillId?: string | null,
 ): string | null {
   if (!catalog) return null;
+  const lookup = getCatalogLookup(catalog);
   if (entityId) {
     const direct = catalog.icon_urls[entityId];
     if (direct) return direct;
-    const item = catalog.items.find((i) => i.id === entityId);
+    const item = lookup.itemsById.get(entityId);
     if (item?.icon_url) return item.icon_url;
-    const enemy = catalog.enemies.find((e) => e.id === entityId);
+    const enemy = lookup.enemiesById.get(entityId);
     if (enemy?.icon_url) return enemy.icon_url;
-    const dungeon = catalog.dungeons.find((d) => d.id === entityId);
+    const dungeon = lookup.dungeonsById.get(entityId);
     if (dungeon?.icon_url) return dungeon.icon_url;
-    const slayer = catalog.slayer_masters.find((m) => m.id === entityId);
+    const slayer = lookup.slayerMastersById.get(entityId);
     if (slayer?.icon_url) return slayer.icon_url;
-    const currency = catalog.currencies.find((c) => c.id === entityId);
+    const currency = lookup.currenciesById.get(entityId);
     if (currency?.icon_url) return currency.icon_url;
-    const recipe = catalog.recipes.find((r) => r.id === entityId);
+    const recipe = lookup.recipesById.get(entityId);
     if (recipe?.icon_url) return recipe.icon_url;
   }
   if (skillId) {
-    const skill = catalog.skills.find((s) => s.id === skillId);
+    const skill = lookup.skillsById.get(skillId);
     if (skill?.icon_url) return skill.icon_url;
   }
   return null;
@@ -364,10 +312,11 @@ export function resolveIconForEntity(
 export function ranchingProduct(target: ChainTarget | null, catalog: CatalogIndexDto | null) {
   if (!target || !("Passive" in target) || !("Ranching" in target.Passive)) return null;
   const { animal_id, target_item_id } = target.Passive.Ranching;
-  const animal = catalog?.ranching_animals.find((a) => a.id === animal_id);
+  const lookup = catalog ? getCatalogLookup(catalog) : null;
+  const animal = lookup?.ranchingAnimalsById.get(animal_id);
   const id = target_item_id ?? animal?.products[0]?.item_id;
   if (!id) return null;
-  const item = catalog?.items.find((i) => i.id === id);
+  const item = lookup?.itemsById.get(id);
   return {
     item,
     label: item?.display_name ?? shortEntityId(id),
@@ -383,8 +332,9 @@ export function describeChainTarget(
   if (!target) {
     return { label: "Select a target…", subtitle: "", iconUrl: null };
   }
+  const lookup = catalog ? getCatalogLookup(catalog) : null;
   if ("Item" in target) {
-    const item = catalog?.items.find((i) => i.id === target.Item.item_id);
+    const item = lookup?.itemsById.get(target.Item.item_id);
     return {
       label: item?.display_name ?? shortEntityId(target.Item.item_id),
       subtitle: "Item",
@@ -392,7 +342,7 @@ export function describeChainTarget(
     };
   }
   if ("Currency" in target) {
-    const cur = catalog?.currencies.find((c) => c.id === target.Currency.currency_id);
+    const cur = lookup?.currenciesById.get(target.Currency.currency_id);
     return {
       label: cur?.display_name ?? shortEntityId(target.Currency.currency_id),
       subtitle: "Currency",
@@ -402,7 +352,7 @@ export function describeChainTarget(
   if ("Combat" in target) {
     const ct = target.Combat;
     if ("Enemy" in ct) {
-      const e = catalog?.enemies.find((x) => x.id === ct.Enemy);
+      const e = lookup?.enemiesById.get(ct.Enemy);
       return {
         label: e?.display_name ?? shortEntityId(ct.Enemy),
         subtitle: "Combat Enemy",
@@ -410,8 +360,8 @@ export function describeChainTarget(
       };
     }
     if ("EnemyInArea" in ct) {
-      const e = catalog?.enemies.find((x) => x.id === ct.EnemyInArea.enemy_id);
-      const area = catalog?.combat_areas.find((a) => a.id === ct.EnemyInArea.area_id);
+      const e = lookup?.enemiesById.get(ct.EnemyInArea.enemy_id);
+      const area = lookup?.combatAreasById.get(ct.EnemyInArea.area_id);
       return {
         label: e?.display_name ?? shortEntityId(ct.EnemyInArea.enemy_id),
         subtitle: area ? `Combat · ${area.display_name}` : "Combat Enemy",
@@ -419,14 +369,14 @@ export function describeChainTarget(
       };
     }
     if ("Dungeon" in ct) {
-      const d = catalog?.dungeons.find((x) => x.id === ct.Dungeon);
+      const d = lookup?.dungeonsById.get(ct.Dungeon);
       return {
         label: d?.display_name ?? shortEntityId(ct.Dungeon),
         subtitle: "Dungeon",
         iconUrl: d?.icon_url ?? resolveIconForEntity(catalog, ct.Dungeon),
       };
     }
-    const sm = catalog?.slayer_masters.find((x) => x.id === ct.SlayerMaster);
+    const sm = lookup?.slayerMastersById.get(ct.SlayerMaster);
     return {
       label: sm?.display_name ?? shortEntityId(ct.SlayerMaster),
       subtitle: "Slayer Master",
@@ -439,7 +389,7 @@ export function describeChainTarget(
     const matchingRecipe = recipeForTarget(target, catalog);
     if (matchingRecipe) {
       const skillName =
-        catalog?.skills.find((s) => s.id === matchingRecipe.skill_id)?.display_name ??
+        lookup?.skillsById.get(matchingRecipe.skill_id)?.display_name ??
         shortEntityId(matchingRecipe.skill_id);
       return {
         label: matchingRecipe.display_name,

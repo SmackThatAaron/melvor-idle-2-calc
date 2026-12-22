@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight, Lock, RefreshCw, Search, Square } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { GameIcon } from "../../components/GameIcon";
+import { getCatalogLookup } from "../../lib/catalogLookup";
 import { formatHours, formatNumber } from "../../lib/format";
 import { getGameUiIcon } from "../../lib/gameIcons";
 import {
@@ -58,6 +59,8 @@ function Rate({ value, max, gold }: { value: number; max: number; gold?: boolean
   );
 }
 
+export const TRAINING_PAGE_SIZE = 80;
+
 export function TrainingMethods({
   skillId,
   sort: { key: sort, descending },
@@ -83,8 +86,13 @@ export function TrainingMethods({
   onSearch,
 }: TrainingProps) {
   const [draft, setDraft] = useState<string | null>(null);
-  const skill = catalog.skills.find((s) => s.id === skillId);
-  if (!skill) return null;
+  const [visibleLimit, setVisibleLimit] = useState(TRAINING_PAGE_SIZE);
+  useEffect(() => {
+    setVisibleLimit(TRAINING_PAGE_SIZE);
+  }, [skillId, search, sort, descending, bank, showLocked]);
+
+  const lookup = useMemo(() => getCatalogLookup(catalog), [catalog]);
+  const skill = lookup.skillsById.get(skillId);
   const player = profile.skills[skillId];
   const current = player?.level ?? 1;
   const xp = Math.max(standardXpForLevel(current), player?.xp ?? 0);
@@ -95,36 +103,48 @@ export function TrainingMethods({
     current >= MAX_LIVE_SKILL_LEVEL
       ? 100
       : Math.min(100, (100 * (xp - floor)) / Math.max(1, standardXpForLevel(next) - floor));
-  const group = rows.map((row) => {
-    const recipe = recipeForTarget(row.target, catalog);
-    const estimate = estimateTrainingGoal(row, skillId, remaining);
-    const required = recipe ? skillRequirementLevel(recipe.requirements, skillId) : 0;
-    const area =
-      "Combat" in row.target && "EnemyInArea" in row.target.Combat
-        ? row.target.Combat.EnemyInArea.area_id
-        : null;
-    return {
-      row,
-      recipe,
-      estimate,
-      time: estimate.limited ? Infinity : estimate.hours ?? Infinity,
-      level: required,
-      xp: trainingXp(row, skillId),
-      gp: row.true_net_gp_per_hr,
-      area: area && catalog.combat_areas.find((a) => a.id === area)?.display_name,
-    };
-  });
-  group.sort(
-    (a, b) =>
-      Number(!!a.row.blocked_reason) - Number(!!b.row.blocked_reason) ||
-      (sort === "time" && Number(!Number.isFinite(a.time)) - Number(!Number.isFinite(b.time))) ||
-      (descending ? b[sort] - a[sort] : a[sort] - b[sort]) ||
-      b.xp - a.xp ||
-      b.gp - a.gp ||
-      a.row.display_name.localeCompare(b.row.display_name),
-  );
-  const bestXp = Math.max(0, ...group.map((r) => r.xp));
-  const maxGold = Math.max(0, ...group.map((r) => Math.abs(r.gp)));
+  const { group, bestXp, maxGold } = useMemo(() => {
+    const items = rows.map((row) => {
+      const recipe = recipeForTarget(row.target, catalog);
+      const estimate = estimateTrainingGoal(row, skillId, remaining);
+      const required = recipe ? skillRequirementLevel(recipe.requirements, skillId) : 0;
+      const area =
+        "Combat" in row.target && "EnemyInArea" in row.target.Combat
+          ? row.target.Combat.EnemyInArea.area_id
+          : null;
+      return {
+        row,
+        recipe,
+        estimate,
+        time: estimate.limited ? Infinity : estimate.hours ?? Infinity,
+        level: required,
+        xp: trainingXp(row, skillId),
+        gp: row.true_net_gp_per_hr,
+        area: area && lookup.combatAreasById.get(area)?.display_name,
+      };
+    });
+    items.sort(
+      (a, b) =>
+        Number(!!a.row.blocked_reason) - Number(!!b.row.blocked_reason) ||
+        (sort === "time" && Number(!Number.isFinite(a.time)) - Number(!Number.isFinite(b.time))) ||
+        (descending ? b[sort] - a[sort] : a[sort] - b[sort]) ||
+        b.xp - a.xp ||
+        b.gp - a.gp ||
+        a.row.display_name.localeCompare(b.row.display_name),
+    );
+    let maxXp = 0;
+    let maxGp = 0;
+    for (const r of items) {
+      if (r.xp > maxXp) maxXp = r.xp;
+      const absGp = Math.abs(r.gp);
+      if (absGp > maxGp) maxGp = absGp;
+    }
+    return { group: items, bestXp: maxXp, maxGold: maxGp };
+  }, [rows, catalog, lookup, skillId, remaining, sort, descending]);
+
+  if (!skill) return null;
+  const displayedGroup = group.length > visibleLimit ? group.slice(0, visibleLimit) : group;
+  const colCount = (skill.is_combat ? 0 : 1) + (current < MAX_LIVE_SKILL_LEVEL ? 1 : 0) + 4;
   const commitLevel = () => {
     if (draft != null && draft.trim() && Number.isFinite(Number(draft))) {
       onLevel(Math.min(MAX_LIVE_SKILL_LEVEL, Math.max(next, Math.trunc(Number(draft)))));
@@ -252,7 +272,16 @@ export function TrainingMethods({
             No {skill.display_name} XP with the current combat setup. Check your loadout and stance.
           </p>
         )}
-        <div className="training-scroll">
+        <div
+          className="training-scroll"
+          onScroll={(e) => {
+            if (visibleLimit >= group.length) return;
+            const el = e.currentTarget;
+            if (el.scrollTop + el.clientHeight >= el.scrollHeight - 400) {
+              setVisibleLimit((prev) => Math.min(group.length, prev + TRAINING_PAGE_SIZE));
+            }
+          }}
+        >
           <table aria-label={skill.display_name + " XP and gold per hour"}>
             <thead>
               <tr>
@@ -265,7 +294,7 @@ export function TrainingMethods({
               </tr>
             </thead>
             <tbody>
-              {group.map(({ row, recipe, estimate, level: required, xp: rate, gp, area }) => {
+              {displayedGroup.map(({ row, recipe, estimate, level: required, xp: rate, gp, area }) => {
                 const { hours, limited, basis } = estimate;
                 const status = row.requirement_status;
                 const locked = status !== "Unlocked";
@@ -281,7 +310,7 @@ export function TrainingMethods({
                     ? row.target.SkillAction.Fishing.priority_product_id
                     : null;
                 const icon =
-                  (priorityFish && catalog.items.find((i) => i.id === priorityFish)?.icon_url) ||
+                  (priorityFish && lookup.itemsById.get(priorityFish)?.icon_url) ||
                   recipe?.icon_url ||
                   catalog.icon_urls?.[row.icon] ||
                   (row.icon && !row.icon.startsWith("res://")
@@ -364,6 +393,33 @@ export function TrainingMethods({
                   </tr>
                 );
               })}
+              {group.length > displayedGroup.length && (
+                <tr className="training-load-more">
+                  <td colSpan={colCount}>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <span>
+                        Showing {formatNumber(displayedGroup.length)} of {formatNumber(group.length)} methods
+                      </span>
+                      <button
+                        type="button"
+                        className="forge-btn"
+                        onClick={() =>
+                          setVisibleLimit((prev) => Math.min(group.length, prev + 100))
+                        }
+                      >
+                        Load {formatNumber(Math.min(100, group.length - displayedGroup.length))} more
+                      </button>
+                      <button
+                        type="button"
+                        className="forge-btn"
+                        onClick={() => setVisibleLimit(group.length)}
+                      >
+                        Show all ({formatNumber(group.length)})
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
           {group.length === 0 && !error && (

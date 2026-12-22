@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -155,7 +155,62 @@ impl MicroBracketEntry {
 }
 
 const BRACKET_SHARDS: usize = 32;
-type BracketBucket = Vec<(MicroBracketKey, Option<Arc<MicroBracketEntry>>)>;
+pub const DEFAULT_MAX_ENTRIES_PER_SHARD: usize = 64;
+type ShardBucketEntry = (u64, MicroBracketKey, Option<Arc<MicroBracketEntry>>);
+
+#[derive(Debug, Default)]
+struct ShardEntries {
+    next_seq: u64,
+    buckets: FxHashMap<u64, Vec<ShardBucketEntry>>,
+    fifo: VecDeque<(u64, u64)>,
+}
+
+impl ShardEntries {
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.fifo.clear();
+    }
+
+    fn count_some(&self) -> usize {
+        self.buckets
+            .values()
+            .flat_map(|b| b.iter())
+            .filter(|(_, _, entry)| entry.is_some())
+            .count()
+    }
+
+    fn insert(
+        &mut self,
+        bucket: u64,
+        key: MicroBracketKey,
+        entry: Option<Arc<MicroBracketEntry>>,
+        max_entries: usize,
+    ) -> Option<Arc<MicroBracketEntry>> {
+        let items = self.buckets.entry(bucket).or_default();
+        if let Some((_, _, existing)) = items.iter().find(|(_, k, _)| k == &key) {
+            return existing.clone();
+        }
+        while self.fifo.len() >= max_entries {
+            let Some((old_bucket, old_seq)) = self.fifo.pop_front() else {
+                break;
+            };
+            if let Some(old_items) = self.buckets.get_mut(&old_bucket) {
+                old_items.retain(|(seq, _, _)| *seq != old_seq);
+                if old_items.is_empty() {
+                    self.buckets.remove(&old_bucket);
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.fifo.push_back((bucket, seq));
+        self.buckets
+            .entry(bucket)
+            .or_default()
+            .push((seq, key, entry.clone()));
+        entry
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn hash_bracket_key_fields(
@@ -231,7 +286,8 @@ pub struct MicroBracketCache {
     pub(crate) rankings: crate::runner::ranking_cache::RankingCache,
     pub(crate) prices: crate::chain::probes::PricePool,
     sample_count: usize,
-    entries: [RwLock<FxHashMap<u64, BracketBucket>>; BRACKET_SHARDS],
+    max_entries_per_shard: usize,
+    entries: [RwLock<ShardEntries>; BRACKET_SHARDS],
     in_flight: Mutex<FxHashMap<MicroBracketKey, InFlightSlot>>,
 }
 
@@ -247,11 +303,16 @@ impl MicroBracketCache {
     }
 
     pub fn with_sample_count(sample_count: usize) -> Self {
+        Self::with_capacity(sample_count, DEFAULT_MAX_ENTRIES_PER_SHARD)
+    }
+
+    pub fn with_capacity(sample_count: usize, max_entries_per_shard: usize) -> Self {
         Self {
             rankings: Default::default(),
             prices: Default::default(),
             sample_count: sample_count.max(8),
-            entries: std::array::from_fn(|_| RwLock::new(FxHashMap::default())),
+            max_entries_per_shard: max_entries_per_shard.max(1),
+            entries: std::array::from_fn(|_| RwLock::new(ShardEntries::default())),
             in_flight: Mutex::new(FxHashMap::default()),
         }
     }
@@ -260,20 +321,14 @@ impl MicroBracketCache {
         self.sample_count
     }
 
+    pub fn max_entries_per_shard(&self) -> usize {
+        self.max_entries_per_shard
+    }
+
     pub fn len(&self) -> usize {
         self.entries
             .iter()
-            .map(|shard| {
-                shard
-                    .read()
-                    .map(|g| {
-                        g.values()
-                            .flat_map(|b| b.iter())
-                            .filter(|(_, entry)| entry.is_some())
-                            .count()
-                    })
-                    .unwrap_or(0)
-            })
+            .map(|shard| shard.read().map(|g| g.count_some()).unwrap_or(0))
             .sum()
     }
 
@@ -378,8 +433,8 @@ impl MicroBracketCache {
         };
 
         if let Ok(guard) = shard.read()
-            && let Some(items) = guard.get(&bucket)
-            && let Some((_, existing)) = items.iter().find(|(k, _)| {
+            && let Some(items) = guard.buckets.get(&bucket)
+            && let Some((_, _, existing)) = items.iter().find(|(_, k, _)| {
                 bracket_key_matches(
                     k,
                     target_id,
@@ -417,8 +472,8 @@ impl MicroBracketCache {
             let mut map = self.in_flight.lock().ok()?;
             // Re-check populated cache under lock in case the prior leader just finished
             if let Ok(guard) = shard.read()
-                && let Some(items) = guard.get(&bucket)
-                && let Some((_, existing)) = items.iter().find(|(k, _)| k == &key)
+                && let Some(items) = guard.buckets.get(&bucket)
+                && let Some((_, _, existing)) = items.iter().find(|(_, k, _)| k == &key)
             {
                 store_handle(existing);
                 return existing.clone();
@@ -437,8 +492,8 @@ impl MicroBracketCache {
 
         // Re-check entries after acquiring slot lock (leader may have already inserted)
         if let Ok(guard) = shard.read()
-            && let Some(items) = guard.get(&bucket)
-            && let Some((_, existing)) = items.iter().find(|(k, _)| k == &key)
+            && let Some(items) = guard.buckets.get(&bucket)
+            && let Some((_, _, existing)) = items.iter().find(|(_, k, _)| k == &key)
         {
             let res = existing.clone();
             *slot_guard = Some(res.clone());
@@ -483,13 +538,7 @@ impl MicroBracketCache {
             return None;
         }
         let result = if let Ok(mut guard) = shard.write() {
-            let items = guard.entry(bucket).or_default();
-            if let Some((_, existing)) = items.iter().find(|(k, _)| k == &key) {
-                existing.clone()
-            } else {
-                items.push((key, entry.clone()));
-                entry
-            }
+            guard.insert(bucket, key, entry, self.max_entries_per_shard)
         } else {
             entry
         };
@@ -2068,5 +2117,65 @@ mod tests {
             is_activated: true,
         });
         assert!(!can_safely_bootstrap_next(&catalog, &rare_session, &synthetic_entry));
+    }
+
+    #[test]
+    fn shard_entries_enforce_fifo_cap_and_remove_empty_buckets() {
+        let key_for = |target: &str| MicroBracketKey {
+            target_id: target.to_owned(),
+            area_id: None,
+            is_dungeon: false,
+            fighting_slayer_task: false,
+            slayer_master_id: None,
+            loadout_hash: 1,
+            level_bracket: CombatLevelBracket {
+                attack: 1,
+                strength: 1,
+                defence: 1,
+                hitpoints: 10,
+                ranged: 1,
+                magic: 1,
+                prayer: 1,
+                slayer: 1,
+            },
+            env_hash: 2,
+        };
+        let entry = || {
+            Some(Arc::new(MicroBracketEntry::from_samples(
+                Vec::new(),
+                None,
+                0,
+                0.0,
+            )))
+        };
+
+        let mut shard = ShardEntries::default();
+        shard.insert(10, key_for("e:1"), entry(), 2);
+        shard.insert(20, key_for("e:2"), entry(), 2);
+        assert_eq!(shard.count_some(), 2);
+        assert_eq!(shard.buckets.len(), 2);
+
+        // Inserting the same key again must not evict older distinct entries.
+        shard.insert(10, key_for("e:1"), entry(), 2);
+        assert_eq!(shard.count_some(), 2);
+        assert!(shard.buckets.contains_key(&10));
+        assert!(shard.buckets.contains_key(&20));
+
+        // Inserting a third distinct key evicts bucket 10 (oldest) and removes its empty bucket.
+        shard.insert(30, key_for("e:3"), entry(), 2);
+        assert_eq!(shard.count_some(), 2);
+        assert_eq!(shard.fifo.len(), 2);
+        assert!(!shard.buckets.contains_key(&10));
+        assert!(shard.buckets.contains_key(&20));
+        assert!(shard.buckets.contains_key(&30));
+
+        shard.clear();
+        assert_eq!(shard.count_some(), 0);
+        assert!(shard.buckets.is_empty());
+        assert!(shard.fifo.is_empty());
+
+        let bounded = MicroBracketCache::with_capacity(8, 2);
+        assert_eq!(bounded.max_entries_per_shard(), 2);
+        assert!(bounded.is_empty());
     }
 }

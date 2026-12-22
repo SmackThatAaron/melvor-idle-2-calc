@@ -70,7 +70,14 @@ import {
   saveProfile,
   syncSteamData,
 } from "./lib/ipc";
-import { prewarmProfileCache, type PrewarmStatus } from "./lib/prewarmCache";
+import { prewarmProfileCache } from "./lib/prewarmCache";
+import {
+  getGlobalSimProgress,
+  resetSimProgressStore,
+  setGlobalPrewarmStatus,
+  setGlobalSimProgress,
+  useGlobalPrewarmStatus,
+} from "./lib/simProgressStore";
 import {
   buildProfileCatalogFingerprint,
   initSimCachePersistence,
@@ -93,7 +100,6 @@ import {
   type ProfileSummary,
   type RateDenominator,
   type SaveImportDto,
-  type SimProgressState,
   type SyncStatusDto,
   type TimeWeatherConfig,
   type TrialDepth,
@@ -169,9 +175,7 @@ export function App() {
   const [denominator, setDenominator] = useState<RateDenominator>("WallClockMax");
   const [previewLocked, setPreviewLocked] = useState(false);
   const [trialDepth, setTrialDepth] = useState<TrialDepth>(10000);
-  const [simProgress, setSimProgress] = useState<SimProgressState | null>(null);
   const [simCancelGeneration, setSimCancelGeneration] = useState(0);
-  const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
   const [whatsNewModal, setWhatsNewModal] = useState<{
     open: boolean;
     fromVersion: string | null;
@@ -567,6 +571,7 @@ export function App() {
         prewarmRunningRef.current = false;
         void cancelSim("prewarm").catch(() => {});
       }
+      resetSimProgressStore();
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -1111,7 +1116,7 @@ export function App() {
           onStatus: (status) => {
             if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
             prewarmRunningRef.current = Boolean(status?.running);
-            setPrewarmStatus(status);
+            setGlobalPrewarmStatus(status);
           },
         }).then((res) => {
           if (!isMountedRef.current || seq !== prewarmSeqRef.current) return;
@@ -1119,7 +1124,7 @@ export function App() {
           if (prewarmActiveSeqRef.current === seq) {
             prewarmActiveSeqRef.current = null;
           }
-          setPrewarmStatus(null);
+          setGlobalPrewarmStatus(null);
           if (forceRefresh && res.populated > 0) {
             setStatusNotice({
               kind: "info",
@@ -1153,7 +1158,7 @@ export function App() {
         prewarmActiveSeqRef.current = null;
         prewarmPausedByForegroundRef.current = true;
         prewarmPausedSeqRef.current = pausedSeq;
-        setPrewarmStatus(null);
+        setGlobalPrewarmStatus(null);
         void requestCancelPrewarm("prewarm");
       },
       onResume: () => {
@@ -1216,7 +1221,7 @@ export function App() {
     prewarmPausedByForegroundRef.current = false;
     prewarmPausedSeqRef.current = null;
     prewarmForceNextRef.current = false;
-    setPrewarmStatus(null);
+    setGlobalPrewarmStatus(null);
     void requestCancelPrewarm("prewarm");
   }, [requestCancelPrewarm]);
 
@@ -1254,15 +1259,16 @@ export function App() {
   );
 
   const handleCancelSim = useCallback(() => {
+    const activeProg = getGlobalSimProgress();
     latestChainJobIdRef.current =
       Math.max(
         latestChainJobIdRef.current,
-        simProgress?.channel === "chain" ? simProgress.jobId : 0,
+        activeProg?.channel === "chain" ? activeProg.jobId : 0,
       ) + 1;
     latestRankingsJobIdRef.current =
       Math.max(
         latestRankingsJobIdRef.current,
-        simProgress?.channel === "rankings" ? simProgress.jobId : 0,
+        activeProg?.channel === "rankings" ? activeProg.jobId : 0,
       ) + 1;
     prewarmSeqRef.current += 1;
     prewarmRunningRef.current = false;
@@ -1270,11 +1276,11 @@ export function App() {
     prewarmPausedByForegroundRef.current = false;
     prewarmPausedSeqRef.current = null;
     prewarmForceNextRef.current = false;
-    setPrewarmStatus(null);
-    setSimProgress(null);
+    setGlobalPrewarmStatus(null);
+    setGlobalSimProgress(null);
     setSimCancelGeneration((g) => g + 1);
     void requestCancelPrewarm("all");
-  }, [requestCancelPrewarm, simProgress]);
+  }, [requestCancelPrewarm]);
 
   const handleToggleGlobalKeepItem = useCallback(
     (itemId: string) => {
@@ -1637,9 +1643,7 @@ export function App() {
           }}
           trialDepth={trialDepth}
           onChangeTrialDepth={setTrialDepth}
-          simProgress={simProgress}
           onCancelSim={handleCancelSim}
-          prewarmStatus={prewarmStatus}
           onRefreshAllSims={handleRefreshAllSims}
           onCancelPrewarm={handleCancelPrewarm}
           onOpenAfkSchedule={() => setAfkModalOpen(true)}
@@ -1769,18 +1773,19 @@ export function App() {
                     latestChainJobIdRef.current,
                     prog.jobId,
                   );
-                  setSimProgress(prog);
+                  setGlobalSimProgress(prog);
                 } else {
-                  setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
+                  setGlobalSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
                 }
               }}
               onSimCancelled={() => {
+                const activeProg = getGlobalSimProgress();
                 latestChainJobIdRef.current =
                   Math.max(
                     latestChainJobIdRef.current,
-                    simProgress?.channel === "chain" ? simProgress.jobId : 0,
+                    activeProg?.channel === "chain" ? activeProg.jobId : 0,
                   ) + 1;
-                setSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
+                setGlobalSimProgress((prev) => (prev?.channel === "chain" ? null : prev));
               }}
             />
           </div>
@@ -1810,18 +1815,19 @@ export function App() {
                     latestRankingsJobIdRef.current,
                     prog.jobId,
                   );
-                  setSimProgress(prog);
+                  setGlobalSimProgress(prog);
                 } else {
-                  setSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
+                  setGlobalSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
                 }
               }}
               onSimCancelled={() => {
+                const activeProg = getGlobalSimProgress();
                 latestRankingsJobIdRef.current =
                   Math.max(
                     latestRankingsJobIdRef.current,
-                    simProgress?.channel === "rankings" ? simProgress.jobId : 0,
+                    activeProg?.channel === "rankings" ? activeProg.jobId : 0,
                   ) + 1;
-                setSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
+                setGlobalSimProgress((prev) => (prev?.channel === "rankings" ? null : prev));
               }}
             />
           </div>
@@ -1908,10 +1914,7 @@ export function App() {
             <RefreshCw size={13} className={syncing ? "animate-spin" : ""}/>{syncing ? "Syncing…" : "Sync from Steam"}
           </button>
           <button disabled={syncing || updating} aria-label="Choose Steam folder" title="Choose Steam folder" onClick={() => setSteamModalOpen(true)}><FolderSearch size={15}/></button>
-          {prewarmStatus?.running && <button data-testid="prewarm-status-pill" disabled={updating} onClick={handleCancelPrewarm}
-            title={prewarmStatus.currentLabel + " · Stop background calculations"}>
-            Calculating guides · {prewarmStatus.overallPercent}% <X size={13}/>
-          </button>}
+          <FooterPrewarmPill disabled={updating} onCancel={handleCancelPrewarm} />
         </div>}
         {whatsNewModal.fromVersion && !whatsNewModal.open && (
           <button className="gold" disabled={updating} onClick={()=>setWhatsNewModal(prev=>({...prev,open:true}))}>
@@ -2095,3 +2098,24 @@ export function App() {
 }
 
 export default App;
+
+function FooterPrewarmPill({
+  disabled,
+  onCancel,
+}: {
+  disabled: boolean;
+  onCancel: () => void;
+}) {
+  const prewarmStatus = useGlobalPrewarmStatus();
+  if (!prewarmStatus?.running) return null;
+  return (
+    <button
+      data-testid="prewarm-status-pill"
+      disabled={disabled}
+      onClick={onCancel}
+      title={prewarmStatus.currentLabel + " · Stop background calculations"}
+    >
+      Calculating guides · {prewarmStatus.overallPercent}% <X size={13} />
+    </button>
+  );
+}

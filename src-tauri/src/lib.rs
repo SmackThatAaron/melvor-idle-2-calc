@@ -10,6 +10,16 @@ use tauri::Emitter;
 use crate::commands::{AppPaths, AppState};
 
 pub fn run() {
+    // Reserve one logical core for WebView/UI/compositor responsiveness on 4+ core machines.
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let fg_threads = if cores >= 4 { cores - 1 } else { cores };
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(fg_threads)
+        .thread_name(|i| format!("mi2-rayon-fg-{i}"))
+        .build_global();
+
     let paths = AppPaths::platform_default().expect("failed to resolve platform app directories");
     let icons_dir = paths.icons_dir();
     let app_state = Arc::new(AppState::new(paths));

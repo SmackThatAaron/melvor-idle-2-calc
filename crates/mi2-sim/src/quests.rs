@@ -327,7 +327,11 @@ fn find_best_skill_xp_method(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     skill_id: &str,
+    token: &SimJobToken,
 ) -> Option<BestSkillXpMethod> {
+    if token.is_cancelled() {
+        return None;
+    }
     let lookup = catalog.acquisition_index.lookup();
     let mut candidates: Vec<(ChainTarget, String, String)> = Vec::new();
 
@@ -467,6 +471,9 @@ fn find_best_skill_xp_method(
         // Multi-plot parallel Farming XP/hr (sum across all unlocked plots matching crop category)
         let mut best: Option<BestSkillXpMethod> = None;
         for r in catalog.farming_recipes.values() {
+            if token.is_cancelled() {
+                return None;
+            }
             if evaluate_requirements_with_lookup(&r.requirements, profile, lookup).is_unlocked() {
                 let hrs = (r.base_interval / 3_600_000.0).max(0.05);
                 let matching_plots = catalog
@@ -501,6 +508,9 @@ fn find_best_skill_xp_method(
     } else if skill_id == "MelvorBase:Ranching" {
         let mut best: Option<BestSkillXpMethod> = None;
         for a in catalog.ranching_animals.values() {
+            if token.is_cancelled() {
+                return None;
+            }
             if evaluate_requirements_with_lookup(&a.requirements, profile, lookup).is_unlocked() {
                 let hrs = (a.product_interval / 3_600_000.0).max(0.05);
                 let cap: u32 = catalog
@@ -576,6 +586,9 @@ fn find_best_skill_xp_method(
 
     let mut best: Option<BestSkillXpMethod> = None;
     for (target, display_name, icon) in candidates {
+        if token.is_cancelled() {
+            return None;
+        }
         if let ChainTarget::SkillAction(ref sa) = target {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_9901);
             let res = simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
@@ -1039,10 +1052,16 @@ pub fn plan_quest_progression(
         .collect::<Vec<_>>()
         .into_par_iter()
         .filter_map(|sid| {
-            let best = find_best_skill_xp_method(catalog, profile, &sid)?;
+            if token.is_cancelled() {
+                return None;
+            }
+            let best = find_best_skill_xp_method(catalog, profile, &sid, token)?;
             Some((sid, best))
         })
         .collect();
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
 
     // 2. Evaluate each quest in parallel
     let plan_cache = QuestPlanCache::build(catalog, profile);
@@ -2430,5 +2449,66 @@ mod tests {
         assert!(qp.skill_requirements.iter().any(|r| r.required_level == 40 && !r.is_required));
         assert_eq!(qp.steps[0].objectives[0].remaining_quantity, 0);
         assert_eq!(qp.steps[1].objectives[0].remaining_quantity, 1);
+    }
+
+    #[test]
+    fn cancelled_token_aborts_quest_progression_cleanly() {
+        let catalog = GameCatalog::default();
+        let profile = PlayerProfile::default();
+        let token = SimJobToken::new();
+        token.cancel();
+        let err = plan_quest_progression(
+            &catalog,
+            &QuestProgressionRequest {
+                profile,
+                use_bank_stock: true,
+                min_thieving_success_chance: None,
+            },
+            &token,
+        )
+        .expect_err("cancelled quest plan must return SimError::Cancelled");
+        assert!(matches!(err, SimError::Cancelled));
+    }
+
+    #[test]
+    fn find_best_skill_xp_method_honors_cancellation_token() {
+        let mut catalog = GameCatalog::default();
+        catalog.woodcutting_recipes.insert(
+            "MelvorBase:NormalTree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "MelvorBase:NormalTree".into(),
+                display_name: "Normal Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 25.0,
+                base_interval: 3000.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:NormalLog".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let profile = PlayerProfile::default();
+
+        let active = SimJobToken::new();
+        assert!(
+            find_best_skill_xp_method(&catalog, &profile, "MelvorBase:Woodcutting", &active)
+                .is_some(),
+            "active token should return best Woodcutting XP method"
+        );
+
+        let cancelled = SimJobToken::new();
+        cancelled.cancel();
+        assert!(
+            find_best_skill_xp_method(&catalog, &profile, "MelvorBase:Woodcutting", &cancelled)
+                .is_none(),
+            "cancelled token must return None"
+        );
     }
 }

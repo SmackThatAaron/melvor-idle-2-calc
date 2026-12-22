@@ -1143,7 +1143,9 @@ impl Search {
                     .collect();
                 if catalog.skills[skill].is_combat && skill != "MelvorBase:Slayer" && pin.is_none()
                 {
-                    for option in upgrades::combat_training_options(catalog, profile, skill) {
+                    for option in
+                        upgrades::combat_training_options_with_token(catalog, profile, skill, Some(ctx.token))
+                    {
                         raw.push((
                             ChainTarget::Combat(option.target),
                             Some(option.loadout),
@@ -1600,6 +1602,7 @@ fn upgrades_for(ctx: &Context<'_>, p: &Path, targets: &[ChainTarget]) -> Vec<Upg
             target,
             &ctx.req.excluded_skills,
             &mut memo,
+            Some(ctx.token),
         ) {
             if !seen.insert(c.id.clone())
                 || p.ops

@@ -411,7 +411,12 @@ fn fights(
         } else {
             skill
         };
-        if let Some(option) = upgrades::combat_training_options(catalog, profile, stance_skill)
+        if let Some(option) = upgrades::combat_training_options_with_token(
+            catalog,
+            profile,
+            stance_skill,
+            Some(ctx.token),
+        )
             .into_iter()
             .next()
         {

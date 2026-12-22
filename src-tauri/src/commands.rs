@@ -1,8 +1,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mi2_data::availability::Tier1FilterStats;
 use mi2_data::profile::{
@@ -152,6 +153,60 @@ impl AppPaths {
 
 type CatalogSnapshot = (Arc<GameCatalog>, Arc<MicroBracketCache>);
 
+/// Lock-free progress event throttle ensuring high-throughput Rayon loops emit UI progress
+/// updates at most once per `min_interval_ms` (always forwarding `done == 0` and completion).
+#[derive(Debug)]
+struct ProgressThrottle {
+    start: Instant,
+    last_emit_ms: AtomicU64,
+    min_interval_ms: u64,
+}
+
+impl ProgressThrottle {
+    fn new(min_interval_ms: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            last_emit_ms: AtomicU64::new(u64::MAX),
+            min_interval_ms,
+        }
+    }
+
+    fn should_emit(&self, done: usize, total: usize) -> bool {
+        if done == 0 || (total > 0 && done >= total) {
+            let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_emit_ms.store(now_ms, Ordering::Relaxed);
+            return true;
+        }
+        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        loop {
+            let prev = self.last_emit_ms.load(Ordering::Relaxed);
+            if prev != u64::MAX && now_ms.saturating_sub(prev) < self.min_interval_ms {
+                return false;
+            }
+            if self
+                .last_emit_ms
+                .compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
+
+fn build_background_pool() -> Arc<rayon::ThreadPool> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let bg_threads = if cores >= 4 { (cores / 2).max(1) } else { 1 };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(bg_threads)
+        .thread_name(|i| format!("mi2-rayon-bg-{i}"))
+        .build()
+        .expect("failed to build background Rayon thread pool");
+    Arc::new(pool)
+}
+
 pub struct AppState {
     paths: AppPaths,
     sync_mutex: Mutex<()>,
@@ -161,6 +216,7 @@ pub struct AppState {
     sync_status: RwLock<SyncStatusDto>,
     settings: RwLock<AppSettings>,
     jobs: Arc<JobCoordinator>,
+    bg_pool: Arc<rayon::ThreadPool>,
 }
 
 impl AppState {
@@ -183,6 +239,7 @@ impl AppState {
             sync_status: RwLock::new(initial_status),
             settings: RwLock::new(settings),
             jobs: Arc::new(JobCoordinator::new()),
+            bg_pool: build_background_pool(),
         }
     }
 
@@ -219,6 +276,10 @@ impl AppState {
 
     pub fn jobs(&self) -> &Arc<JobCoordinator> {
         &self.jobs
+    }
+
+    pub fn bg_pool(&self) -> &Arc<rayon::ThreadPool> {
+        &self.bg_pool
     }
 
     pub fn catalog_snapshot(&self) -> Option<CatalogSnapshot> {
@@ -1205,18 +1266,21 @@ pub async fn prewarm_skill_rankings(
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
+    let throttle = ProgressThrottle::new(100);
     run_blocking(move || {
-        st.prewarm_skill_rankings_with_token(req, token, move |done, total, name| {
-            if !emit_token.is_cancelled() {
-                let _ = app.emit(
-                    crate::jobs::EVENT_PREWARM_PROGRESS,
-                    crate::jobs::PrewarmProgressPayload {
-                        done,
-                        total,
-                        current_name: name.to_string(),
-                    },
-                );
-            }
+        st.bg_pool.install(|| {
+            st.prewarm_skill_rankings_with_token(req, token, move |done, total, name| {
+                if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
+                    let _ = app.emit(
+                        crate::jobs::EVENT_PREWARM_PROGRESS,
+                        crate::jobs::PrewarmProgressPayload {
+                            done,
+                            total,
+                            current_name: name.to_string(),
+                        },
+                    );
+                }
+            })
         })
     })
     .await
@@ -1229,7 +1293,7 @@ pub async fn prewarm_upgrade_roi(
 ) -> Result<UpgradeRoiReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.evaluate_upgrade_roi_with_token(req, token)).await
+    run_blocking(move || st.bg_pool.install(|| st.evaluate_upgrade_roi_with_token(req, token))).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1245,7 +1309,14 @@ pub async fn plan_route(
     };
     let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_route_with_token(req, token)).await
+    run_blocking(move || {
+        if background {
+            st.bg_pool.install(|| st.plan_route_with_token(req, token))
+        } else {
+            st.plan_route_with_token(req, token)
+        }
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1259,9 +1330,10 @@ pub async fn plan_mastery_rush(
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
     let skill_id = req.skill_id.clone();
+    let throttle = ProgressThrottle::new(100);
     run_blocking(move || {
         st.plan_mastery_rush_with_token(req, token, move |done, total, phase| {
-            if !emit_token.is_cancelled() {
+            if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
                 let _ = app.emit(
                     crate::jobs::EVENT_MASTERY_PROGRESS,
                     crate::jobs::MasteryProgressPayload {
@@ -1284,7 +1356,11 @@ pub async fn prewarm_mastery_rush(
 ) -> Result<MasteryRushReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_mastery_rush_with_token(req, token, |_, _, _| {})).await
+    run_blocking(move || {
+        st.bg_pool
+            .install(|| st.plan_mastery_rush_with_token(req, token, |_, _, _| {}))
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1304,7 +1380,11 @@ pub async fn prewarm_quest_progression(
 ) -> Result<QuestProgressionReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.plan_quest_progression_with_token(req, token)).await
+    run_blocking(move || {
+        st.bg_pool
+            .install(|| st.plan_quest_progression_with_token(req, token))
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1411,5 +1491,45 @@ mod tests {
             channels.len(),
             "ROI, Alternatives, Rankings, MasteryRush, QuestProgression, and SeedFinder must each own an isolated SimChannel"
         );
+    }
+
+    #[test]
+    fn progress_throttle_allows_endpoints_and_rate_limits_middle() {
+        let throttle = ProgressThrottle::new(120);
+        assert!(throttle.should_emit(0, 100), "initial progress must emit");
+        assert!(!throttle.should_emit(1, 100), "immediate follow-up must throttle");
+        assert!(!throttle.should_emit(50, 100), "burst middle update must throttle");
+        assert!(throttle.should_emit(100, 100), "final completion must emit");
+
+        let short = ProgressThrottle::new(20);
+        assert!(short.should_emit(1, 10), "first non-zero update must emit when unset");
+        assert!(!short.should_emit(2, 10), "update inside window must throttle");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(short.should_emit(3, 10), "update after window must emit");
+    }
+
+    #[test]
+    fn app_state_bg_pool_uses_dedicated_named_threads() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths {
+            cache_dir: tmp.path().join("cache"),
+            profiles_dir: tmp.path().join("profiles"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let state = AppState::new(paths);
+        let thread_name = state.bg_pool().install(|| {
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string()
+        });
+        assert!(
+            thread_name.starts_with("mi2-rayon-bg-"),
+            "expected background pool thread prefix, got {thread_name}"
+        );
+        let expected_max = std::thread::available_parallelism()
+            .map(|n| if n.get() >= 4 { (n.get() / 2).max(1) } else { 1 })
+            .unwrap_or(1);
+        assert_eq!(state.bg_pool().current_num_threads(), expected_max);
     }
 }

@@ -26,7 +26,7 @@ import type {
   PlannerSettings,
 } from "../../lib/planner";
 import {
-  buildPlannerCacheKey,
+  buildPlannerCacheKeyPair,
   lookupPlanner,
   storePlanner,
 } from "../../lib/simCache";
@@ -274,8 +274,9 @@ export function PlannerView({
     const deep = { ...submitted, profile, deep: true };
     // Each manual Next request gets fresh foreground passes. Specific goals
     // can still reuse completed results or join background work.
-    const firstKey = isNext ? null : buildPlannerCacheKey(quick, catalog);
-    const deepKey = isNext ? null : buildPlannerCacheKey(deep, catalog);
+    const keys = isNext ? null : buildPlannerCacheKeyPair(submitted, profile, catalog);
+    const firstKey = keys?.quickKey ?? null;
+    const deepKey = keys?.deepKey ?? null;
     const previous = deepKey ? lookupPlanner(deepKey, profile) : null;
     const first = firstKey ? lookupPlanner(firstKey, profile) : null;
     const available =

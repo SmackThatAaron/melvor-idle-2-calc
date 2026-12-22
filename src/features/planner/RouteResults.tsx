@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { AlertTriangle, Clock3, ShieldCheck } from "lucide-react";
 import { ItemStats } from "../../components/ItemStats";
 import { GameIcon } from "../../components/GameIcon";
+import { getCatalogLookup } from "../../lib/catalogLookup";
 import { formatHours, formatNumber, shortEntityId } from "../../lib/format";
 import type { CatalogIndexDto, PlayerProfile } from "../../lib/types";
 import type { CombatSetup, PlanStep, PlannerReport, RoutePlan } from "../../lib/planner";
@@ -33,7 +34,8 @@ function CombatComparison({
 }) {
   const v = c.validation;
   const lo = c.loadout;
-  const item = (id: string) => catalog.items.find((i) => i.id === id);
+  const lookup = getCatalogLookup(catalog);
+  const item = (id: string) => lookup.itemsById.get(id);
   const name = (id: string) => item(id)?.display_name ?? shortEntityId(id);
   const supplies = (s: CombatSetup["recommended_stock"]) =>
     [
@@ -287,9 +289,11 @@ export function RouteResults({
     : 0;
   const first = plan?.steps[firstIndex];
   const done = next && next.total > 0 && next.at_99 === next.total;
-  const items = useMemo(
-    () => new Map(catalog.items.map((i) => [i.id, i])),
-    [catalog],
+  const lookup = useMemo(() => getCatalogLookup(catalog), [catalog]);
+  const items = lookup.itemsById;
+  const craftRecipeIds = useMemo(
+    () => new Set(plan?.crafts.map((r) => r.recipe_id) ?? []),
+    [plan?.crafts],
   );
   if (done) {
     return (
@@ -302,8 +306,8 @@ export function RouteResults({
   const rejected = next && !plan ? report.rejected.slice(1) : report.rejected;
   const name = (id: string) =>
     items.get(id)?.display_name ??
-    catalog.currencies.find((c) => c.id === id)?.display_name ??
-    catalog.skills.find((s) => s.id === id)?.display_name ??
+    lookup.currenciesById.get(id)?.display_name ??
+    lookup.skillsById.get(id)?.display_name ??
     shortEntityId(id);
   const amounts = (stock: Amounts) =>
     Object.entries(stock)
@@ -484,7 +488,7 @@ export function RouteResults({
                     {plan.crafts.map((c) => (
                       <tr key={c.recipe_id}>
                         <td>
-                          {catalog.recipes.find((r) => r.id === c.recipe_id)
+                          {lookup.recipesById.get(c.recipe_id)
                             ?.display_name ?? shortEntityId(c.recipe_id)}
                         </td>
                         <td>{formatNumber(c.mean_actions, 1)}</td>
@@ -518,12 +522,10 @@ export function RouteResults({
                   const sale = s.activity_id.startsWith("sell:");
                   const icon =
                     (sale ? items.get(Object.keys(s.inputs)[0])?.icon_url : null) ??
-                    catalog.skills.find((k) => k.id === s.skill_id)?.icon_url ??
+                    lookup.skillsById.get(s.skill_id)?.icon_url ??
                     items.get(Object.keys(s.outputs)[0])?.icon_url;
                   const inventory = Object.keys(s.leftovers).length > 0;
-                  const craft = plan.crafts.some(
-                    (r) => r.recipe_id === s.activity_id,
-                  );
+                  const craft = craftRecipeIds.has(s.activity_id);
                   return (
                     <div className="route-step" key={j}>
                       <div className="route-time">

@@ -1,4 +1,9 @@
-import { canonicalSettings, type PlannerRequest, type PlannerReport } from "./planner";
+import {
+  canonicalSettings,
+  type PlannerRequest,
+  type PlannerReport,
+  type PlannerSettings,
+} from "./planner";
 import {
   buildProfileCatalogFingerprintInternal,
   createFingerprintPlan,
@@ -108,6 +113,20 @@ const memoryBuckets: Record<CacheBucketName, Map<string, CachedEntry<unknown>>> 
 
 const hydratedBuckets = new Set<CacheBucketName>();
 const cacheListeners = new Set<(bucket: CacheBucketName, key: string) => void>();
+const entryJsonCache = new WeakMap<CachedEntry<unknown>, string>();
+
+function serializeBucketEntries(entries: Iterable<CachedEntry<unknown>>): string {
+  const parts: string[] = [];
+  for (const entry of entries) {
+    let json = entryJsonCache.get(entry);
+    if (json === undefined) {
+      json = JSON.stringify(entry);
+      entryJsonCache.set(entry, json);
+    }
+    parts.push(json);
+  }
+  return `[${parts.join(",")}]`;
+}
 
 // Serialized per-bucket disk write queues so rapid cache updates never race or overlap.
 const DISK_WRITE_DEBOUNCE_MS = 150;
@@ -677,7 +696,7 @@ function startDiskBucketFlush(bucket: CacheBucketName, force = false) {
           if (nextOp === "delete") {
             await deleteSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
           } else if (nextOp === "write") {
-            const payload = JSON.stringify(Array.from(memoryBuckets[bucket].values()));
+            const payload = serializeBucketEntries(memoryBuckets[bucket].values());
             await saveSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`, payload);
           }
         } catch {
@@ -771,7 +790,7 @@ function persistBucket(bucket: CacheBucketName, maxEntries: number) {
   let sliceStart = 0;
   while (sliceStart <= entries.length) {
     try {
-      storage.setItem(`${STORAGE_PREFIX}.${bucket}`, JSON.stringify(entries.slice(sliceStart)));
+      storage.setItem(`${STORAGE_PREFIX}.${bucket}`, serializeBucketEntries(entries.slice(sliceStart)));
       return;
     } catch {
       if (sliceStart >= entries.length) return;
@@ -1138,6 +1157,25 @@ export function buildPlannerCacheKey(
     plannerProjectionOpts(req),
   );
   return `route:${fp}:${plannerReqSig(req, catalog)}`;
+}
+
+export function buildPlannerCacheKeyPair(
+  settings: PlannerSettings,
+  profile: PlayerProfile,
+  catalog: CatalogIndexDto,
+): { quickKey: string; deepKey: string } {
+  const quick: PlannerRequest = { ...settings, profile, deep: false };
+  const deep: PlannerRequest = { ...settings, profile, deep: true };
+  const fp = buildProfileCatalogFingerprintInternal(
+    profile,
+    catalog,
+    CACHE_VERSION,
+    plannerProjectionOpts(quick),
+  );
+  return {
+    quickKey: `route:${fp}:${plannerReqSig(quick, catalog)}`,
+    deepKey: `route:${fp}:${plannerReqSig(deep, catalog)}`,
+  };
 }
 
 export function lookupPlanner(

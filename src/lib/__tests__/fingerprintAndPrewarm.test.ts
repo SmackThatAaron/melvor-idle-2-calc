@@ -637,7 +637,7 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
     setCachedMasteryRush(k1, profile.id, makeReport("MelvorBase:Hunting"));
     await vi.waitFor(() => expect(savedPayloads).toHaveLength(1));
 
-    // Burst 3 more writes while write #1 is still in flight -> should coalesce into ONE JSON.stringify + ONE follow-up write!
+    // Burst 3 more writes while write #1 is still in flight -> lazy incremental serialization on ONE follow-up write (never re-stringifies k1)!
     const stringifyBeforeBurst = stringifySpy.mock.calls.length;
     setCachedMasteryRush(k2, profile.id, makeReport("MelvorBase:Crafting"));
     setCachedMasteryRush(k3, profile.id, makeReport("MelvorBase:Fishing"));
@@ -646,7 +646,7 @@ describe("Streaming Fingerprint, Prewarm Key Plan & Cache Accuracy", () => {
 
     releaseFirstWrite();
     await vi.waitFor(() => expect(savedPayloads).toHaveLength(2));
-    expect(stringifySpy.mock.calls.length).toBe(stringifyBeforeBurst + 1);
+    expect(stringifySpy.mock.calls.length).toBe(stringifyBeforeBurst + 3);
     stringifySpy.mockRestore();
 
     const finalEntries = JSON.parse(savedPayloads[1]) as Array<{ key: string }>;

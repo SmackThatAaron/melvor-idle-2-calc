@@ -24,7 +24,7 @@ import { cancelSim, onMasteryProgress, planMasteryRush, planRoute } from "../../
 import { initialSpecificRoute, rememberRoute, type PlannerGoal } from "../../lib/planner";
 import {
   buildMasteryRushCacheKey,
-  buildPlannerCacheKey,
+  buildPlannerCacheKeyPair,
   type CacheLookupResult,
   formatCacheAge,
   getCachedMasteryRush,
@@ -128,8 +128,10 @@ function useScheduledRank(request: MasteryRushRequest, catalog: CatalogIndexDto)
   const { profile } = request;
   const settings = useMemo(() => initialSpecificRoute(profile, catalog, masteryGoal(request)),
     [catalog, profile, request]);
-  const keys = useMemo(() => [true, false].map((deep) =>
-    buildPlannerCacheKey({ ...settings, profile, deep }, catalog)), [catalog, profile, settings]);
+  const keys = useMemo(() => {
+    const { deepKey, quickKey } = buildPlannerCacheKeyPair(settings, profile, catalog);
+    return [deepKey, quickKey];
+  }, [catalog, profile, settings]);
   const subscribe = useCallback((refresh: () => void) =>
     subscribeSimCache((bucket, key) => {
       if (bucket === "planner" && keys.includes(key)) refresh();

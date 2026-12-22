@@ -420,6 +420,8 @@ function SortDirectionIcon({ active, direction }: { active: boolean; direction: 
   );
 }
 
+const RANKINGS_PAGE_SIZE = 60;
+
 export function RankingsView({
   training,
   catalog,
@@ -738,9 +740,21 @@ export function RankingsView({
     ],
   );
 
+  const requestKey = useMemo(
+    () => buildRankingsCacheKey(rankingRequest, catalog),
+    [rankingRequest, catalog],
+  );
+  const requestKeyRef = useRef(requestKey);
+  requestKeyRef.current = requestKey;
+  const rankingRequestRef = useRef(rankingRequest);
+  rankingRequestRef.current = rankingRequest;
+
   const launchRankings = useCallback(
     async (req: RankingRequest, opts?: { forceRefresh?: boolean }) => {
-      const cacheKey = buildRankingsCacheKey(req, catalogRef.current);
+      const cacheKey =
+        req === rankingRequestRef.current && catalogRef.current === catalog
+          ? requestKeyRef.current
+          : buildRankingsCacheKey(req, catalogRef.current);
       const lookup = getCachedOrPriorRankings(cacheKey, req.profile.id);
       setRowsKey(lookup?.isPrior ? lookup.entry.key : cacheKey);
       if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
@@ -878,7 +892,7 @@ export function RankingsView({
         setRankError(err instanceof Error ? err.message : String(err));
       }
     },
-    [applyRankingEvent, releaseForegroundSlot, isTraining],
+    [applyRankingEvent, releaseForegroundSlot, isTraining, catalog],
   );
 
   useEffect(() => {
@@ -889,7 +903,7 @@ export function RankingsView({
   // If background prewarming finishes the exact view we are currently scanning/viewing, adopt it immediately!
   useEffect(() => {
     if (!catalog) return;
-    const expectedKey = buildRankingsCacheKey(rankingRequest, catalog);
+    const expectedKey = requestKey;
     return subscribeSimCache((bucket, key) => {
       if (bucket !== "rankings" || key !== expectedKey) return;
       if (!isScanningRef.current) return;
@@ -928,13 +942,13 @@ export function RankingsView({
         void cancelSim("rankings").catch(() => {});
       }
     });
-  }, [catalog, rankingRequest, releaseForegroundSlot]);
+  }, [catalog, requestKey, releaseForegroundSlot]);
 
   // If we were attached to a background prewarm job and it cancelled/stopped without populating
   // our key (e.g. user clicked Cancel on prewarm), launch it cleanly in the foreground or settle.
   useEffect(() => {
     if (!catalog) return;
-    const expectedKey = buildRankingsCacheKey(rankingRequest, catalog);
+    const expectedKey = requestKey;
     return subscribeBackgroundSimKey((activeBgKey) => {
       if (
         attachedToBackgroundKeyRef.current === expectedKey &&
@@ -953,7 +967,7 @@ export function RankingsView({
         });
       }
     });
-  }, [catalog, rankingRequest, launchRankings]);
+  }, [catalog, requestKey, rankingRequest, launchRankings]);
 
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;
@@ -1276,8 +1290,29 @@ export function RankingsView({
   };
 
   // Keep the displayed snapshot's identity across cancellation and errors.
-  const requestKey = useMemo(() => buildRankingsCacheKey(rankingRequest, catalog), [rankingRequest, catalog]);
   const priorRowsVisible = rows.length > 0 && rowsKey !== requestKey;
+
+  const [visibleLimit, setVisibleLimit] = useState(RANKINGS_PAGE_SIZE);
+  useEffect(() => {
+    setVisibleLimit(RANKINGS_PAGE_SIZE);
+  }, [
+    rowsKey,
+    searchQuery,
+    categoryFilter,
+    sustainabilityFilter,
+    safeCombatOnly,
+    combatSubtypeFilter,
+    combatAreaFilter,
+    minThievingSuccess,
+    sortColumn,
+    sortDirection,
+    normalizedSkillId,
+    previewLocked,
+  ]);
+  const displayedRows = useMemo(
+    () => (visibleRows.length > visibleLimit ? visibleRows.slice(0, visibleLimit) : visibleRows),
+    [visibleRows, visibleLimit],
+  );
 
   const handlePickRow = (row: QuotedMethod) => {
     if (priorRowsVisible) return;
@@ -1952,6 +1987,13 @@ export function RankingsView({
         tabIndex={0}
         role="region"
         aria-labelledby={captionId}
+        onScroll={(e) => {
+          if (visibleLimit >= visibleRows.length) return;
+          const el = e.currentTarget;
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 400) {
+            setVisibleLimit((prev) => Math.min(visibleRows.length, prev + RANKINGS_PAGE_SIZE));
+          }
+        }}
         className="mi2-table-wrapper mi2-card guide-table" data-expanded={expandedMetrics}
       >
         <table className="w-full min-w-[1060px] border-separate border-spacing-0 text-left text-xs">
@@ -2111,7 +2153,7 @@ export function RankingsView({
                 </td>
               </tr>
             ) : (
-              visibleRows.map((row) => {
+              displayedRows.map((row) => {
                 const rowKey = rankingRowKey(row);
                 const skillLabel = skillNameMap.get(row.skill_id) ?? shortEntityId(row.skill_id);
                 const areaId =
@@ -2838,6 +2880,40 @@ export function RankingsView({
                   </Fragment>
                 );
               })
+            )}
+            {visibleRows.length > displayedRows.length && (
+              <tr>
+                <td
+                  colSpan={expandedMetrics ? 7 : 4}
+                  className="border-t border-slate-800/80 px-4 py-3 text-center text-xs text-slate-300"
+                >
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <span>
+                      Showing{" "}
+                      <strong className="text-slate-100">{formatNumber(displayedRows.length)}</strong>{" "}
+                      of{" "}
+                      <strong className="text-slate-100">{formatNumber(visibleRows.length)}</strong>{" "}
+                      methods
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVisibleLimit((prev) => Math.min(visibleRows.length, prev + 100))
+                      }
+                      className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      Load {formatNumber(Math.min(100, visibleRows.length - displayedRows.length))} more
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(visibleRows.length)}
+                      className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                    >
+                      Show all ({formatNumber(visibleRows.length)})
+                    </button>
+                  </div>
+                </td>
+              </tr>
             )}
           </tbody>
         </table>

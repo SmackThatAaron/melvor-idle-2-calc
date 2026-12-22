@@ -32,6 +32,9 @@ button:disabled {
   inset: -10px;
   background: center 58% / cover;
   filter: blur(5px) brightness(0.33);
+  transform: translateZ(0);
+  will-change: transform;
+  contain: strict;
   z-index: -1;
   pointer-events: none;
 }
@@ -547,6 +550,7 @@ button:disabled {
 .item-medal > * {
   max-width: 70%;
   max-height: 70%;
+  filter: drop-shadow(0 2px 4px rgb(0 0 0 / 0.45));
 }
 .goal-title {
   min-width: 0;
@@ -1358,9 +1362,6 @@ button:disabled {
   font-size: 13px;
   font-weight: 550;
 }
-.companion-shell .guide-table tbody th img {
-  filter: drop-shadow(0 2px 3px #0006);
-}
 .companion-shell .guide-table tr[data-target-name] td {
   vertical-align: middle;
 }
@@ -1639,6 +1640,20 @@ button:disabled {
 .training-scroll tbody tr:hover,
 .training-scroll tbody tr:focus-within {
   background: #403d34;
+}
+.training-scroll tbody tr.training-load-more,
+.training-scroll tbody tr.training-load-more:hover,
+.training-scroll tbody tr.training-load-more:focus-within {
+  background: #1d1c19;
+  cursor: default;
+}
+.training-scroll tbody tr.training-load-more td {
+  width: auto;
+  padding: 12px 16px;
+  text-align: center;
+  white-space: normal;
+  color: #cbd5e1;
+  font-size: 12px;
 }
 .training-scroll tbody th button {
   display: flex;

@@ -74,13 +74,30 @@ function normalizeSignedZero(value: number, decimals: number): number {
   return Object.is(rounded, -0) || Math.abs(rounded) === 0 ? 0 : rounded;
 }
 
+const numberFormatters = new Map<number, Intl.NumberFormat>();
+
+function getNumberFormatter(decimals: number): Intl.NumberFormat {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 20) {
+    return new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    });
+  }
+  let fmt = numberFormatters.get(decimals);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    });
+    numberFormatters.set(decimals, fmt);
+  }
+  return fmt;
+}
+
 export function formatNumber(value: number, decimals = 0): string {
   if (!Number.isFinite(value)) return "—";
   const normalized = normalizeSignedZero(value, decimals);
-  return new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(normalized);
+  return getNumberFormatter(decimals).format(normalized);
 }
 
 export function formatCompact(value: number): string {

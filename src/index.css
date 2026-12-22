@@ -94,7 +94,6 @@
 
   .mi2-sprite {
     object-fit: contain;
-    filter: drop-shadow(0 2px 4px rgb(0 0 0 / 0.45));
   }
 
   .mi2-card {
