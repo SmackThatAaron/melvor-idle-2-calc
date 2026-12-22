@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.14",
+    date: "2026-12-22",
+    title: "Navigation responsiveness, progressive table windowing, progress isolation & background compute throttling",
+    highlights: [
+      "Faster Money Guide, Calculator, and Route Planner navigation: cached Intl.NumberFormat formatters, replaced repeated linear catalog scans with WeakMap O(1) lookup maps, deduplicated rankings cache keys, computed Quick/Deep planner cache keys in a single pass, and switched simCache bucket persistence to incremental per-entry JSON serialization.",
+      "Progressive table windowing & DOM savings: Money Guide (60 rows) and XP Calculator Training Methods (80 rows) now load rows progressively on scroll or via Load More / Show All controls, hidden TargetPicker panels unmount when collapsed in Companion mode, and per-sprite drop-shadow filters were removed from table rows with strict layer containment on animated backgrounds.",
+      "Isolated live progress updates: moved simulation and background prewarm progress out of the root App tree into a dedicated external store read only by header and footer badges, paired with 100 ms lock-free backend progress throttling.",
+      "Smoother foreground interaction during background prewarm: reserved a logical CPU core for the UI on 4+ core machines, moved all background prewarm and route tasks onto a dedicated half-core Rayon pool, added tighter cancellation checks across Route Planner upgrade discovery and Quests without poisoning memos, and bounded combat bracket cache memory with per-shard FIFO eviction.",
+    ],
+  },
+  {
     version: "0.1.13",
     date: "2026-12-21",
     title: "No-Bank enforcement, core-producer Endless, Thieving EV overhaul, Stealth clarity & simulator speedups",
