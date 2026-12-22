@@ -149,7 +149,7 @@ fn empty_effect_def(id: &str, is_positive: bool) -> CombatEffectDef {
         display_name: id.into(),
         icon: String::new(),
         is_positive,
-        modifiers: vec![],
+        modifiers: Vec::new().into(),
         default_turns: None,
         default_attacks: None,
         removal_effect: None,
@@ -2986,7 +2986,8 @@ fn combat_cache_and_effects_remaining_branches() {
         comp_mod_local("MelvorBase:Target", "PercentDamageTakenFrom", 0.1, json!({"Element": "MelvorBase:Water"})),
         comp_mod_local("MelvorBase:Target", "PercentDamageTakenFromAttacks", 0.1, json!({"AttackStance": "MelvorBase:Crush"})),
         comp_mod("MelvorBase:Target", "UnknownTargetStatName", 1.0),
-    ];
+    ]
+    .into();
     c.attack_charging_effects.insert("atk_charge".into(), charge_def);
 
     let mut stack_def = empty_effect_def("stk_eff", true);
@@ -3511,7 +3512,7 @@ fn combat_tick_rs_snapshot_and_worst_case_matrix() {
 
     let mut dot_stack = empty_effect_def("dot_stk", false);
     dot_stack.max_stacks = Some(3);
-    dot_stack.modifiers = vec![comp_mod("MelvorBase:Target", "PercentDamageTaken", 0.1)];
+    dot_stack.modifiers = vec![comp_mod("MelvorBase:Target", "PercentDamageTaken", 0.1)].into();
     c.damage_over_time_effects.insert("dot_stk".into(), dot_stack);
 
     let mut e_rich = enemy("e_rich", 50, 20, 20, 10.0, 2000.0);

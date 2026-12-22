@@ -1,15 +1,19 @@
 //! Completed noncombat rows, before scan-specific annotations and icon rewriting.
 use super::{
-    ObjectiveMetric, RankingCandidate, RankingSimOptions, SimError, SimJobToken, SkillRankingRow,
+    ObjectiveMetric, OwnedCombatPreset, RankingCandidate, RankingSimOptions, SimError, SimJobToken,
+    SkillRankingRow,
 };
+use crate::combat::CombatTarget;
+use crate::optimizer::{AutoEquipGoal, AutoEquipResult};
 use mi2_data::{
     GameCatalog,
     profile::{PlayerProfile, SkillLoadout},
 };
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-const LIMIT: usize = 1024;
+const LIMIT: usize = 4096;
 
 #[derive(PartialEq)]
 pub(super) struct Key {
@@ -44,23 +48,27 @@ impl Key {
     }
 }
 
-struct Entry(Key, SkillRankingRow);
+struct Entry {
+    key: Key,
+    row: SkillRankingRow,
+    bank_independent: bool,
+}
 
 #[derive(Default)]
 struct Rows {
     // The same craft viewed under another skill can get different gear.
     // Keep both variants within the same global row budget.
-    entries: HashMap<String, VecDeque<Entry>>,
+    entries: FxHashMap<String, VecDeque<Entry>>,
     fifo: VecDeque<String>,
 }
 
 impl Rows {
     fn insert(&mut self, entry: Entry) {
-        let id = entry.0.candidate.target_id.clone();
+        let id = entry.key.candidate.target_id.clone();
         if self
             .entries
             .get(&id)
-            .is_some_and(|rows| rows.iter().any(|r| r.0 == entry.0))
+            .is_some_and(|rows| rows.iter().any(|r| r.key == entry.key))
         {
             return;
         }
@@ -77,10 +85,40 @@ impl Rows {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SkillLoadoutKey {
+    use_bank_stock: bool,
+    objective: ObjectiveMetric,
+    skill_id: String,
+    rep_target_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CombatScreenKey {
+    skill_id: String,
+    target_id: String,
+    optimize_owned_gear: bool,
+    use_bank_stock: bool,
+}
+
+struct CombatScreenEntry {
+    candidate: RankingCandidate,
+    row: SkillRankingRow,
+}
+
+#[derive(Default)]
+struct AuxCaches {
+    owned_skill_loadouts: FxHashMap<SkillLoadoutKey, Option<(SkillLoadout, usize)>>,
+    combat_presets: FxHashMap<bool, Arc<Vec<OwnedCombatPreset>>>,
+    combat_screens: FxHashMap<CombatScreenKey, Vec<CombatScreenEntry>>,
+    auto_equip_combat: FxHashMap<(CombatTarget, AutoEquipGoal, bool), Option<AutoEquipResult>>,
+}
+
 struct Scope {
-    catalog: Weak<GameCatalog>,
+    catalog: Weak<()>,
     profile: PlayerProfile,
     rows: Arc<RwLock<Rows>>,
+    aux: Arc<RwLock<AuxCaches>>,
 }
 
 #[derive(Default)]
@@ -100,7 +138,7 @@ impl RankingCache {
 
     pub(super) fn scan(&self, catalog: &Arc<GameCatalog>, profile: &PlayerProfile) -> Scan {
         let mut current = self.0.lock().unwrap();
-        let catalog = Arc::downgrade(catalog);
+        let catalog = catalog.identity.downgrade();
         if current
             .as_ref()
             .is_none_or(|s| !s.catalog.ptr_eq(&catalog) || s.profile != *profile)
@@ -109,35 +147,197 @@ impl RankingCache {
                 catalog,
                 profile: profile.clone(),
                 rows: Default::default(),
+                aux: Default::default(),
             });
         }
+        let scope = current.as_ref().unwrap();
         Scan {
-            rows: current.as_ref().unwrap().rows.clone(),
+            rows: Arc::clone(&scope.rows),
+            aux: Arc::clone(&scope.aux),
             pending: Mutex::default(),
+            pending_aux: Mutex::default(),
         }
     }
 }
 
 pub(super) struct Scan {
     rows: Arc<RwLock<Rows>>,
+    aux: Arc<RwLock<AuxCaches>>,
     pending: Mutex<VecDeque<Entry>>,
+    pending_aux: Mutex<AuxCaches>,
 }
 
 impl Scan {
     fn lookup(&self, key: &Key) -> Option<SkillRankingRow> {
         let rows = self.rows.read().unwrap();
-        rows.entries
-            .get(&key.candidate.target_id)?
-            .iter()
-            .find(|r| r.0 == *key)
-            .map(|r| r.1.clone())
+        let bucket = rows.entries.get(&key.candidate.target_id)?;
+        if let Some(hit) = bucket.iter().find(|r| r.key == *key) {
+            return Some(hit.row.clone());
+        }
+        // Reuse a bank-independent non-combat row across Use Bank / No Bank scans,
+        // rewriting `calculator_settings.no_bank_consumables` for the caller's mode.
+        if !matches!(key.candidate.target, crate::chain::ChainTarget::Combat(_)) {
+            let hit = bucket.iter().find(|r| {
+                r.bank_independent
+                    && r.key.candidate == key.candidate
+                    && r.key.objective == key.objective
+                    && r.key.owned == key.owned
+                    && r.key.options.schedule_aware == key.options.schedule_aware
+                    && r.key.options.preview_locked == key.options.preview_locked
+                    && r.key.options.dynamic_leveling == key.options.dynamic_leveling
+                    && r.key.options.optimize_owned_gear == key.options.optimize_owned_gear
+                    && r.key.options.steady_state_hours == key.options.steady_state_hours
+                    && r.key.options.trials == key.options.trials
+            })?;
+            let mut row = hit.row.clone();
+            if let Some(cs) = &mut row.calculator_settings {
+                cs.no_bank_consumables = !key.options.use_bank_stock;
+            }
+            return Some(row);
+        }
+        None
+    }
+
+    pub(super) fn get_owned_skill_loadout(
+        &self,
+        use_bank_stock: bool,
+        objective: ObjectiveMetric,
+        skill_id: &str,
+        rep_target_id: &str,
+    ) -> Option<Option<(SkillLoadout, usize)>> {
+        let k = SkillLoadoutKey {
+            use_bank_stock,
+            objective,
+            skill_id: skill_id.to_owned(),
+            rep_target_id: rep_target_id.to_owned(),
+        };
+        self.aux
+            .read()
+            .unwrap()
+            .owned_skill_loadouts
+            .get(&k)
+            .cloned()
+    }
+
+    pub(super) fn put_owned_skill_loadout(
+        &self,
+        use_bank_stock: bool,
+        objective: ObjectiveMetric,
+        skill_id: String,
+        rep_target_id: String,
+        val: Option<(SkillLoadout, usize)>,
+    ) {
+        let k = SkillLoadoutKey {
+            use_bank_stock,
+            objective,
+            skill_id,
+            rep_target_id,
+        };
+        self.pending_aux
+            .lock()
+            .unwrap()
+            .owned_skill_loadouts
+            .insert(k, val);
+    }
+
+    pub(super) fn get_combat_presets(&self, use_bank_stock: bool) -> Option<Arc<Vec<OwnedCombatPreset>>> {
+        self.aux
+            .read()
+            .unwrap()
+            .combat_presets
+            .get(&use_bank_stock)
+            .cloned()
+    }
+
+    pub(super) fn put_combat_presets(&self, use_bank_stock: bool, presets: Arc<Vec<OwnedCombatPreset>>) {
+        self.pending_aux
+            .lock()
+            .unwrap()
+            .combat_presets
+            .insert(use_bank_stock, presets);
+    }
+
+    pub(super) fn get_combat_screen(
+        &self,
+        cand: &RankingCandidate,
+        optimize_owned_gear: bool,
+        use_bank_stock: bool,
+    ) -> Option<SkillRankingRow> {
+        let k = CombatScreenKey {
+            skill_id: cand.skill_id.clone(),
+            target_id: cand.target_id.clone(),
+            optimize_owned_gear,
+            use_bank_stock,
+        };
+        self.aux
+            .read()
+            .unwrap()
+            .combat_screens
+            .get(&k)
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|e| e.candidate == *cand)
+                    .map(|e| e.row.clone())
+            })
+    }
+
+    pub(super) fn put_combat_screen(
+        &self,
+        cand: &RankingCandidate,
+        optimize_owned_gear: bool,
+        use_bank_stock: bool,
+        row: SkillRankingRow,
+    ) {
+        let k = CombatScreenKey {
+            skill_id: cand.skill_id.clone(),
+            target_id: cand.target_id.clone(),
+            optimize_owned_gear,
+            use_bank_stock,
+        };
+        let mut pending = self.pending_aux.lock().unwrap();
+        let bucket = pending.combat_screens.entry(k).or_default();
+        if !bucket.iter().any(|e| e.candidate == *cand) {
+            bucket.push(CombatScreenEntry {
+                candidate: cand.clone(),
+                row,
+            });
+        }
+    }
+
+    pub(super) fn get_auto_equip_combat(
+        &self,
+        target: &CombatTarget,
+        goal: AutoEquipGoal,
+        use_bank_stock: bool,
+    ) -> Option<Option<AutoEquipResult>> {
+        self.aux
+            .read()
+            .unwrap()
+            .auto_equip_combat
+            .get(&(target.clone(), goal, use_bank_stock))
+            .cloned()
+    }
+
+    pub(super) fn put_auto_equip_combat(
+        &self,
+        target: CombatTarget,
+        goal: AutoEquipGoal,
+        use_bank_stock: bool,
+        res: Option<AutoEquipResult>,
+    ) {
+        self.pending_aux
+            .lock()
+            .unwrap()
+            .auto_equip_combat
+            .insert((target, goal, use_bank_stock), res);
     }
 
     pub(super) fn evaluate(
         &self,
         key: Key,
         token: &SimJobToken,
-        simulate: impl FnOnce() -> Result<SkillRankingRow, SimError>,
+        simulate: impl FnOnce() -> Result<(SkillRankingRow, bool), SimError>,
     ) -> Result<SkillRankingRow, SimError> {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
@@ -145,10 +345,14 @@ impl Scan {
         if let Some(row) = self.lookup(&key) {
             return Ok(row);
         }
-        let row = simulate()?;
+        let (row, bank_independent) = simulate()?;
         // Schedule evaluation can return a partial row after a failed projection.
         if !key.options.schedule_aware || row.afk_xp_per_day.is_some() {
-            let entry = Entry(key, row.clone());
+            let entry = Entry {
+                key,
+                row: row.clone(),
+                bank_independent,
+            };
             let mut pending = self.pending.lock().unwrap();
             if pending.len() == LIMIT {
                 pending.pop_front();
@@ -160,11 +364,30 @@ impl Scan {
 
     pub(super) fn publish(self, token: &SimJobToken) -> Result<(), SimError> {
         let mut rows = self.rows.write().unwrap();
+        let mut aux = self.aux.write().unwrap();
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
         for entry in self.pending.into_inner().unwrap() {
             rows.insert(entry);
+        }
+        let pending_aux = self.pending_aux.into_inner().unwrap();
+        for (k, v) in pending_aux.owned_skill_loadouts {
+            aux.owned_skill_loadouts.entry(k).or_insert(v);
+        }
+        for (k, v) in pending_aux.combat_presets {
+            aux.combat_presets.entry(k).or_insert(v);
+        }
+        for (k, bucket) in pending_aux.combat_screens {
+            let dst = aux.combat_screens.entry(k).or_default();
+            for entry in bucket {
+                if !dst.iter().any(|e| e.candidate == entry.candidate) {
+                    dst.push(entry);
+                }
+            }
+        }
+        for (k, v) in pending_aux.auto_equip_combat {
+            aux.auto_equip_combat.entry(k).or_insert(v);
         }
         Ok(())
     }
@@ -289,10 +512,6 @@ mod tests {
                 ..options()
             },
             RankingSimOptions {
-                use_bank_stock: false,
-                ..options()
-            },
-            RankingSimOptions {
                 optimize_owned_gear: false,
                 ..options()
             },
@@ -306,6 +525,8 @@ mod tests {
             assert!(scan.lookup(&key(opts)).is_none());
             compare(&profile, opts);
         }
+        // Bank-independent Mining row matches serialized output identically across use_bank_stock.
+        compare(&profile, RankingSimOptions { use_bank_stock: false, ..options() });
         profile.owned_pool.set_bank_quantity("Ore", 10);
         assert!(
             foreground
@@ -411,23 +632,23 @@ mod tests {
             assert!(scan().lookup(&key()).is_none());
         }
         let mut rows = Rows::default();
-        rows.insert(Entry(key(), row.clone()));
-        rows.insert(Entry(key(), row.clone()));
+        rows.insert(Entry { key: key(), row: row.clone(), bank_independent: false });
+        rows.insert(Entry { key: key(), row: row.clone(), bank_independent: false });
         assert_eq!(rows.fifo.len(), 1);
         let mut other = key();
         other.owned = Some((SkillLoadout::default(), 1));
-        rows.insert(Entry(other, row.clone()));
+        rows.insert(Entry { key: other, row: row.clone(), bank_independent: false });
         assert_eq!(rows.entries[&cand.target_id].len(), 2);
         for i in 0..LIMIT - 1 {
             let mut next = key();
             next.candidate.target_id = i.to_string();
-            rows.insert(Entry(next, row.clone()));
+            rows.insert(Entry { key: next, row: row.clone(), bank_independent: false });
         }
         assert_eq!(rows.entries[&cand.target_id].len(), 1);
-        assert!(rows.entries[&cand.target_id][0].0.owned.is_some());
+        assert!(rows.entries[&cand.target_id][0].key.owned.is_some());
         let mut next = key();
         next.candidate.target_id = "New".into();
-        rows.insert(Entry(next, row.clone()));
+        rows.insert(Entry { key: next, row: row.clone(), bank_independent: false });
         assert_eq!(rows.entries.len(), LIMIT);
         assert!(!rows.entries.contains_key(&cand.target_id));
     }

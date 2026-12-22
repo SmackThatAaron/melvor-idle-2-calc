@@ -180,7 +180,7 @@ fn a_quote_gathering_the_last_wood_cannot_repeat_the_bank_discount() {
                 < 1e-6
         );
         assert_eq!(row.uses_bank_stock, n > 0);
-        assert_eq!(row.is_endless, n == 0, "{n} wood");
+        assert!(!row.is_endless, "{n} wood");
         assert_eq!(
             row.stock_estimate.as_ref().map(|s| s.before_restock),
             match n {
@@ -209,7 +209,8 @@ fn one_bait_does_not_guarantee_one_success_before_restock() {
     assert!(row.effective_target_xp_per_hr > 0.);
     assert!(row.uses_bank_stock);
     assert_eq!(row.stock_warning, None);
-    assert!(row.is_endless || row.bank_limited_actions == Some(1));
+    assert!(!row.is_endless);
+    assert!(row.bank_limited_actions.is_none() || row.bank_limited_actions == Some(1));
 }
 
 #[test]
@@ -222,7 +223,8 @@ fn banked_bait_ends_before_an_entirely_renewable_recipe() {
         let report = reopen(catalog.clone(), profile.clone(), &row);
         assert_eq!(report.active_hours, row.active_hours);
         assert_eq!(report.output_quantity, 450.);
-        assert_eq!(row.is_endless, n == 0, "{n} bait");
+        assert_eq!(row.uses_bank_stock, n > 0, "{n} bait");
+        assert!(!row.is_endless, "{n} bait");
         if n > 0 {
             assert_eq!(row.bank_limited_actions, Some(n));
             assert!((row.sustainable_hours.unwrap() * 3600. - n as f64 * 4.).abs() < 1e-6);
@@ -899,7 +901,9 @@ fn trap_materials_matching_a_hunts_product_can_come_from_an_independent_job() {
             "bank={bank} {:?}",
             row.blocked_reason
         );
-        assert!(row.is_endless);
+        assert!(!row.is_endless);
+        assert!(!row.uses_bank_stock);
+        assert!(row.sustainable_hours.is_none());
         let input = &report.root.children[0].children[0];
         assert_eq!(input.source_id, "gather:MelvorBase:Mining:Gatherpelt");
         assert_eq!(input.qty_from_side_drops, 0.);

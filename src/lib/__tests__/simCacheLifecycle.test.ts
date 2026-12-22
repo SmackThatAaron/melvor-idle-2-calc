@@ -198,6 +198,115 @@ it("limits counter invalidation to eligibility, requested guild conditions and i
   keys(noise).forEach((key, i) => expect(key).not.toBe(full[i]));
 });
 
+it("coalesces burst disk writes with debounce, suspend/flush batching, and clear timer cancellation", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    const cache = await import("../simCache");
+    await cache.initSimCachePersistence();
+    const p1 = createDefaultProfile("p1", "P1");
+    const p2 = createDefaultProfile("p2", "P2");
+    const p3 = createDefaultProfile("p3", "P3");
+    const k1 = cache.buildRankingsCacheKey({ profile: p1 }, data());
+    const k2 = cache.buildRankingsCacheKey({ profile: p2 }, data());
+    const k3 = cache.buildRankingsCacheKey({ profile: p3 }, data());
+
+    // 1. Burst writes coalesce into a single save after the trailing debounce window.
+    cache.setCachedRankings(k1, p1.id, []);
+    cache.setCachedRankings(k2, p2.id, []);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(disk.saveSimCacheBucket).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(1);
+    const saved1 = JSON.parse(disk.saveSimCacheBucket.mock.calls[0][1]);
+    expect(saved1.map((e: { key: string }) => e.key)).toEqual([k1, k2]);
+
+    // 2. Reference-counted suspend/flush holds writes past the debounce until the outermost flush.
+    disk.saveSimCacheBucket.mockClear();
+    cache.suspendDiskCacheWrites();
+    cache.suspendDiskCacheWrites();
+    cache.setCachedRankings(k3, p3.id, []);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(disk.saveSimCacheBucket).not.toHaveBeenCalled();
+    cache.flushDiskCacheWrites();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(disk.saveSimCacheBucket).not.toHaveBeenCalled();
+    cache.flushDiskCacheWrites();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(1);
+
+    // 3. clearSimCache() cancels pending debounced writes and issues deletes immediately.
+    disk.saveSimCacheBucket.mockClear();
+    disk.deleteSimCacheBucket.mockClear();
+    cache.setCachedRankings(k1, p1.id, []);
+    cache.clearSimCache();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(disk.saveSimCacheBucket).not.toHaveBeenCalled();
+    expect(disk.deleteSimCacheBucket).toHaveBeenCalledWith(expect.stringMatching(/_rankings$/));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("holds follow-up writes arriving during an in-flight flush while suspended, while pagehide still flushes", async () => {
+  vi.useFakeTimers();
+  try {
+    const pagehideListeners: Array<() => void> = [];
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: {},
+      addEventListener: (event: string, cb: () => void) => {
+        if (event === "pagehide") pagehideListeners.push(cb);
+      },
+    });
+    const cache = await import("../simCache");
+    await cache.initSimCachePersistence();
+    const p1 = createDefaultProfile("f1", "F1");
+    const p2 = createDefaultProfile("f2", "F2");
+    const p3 = createDefaultProfile("f3", "F3");
+    const k1 = cache.buildRankingsCacheKey({ profile: p1 }, data());
+    const k2 = cache.buildRankingsCacheKey({ profile: p2 }, data());
+    const k3 = cache.buildRankingsCacheKey({ profile: p3 }, data());
+
+    let resolveFirstSave!: () => void;
+    disk.saveSimCacheBucket.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveFirstSave = resolve; }),
+    );
+    cache.setCachedRankings(k1, p1.id, []);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(1);
+
+    // Suspend while the first save is in flight and enqueue a follow-up write.
+    cache.suspendDiskCacheWrites();
+    cache.setCachedRankings(k2, p2.id, []);
+    resolveFirstSave();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(1);
+
+    // Release suspend -> coalesced follow-up write flushes.
+    cache.flushDiskCacheWrites();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(2);
+    const saved2 = JSON.parse(disk.saveSimCacheBucket.mock.calls[1][1]);
+    expect(saved2.map((e: { key: string }) => e.key)).toEqual([k1, k2]);
+
+    // pagehide forces a flush even while suspended.
+    cache.suspendDiskCacheWrites();
+    cache.setCachedRankings(k3, p3.id, []);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(2);
+    expect(pagehideListeners).toHaveLength(1);
+    pagehideListeners[0]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disk.saveSimCacheBucket).toHaveBeenCalledTimes(3);
+    const saved3 = JSON.parse(disk.saveSimCacheBucket.mock.calls[2][1]);
+    expect(saved3.map((e: { key: string }) => e.key)).toEqual([k1, k2, k3]);
+    cache.flushDiskCacheWrites();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("serializes a clear behind an in-flight save so late writes cannot restore old results", async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   const cache = await import("../simCache");

@@ -167,6 +167,11 @@ pub(super) fn carry_progress(p: &mut PlayerProfile, out: &SkillTrialOutcome) {
         p.active_rare_bonus_events.remove(&out.skill_id);
     }
 }
+enum MeasureErr {
+    Cancelled,
+    Calib(ledger::CalibErr),
+}
+
 impl Batch {
     // Store absolute counters on the route. Recompute the remaining work for
     // each replay, since other tasks, training or prep may advance this goal.
@@ -241,14 +246,23 @@ impl Batch {
         profile: &PlayerProfile,
         out: &SkillTrialOutcome,
     ) -> Stock {
-        let mut need = demand(out, &self.setup);
-        for req in crate::chain::access::skill_required_access_consumables(
+        let required_access = crate::chain::access::skill_required_access_consumables(
             catalog,
             profile,
             &self.setup,
             &self.target,
             true,
-        ) {
+        );
+        self.batch_demand_with_access(out, &required_access)
+    }
+
+    fn batch_demand_with_access(
+        &self,
+        out: &SkillTrialOutcome,
+        required_access: &[crate::chain::access::RequiredAccessConsumable],
+    ) -> Stock {
+        let mut need = demand(out, &self.setup);
+        for req in required_access {
             let spent = out
                 .consumables_consumed
                 .get(&req.item_id)
@@ -256,7 +270,7 @@ impl Batch {
                 .unwrap_or(0);
             let startup = u64::from(req.min_quantity.max(1));
             let min_total = spent.saturating_add(startup.saturating_sub(1)).max(startup);
-            let entry = need.entry(req.item_id).or_default();
+            let entry = need.entry(req.item_id.clone()).or_default();
             *entry = (*entry).max(min_total);
         }
         need
@@ -358,9 +372,73 @@ impl Batch {
             _ => false,
         }
     }
+    fn format_calib_err(&self, err: ledger::CalibErr) -> SimError {
+        match err {
+            ledger::CalibErr::Death => {
+                SimError::UnsafeRoute(format!("{} caused a death", self.label))
+            }
+            ledger::CalibErr::FullSupplyDeath => SimError::UnsafeRoute(format!(
+                "{} caused a death with full supplies. Check maximum hit, Auto-Eat and protection.",
+                self.label
+            )),
+            ledger::CalibErr::ExhaustedFood => SimError::UnsafeRoute(format!(
+                "{} exhausted its food in validation. Consider a shorter batch or stronger Auto-Eat.",
+                self.label
+            )),
+            ledger::CalibErr::StillFailedAfterFood => {
+                SimError::UnsafeRoute(format!("{} still failed after adding food", self.label))
+            }
+            ledger::CalibErr::StoppedBeforeGoal => {
+                invalid(format!("{} stopped before the goal", self.label))
+            }
+        }
+    }
+
     pub(super) fn calibrate(&mut self, ctx: &Context<'_>, profile: &PlayerProfile) -> Result<()> {
+        use std::hash::{Hash, Hasher};
         self.buffer = None;
-        let order = self.measure(ctx, profile, ProgressionMode::Dynamic, SEED)?;
+        let stop = self.residual(ctx.catalog(), profile);
+        let setup_hash = ledger::setup_key(&self.setup);
+        let guard_hours_bits = self.guard_hours.map(f64::to_bits);
+        let mut h = rustc_hash::FxHasher::default();
+        crate::chain::probes::hash_profile_bucket(profile, &mut h);
+        self.target.target_id().hash(&mut h);
+        self.target.skill_id().hash(&mut h);
+        setup_hash.hash(&mut h);
+        ctx.req.deep.hash(&mut h);
+        guard_hours_bits.hash(&mut h);
+        let hash = h.finish();
+        let key = ledger::CalibKey {
+            profile: profile.clone(),
+            target: self.target.clone(),
+            setup: self.setup.clone(),
+            stop,
+            deep: ctx.req.deep,
+            guard_hours_bits,
+        };
+        let cached = ctx.plans.get_calibration(hash, &key);
+        let order = match cached {
+            Some(Ok(buf)) => buf,
+            Some(Err(err)) => return Err(self.format_calib_err(err)),
+            None => {
+                let measured = self.measure_inner(ctx, profile, ProgressionMode::Dynamic, SEED);
+                match measured {
+                    Ok(buf) => {
+                        if !ctx.token.is_cancelled() {
+                            ctx.plans.put_calibration(hash, key, Ok(buf.clone()));
+                        }
+                        buf
+                    }
+                    Err(MeasureErr::Cancelled) => return Err(SimError::Cancelled),
+                    Err(MeasureErr::Calib(err)) => {
+                        if !ctx.token.is_cancelled() {
+                            ctx.plans.put_calibration(hash, key, Err(err));
+                        }
+                        return Err(self.format_calib_err(err));
+                    }
+                }
+            }
+        };
         if order
             .as_ref()
             .is_some_and(|b| b.covered * 100 < 95 * b.trials)
@@ -370,11 +448,13 @@ impl Batch {
                 self.label
             )));
         }
-        self.buffer = order;
+        self.buffer = order.map(|mut b| {
+            b.label = self.label.clone();
+            b
+        });
         Ok(())
     }
 
-    // Report a failed holdout on the timeline, but never execute it on a goal route.
     fn measure(
         &self,
         ctx: &Context<'_>,
@@ -382,22 +462,48 @@ impl Batch {
         mode: ProgressionMode,
         base_seed: u64,
     ) -> Result<Option<Buffer>> {
+        self.measure_inner(ctx, profile, mode, base_seed)
+            .map_err(|err| match err {
+                MeasureErr::Cancelled => SimError::Cancelled,
+                MeasureErr::Calib(e) => self.format_calib_err(e),
+            })
+    }
+
+    // Report a failed holdout on the timeline, but never execute it on a goal route.
+    fn measure_inner(
+        &self,
+        ctx: &Context<'_>,
+        profile: &PlayerProfile,
+        mode: ProgressionMode,
+        base_seed: u64,
+    ) -> std::result::Result<Option<Buffer>, MeasureErr> {
+        let check = || {
+            if ctx.token.is_cancelled() {
+                Err(MeasureErr::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
         if self.done(ctx.catalog(), profile) {
             return Ok(None);
         }
+        let required_access = crate::chain::access::skill_required_access_consumables(
+            ctx.catalog(),
+            profile,
+            &self.setup,
+            &self.target,
+            true,
+        );
         let unlimited = self.trials(ctx, profile, false, mode);
         let pilot = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
             base_seed.wrapping_add(700),
         ));
-        ctx.check()?;
+        check()?;
         if pilot.deaths > 0 {
-            return Err(SimError::UnsafeRoute(format!(
-                "{} caused a death",
-                self.label
-            )));
+            return Err(MeasureErr::Calib(ledger::CalibErr::Death));
         }
         if self.finished(&pilot)
-            && self.batch_demand(ctx.catalog(), profile, &pilot).is_empty()
+            && self.batch_demand_with_access(&pilot, &required_access).is_empty()
             && !optional_slots(&self.setup).any(|slot| slot.enabled)
             && !self.setup.trap.as_ref().is_some_and(|slot| slot.enabled)
             && !self.setup.toolbelt.values().any(|id| {
@@ -414,23 +520,20 @@ impl Batch {
         let rows: Vec<_> = (0..n)
             .into_par_iter()
             .map(|i| {
-                ctx.check()?;
+                check()?;
                 let out = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(
                     base_seed.wrapping_add(1000 + i as u64),
                 ));
-                ctx.check()?;
+                check()?;
                 if out.deaths > 0 {
-                    return Err(SimError::UnsafeRoute(format!(
-                        "{} caused a death",
-                        self.label
-                    )));
+                    return Err(MeasureErr::Calib(ledger::CalibErr::Death));
                 }
                 if !self.finished(&out) {
-                    return Err(invalid(format!("{} stopped before the goal", self.label)));
+                    return Err(MeasureErr::Calib(ledger::CalibErr::StoppedBeforeGoal));
                 }
-                Ok(self.batch_demand(ctx.catalog(), profile, &out))
+                Ok(self.batch_demand_with_access(&out, &required_access))
             })
-            .collect::<Result<_>>()?;
+            .collect::<std::result::Result<_, MeasureErr>>()?;
         // Variable demand has a tail that a short pilot can miss entirely.
         // Keep the rounded baseline fixed if validation informs a second order.
         let trials = if rows.iter().all(|row| row == &rows[0]) {
@@ -442,13 +545,6 @@ impl Batch {
         let food = self.setup.food.as_ref().filter(|f| f.enabled && matches!(
             self.target, SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
         ));
-        let required_access = crate::chain::access::skill_required_access_consumables(
-            ctx.catalog(),
-            profile,
-            &self.setup,
-            &self.target,
-            true,
-        );
         let mut covered = 0;
         let mut failed_seeds = Vec::new();
         let max_cohorts = if food.is_some() { 4 } else { 2 };
@@ -468,43 +564,40 @@ impl Batch {
             // A replacement order has to resolve the actual fatal examples
             // as well as pass a fresh holdout. Never include these in its score.
             for &seed in &failed_seeds {
-                ctx.check()?;
+                check()?;
                 let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
                 if out.deaths > 0 || !self.finished(&out) {
-                    return Err(SimError::UnsafeRoute(format!("{} still failed after adding food", self.label)));
+                    return Err(MeasureErr::Calib(ledger::CalibErr::StillFailedAfterFood));
                 }
             }
             let checks = (0..trials)
                 .into_par_iter()
                 .map(|j| {
-                    ctx.check()?;
+                    check()?;
                     let seed = base_seed.wrapping_add(3000 + (i * trials + j) as u64);
                     let full = unlimited.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
                     if full.deaths > 0 {
-                        return Err(SimError::UnsafeRoute(format!(
-                            "{} caused a death with full supplies. Check maximum hit, Auto-Eat and protection.",
-                            self.label
-                        )));
+                        return Err(MeasureErr::Calib(ledger::CalibErr::FullSupplyDeath));
                     }
                     // A fallback to unbaited hunting or the loss of a food
                     // bonus can change success on the very same roll.
                     let out = finite_trials.run(&mut Xoshiro256PlusPlus::seed_from_u64(seed));
-                    let need = self.batch_demand(ctx.catalog(), profile, &full);
+                    let need = self.batch_demand_with_access(&full, &required_access);
                     let fatal = out.deaths > 0;
                     if fatal && !food.is_some_and(|f| {
                         self.finished(&full) && need.get(&f.item_id).copied().unwrap_or(0)
                             > order[&f.item_id]
                     }) {
-                        return Err(SimError::UnsafeRoute(format!("{} caused a death", self.label)));
+                        return Err(MeasureErr::Calib(ledger::CalibErr::Death));
                     }
                     let passed = self.finished(&full)
                         && covers(&recommended, &need)
                         && self.finished(&out)
-                        && covers(&recommended, &self.batch_demand(ctx.catalog(), profile, &out));
+                        && covers(&recommended, &self.batch_demand_with_access(&out, &required_access));
                     Ok((passed, need, fatal.then_some(seed)))
                 })
-                .collect::<Result<Vec<_>>>()?;
-            ctx.check()?;
+                .collect::<std::result::Result<Vec<_>, MeasureErr>>()?;
+            check()?;
             covered = checks.iter().filter(|(passed, _, _)| *passed).count();
             let prior = failed_seeds.len();
             failed_seeds.extend(checks.iter().filter_map(|(_,_,seed)| *seed));
@@ -514,9 +607,7 @@ impl Batch {
             }
             if i + 1 == max_cohorts {
                 if ran_out {
-                    return Err(SimError::UnsafeRoute(format!(
-                        "{} exhausted its food in validation. Consider a shorter batch or stronger Auto-Eat.",self.label
-                    )));
+                    return Err(MeasureErr::Calib(ledger::CalibErr::ExhaustedFood));
                 }
                 break;
             }
@@ -736,6 +827,9 @@ impl Context<'_> {
                     continue;
                 }
                 composites.push(id.clone());
+                if p.optional_depth > 0 {
+                    continue;
+                }
                 let has_safe_leaf_child = plan.nodes.iter().any(|n| {
                     n.idx != plan.root_idx
                         && !n.is_currency

@@ -9,11 +9,14 @@ use mi2_data::requirements::{
 use mi2_data::{GameCatalog, Item};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+use crate::chain::probes::ProbeBook;
 use crate::chain::{
-    ChainRequest, ChainTarget, aggregate_chain_trials, is_gp_currency, item_opportunity_value_gp,
-    item_sell_price_gp, resolve_dag_plan, simulate_chain_trial,
+    ChainRequest, ChainTarget, ObjectiveMetric, aggregate_chain_trials, is_gp_currency,
+    item_drop_value_gp, item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan,
+    resolve_dag_plan_with_probes, simulate_chain_trial,
 };
 use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
@@ -815,6 +818,118 @@ fn is_better_metrics(goal: AutoEquipGoal, cand: &LoadoutMetrics, best: &LoadoutM
     cmp_metrics_total(goal, cand, best) == Ordering::Greater
 }
 
+struct EvalCache {
+    memo: FxHashMap<u64, Vec<(SkillLoadout, usize, LoadoutMetrics)>>,
+    scratch_profile: Option<PlayerProfile>,
+    slayer_blocked: Option<BTreeSet<String>>,
+}
+
+impl EvalCache {
+    fn new(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &AutoEquipTarget,
+    ) -> Self {
+        let slayer_blocked = if let AutoEquipTarget::Combat(CombatTarget::SlayerMaster(mid)) = target
+            && let Some(master) = catalog.slayer_masters.get(mid)
+        {
+            let master_cfg = profile.slayer_preferences.masters.get(mid);
+            let blocked_list = master_cfg.map(|m| &m.blocked_enemies);
+            let max_blocks = if master.block_slots.is_empty() {
+                blocked_list.map_or(0, BTreeSet::len)
+            } else {
+                master
+                    .block_slots
+                    .iter()
+                    .filter(|slot| {
+                        slot.unlock_requirements.is_empty()
+                            || evaluate_requirements(&slot.unlock_requirements, profile, catalog)
+                                .is_unlocked()
+                    })
+                    .count()
+            };
+            let master_area_enemies: BTreeSet<&str> = master
+                .areas
+                .iter()
+                .filter_map(|aid| catalog.combat_areas.get(aid))
+                .flat_map(|area| area.enemies.iter().map(String::as_str))
+                .collect();
+            let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
+            for eid in blocked_list.into_iter().flatten() {
+                if !master_area_enemies.contains(eid.as_str()) {
+                    continue;
+                }
+                if blocked_effective.len() < max_blocks {
+                    blocked_effective.insert(eid.clone());
+                }
+            }
+            Some(blocked_effective)
+        } else {
+            None
+        };
+        let needs_scratch = matches!(
+            target,
+            AutoEquipTarget::Combat(CombatTarget::SlayerMaster(_))
+        );
+        Self {
+            memo: FxHashMap::default(),
+            scratch_profile: needs_scratch.then(|| profile.clone()),
+            slayer_blocked,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &AutoEquipTarget,
+        skill_id: &str,
+        chain_ctx: &ChainEvalContext,
+        loadout: &SkillLoadout,
+        trials: usize,
+        cache: Option<&MicroBracketCache>,
+        probes: Option<&ProbeBook>,
+    ) -> LoadoutMetrics {
+        let key_trials = if matches!(target, AutoEquipTarget::Passive(_)) {
+            0
+        } else {
+            trials
+        };
+        let h = {
+            use std::hash::Hasher;
+            let mut hasher = rustc_hash::FxHasher::default();
+            crate::chain::probes::hash_loadout_bucket(loadout, &mut hasher);
+            hasher.finish() ^ (key_trials as u64).rotate_left(19)
+        };
+        if let Some(bucket) = self.memo.get(&h)
+            && let Some((_, _, m)) = bucket
+                .iter()
+                .find(|(lo, t, _)| *t == key_trials && lo == loadout)
+        {
+            return m.clone();
+        }
+        let m = evaluate_loadout_for_target(
+            catalog,
+            profile,
+            target,
+            skill_id,
+            chain_ctx,
+            loadout,
+            trials,
+            cache,
+            probes,
+            self.scratch_profile.as_mut(),
+            self.slayer_blocked.as_ref(),
+        );
+        self.memo
+            .entry(h)
+            .or_default()
+            .push((loadout.clone(), key_trials, m.clone()));
+        m
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_loadout_for_target(
     catalog: &GameCatalog,
@@ -825,6 +940,9 @@ fn evaluate_loadout_for_target(
     loadout: &SkillLoadout,
     trials: usize,
     cache: Option<&MicroBracketCache>,
+    probes: Option<&ProbeBook>,
+    scratch_profile: Option<&mut PlayerProfile>,
+    precomputed_blocked: Option<&BTreeSet<String>>,
 ) -> LoadoutMetrics {
     match target {
         AutoEquipTarget::Combat(ct) => {
@@ -841,6 +959,13 @@ fn evaluate_loadout_for_target(
                 populate_bracket_cache: false,
                 ..CombatSimConfig::default()
             };
+
+            // Analytical fast-path for inner gear-search iterations (`trials <= 4`) on Enemies &
+            // Dungeons: fuses safety checks and exact 1:1 `CombatEncounterSummary` metrics into a
+            // single snapshot build per unique `(enemy_id, area_id)` (~2x+ faster, bit-for-bit identical).
+            if trials <= 4 && !matches!(ct, CombatTarget::SlayerMaster(_)) {
+                return analytical_combat_loadout_metrics(catalog, profile, loadout, ct, &cfg);
+            }
 
             // 1. Exact analytical Auto-Eat safety check (instant!)
             let mut analytical_lethal = false;
@@ -872,8 +997,12 @@ fn evaluate_loadout_for_target(
                 }
                 CombatTarget::Dungeon(did) => {
                     if let Some(d) = catalog.dungeons.get(did) {
+                        let mut seen = BTreeSet::new();
                         for wave in &d.waves {
                             for we in &wave.enemies {
+                                if !seen.insert(we.enemy_id.as_str()) {
+                                    continue;
+                                }
                                 if let Some(sum) = build_encounter_summary_with_cfg(
                                     catalog,
                                     profile,
@@ -893,47 +1022,56 @@ fn evaluate_loadout_for_target(
                 }
                 CombatTarget::SlayerMaster(mid) => {
                     if let Some(master) = catalog.slayer_masters.get(mid) {
-                        let master_cfg = profile
-                            .slayer_preferences
-                            .masters
-                            .get(mid)
-                            .cloned()
-                            .unwrap_or_default();
-                        let max_blocks = if master.block_slots.is_empty() {
-                            master_cfg.blocked_enemies.len()
+                        let owned_blocked;
+                        let blocked_effective = if let Some(b) = precomputed_blocked {
+                            b
                         } else {
-                            master
-                                .block_slots
+                            let master_cfg = profile.slayer_preferences.masters.get(mid);
+                            let blocked_list = master_cfg.map(|m| &m.blocked_enemies);
+                            let max_blocks = if master.block_slots.is_empty() {
+                                blocked_list.map_or(0, BTreeSet::len)
+                            } else {
+                                master
+                                    .block_slots
+                                    .iter()
+                                    .filter(|slot| {
+                                        slot.unlock_requirements.is_empty()
+                                            || evaluate_requirements(
+                                                &slot.unlock_requirements,
+                                                profile,
+                                                catalog,
+                                            )
+                                            .is_unlocked()
+                                    })
+                                    .count()
+                            };
+                            let master_area_enemies: BTreeSet<&str> = master
+                                .areas
                                 .iter()
-                                .filter(|slot| {
-                                    slot.unlock_requirements.is_empty()
-                                        || evaluate_requirements(
-                                            &slot.unlock_requirements,
-                                            profile,
-                                            catalog,
-                                        )
-                                        .is_unlocked()
-                                })
-                                .count()
+                                .filter_map(|aid| catalog.combat_areas.get(aid))
+                                .flat_map(|area| area.enemies.iter().map(String::as_str))
+                                .collect();
+                            let mut be: BTreeSet<String> = BTreeSet::new();
+                            for eid in blocked_list.into_iter().flatten() {
+                                if !master_area_enemies.contains(eid.as_str()) {
+                                    continue;
+                                }
+                                if be.len() < max_blocks {
+                                    be.insert(eid.clone());
+                                }
+                            }
+                            owned_blocked = be;
+                            &owned_blocked
                         };
-                        let master_area_enemies: BTreeSet<&str> = master
-                            .areas
-                            .iter()
-                            .filter_map(|aid| catalog.combat_areas.get(aid))
-                            .flat_map(|area| area.enemies.iter().map(String::as_str))
-                            .collect();
-                        let mut blocked_effective: BTreeSet<String> = BTreeSet::new();
-                        for eid in &master_cfg.blocked_enemies {
-                            if !master_area_enemies.contains(eid.as_str()) {
-                                continue;
-                            }
-                            if blocked_effective.len() < max_blocks {
-                                blocked_effective.insert(eid.clone());
-                            }
-                        }
 
-                        let mut prof_with_loadout = profile.clone();
-                        prof_with_loadout
+                        let mut owned_prof;
+                        let prof_with_loadout = if let Some(sp) = scratch_profile {
+                            sp
+                        } else {
+                            owned_prof = profile.clone();
+                            &mut owned_prof
+                        };
+                        let prev_combat = prof_with_loadout
                             .skill_loadouts
                             .insert("MelvorBase:Combat".to_string(), loadout.clone());
                         let mut slayer_cfg = cfg.clone();
@@ -962,7 +1100,7 @@ fn evaluate_loadout_for_target(
                                 let enemy_lo = prof_with_loadout.loadout_for_enemy(enemy_id);
                                 if let Some(sum) = build_encounter_summary_with_cfg(
                                     catalog,
-                                    &prof_with_loadout,
+                                    prof_with_loadout,
                                     &enemy_lo,
                                     enemy_id,
                                     Some(area_id),
@@ -975,28 +1113,18 @@ fn evaluate_loadout_for_target(
                                 }
                             }
                         }
+                        if let Some(prev) = prev_combat {
+                            prof_with_loadout
+                                .skill_loadouts
+                                .insert("MelvorBase:Combat".to_string(), prev);
+                        } else {
+                            prof_with_loadout.skill_loadouts.remove("MelvorBase:Combat");
+                        }
                     }
                 }
             }
             if !worst_safety_margin.is_finite() {
                 worst_safety_margin = 0.0;
-            }
-
-            // Analytical fast-path for inner gear-search iterations (`trials <= 4`) on Enemies &
-            // Dungeons: uses the exact 1:1 `CombatEncounterSummary` (hit chance, effective max hit,
-            // crit, attack interval, resistance, auto-eat safety, food/ammo/rune burn, and exact
-            // drop-table EV) in ~40 microseconds per loadout instead of 4 tick-by-tick MC trials,
-            // while final `verify_trials` (> 4) still verifies baseline vs winner via full tick MC!
-            if trials <= 4 && !matches!(ct, CombatTarget::SlayerMaster(_)) {
-                return analytical_combat_loadout_metrics(
-                    catalog,
-                    profile,
-                    loadout,
-                    ct,
-                    &cfg,
-                    analytical_lethal,
-                    worst_safety_margin,
-                );
             }
 
             // 2. Empirical combat trials (used ONLY for high-confidence baseline & final winner
@@ -1013,21 +1141,31 @@ fn evaluate_loadout_for_target(
             let mut gp_sum = 0.0;
             let mut deaths = 0usize;
             let mut lethal = analytical_lethal;
+            let batch = if cache.is_none() && trials > 4 {
+                crate::combat::CombatBatch::new(catalog, profile, loadout, ct, &verify_cfg)
+            } else {
+                None
+            };
 
             for t in 0..trials.max(1) {
                 let mut rng = Xoshiro256PlusPlus::seed_from_u64(
                     EVAL_SEED.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let res = simulate_combat_trial_with_config(
-                    catalog,
-                    profile,
-                    loadout,
-                    ct,
-                    stop_cond.clone(),
-                    cache,
-                    &verify_cfg,
-                    &mut rng,
-                ).into_inventory();
+                let res = if let Some(b) = &batch {
+                    b.draw(stop_cond.clone(), &mut rng)
+                } else {
+                    simulate_combat_trial_with_config(
+                        catalog,
+                        profile,
+                        loadout,
+                        ct,
+                        stop_cond.clone(),
+                        cache,
+                        &verify_cfg,
+                        &mut rng,
+                    )
+                }
+                .into_inventory();
                 kph_sum += if matches!(ct, CombatTarget::Dungeon(_)) {
                     res.dungeon_clears_per_hr
                 } else {
@@ -1037,7 +1175,7 @@ fn evaluate_loadout_for_target(
                 xp_sum += res.xp_gained.values().sum::<f64>() / h;
                 let mut net_gp = 0.0;
                 for (iid, &q) in &res.items_looted {
-                    net_gp += q as f64 * item_sell_price_gp(catalog, iid);
+                    net_gp += q as f64 * item_drop_value_gp(catalog, iid).0;
                 }
                 for (cid, &q) in &res.currency_looted {
                     if is_gp_currency(cid) {
@@ -1098,7 +1236,7 @@ fn evaluate_loadout_for_target(
                     .iter()
                     .chain(res.byproducts_produced.iter())
                 {
-                    net_gp += q as f64 * item_sell_price_gp(catalog, iid);
+                    net_gp += q as f64 * item_drop_value_gp(catalog, iid).0;
                 }
                 for (cid, &q) in &res.currency_gained {
                     if is_gp_currency(cid) {
@@ -1215,7 +1353,7 @@ fn evaluate_loadout_for_target(
             }
             mod_req.stage1_trials = trials.max(4);
             mod_req.stage2_trials = mod_req.stage1_trials;
-            let Ok(plan) = resolve_dag_plan(catalog, &mod_req, cache) else {
+            let Ok(plan) = resolve_dag_plan_with_probes(catalog, &mod_req, cache, probes) else {
                 return LoadoutMetrics::default();
             };
             let mut samples = Vec::with_capacity(mod_req.stage1_trials);
@@ -1243,6 +1381,497 @@ fn evaluate_loadout_for_target(
                 safety_margin_hp: 0.0,
             }
         }
+    }
+}
+
+/// Per-target exact analytical Best Owned loadout optimizer for Thieving.
+/// Evaluates owned toolbelt items (and stocked food when `include_consumables == true`)
+/// strictly against `recipe`, protecting required access consumables and never introducing
+/// lethal one-shot risk.
+pub fn optimize_owned_thieving_loadout(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    recipe: &mi2_data::ThievingRecipe,
+    objective: ObjectiveMetric,
+    include_consumables: bool,
+) -> Option<(SkillLoadout, usize)> {
+    let base = profile.loadout_for_skill("MelvorBase:Thieving");
+    let lookup = mi2_data::requirements::RequirementLookup::from_catalog(catalog);
+
+    let mut protected_items: BTreeSet<String> = BTreeSet::new();
+    let req_slices = [
+        Some(recipe.requirements.as_slice()),
+        Some(recipe.access_requirements.as_slice()),
+        catalog
+            .thieving_locations
+            .get(&recipe.category)
+            .map(|l| l.requirements.as_slice()),
+        catalog
+            .skills
+            .get("MelvorBase:Thieving")
+            .map(|s| s.requirements.as_slice()),
+    ];
+    for reqs in req_slices.into_iter().flatten() {
+        for r in reqs {
+            if let RequirementKind::ToolbeltItemEquipped {
+                skill_id, item_id, ..
+            } = &r.kind
+                && skill_id == "MelvorBase:Thieving"
+            {
+                protected_items.insert(item_id.clone());
+            }
+        }
+    }
+
+    let mut tb_slots_by_type: FxHashMap<&str, Vec<(&str, bool)>> = FxHashMap::default();
+    let mut tb_items_by_slot: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    for (slot_id, slot_def) in &catalog.toolbelt_slots {
+        if slot_def.skill_id.as_deref() != Some("MelvorBase:Thieving") {
+            continue;
+        }
+        if !evaluate_requirements_with_lookup(&slot_def.unlock_requirements, profile, &lookup)
+            .is_unlocked()
+        {
+            continue;
+        }
+        let is_potion_slot = slot_id.contains("Potion") || slot_def.fits_type.contains("Potion");
+        if is_potion_slot && !include_consumables {
+            continue;
+        }
+        tb_slots_by_type
+            .entry(slot_def.fits_type.as_str())
+            .or_default()
+            .push((slot_id.as_str(), is_potion_slot));
+        if slot_def.fits_type != *slot_id {
+            tb_slots_by_type
+                .entry(slot_id.as_str())
+                .or_default()
+                .push((slot_id.as_str(), is_potion_slot));
+        }
+    }
+
+    let mut foods: Vec<(String, i64)> = Vec::new();
+    for item in catalog.items.values() {
+        let is_owned = profile.owned_pool.is_owned(&item.id);
+        let cons_qty = if include_consumables {
+            profile.owned_pool.consumable_quantity(&item.id)
+        } else {
+            0
+        };
+        if let Some(tb) = &item.capabilities.toolbelt
+            && let Some(slots) = tb_slots_by_type.get(tb.fits_in_slot.as_str())
+        {
+            let mut req_ok: Option<bool> = None;
+            for &(slot_id, is_potion_slot) in slots {
+                let is_cons = is_consumable_toolbelt(item, slot_id);
+                if is_cons && !include_consumables {
+                    continue;
+                }
+                let already = base.toolbelt.get(slot_id) == Some(&item.id)
+                    || (is_potion_slot
+                        && base
+                            .potion
+                            .as_ref()
+                            .is_some_and(|p| p.enabled && p.item_id == item.id));
+                if !is_owned && !already {
+                    continue;
+                }
+                if is_cons && cons_qty == 0 && !already {
+                    continue;
+                }
+                let ok = *req_ok.get_or_insert_with(|| {
+                    evaluate_requirements_with_lookup(&tb.requirements, profile, &lookup)
+                        .is_unlocked()
+                });
+                if !ok {
+                    break;
+                }
+                let list = tb_items_by_slot.entry(slot_id.to_string()).or_default();
+                if !list.contains(&item.id) {
+                    list.push(item.id.clone());
+                }
+            }
+        }
+        if include_consumables
+            && let Some(fd) = &item.capabilities.food
+            && fd.base_healing > 0
+            && cons_qty > 0
+        {
+            foods.push((item.id.clone(), fd.base_healing));
+        }
+    }
+
+    let score_loadout = |lo: &SkillLoadout| -> (bool, f64, f64, f64) {
+        let adv = crate::thieving_advisor::evaluate_thieving_advisory(
+            catalog, profile, lo, recipe, 0.0,
+        );
+        let an = crate::skills::thieving::evaluate_thieving_analytical(
+            catalog, profile, lo, recipe,
+        );
+        let mut cost_gp_hr = 0.0;
+        if adv.needs_food
+            && let Some(f) = lo.food.as_ref().filter(|f| f.enabled)
+            && f.depletion_mode != DepletionMode::Infinite
+        {
+            cost_gp_hr += adv.estimated_food_per_hr * item_opportunity_value_gp(catalog, &f.item_id);
+        }
+        // Account for non-Infinite potion and toolbelt consumable burn rates.
+        let mut seen_consumables: BTreeSet<&str> = BTreeSet::new();
+        let active_pot = lo.potion.as_ref().filter(|p| p.enabled);
+        let cons_candidates = lo
+            .toolbelt
+            .iter()
+            .map(|(slot_id, item_id)| (Some(slot_id.as_str()), item_id.as_str()))
+            .chain(active_pot.map(|p| (None, p.item_id.as_str())));
+        let fails_per_hr = (an.attempts_per_hr - an.successes_per_hr).max(0.0);
+        for (slot_opt, item_id) in cons_candidates {
+            if !seen_consumables.insert(item_id) {
+                continue;
+            }
+            if lo.potion.as_ref().is_some_and(|p| {
+                p.item_id == item_id
+                    && (!p.enabled
+                        || p.quantity_override == Some(0)
+                        || p.depletion_mode == DepletionMode::Infinite
+                        || (p.depletion_mode == DepletionMode::Deplete
+                            && p.quantity_override
+                                .unwrap_or_else(|| profile.owned_pool.consumable_quantity(item_id))
+                                == 0))
+            }) {
+                continue;
+            }
+            let extra_cfg = slot_opt.and_then(|slot_id| {
+                lo.extra_consumables
+                    .get(slot_id)
+                    .or_else(|| lo.extra_consumables.values().find(|c| c.item_id == item_id))
+            });
+            if let Some(ec) = extra_cfg {
+                if !ec.enabled
+                    || ec.quantity_override == Some(0)
+                    || ec.depletion_mode == DepletionMode::Infinite
+                    || (ec.depletion_mode == DepletionMode::Deplete
+                        && ec
+                            .quantity_override
+                            .unwrap_or_else(|| profile.owned_pool.consumable_quantity(item_id))
+                            == 0)
+                {
+                    continue;
+                }
+            } else if !lo.potion.as_ref().is_some_and(|p| p.item_id == item_id)
+                && profile.owned_pool.consumable_quantity(item_id) == 0
+            {
+                continue;
+            }
+            let Some(tb) = catalog
+                .items
+                .get(item_id)
+                .and_then(|it| it.capabilities.toolbelt.as_ref())
+            else {
+                continue;
+            };
+            if tb.consumes_on.is_empty() {
+                continue;
+            }
+            let mut raw_units_per_hr = 0.0;
+            for rule in &tb.consumes_on {
+                let kind = rule.kind.rsplit(':').next().unwrap_or(&rule.kind);
+                let data = rule.data.as_object();
+                let opt_str = |k: &str| data.and_then(|d| d.get(k)).and_then(|v| v.as_str());
+                let opt_bool = |k: &str| data.and_then(|d| d.get(k)).and_then(|v| v.as_bool());
+                let opt_f64 = |k: &str| data.and_then(|d| d.get(k)).and_then(|v| v.as_f64());
+                let entity = data
+                    .and_then(|d| d.get("Component"))
+                    .and_then(|c| c.get("Entity"))
+                    .and_then(|v| v.as_str());
+                if entity.is_some_and(|e| e != "MelvorBase:EventBus" && e != "MelvorBase:Thieving") {
+                    continue;
+                }
+                if opt_str("Recipe").is_some_and(|r| r != recipe.id)
+                    || opt_str("Category").is_some_and(|c| c != recipe.category)
+                    || opt_str("Location").is_some_and(|l| l != recipe.category)
+                    || opt_str("Subcategory").is_some()
+                    || opt_str("RecipeType")
+                        .is_some_and(|rt| recipe.recipe_type.as_deref() != Some(rt))
+                {
+                    continue;
+                }
+                let chance = opt_f64("Chance").unwrap_or(1.0).clamp(0.0, 1.0);
+                let rate = match kind {
+                    "ThievingActionPerformed" => {
+                        let succ_only = opt_bool("SuccessfulActionOnly") == Some(true)
+                            || opt_bool("MustBeSuccessful") == Some(true);
+                        let fail_only = opt_bool("FailedActionOnly") == Some(true);
+                        if succ_only {
+                            an.successes_per_hr
+                        } else if fail_only {
+                            fails_per_hr
+                        } else {
+                            an.attempts_per_hr
+                        }
+                    }
+                    "GlobalActionPerformed" | "GlobalActionPerformedTrigger" => {
+                        if opt_bool("IsSubAction") == Some(true) {
+                            0.0
+                        } else {
+                            an.attempts_per_hr
+                        }
+                    }
+                    "GainExperience" => an.completions_per_hr,
+                    "ChancePerExperience" => {
+                        let scale = opt_f64("ScaleFactor").unwrap_or(1.0);
+                        if scale > 0.0 {
+                            an.xp_per_hr / scale
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                raw_units_per_hr += rate * chance;
+            }
+            if raw_units_per_hr > 0.0 {
+                let mut pctx = crate::stats::ModifierContext::for_skill("MelvorBase:Thieving")
+                    .with_recipe(&recipe.id)
+                    .with_category(&recipe.category)
+                    .with_location(&recipe.category);
+                pctx.recipe_type = recipe.recipe_type.clone();
+                pctx.item_id = Some(item_id.to_string());
+                pctx.time_weather = Some(profile.time_weather.clone());
+                pctx.require_consumable_stock = true;
+                crate::stats::populate_profile_bonus_events(
+                    &mut pctx,
+                    profile,
+                    Some("MelvorBase:Thieving"),
+                );
+                let pres = crate::stats::aggregate_stats(catalog, profile, lo, &pctx)
+                    .component_value("MelvorBase:Toolbelt", "PreservationChance")
+                    .clamp(0.0, 1.0);
+                cost_gp_hr +=
+                    raw_units_per_hr * (1.0 - pres) * item_opportunity_value_gp(catalog, item_id);
+            }
+        }
+        let net_gp_hr = an.gross_gp_per_hr - cost_gp_hr;
+        let safe = !adv.lethal_oneshot_warning;
+        (safe, net_gp_hr, an.xp_per_hr, an.completions_per_hr)
+    };
+
+    let better = |cand: (bool, f64, f64, f64), cur: (bool, f64, f64, f64)| -> bool {
+        if cand.0 != cur.0 {
+            return cand.0;
+        }
+        match objective {
+            ObjectiveMetric::TrueNetGpPerHr => {
+                if (cand.1 - cur.1).abs() > 1e-6 {
+                    cand.1 > cur.1
+                } else {
+                    cand.2 > cur.2
+                }
+            }
+            ObjectiveMetric::FastestTime => {
+                if (cand.3 - cur.3).abs() > 1e-6 {
+                    cand.3 > cur.3
+                } else {
+                    cand.1 > cur.1
+                }
+            }
+            _ => {
+                if (cand.2 - cur.2).abs() > 1e-6 {
+                    cand.2 > cur.2
+                } else {
+                    cand.1 > cur.1
+                }
+            }
+        }
+    };
+
+    let mut cur = base.clone();
+    let base_score = score_loadout(&cur);
+    let mut cur_score = base_score;
+
+    let mut slot_set: BTreeSet<String> = tb_items_by_slot.keys().cloned().collect();
+    for slot_id in base.toolbelt.keys() {
+        let Some(slot_def) = catalog.toolbelt_slots.get(slot_id) else {
+            continue;
+        };
+        if slot_def.skill_id.as_deref() != Some("MelvorBase:Thieving") {
+            continue;
+        }
+        let is_potion_slot =
+            slot_id.contains("Potion") || slot_def.fits_type.contains("Potion");
+        if is_potion_slot && !include_consumables {
+            continue;
+        }
+        slot_set.insert(slot_id.clone());
+    }
+    let slot_ids: Vec<String> = slot_set.into_iter().collect();
+    foods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for _pass in 0..2 {
+        let mut changed = false;
+        for slot_id in &slot_ids {
+            if cur
+                .toolbelt
+                .get(slot_id)
+                .is_some_and(|id| protected_items.contains(id))
+            {
+                continue;
+            }
+            let is_potion_slot = slot_id.contains("Potion")
+                || catalog
+                    .toolbelt_slots
+                    .get(slot_id)
+                    .is_some_and(|sd| sd.fits_type.contains("Potion"));
+            let mut best_lo = cur.clone();
+            let mut best_sc = cur_score;
+            // Allow unequipping a harmful (+Perception) or unprofitable consumable slot even when
+            // no replacement item is owned.
+            if cur.toolbelt.contains_key(slot_id)
+                || (is_potion_slot && cur.potion.as_ref().is_some_and(|p| p.enabled))
+            {
+                let mut trial = cur.clone();
+                let removed = trial.toolbelt.remove(slot_id);
+                if is_potion_slot {
+                    trial.potion = None;
+                }
+                if let Some(rem_id) = removed.as_deref() {
+                    trial.extra_consumables.retain(|_, c| c.item_id != rem_id);
+                }
+                let sc = score_loadout(&trial);
+                if better(sc, best_sc) {
+                    best_sc = sc;
+                    best_lo = trial;
+                }
+            }
+            let candidates = tb_items_by_slot
+                .get(slot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for item_id in candidates {
+                if cur.toolbelt.get(slot_id) == Some(item_id) {
+                    continue;
+                }
+                // Avoid putting the exact same item into two toolbelt slots simultaneously.
+                if cur
+                    .toolbelt
+                    .iter()
+                    .any(|(s, id)| s != slot_id && id == item_id)
+                {
+                    continue;
+                }
+                let mut trial = cur.clone();
+                if is_potion_slot {
+                    trial.toolbelt.insert(slot_id.clone(), item_id.clone());
+                    let prev_mode = base
+                        .potion
+                        .as_ref()
+                        .filter(|p| p.item_id == *item_id)
+                        .map_or(DepletionMode::Deplete, |p| p.depletion_mode);
+                    trial.potion = Some(ConsumableSlotConfig::new(item_id.clone(), prev_mode));
+                } else {
+                    equip_toolbelt_safely(catalog, &mut trial, slot_id, item_id, &base);
+                }
+                let sc = score_loadout(&trial);
+                if better(sc, best_sc) {
+                    best_sc = sc;
+                    best_lo = trial;
+                }
+            }
+            if best_lo != cur {
+                cur = best_lo;
+                cur_score = best_sc;
+                changed = true;
+            }
+        }
+        if include_consumables && !foods.is_empty() {
+            let adv_now = crate::thieving_advisor::evaluate_thieving_advisory(
+                catalog, profile, &cur, recipe, 0.0,
+            );
+            let mut best_lo = cur.clone();
+            let mut best_sc = cur_score;
+            for (food_id, _) in &foods {
+                if !adv_now.needs_food {
+                    let has_bonuses = catalog
+                        .items
+                        .get(food_id)
+                        .and_then(|it| it.capabilities.food.as_ref())
+                        .is_some_and(|fd| fd.bonuses.is_some() || fd.bonuses_component.is_some());
+                    if !has_bonuses {
+                        continue;
+                    }
+                }
+                if cur
+                    .food
+                    .as_ref()
+                    .is_some_and(|f| f.enabled && f.item_id == *food_id)
+                {
+                    continue;
+                }
+                let mut trial = cur.clone();
+                let prev_mode = base
+                    .food
+                    .as_ref()
+                    .filter(|f| f.item_id == *food_id)
+                    .map_or(DepletionMode::Deplete, |f| f.depletion_mode);
+                trial.food = Some(ConsumableSlotConfig::new(food_id.clone(), prev_mode));
+                let sc = score_loadout(&trial);
+                if better(sc, best_sc) {
+                    best_sc = sc;
+                    best_lo = trial;
+                }
+            }
+            if best_lo != cur {
+                cur = best_lo;
+                cur_score = best_sc;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut diff_count = 0usize;
+    let all_tb_slots: BTreeSet<&str> = base
+        .toolbelt
+        .keys()
+        .chain(cur.toolbelt.keys())
+        .map(String::as_str)
+        .collect();
+    for s in all_tb_slots {
+        if base.toolbelt.get(s) != cur.toolbelt.get(s) {
+            diff_count += 1;
+        }
+    }
+    if base.food.as_ref().filter(|f| f.enabled).map(|f| &f.item_id)
+        != cur.food.as_ref().filter(|f| f.enabled).map(|f| &f.item_id)
+    {
+        diff_count += 1;
+    }
+    if base
+        .potion
+        .as_ref()
+        .filter(|p| p.enabled)
+        .map(|p| &p.item_id)
+        != cur
+            .potion
+            .as_ref()
+            .filter(|p| p.enabled)
+            .map(|p| &p.item_id)
+    {
+        diff_count += 1;
+    }
+
+    let meaningfully_better = (!base_score.0 && cur_score.0)
+        || (base_score.0 == cur_score.0
+            && match objective {
+                ObjectiveMetric::TrueNetGpPerHr => cur_score.1 > base_score.1 + 1.0,
+                ObjectiveMetric::FastestTime => cur_score.3 > base_score.3 + 0.01,
+                _ => cur_score.2 > base_score.2 + 1.0 || cur_score.1 > base_score.1 + 1.0,
+            });
+    if diff_count > 0 && meaningfully_better {
+        Some((cur, diff_count))
+    } else {
+        None
     }
 }
 
@@ -1309,8 +1938,16 @@ pub fn auto_equip_best_owned_with_token(
         4
     };
 
+    let chain_probes = matches!(target, AutoEquipTarget::Chain(_)).then(|| {
+        token
+            .map(ProbeBook::for_job)
+            .unwrap_or_default()
+    });
+    let probes_ref = chain_probes.as_ref();
+
+    let mut eval_cache = EvalCache::new(catalog, profile, target);
     let mut candidates_evaluated = 0usize;
-    let baseline = evaluate_loadout_for_target(
+    let baseline = eval_cache.evaluate(
         catalog,
         profile,
         target,
@@ -1319,18 +1956,21 @@ pub fn auto_equip_best_owned_with_token(
         &base_loadout,
         verify_trials,
         cache,
+        probes_ref,
     );
     candidates_evaluated += 1;
     check_cancel()?;
 
     // 1. Collect all owned & unlocked Equipment candidates per live unlocked EquipmentSlot
+    //    via a single inverted pass over `catalog.items` (preserving exact deterministic ordering).
     let set_member_ids: BTreeSet<&str> = catalog
         .equipment_set_bonuses
         .values()
         .flat_map(|s| s.items.iter().map(String::as_str))
         .collect();
 
-    let mut equip_candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut eq_slots_by_type: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    let mut eq_items_by_slot: FxHashMap<&str, Vec<(String, f64, bool)>> = FxHashMap::default();
     for (slot_id, slot_def) in &catalog.equipment_slots {
         if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
             continue;
@@ -1340,57 +1980,15 @@ pub fn auto_equip_best_owned_with_token(
         {
             continue;
         }
-        let mut items_for_slot: Vec<(String, f64, bool)> = Vec::new();
-        for item in catalog.items.values() {
-            let Some(eq) = &item.capabilities.equipment else {
-                continue;
-            };
-            if eq.equipment_type != slot_def.fits_type {
-                continue;
-            }
-            let is_cons = is_consumable_equipment(item);
-            if is_cons && !include_consumables {
-                continue;
-            }
-            let already_equipped = base_loadout.equipment.get(slot_id) == Some(&item.id)
-                || (slot_id == "MelvorBase:Ammo"
-                    && base_loadout
-                        .ammo
-                        .as_ref()
-                        .is_some_and(|a| a.enabled && a.item_id == item.id));
-            if !profile.owned_pool.is_owned(&item.id) && !already_equipped {
-                continue;
-            }
-            if is_cons && profile.owned_pool.consumable_quantity(&item.id) == 0 && !already_equipped
-            {
-                continue;
-            }
-            if !evaluate_requirements_with_lookup(&eq.requirements, profile, lookup).is_unlocked() {
-                continue;
-            }
-            let is_set = set_member_ids.contains(item.id.as_str());
-            items_for_slot.push((item.id.clone(), quick_item_heuristic(item, goal), is_set));
-        }
-        if items_for_slot.is_empty() {
-            continue;
-        }
-        items_for_slot.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        // Keep top MAX_CANDIDATES_PER_SLOT + all set members + currently equipped item
-        let mut pruned: Vec<String> = Vec::new();
-        for (idx, (id, _, is_set)) in items_for_slot.into_iter().enumerate() {
-            let is_cur = base_loadout.equipment.get(slot_id) == Some(&id);
-            if idx < MAX_CANDIDATES_PER_SLOT || is_set || is_cur {
-                pruned.push(id);
-            }
-        }
-        equip_candidates.insert(slot_id.clone(), pruned);
+        eq_slots_by_type
+            .entry(slot_def.fits_type.as_str())
+            .or_default()
+            .push(slot_id.as_str());
     }
 
-    // 2. Collect all owned & unlocked Toolbelt candidates per matching ToolbeltSlot
-    let mut toolbelt_candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut potion_candidates: Vec<String> = Vec::new();
-
+    let mut tb_slots_by_type: FxHashMap<&str, Vec<(&str, bool)>> = FxHashMap::default();
+    let mut tb_items_by_slot: FxHashMap<&str, Vec<(String, f64, bool)>> = FxHashMap::default();
+    let mut pot_items_by_slot: FxHashMap<&str, Vec<String>> = FxHashMap::default();
     for (slot_id, slot_def) in &catalog.toolbelt_slots {
         if let Some(slot_skill) = &slot_def.skill_id
             && slot_skill != &skill_id
@@ -1406,43 +2004,141 @@ pub fn auto_equip_best_owned_with_token(
         if is_potion_slot && !include_consumables {
             continue;
         }
-        let mut items_for_slot: Vec<(String, f64, bool)> = Vec::new();
-        for item in catalog.items.values() {
-            let Some(tb) = &item.capabilities.toolbelt else {
-                continue;
-            };
-            if tb.fits_in_slot != slot_def.fits_type && tb.fits_in_slot != *slot_id {
-                continue;
-            }
-            let is_cons = is_consumable_toolbelt(item, slot_id);
-            if is_cons && !include_consumables {
-                continue;
-            }
-            let already_equipped = base_loadout.toolbelt.get(slot_id) == Some(&item.id)
-                || base_loadout
-                    .potion
-                    .as_ref()
-                    .is_some_and(|p| p.item_id == item.id);
-            if !profile.owned_pool.is_owned(&item.id) && !already_equipped {
-                continue;
-            }
-            if is_cons && profile.owned_pool.consumable_quantity(&item.id) == 0 && !already_equipped
-            {
-                continue;
-            }
-            if !evaluate_requirements_with_lookup(&tb.requirements, profile, lookup).is_unlocked() {
-                continue;
-            }
-            if is_potion_slot {
-                if !potion_candidates.contains(&item.id) {
-                    potion_candidates.push(item.id.clone());
+        tb_slots_by_type
+            .entry(slot_def.fits_type.as_str())
+            .or_default()
+            .push((slot_id.as_str(), is_potion_slot));
+        if slot_def.fits_type != *slot_id {
+            tb_slots_by_type
+                .entry(slot_id.as_str())
+                .or_default()
+                .push((slot_id.as_str(), is_potion_slot));
+        }
+    }
+
+    let mut foods: Vec<(String, i64)> = Vec::new();
+    for item in catalog.items.values() {
+        let is_owned = profile.owned_pool.is_owned(&item.id);
+        let cons_qty = if include_consumables {
+            profile.owned_pool.consumable_quantity(&item.id)
+        } else {
+            0
+        };
+        if let Some(eq) = &item.capabilities.equipment
+            && let Some(slots) = eq_slots_by_type.get(eq.equipment_type.as_str())
+        {
+            let is_cons = is_consumable_equipment(item);
+            if !(is_cons && !include_consumables) {
+                let mut req_ok: Option<bool> = None;
+                for &slot_id in slots {
+                    let already_equipped = base_loadout.equipment.get(slot_id) == Some(&item.id)
+                        || (slot_id == "MelvorBase:Ammo"
+                            && base_loadout
+                                .ammo
+                                .as_ref()
+                                .is_some_and(|a| a.enabled && a.item_id == item.id));
+                    if !is_owned && !already_equipped {
+                        continue;
+                    }
+                    if is_cons && cons_qty == 0 && !already_equipped {
+                        continue;
+                    }
+                    let ok = *req_ok.get_or_insert_with(|| {
+                        evaluate_requirements_with_lookup(&eq.requirements, profile, lookup)
+                            .is_unlocked()
+                    });
+                    if !ok {
+                        break;
+                    }
+                    let is_set = set_member_ids.contains(item.id.as_str());
+                    eq_items_by_slot.entry(slot_id).or_default().push((
+                        item.id.clone(),
+                        quick_item_heuristic(item, goal),
+                        is_set,
+                    ));
                 }
-            } else {
-                let is_set = set_member_ids.contains(item.id.as_str());
-                items_for_slot.push((item.id.clone(), quick_item_heuristic(item, goal), is_set));
             }
         }
-        if !items_for_slot.is_empty() {
+        if let Some(tb) = &item.capabilities.toolbelt
+            && let Some(slots) = tb_slots_by_type.get(tb.fits_in_slot.as_str())
+        {
+            let mut req_ok: Option<bool> = None;
+            for &(slot_id, is_potion_slot) in slots {
+                let is_cons = is_consumable_toolbelt(item, slot_id);
+                if is_cons && !include_consumables {
+                    continue;
+                }
+                let already_equipped = base_loadout.toolbelt.get(slot_id) == Some(&item.id)
+                    || base_loadout
+                        .potion
+                        .as_ref()
+                        .is_some_and(|p| p.item_id == item.id);
+                if !is_owned && !already_equipped {
+                    continue;
+                }
+                if is_cons && cons_qty == 0 && !already_equipped {
+                    continue;
+                }
+                let ok = *req_ok.get_or_insert_with(|| {
+                    evaluate_requirements_with_lookup(&tb.requirements, profile, lookup)
+                        .is_unlocked()
+                });
+                if !ok {
+                    break;
+                }
+                if is_potion_slot {
+                    let list = pot_items_by_slot.entry(slot_id).or_default();
+                    if !list.contains(&item.id) {
+                        list.push(item.id.clone());
+                    }
+                } else {
+                    let is_set = set_member_ids.contains(item.id.as_str());
+                    tb_items_by_slot.entry(slot_id).or_default().push((
+                        item.id.clone(),
+                        quick_item_heuristic(item, goal),
+                        is_set,
+                    ));
+                }
+            }
+        }
+        if include_consumables
+            && let Some(f) = item.capabilities.food.as_ref()
+        {
+            let is_cur = base_loadout
+                .food
+                .as_ref()
+                .is_some_and(|c| c.item_id == item.id);
+            if cons_qty > 0 || is_cur {
+                foods.push((item.id.clone(), f.base_healing));
+            }
+        }
+    }
+
+    let mut equip_candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (slot_id, mut items_for_slot) in eq_items_by_slot {
+        items_for_slot.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut pruned: Vec<String> = Vec::new();
+        for (idx, (id, _, is_set)) in items_for_slot.into_iter().enumerate() {
+            let is_cur = base_loadout.equipment.get(slot_id) == Some(&id);
+            if idx < MAX_CANDIDATES_PER_SLOT || is_set || is_cur {
+                pruned.push(id);
+            }
+        }
+        equip_candidates.insert(slot_id.to_owned(), pruned);
+    }
+
+    // 2. Collect Toolbelt & Potion candidates in exact `catalog.toolbelt_slots` order
+    let mut toolbelt_candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut potion_candidates: Vec<String> = Vec::new();
+    for slot_id in catalog.toolbelt_slots.keys() {
+        if let Some(pots) = pot_items_by_slot.remove(slot_id.as_str()) {
+            for id in pots {
+                if !potion_candidates.contains(&id) {
+                    potion_candidates.push(id);
+                }
+            }
+        }
+        if let Some(mut items_for_slot) = tb_items_by_slot.remove(slot_id.as_str()) {
             items_for_slot.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let pruned: Vec<String> = items_for_slot
                 .into_iter()
@@ -1450,7 +2146,7 @@ pub fn auto_equip_best_owned_with_token(
                 .filter(|(idx, (id, _, is_set))| {
                     *idx < MAX_CANDIDATES_PER_SLOT
                         || *is_set
-                        || base_loadout.toolbelt.get(slot_id) == Some(id)
+                        || base_loadout.toolbelt.get(slot_id.as_str()) == Some(id)
                 })
                 .map(|(_, (id, _, _))| id)
                 .collect();
@@ -1458,29 +2154,9 @@ pub fn auto_equip_best_owned_with_token(
         }
     }
 
-    // 3. Collect owned Food candidates when `include_consumables == true`
-    let mut food_candidates: Vec<String> = Vec::new();
-    if include_consumables {
-        let mut foods: Vec<(String, i64)> = catalog
-            .items
-            .values()
-            .filter_map(|it| {
-                let f = it.capabilities.food.as_ref()?;
-                let qty = profile.owned_pool.consumable_quantity(&it.id);
-                let is_cur = base_loadout
-                    .food
-                    .as_ref()
-                    .is_some_and(|c| c.item_id == it.id);
-                if qty > 0 || is_cur {
-                    Some((it.id.clone(), f.base_healing))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        foods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        food_candidates = foods.into_iter().take(10).map(|(id, _)| id).collect();
-    }
+    // 3. Sort owned Food candidates when `include_consumables == true`
+    foods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let food_candidates: Vec<String> = foods.into_iter().take(10).map(|(id, _)| id).collect();
 
     // Shortlists for coupled-slot coordinate ascent (`2H <-> 1H + Offhand`, `Ranged Weapon <-> Ammo`)
     let top_offhand_shortlist: Vec<String> = equip_candidates
@@ -1738,7 +2414,7 @@ pub fn auto_equip_best_owned_with_token(
         Vec::with_capacity(unique_seeds.len());
     for seed_lo in unique_seeds {
         check_cancel()?;
-        let m = evaluate_loadout_for_target(
+        let m = eval_cache.evaluate(
             catalog,
             profile,
             target,
@@ -1747,6 +2423,7 @@ pub fn auto_equip_best_owned_with_token(
             &seed_lo,
             search_trials,
             cache,
+            probes_ref,
         );
         candidates_evaluated += 1;
         scored_seeds.push((seed_lo, m));
@@ -1758,7 +2435,7 @@ pub fn auto_equip_best_owned_with_token(
     // 5. Coordinate ascent on top 4 seeds (slot-wise swaps + coupled moves + consumable swaps)
     let top_k = scored_seeds.len().min(4);
     let mut best_loadout = base_loadout.clone();
-    let mut best_metrics = evaluate_loadout_for_target(
+    let mut best_metrics = eval_cache.evaluate(
         catalog,
         profile,
         target,
@@ -1767,6 +2444,7 @@ pub fn auto_equip_best_owned_with_token(
         &best_loadout,
         search_trials,
         cache,
+        probes_ref,
     );
     candidates_evaluated += 1;
 
@@ -1827,7 +2505,7 @@ pub fn auto_equip_best_owned_with_token(
                     }
                     let mut trial_lo = cur_lo.clone();
                     equip_item_safely(catalog, &mut trial_lo, slot_id, item_id, &base_loadout);
-                    let m = evaluate_loadout_for_target(
+                    let m = eval_cache.evaluate(
                         catalog,
                         profile,
                         target,
@@ -1836,6 +2514,7 @@ pub fn auto_equip_best_owned_with_token(
                         &trial_lo,
                         search_trials,
                         cache,
+                        probes_ref,
                     );
                     candidates_evaluated += 1;
                     if is_better_metrics(goal, &m, &best_slot_m) {
@@ -1859,7 +2538,7 @@ pub fn auto_equip_best_owned_with_token(
                                 oh_id,
                                 &base_loadout,
                             );
-                            let pm = evaluate_loadout_for_target(
+                            let pm = eval_cache.evaluate(
                                 catalog,
                                 profile,
                                 target,
@@ -1868,6 +2547,7 @@ pub fn auto_equip_best_owned_with_token(
                                 &paired_lo,
                                 search_trials,
                                 cache,
+                                probes_ref,
                             );
                             candidates_evaluated += 1;
                             if is_better_metrics(goal, &pm, &best_slot_m) {
@@ -1885,7 +2565,7 @@ pub fn auto_equip_best_owned_with_token(
                                     best_ammo,
                                     &base_loadout,
                                 );
-                                let rpm = evaluate_loadout_for_target(
+                                let rpm = eval_cache.evaluate(
                                     catalog,
                                     profile,
                                     target,
@@ -1894,6 +2574,7 @@ pub fn auto_equip_best_owned_with_token(
                                     &ranged_paired,
                                     search_trials,
                                     cache,
+                                    probes_ref,
                                 );
                                 candidates_evaluated += 1;
                                 if is_better_metrics(goal, &rpm, &best_slot_m) {
@@ -1919,7 +2600,7 @@ pub fn auto_equip_best_owned_with_token(
                                 &ammo_id,
                                 &base_loadout,
                             );
-                            let rm = evaluate_loadout_for_target(
+                            let rm = eval_cache.evaluate(
                                 catalog,
                                 profile,
                                 target,
@@ -1928,6 +2609,7 @@ pub fn auto_equip_best_owned_with_token(
                                 &ranged_lo,
                                 search_trials,
                                 cache,
+                                probes_ref,
                             );
                             candidates_evaluated += 1;
                             if is_better_metrics(goal, &rm, &best_slot_m) {
@@ -1949,7 +2631,7 @@ pub fn auto_equip_best_owned_with_token(
                                 w1h_id,
                                 &base_loadout,
                             );
-                            let pm = evaluate_loadout_for_target(
+                            let pm = eval_cache.evaluate(
                                 catalog,
                                 profile,
                                 target,
@@ -1958,6 +2640,7 @@ pub fn auto_equip_best_owned_with_token(
                                 &paired_lo,
                                 search_trials,
                                 cache,
+                                probes_ref,
                             );
                             candidates_evaluated += 1;
                             if is_better_metrics(goal, &pm, &best_slot_m) {
@@ -1993,7 +2676,7 @@ pub fn auto_equip_best_owned_with_token(
                     }
                     let mut trial_lo = cur_lo.clone();
                     equip_toolbelt_safely(catalog, &mut trial_lo, slot_id, item_id, &base_loadout);
-                    let m = evaluate_loadout_for_target(
+                    let m = eval_cache.evaluate(
                         catalog,
                         profile,
                         target,
@@ -2002,6 +2685,7 @@ pub fn auto_equip_best_owned_with_token(
                         &trial_lo,
                         search_trials,
                         cache,
+                        probes_ref,
                     );
                     candidates_evaluated += 1;
                     if is_better_metrics(goal, &m, &best_slot_m) {
@@ -2036,7 +2720,7 @@ pub fn auto_equip_best_owned_with_token(
                         }
                         let mut trial_lo = cur_lo.clone();
                         trial_lo.food = Some(ConsumableSlotConfig::new(fid.clone(), food_mode));
-                        let m = evaluate_loadout_for_target(
+                        let m = eval_cache.evaluate(
                             catalog,
                             profile,
                             target,
@@ -2045,6 +2729,7 @@ pub fn auto_equip_best_owned_with_token(
                             &trial_lo,
                             search_trials,
                             cache,
+                            probes_ref,
                         );
                         candidates_evaluated += 1;
                         if is_better_metrics(goal, &m, &best_f_m) {
@@ -2082,7 +2767,7 @@ pub fn auto_equip_best_owned_with_token(
                         let mut trial_lo = cur_lo.clone();
                         strip_toolbelt_potion_slots(catalog, &mut trial_lo);
                         trial_lo.potion = None;
-                        let m = evaluate_loadout_for_target(
+                        let m = eval_cache.evaluate(
                             catalog,
                             profile,
                             target,
@@ -2091,6 +2776,7 @@ pub fn auto_equip_best_owned_with_token(
                             &trial_lo,
                             search_trials,
                             cache,
+                            probes_ref,
                         );
                         candidates_evaluated += 1;
                         if is_better_metrics(goal, &m, &best_p_m) {
@@ -2112,7 +2798,7 @@ pub fn auto_equip_best_owned_with_token(
                         let mut trial_lo = cur_lo.clone();
                         strip_toolbelt_potion_slots(catalog, &mut trial_lo);
                         trial_lo.potion = Some(ConsumableSlotConfig::new(pid.clone(), pot_mode));
-                        let m = evaluate_loadout_for_target(
+                        let m = eval_cache.evaluate(
                             catalog,
                             profile,
                             target,
@@ -2121,6 +2807,7 @@ pub fn auto_equip_best_owned_with_token(
                             &trial_lo,
                             search_trials,
                             cache,
+                            probes_ref,
                         );
                         candidates_evaluated += 1;
                         if is_better_metrics(goal, &m, &best_p_m) {
@@ -2163,7 +2850,7 @@ pub fn auto_equip_best_owned_with_token(
             }
             trial_lo.potion = best_loadout.potion.clone();
         }
-        let m = evaluate_loadout_for_target(
+        let m = eval_cache.evaluate(
             catalog,
             profile,
             target,
@@ -2172,6 +2859,7 @@ pub fn auto_equip_best_owned_with_token(
             &trial_lo,
             search_trials,
             cache,
+            probes_ref,
         );
         candidates_evaluated += 1;
         if is_better_metrics(goal, &m, &best_metrics) {
@@ -2202,7 +2890,7 @@ pub fn auto_equip_best_owned_with_token(
         baseline.clone()
     } else {
         candidates_evaluated += 1;
-        evaluate_loadout_for_target(
+        eval_cache.evaluate(
             catalog,
             profile,
             target,
@@ -2211,6 +2899,7 @@ pub fn auto_equip_best_owned_with_token(
             &best_loadout,
             verify_trials,
             cache,
+            probes_ref,
         )
     };
     if best_loadout != base_loadout && !is_better_metrics(goal, &recommended, &baseline) {
@@ -2484,130 +3173,155 @@ pub(crate) fn precompute_owned_combat_presets(
 /// A profile can use a bow or staff after obtaining its next
 /// consumable. In a funded search the entire order is priced and validated
 /// later. The equipped-only Rankings scan still requires stock on hand.
-pub(crate) fn combat_presets(
-    catalog: &GameCatalog,
-    profile: &PlayerProfile,
-    price_refills: bool,
-    qualifies: impl Fn(&mi2_data::AttackStance) -> bool,
-) -> Vec<OwnedCombatPreset> {
-    let lookup = catalog.acquisition_index.lookup();
-    let base_loadout = profile.loadout_for_skill("MelvorBase:Combat");
+pub(crate) struct CombatPresetInventory<'a> {
+    base_loadout: SkillLoadout,
+    owned_by_slot: BTreeMap<String, Vec<&'a Item>>,
+    best_food: Option<String>,
+    spells: Vec<&'a mi2_data::MagicSpell>,
+}
 
-    let mut presets: Vec<OwnedCombatPreset> = vec![OwnedCombatPreset {
-        style_label: "Equipped",
-        is_equipped_baseline: true,
-        loadout: base_loadout.clone(),
-        swaps: 0,
-    }];
+impl<'a> CombatPresetInventory<'a> {
+    pub(crate) fn build(
+        catalog: &'a GameCatalog,
+        profile: &PlayerProfile,
+        price_refills: bool,
+    ) -> Self {
+        let lookup = catalog.acquisition_index.lookup();
+        let base_loadout = profile.loadout_for_skill("MelvorBase:Combat");
 
-    // Collect owned & unlocked items per non-disabled equipment slot
-    let mut owned_by_slot: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
-    for (slot_id, slot_def) in &catalog.equipment_slots {
-        if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
-            continue;
-        }
-        if !evaluate_requirements_with_lookup(&slot_def.unlock_requirements, profile, lookup)
-            .is_unlocked()
-        {
-            continue;
-        }
-        let mut slot_items: Vec<&Item> = Vec::new();
-        for item in catalog.items.values() {
-            let Some(eq) = &item.capabilities.equipment else {
-                continue;
-            };
-            if eq.equipment_type != slot_def.fits_type {
+        let mut eq_slots_by_type: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+        for (slot_id, slot_def) in &catalog.equipment_slots {
+            if DISABLED_SLOT_IDS.contains(&slot_id.as_str()) {
                 continue;
             }
-            let already_eq = base_loadout.equipment.get(slot_id) == Some(&item.id);
-            let refillable = price_refills
-                && slot_id == "MelvorBase:Ammo"
-                && eq.ammo_type.is_some()
-                && has_refill(catalog, profile, &item.id);
-            if !profile.owned_pool.is_owned(&item.id) && !already_eq && !refillable {
-                continue;
-            }
-            if is_consumable_equipment(item)
-                && profile.owned_pool.consumable_quantity(&item.id) == 0
-                && !refillable
-                && !already_eq
+            if !evaluate_requirements_with_lookup(&slot_def.unlock_requirements, profile, lookup)
+                .is_unlocked()
             {
                 continue;
             }
-            if !evaluate_requirements_with_lookup(&eq.requirements, profile, lookup).is_unlocked() {
-                continue;
-            }
-            slot_items.push(item);
+            eq_slots_by_type
+                .entry(slot_def.fits_type.as_str())
+                .or_default()
+                .push(slot_id.as_str());
         }
-        if !slot_items.is_empty() {
-            owned_by_slot.insert(slot_id.clone(), slot_items);
+        let mut owned_by_slot: BTreeMap<String, Vec<&'a Item>> = BTreeMap::new();
+        let mut best_food_entry: Option<(String, i64)> = None;
+        for item in catalog.items.values() {
+            let cons_qty = profile.owned_pool.consumable_quantity(&item.id);
+            if let Some(eq) = &item.capabilities.equipment
+                && let Some(slots) = eq_slots_by_type.get(eq.equipment_type.as_str())
+            {
+                let is_owned = profile.owned_pool.is_owned(&item.id);
+                let is_cons = is_consumable_equipment(item);
+                let mut req_ok: Option<bool> = None;
+                for &slot_id in slots {
+                    let already_eq = base_loadout.equipment.get(slot_id) == Some(&item.id);
+                    let refillable = price_refills
+                        && slot_id == "MelvorBase:Ammo"
+                        && eq.ammo_type.is_some()
+                        && has_refill(catalog, profile, &item.id);
+                    if !is_owned && !already_eq && !refillable {
+                        continue;
+                    }
+                    if is_cons && cons_qty == 0 && !refillable && !already_eq {
+                        continue;
+                    }
+                    let ok = *req_ok.get_or_insert_with(|| {
+                        evaluate_requirements_with_lookup(&eq.requirements, profile, lookup)
+                            .is_unlocked()
+                    });
+                    if !ok {
+                        break;
+                    }
+                    owned_by_slot
+                        .entry(slot_id.to_owned())
+                        .or_default()
+                        .push(item);
+                }
+            }
+            if let Some(f) = item.capabilities.food.as_ref()
+                && cons_qty > 0
+            {
+                let better = best_food_entry.as_ref().is_none_or(|(bid, bh)| {
+                    f.base_healing > *bh || (f.base_healing == *bh && item.id < *bid)
+                });
+                if better {
+                    best_food_entry = Some((item.id.clone(), f.base_healing));
+                }
+            }
+        }
+        let best_food: Option<String> = best_food_entry.map(|(id, _)| id);
+
+        let mut spells: Vec<&'a mi2_data::MagicSpell> = catalog
+            .magic_spells
+            .values()
+            .filter(|sp| {
+                evaluate_requirements_with_lookup(&sp.unlock_requirements, profile, lookup)
+                    .is_unlocked()
+                    && sp.rune_costs.iter().all(|rc| {
+                        rc.quantity <= 0
+                            || profile.owned_pool.consumable_quantity(&rc.item_id)
+                                >= rc.quantity as u64
+                            || (price_refills && has_refill(catalog, profile, &rc.item_id))
+                    })
+            })
+            .collect();
+        spells.sort_by(|a, b| {
+            let sa: f64 = a
+                .stats
+                .stats
+                .get("MelvorBase:MagicBaseMaxHit")
+                .copied()
+                .unwrap_or_else(|| a.stats.power_ratings.values().sum());
+            let sb: f64 = b
+                .stats
+                .stats
+                .get("MelvorBase:MagicBaseMaxHit")
+                .copied()
+                .unwrap_or_else(|| b.stats.power_ratings.values().sum());
+            sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
+        });
+
+        Self {
+            base_loadout,
+            owned_by_slot,
+            best_food,
+            spells,
         }
     }
 
-    // Best owned food (if player has food in bank/consumables)
-    let best_food: Option<String> = catalog
-        .items
-        .values()
-        .filter_map(|it| {
-            let f = it.capabilities.food.as_ref()?;
-            let qty = profile.owned_pool.consumable_quantity(&it.id);
-            if qty > 0 {
-                Some((it.id.clone(), f.base_healing))
-            } else {
-                None
-            }
-        })
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|(id, _)| id);
+    pub(crate) fn presets_for(
+        &self,
+        catalog: &GameCatalog,
+        qualifies: impl Fn(&mi2_data::AttackStance) -> bool,
+    ) -> Vec<OwnedCombatPreset> {
+        let base_loadout = &self.base_loadout;
+        let owned_by_slot = &self.owned_by_slot;
+        let best_food = &self.best_food;
+        let spells = &self.spells;
+        let mut presets: Vec<OwnedCombatPreset> = vec![OwnedCombatPreset {
+            style_label: "Equipped",
+            is_equipped_baseline: true,
+            loadout: base_loadout.clone(),
+            swaps: 0,
+        }];
+        let spell_for = |item: &Item| {
+            let allowed = &item.capabilities.weapon.as_ref()?.elements;
+            spells
+                .iter()
+                .rev()
+                .find(|sp| allowed.is_empty() || allowed.contains(&sp.element))
+                .copied()
+        };
 
-    // A staff may only allow a subset of elements. Rank legal spells first
-    // and then select within each weapon's allowed set. Otherwise the combat
-    // engine silently falls back to a different spell with a different bill.
-    let mut spells: Vec<_> = catalog
-        .magic_spells
-        .values()
-        .filter(|sp| {
-            evaluate_requirements_with_lookup(&sp.unlock_requirements, profile, lookup)
-                .is_unlocked()
-                && sp.rune_costs.iter().all(|rc| {
-                    rc.quantity <= 0
-                        || profile.owned_pool.consumable_quantity(&rc.item_id) >= rc.quantity as u64
-                        || (price_refills && has_refill(catalog, profile, &rc.item_id))
-                })
-        })
-        .collect();
-    spells.sort_by(|a, b| {
-        let sa: f64 = a
-            .stats
-            .stats
-            .get("MelvorBase:MagicBaseMaxHit")
-            .copied()
-            .unwrap_or_else(|| a.stats.power_ratings.values().sum());
-        let sb: f64 = b
-            .stats
-            .stats
-            .get("MelvorBase:MagicBaseMaxHit")
-            .copied()
-            .unwrap_or_else(|| b.stats.power_ratings.values().sum());
-        sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
-    });
-    let spell_for = |item: &Item| {
-        let allowed = &item.capabilities.weapon.as_ref()?.elements;
-        spells
-            .iter()
-            .rev()
-            .find(|sp| allowed.is_empty() || allowed.contains(&sp.element))
-            .copied()
-    };
-
-    let weapons = owned_by_slot
-        .get("MelvorBase:Weapon")
-        .cloned()
-        .unwrap_or_default();
-    let ammos = owned_by_slot
-        .get("MelvorBase:Ammo")
-        .cloned()
-        .unwrap_or_default();
+        let weapons = owned_by_slot
+            .get("MelvorBase:Weapon")
+            .cloned()
+            .unwrap_or_default();
+        let ammos = owned_by_slot
+            .get("MelvorBase:Ammo")
+            .cloned()
+            .unwrap_or_default();
 
     for style in ["Melee", "Ranged", "Magic"] {
         let style_id = match style {
@@ -2703,7 +3417,7 @@ pub(crate) fn combat_presets(
 
             let stance = stance_for_weapon(chosen_w);
 
-            for (slot_id, cands) in &owned_by_slot {
+            for (slot_id, cands) in owned_by_slot {
                 if slot_id == "MelvorBase:Weapon"
                     || slot_id == "MelvorBase:Ammo"
                     || (slot_id == "MelvorBase:Offhand"
@@ -2738,7 +3452,7 @@ pub(crate) fn combat_presets(
                         sa.total_cmp(&sb).then_with(|| a.id.cmp(&b.id))
                     });
                 if let Some(piece) = best_piece {
-                    equip_item_safely(catalog, &mut lo, slot_id, &piece.id, &base_loadout);
+                    equip_item_safely(catalog, &mut lo, slot_id, &piece.id, base_loadout);
                 } else if !tanky {
                     lo.equipment.remove(slot_id);
                     lo.extra_consumables.remove(slot_id);
@@ -2750,7 +3464,7 @@ pub(crate) fn combat_presets(
                 &mut lo,
                 "MelvorBase:Weapon",
                 &chosen_w.id,
-                &base_loadout,
+                base_loadout,
             );
             if let Some(req_ammo) = chosen_w
                 .capabilities
@@ -2784,7 +3498,7 @@ pub(crate) fn combat_presets(
                     &mut lo,
                     "MelvorBase:Ammo",
                     &best_ammo.id,
-                    &base_loadout,
+                    base_loadout,
                 );
             }
             if chosen_w
@@ -2815,7 +3529,7 @@ pub(crate) fn combat_presets(
                 lo.magic_spell = spell_for(chosen_w).map(|sp| sp.id.clone());
             }
             if lo.food.is_none()
-                && let Some(ref fid) = best_food
+                && let Some(fid) = best_food
             {
                 lo.food = Some(ConsumableSlotConfig::new(
                     fid.clone(),
@@ -2824,7 +3538,7 @@ pub(crate) fn combat_presets(
             }
 
             if !presets.iter().any(|p| p.loadout == lo) {
-                let swaps = count_loadout_swaps(&base_loadout, &lo);
+                let swaps = count_loadout_swaps(base_loadout, &lo);
                 presets.push(OwnedCombatPreset {
                     style_label: style,
                     is_equipped_baseline: false,
@@ -2836,6 +3550,19 @@ pub(crate) fn combat_presets(
     }
 
     presets
+    }
+}
+
+/// A profile can use a bow or staff after obtaining its next
+/// consumable. In a funded search the entire order is priced and validated
+/// later. The equipped-only Rankings scan still requires stock on hand.
+pub(crate) fn combat_presets(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    price_refills: bool,
+    qualifies: impl Fn(&mi2_data::AttackStance) -> bool,
+) -> Vec<OwnedCombatPreset> {
+    CombatPresetInventory::build(catalog, profile, price_refills).presets_for(catalog, qualifies)
 }
 
 fn analytical_drop_pool_ev_gp(
@@ -2928,18 +3655,58 @@ fn build_snapshot_and_summary_with_cfg(
 
 pub(crate) use crate::combat::scaled_effective_min_hit;
 
-/// Instant (~40 µs) analytical evaluation of a Combat loadout against an Enemy or Dungeon using
-/// the exact 1:1 `CombatEncounterSummary` stats, expected kill/clear time, food/ammo/rune burn,
-/// Auto-Eat safety margin, and exact drop-table EV.
-fn analytical_combat_loadout_metrics(
-    catalog: &GameCatalog,
+/// Fused single-pass analytical evaluation of a Combat loadout against an Enemy or Dungeon using
+/// the exact 1:1 `CombatEncounterSummary` stats, caching `(snap, sum)` per unique `(enemy_id, area_id)`
+/// so safety checks and EV metrics share a single snapshot build per enemy.
+fn analytical_combat_loadout_metrics<'a>(
+    catalog: &'a GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
-    target: &CombatTarget,
+    target: &'a CombatTarget,
     cfg: &CombatSimConfig,
-    analytical_lethal: bool,
-    worst_safety_margin: f64,
 ) -> LoadoutMetrics {
+    let mut analytical_lethal = false;
+    let mut worst_safety_margin = f64::INFINITY;
+    type SnapEntry = Option<(crate::combat::tick::FightStaticSnapshot, CombatEncounterSummary)>;
+    let mut snap_memo: FxHashMap<(&'a str, Option<&'a str>), SnapEntry> = FxHashMap::default();
+    let mut populate_snap = |enemy_id: &'a str, area_id: Option<&'a str>| {
+        if snap_memo.contains_key(&(enemy_id, area_id)) {
+            return;
+        }
+        let built = build_snapshot_and_summary_with_cfg(
+            catalog, profile, loadout, enemy_id, area_id, cfg,
+        );
+        if let Some((_, sum)) = &built {
+            analytical_lethal |= sum.lethal_oneshot_warning;
+            worst_safety_margin = worst_safety_margin
+                .min(sum.auto_eat_safe_max_hit - sum.enemy_worst_case_hit as f64);
+        }
+        snap_memo.insert((enemy_id, area_id), built);
+    };
+
+    // Populate safety checks for every enemy in target (even if ammo check fails or weight == 0)
+    match target {
+        CombatTarget::Enemy(eid) => {
+            populate_snap(eid, None);
+        }
+        CombatTarget::EnemyInArea { enemy_id, area_id } => {
+            populate_snap(enemy_id, Some(area_id));
+        }
+        CombatTarget::Dungeon(did) => {
+            if let Some(d) = catalog.dungeons.get(did) {
+                for wave in &d.waves {
+                    for we in &wave.enemies {
+                        populate_snap(&we.enemy_id, Some(did));
+                    }
+                }
+            }
+        }
+        CombatTarget::SlayerMaster(_) => {}
+    }
+    if !worst_safety_margin.is_finite() {
+        worst_safety_margin = 0.0;
+    }
+
     // Verify player can actually attack (e.g. Ranged weapon with compatible ammo, including thrown weapons)
     let resolved_ammo = crate::combat::resolved_loadout_ammo_id(catalog, loadout);
     if !crate::combat::loadout_has_compatible_ammo(catalog, loadout) {
@@ -2971,10 +3738,9 @@ fn analytical_combat_loadout_metrics(
     }
 
     let eval_one_enemy = |enemy_id: &str, area_id: Option<&str>| -> Option<EnemyMetrics> {
-        let (snap, sum) =
-            build_snapshot_and_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)?;
+        let (snap, sum) = snap_memo.get(&(enemy_id, area_id)).and_then(Option::as_ref)?;
         let shared = &snap.shared;
-        let est = crate::combat::analytical_encounter_estimate(&sum);
+        let est = crate::combat::analytical_encounter_estimate(sum);
         if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
             return None;
         }
@@ -3462,8 +4228,6 @@ mod tests {
             &lo,
             &CombatTarget::Enemy("e:Wave".into()),
             &cfg,
-            false,
-            100.0,
         );
         let dung_m = analytical_combat_loadout_metrics(
             &catalog,
@@ -3471,8 +4235,6 @@ mod tests {
             &lo,
             &CombatTarget::Dungeon("d:1".into()),
             &cfg,
-            false,
-            100.0,
         );
         // Zero-weight wave falls back to enemies[0], multiplied by wave.count = 5 (so ~5x slower clears).
         assert!(

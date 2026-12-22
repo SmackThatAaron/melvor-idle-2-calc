@@ -55,7 +55,7 @@ fn empty_effect_def(id: &str, is_positive: bool) -> CombatEffectDef {
         display_name: id.into(),
         icon: String::new(),
         is_positive,
-        modifiers: vec![],
+        modifiers: Vec::new().into(),
         default_turns: None,
         default_attacks: None,
         removal_effect: None,
@@ -718,7 +718,8 @@ fn combat_effects_dynamic_char_mods_full_matrix() {
         comp_mod("MelvorBase:Target", "PercentDamageTakenFrom", 0.16),
         comp_mod("MelvorBase:Target", "PercentDamageTakenFromAttacks", 0.18),
         comp_mod("MelvorBase:Target", "ImmunityFrom", 1.0),
-    ];
+    ]
+    .into();
     catalog
         .stacking_effects
         .insert(stack_eff.id.clone(), stack_eff);

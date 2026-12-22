@@ -21,23 +21,61 @@ impl<'a> CombatBatch<'a> {
         target: &'a CombatTarget,
         cfg: &'a CombatSimConfig,
     ) -> Option<Self> {
-        let (id, area) = match target {
-            CombatTarget::Enemy(id) => (id, find_enemy_area(catalog, id)),
-            CombatTarget::EnemyInArea { enemy_id, area_id } => (enemy_id, Some(area_id.as_str())),
-            _ => return None,
-        };
-        let enemy = catalog.enemies.get(id)?;
         let mut session = initial_session(catalog, profile, loadout, cfg);
-        for stance in enemy
-            .stances
-            .iter()
-            .map(|s| s.stance_id.as_str())
-            .chain(enemy.stances.is_empty().then_some("MelvorBase:Stab"))
-        {
-            if cfg.cancelled() {
-                return None;
+        match target {
+            CombatTarget::Enemy(id) | CombatTarget::EnemyInArea { enemy_id: id, .. } => {
+                let area = match target {
+                    CombatTarget::Enemy(_) => find_enemy_area(catalog, id),
+                    CombatTarget::EnemyInArea { area_id, .. } => Some(area_id.as_str()),
+                    _ => unreachable!(),
+                };
+                let enemy = catalog.enemies.get(id)?;
+                for stance in enemy
+                    .stances
+                    .iter()
+                    .map(|s| s.stance_id.as_str())
+                    .chain(enemy.stances.is_empty().then_some("MelvorBase:Stab"))
+                {
+                    if cfg.cancelled() {
+                        return None;
+                    }
+                    session.get_or_build_snapshot(catalog, enemy, stance, area, false, cfg);
+                }
             }
-            session.get_or_build_snapshot(catalog, enemy, stance, area, false, cfg);
+            CombatTarget::Dungeon(dungeon_id) => {
+                let dungeon = catalog.dungeons.get(dungeon_id)?;
+                let mut seen = rustc_hash::FxHashSet::default();
+                for wave in &dungeon.waves {
+                    if wave.count == 0 {
+                        continue;
+                    }
+                    for entry in &wave.enemies {
+                        if !seen.insert(entry.enemy_id.as_str()) {
+                            continue;
+                        }
+                        let enemy = catalog.enemies.get(&entry.enemy_id)?;
+                        for stance in enemy
+                            .stances
+                            .iter()
+                            .map(|s| s.stance_id.as_str())
+                            .chain(enemy.stances.is_empty().then_some("MelvorBase:Stab"))
+                        {
+                            if cfg.cancelled() {
+                                return None;
+                            }
+                            session.get_or_build_snapshot(
+                                catalog,
+                                enemy,
+                                stance,
+                                Some(dungeon_id.as_str()),
+                                true,
+                                cfg,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => return None,
         }
         Some(Self {
             catalog,
@@ -164,6 +202,96 @@ mod tests {
                 assert_eq!(direct, repeated);
                 assert_eq!(before.next_u64(), after.next_u64());
             }
+        }
+    }
+
+    #[test]
+    fn shared_opening_dungeon_matches_direct_simulation() {
+        use mi2_data::{Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, EnemyStanceWeight};
+        let mut c = GameCatalog::default();
+        for (id, hp) in [("e:One", 30), ("e:Two", 50)] {
+            c.enemies.insert(
+                id.into(),
+                Enemy {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    levels: [("MelvorBase:Hitpoints".into(), hp)].into(),
+                    stats: Default::default(),
+                    damage_type: None,
+                    element: None,
+                    stances: ["MelvorBase:Stab", "MelvorBase:Crush"]
+                        .into_iter()
+                        .map(|s| EnemyStanceWeight {
+                            stance_id: s.into(),
+                            weight: 1.0,
+                        })
+                        .collect(),
+                    drops: Default::default(),
+                    attacks: vec![],
+                    passives: vec![],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                    ignore_completion: false,
+                },
+            );
+        }
+        c.dungeons.insert(
+            "d:Crypt".into(),
+            Dungeon {
+                id: "d:Crypt".into(),
+                display_name: "Crypt".into(),
+                icon: String::new(),
+                category: String::new(),
+                difficulty: None,
+                darkness: 0,
+                waves: vec![
+                    DungeonWave {
+                        enemies: vec![DungeonWaveEnemy {
+                            enemy_id: "e:One".into(),
+                            weight: 1.0,
+                        }],
+                        count: 2,
+                    },
+                    DungeonWave {
+                        enemies: vec![DungeonWaveEnemy {
+                            enemy_id: "e:Two".into(),
+                            weight: 1.0,
+                        }],
+                        count: 1,
+                    },
+                ],
+                rewards: Default::default(),
+                passives: vec![],
+                effect: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut p = PlayerProfile::default();
+        p.set_skill_level("MelvorBase:Hitpoints", 99);
+        let loadout = SkillLoadout::default();
+        let cfg = CombatSimConfig::default();
+        let target = CombatTarget::Dungeon("d:Crypt".into());
+        let batch = CombatBatch::new(&c, &p, &loadout, &target, &cfg).unwrap();
+        assert_eq!(batch.opening.len(), 4);
+        let stop = CombatStopCondition::DungeonClears(2);
+        for seed in 1..=8 {
+            let mut before = Xoshiro256PlusPlus::seed_from_u64(seed);
+            let mut after = before.clone();
+            let direct = simulate_combat_trial_with_config(
+                &c,
+                &p,
+                &loadout,
+                &target,
+                stop.clone(),
+                None,
+                &cfg,
+                &mut before,
+            );
+            let repeated = batch.draw(stop.clone(), &mut after);
+            assert_eq!(direct, repeated);
+            assert_eq!(before.next_u64(), after.next_u64());
         }
     }
 }

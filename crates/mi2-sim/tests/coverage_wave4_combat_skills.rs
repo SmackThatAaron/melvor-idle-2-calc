@@ -68,7 +68,7 @@ fn empty_effect_def(id: &str) -> CombatEffectDef {
         display_name: id.into(),
         icon: String::new(),
         is_positive: true,
-        modifiers: vec![],
+        modifiers: Vec::new().into(),
         default_turns: None,
         default_attacks: None,
         removal_effect: None,
@@ -404,7 +404,7 @@ fn attack_charging_remove_on_miss_and_chained_effect_unbuffer() {
     let mut charge_def = empty_effect_def("eff:charge");
     charge_def.stacks_required = Some(3);
     charge_def.remove_on_miss = Some(true);
-    charge_def.modifiers = vec![comp_mod("MelvorBase:Character", "FlatMaxHit", 100.0)];
+    charge_def.modifiers = vec![comp_mod("MelvorBase:Character", "FlatMaxHit", 100.0)].into();
     c.attack_charging_effects
         .insert("eff:charge".into(), charge_def);
 
@@ -731,7 +731,7 @@ fn combat_analytical_lethal_stacking_and_double_ward_damage() {
     let mut stack_def = empty_effect_def("eff:vuln");
     stack_def.is_positive = false;
     stack_def.max_stacks = Some(5);
-    stack_def.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageTaken", 0.50)];
+    stack_def.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageTaken", 0.50)].into();
     c.stacking_effects.insert("eff:vuln".into(), stack_def);
 
     c.attacks.insert(
@@ -1538,13 +1538,13 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
     let mut shrink_def = empty_effect_def("eff:shrink");
     shrink_def.is_positive = false;
     shrink_def.default_turns = Some(50);
-    shrink_def.modifiers = vec![comp_mod("MelvorBase:Character", "FlatMaxHitpoints", -40.0)];
+    shrink_def.modifiers = vec![comp_mod("MelvorBase:Character", "FlatMaxHitpoints", -40.0)].into();
     c.turn_counting_effects
         .insert("eff:shrink".into(), shrink_def);
 
     let mut rage_def = empty_effect_def("eff:rage");
     rage_def.default_turns = Some(50);
-    rage_def.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageDealt", 100.0)];
+    rage_def.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageDealt", 100.0)].into();
     c.turn_counting_effects.insert("eff:rage".into(), rage_def);
 
     c.attacks.insert(

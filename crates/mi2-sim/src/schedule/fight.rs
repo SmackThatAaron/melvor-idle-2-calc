@@ -132,6 +132,7 @@ impl Draw {
                 cfg,
                 rng,
                 (!unlimited).then_some(&mut draw.debits),
+                None,
             ).into_inventory();
             for (item, &peak) in &sl.food_required_by_item {
                 let spent = sl.food_consumed_by_item.get(item).copied().unwrap_or(0);

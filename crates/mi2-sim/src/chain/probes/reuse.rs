@@ -6,7 +6,7 @@ use mi2_data::{GameCatalog, profile::PlayerProfile};
 use std::sync::{Arc, Mutex, Weak};
 
 struct Idle {
-    catalog: Weak<GameCatalog>,
+    catalog: Weak<()>,
     profile: PlayerProfile,
     prices: Arc<SharedCaches>,
 }
@@ -39,13 +39,23 @@ impl PricePool {
         profile: &'a PlayerProfile,
         token: &'a SimJobToken,
     ) -> Lease<'a> {
+        self.checkout_ref(catalog.as_ref(), profile, token)
+    }
+
+    pub(crate) fn checkout_ref<'a>(
+        &'a self,
+        catalog: &'a GameCatalog,
+        profile: &'a PlayerProfile,
+        token: &'a SimJobToken,
+    ) -> Lease<'a> {
         let (idle, generation) = {
             let mut state = self.0.lock().unwrap();
             (state.idle.take(), state.generation)
         };
         let mut book = ProbeBook::for_job(token);
+        let cat_id = catalog.identity.downgrade();
         if let Some(idle) = idle
-            && idle.catalog.ptr_eq(&Arc::downgrade(catalog))
+            && idle.catalog.ptr_eq(&cat_id)
             && idle.profile == *profile
         {
             book.shared = idle.prices;
@@ -64,7 +74,7 @@ impl PricePool {
 pub(crate) struct Lease<'a> {
     pool: &'a PricePool,
     generation: u64,
-    catalog: &'a Arc<GameCatalog>,
+    catalog: &'a GameCatalog,
     profile: &'a PlayerProfile,
     token: &'a SimJobToken,
     book: ProbeBook,
@@ -86,7 +96,7 @@ impl Drop for Lease<'_> {
             return;
         }
         let idle = Idle {
-            catalog: Arc::downgrade(self.catalog),
+            catalog: self.catalog.identity.downgrade(),
             profile: self.profile.clone(),
             prices: Arc::clone(&self.book.shared),
         };

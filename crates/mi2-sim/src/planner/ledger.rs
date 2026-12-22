@@ -252,6 +252,62 @@ impl Clock {
 
 type PlanCell = Arc<OnceLock<Result<Arc<ResolvedDagPlan>, String>>>;
 
+const PLANS_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct PlanStore {
+    next_seq: u64,
+    buckets: rustc_hash::FxHashMap<u64, Vec<(u64, ChainRequest, PlanCell)>>,
+    fifo: std::collections::VecDeque<(u64, u64)>,
+}
+
+fn hash_chain_request_bucket(req: &ChainRequest) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    crate::chain::probes::hash_chain_target(&req.target, &mut h);
+    crate::chain::probes::hash_calc_mode(&req.mode, &mut h);
+    req.denominator.hash(&mut h);
+    req.objective.hash(&mut h);
+    req.preview_locked.hash(&mut h);
+    req.seed.hash(&mut h);
+    req.use_bank_for_submaterials.hash(&mut h);
+    req.no_bank_consumables.hash(&mut h);
+    req.fund_gp.hash(&mut h);
+    crate::chain::probes::hash_profile_bucket(&req.profile, &mut h);
+    h.finish()
+}
+
+pub(super) struct CalibKey {
+    pub(super) profile: PlayerProfile,
+    pub(super) target: crate::skills::SkillActionTarget,
+    pub(super) setup: SkillLoadout,
+    pub(super) stop: crate::skills::StopCondition,
+    pub(super) deep: bool,
+    pub(super) guard_hours_bits: Option<u64>,
+}
+
+impl PartialEq for CalibKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.deep == other.deep
+            && self.guard_hours_bits == other.guard_hours_bits
+            && self.target == other.target
+            && self.stop == other.stop
+            && self.setup == other.setup
+            && self.profile == other.profile
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CalibErr {
+    Death,
+    FullSupplyDeath,
+    ExhaustedFood,
+    StillFailedAfterFood,
+    StoppedBeforeGoal,
+}
+
+pub(super) type CalibValue = Result<Option<super::Buffer>, CalibErr>;
+
 /// Only shared by branches of one planning job, which all use the same
 /// catalog snapshot. Resolve a graph once even if several workers hit a
 /// cold key together. Inventory simulation and random draws remain private.
@@ -263,12 +319,19 @@ pub(super) struct Plans {
     hazards: Mutex<BTreeSet<String>>,
     optional: OnceLock<Box<Plans>>,
     pub(super) failed_fights: Mutex<Vec<crate::mastery::projections::Fight>>,
-    entries: Mutex<std::collections::VecDeque<(ChainRequest, PlanCell)>>,
+    entries: std::sync::RwLock<PlanStore>,
+    calibrations: Mutex<rustc_hash::FxHashMap<u64, Vec<(CalibKey, CalibValue)>>>,
     next_step: bool,
 }
 impl Plans {
+    pub(super) fn for_job_with_probes(
+        goal: &super::Goal,
+        probes: ProbeBook,
+    ) -> Self {
+        Self { probes, ..Self::for_goal(goal) }
+    }
     pub(super) fn for_job(goal: &super::Goal, token: &SimJobToken) -> Self {
-        Self { probes: ProbeBook::for_job(token), ..Self::for_goal(goal) }
+        Self::for_job_with_probes(goal, ProbeBook::for_job(token))
     }
     pub(super) fn for_goal(goal: &super::Goal) -> Self {
         Self {
@@ -294,6 +357,22 @@ impl Plans {
         plans
     }
 
+    pub(super) fn get_calibration(&self, hash: u64, key: &CalibKey) -> Option<CalibValue> {
+        self.calibrations
+            .lock()
+            .unwrap()
+            .get(&hash)
+            .and_then(|bucket| bucket.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+    }
+
+    pub(super) fn put_calibration(&self, hash: u64, key: CalibKey, value: CalibValue) {
+        let mut map = self.calibrations.lock().unwrap();
+        let bucket = map.entry(hash).or_default();
+        if !bucket.iter().any(|(k, _)| k == &key) {
+            bucket.push((key, value));
+        }
+    }
+
     pub(super) fn take_hazards(&self) -> BTreeSet<String> {
         let mut hazards = std::mem::take(&mut *self.hazards.lock().unwrap());
         if let Some(plans) = self.optional.get() {
@@ -303,19 +382,51 @@ impl Plans {
     }
 
     fn entry(&self, req: &ChainRequest) -> PlanCell {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some((_, value)) = entries
-            .iter()
-            .rev()
-            .find(|(key, _)| key.target == req.target && key.mode == req.mode && key == req)
+        let hash = hash_chain_request_bucket(req);
+        if let Some(cell) = self
+            .entries
+            .read()
+            .unwrap()
+            .buckets
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|(_, key, _)| key.target == req.target && key.mode == req.mode && key == req)
+                    .map(|(_, _, value)| Arc::clone(value))
+            })
         {
+            return cell;
+        }
+        let mut entries = self.entries.write().unwrap();
+        if let Some((_, _, value)) = entries.buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|(_, key, _)| key.target == req.target && key.mode == req.mode && key == req)
+        }) {
             return Arc::clone(value);
         }
-        if entries.len() >= 32 {
-            entries.pop_front();
+        while entries.fifo.len() >= PLANS_LIMIT {
+            if let Some((old_hash, old_seq)) = entries.fifo.pop_front()
+                && let Some(bucket) = entries.buckets.get_mut(&old_hash)
+            {
+                bucket.retain(|(seq, _, _)| *seq != old_seq);
+                if bucket.is_empty() {
+                    entries.buckets.remove(&old_hash);
+                }
+            }
         }
+        let seq = entries.next_seq;
+        entries.next_seq = entries.next_seq.wrapping_add(1);
         let cell = Arc::new(OnceLock::new());
-        entries.push_back((req.clone(), Arc::clone(&cell)));
+        entries.fifo.push_back((hash, seq));
+        entries
+            .buckets
+            .entry(hash)
+            .or_default()
+            .push((seq, req.clone(), Arc::clone(&cell)));
         cell
     }
 
@@ -825,7 +936,9 @@ impl Ledger {
         check_cancel(token)?;
         let clock = Clock::new(&self.schedule, &self.profile)?;
         for step in queued.iter_mut().filter_map(|entry| entry.step.as_mut()) {
-            if let Ok(loadout) = serde_json::from_str::<SkillLoadout>(&step.setup_key) {
+            if step.setup_key.starts_with('{')
+                && let Ok(loadout) = serde_json::from_str::<SkillLoadout>(&step.setup_key)
+            {
                 step.setup_key = setup_key(&loadout);
             }
         }
@@ -1410,7 +1523,7 @@ fn add_quantity(map: &mut Stock, item: &str, amount: u64) {
     }
 }
 
-fn setup_key(loadout: &SkillLoadout) -> String {
+pub(super) fn setup_key(loadout: &SkillLoadout) -> String {
     let mut loadout = loadout.clone();
     for slot in [
         &mut loadout.food,
@@ -1689,11 +1802,11 @@ mod tests {
         req.profile.owned_pool.set_bank_quantity("ingredient", 0);
         req.profile.set_skill_level("skill", 80);
         assert!(!Arc::ptr_eq(&original, &plans.entry(&req)));
-        for n in 1..50 {
+        for n in 1..300 {
             req.mode = CalcMode::TargetQuantity(n);
             plans.entry(&req);
         }
-        assert!(plans.entries.lock().unwrap().len() <= 32);
+        assert!(plans.entries.read().unwrap().fifo.len() <= PLANS_LIMIT);
     }
 
     #[test]

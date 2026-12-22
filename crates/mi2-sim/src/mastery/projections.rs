@@ -2,8 +2,10 @@
 //! can change which battles are allowed without changing the measurements.
 //! Supply prices, incremental progress and validation rolls are separate.
 use super::*;
+use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Fight {
@@ -43,16 +45,39 @@ pub(super) fn combat_setup(
     })
 }
 
+const PROJECTIONS_LIMIT: usize = 64;
+
 struct Entry {
+    seq: u64,
     skill: String,
     threshold: f64,
     profile: PlayerProfile,
     rates: Arc<Vec<ActivityRate>>,
 }
 
+#[derive(Default)]
+struct SnapshotMap {
+    next_seq: u64,
+    buckets: FxHashMap<u64, Vec<Entry>>,
+    fifo: VecDeque<(u64, u64)>,
+}
+
+fn hash_projection_key(skill: &str, threshold: f64, profile: &PlayerProfile) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    skill.hash(&mut h);
+    let tbits = if threshold == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        threshold.to_bits()
+    };
+    tbits.hash(&mut h);
+    crate::chain::probes::hash_profile_bucket(profile, &mut h);
+    h.finish()
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Projections {
-    snapshots: Arc<Mutex<VecDeque<Entry>>>,
+    snapshots: Arc<RwLock<SnapshotMap>>,
     pub(crate) excluded: Vec<Fight>,
 }
 
@@ -69,34 +94,67 @@ impl Projections {
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
-        let hit = self.snapshots.lock().unwrap().iter().rev()
-            .find(|e| e.skill == skill && e.threshold == threshold && e.profile == *profile)
+        let hash = hash_projection_key(skill, threshold, profile);
+        let hit = self
+            .snapshots
+            .read()
+            .unwrap()
+            .buckets
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket.iter().rev().find(|e| {
+                    e.skill == skill && e.threshold == threshold && e.profile == *profile
+                })
+            })
             .map(|e| Arc::clone(&e.rates));
         let unfiltered = if let Some(rates) = hit {
             rates
         } else {
-            // Never hold the lock across nested parallel simulations.
+            // Never hold any lock across nested parallel simulations.
             let rates = Arc::new(precompute_skill_activity_rates(
                 catalog, profile, skill, threshold, cache, token,
             )?);
-            let mut entries = self.snapshots.lock().unwrap();
-            if entries.len() >= 8 {
-                entries.pop_front();
+            let mut map = self.snapshots.write().unwrap();
+            if let Some(existing) = map.buckets.get(&hash).and_then(|bucket| {
+                bucket.iter().rev().find(|e| {
+                    e.skill == skill && e.threshold == threshold && e.profile == *profile
+                })
+            }) {
+                Arc::clone(&existing.rates)
+            } else {
+                while map.fifo.len() >= PROJECTIONS_LIMIT {
+                    if let Some((old_hash, old_seq)) = map.fifo.pop_front()
+                        && let Some(bucket) = map.buckets.get_mut(&old_hash)
+                    {
+                        bucket.retain(|e| e.seq != old_seq);
+                        if bucket.is_empty() {
+                            map.buckets.remove(&old_hash);
+                        }
+                    }
+                }
+                let seq = map.next_seq;
+                map.next_seq = map.next_seq.wrapping_add(1);
+                map.fifo.push_back((hash, seq));
+                map.buckets.entry(hash).or_default().push(Entry {
+                    seq,
+                    skill: skill.to_owned(),
+                    threshold,
+                    profile: profile.clone(),
+                    rates: Arc::clone(&rates),
+                });
+                rates
             }
-            entries.push_back(Entry {
-                skill: skill.to_owned(),
-                threshold,
-                profile: profile.clone(),
-                rates: Arc::clone(&rates),
-            });
-            rates
         };
         if self.excluded.is_empty() {
             Ok(unfiltered)
         } else {
-            Ok(Arc::new(unfiltered.iter()
-                .filter(|r| !self.excluded.iter().any(|f| f.matches(profile, r)))
-                .cloned().collect()))
+            Ok(Arc::new(
+                unfiltered
+                    .iter()
+                    .filter(|r| !self.excluded.iter().any(|f| f.matches(profile, r)))
+                    .cloned()
+                    .collect(),
+            ))
         }
     }
 }

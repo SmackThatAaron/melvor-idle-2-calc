@@ -1,12 +1,127 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tempfile::Builder as TempFileBuilder;
 use thiserror::Error;
+
+/// Copy-on-write `Arc` wrapper that serializes identically to `T` and makes
+/// cloning large rarely-mutated profile/catalog collections O(1).
+#[derive(Debug)]
+pub struct Shared<T>(Arc<T>);
+
+impl<T> Shared<T> {
+    #[inline]
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> T
+    where
+        T: Clone,
+    {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Default> Default for Shared<T> {
+    #[inline]
+    fn default() -> Self {
+        Self(Arc::new(T::default()))
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T> AsRef<T> for Shared<T> {
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Serialize> Serialize for Shared<T> {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::new)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut Shared<T>
+where
+    &'a mut T: IntoIterator,
+{
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).into_iter()
+    }
+}
 
 /// Current serialized JSON schema version for [`PlayerProfile`].
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -668,7 +783,7 @@ pub struct PlayerProfile {
     pub mastery_guild_ranks: HashMap<String, BTreeSet<String>>,
     /// Skill entity ID -> task ID -> saved progress & completion state (from `.sav` import).
     #[serde(default)]
-    pub mastery_guild_task_progress: HashMap<String, BTreeMap<String, MasteryTaskProgress>>,
+    pub mastery_guild_task_progress: Shared<HashMap<String, BTreeMap<String, MasteryTaskProgress>>>,
     /// Unlocked Mastery Guild bonus IDs.
     #[serde(default)]
     pub mastery_guild_bonuses: BTreeSet<String>,
@@ -683,30 +798,30 @@ pub struct PlayerProfile {
     pub equipped_toolbelt_items: HashMap<String, u32>,
     /// Discovered/owned item IDs (satisfies `BankItemFound >= 1` when no finer stat is set).
     #[serde(default)]
-    pub discovered_items: BTreeSet<String>,
+    pub discovered_items: Shared<BTreeSet<String>>,
     /// Generic statistic trackers keyed by `(statistic_id -> target_id -> value)`.
     #[serde(default)]
-    pub item_statistics: HashMap<String, HashMap<String, f64>>,
+    pub item_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub enemy_statistics: HashMap<String, HashMap<String, f64>>,
+    pub enemy_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub dungeon_statistics: HashMap<String, HashMap<String, f64>>,
+    pub dungeon_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub slayer_master_statistics: HashMap<String, HashMap<String, f64>>,
+    pub slayer_master_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub agility_course_statistics: HashMap<String, HashMap<String, f64>>,
+    pub agility_course_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub astrology_event_statistics: HashMap<String, HashMap<String, f64>>,
+    pub astrology_event_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub hunting_animal_statistics: HashMap<String, HashMap<String, f64>>,
+    pub hunting_animal_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub hunting_species_statistics: HashMap<String, HashMap<String, f64>>,
+    pub hunting_species_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub farming_recipe_statistics: HashMap<String, HashMap<String, f64>>,
+    pub farming_recipe_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub currency_statistics: HashMap<String, HashMap<String, f64>>,
+    pub currency_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     #[serde(default)]
-    pub ranching_animal_statistics: HashMap<String, HashMap<String, f64>>,
+    pub ranching_animal_statistics: Shared<HashMap<String, HashMap<String, f64>>>,
     /// Scalar simple statistics keyed by statistic ID (e.g. `ValueStatistic` counters).
     #[serde(default)]
     pub simple_statistics: HashMap<String, f64>,
@@ -812,23 +927,23 @@ impl Default for PlayerProfile {
             claimable_quests: BTreeSet::new(),
             active_quest_steps: HashMap::new(),
             mastery_guild_ranks: HashMap::new(),
-            mastery_guild_task_progress: HashMap::new(),
+            mastery_guild_task_progress: Shared::default(),
             mastery_guild_bonuses: BTreeSet::new(),
             owned_pets: BTreeSet::new(),
             equipped_items: HashMap::new(),
             equipped_toolbelt_items: HashMap::new(),
-            discovered_items: BTreeSet::new(),
-            item_statistics: HashMap::new(),
-            enemy_statistics: HashMap::new(),
-            dungeon_statistics: HashMap::new(),
-            slayer_master_statistics: HashMap::new(),
-            agility_course_statistics: HashMap::new(),
-            astrology_event_statistics: HashMap::new(),
-            hunting_animal_statistics: HashMap::new(),
-            hunting_species_statistics: HashMap::new(),
-            farming_recipe_statistics: HashMap::new(),
-            currency_statistics: HashMap::new(),
-            ranching_animal_statistics: HashMap::new(),
+            discovered_items: Shared::default(),
+            item_statistics: Shared::default(),
+            enemy_statistics: Shared::default(),
+            dungeon_statistics: Shared::default(),
+            slayer_master_statistics: Shared::default(),
+            agility_course_statistics: Shared::default(),
+            astrology_event_statistics: Shared::default(),
+            hunting_animal_statistics: Shared::default(),
+            hunting_species_statistics: Shared::default(),
+            farming_recipe_statistics: Shared::default(),
+            currency_statistics: Shared::default(),
+            ranching_animal_statistics: Shared::default(),
             simple_statistics: HashMap::new(),
             hunting_journal: HashMap::new(),
             hunting_unique_rare_species_found: 0,

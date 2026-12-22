@@ -569,6 +569,7 @@ export interface ChainRequest {
   steady_state_hours?: number;
   target_skill_id?: string | null;
   use_bank_for_submaterials?: boolean;
+  no_bank_consumables?: boolean;
   self_supply_quantity?: boolean;
   fund_gp?: boolean;
 }
@@ -972,6 +973,7 @@ export interface CraftUpOption {
 export interface RankingCalculatorSettings {
   mode: CalcMode;
   use_bank_for_submaterials?: boolean;
+  no_bank_consumables?: boolean;
   objective: ObjectiveMetric;
   denominator: RateDenominator;
   progression_mode: ProgressionMode;

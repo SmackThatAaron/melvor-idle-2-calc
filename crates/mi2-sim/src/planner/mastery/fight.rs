@@ -53,6 +53,7 @@ fn extend_limit(limit: &mut Stop, next: &Stop) -> Result<()> {
 // Repricing an alternative usually has an identical prefix. These are
 // fixed-seed order calculations only. Every route validation runs fresh.
 struct Quote {
+    seq: u64,
     profile: PlayerProfile,
     req: combat::CombatBlockRequest,
     stop: Stop,
@@ -61,10 +62,61 @@ struct Quote {
     candidate: CombatBlockCandidate,
 }
 
+const FIGHT_CHECKS_LIMIT: usize = 64;
+
+#[derive(Default)]
+struct CheckStore {
+    next_seq: u64,
+    buckets: rustc_hash::FxHashMap<u64, Vec<Quote>>,
+    fifo: std::collections::VecDeque<(u64, u64)>,
+}
+
 #[derive(Default, Clone)]
-pub(in crate::planner) struct Checks(
-    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Quote>>>,
-);
+pub(in crate::planner) struct Checks(std::sync::Arc<std::sync::RwLock<CheckStore>>);
+
+fn hash_fight_stop(stop: &Stop, h: &mut rustc_hash::FxHasher) {
+    use std::hash::Hash;
+    std::mem::discriminant(stop).hash(h);
+    match stop {
+        Stop::DurationHours(hrs) => {
+            let bits = if *hrs == 0.0 { 0.0f64.to_bits() } else { hrs.to_bits() };
+            bits.hash(h);
+        }
+        Stop::Kills(n) | Stop::DungeonClears(n) => n.hash(h),
+        Stop::TargetItemQty { item_id, quantity } => {
+            item_id.hash(h);
+            quantity.hash(h);
+        }
+        Stop::MasteryTasks(tasks) => tasks.hash(h),
+        Stop::TargetLevel {
+            skill_id,
+            target_level,
+        } => {
+            skill_id.hash(h);
+            target_level.hash(h);
+        }
+    }
+}
+
+fn hash_fight_check(
+    blocks: usize,
+    skill: &str,
+    stop: &Stop,
+    req: &combat::CombatBlockRequest,
+    profile: &PlayerProfile,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    blocks.hash(&mut h);
+    skill.hash(&mut h);
+    hash_fight_stop(stop, &mut h);
+    req.target.hash(&mut h);
+    req.trials.hash(&mut h);
+    req.seed.hash(&mut h);
+    req.fighting_slayer_task.hash(&mut h);
+    crate::chain::probes::hash_profile_bucket(profile, &mut h);
+    h.finish()
+}
 
 impl Task {
     pub(in crate::planner) fn execution(&self) -> Option<ChainTarget> {
@@ -365,18 +417,21 @@ impl Task {
         // interval where the per-job trial cap permits it.
         req.trials = req.trials.max(planned_blocks.saturating_mul(20)).min(256);
         let store = &ctx.plans.fight_checks.0;
+        let hash = hash_fight_check(planned_blocks, &self.skill, &stop, &req, profile);
         let previous = store
-            .lock()
+            .read()
             .unwrap()
-            .iter()
-            .rev()
-            .find(|q| {
-                q.blocks == planned_blocks
-                    && q.skill == self.skill
-                    && q.stop == stop
-                    && q.req == req
-                    && q.profile == *profile
-                    && q.candidate.recommended_stock.covers(minimum)
+            .buckets
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket.iter().rev().find(|q| {
+                    q.blocks == planned_blocks
+                        && q.skill == self.skill
+                        && q.stop == stop
+                        && q.req == req
+                        && q.profile == *profile
+                        && q.candidate.recommended_stock.covers(minimum)
+                })
             })
             .map(|q| q.candidate.clone());
         let mut choice = if let Some(previous) = previous {
@@ -396,11 +451,22 @@ impl Task {
                 .into_iter()
                 .next()
                 .ok_or_else(|| invalid(format!("{} has no available setup", self.label)))?;
-            let mut entries = store.lock().unwrap();
-            if entries.len() >= 24 {
-                entries.pop_front();
+            let mut st = store.write().unwrap();
+            while st.fifo.len() >= FIGHT_CHECKS_LIMIT {
+                if let Some((old_hash, old_seq)) = st.fifo.pop_front()
+                    && let Some(bucket) = st.buckets.get_mut(&old_hash)
+                {
+                    bucket.retain(|q| q.seq != old_seq);
+                    if bucket.is_empty() {
+                        st.buckets.remove(&old_hash);
+                    }
+                }
             }
-            entries.push_back(Quote {
+            let seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            st.fifo.push_back((hash, seq));
+            st.buckets.entry(hash).or_default().push(Quote {
+                seq,
                 profile: profile.clone(),
                 req: req.clone(),
                 stop,

@@ -367,8 +367,10 @@ fn renewable_trap_ingredients_do_not_disable_a_renewable_bait_source() {
             row.blocked_reason
         );
         // Both resources can be gathered. Only the initial batch can use
-        // the two free wood already on hand.
-        assert_eq!(row.is_endless, !use_bank);
+        // the two free wood already on hand. Trapped hunting requires inputs
+        // (traps/bait), so it is never tagged core-producer Endless.
+        assert!(!row.is_endless);
+        assert_eq!(row.uses_bank_stock, use_bank);
         assert_eq!(row.bank_limited_actions, use_bank.then_some(2));
         assert!(
             row.chain_steps

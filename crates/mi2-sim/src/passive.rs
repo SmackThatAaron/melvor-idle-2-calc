@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::schedule::effective_offline_cap_hours;
 use crate::skills::{roll_chance, roll_weighted};
 use crate::stats::{
-    ModifierContext, ModifierSourceKind, TICK_INTERVAL_MS, action_stats, aggregate_stats, combine_group_a,
-    populate_profile_bonus_events,
+    ModifierContext, ModifierSourceKind, TICK_INTERVAL_MS, action_stats, combine_group_a,
+    component_values, populate_profile_bonus_events,
 };
 
 /// Base Grain Mill processing interval (`FarmingGrainMillComponent._baseGrainMillInterval = 300,000 ms` = 5 min).
@@ -748,10 +748,15 @@ pub(crate) fn detect_farming_plot_global_buff(
             .flatten();
         plot_ctx.suppress_profile_compost = !can_compost;
         let loadout = profile.loadout_for_skill("MelvorBase:Farming");
-        let stats = aggregate_stats(catalog, profile, &loadout, &plot_ctx);
-        stats
-            .component_value("MelvorBase:FarmingAction", "PercentBonusesWhileGrowing")
-            .max(0.0)
+        let [bonus] = component_values(
+            catalog,
+            profile,
+            &loadout,
+            &plot_ctx,
+            "MelvorBase:FarmingAction",
+            ["PercentBonusesWhileGrowing"],
+        );
+        bonus.max(0.0)
     };
     if mult <= 0.0 {
         return None;
@@ -1192,6 +1197,38 @@ fn estimate_farming_demand_hours(
     displaced_farming_plots: &BTreeSet<String>,
     displaced_ranching_lands: &BTreeSet<String>,
 ) -> f64 {
+    estimate_farming_demand_hours_memo(
+        catalog,
+        profile,
+        demand,
+        recipe,
+        category,
+        slots,
+        first_wave,
+        schedule,
+        displaced_farming_plots,
+        displaced_ranching_lands,
+        None,
+    )
+}
+
+type FarmingStatsMemo =
+    rustc_hash::FxHashMap<(String, bool, Option<String>), ComputedFarmingStats>;
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_farming_demand_hours_memo(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    demand: &PassiveDemand,
+    recipe: &FarmingRecipe,
+    category: &FarmingCategory,
+    slots: &[PassiveSlotDetail],
+    first_wave: bool,
+    schedule: &AfkSchedule,
+    displaced_farming_plots: &BTreeSet<String>,
+    displaced_ranching_lands: &BTreeSet<String>,
+    mut stats_memo: Option<&mut FarmingStatsMemo>,
+) -> f64 {
     if slots.is_empty() {
         return f64::INFINITY;
     }
@@ -1233,34 +1270,54 @@ fn estimate_farming_demand_hours(
         let PassiveSlotRef::FarmingPlot { plot_id, .. } = &slot.slot else {
             continue;
         };
-        let init_stats = compute_farming_plot_stats(
-            catalog,
-            profile,
-            &loadout,
-            recipe,
-            category,
-            plot_id,
-            slot.watered,
-            slot.compost_item_id.as_deref(),
-            displaced_farming_plots,
-            displaced_ranching_lands,
-        );
-        let replant_stats = compute_farming_plot_stats(
-            catalog,
-            profile,
-            &loadout,
-            recipe,
-            category,
-            plot_id,
-            slot.auto_water,
-            if slot.auto_compost {
-                slot.compost_item_id.as_deref()
+        let mut get_plot_stats = |pid: &str, watered: bool, compost: Option<&str>| {
+            if let Some(memo) = stats_memo.as_deref_mut() {
+                let key = (pid.to_owned(), watered, compost.map(str::to_owned));
+                if let Some(st) = memo.get(&key) {
+                    return st.clone();
+                }
+                let st = compute_farming_plot_stats(
+                    catalog,
+                    profile,
+                    &loadout,
+                    recipe,
+                    category,
+                    pid,
+                    watered,
+                    compost,
+                    displaced_farming_plots,
+                    displaced_ranching_lands,
+                );
+                memo.insert(key, st.clone());
+                st
             } else {
-                None
-            },
-            displaced_farming_plots,
-            displaced_ranching_lands,
-        );
+                compute_farming_plot_stats(
+                    catalog,
+                    profile,
+                    &loadout,
+                    recipe,
+                    category,
+                    pid,
+                    watered,
+                    compost,
+                    displaced_farming_plots,
+                    displaced_ranching_lands,
+                )
+            }
+        };
+        let init_stats = get_plot_stats(plot_id, slot.watered, slot.compost_item_id.as_deref());
+        let replant_compost = if slot.auto_compost {
+            slot.compost_item_id.as_deref()
+        } else {
+            None
+        };
+        let replant_stats = if slot.auto_water == slot.watered
+            && replant_compost == slot.compost_item_id.as_deref()
+        {
+            init_stats.clone()
+        } else {
+            get_plot_stats(plot_id, slot.auto_water, replant_compost)
+        };
         let crop = if first_wave {
             imported_crop(profile, plot_id, recipe)
         } else {
@@ -1268,18 +1325,13 @@ fn estimate_farming_demand_hours(
         };
         let imported_stats = crop.as_ref().map(|_| {
             let a = &profile.farming.plot_assignments[plot_id];
-            compute_farming_plot_stats(
-                catalog,
-                profile,
-                &loadout,
-                recipe,
-                category,
-                plot_id,
-                a.is_watered,
-                a.compost_item_id.as_deref(),
-                displaced_farming_plots,
-                displaced_ranching_lands,
-            )
+            if a.is_watered == slot.watered
+                && a.compost_item_id.as_deref() == slot.compost_item_id.as_deref()
+            {
+                init_stats.clone()
+            } else {
+                get_plot_stats(plot_id, a.is_watered, a.compost_item_id.as_deref())
+            }
         });
         let ready_qty = crop.as_ref().and_then(|c| c.ready_qty);
         let regrows_left = crop
@@ -1548,6 +1600,33 @@ fn estimate_grain_mill_demand_hours(
             next_checkin =
                 next_strict_scheduled_checkin(next_checkin, schedule).unwrap_or(f64::INFINITY);
             continue;
+        }
+        // Fast-forward k-1 interior crafts within a single continuous active window.
+        let can_fast_forward = gm.interval_hours > 0.0
+            && (schedule.is_continuous()
+                || (offline_cap.is_none() && (next_t - t - gm.interval_hours).abs() <= TIME_EPS));
+        if can_fast_forward && rem > 1 && hopper_crafts > 1 && steps < MAX_PASSIVE_EVENTS {
+            let cap_t = demand.duration_hours_cap.unwrap_or(f64::INFINITY);
+            let limit_t = next_checkin.min(cap_t);
+            let time_k = if limit_t.is_finite() {
+                ((limit_t - TIME_EPS - t) / gm.interval_hours).floor().max(1.0) as u64
+            } else {
+                rem
+            };
+            let k = rem
+                .min(hopper_crafts)
+                .min(time_k)
+                .min((MAX_PASSIVE_EVENTS - steps + 1) as u64);
+            if k > 1 {
+                let bulk = k - 1;
+                for _ in 0..bulk {
+                    t += gm.interval_hours;
+                }
+                hopper_crafts -= bulk;
+                rem -= bulk;
+                steps += bulk as usize - 1;
+                continue;
+            }
         }
         t = next_t;
         hopper_crafts = hopper_crafts.saturating_sub(1);
@@ -2327,10 +2406,11 @@ fn partition_slots(
                             _ => unreachable!(),
                         });
                         let mut row = vec![f64::INFINITY; remaining_slots + 1];
+                        let mut plot_stats_memo = FarmingStatsMemo::default();
                         for (n, cell) in
                             row.iter_mut().enumerate().take(remaining_slots + 1).skip(1)
                         {
-                            *cell = estimate_farming_demand_hours(
+                            *cell = estimate_farming_demand_hours_memo(
                                 catalog,
                                 profile,
                                 demand,
@@ -2341,6 +2421,7 @@ fn partition_slots(
                                 schedule,
                                 &empty_set,
                                 &empty_set,
+                                Some(&mut plot_stats_memo),
                             );
                         }
                         time_table.push(row);
@@ -2772,6 +2853,8 @@ fn partition_slots(
         }
 
         // Step B: assign contested lands one by one to the eligible demand with the highest current estimated wall time
+        let mut ranch_rate_memo: rustc_hash::FxHashMap<(usize, usize), f64> =
+            rustc_hash::FxHashMap::default();
         for (c_idx, cand) in candidates.iter().enumerate() {
             if used_lands.contains(&c_idx) {
                 continue;
@@ -2808,20 +2891,46 @@ fn partition_slots(
                 let cur_assigned = cur_cands.len();
                 let cur_t = if cur_cands.is_empty() {
                     f64::INFINITY
+                } else if let Some(cap) = demand.duration_hours_cap
+                    && demand.target_quantity == 0
+                {
+                    cap.max(0.0)
+                } else if demand.target_quantity == 0 {
+                    0.0
                 } else {
                     let animal = &catalog.ranching_animals[animal_id];
                     let Some(primary) = ranching_primary_item(animal, target_item_id.as_deref())
                     else {
                         continue;
                     };
-                    let slots: Vec<PassiveSlotDetail> = cur_cands
+                    let total_rate: f64 = cur_cands
                         .iter()
-                        .map(|&ci| make_slot_detail(&candidates[ci], demand, animal_id))
-                        .collect();
-                    estimate_ranching_demand_hours(
-                        catalog, profile, demand, animal, &primary, &slots, schedule, &empty_set,
-                        &empty_set,
-                    )
+                        .map(|&ci| {
+                            *ranch_rate_memo.entry((idx, ci)).or_insert_with(|| {
+                                let slot = make_slot_detail(&candidates[ci], demand, animal_id);
+                                estimate_ranching_enclosure_rate_per_hour(
+                                    catalog,
+                                    profile,
+                                    demand,
+                                    animal,
+                                    &primary,
+                                    &slot,
+                                    schedule,
+                                    &empty_set,
+                                    &empty_set,
+                                )
+                            })
+                        })
+                        .sum();
+                    if total_rate <= 0.0 {
+                        f64::INFINITY
+                    } else {
+                        let est = (demand.target_quantity as f64) / total_rate;
+                        match demand.duration_hours_cap {
+                            Some(cap) => est.min(cap.max(0.0)),
+                            None => est,
+                        }
+                    }
                 };
                 let better = if !has_best || (cur_t.is_infinite() && !best_t.is_infinite()) {
                     true
@@ -3015,7 +3124,11 @@ fn partition_slots(
 
 fn add_u64(map: &mut BTreeMap<String, u64>, key: &str, qty: u64) {
     if qty > 0 {
-        *map.entry(key.to_string()).or_insert(0) += qty;
+        if let Some(v) = map.get_mut(key) {
+            *v += qty;
+        } else {
+            map.insert(key.to_string(), qty);
+        }
     }
 }
 
@@ -3044,10 +3157,11 @@ fn record_currency_cost(outcome: &mut PassiveTrialOutcome, currency_id: &str, qt
 
 fn record_xp(outcome: &mut PassiveTrialOutcome, skill_id: &str, amount: f64) {
     if amount > 0.0 && amount.is_finite() {
-        *outcome
-            .xp_by_skill
-            .entry(skill_id.to_string())
-            .or_insert(0.0) += amount;
+        if let Some(v) = outcome.xp_by_skill.get_mut(skill_id) {
+            *v += amount;
+        } else {
+            outcome.xp_by_skill.insert(skill_id.to_string(), amount);
+        }
     }
 }
 
@@ -3912,9 +4026,15 @@ impl PassiveConsumableTracker {
             ctx.displaced_farming_plots = displaced_farming_plots.clone();
             ctx.displaced_ranching_lands = displaced_ranching_lands.clone();
             populate_profile_bonus_events(&mut ctx, profile, Some(&self.skill_id));
-            entry.preservation_chance =
-                aggregate_stats(catalog, profile, &self.working_loadout, &ctx)
-                    .component_value("MelvorBase:Toolbelt", "PreservationChance");
+            let [pres] = component_values(
+                catalog,
+                profile,
+                &self.working_loadout,
+                &ctx,
+                "MelvorBase:Toolbelt",
+                ["PreservationChance"],
+            );
+            entry.preservation_chance = pres;
         }
     }
 
@@ -4356,36 +4476,49 @@ fn simulate_farming_allocation(
         } else {
             init_stats.clone()
         };
-        let replant_stats = compute_farming_plot_stats(
-            catalog,
-            profile,
-            &consumables.working_loadout,
-            recipe,
-            category,
-            plot_id,
-            slot_detail.auto_water,
-            if slot_detail.auto_compost {
-                slot_detail.compost_item_id.as_deref()
-            } else {
-                None
-            },
-            &plan.displaced_farming_plots,
-            &plan.displaced_ranching_lands,
-        );
+        let replant_compost = if slot_detail.auto_compost {
+            slot_detail.compost_item_id.as_deref()
+        } else {
+            None
+        };
+        let replant_stats = if slot_detail.auto_water == slot_detail.watered
+            && replant_compost == slot_detail.compost_item_id.as_deref()
+        {
+            init_stats.clone()
+        } else if slot_detail.auto_water == slot_detail.watered && replant_compost.is_none() {
+            init_no_compost_stats.clone()
+        } else {
+            compute_farming_plot_stats(
+                catalog,
+                profile,
+                &consumables.working_loadout,
+                recipe,
+                category,
+                plot_id,
+                slot_detail.auto_water,
+                replant_compost,
+                &plan.displaced_farming_plots,
+                &plan.displaced_ranching_lands,
+            )
+        };
         let replant_no_compost_stats =
             if slot_detail.auto_compost && slot_detail.compost_item_id.is_some() {
-                compute_farming_plot_stats(
-                    catalog,
-                    profile,
-                    &consumables.working_loadout,
-                    recipe,
-                    category,
-                    plot_id,
-                    slot_detail.auto_water,
-                    None,
-                    &plan.displaced_farming_plots,
-                    &plan.displaced_ranching_lands,
-                )
+                if slot_detail.auto_water == slot_detail.watered {
+                    init_no_compost_stats.clone()
+                } else {
+                    compute_farming_plot_stats(
+                        catalog,
+                        profile,
+                        &consumables.working_loadout,
+                        recipe,
+                        category,
+                        plot_id,
+                        slot_detail.auto_water,
+                        None,
+                        &plan.displaced_farming_plots,
+                        &plan.displaced_ranching_lands,
+                    )
+                }
             } else {
                 replant_stats.clone()
             };
@@ -5371,6 +5504,112 @@ fn simulate_grain_mill_allocation(
             continue;
         }
 
+        // Exact O(1) batch fast-forward across interior ticks within a single continuous
+        // active window when no per-craft arrival timeline or extra stop predicate is needed.
+        if timeline.is_none()
+            && stop.goal.is_none()
+            && gm.interval_hours > 0.0
+            && (plan.schedule.is_continuous()
+                || (offline_cap.is_none() && (tick_t - t - gm.interval_hours).abs() <= TIME_EPS))
+        {
+            let limit_t = next_checkin.min(horizon_end).min(run_until);
+            let time_k = if limit_t.is_finite() {
+                ((limit_t - TIME_EPS - tick_t) / gm.interval_hours)
+                    .floor()
+                    .max(0.0) as u64
+            } else {
+                MAX_PASSIVE_EVENTS as u64
+            };
+            let hopper_k = {
+                let mut per_item: rustc_hash::FxHashMap<&str, u64> =
+                    rustc_hash::FxHashMap::default();
+                for (id, q) in &gm.item_costs {
+                    if *q > 0 {
+                        let sum = per_item.entry(id.as_str()).or_insert(0);
+                        *sum = sum.saturating_add(*q);
+                    }
+                }
+                per_item
+                    .into_iter()
+                    .map(|(id, q)| hopper.get(id).copied().unwrap_or(0) / q)
+                    .min()
+                    .unwrap_or(u64::MAX)
+            };
+            let funds_k = if demand.assume_infinite_inputs {
+                u64::MAX
+            } else {
+                let mut per_curr: rustc_hash::FxHashMap<&str, u64> =
+                    rustc_hash::FxHashMap::default();
+                for (id, q) in &gm.currency_costs {
+                    if *q > 0 {
+                        let key = currency_balance_key(funds, id);
+                        let sum = per_curr.entry(key).or_insert(0);
+                        *sum = sum.saturating_add(*q);
+                    }
+                }
+                per_curr
+                    .into_iter()
+                    .map(|(key, q)| funds.get(key).copied().unwrap_or(0) / q)
+                    .min()
+                    .unwrap_or(u64::MAX)
+            };
+            let target_k = if target_qty > 0 {
+                target_qty
+                    .saturating_sub(produced)
+                    .div_ceil(gm.product_qty.max(1))
+            } else {
+                u64::MAX
+            };
+            let cap_k = (MAX_PASSIVE_EVENTS as u64).saturating_sub(crafts);
+            let k = time_k.min(hopper_k).min(funds_k).min(target_k).min(cap_k);
+            if k > 1 {
+                let bulk = k - 1;
+                t = tick_t;
+                for _ in 1..bulk {
+                    t += gm.interval_hours;
+                }
+                for (item_id, qty) in &gm.item_costs {
+                    let spent = qty.saturating_mul(bulk);
+                    if let Some(h) = hopper.get_mut(item_id) {
+                        *h = h.saturating_sub(spent);
+                    }
+                    add_u64(&mut outcome.ingredients_consumed, item_id, spent);
+                }
+                if !demand.assume_infinite_inputs {
+                    for (curr_id, qty) in &gm.currency_costs {
+                        let spent = qty.saturating_mul(bulk);
+                        let key = currency_balance_key(funds, curr_id);
+                        if let Some(f) = funds.get_mut(key) {
+                            *f = f.saturating_sub(spent);
+                        }
+                    }
+                }
+                for (curr_id, qty) in &gm.currency_costs {
+                    record_currency_cost(outcome, curr_id, qty.saturating_mul(bulk));
+                }
+                let total_prod = gm.product_qty.saturating_mul(bulk);
+                add_u64(&mut outcome.products, &recipe.product.item_id, total_prod);
+                // Preserve exact left-fold IEEE-754 summation order for XP.
+                let mut xp_sum = outcome
+                    .xp_by_skill
+                    .get("MelvorBase:Farming")
+                    .copied()
+                    .unwrap_or(0.0);
+                if gm.xp_per_action > 0.0 && gm.xp_per_action.is_finite() {
+                    for _ in 0..bulk {
+                        xp_sum += gm.xp_per_action;
+                    }
+                    outcome
+                        .xp_by_skill
+                        .insert("MelvorBase:Farming".to_string(), xp_sum);
+                }
+                produced = produced.saturating_add(total_prod);
+                crafts += bulk;
+                next_grain_tick = Some(t + gm.interval_hours);
+                continue;
+            }
+        }
+
         t = tick_t;
 
         // Per DLL `FarmingGrainMillComponent.GrainTimerFiredHandler`: deterministic input removal,
@@ -5550,7 +5789,8 @@ struct EnclosureSimState {
     /// Unvariated enclosure-level stats (`variant_id = None`) used for MaintenanceInterval,
     /// FoodConsumptionInterval, ProductInterval, EnclosureMaintenanceSkipChance, and GetAnimalCosts.
     enclosure_stats: ComputedRanchingVariantStats,
-    variant_stats: BTreeMap<Option<String>, ComputedRanchingVariantStats>,
+    /// `variant_stats[0]` is `animal.base_variant`; `variant_stats[1 + i]` is `eligible_variants[i]`.
+    variant_stats: Vec<ComputedRanchingVariantStats>,
     next_product_time: f64,
     next_food_time: f64,
     next_maint_time: f64,
@@ -5738,12 +5978,25 @@ fn simulate_ranching_allocation(
         })
         .collect();
 
+    let variant_index = |vid: Option<&str>| -> usize {
+        let Some(vid) = vid else {
+            return 0;
+        };
+        if animal.base_variant.as_deref() == Some(vid) {
+            return 0;
+        }
+        eligible_variants
+            .iter()
+            .position(|(id, _)| id == vid)
+            .map_or(0, |i| i + 1)
+    };
+
     let build_enclosure_stat_bundle = |land_id: &str,
                                        animal_limit: u32,
                                        cur_loadout: &SkillLoadout|
      -> (
         ComputedRanchingVariantStats,
-        BTreeMap<Option<String>, ComputedRanchingVariantStats>,
+        Vec<ComputedRanchingVariantStats>,
     ) {
         let enc_stats = compute_ranching_variant_stats(
             catalog,
@@ -5756,8 +6009,8 @@ fn simulate_ranching_allocation(
             &plan.displaced_farming_plots,
             &plan.displaced_ranching_lands,
         );
-        let mut variant_stats: BTreeMap<Option<String>, ComputedRanchingVariantStats> =
-            BTreeMap::new();
+        let mut variant_stats: Vec<ComputedRanchingVariantStats> =
+            Vec::with_capacity(1 + eligible_variants.len());
         let base_stats = if animal.base_variant.is_some() {
             compute_ranching_variant_stats(
                 catalog,
@@ -5773,7 +6026,7 @@ fn simulate_ranching_allocation(
         } else {
             enc_stats.clone()
         };
-        variant_stats.insert(animal.base_variant.clone(), base_stats);
+        variant_stats.push(base_stats);
         for (vid, _) in &eligible_variants {
             let vs = compute_ranching_variant_stats(
                 catalog,
@@ -5786,7 +6039,7 @@ fn simulate_ranching_allocation(
                 &plan.displaced_farming_plots,
                 &plan.displaced_ranching_lands,
             );
-            variant_stats.insert(Some(vid.clone()), vs);
+            variant_stats.push(vs);
         }
         (enc_stats, variant_stats)
     };
@@ -6059,7 +6312,7 @@ fn simulate_ranching_allocation(
                     .variant_id
                     .clone()
                     .or_else(|| animal.base_variant.clone());
-                let stats = &variant_stats[&animal.base_variant];
+                let stats = &variant_stats[0];
                 let child = variant == animal.base_variant
                     && !eligible_variants.is_empty()
                     && stats.base_variant_hours > 0.;
@@ -6130,7 +6383,7 @@ fn simulate_ranching_allocation(
         if can_buy_at_start {
             for _ in existing..*animal_limit as usize {
                 attempted_initial_buy = true;
-                let base_stats_cur = variant_stats[&animal.base_variant].clone();
+                let base_stats_cur = variant_stats[0].clone();
                 if let Some((a, depleted)) = spawn_animal(
                     start_hours,
                     false,
@@ -6272,10 +6525,30 @@ fn simulate_ranching_allocation(
             .sum::<u64>()
     };
 
+    let catch_up_breed = |enc: &mut EnclosureSimState, limit: f64, inclusive: bool| {
+        if !enc.next_breed_time.is_finite() || !limit.is_finite() {
+            return;
+        }
+        while if inclusive {
+            enc.next_breed_time <= limit + TIME_EPS
+        } else {
+            enc.next_breed_time < limit - TIME_EPS
+        } {
+            enc.next_breed_time = advance_passive_timer(
+                enc.next_breed_time,
+                RANCHING_BREED_INTERVAL_HOURS,
+                &plan.schedule,
+                offline_cap,
+            );
+        }
+    };
+
     // Continuous-mode pending manual check-in timestamps per enclosure (rebuy, repair, petting)
     debug_assert_eq!(pending_manual_rebuy.len(), enclosures.len());
     let mut updates = Vec::new();
+    let mut happiness_cache: Vec<Vec<f64>> = Vec::new();
     let mut hit_horizon = false;
+    let mut broke_at_product = false;
 
     while events < MAX_PASSIVE_EVENTS {
         if events.is_multiple_of(256) && stop.cancelled() {break;}
@@ -6290,9 +6563,12 @@ fn simulate_ranching_allocation(
                 .min(enc.next_food_time)
                 .min(enc.next_maint_time)
                 .min(enc.next_treat_time)
-                .min(enc.next_breed_time)
                 .min(enc.next_checkin_time)
                 .min(pending_manual_rebuy[e_idx]);
+            let alive = enc.animals.len() as u32;
+            if alive >= 2 && alive < enc.animal_limit {
+                next_t = next_t.min(enc.next_breed_time);
+            }
             for a in &enc.animals {
                 next_t = next_t
                     .min(a.grow_up_time)
@@ -6346,6 +6622,9 @@ fn simulate_ranching_allocation(
             break;
         }
         if next_t > run_until + TIME_EPS {
+            for enc in &mut enclosures {
+                catch_up_breed(enc, run_until, true);
+            }
             *pending = Some(RanchProgress {
                 enclosures,
                 produced_primary,
@@ -6390,13 +6669,14 @@ fn simulate_ranching_allocation(
             .map(|(i, _)| i)
             .collect();
         if !due_product_enclosures.is_empty() {
+            happiness_cache.clear();
             let mut tick_totals: BTreeMap<String, f64> = BTreeMap::new();
             for &e_idx in &due_product_enclosures {
                 let enc = &enclosures[e_idx];
                 let alive_count = enc.animals.len() as u32;
-                let base_stats = &enc.variant_stats[&animal.base_variant];
+                let mut h_row = Vec::with_capacity(enc.animals.len());
                 for a in &enc.animals {
-                    let vstats = enc.variant_stats.get(&a.variant_id).unwrap_or(base_stats);
+                    let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
                     let happiness = compute_ranching_happiness(
                         animal,
                         a.hunger,
@@ -6408,6 +6688,7 @@ fn simulate_ranching_allocation(
                         alive_count,
                         vstats.flat_happiness,
                     );
+                    h_row.push(happiness);
                     if a.hunger > 0.0 && a.safety.unwrap_or(enc.maintenance) > 0.0 {
                         for (item_id, base_mod) in &vstats.products_base {
                             let mut amt = *base_mod * happiness;
@@ -6418,8 +6699,10 @@ fn simulate_ranching_allocation(
                         }
                     }
                 }
+                happiness_cache.push(h_row);
             }
 
+            let mut stats_dirty = false;
             for (item_id, total_f64) in tick_totals {
                 let qty = total_f64.floor().max(0.0) as u64;
                 if qty == 0 {
@@ -6445,30 +6728,34 @@ fn simulate_ranching_allocation(
                     rng,
                 ) {
                     rebuild_ranching_stats(&mut enclosures, consumables);
+                    stats_dirty = true;
                 }
             }
 
             // Per-animal `GrantRewards()` XP + `GainExperience` trigger
-            for &e_idx in &due_product_enclosures {
+            for (pos, &e_idx) in due_product_enclosures.iter().enumerate() {
                 let animal_len = enclosures[e_idx].animals.len();
                 let alive_count = animal_len as u32;
                 for a_idx in 0..animal_len {
                     let xp = {
                         let enc = &enclosures[e_idx];
-                        let base_stats = &enc.variant_stats[&animal.base_variant];
                         let a = &enc.animals[a_idx];
-                        let vstats = enc.variant_stats.get(&a.variant_id).unwrap_or(base_stats);
-                        let happiness = compute_ranching_happiness(
-                            animal,
-                            a.hunger,
-                            a.satisfaction,
-                            a.safety.unwrap_or(enc.maintenance),
-                            a.wants_pets,
-                            a.is_sick,
-                            &a.active_treats,
-                            alive_count,
-                            vstats.flat_happiness,
-                        );
+                        let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
+                        let happiness = if !stats_dirty {
+                            happiness_cache[pos][a_idx]
+                        } else {
+                            compute_ranching_happiness(
+                                animal,
+                                a.hunger,
+                                a.satisfaction,
+                                a.safety.unwrap_or(enc.maintenance),
+                                a.wants_pets,
+                                a.is_sick,
+                                &a.active_treats,
+                                alive_count,
+                                vstats.flat_happiness,
+                            )
+                        };
                         vstats.xp_to_add * happiness
                     };
                     if xp > 0.0 && xp.is_finite() {
@@ -6486,6 +6773,7 @@ fn simulate_ranching_allocation(
                             rng,
                         ) {
                             rebuild_ranching_stats(&mut enclosures, consumables);
+                            stats_dirty = true;
                         }
                     }
                 }
@@ -6508,6 +6796,7 @@ fn simulate_ranching_allocation(
                     )
                 ) && stop.reached(catalog, outcome, product_ticks, animal_minutes_alive))
             {
+                broke_at_product = true;
                 break;
             }
         }
@@ -6549,9 +6838,8 @@ fn simulate_ranching_allocation(
                     }
 
                     let enc = &mut enclosures[e_idx];
-                    let base_stats = &enc.variant_stats[&animal.base_variant];
                     let a = &mut enc.animals[a_idx];
-                    let vstats = enc.variant_stats.get(&a.variant_id).unwrap_or(base_stats);
+                    let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
                     if roll_chance(rng, vstats.food_preservation_chance) {
                         // Preserved: hunger unchanged per DLL
                     } else if try_consume_from_stock(
@@ -6636,6 +6924,8 @@ fn simulate_ranching_allocation(
         for e_idx in 0..enclosures.len() {
             // 5a. TickLifespan
             let before = enclosures[e_idx].animals.len();
+            let was_breed_active =
+                (before as u32) >= 2 && (before as u32) < enclosures[e_idx].animal_limit;
             enclosures[e_idx]
                 .animals
                 .retain(|a| a.death_time > next_t + TIME_EPS);
@@ -6647,8 +6937,7 @@ fn simulate_ranching_allocation(
                 if enclosures[e_idx].auto_buy {
                     for _ in 0..died {
                         let enc_stats = enclosures[e_idx].enclosure_stats.clone();
-                        let base_stats =
-                            enclosures[e_idx].variant_stats[&animal.base_variant].clone();
+                        let base_stats = enclosures[e_idx].variant_stats[0].clone();
                         if let Some((new_a, depleted)) = spawn_animal(
                             next_t,
                             false,
@@ -6685,6 +6974,12 @@ fn simulate_ranching_allocation(
             {
                 let rebuy_t = next_checkin_at_or_after(next_t, &plan.schedule, lag);
                 pending_manual_rebuy[e_idx] = pending_manual_rebuy[e_idx].min(rebuy_t);
+            }
+            if !was_breed_active {
+                let alive_now = enclosures[e_idx].animals.len() as u32;
+                if alive_now >= 2 && alive_now < enclosures[e_idx].animal_limit {
+                    catch_up_breed(&mut enclosures[e_idx], next_t, false);
+                }
             }
             if at_horizon
                 && enclosures[e_idx].animals.is_empty()
@@ -6763,17 +7058,17 @@ fn simulate_ranching_allocation(
             }
 
             // 5d. BreedTimer (`BreedInterval` every 1h when `2 <= alive < animal_limit`)
-            if enclosures[e_idx].next_breed_time <= next_t + TIME_EPS {
-                let alive = enclosures[e_idx].animals.len() as u32;
-                let limit = enclosures[e_idx].animal_limit;
-                if alive >= 2 && alive < limit && !at_horizon {
+            let alive = enclosures[e_idx].animals.len() as u32;
+            let limit = enclosures[e_idx].animal_limit;
+            if alive >= 2 && alive < limit && enclosures[e_idx].next_breed_time <= next_t + TIME_EPS
+            {
+                if !at_horizon {
                     let chance = {
                         let enc = &enclosures[e_idx];
-                        let base_stats = &enc.variant_stats[&animal.base_variant];
                         let mut eligible_cnt = 0usize;
                         let mut sum_h = 0.0;
                         for a in &enc.animals {
-                            let vstats = enc.variant_stats.get(&a.variant_id).unwrap_or(base_stats);
+                            let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
                             let h = compute_ranching_happiness(
                                 animal,
                                 a.hunger,
@@ -6795,7 +7090,7 @@ fn simulate_ranching_allocation(
                     };
                     if roll_chance(rng, chance) {
                         let enc_stats = enclosures[e_idx].enclosure_stats.clone();
-                        let bs = enclosures[e_idx].variant_stats[&animal.base_variant].clone();
+                        let bs = enclosures[e_idx].variant_stats[0].clone();
                         if let Some((baby, depleted)) = spawn_animal(
                             next_t,
                             true,
@@ -6846,8 +7141,7 @@ fn simulate_ranching_allocation(
                 if missing > 0 {
                     for _ in 0..missing {
                         let enc_stats = enclosures[e_idx].enclosure_stats.clone();
-                        let base_stats =
-                            enclosures[e_idx].variant_stats[&animal.base_variant].clone();
+                        let base_stats = enclosures[e_idx].variant_stats[0].clone();
                         if let Some((new_a, depleted)) = spawn_animal(
                             next_t,
                             false,
@@ -6927,6 +7221,10 @@ fn simulate_ranching_allocation(
                     enclosures[e_idx].next_checkin_time =
                         next_strict_scheduled_checkin(next_t, &plan.schedule)
                             .unwrap_or(f64::INFINITY);
+                }
+                let alive_after = enclosures[e_idx].animals.len() as u32;
+                if alive_after >= 2 && alive_after < enclosures[e_idx].animal_limit {
+                    catch_up_breed(&mut enclosures[e_idx], next_t, true);
                 }
             }
         }
@@ -7021,6 +7319,13 @@ fn simulate_ranching_allocation(
     };
     let duration = elapsed(end);
     for (mut enc, manual) in enclosures.into_iter().zip(pending_manual_rebuy) {
+        if hit_horizon {
+            catch_up_breed(&mut enc, horizon_end, true);
+        } else if broke_at_product {
+            catch_up_breed(&mut enc, last_time, false);
+        } else {
+            catch_up_breed(&mut enc, last_time, true);
+        }
         let first_minute = enc.first_minute + (minutes_at(&enc, duration) as f64 / 60. - duration);
         for a in &mut enc.animals {
             a.grow_up_time = remaining(a.grow_up_time);

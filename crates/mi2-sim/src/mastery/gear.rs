@@ -193,8 +193,10 @@ pub(super) fn alternatives(
     // Refill candidates must not crowd a cheaper owned stack out of
     // the search. Score both sets in a stance that can earn this skill.
     let eligible = |stance: &AttackStance| qualifies(skill, stance);
-    let mut presets = combat_presets(c, profile, false, eligible);
-    for preset in combat_presets(c, profile, true, eligible) {
+    let owned_inv = crate::optimizer::CombatPresetInventory::build(c, profile, false);
+    let refill_inv = crate::optimizer::CombatPresetInventory::build(c, profile, true);
+    let mut presets = owned_inv.presets_for(c, eligible);
+    for preset in refill_inv.presets_for(c, eligible) {
         if !presets.iter().any(|p| p.loadout == preset.loadout) {
             presets.push(preset);
         }
@@ -206,15 +208,15 @@ pub(super) fn alternatives(
                 "MelvorBase:Crush" | "MelvorBase:Powerful"
             )
         };
-        for price_refills in [false, true] {
-            for preset in combat_presets(c, profile, price_refills, task_required) {
+        for inv in [&owned_inv, &refill_inv] {
+            for preset in inv.presets_for(c, task_required) {
                 if !presets.iter().any(|p| p.loadout == preset.loadout) {
                     presets.push(preset);
                 }
             }
         }
     } else if skill == "MelvorBase:Attack" {
-        for preset in combat_presets(c, profile, false, |s| s.id == "MelvorBase:Stab") {
+        for preset in owned_inv.presets_for(c, |s| s.id == "MelvorBase:Stab") {
             if !presets.iter().any(|p| p.loadout == preset.loadout) {
                 presets.push(preset);
             }

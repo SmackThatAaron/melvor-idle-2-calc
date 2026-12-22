@@ -40,7 +40,7 @@ use tick::{
     ActiveConsumableMask, CombatSessionState, FightStaticSnapshot,
     apply_initial_imbuement_requirement, build_fight_snapshot, check_stop_condition,
     finalize_combat_outcome, find_enemy_area, invalid_outcome,
-    merge_sample_into_outcome_with_budget, run_enemy_encounter,
+    merge_sample_into_outcome_borrowed, merge_sample_into_outcome_with_budget, run_enemy_encounter,
 };
 
 use crate::skills::{LevelMilestone, ProgressionMode};
@@ -390,6 +390,10 @@ pub struct CombatTrialOutcome {
     pub reused_food_consumed: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub food_consumed_by_item: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub food_required_by_item: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub slayer_fought_enemies: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ammo_consumed_by_item: BTreeMap<String, u64>,
     /// Exact external `Deplete`-mode debits accrued during Slayer (and projected combat)
@@ -684,6 +688,9 @@ fn simulate_from_start(
     let mut last_snap_mask: Option<ActiveConsumableMask> = None;
     let mut consumed_by_item: BTreeMap<String, u64> = BTreeMap::new();
 
+    let mut scratch_loot_items: BTreeMap<String, u64> = BTreeMap::new();
+    let mut scratch_loot_currency: BTreeMap<String, u64> = BTreeMap::new();
+
     match target {
         CombatTarget::Enemy(enemy_id) | CombatTarget::EnemyInArea { enemy_id, .. } => {
             let Some(enemy) = catalog.enemies.get(enemy_id) else {
@@ -725,7 +732,7 @@ fn simulate_from_start(
                     && session.active_rare_bonus_event.is_none()
                     && session.player_effects.player.is_empty()
                     && session.mask.food_active;
-                let mut sample = if cache_eligible
+                let (survived, stalled) = if cache_eligible
                     && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
                         catalog,
@@ -741,24 +748,77 @@ fn simulate_from_start(
                     && let Some(drawn) = entry.draw_sample(rng)
                     && !cache::sample_crosses_level_boundary(&session, drawn, cfg)
                 {
-                    let mut cloned = drawn.clone();
-                    cloned.roll_loot(catalog, &enemy.drops, rng);
+                    let (loot_items, loot_currency) = if drawn.roll_loot_into(
+                        catalog,
+                        &enemy.drops,
+                        &mut scratch_loot_items,
+                        &mut scratch_loot_currency,
+                        rng,
+                    ) {
+                        (&scratch_loot_items, &scratch_loot_currency)
+                    } else {
+                        (&drawn.items_looted, &drawn.currency_looted)
+                    };
                     apply_initial_imbuement_requirement(
                         &mut session,
                         entry.snapshot.as_ref(),
                         &mut out.required_items,
                         &consumed_by_item,
                     );
-                    apply_bootstrapped_sample_to_session(catalog, &mut session, &cloned, &entry, cfg);
+                    apply_bootstrapped_sample_to_session(catalog, &mut session, drawn, &entry, cfg);
                     if last_snap.is_none() {
                         last_snap = entry.snapshot.clone();
                         last_snap_mask = Some(session.mask.clone());
                     }
                     out.used_cache = true;
                     out.cache_bootstrapped_encounters += 1;
-                    cloned
+                    let (emptied, eff_req, eff_cons, avail, used) = food::settle_costs_borrowed(
+                        &session,
+                        drawn,
+                        &mut out.items_looted,
+                        &mut out.food_from_loot,
+                    );
+                    food::deposit_loot_items(catalog, &mut session, loot_items);
+                    out.food_exhausted |= emptied;
+                    let food_deduct = if avail > 0 {
+                        session
+                            .base_loadout
+                            .food
+                            .as_ref()
+                            .map(|f| (f.item_id.as_str(), avail, used))
+                    } else {
+                        None
+                    };
+                    if eff_cons > 0
+                        && let Some(food) = &session.base_loadout.food
+                    {
+                        *out.food_consumed_by_item
+                            .entry(food.item_id.clone())
+                            .or_default() += eff_cons;
+                    }
+                    if drawn.ammo_consumed > 0
+                        && let Some(ammo_id) = last_snap
+                            .as_ref()
+                            .and_then(|s| s.player_ammo_item_id.as_deref())
+                            .map(str::to_owned)
+                            .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
+                    {
+                        *out.ammo_consumed_by_item.entry(ammo_id).or_default() +=
+                            drawn.ammo_consumed;
+                    }
+                    merge_sample_into_outcome_borrowed(
+                        &mut out,
+                        drawn,
+                        loot_items,
+                        loot_currency,
+                        eff_req,
+                        eff_cons,
+                        food_deduct,
+                        &mut consumed_by_item,
+                    );
+                    (drawn.survived, drawn.stalled_cannot_attack)
                 } else {
-                    let (s, snap) = run_enemy_encounter(
+                    let (mut sample, snap) = run_enemy_encounter(
                         catalog,
                         &mut session,
                         enemy,
@@ -775,35 +835,39 @@ fn simulate_from_start(
                     }
                     last_snap = Some(snap);
                     out.direct_simulated_encounters += 1;
-                    s
+                    out.food_exhausted |= food::settle(
+                        catalog,
+                        &mut session,
+                        &mut sample,
+                        &mut out.items_looted,
+                        &mut out.food_from_loot,
+                    );
+                    if sample.food_consumed > 0
+                        && let Some(food) = &session.base_loadout.food
+                    {
+                        *out.food_consumed_by_item
+                            .entry(food.item_id.clone())
+                            .or_default() += sample.food_consumed;
+                    }
+                    if sample.ammo_consumed > 0
+                        && let Some(ammo_id) = last_snap
+                            .as_ref()
+                            .and_then(|s| s.player_ammo_item_id.as_deref())
+                            .map(str::to_owned)
+                            .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
+                    {
+                        *out.ammo_consumed_by_item.entry(ammo_id).or_default() +=
+                            sample.ammo_consumed;
+                    }
+                    merge_sample_into_outcome_with_budget(&mut out, &sample, &mut consumed_by_item);
+                    (sample.survived, sample.stalled_cannot_attack)
                 };
 
-                out.food_exhausted |= food::settle(
-                    catalog, &mut session, &mut sample, &mut out.items_looted, &mut out.food_from_loot,
-                );
-                if sample.food_consumed > 0
-                    && let Some(food) = &session.base_loadout.food
-                {
-                    *out.food_consumed_by_item
-                        .entry(food.item_id.clone())
-                        .or_default() += sample.food_consumed;
-                }
-                if sample.ammo_consumed > 0
-                    && let Some(ammo_id) = last_snap
-                        .as_ref()
-                        .and_then(|s| s.player_ammo_item_id.as_deref())
-                        .map(str::to_owned)
-                        .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
-                {
-                    *out.ammo_consumed_by_item.entry(ammo_id).or_default() += sample.ammo_consumed;
-                }
-                merge_sample_into_outcome_with_budget(&mut out, &sample, &mut consumed_by_item);
-
-                if !sample.survived && cfg.stop_on_death {
+                if !survived && cfg.stop_on_death {
                     out.stop_reason = CombatStopReason::PlayerDied;
                     break;
                 }
-                if sample.stalled_cannot_attack {
+                if stalled {
                     out.stop_reason = CombatStopReason::CannotAttackDepleted;
                     break;
                 }
@@ -879,7 +943,7 @@ fn simulate_from_start(
                     && session.active_rare_bonus_event.is_none()
                     && session.player_effects.player.is_empty()
                     && session.mask.food_active;
-                let mut sample = if full_clear_needed
+                let (survived, stalled) = if full_clear_needed
                     && cache_eligible
                     && let Some(c) = cache
                     && let Some(entry) = c.get_or_populate(
@@ -896,24 +960,77 @@ fn simulate_from_start(
                     && let Some(drawn) = entry.draw_sample(rng)
                     && !cache::sample_crosses_level_boundary(&session, drawn, cfg)
                 {
-                    let mut cloned = drawn.clone();
-                    cloned.roll_loot(catalog, &dungeon.rewards, rng);
+                    let (loot_items, loot_currency) = if drawn.roll_loot_into(
+                        catalog,
+                        &dungeon.rewards,
+                        &mut scratch_loot_items,
+                        &mut scratch_loot_currency,
+                        rng,
+                    ) {
+                        (&scratch_loot_items, &scratch_loot_currency)
+                    } else {
+                        (&drawn.items_looted, &drawn.currency_looted)
+                    };
                     apply_initial_imbuement_requirement(
                         &mut session,
                         entry.snapshot.as_ref(),
                         &mut out.required_items,
                         &consumed_by_item,
                     );
-                    apply_bootstrapped_sample_to_session(catalog, &mut session, &cloned, &entry, cfg);
+                    apply_bootstrapped_sample_to_session(catalog, &mut session, drawn, &entry, cfg);
                     if last_snap.is_none() {
                         last_snap = entry.snapshot.clone();
                         last_snap_mask = Some(session.mask.clone());
                     }
                     out.used_cache = true;
                     out.cache_bootstrapped_encounters += 1;
-                    cloned
+                    let (emptied, eff_req, eff_cons, avail, used) = food::settle_costs_borrowed(
+                        &session,
+                        drawn,
+                        &mut out.items_looted,
+                        &mut out.food_from_loot,
+                    );
+                    food::deposit_loot_items(catalog, &mut session, loot_items);
+                    out.food_exhausted |= emptied;
+                    let food_deduct = if avail > 0 {
+                        session
+                            .base_loadout
+                            .food
+                            .as_ref()
+                            .map(|f| (f.item_id.as_str(), avail, used))
+                    } else {
+                        None
+                    };
+                    if eff_cons > 0
+                        && let Some(food) = &session.base_loadout.food
+                    {
+                        *out.food_consumed_by_item
+                            .entry(food.item_id.clone())
+                            .or_default() += eff_cons;
+                    }
+                    if drawn.ammo_consumed > 0
+                        && let Some(ammo_id) = last_snap
+                            .as_ref()
+                            .and_then(|s| s.player_ammo_item_id.as_deref())
+                            .map(str::to_owned)
+                            .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
+                    {
+                        *out.ammo_consumed_by_item.entry(ammo_id).or_default() +=
+                            drawn.ammo_consumed;
+                    }
+                    merge_sample_into_outcome_borrowed(
+                        &mut out,
+                        drawn,
+                        loot_items,
+                        loot_currency,
+                        eff_req,
+                        eff_cons,
+                        food_deduct,
+                        &mut consumed_by_item,
+                    );
+                    (drawn.survived, drawn.stalled_cannot_attack)
                 } else {
-                    let (s, snap) = run_dungeon_clear(
+                    let (mut sample, snap) = run_dungeon_clear(
                         catalog,
                         &mut session,
                         dungeon,
@@ -930,35 +1047,39 @@ fn simulate_from_start(
                         last_snap = Some(s_snap);
                     }
                     out.direct_simulated_encounters += 1;
-                    s
+                    out.food_exhausted |= food::settle(
+                        catalog,
+                        &mut session,
+                        &mut sample,
+                        &mut out.items_looted,
+                        &mut out.food_from_loot,
+                    );
+                    if sample.food_consumed > 0
+                        && let Some(food) = &session.base_loadout.food
+                    {
+                        *out.food_consumed_by_item
+                            .entry(food.item_id.clone())
+                            .or_default() += sample.food_consumed;
+                    }
+                    if sample.ammo_consumed > 0
+                        && let Some(ammo_id) = last_snap
+                            .as_ref()
+                            .and_then(|s| s.player_ammo_item_id.as_deref())
+                            .map(str::to_owned)
+                            .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
+                    {
+                        *out.ammo_consumed_by_item.entry(ammo_id).or_default() +=
+                            sample.ammo_consumed;
+                    }
+                    merge_sample_into_outcome_with_budget(&mut out, &sample, &mut consumed_by_item);
+                    (sample.survived, sample.stalled_cannot_attack)
                 };
 
-                out.food_exhausted |= food::settle(
-                    catalog, &mut session, &mut sample, &mut out.items_looted, &mut out.food_from_loot,
-                );
-                if sample.food_consumed > 0
-                    && let Some(food) = &session.base_loadout.food
-                {
-                    *out.food_consumed_by_item
-                        .entry(food.item_id.clone())
-                        .or_default() += sample.food_consumed;
-                }
-                if sample.ammo_consumed > 0
-                    && let Some(ammo_id) = last_snap
-                        .as_ref()
-                        .and_then(|s| s.player_ammo_item_id.as_deref())
-                        .map(str::to_owned)
-                        .or_else(|| resolved_loadout_ammo_id(catalog, &session.base_loadout))
-                {
-                    *out.ammo_consumed_by_item.entry(ammo_id).or_default() += sample.ammo_consumed;
-                }
-                merge_sample_into_outcome_with_budget(&mut out, &sample, &mut consumed_by_item);
-
-                if !sample.survived && cfg.stop_on_death {
+                if !survived && cfg.stop_on_death {
                     out.stop_reason = CombatStopReason::PlayerDied;
                     break;
                 }
-                if sample.stalled_cannot_attack {
+                if stalled {
                     out.stop_reason = CombatStopReason::CannotAttackDepleted;
                     break;
                 }
@@ -1082,21 +1203,18 @@ fn simulate_slayer_via_combat_target(
 ) -> CombatTrialOutcome {
     // Always honor caller's explicit `loadout` as the default fallback combat loadout,
     // even when `profile.skill_loadouts` already contains `"MelvorBase:Combat"`.
-    let mut prof_with_loadout = profile.clone();
-    prof_with_loadout
-        .skill_loadouts
-        .insert("MelvorBase:Combat".to_string(), loadout.clone());
-
     let slayer_stop = slayer_stop_condition(&stop);
 
-    let sl = run_slayer_master_trial(
+    let sl = slayer::run_slayer_with_debits(
         catalog,
-        &prof_with_loadout,
+        profile,
         master_id,
         slayer_stop,
         cache,
         cfg,
         rng,
+        None,
+        Some(loadout),
     );
 
     project_slayer_outcome(sl)
@@ -1150,6 +1268,13 @@ pub(crate) fn project_slayer_outcome(sl: SlayerTaskOutcome) -> CombatTrialOutcom
         food_from_loot: sl.food_from_loot,
         reused_food_consumed: sl.reused_food_consumed,
         food_consumed_by_item: sl.food_consumed_by_item,
+        food_required_by_item: sl.food_required_by_item,
+        slayer_fought_enemies: sl
+            .per_enemy
+            .iter()
+            .filter(|(_, b)| b.kills > 0 || b.elapsed_hours > 0.0 || b.deaths > 0)
+            .map(|(eid, _)| eid.clone())
+            .collect(),
         food_required: sl.food_required,
         food_per_hr: sl.food_per_hr,
         prayer_points_consumed: sl.prayer_points_consumed,

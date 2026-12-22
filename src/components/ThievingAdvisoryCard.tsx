@@ -72,6 +72,9 @@ export function ThievingAdvisoryBadge({
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const pct = Math.round(advisory.success_chance * 100);
+  const thresholdPct = Math.round(advisory.min_success_threshold * 100);
+  const totalStealthForThreshold =
+    Math.floor(advisory.stealth) + advisory.stealth_needed_for_threshold;
   const hasDetails =
     advisory.suggestions.length > 0 || advisory.needs_food || !advisory.meets_threshold;
 
@@ -93,7 +96,7 @@ export function ThievingAdvisoryBadge({
           className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${badgeTone} ${
             hasDetails ? "cursor-pointer hover:brightness-110" : "cursor-default"
           }`}
-          title={`Stealth ${Math.floor(advisory.stealth)} vs Perception ${Math.floor(advisory.perception)}`}
+          title={`Your Stealth ${Math.floor(advisory.stealth)} vs Target Perception ${Math.floor(advisory.perception)} (${pct}%${!advisory.meets_threshold ? `, need ${totalStealthForThreshold} total Stealth for ${thresholdPct}%` : ""})`}
         >
           {advisory.lethal_oneshot_warning ? (
             <ShieldAlert className="h-3 w-3 shrink-0" />
@@ -114,8 +117,12 @@ export function ThievingAdvisoryBadge({
         </button>
 
         <span className="text-[11px] text-slate-400">
-          Stealth {Math.floor(advisory.stealth)} / Perception {Math.floor(advisory.perception)} (
-          {pct}%)
+          Your Stealth {Math.floor(advisory.stealth)} vs Target Perception{" "}
+          {Math.floor(advisory.perception)} ({pct}%
+          {!advisory.meets_threshold && advisory.stealth_needed_for_threshold > 0
+            ? ` · Need ${totalStealthForThreshold} total for ${thresholdPct}%`
+            : ""}
+          )
         </span>
       </div>
 
@@ -125,8 +132,8 @@ export function ThievingAdvisoryBadge({
             <div className="flex flex-wrap items-center gap-2">
               {advisory.stealth_needed_for_threshold > 0 && (
                 <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-medium text-rose-200">
-                  +{advisory.stealth_needed_for_threshold} Stealth for{" "}
-                  {Math.round(advisory.min_success_threshold * 100)}% min
+                  +{advisory.stealth_needed_for_threshold} more Stealth ({totalStealthForThreshold}{" "}
+                  total) for {thresholdPct}% min
                 </span>
               )}
               {advisory.stealth_needed_for_100 > 0 && (

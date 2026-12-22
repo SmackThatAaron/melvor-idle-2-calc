@@ -2,7 +2,9 @@
 //! fixed-seed skill, passive and combat price checks are shared. Executing
 //! the route (and sampling loot) always runs separately on the caller's RNG.
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock, RwLock};
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::ChainRequest;
 use crate::combat::{CombatTarget, CombatTrialOutcome};
@@ -16,11 +18,166 @@ use mi2_data::requirements::RequirementKind;
 mod reuse;
 pub(crate) use reuse::PricePool;
 
+const PROFILES_LIMIT: usize = 64;
+const PASSIVE_PROFILES_LIMIT: usize = 32;
+const PASSIVE_ROWS_LIMIT: usize = 512;
+
+#[inline]
+fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+}
+
+pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
+    p.skills.len().hash(h);
+    let mut sk_acc: u64 = 0;
+    for (k, v) in &p.skills {
+        let mut kh = FxHasher::default();
+        k.hash(&mut kh);
+        v.level.hash(&mut kh);
+        canon_f64_bits(v.xp).hash(&mut kh);
+        sk_acc = sk_acc.wrapping_add(kh.finish());
+    }
+    sk_acc.hash(h);
+    p.owned_pool.owned_items.len().hash(h);
+    p.owned_pool.bank_quantities.len().hash(h);
+    p.owned_pool.consumable_quantities.len().hash(h);
+    p.owned_pool.currencies.len().hash(h);
+    let mut bal_acc: u64 = 0;
+    for (k, v) in &p.owned_pool.bank_quantities {
+        let mut kh = FxHasher::default();
+        k.hash(&mut kh);
+        v.hash(&mut kh);
+        bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(7));
+    }
+    for (k, v) in &p.owned_pool.consumable_quantities {
+        let mut kh = FxHasher::default();
+        k.hash(&mut kh);
+        v.hash(&mut kh);
+        bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(13));
+    }
+    for (k, v) in &p.owned_pool.currencies {
+        let mut kh = FxHasher::default();
+        k.hash(&mut kh);
+        v.hash(&mut kh);
+        bal_acc = bal_acc.wrapping_add(kh.finish().rotate_left(19));
+    }
+    bal_acc.hash(h);
+    p.skill_loadouts.len().hash(h);
+    p.shop_purchases.len().hash(h);
+    p.astrology_constellations.len().hash(h);
+    p.item_statistics.len().hash(h);
+    p.discovered_items.len().hash(h);
+    p.farming.plot_assignments.len().hash(h);
+    p.ranching.enclosures.len().hash(h);
+    p.mastery_guild_task_progress.len().hash(h);
+    std::mem::discriminant(&p.afk_schedule).hash(h);
+    std::mem::discriminant(&p.time_weather).hash(h);
+    if let mi2_data::profile::TimeWeatherConfig::Pinned {
+        day_segment,
+        weather_type,
+    } = &p.time_weather
+    {
+        day_segment.hash(h);
+        weather_type.hash(h);
+    }
+}
+
+pub(crate) fn hash_loadout_bucket(l: &SkillLoadout, h: &mut FxHasher) {
+    l.equipment.hash(h);
+    l.toolbelt.hash(h);
+    l.attack_stance.hash(h);
+    l.magic_spell.hash(h);
+    l.magic_imbuement.hash(h);
+    l.prayers.hash(h);
+    std::mem::discriminant(&l.rune_depletion_mode).hash(h);
+    std::mem::discriminant(&l.prayer_depletion_mode).hash(h);
+    l.trapless_enabled.hash(h);
+    for slot in [&l.food, &l.potion, &l.ammo, &l.trap, &l.bait] {
+        if let Some(s) = slot {
+            true.hash(h);
+            s.item_id.hash(h);
+            s.enabled.hash(h);
+            std::mem::discriminant(&s.depletion_mode).hash(h);
+        } else {
+            false.hash(h);
+        }
+    }
+    l.extra_consumables.len().hash(h);
+    for (k, s) in &l.extra_consumables {
+        k.hash(h);
+        s.item_id.hash(h);
+        s.enabled.hash(h);
+        std::mem::discriminant(&s.depletion_mode).hash(h);
+    }
+}
+
+struct BoundedProfileMap<V> {
+    next_seq: u64,
+    buckets: FxHashMap<u64, Vec<(u64, PlayerProfile, Arc<V>)>>,
+    fifo: VecDeque<(u64, u64)>,
+}
+
+impl<V> Default for BoundedProfileMap<V> {
+    fn default() -> Self {
+        Self {
+            next_seq: 0,
+            buckets: FxHashMap::default(),
+            fifo: VecDeque::new(),
+        }
+    }
+}
+
+impl<V: Default> BoundedProfileMap<V> {
+    fn get_or_insert<const LIMIT: usize>(lock: &RwLock<Self>, key: PlayerProfile) -> Arc<V> {
+        let mut h = FxHasher::default();
+        hash_profile_bucket(&key, &mut h);
+        let hash = h.finish();
+        if let Some(found) = lock.read().unwrap().buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|(_, p, _)| *p == key)
+                .map(|(_, _, v)| Arc::clone(v))
+        }) {
+            return found;
+        }
+        let mut map = lock.write().unwrap();
+        if let Some(found) = map.buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|(_, p, _)| *p == key)
+                .map(|(_, _, v)| Arc::clone(v))
+        }) {
+            return found;
+        }
+        while map.fifo.len() >= LIMIT {
+            if let Some((old_hash, old_seq)) = map.fifo.pop_front()
+                && let Some(bucket) = map.buckets.get_mut(&old_hash)
+            {
+                bucket.retain(|(seq, _, _)| *seq != old_seq);
+                if bucket.is_empty() {
+                    map.buckets.remove(&old_hash);
+                }
+            }
+        }
+        let seq = map.next_seq;
+        map.next_seq = map.next_seq.wrapping_add(1);
+        let entry = Arc::new(V::default());
+        map.fifo.push_back((hash, seq));
+        map.buckets
+            .entry(hash)
+            .or_default()
+            .push((seq, key, Arc::clone(&entry)));
+        entry
+    }
+}
+
 #[derive(Default)]
 struct SharedCaches {
-    gates: OnceLock<GateInputs>,
-    profiles: Mutex<VecDeque<(PlayerProfile, Arc<Prices>)>>,
-    passive_profiles: Mutex<VecDeque<(PlayerProfile, Arc<PassivePrices>)>>,
+    gates: Arc<OnceLock<GateInputs>>,
+    profiles: RwLock<BoundedProfileMap<Prices>>,
+    passive_profiles: RwLock<BoundedProfileMap<PassivePrices>>,
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +204,7 @@ struct GateInputs {
     species: BTreeSet<String>,
     item_counters: BTreeSet<String>,
     equipped: BTreeSet<String>,
+    spell_rune_items: BTreeSet<String>,
     unknown_gates: bool,
     journal: bool,
     rares: bool,
@@ -101,6 +259,14 @@ impl GateInputs {
                 gates.items.insert(drop.item_id.clone());
             }
         }
+        for cost in catalog
+            .magic_spells
+            .values()
+            .flat_map(|s| &s.rune_costs)
+            .chain(catalog.imbuements.values().flat_map(|s| &s.rune_costs))
+        {
+            gates.spell_rune_items.insert(cost.item_id.clone());
+        }
         gates
     }
 
@@ -145,7 +311,7 @@ impl GateInputs {
 /// branch does not invalidate all of the unrelated probes for that job.
 /// Gate-visible equipment, already equipped charges and default spell
 /// costs are still part of the common key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ActivityInputs {
     stock: [u64; 5],
     extra: Vec<u64>,
@@ -182,15 +348,32 @@ struct Prices {
     skills: Rows<SkillActionTarget, SkillPrice, 1024>,
 }
 
-struct Rows<T, V, const LIMIT: usize>(Mutex<VecDeque<Entry<T, V>>>);
+struct RowMap<T, V> {
+    next_seq: u64,
+    buckets: FxHashMap<u64, Vec<Entry<T, V>>>,
+    fifo: VecDeque<(u64, u64)>,
+}
+
+impl<T, V> Default for RowMap<T, V> {
+    fn default() -> Self {
+        Self {
+            next_seq: 0,
+            buckets: FxHashMap::default(),
+            fifo: VecDeque::new(),
+        }
+    }
+}
+
+struct Rows<T, V, const LIMIT: usize>(RwLock<RowMap<T, V>>);
 
 impl<T, V, const LIMIT: usize> Default for Rows<T, V, LIMIT> {
     fn default() -> Self {
-        Self(Mutex::default())
+        Self(RwLock::default())
     }
 }
 
 struct Entry<T, V> {
+    seq: u64,
     target: T,
     loadout: SkillLoadout,
     preview_locked: bool,
@@ -198,7 +381,119 @@ struct Entry<T, V> {
     result: Arc<OnceLock<Arc<V>>>,
 }
 
-impl<T: PartialEq + Clone, V, const LIMIT: usize> Rows<T, V, LIMIT> {
+pub(crate) fn hash_skill_action_target(t: &SkillActionTarget, h: &mut FxHasher) {
+    std::mem::discriminant(t).hash(h);
+    match t {
+        SkillActionTarget::Woodcutting { recipe_id }
+        | SkillActionTarget::Mining { recipe_id }
+        | SkillActionTarget::Cooking { recipe_id }
+        | SkillActionTarget::Herblore { recipe_id }
+        | SkillActionTarget::Firemaking { recipe_id }
+        | SkillActionTarget::Thieving { recipe_id } => recipe_id.hash(h),
+        SkillActionTarget::Fishing {
+            recipe_id,
+            priority_product_id,
+        } => {
+            recipe_id.hash(h);
+            priority_product_id.hash(h);
+        }
+        SkillActionTarget::Artisan {
+            skill_id,
+            recipe_id,
+            alternative_reward_mode_id,
+        } => {
+            skill_id.hash(h);
+            recipe_id.hash(h);
+            alternative_reward_mode_id.hash(h);
+        }
+        SkillActionTarget::Hunting { animal_id } => animal_id.hash(h),
+        SkillActionTarget::Agility { course_id, path_id } => {
+            course_id.hash(h);
+            path_id.hash(h);
+        }
+        SkillActionTarget::Astrology { constellation_id } => constellation_id.hash(h),
+    }
+}
+
+pub(crate) fn hash_passive_target(t: &crate::passive::PassiveTarget, h: &mut FxHasher) {
+    std::mem::discriminant(t).hash(h);
+    match t {
+        crate::passive::PassiveTarget::Farming { recipe_id }
+        | crate::passive::PassiveTarget::GrainMill { recipe_id } => recipe_id.hash(h),
+        crate::passive::PassiveTarget::Ranching {
+            animal_id,
+            target_item_id,
+        } => {
+            animal_id.hash(h);
+            target_item_id.hash(h);
+        }
+    }
+}
+
+pub(crate) fn hash_chain_target(t: &crate::chain::ChainTarget, h: &mut FxHasher) {
+    std::mem::discriminant(t).hash(h);
+    match t {
+        crate::chain::ChainTarget::Item { item_id } => item_id.hash(h),
+        crate::chain::ChainTarget::SkillAction(st) => hash_skill_action_target(st, h),
+        crate::chain::ChainTarget::Passive(pt) => hash_passive_target(pt, h),
+        crate::chain::ChainTarget::Combat(ct) => ct.hash(h),
+        crate::chain::ChainTarget::Currency { currency_id } => currency_id.hash(h),
+    }
+}
+
+pub(crate) fn hash_calc_mode(m: &crate::chain::CalcMode, h: &mut FxHasher) {
+    std::mem::discriminant(m).hash(h);
+    match m {
+        crate::chain::CalcMode::TargetQuantity(q) => q.hash(h),
+        crate::chain::CalcMode::TargetLevel {
+            skill_id,
+            target_level,
+        } => {
+            skill_id.hash(h);
+            target_level.hash(h);
+        }
+        crate::chain::CalcMode::TargetXp { skill_id, xp_gain } => {
+            skill_id.hash(h);
+            canon_f64_bits(*xp_gain).hash(h);
+        }
+        crate::chain::CalcMode::TargetDuration(d) => canon_f64_bits(*d).hash(h),
+        crate::chain::CalcMode::SteadyState
+        | crate::chain::CalcMode::MaxFromStock
+        | crate::chain::CalcMode::AfkSchedule => {}
+    }
+}
+
+pub(crate) trait FastHashKey {
+    fn fast_hash(&self, h: &mut FxHasher);
+}
+
+impl FastHashKey for CombatTarget {
+    fn fast_hash(&self, h: &mut FxHasher) {
+        self.hash(h);
+    }
+}
+
+impl FastHashKey for SkillActionTarget {
+    fn fast_hash(&self, h: &mut FxHasher) {
+        hash_skill_action_target(self, h);
+    }
+}
+
+fn hash_row_key<T: FastHashKey>(
+    target: &T,
+    loadout: &SkillLoadout,
+    preview_locked: bool,
+    inputs: &ActivityInputs,
+) -> u64 {
+    let mut h = FxHasher::default();
+    target.fast_hash(&mut h);
+    preview_locked.hash(&mut h);
+    inputs.hash(&mut h);
+    hash_loadout_bucket(loadout, &mut h);
+    h.finish()
+}
+
+impl<T: PartialEq + Clone + FastHashKey, V, const LIMIT: usize> Rows<T, V, LIMIT> {
     fn get(
         &self,
         target: &T,
@@ -207,28 +502,57 @@ impl<T: PartialEq + Clone, V, const LIMIT: usize> Rows<T, V, LIMIT> {
         inputs: ActivityInputs,
         run: impl FnOnce() -> V,
     ) -> Arc<V> {
-        let cell = {
-            let mut rows = self.0.lock().unwrap();
-            if let Some(entry) = rows.iter().rev().find(|entry| {
-                &entry.target == target
-                    && entry.preview_locked == preview_locked
-                    && entry.inputs == inputs
-                    && &entry.loadout == loadout
-            }) {
-                Arc::clone(&entry.result)
-            } else {
-                if rows.len() >= LIMIT {
-                    rows.pop_front();
+        let hash = hash_row_key(target, loadout, preview_locked, &inputs);
+        let hit = self.0.read().unwrap().buckets.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|entry| {
+                    &entry.target == target
+                        && entry.preview_locked == preview_locked
+                        && entry.inputs == inputs
+                        && &entry.loadout == loadout
+                })
+                .map(|entry| Arc::clone(&entry.result))
+        });
+        let cell = match hit {
+            Some(c) => c,
+            None => {
+                let mut rows = self.0.write().unwrap();
+                if let Some(entry) = rows.buckets.get(&hash).and_then(|bucket| {
+                    bucket.iter().rev().find(|entry| {
+                        &entry.target == target
+                            && entry.preview_locked == preview_locked
+                            && entry.inputs == inputs
+                            && &entry.loadout == loadout
+                    })
+                }) {
+                    Arc::clone(&entry.result)
+                } else {
+                    while rows.fifo.len() >= LIMIT {
+                        if let Some((old_hash, old_seq)) = rows.fifo.pop_front()
+                            && let Some(bucket) = rows.buckets.get_mut(&old_hash)
+                        {
+                            bucket.retain(|e| e.seq != old_seq);
+                            if bucket.is_empty() {
+                                rows.buckets.remove(&old_hash);
+                            }
+                        }
+                    }
+                    let seq = rows.next_seq;
+                    rows.next_seq = rows.next_seq.wrapping_add(1);
+                    let result = Arc::new(OnceLock::new());
+                    rows.fifo.push_back((hash, seq));
+                    rows.buckets.entry(hash).or_default().push(Entry {
+                        seq,
+                        target: target.clone(),
+                        loadout: loadout.clone(),
+                        preview_locked,
+                        inputs,
+                        result: Arc::clone(&result),
+                    });
+                    result
                 }
-                let result = Arc::new(OnceLock::new());
-                rows.push_back(Entry {
-                    target: target.clone(),
-                    loadout: loadout.clone(),
-                    preview_locked,
-                    inputs,
-                    result: Arc::clone(&result),
-                });
-                result
             }
         };
         // Workers racing on a cold entry share one run without locking the map.
@@ -329,6 +653,34 @@ impl ProbeBook {
         }
     }
 
+    pub(crate) fn with_fresh_caches(&self, token: &crate::runner::SimJobToken) -> Self {
+        Self {
+            cancel_token: Some(token.clone()),
+            shared: Arc::new(SharedCaches {
+                gates: Arc::clone(&self.shared.gates),
+                profiles: RwLock::default(),
+                passive_profiles: RwLock::default(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn with_job_state(
+        &self,
+        token: &crate::runner::SimJobToken,
+        avoided_sources: BTreeSet<String>,
+        guild: crate::mastery::projections::Projections,
+    ) -> Self {
+        Self {
+            guild,
+            avoided_sources,
+            excluded_skills: self.excluded_skills.clone(),
+            reserved_outputs: self.reserved_outputs.clone(),
+            cancel_token: Some(token.clone()),
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub(super) fn scope<'a>(
         &'a self,
         catalog: &'a GameCatalog,
@@ -348,7 +700,7 @@ impl ProbeBook {
 /// unlocks, bonus ranks, discovery/statistic gates, buffs and
 /// every inventory balance a loadout could use, including default spells.
 /// Changes to unrelated crafting materials are frequent between supply orders.
-fn frozen_inputs(catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) -> PlayerProfile {
+fn frozen_inputs(_catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) -> PlayerProfile {
     let mut profile = req.profile.clone();
     if let Some(tw) = &req.time_weather {
         profile.time_weather = tw.clone();
@@ -447,13 +799,8 @@ fn frozen_inputs(catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs) 
             used.insert(&slot.item_id);
         }
     }
-    for cost in catalog
-        .magic_spells
-        .values()
-        .flat_map(|s| &s.rune_costs)
-        .chain(catalog.imbuements.values().flat_map(|s| &s.rune_costs))
-    {
-        used.insert(&cost.item_id);
+    for item_id in &gates.spell_rune_items {
+        used.insert(item_id.as_str());
     }
     profile
         .owned_pool
@@ -619,16 +966,7 @@ impl Scope<'_> {
                 .get_or_init(|| GateInputs::from_catalog(self.catalog));
             let mut key = frozen_inputs(self.catalog, self.req, gates);
             gates.retain_inputs(self.catalog, &mut key);
-            let mut profiles = self.book.shared.profiles.lock().unwrap();
-            if let Some((_, entry)) = profiles.iter().rev().find(|(p, _)| p == &key) {
-                return Arc::clone(entry);
-            }
-            if profiles.len() >= 16 {
-                profiles.pop_front();
-            }
-            let entry = Arc::new(Prices::default());
-            profiles.push_back((key, Arc::clone(&entry)));
-            entry
+            BoundedProfileMap::get_or_insert::<PROFILES_LIMIT>(&self.book.shared.profiles, key)
         })
     }
 }
@@ -639,6 +977,7 @@ impl Scope<'_> {
 type PassiveCell = Arc<OnceLock<Arc<Option<PassiveTrialOutcome>>>>;
 
 struct PassiveEntry {
+    seq: u64,
     demand: PassiveDemand,
     schedule: AfkSchedule,
     displace: bool,
@@ -646,7 +985,27 @@ struct PassiveEntry {
 }
 
 #[derive(Default)]
-struct PassivePrices(Mutex<VecDeque<PassiveEntry>>);
+struct PassiveMap {
+    next_seq: u64,
+    buckets: FxHashMap<u64, Vec<PassiveEntry>>,
+    fifo: VecDeque<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct PassivePrices(RwLock<PassiveMap>);
+
+fn hash_passive_key(demand: &PassiveDemand, schedule: &AfkSchedule, displace: bool) -> u64 {
+    let mut h = FxHasher::default();
+    hash_passive_target(&demand.target, &mut h);
+    demand.demand_id.hash(&mut h);
+    demand.target_quantity.hash(&mut h);
+    demand.slot_override.hash(&mut h);
+    demand.use_treats.hash(&mut h);
+    demand.assume_infinite_inputs.hash(&mut h);
+    displace.hash(&mut h);
+    std::mem::discriminant(schedule).hash(&mut h);
+    h.finish()
+}
 
 pub(super) fn passive(
     scope: Option<&Scope<'_>>,
@@ -659,35 +1018,55 @@ pub(super) fn passive(
         return Arc::new(run());
     };
     let prices = scope.passive.get_or_init(|| {
-        let mut profiles = scope.book.shared.passive_profiles.lock().unwrap();
-        if let Some((_, hit)) = profiles.iter().rev().find(|(p, _)| p == &scope.req.profile) {
-            return Arc::clone(hit);
-        }
-        if profiles.len() >= 4 {
-            profiles.pop_front();
-        }
-        let prices = Arc::new(PassivePrices::default());
-        profiles.push_back((scope.req.profile.clone(), Arc::clone(&prices)));
-        prices
+        BoundedProfileMap::get_or_insert::<PASSIVE_PROFILES_LIMIT>(
+            &scope.book.shared.passive_profiles,
+            scope.req.profile.clone(),
+        )
     });
-    let cell = {
-        let mut rows = prices.0.lock().unwrap();
-        if let Some(hit) = rows.iter().rev().find(|row| {
-            &row.demand == demand && &row.schedule == schedule && row.displace == displace
-        }) {
-            Arc::clone(&hit.result)
-        } else {
-            if rows.len() >= 512 {
-                rows.pop_front();
+    let hash = hash_passive_key(demand, schedule, displace);
+    let hit = prices.0.read().unwrap().buckets.get(&hash).and_then(|bucket| {
+        bucket
+            .iter()
+            .rev()
+            .find(|row| {
+                &row.demand == demand && &row.schedule == schedule && row.displace == displace
+            })
+            .map(|row| Arc::clone(&row.result))
+    });
+    let cell = match hit {
+        Some(c) => c,
+        None => {
+            let mut rows = prices.0.write().unwrap();
+            if let Some(row) = rows.buckets.get(&hash).and_then(|bucket| {
+                bucket.iter().rev().find(|row| {
+                    &row.demand == demand && &row.schedule == schedule && row.displace == displace
+                })
+            }) {
+                Arc::clone(&row.result)
+            } else {
+                while rows.fifo.len() >= PASSIVE_ROWS_LIMIT {
+                    if let Some((old_hash, old_seq)) = rows.fifo.pop_front()
+                        && let Some(bucket) = rows.buckets.get_mut(&old_hash)
+                    {
+                        bucket.retain(|e| e.seq != old_seq);
+                        if bucket.is_empty() {
+                            rows.buckets.remove(&old_hash);
+                        }
+                    }
+                }
+                let seq = rows.next_seq;
+                rows.next_seq = rows.next_seq.wrapping_add(1);
+                let result = PassiveCell::default();
+                rows.fifo.push_back((hash, seq));
+                rows.buckets.entry(hash).or_default().push(PassiveEntry {
+                    seq,
+                    demand: demand.clone(),
+                    schedule: schedule.clone(),
+                    displace,
+                    result: Arc::clone(&result),
+                });
+                result
             }
-            let result = PassiveCell::default();
-            rows.push_back(PassiveEntry {
-                demand: demand.clone(),
-                schedule: schedule.clone(),
-                displace,
-                result: Arc::clone(&result),
-            });
-            result
         }
     };
     Arc::clone(cell.get_or_init(|| Arc::new(run())))

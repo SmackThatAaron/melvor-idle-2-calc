@@ -261,7 +261,7 @@ fn money_guide_prices_smelting_even_if_there_is_no_finished_bar() {
     assert!((row.active_hours * 60. - 24.).abs() < 1e-7);
     assert!((row.true_net_gp_per_hr - 570.).abs() < 1e-7);
     let farm = quote(&runner, &p, false);
-    assert!(farm.is_endless && !farm.uses_bank_stock);
+    assert!(!farm.is_endless && !farm.uses_bank_stock && farm.sustainable_hours.is_none());
     assert!(farm.true_net_gp_per_hr < row.true_net_gp_per_hr);
 }
 
@@ -431,7 +431,7 @@ fn gathering_finished_bars_cannot_run_out_of_unused_ore() {
             .any(|step| step.target_id == "GatherBars")
     );
     assert!(!row.uses_bank_stock);
-    assert!(row.is_endless);
+    assert!(!row.is_endless);
     assert!(row.bank_limited_actions.is_none());
     assert!(row.sustainable_hours.is_none());
 }

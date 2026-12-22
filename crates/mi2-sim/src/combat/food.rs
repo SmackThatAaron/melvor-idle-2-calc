@@ -48,15 +48,53 @@ pub(super) fn settle_costs(
     emptied
 }
 
+/// Zero-clone variant returning `(emptied, eff_food_required, eff_food_consumed, avail_deduct, used_deduct)`.
+pub(super) fn settle_costs_borrowed(
+    session: &CombatSessionState,
+    sample: &EncounterSample,
+    prior: &mut Items,
+    reused: &mut Items,
+) -> (bool, u64, u64, u64, u64) {
+    let selected = session.base_loadout.food.as_ref().filter(|f| f.enabled);
+    let emptied = selected.is_some_and(|f| {
+        f.depletion_mode == DepletionMode::Deplete && session.auto_eat.food_remaining == 0
+    });
+    if let Some(food) = selected {
+        let id = &food.item_id;
+        if let Some(&available) = prior.get(id) {
+            let eff_req = sample.food_required.saturating_sub(available);
+            let used = sample.food_consumed.min(available);
+            if used > 0 {
+                if let Some(entry) = reused.get_mut(id.as_str()) {
+                    *entry += used;
+                } else {
+                    reused.insert(id.clone(), used);
+                }
+                spend(prior, id, used);
+            }
+            return (emptied, eff_req, sample.food_consumed - used, available, used);
+        }
+    }
+    (emptied, sample.food_required, sample.food_consumed, 0, 0)
+}
+
 pub(super) fn deposit_loot(
     catalog: &GameCatalog,
     session: &mut CombatSessionState,
     sample: &EncounterSample,
 ) {
+    deposit_loot_items(catalog, session, &sample.items_looted);
+}
+
+pub(super) fn deposit_loot_items(
+    catalog: &GameCatalog,
+    session: &mut CombatSessionState,
+    items_looted: &Items,
+) {
     // Each direct or resampled encounter deposits its own rolled loot.
     // Dungeon rewards enter once, after the last wave. Slayer may later
     // switch to a different food that has already dropped.
-    for (id, &qty) in &sample.items_looted {
+    for (id, &qty) in items_looted {
         if qty == 0
             || !catalog
                 .items
@@ -77,7 +115,7 @@ pub(super) fn deposit_loot(
             session.auto_eat.food_remaining = total;
             if !session.mask.food_active {
                 session.mask.food_active = true;
-                session.invalidate_snapshots();
+                session.invalidate_loadout_snapshots();
             }
         }
     }

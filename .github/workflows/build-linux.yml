@@ -1,0 +1,76 @@
+name: Build Signed Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref/branch/tag to build (defaults to current branch)"
+        required: false
+        default: ""
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Install Linux Tauri & AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config \
+            build-essential \
+            file
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run TypeScript typecheck and Vitest suite
+        run: npm run typecheck && npm run test
+
+      - name: Build signed Linux AppImage (.AppImage + .sig)
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --bundles appimage
+
+      - name: Stage signed AppImage artifacts
+        run: |
+          mkdir -p dist-linux
+          cp target/release/bundle/appimage/*.AppImage* dist-linux/
+          ls -lh dist-linux/
+          test -n "$(find dist-linux -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          test -n "$(find dist-linux -maxdepth 1 -type f -name '*.AppImage.sig' -print -quit)"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage-installer
+          path: dist-linux/*
+          if-no-files-found: error
+          retention-days: 14

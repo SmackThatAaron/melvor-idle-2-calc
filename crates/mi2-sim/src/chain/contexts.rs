@@ -2,7 +2,7 @@
 //! membership test has the same answer. Include *losing* alternatives: a trap
 //! skipped on one path could be the fastest option on the next.
 use super::{MemoUnitResult, UnitEstimate};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 pub(super) type Subprice = (UnitEstimate, Vec<String>, Vec<String>, bool, bool);
 
@@ -41,10 +41,13 @@ impl Filter {
         }
     }
 
+    #[inline]
+    fn contains_bits(&self, bits: [(usize, u64); 2]) -> bool {
+        (self.0[bits[0].0] & bits[0].1 != 0) && (self.0[bits[1].0] & bits[1].1 != 0)
+    }
+
     fn contains(&self, id: &str) -> bool {
-        Self::bits(id)
-            .into_iter()
-            .all(|(index, bit)| self.0[index] & bit != 0)
+        self.contains_bits(Self::bits(id))
     }
 
     fn merge(&mut self, other: &Self) {
@@ -132,7 +135,12 @@ fn projected_sorted(path: &[String], filter: &Filter) -> Vec<String> {
     out
 }
 
-fn matches_projected_set(path: &[String], filter: &Filter, blocked_sorted: &[String]) -> bool {
+fn matches_projected_set_bits(
+    path: &[String],
+    path_bits: &[[(usize, u64); 2]],
+    filter: &Filter,
+    blocked_sorted: &[String],
+) -> bool {
     if blocked_sorted.len() > path.len() {
         return false;
     }
@@ -140,16 +148,17 @@ fn matches_projected_set(path: &[String], filter: &Filter, blocked_sorted: &[Str
         return false;
     }
     path.iter()
-        .filter(|id| filter.contains(id))
-        .all(|id| blocked_sorted.binary_search(id).is_ok())
+        .zip(path_bits.iter())
+        .filter(|(_, bits)| filter.contains_bits(**bits))
+        .all(|(id, _)| blocked_sorted.binary_search(id).is_ok())
 }
 
 #[derive(Default)]
 pub(super) struct Contexts {
     stack: Vec<Checks>,
-    entries: HashMap<String, Vec<Entry>>,
-    currencies: HashMap<String, Vec<Entry>>,
-    hunts: HashMap<String, HashMap<String, Vec<Entry>>>,
+    entries: FxHashMap<String, Vec<Entry>>,
+    currencies: FxHashMap<String, Vec<Entry>>,
+    hunts: FxHashMap<String, FxHashMap<String, Vec<Entry>>>,
     generation: u64,
 }
 
@@ -191,10 +200,22 @@ impl Contexts {
         items: &[String],
         sources: &[String],
     ) -> Option<Subprice> {
-        let hit = candidates?.iter().find(|e| {
+        let candidates = candidates?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let item_bits: Vec<[(usize, u64); 2]> = items.iter().map(|id| Filter::bits(id)).collect();
+        let source_bits: Vec<[(usize, u64); 2]> =
+            sources.iter().map(|id| Filter::bits(id)).collect();
+        let hit = candidates.iter().find(|e| {
             e.depth == depth
-                && matches_projected_set(items, &e.checks.items, &e.blocked_items)
-                && matches_projected_set(sources, &e.checks.sources, &e.blocked_sources)
+                && matches_projected_set_bits(items, &item_bits, &e.checks.items, &e.blocked_items)
+                && matches_projected_set_bits(
+                    sources,
+                    &source_bits,
+                    &e.checks.sources,
+                    &e.blocked_sources,
+                )
         })?;
         if let Some(parent) = stack.last_mut() {
             parent.merge(&hit.checks);

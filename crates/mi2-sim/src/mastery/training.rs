@@ -824,45 +824,76 @@ fn hunting(
             continue;
         };
         let setup = rate.action_setup.as_ref().unwrap();
-        let cfg = SkillSimConfig {
-            stop_condition: stop.clone(),
-            cancel_token: Some(token.clone()),
-            max_duration_hours: (hours * 12.).clamp(8., 10_000.),
-            progression_mode: ProgressionMode::Dynamic,
-            time_weather: Some(profile.time_weather.clone()),
-            ..Default::default()
+        let (stop_is_species, stop_species_id, stop_count_or_level) = match &stop {
+            StopCondition::HuntingSpecies { species_id, count } => (true, species_id.clone(), *count),
+            StopCondition::HuntingJournalLevel(lvl) => (false, String::new(), *lvl as u64),
+            _ => unreachable!(),
         };
-        // A lucky first rare catch can give a guard shorter than a normal
-        // replay. Keep a complete observed trace close to the sample mean,
-        // so elapsed time, consumables, discoveries and XP stay paired.
-        let n = if matches!(stop, StopCondition::HuntingSpecies { .. }) {
-            16
+        let trial_key = supplies::HuntingTrialKey {
+            animal_id: rate.target_id.clone(),
+            setup: setup.clone(),
+            stop_is_species,
+            stop_species_id,
+            stop_count_or_level,
+        };
+        let out = if let Some(cached) = prices.orders.get_hunting_trial(&trial_key) {
+            match cached {
+                Some(o) => o,
+                None => continue,
+            }
         } else {
-            1
+            // Never hold any lock across nested Rayon parallel trials.
+            let cfg = SkillSimConfig {
+                stop_condition: stop.clone(),
+                cancel_token: Some(token.clone()),
+                max_duration_hours: (hours * 12.).clamp(8., 10_000.),
+                progression_mode: ProgressionMode::Dynamic,
+                time_weather: Some(profile.time_weather.clone()),
+                ..Default::default()
+            };
+            // A lucky first rare catch can give a guard shorter than a normal
+            // replay. Keep a complete observed trace close to the sample mean,
+            // so elapsed time, consumables, discoveries and XP stay paired.
+            let n = if matches!(stop, StopCondition::HuntingSpecies { .. }) {
+                16
+            } else {
+                1
+            };
+            let group =
+                crate::skills::SkillTrials::new(catalog, profile, setup.clone(), target, cfg);
+            let trials: Vec<_> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    group.run(&mut Xoshiro256PlusPlus::seed_from_u64(
+                        0x4855_4e54_4c56_4c53 + i,
+                    ))
+                })
+                .collect();
+            if trials.iter().any(|out| {
+                out.stop_reason != crate::skills::StopReason::ActionsReached
+                    || out.elapsed_hours <= 0.
+            }) {
+                if !token.is_cancelled() {
+                    prices.orders.put_hunting_trial(trial_key, None);
+                }
+                continue;
+            }
+            let mean = trials.iter().map(|out| out.elapsed_hours).sum::<f64>() / n as f64;
+            let chosen = trials
+                .into_iter()
+                .min_by(|a, b| {
+                    (a.elapsed_hours - mean)
+                        .abs()
+                        .total_cmp(&(b.elapsed_hours - mean).abs())
+                })
+                .unwrap();
+            if !token.is_cancelled() {
+                prices
+                    .orders
+                    .put_hunting_trial(trial_key, Some(chosen.clone()));
+            }
+            chosen
         };
-        let group = crate::skills::SkillTrials::new(catalog, profile, setup.clone(), target, cfg);
-        let trials: Vec<_> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                group.run(&mut Xoshiro256PlusPlus::seed_from_u64(
-                    0x4855_4e54_4c56_4c53 + i,
-                ))
-            })
-            .collect();
-        if trials.iter().any(|out| {
-            out.stop_reason != crate::skills::StopReason::ActionsReached || out.elapsed_hours <= 0.
-        }) {
-            continue;
-        }
-        let mean = trials.iter().map(|out| out.elapsed_hours).sum::<f64>() / n as f64;
-        let out = trials
-            .into_iter()
-            .min_by(|a, b| {
-                (a.elapsed_hours - mean)
-                    .abs()
-                    .total_cmp(&(b.elapsed_hours - mean).abs())
-            })
-            .unwrap();
         let mut measured = ActivityRate {
             inputs: supplies::Inputs::from_trial(&out, None, true, false, out.elapsed_hours),
             xp_per_hr: out

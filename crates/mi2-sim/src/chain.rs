@@ -6,7 +6,8 @@ use mi2_data::profile::{
     TimeWeatherConfig, currency_balance_key,
 };
 use mi2_data::requirements::{
-    Requirement, RequirementStatus, append_condition_group, evaluate_requirements_with_lookup,
+    Requirement, RequirementKind, RequirementStatus, append_condition_group,
+    evaluate_requirements_with_lookup,
 };
 use mi2_data::{ArtisanRecipe, ComponentRef, CostBundle, CurrencyQty, GameCatalog, ItemQty};
 use rand_core::SeedableRng;
@@ -275,6 +276,11 @@ pub struct ChainRequest {
     /// comparisons can leave this off. MaxFromStock always checks balances.
     #[serde(default)]
     pub fund_gp: bool,
+    /// When `true`, finite banked/equipped consumables (`DepletionMode::Deplete`) cannot be
+    /// drawn from bank stock: optional consumables are stripped while required access/combat
+    /// consumables must be self-sustained through the supply chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_bank_consumables: bool,
 }
 
 impl ChainRequest {
@@ -300,6 +306,7 @@ impl ChainRequest {
             use_bank_for_submaterials: false,
             self_supply_quantity: false,
             fund_gp: false,
+            no_bank_consumables: false,
         }
     }
 
@@ -1326,6 +1333,1729 @@ fn is_leaf_farm_source(kind: &SourceKind) -> bool {
     )
 }
 
+fn is_consumable_toolbelt_item(catalog: &GameCatalog, item_id: &str) -> bool {
+    catalog
+        .items
+        .get(item_id)
+        .and_then(|it| it.capabilities.toolbelt.as_ref())
+        .is_some_and(|tb| !tb.consumes_on.is_empty())
+}
+
+fn is_consumable_equipment_item(catalog: &GameCatalog, item_id: &str) -> bool {
+    catalog
+        .items
+        .get(item_id)
+        .and_then(|it| it.capabilities.equipment.as_ref())
+        .is_some_and(|eq| !eq.consumes_on.is_empty())
+}
+
+fn collect_toolbelt_access_items(
+    catalog: &GameCatalog,
+    skill_id: &str,
+    reqs: &[Requirement],
+    out: &mut BTreeSet<String>,
+) {
+    for req in reqs {
+        if let RequirementKind::ToolbeltItemEquipped {
+            skill_id: s,
+            item_id,
+            ..
+        } = &req.kind
+            && s == skill_id
+            && is_consumable_toolbelt_item(catalog, item_id)
+        {
+            out.insert(item_id.clone());
+        }
+    }
+}
+
+fn catalog_skill_access_consumable_items(catalog: &GameCatalog, skill_id: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(skill) = catalog.skills.get(skill_id) {
+        collect_toolbelt_access_items(catalog, skill_id, &skill.requirements, &mut out);
+    }
+    match skill_id {
+        "MelvorBase:Woodcutting" => {
+            for r in catalog.woodcutting_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+            for c in catalog.woodcutting_recipe_categories.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &c.requirements, &mut out);
+            }
+        }
+        "MelvorBase:Mining" => {
+            for r in catalog.mining_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+            for c in catalog.mining_recipe_categories.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &c.requirements, &mut out);
+            }
+        }
+        "MelvorBase:Fishing" => {
+            for r in catalog.fishing_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+            for loc in catalog.fishing_locations.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &loc.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &loc.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Thieving" => {
+            for r in catalog.thieving_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.access_requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+            for loc in catalog.thieving_locations.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &loc.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &loc.display_requirements, &mut out);
+            }
+            for d in catalog.thieving_distractions.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &d.requirements, &mut out);
+            }
+        }
+        "MelvorBase:Hunting" => {
+            for a in catalog.hunting_animals.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &a.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &a.display_requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &a.trapless_requirements, &mut out);
+            }
+            for loc in catalog.hunting_locations.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &loc.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &loc.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Agility" => {
+            for c in catalog.agility_courses.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &c.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &c.display_requirements, &mut out);
+            }
+            for loc in catalog.agility_locations.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &loc.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &loc.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Astrology" => {
+            for c in catalog.astrology_constellations.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &c.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &c.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Cooking" => {
+            for r in catalog.cooking_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Herblore" => {
+            for r in catalog.herblore_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Firemaking" => {
+            for r in catalog.firemaking_recipes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+            }
+        }
+        "MelvorBase:Combat" => {
+            for e in catalog.enemies.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &e.requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &e.display_requirements, &mut out);
+            }
+            for a in catalog.combat_areas.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &a.unlock_requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &a.display_requirements, &mut out);
+            }
+            for d in catalog.dungeons.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &d.unlock_requirements, &mut out);
+                collect_toolbelt_access_items(catalog, skill_id, &d.display_requirements, &mut out);
+            }
+        }
+        _ => {
+            for r in catalog.artisan_recipes.values() {
+                if r.skill_id == skill_id {
+                    collect_toolbelt_access_items(catalog, skill_id, &r.requirements, &mut out);
+                    collect_toolbelt_access_items(catalog, skill_id, &r.display_requirements, &mut out);
+                }
+            }
+            for m in catalog.sacrificial_anvil_reward_modes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &m.unlock_requirements, &mut out);
+            }
+            for m in catalog.astral_offerings_reward_modes.values() {
+                collect_toolbelt_access_items(catalog, skill_id, &m.unlock_requirements, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn is_permanent_owned_item(catalog: &GameCatalog, item_id: &str) -> bool {
+    let Some(item) = catalog.items.get(item_id) else {
+        return true;
+    };
+    !is_consumable_toolbelt_item(catalog, item_id)
+        && !is_consumable_equipment_item(catalog, item_id)
+        && item.capabilities.food.is_none()
+        && item.capabilities.fishing_bait.is_none()
+        && item.capabilities.hunting_trap.is_none()
+        && item
+            .capabilities
+            .equipment
+            .as_ref()
+            .is_none_or(|eq| eq.ammo_type.is_none())
+}
+
+fn promote_bare_ammo_to_self_sustain(catalog: &GameCatalog, loadout: &mut SkillLoadout) {
+    if loadout.ammo.as_ref().is_some_and(|a| a.enabled) {
+        return;
+    }
+    let bare_ammo = loadout
+        .equipment
+        .get("MelvorBase:Ammo")
+        .cloned()
+        .or_else(|| {
+            let wid = loadout.equipment.get("MelvorBase:Weapon")?;
+            let it = catalog.items.get(wid)?;
+            let req_ammo = it
+                .capabilities
+                .weapon
+                .as_ref()?
+                .required_ammo_type
+                .as_deref()?;
+            let eq_ammo = it.capabilities.equipment.as_ref()?.ammo_type.as_deref()?;
+            (req_ammo == eq_ammo).then(|| wid.clone())
+        });
+    if let Some(ammo_id) = bare_ammo {
+        if loadout.extra_consumables.values().any(|c| {
+            c.enabled && c.item_id == ammo_id && c.depletion_mode != DepletionMode::Deplete
+        }) {
+            return;
+        }
+        loadout.ammo = Some(ConsumableSlotConfig::new(
+            ammo_id,
+            DepletionMode::SelfSustain,
+        ));
+    }
+}
+
+pub(crate) fn food_has_passive_bonuses(catalog: &GameCatalog, item_id: &str) -> bool {
+    catalog
+        .items
+        .get(item_id)
+        .and_then(|it| it.capabilities.food.as_ref())
+        .is_some_and(|fd| fd.bonuses.is_some() || fd.bonuses_component.is_some())
+}
+
+/// Cycle-safe memoized transitive reachability checker for unlocked repeatable sources
+/// (excluding `UseBankStock`, `QuestReward`, and `MasteryGuildReward`).
+#[derive(Default)]
+pub(crate) struct ReachableSourceCache {
+    items: rustc_hash::FxHashMap<String, bool>,
+    currencies: rustc_hash::FxHashMap<String, bool>,
+    promoted_food: rustc_hash::FxHashMap<(Option<String>, Option<String>, String), bool>,
+}
+
+impl ReachableSourceCache {
+    pub(crate) fn has_repeatable_item_source(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+    ) -> bool {
+        let mut visiting_items = BTreeSet::new();
+        let mut visiting_currencies = BTreeSet::new();
+        self.check_item(
+            catalog,
+            profile,
+            item_id,
+            None,
+            &mut visiting_items,
+            &mut visiting_currencies,
+        )
+        .0
+    }
+
+    pub(crate) fn has_repeatable_currency_source(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        currency_id: &str,
+    ) -> bool {
+        let mut visiting_items = BTreeSet::new();
+        let mut visiting_currencies = BTreeSet::new();
+        self.check_currency(
+            catalog,
+            profile,
+            currency_id,
+            None,
+            &mut visiting_items,
+            &mut visiting_currencies,
+        )
+        .0
+    }
+
+    /// Checks whether `food_id` remains transitively reachable if its `Deplete` slot on
+    /// `(skill_id, enemy_id)` is promoted to `SelfSustain` (without polluting `self.items` or
+    /// `self.currencies` with promoted-food assumptions).
+    pub(crate) fn has_repeatable_promoted_bonus_food_source(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        skill_id: Option<&str>,
+        enemy_id: Option<&str>,
+        food_id: &str,
+    ) -> bool {
+        let key = (
+            skill_id.map(str::to_string),
+            enemy_id.map(str::to_string),
+            food_id.to_string(),
+        );
+        if let Some(&cached) = self.promoted_food.get(&key) {
+            return cached;
+        }
+        let mut local = Self::default();
+        let mut visiting_items = BTreeSet::new();
+        let mut visiting_currencies = BTreeSet::new();
+        let reachable = local
+            .check_item(
+                catalog,
+                profile,
+                food_id,
+                Some((skill_id, enemy_id, food_id)),
+                &mut visiting_items,
+                &mut visiting_currencies,
+            )
+            .0;
+        self.promoted_food.insert(key, reachable);
+        reachable
+    }
+
+    /// Checks whether `item_id` has an unlocked repeatable source avoiding `avoid_items`,
+    /// `avoid_sources`, and `extra_avoid_source`. Returns `(reachable, hit_avoid)`.
+    #[allow(clippy::too_many_arguments)]
+    fn item_avoiding_cycle_status(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+        avoid_items: &[String],
+        avoid_sources: &[String],
+        extra_avoid_source: Option<&str>,
+        preview_locked: bool,
+        checks: Option<&mut contexts::Checks>,
+    ) -> (bool, bool) {
+        let mut state = AvoidingReachability::new(
+            avoid_items,
+            avoid_sources,
+            extra_avoid_source,
+            preview_locked,
+            false,
+        );
+        let (reachable, _cyc, hit_avoid) = state.check_item(catalog, profile, item_id, checks, None);
+        (reachable, hit_avoid)
+    }
+
+    /// Finds one acyclic repeatable witness `(used_items, used_sources)` producing `item_id`
+    /// while avoiding `avoid_items`, `avoid_sources`, and `extra_avoid_source`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn find_repeatable_item_witness_avoiding(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+        avoid_items: &[String],
+        avoid_sources: &[String],
+        extra_avoid_source: Option<&str>,
+        preview_locked: bool,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        let mut state = AvoidingReachability::new(
+            avoid_items,
+            avoid_sources,
+            extra_avoid_source,
+            preview_locked,
+            true,
+        );
+        let mut witness = (Vec::new(), Vec::new());
+        let (reachable, _cyc, _hit_avoid) =
+            state.check_item(catalog, profile, item_id, None, Some(&mut witness));
+        reachable.then_some(witness)
+    }
+
+    fn check_item(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+        visiting_items: &mut BTreeSet<String>,
+        visiting_currencies: &mut BTreeSet<String>,
+    ) -> (bool, bool) {
+        if let Some(&cached) = self.items.get(item_id) {
+            return (cached, false);
+        }
+        if !visiting_items.insert(item_id.to_string()) {
+            return (false, true);
+        }
+        let sources = catalog
+            .acquisition_index
+            .sources_for_item(item_id, profile, false);
+        let (reachable, any_cycle) = self.check_candidate_list(
+            catalog,
+            profile,
+            &sources,
+            Some(item_id),
+            forced_skill_food,
+            visiting_items,
+            visiting_currencies,
+        );
+        visiting_items.remove(item_id);
+        if reachable {
+            self.items.insert(item_id.to_string(), true);
+            (true, false)
+        } else if !any_cycle {
+            self.items.insert(item_id.to_string(), false);
+            (false, false)
+        } else {
+            (false, true)
+        }
+    }
+
+    fn check_currency(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        currency_id: &str,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+        visiting_items: &mut BTreeSet<String>,
+        visiting_currencies: &mut BTreeSet<String>,
+    ) -> (bool, bool) {
+        if is_gp_currency(currency_id) {
+            return (true, false);
+        }
+        if let Some(&cached) = self.currencies.get(currency_id) {
+            return (cached, false);
+        }
+        if !visiting_currencies.insert(currency_id.to_string()) {
+            return (false, true);
+        }
+        let sources = catalog
+            .acquisition_index
+            .sources_for_currency(currency_id, profile, false);
+        let (reachable, any_cycle) = self.check_candidate_list(
+            catalog,
+            profile,
+            &sources,
+            None,
+            forced_skill_food,
+            visiting_items,
+            visiting_currencies,
+        );
+        visiting_currencies.remove(currency_id);
+        if reachable {
+            self.currencies.insert(currency_id.to_string(), true);
+            (true, false)
+        } else if !any_cycle {
+            self.currencies.insert(currency_id.to_string(), false);
+            (false, false)
+        } else {
+            (false, true)
+        }
+    }
+
+    fn check_costs(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        costs: &CostBundle,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+        visiting_items: &mut BTreeSet<String>,
+        visiting_currencies: &mut BTreeSet<String>,
+    ) -> (bool, bool) {
+        let mut hit_cycle = false;
+        for iq in &costs.items {
+            if iq.quantity <= 0 {
+                continue;
+            }
+            let (ok, cyc) = self.check_item(
+                catalog,
+                profile,
+                &iq.item_id,
+                forced_skill_food,
+                visiting_items,
+                visiting_currencies,
+            );
+            if !ok {
+                if !cyc {
+                    return (false, false);
+                }
+                hit_cycle = true;
+            }
+        }
+        for cq in &costs.currencies {
+            if cq.quantity <= 0 || is_gp_currency(&cq.currency_id) {
+                continue;
+            }
+            let (ok, cyc) = self.check_currency(
+                catalog,
+                profile,
+                &cq.currency_id,
+                forced_skill_food,
+                visiting_items,
+                visiting_currencies,
+            );
+            if !ok {
+                if !cyc {
+                    return (false, false);
+                }
+                hit_cycle = true;
+            }
+        }
+        if hit_cycle {
+            (false, true)
+        } else {
+            (true, false)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_reward_mode_reachable(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        skill_id: &str,
+        reward_mode_id: &str,
+        item_id: &str,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+        visiting_items: &mut BTreeSet<String>,
+        visiting_currencies: &mut BTreeSet<String>,
+    ) -> (bool, bool) {
+        let (allowed, disallowed, astral_rewards) =
+            if let Some(mode) = catalog.sacrificial_anvil_reward_modes.get(reward_mode_id) {
+                if mode.collectable_weight <= 0.0
+                    || !mode
+                        .collectables
+                        .iter()
+                        .any(|drop| drop.item_id == item_id && drop.weight > 0.0)
+                {
+                    return (false, false);
+                }
+                (&mode.allowed_categories, &mode.disallowed_categories, None)
+            } else if let Some(mode) = catalog.astral_offerings_reward_modes.get(reward_mode_id) {
+                (
+                    &mode.allowed_categories,
+                    &mode.disallowed_categories,
+                    Some(&mode.rewards),
+                )
+            } else {
+                return (false, false);
+            };
+
+        let mut any_cycle = false;
+        let lookup = catalog.acquisition_index.lookup();
+        for recipe in catalog.artisan_recipes.values() {
+            if recipe.skill_id != skill_id
+                || !crate::skills::artisan::category_allowed(
+                    recipe.category.as_deref(),
+                    allowed,
+                    disallowed,
+                )
+                || recipe
+                    .ingredients
+                    .items
+                    .iter()
+                    .any(|item| item.item_id == item_id && item.quantity > 0)
+                || !astral_rewards.is_none_or(|rewards| {
+                    let level = crate::skills::artisan::reward_recipe_level(recipe);
+                    rewards.iter().any(|reward| {
+                        reward.item_id == item_id
+                            && (reward.min_level..=reward.max_level).contains(&level)
+                    })
+                })
+            {
+                continue;
+            }
+            if !evaluate_requirements_with_lookup(
+                &catalog.effective_artisan_recipe_requirements(recipe),
+                profile,
+                lookup,
+            )
+            .is_unlocked()
+            {
+                continue;
+            }
+            let (ok, cyc) = self.check_costs(
+                catalog,
+                profile,
+                &recipe.ingredients,
+                forced_skill_food,
+                visiting_items,
+                visiting_currencies,
+            );
+            if ok {
+                return (true, false);
+            }
+            any_cycle |= cyc;
+        }
+        (false, any_cycle)
+    }
+
+    fn check_source_deps_with_opts(
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        src: &CandidateSource,
+        target_item_id: Option<&str>,
+        preview_locked: bool,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+    ) -> Option<(Vec<String>, Vec<String>, bool)> {
+        if (!preview_locked && !src.status.is_unlocked()) || !is_repeatable_source(catalog, src) {
+            return None;
+        }
+        if !preview_locked
+            && let Some(pt) = source_kind_to_passive_target(&src.kind, target_item_id)
+            && !slots::has_usable_passive_slot(catalog, profile, &pt)
+        {
+            return None;
+        }
+        let loadout = match &src.kind {
+            SourceKind::CombatDrop { enemy_id, .. } => profile.loadout_for_enemy(enemy_id),
+            SourceKind::DungeonReward { .. }
+            | SourceKind::CombatAreaReward { .. }
+            | SourceKind::SlayerMaster { .. } => profile.loadout_for_skill("MelvorBase:Combat"),
+            _ => src
+                .skill_id
+                .as_deref()
+                .map(|s| profile.loadout_for_skill(s))
+                .unwrap_or_default(),
+        };
+        let is_reward_mode = matches!(src.kind, SourceKind::RewardMode { .. });
+        if let Some(tid) = target_item_id {
+            match &src.kind {
+                SourceKind::AgilityReward { .. } => {
+                    if select_timed_agility_path(
+                        catalog,
+                        profile,
+                        &loadout,
+                        &mut src.kind.clone(),
+                        tid,
+                        false,
+                    ) == Some(0.0)
+                    {
+                        return None;
+                    }
+                }
+                SourceKind::RewardMode { .. } => {}
+                _ => {
+                    if !source_can_produce_item(catalog, profile, &loadout, &src.kind, tid) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let costs = source_direct_costs(catalog, &src.kind);
+        let mut req_items: Vec<String> = costs
+            .items
+            .into_iter()
+            .filter(|iq| iq.quantity > 0)
+            .map(|iq| iq.item_id)
+            .collect();
+        let req_currencies: Vec<String> = costs
+            .currencies
+            .into_iter()
+            .filter(|cq| cq.quantity > 0 && !is_gp_currency(&cq.currency_id))
+            .map(|cq| cq.currency_id)
+            .collect();
+        let req_access = access::source_required_access_consumables(
+            catalog, profile, &loadout, &src.kind, true,
+        );
+        req_items.extend(req_access.into_iter().map(|acc| acc.item_id));
+        if can_take_damage(&src.kind) {
+            let mut push_food = |lo: &SkillLoadout| {
+                if let Some(f) = lo.food.as_ref()
+                    && f.enabled
+                    && food_has_passive_bonuses(catalog, &f.item_id)
+                    && f.depletion_mode == DepletionMode::SelfSustain
+                    && !req_items.iter().any(|x| x == &f.item_id)
+                {
+                    req_items.push(f.item_id.clone());
+                }
+            };
+            push_food(&loadout);
+            if let SourceKind::SlayerMaster { master_id } = &src.kind
+                && let Some(master) = catalog.slayer_masters.get(master_id)
+            {
+                let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                    catalog,
+                    profile,
+                    master,
+                    preview_locked,
+                );
+                for (eid, _) in pool {
+                    if let Some(elo) = profile.slayer_preferences.enemy_loadouts.get(&eid) {
+                        push_food(elo);
+                    }
+                }
+            }
+            if let Some((forced_skill, forced_enemy, forced_food_id)) = forced_skill_food
+                && food_has_passive_bonuses(catalog, forced_food_id)
+                && !req_items.iter().any(|x| x == forced_food_id)
+            {
+                let inherits = match &src.kind {
+                    SourceKind::CombatDrop { enemy_id, .. } => {
+                        forced_enemy == Some(enemy_id.as_str())
+                            || (forced_enemy.is_none()
+                                && forced_skill == Some("MelvorBase:Combat")
+                                && !profile
+                                    .slayer_preferences
+                                    .enemy_loadouts
+                                    .contains_key(enemy_id))
+                    }
+                    SourceKind::DungeonReward { .. }
+                    | SourceKind::CombatAreaReward { .. }
+                    | SourceKind::SlayerMaster { .. } => {
+                        forced_enemy.is_none() && forced_skill == Some("MelvorBase:Combat")
+                    }
+                    _ => {
+                        forced_enemy.is_none()
+                            && src.skill_id.as_deref().is_some()
+                            && src.skill_id.as_deref() == forced_skill
+                    }
+                };
+                if inherits {
+                    req_items.push(forced_food_id.to_string());
+                }
+            }
+        }
+        Some((req_items, req_currencies, is_reward_mode))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_candidate_list(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        sources: &[CandidateSource],
+        target_item_id: Option<&str>,
+        forced_skill_food: Option<(Option<&str>, Option<&str>, &str)>,
+        visiting_items: &mut BTreeSet<String>,
+        visiting_currencies: &mut BTreeSet<String>,
+    ) -> (bool, bool) {
+        let mut any_cycle = false;
+        for src in sources {
+            let Some((req_items, req_currencies, is_reward_mode)) =
+                Self::check_source_deps_with_opts(
+                    catalog,
+                    profile,
+                    src,
+                    target_item_id,
+                    false,
+                    forced_skill_food,
+                )
+            else {
+                continue;
+            };
+            let mut src_cycle = false;
+            if is_reward_mode
+                && let Some(tid) = target_item_id
+                && let SourceKind::RewardMode {
+                    skill_id,
+                    reward_mode_id,
+                } = &src.kind
+            {
+                let (ok, cyc) = self.check_reward_mode_reachable(
+                    catalog,
+                    profile,
+                    skill_id,
+                    reward_mode_id,
+                    tid,
+                    forced_skill_food,
+                    visiting_items,
+                    visiting_currencies,
+                );
+                if !ok {
+                    any_cycle |= cyc;
+                    continue;
+                }
+            }
+            let mut definite_fail = false;
+            for item_id in &req_items {
+                let (ok, cyc) = self.check_item(
+                    catalog,
+                    profile,
+                    item_id,
+                    forced_skill_food,
+                    visiting_items,
+                    visiting_currencies,
+                );
+                if !ok {
+                    if !cyc {
+                        definite_fail = true;
+                        break;
+                    }
+                    src_cycle = true;
+                }
+            }
+            if definite_fail {
+                continue;
+            }
+            for curr_id in &req_currencies {
+                let (ok, cyc) = self.check_currency(
+                    catalog,
+                    profile,
+                    curr_id,
+                    forced_skill_food,
+                    visiting_items,
+                    visiting_currencies,
+                );
+                if !ok {
+                    if !cyc {
+                        definite_fail = true;
+                        break;
+                    }
+                    src_cycle = true;
+                }
+            }
+            if definite_fail {
+                continue;
+            }
+            if src_cycle {
+                any_cycle = true;
+            } else {
+                return (true, false);
+            }
+        }
+        (false, any_cycle)
+    }
+}
+
+struct AvoidingReachability<'a> {
+    avoid_items: &'a [String],
+    avoid_sources: &'a [String],
+    extra_avoid_source: Option<&'a str>,
+    preview_locked: bool,
+    witness_mode: bool,
+    items: rustc_hash::FxHashMap<String, (bool, bool)>,
+    currencies: rustc_hash::FxHashMap<String, (bool, bool)>,
+    item_witness: rustc_hash::FxHashMap<String, (Vec<String>, Vec<String>)>,
+    curr_witness: rustc_hash::FxHashMap<String, (Vec<String>, Vec<String>)>,
+    failed_no_cyc_items: rustc_hash::FxHashMap<String, bool>,
+    failed_no_cyc_currencies: rustc_hash::FxHashMap<String, bool>,
+    visiting_items: BTreeSet<String>,
+    visiting_currencies: BTreeSet<String>,
+}
+
+impl<'a> AvoidingReachability<'a> {
+    fn new(
+        avoid_items: &'a [String],
+        avoid_sources: &'a [String],
+        extra_avoid_source: Option<&'a str>,
+        preview_locked: bool,
+        witness_mode: bool,
+    ) -> Self {
+        Self {
+            avoid_items,
+            avoid_sources,
+            extra_avoid_source,
+            preview_locked,
+            witness_mode,
+            items: rustc_hash::FxHashMap::default(),
+            currencies: rustc_hash::FxHashMap::default(),
+            item_witness: rustc_hash::FxHashMap::default(),
+            curr_witness: rustc_hash::FxHashMap::default(),
+            failed_no_cyc_items: rustc_hash::FxHashMap::default(),
+            failed_no_cyc_currencies: rustc_hash::FxHashMap::default(),
+            visiting_items: BTreeSet::new(),
+            visiting_currencies: BTreeSet::new(),
+        }
+    }
+
+    fn is_avoided_source(&self, source_id: &str) -> bool {
+        self.extra_avoid_source == Some(source_id)
+            || self.avoid_sources.iter().any(|s| s == source_id)
+    }
+
+    fn check_item(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        item_id: &str,
+        mut checks: Option<&mut contexts::Checks>,
+        mut witness: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> (bool, bool, bool) {
+        if let Some(t) = &mut checks {
+            t.item(item_id);
+        }
+        if self.avoid_items.iter().any(|a| a == item_id) {
+            return (false, false, true);
+        }
+        if checks.is_none() && !self.witness_mode
+            && let Some(&(ok, hit_avoid)) = self.items.get(item_id)
+        {
+            return (ok, false, hit_avoid);
+        }
+        if checks.is_none() && self.witness_mode {
+            if let Some((wi, ws)) = self.item_witness.get(item_id) {
+                if let Some(out) = witness.as_deref_mut() {
+                    extend_unique_strs(&mut out.0, wi);
+                    extend_unique_strs(&mut out.1, ws);
+                }
+                return (true, false, false);
+            }
+            if let Some(&hit_avoid) = self.failed_no_cyc_items.get(item_id) {
+                return (false, false, hit_avoid);
+            }
+        }
+        if !self.visiting_items.insert(item_id.to_string()) {
+            return (false, true, false);
+        }
+        let sources = catalog
+            .acquisition_index
+            .sources_for_item(item_id, profile, self.preview_locked);
+        let mut local_w = self.witness_mode.then(|| (Vec::new(), Vec::new()));
+        let (reachable, any_cycle, any_avoid) = self.check_candidate_list(
+            catalog,
+            profile,
+            &sources,
+            Some(item_id),
+            checks.as_deref_mut(),
+            local_w.as_mut(),
+        );
+        self.visiting_items.remove(item_id);
+        if reachable {
+            if let Some(mut sub) = local_w {
+                push_unique_str(&mut sub.0, item_id);
+                if let Some(out) = witness {
+                    extend_unique_strs(&mut out.0, &sub.0);
+                    extend_unique_strs(&mut out.1, &sub.1);
+                }
+                if checks.is_none() {
+                    self.item_witness.insert(item_id.to_string(), sub);
+                }
+            } else if checks.is_none() {
+                self.items.insert(item_id.to_string(), (true, false));
+            }
+            (true, false, false)
+        } else if !any_cycle {
+            if checks.is_none() {
+                if self.witness_mode {
+                    self.failed_no_cyc_items
+                        .insert(item_id.to_string(), any_avoid);
+                } else {
+                    self.items.insert(item_id.to_string(), (false, any_avoid));
+                }
+            }
+            (false, false, any_avoid)
+        } else {
+            (false, true, any_avoid)
+        }
+    }
+
+    fn check_currency(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        currency_id: &str,
+        mut checks: Option<&mut contexts::Checks>,
+        mut witness: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> (bool, bool, bool) {
+        if is_gp_currency(currency_id) {
+            return (true, false, false);
+        }
+        if let Some(t) = &mut checks {
+            t.item(currency_id);
+        }
+        if self.avoid_items.iter().any(|a| a == currency_id) {
+            return (false, false, true);
+        }
+        if checks.is_none() && !self.witness_mode
+            && let Some(&(ok, hit_avoid)) = self.currencies.get(currency_id)
+        {
+            return (ok, false, hit_avoid);
+        }
+        if checks.is_none() && self.witness_mode {
+            if let Some((wi, ws)) = self.curr_witness.get(currency_id) {
+                if let Some(out) = witness.as_deref_mut() {
+                    extend_unique_strs(&mut out.0, wi);
+                    extend_unique_strs(&mut out.1, ws);
+                }
+                return (true, false, false);
+            }
+            if let Some(&hit_avoid) = self.failed_no_cyc_currencies.get(currency_id) {
+                return (false, false, hit_avoid);
+            }
+        }
+        if !self.visiting_currencies.insert(currency_id.to_string()) {
+            return (false, true, false);
+        }
+        let sources = catalog
+            .acquisition_index
+            .sources_for_currency(currency_id, profile, self.preview_locked);
+        let mut local_w = self.witness_mode.then(|| (Vec::new(), Vec::new()));
+        let (reachable, any_cycle, any_avoid) = self.check_candidate_list(
+            catalog,
+            profile,
+            &sources,
+            None,
+            checks.as_deref_mut(),
+            local_w.as_mut(),
+        );
+        self.visiting_currencies.remove(currency_id);
+        if reachable {
+            if let Some(mut sub) = local_w {
+                push_unique_str(&mut sub.0, currency_id);
+                if let Some(out) = witness {
+                    extend_unique_strs(&mut out.0, &sub.0);
+                    extend_unique_strs(&mut out.1, &sub.1);
+                }
+                if checks.is_none() {
+                    self.curr_witness.insert(currency_id.to_string(), sub);
+                }
+            } else if checks.is_none() {
+                self.currencies
+                    .insert(currency_id.to_string(), (true, false));
+            }
+            (true, false, false)
+        } else if !any_cycle {
+            if checks.is_none() {
+                if self.witness_mode {
+                    self.failed_no_cyc_currencies
+                        .insert(currency_id.to_string(), any_avoid);
+                } else {
+                    self.currencies
+                        .insert(currency_id.to_string(), (false, any_avoid));
+                }
+            }
+            (false, false, any_avoid)
+        } else {
+            (false, true, any_avoid)
+        }
+    }
+
+    fn check_costs(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        costs: &CostBundle,
+        mut checks: Option<&mut contexts::Checks>,
+        mut witness: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> (bool, bool, bool) {
+        let mut hit_cycle = false;
+        let mut hit_avoid = false;
+        for iq in &costs.items {
+            if iq.quantity <= 0 {
+                continue;
+            }
+            let (ok, cyc, av) = self.check_item(
+                catalog,
+                profile,
+                &iq.item_id,
+                checks.as_deref_mut(),
+                witness.as_deref_mut(),
+            );
+            if !ok {
+                if !cyc && !av {
+                    return (false, false, false);
+                }
+                hit_cycle |= cyc;
+                hit_avoid |= av;
+            }
+        }
+        for cq in &costs.currencies {
+            if cq.quantity <= 0 || is_gp_currency(&cq.currency_id) {
+                continue;
+            }
+            let (ok, cyc, av) = self.check_currency(
+                catalog,
+                profile,
+                &cq.currency_id,
+                checks.as_deref_mut(),
+                witness.as_deref_mut(),
+            );
+            if !ok {
+                if !cyc && !av {
+                    return (false, false, false);
+                }
+                hit_cycle |= cyc;
+                hit_avoid |= av;
+            }
+        }
+        if hit_cycle || hit_avoid {
+            (false, hit_cycle, hit_avoid)
+        } else {
+            (true, false, false)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_reward_mode_reachable(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        skill_id: &str,
+        reward_mode_id: &str,
+        item_id: &str,
+        mut checks: Option<&mut contexts::Checks>,
+        mut witness: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> (bool, bool, bool) {
+        let (allowed, disallowed, astral_rewards) =
+            if let Some(mode) = catalog.sacrificial_anvil_reward_modes.get(reward_mode_id) {
+                if mode.collectable_weight <= 0.0
+                    || !mode
+                        .collectables
+                        .iter()
+                        .any(|drop| drop.item_id == item_id && drop.weight > 0.0)
+                {
+                    return (false, false, false);
+                }
+                (&mode.allowed_categories, &mode.disallowed_categories, None)
+            } else if let Some(mode) = catalog.astral_offerings_reward_modes.get(reward_mode_id) {
+                (
+                    &mode.allowed_categories,
+                    &mode.disallowed_categories,
+                    Some(&mode.rewards),
+                )
+            } else {
+                return (false, false, false);
+            };
+
+        let mut any_cycle = false;
+        let mut any_avoid = false;
+        let lookup = catalog.acquisition_index.lookup();
+        for recipe in catalog.artisan_recipes.values() {
+            if recipe.skill_id != skill_id
+                || !crate::skills::artisan::category_allowed(
+                    recipe.category.as_deref(),
+                    allowed,
+                    disallowed,
+                )
+                || recipe
+                    .ingredients
+                    .items
+                    .iter()
+                    .any(|item| item.item_id == item_id && item.quantity > 0)
+                || !astral_rewards.is_none_or(|rewards| {
+                    let level = crate::skills::artisan::reward_recipe_level(recipe);
+                    rewards.iter().any(|reward| {
+                        reward.item_id == item_id
+                            && (reward.min_level..=reward.max_level).contains(&level)
+                    })
+                })
+            {
+                continue;
+            }
+            if !self.preview_locked
+                && !evaluate_requirements_with_lookup(
+                    &catalog.effective_artisan_recipe_requirements(recipe),
+                    profile,
+                    lookup,
+                )
+                .is_unlocked()
+            {
+                continue;
+            }
+            let saved = witness.as_ref().map(|w| (w.0.len(), w.1.len()));
+            let (ok, cyc, av) = self.check_costs(
+                catalog,
+                profile,
+                &recipe.ingredients,
+                checks.as_deref_mut(),
+                witness.as_deref_mut(),
+            );
+            if ok {
+                return (true, false, false);
+            }
+            if let (Some((wi_len, ws_len)), Some(w)) = (saved, witness.as_deref_mut()) {
+                w.0.truncate(wi_len);
+                w.1.truncate(ws_len);
+            }
+            if cyc || av {
+                any_cycle |= cyc;
+                any_avoid |= av;
+            }
+        }
+        (false, any_cycle, any_avoid)
+    }
+
+    fn check_candidate_list(
+        &mut self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        sources: &[CandidateSource],
+        target_item_id: Option<&str>,
+        mut checks: Option<&mut contexts::Checks>,
+        mut witness: Option<&mut (Vec<String>, Vec<String>)>,
+    ) -> (bool, bool, bool) {
+        let mut any_cycle = false;
+        let mut any_avoid = false;
+        for src in sources {
+            if let Some(t) = &mut checks {
+                t.source(&src.source_id);
+            }
+            if self.is_avoided_source(&src.source_id) {
+                any_avoid = true;
+                continue;
+            }
+            let Some((req_items, req_currencies, is_reward_mode)) =
+                ReachableSourceCache::check_source_deps_with_opts(
+                    catalog,
+                    profile,
+                    src,
+                    target_item_id,
+                    self.preview_locked,
+                    None,
+                )
+            else {
+                continue;
+            };
+            let saved = witness.as_ref().map(|w| (w.0.len(), w.1.len()));
+            let mut src_cycle = false;
+            let mut src_avoid = false;
+            let mut definite_fail = false;
+            if is_reward_mode
+                && let Some(tid) = target_item_id
+                && let SourceKind::RewardMode {
+                    skill_id,
+                    reward_mode_id,
+                } = &src.kind
+            {
+                let (ok, cyc, av) = self.check_reward_mode_reachable(
+                    catalog,
+                    profile,
+                    skill_id,
+                    reward_mode_id,
+                    tid,
+                    checks.as_deref_mut(),
+                    witness.as_deref_mut(),
+                );
+                if !ok {
+                    if !cyc && !av {
+                        if let (Some((wi_len, ws_len)), Some(w)) = (saved, witness.as_deref_mut()) {
+                            w.0.truncate(wi_len);
+                            w.1.truncate(ws_len);
+                        }
+                        continue;
+                    }
+                    src_cycle |= cyc;
+                    src_avoid |= av;
+                }
+            }
+            for item_id in &req_items {
+                let (ok, cyc, av) = self.check_item(
+                    catalog,
+                    profile,
+                    item_id,
+                    checks.as_deref_mut(),
+                    witness.as_deref_mut(),
+                );
+                if !ok {
+                    if !cyc && !av {
+                        definite_fail = true;
+                        break;
+                    }
+                    src_cycle |= cyc;
+                    src_avoid |= av;
+                }
+            }
+            if !definite_fail {
+                for curr_id in &req_currencies {
+                    let (ok, cyc, av) = self.check_currency(
+                        catalog,
+                        profile,
+                        curr_id,
+                        checks.as_deref_mut(),
+                        witness.as_deref_mut(),
+                    );
+                    if !ok {
+                        if !cyc && !av {
+                            definite_fail = true;
+                            break;
+                        }
+                        src_cycle |= cyc;
+                        src_avoid |= av;
+                    }
+                }
+            }
+            if definite_fail {
+                if let (Some((wi_len, ws_len)), Some(w)) = (saved, witness.as_deref_mut()) {
+                    w.0.truncate(wi_len);
+                    w.1.truncate(ws_len);
+                }
+                continue;
+            }
+            if src_cycle || src_avoid {
+                if let (Some((wi_len, ws_len)), Some(w)) = (saved, witness.as_deref_mut()) {
+                    w.0.truncate(wi_len);
+                    w.1.truncate(ws_len);
+                }
+                any_cycle |= src_cycle;
+                any_avoid |= src_avoid;
+                continue;
+            }
+            if let Some(w) = witness.as_deref_mut() {
+                push_unique_str(&mut w.1, &src.source_id);
+            }
+            return (true, false, false);
+        }
+        (false, any_cycle, any_avoid)
+    }
+}
+
+fn sanitize_loadout_fields_no_bank(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &mut SkillLoadout,
+    reach_cache: &mut ReachableSourceCache,
+    bonus_food_check_ctx: Option<(Option<&str>, Option<&str>)>,
+    keep_as_self_sustain: impl Fn(&str) -> bool,
+) -> Option<String> {
+    // 1. Potion slot
+    let potion_action = loadout.potion.as_ref().and_then(|cfg| {
+        if cfg.depletion_mode != DepletionMode::Deplete {
+            return None;
+        }
+        if cfg.enabled && keep_as_self_sustain(&cfg.item_id) {
+            Some((true, cfg.item_id.clone()))
+        } else {
+            Some((false, cfg.item_id.clone()))
+        }
+    });
+    if let Some((promote, item_id)) = potion_action {
+        if promote {
+            if let Some(cfg) = loadout.potion.as_mut() {
+                cfg.depletion_mode = DepletionMode::SelfSustain;
+                cfg.quantity_override = None;
+            }
+        } else {
+            loadout.toolbelt.retain(|_, id| id != &item_id);
+            loadout.potion = None;
+        }
+    }
+
+    // 2. Extra consumables
+    let mut remove_extra = Vec::new();
+    let mut remove_tb_slots = Vec::new();
+    let mut remove_eq_slots = Vec::new();
+    for (slot_id, cfg) in &mut loadout.extra_consumables {
+        if cfg.depletion_mode != DepletionMode::Deplete {
+            continue;
+        }
+        if cfg.enabled && keep_as_self_sustain(&cfg.item_id) {
+            cfg.depletion_mode = DepletionMode::SelfSustain;
+            cfg.quantity_override = None;
+        } else {
+            if loadout.toolbelt.get(slot_id) == Some(&cfg.item_id) {
+                remove_tb_slots.push(slot_id.clone());
+            }
+            if loadout.equipment.get(slot_id) == Some(&cfg.item_id) {
+                remove_eq_slots.push(slot_id.clone());
+            }
+            remove_extra.push(slot_id.clone());
+        }
+    }
+    for slot_id in remove_extra {
+        loadout.extra_consumables.remove(&slot_id);
+    }
+    for slot_id in remove_tb_slots {
+        loadout.toolbelt.remove(&slot_id);
+    }
+    for slot_id in remove_eq_slots {
+        loadout.equipment.remove(&slot_id);
+    }
+
+    // 3. Bare consumable toolbelt entries not covered by `potion` or `extra_consumables`
+    let bare_tb: Vec<(String, String)> = loadout
+        .toolbelt
+        .iter()
+        .filter(|(slot_id, item_id)| {
+            loadout
+                .potion
+                .as_ref()
+                .is_none_or(|p| p.item_id != **item_id)
+                && !loadout.extra_consumables.contains_key(*slot_id)
+                && !loadout
+                    .extra_consumables
+                    .values()
+                    .any(|c| c.item_id == **item_id)
+                && is_consumable_toolbelt_item(catalog, item_id)
+        })
+        .map(|(s, id)| (s.clone(), id.clone()))
+        .collect();
+    for (slot_id, item_id) in bare_tb {
+        if keep_as_self_sustain(&item_id) {
+            loadout.extra_consumables.insert(
+                slot_id,
+                ConsumableSlotConfig::new(item_id, DepletionMode::SelfSustain),
+            );
+        } else {
+            loadout.toolbelt.remove(&slot_id);
+        }
+    }
+
+    // 4. Bare consumable equipment entries (non-ammo, e.g. lit lanterns)
+    let bare_eq: Vec<String> = loadout
+        .equipment
+        .iter()
+        .filter(|(slot_id, item_id)| {
+            slot_id.as_str() != "MelvorBase:Ammo"
+                && is_consumable_equipment_item(catalog, item_id)
+                && catalog
+                    .items
+                    .get(*item_id)
+                    .and_then(|it| it.capabilities.equipment.as_ref())
+                    .is_none_or(|eq| eq.ammo_type.is_none())
+                && loadout
+                    .ammo
+                    .as_ref()
+                    .is_none_or(|a| a.item_id != **item_id)
+                && !loadout.extra_consumables.contains_key(*slot_id)
+                && !loadout
+                    .extra_consumables
+                    .values()
+                    .any(|c| c.item_id == **item_id)
+        })
+        .map(|(s, _)| s.clone())
+        .collect();
+    for slot_id in bare_eq {
+        loadout.equipment.remove(&slot_id);
+    }
+
+    // 5. Bait / trap / food / ammo / runes / prayers
+    if loadout
+        .bait
+        .as_ref()
+        .is_some_and(|b| b.depletion_mode == DepletionMode::Deplete)
+    {
+        loadout.bait = None;
+    }
+    for slot in [&mut loadout.trap, &mut loadout.ammo] {
+        if let Some(cfg) = slot.as_mut()
+            && cfg.enabled
+            && cfg.depletion_mode == DepletionMode::Deplete
+        {
+            cfg.depletion_mode = DepletionMode::SelfSustain;
+            cfg.quantity_override = None;
+        }
+    }
+    let mut promoted_bonus_food = None;
+    if let Some((check_skill, check_enemy)) = bonus_food_check_ctx {
+        let strip_uncookable_bonus_food = loadout.food.as_ref().is_some_and(|cfg| {
+            cfg.enabled
+                && cfg.depletion_mode == DepletionMode::Deplete
+                && food_has_passive_bonuses(catalog, &cfg.item_id)
+                && !reach_cache.has_repeatable_promoted_bonus_food_source(
+                    catalog,
+                    profile,
+                    check_skill,
+                    check_enemy,
+                    &cfg.item_id,
+                )
+        });
+        if strip_uncookable_bonus_food {
+            loadout.food = None;
+        } else if let Some(cfg) = loadout.food.as_mut()
+            && cfg.enabled
+            && cfg.depletion_mode == DepletionMode::Deplete
+        {
+            cfg.depletion_mode = DepletionMode::SelfSustain;
+            cfg.quantity_override = None;
+        }
+    } else if let Some(cfg) = loadout.food.as_mut()
+        && cfg.enabled
+        && cfg.depletion_mode == DepletionMode::Deplete
+    {
+        if food_has_passive_bonuses(catalog, &cfg.item_id) {
+            promoted_bonus_food = Some(cfg.item_id.clone());
+        }
+        cfg.depletion_mode = DepletionMode::SelfSustain;
+        cfg.quantity_override = None;
+    }
+    promote_bare_ammo_to_self_sustain(catalog, loadout);
+    if loadout.rune_depletion_mode == DepletionMode::Deplete {
+        loadout.rune_depletion_mode = DepletionMode::SelfSustain;
+    }
+    if loadout.prayer_depletion_mode == DepletionMode::Deplete {
+        loadout.prayers.clear();
+    }
+    promoted_bonus_food
+}
+
+/// Promotes `Deplete` combat food/ammo/runes and bare ammo/thrown weapons on Stage-1 combat
+/// presets to `SelfSustain` without stripping combat access toolbelt items (which are filtered
+/// per target enemy/dungeon/area inside `screen_combat_candidate`).
+pub(crate) fn sanitize_combat_preset_no_bank(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &mut SkillLoadout,
+    reach_cache: &mut ReachableSourceCache,
+) {
+    if let Some(cfg) = loadout.ammo.as_mut()
+        && cfg.enabled
+        && cfg.depletion_mode == DepletionMode::Deplete
+    {
+        cfg.depletion_mode = DepletionMode::SelfSustain;
+        cfg.quantity_override = None;
+    }
+    let strip_uncookable_bonus_food = loadout.food.as_ref().is_some_and(|cfg| {
+        cfg.enabled
+            && cfg.depletion_mode == DepletionMode::Deplete
+            && food_has_passive_bonuses(catalog, &cfg.item_id)
+            && !reach_cache.has_repeatable_promoted_bonus_food_source(
+                catalog,
+                profile,
+                Some("MelvorBase:Combat"),
+                None,
+                &cfg.item_id,
+            )
+    });
+    if strip_uncookable_bonus_food {
+        loadout.food = None;
+    } else if let Some(cfg) = loadout.food.as_mut()
+        && cfg.enabled
+        && cfg.depletion_mode == DepletionMode::Deplete
+    {
+        cfg.depletion_mode = DepletionMode::SelfSustain;
+        cfg.quantity_override = None;
+    }
+    promote_bare_ammo_to_self_sustain(catalog, loadout);
+    if loadout.rune_depletion_mode == DepletionMode::Deplete {
+        loadout.rune_depletion_mode = DepletionMode::SelfSustain;
+    }
+    if loadout.prayer_depletion_mode == DepletionMode::Deplete {
+        loadout.prayers.clear();
+    }
+}
+
+/// Returns an idempotent copy of `profile` with bank/consumable stocks cleared and `Deplete`
+/// loadout consumables either stripped (optional boosts) or promoted to `SelfSustain` (stocked
+/// `ToolbeltItemEquipped` access items and required combat/hunting slots). Permanent gear in bank
+/// or equipped slots is mirrored into `owned_items` before stock maps are cleared.
+pub(crate) fn sanitize_profile_for_no_bank(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+) -> PlayerProfile {
+    let mut out = profile.clone();
+    for (item_id, &qty) in &profile.owned_pool.bank_quantities {
+        if qty > 0 && is_permanent_owned_item(catalog, item_id) {
+            out.owned_pool.mark_owned(item_id.clone());
+        }
+    }
+    for lo in out
+        .skill_loadouts
+        .values()
+        .chain(out.slayer_preferences.enemy_loadouts.values())
+    {
+        for item_id in lo.equipment.values().chain(lo.toolbelt.values()) {
+            if is_permanent_owned_item(catalog, item_id) {
+                out.owned_pool.mark_owned(item_id.clone());
+            }
+        }
+    }
+    out.owned_pool.bank_quantities.clear();
+    out.owned_pool.consumable_quantities.clear();
+
+    let mut reach_cache = ReachableSourceCache::default();
+    let mut promoted_bonus_foods: Vec<(bool, String, String)> = Vec::new();
+    let mut skill_access_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (skill_id, loadout) in &mut out.skill_loadouts {
+        let raw_loadout = profile.loadout_for_skill(skill_id);
+        let access_items = skill_access_cache
+            .entry(skill_id.clone())
+            .or_insert_with(|| catalog_skill_access_consumable_items(catalog, skill_id));
+        if let Some(fid) = sanitize_loadout_fields_no_bank(
+            catalog,
+            profile,
+            loadout,
+            &mut reach_cache,
+            None,
+            |item_id| {
+                access_items.contains(item_id)
+                    && profile.toolbelt_quantity_for_loadout(&raw_loadout, item_id) >= 1
+            },
+        ) {
+            promoted_bonus_foods.push((false, skill_id.clone(), fid));
+        }
+    }
+
+    let combat_access = skill_access_cache
+        .entry("MelvorBase:Combat".to_string())
+        .or_insert_with(|| catalog_skill_access_consumable_items(catalog, "MelvorBase:Combat"));
+    for (enemy_id, loadout) in &mut out.slayer_preferences.enemy_loadouts {
+        let raw_loadout = profile.loadout_for_enemy(enemy_id);
+        if let Some(fid) = sanitize_loadout_fields_no_bank(
+            catalog,
+            profile,
+            loadout,
+            &mut reach_cache,
+            None,
+            |item_id| {
+                combat_access.contains(item_id)
+                    && profile.toolbelt_quantity_for_loadout(&raw_loadout, item_id) >= 1
+            },
+        ) {
+            promoted_bonus_foods.push((true, enemy_id.clone(), fid));
+        }
+    }
+
+    out.equipped_toolbelt_items
+        .retain(|item_id, _| !is_consumable_toolbelt_item(catalog, item_id));
+
+    fn slot_food_mut<'a>(
+        p: &'a mut PlayerProfile,
+        is_enemy: bool,
+        key: &str,
+    ) -> Option<&'a mut Option<ConsumableSlotConfig>> {
+        if is_enemy {
+            p.slayer_preferences
+                .enemy_loadouts
+                .get_mut(key)
+                .map(|lo| &mut lo.food)
+        } else {
+            p.skill_loadouts.get_mut(key).map(|lo| &mut lo.food)
+        }
+    }
+    if promoted_bonus_foods.len() == 1 {
+        let (is_enemy, key, fid) = &promoted_bonus_foods[0];
+        if !ReachableSourceCache::default().has_repeatable_item_source(catalog, &out, fid)
+            && let Some(slot) = slot_food_mut(&mut out, *is_enemy, key)
+        {
+            *slot = None;
+        }
+    } else if promoted_bonus_foods.len() > 1 {
+        // Phase 1: per-slot intrinsic reachability (all other promoted bonus foods temporarily removed).
+        let mut saved: Vec<Option<ConsumableSlotConfig>> = promoted_bonus_foods
+            .iter()
+            .map(|(is_enemy, key, _)| {
+                slot_food_mut(&mut out, *is_enemy, key).and_then(Option::take)
+            })
+            .collect();
+        let mut keep = vec![false; promoted_bonus_foods.len()];
+        for (i, (is_enemy, key, fid)) in promoted_bonus_foods.iter().enumerate() {
+            if let Some(slot) = slot_food_mut(&mut out, *is_enemy, key) {
+                *slot = saved[i].take();
+            }
+            keep[i] =
+                ReachableSourceCache::default().has_repeatable_item_source(catalog, &out, fid);
+            if let Some(slot) = slot_food_mut(&mut out, *is_enemy, key) {
+                saved[i] = slot.take();
+            }
+        }
+        let mut surviving: Vec<usize> = Vec::new();
+        for (i, (is_enemy, key, _)) in promoted_bonus_foods.iter().enumerate() {
+            if keep[i] {
+                if let Some(slot) = slot_food_mut(&mut out, *is_enemy, key) {
+                    *slot = saved[i].take();
+                }
+                surviving.push(i);
+            }
+        }
+        // Phase 2: joint fixed-point reachability across surviving promoted slots.
+        loop {
+            let mut removed_pos = None;
+            let mut joint_cache = ReachableSourceCache::default();
+            for (pos, &i) in surviving.iter().enumerate() {
+                let (_, _, fid) = &promoted_bonus_foods[i];
+                if !joint_cache.has_repeatable_item_source(catalog, &out, fid) {
+                    removed_pos = Some(pos);
+                    break;
+                }
+            }
+            if let Some(pos) = removed_pos {
+                let i = surviving.remove(pos);
+                let (is_enemy, key, _) = &promoted_bonus_foods[i];
+                if let Some(slot) = slot_food_mut(&mut out, *is_enemy, key) {
+                    *slot = None;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Strips unrelated `ToolbeltItemEquipped` access consumables for other recipes of the same skill
+/// and enforces No-Bank consumable rules on a source node's effective loadout.
+pub(crate) fn sanitize_loadout_for_source_no_bank(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    kind: &SourceKind,
+    skill_id: Option<&str>,
+    loadout: &mut SkillLoadout,
+) {
+    let required_items: BTreeSet<String> =
+        access::source_required_access_consumables(catalog, profile, loadout, kind, true)
+            .into_iter()
+            .map(|r| r.item_id)
+            .collect();
+    let eff_skill = skill_id
+        .map(String::from)
+        .or_else(|| {
+            source_kind_to_skill_target(catalog, kind, None, None)
+                .map(|t| t.skill_id().to_string())
+        })
+        .or_else(|| {
+            matches!(
+                kind,
+                SourceKind::CombatDrop { .. }
+                    | SourceKind::CombatAreaReward { .. }
+                    | SourceKind::DungeonReward { .. }
+                    | SourceKind::SlayerMaster { .. }
+            )
+            .then(|| "MelvorBase:Combat".to_string())
+        });
+    if let Some(sid) = eff_skill.as_deref() {
+        let skill_access_items = catalog_skill_access_consumable_items(catalog, sid);
+        let mut explicit_infinite: BTreeSet<String> = BTreeSet::new();
+        if let Some(p) = &loadout.potion
+            && p.enabled
+            && p.depletion_mode == DepletionMode::Infinite
+        {
+            explicit_infinite.insert(p.item_id.clone());
+        }
+        for c in loadout.extra_consumables.values() {
+            if c.enabled && c.depletion_mode == DepletionMode::Infinite {
+                explicit_infinite.insert(c.item_id.clone());
+            }
+        }
+        let strip_item = |item_id: &str| {
+            skill_access_items.contains(item_id)
+                && !required_items.contains(item_id)
+                && !explicit_infinite.contains(item_id)
+        };
+        if loadout
+            .potion
+            .as_ref()
+            .is_some_and(|p| strip_item(&p.item_id))
+        {
+            loadout.potion = None;
+        }
+        loadout
+            .extra_consumables
+            .retain(|_, c| !strip_item(&c.item_id));
+        loadout.toolbelt.retain(|_, id| !strip_item(id));
+    }
+    let enemy_override = match kind {
+        SourceKind::CombatDrop { enemy_id, .. } => Some(enemy_id.as_str()),
+        _ => None,
+    };
+    let bonus_skill = if enemy_override.is_some() {
+        None
+    } else {
+        eff_skill.as_deref()
+    };
+    let mut reach_cache = ReachableSourceCache::default();
+    let _ = sanitize_loadout_fields_no_bank(
+        catalog,
+        profile,
+        loadout,
+        &mut reach_cache,
+        Some((bonus_skill, enemy_override)),
+        |item_id| required_items.contains(item_id),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn effective_loadout_for_source(
     catalog: &GameCatalog,
@@ -1335,6 +3065,7 @@ fn effective_loadout_for_source(
     override_cfg: Option<&ChainNodeOverride>,
     selected_hunt: Option<SkillLoadout>,
     promote_thieving_access: bool,
+    no_bank_consumables: bool,
 ) -> SkillLoadout {
     let mut loadout = if let Some(ov) = override_cfg.and_then(|o| o.loadout.clone()).or(selected_hunt) {
         ov
@@ -1460,6 +3191,9 @@ fn effective_loadout_for_source(
             override_cfg,
         );
     }
+    if no_bank_consumables {
+        sanitize_loadout_for_source_no_bank(catalog, profile, kind, skill_id, &mut loadout);
+    }
     loadout
 }
 
@@ -1490,62 +3224,86 @@ fn collect_self_sustain_consumables(
             items.push(id.to_string());
         }
     };
-
-    let check = |slot: &Option<ConsumableSlotConfig>, push: &mut dyn FnMut(&str)| {
-        if let Some(cfg) = slot
-            && cfg.enabled
-            && cfg.depletion_mode == DepletionMode::SelfSustain
-        {
-            push(&cfg.item_id);
+    let mut push_currency = |id: &str| {
+        if !currencies.iter().any(|x| x == id) {
+            currencies.push(id.to_string());
         }
     };
-
-    check(&loadout.potion, &mut push_item);
-    if can_take_damage(kind) {
-        check(&loadout.food, &mut push_item);
-    }
-    check(&loadout.bait, &mut push_item);
-    check(&loadout.trap, &mut push_item);
-    check(&loadout.ammo, &mut push_item);
-    for cfg in loadout.extra_consumables.values() {
-        if cfg.enabled && cfg.depletion_mode == DepletionMode::SelfSustain {
-            push_item(&cfg.item_id);
-        }
-    }
-
-    if matches!(
+    let is_combat = matches!(
         kind,
         SourceKind::CombatDrop { .. }
             | SourceKind::DungeonReward { .. }
             | SourceKind::CombatAreaReward { .. }
             | SourceKind::SlayerMaster { .. }
-    ) {
-        if loadout.rune_depletion_mode == DepletionMode::SelfSustain {
-            let resolved_spell = crate::combat::resolved_loadout_spell_id(
-                catalog,
-                profile,
-                loadout,
-                ignore_unlock_requirements,
-            );
-            if let Some(spell_id) = resolved_spell.as_deref()
-                && let Some(spell) = catalog.magic_spells.get(spell_id)
-            {
-                for rc in &spell.rune_costs {
-                    push_item(&rc.item_id);
+    );
+
+    let mut collect_loadout_ss =
+        |lo: &SkillLoadout, include_food: bool, include_combat_magic_prayer: bool| {
+            let check = |slot: &Option<ConsumableSlotConfig>, push: &mut dyn FnMut(&str)| {
+                if let Some(cfg) = slot
+                    && cfg.enabled
+                    && cfg.depletion_mode == DepletionMode::SelfSustain
+                {
+                    push(&cfg.item_id);
+                }
+            };
+            check(&lo.potion, &mut push_item);
+            if include_food {
+                check(&lo.food, &mut push_item);
+            }
+            check(&lo.bait, &mut push_item);
+            check(&lo.trap, &mut push_item);
+            check(&lo.ammo, &mut push_item);
+            for cfg in lo.extra_consumables.values() {
+                if cfg.enabled && cfg.depletion_mode == DepletionMode::SelfSustain {
+                    push_item(&cfg.item_id);
                 }
             }
-            if let Some(imb_id) = &loadout.magic_imbuement
-                && let Some(imb) = catalog.imbuements.get(imb_id)
-            {
-                for rc in &imb.rune_costs {
-                    push_item(&rc.item_id);
+            if include_combat_magic_prayer {
+                if lo.rune_depletion_mode == DepletionMode::SelfSustain {
+                    let resolved_spell = crate::combat::resolved_loadout_spell_id(
+                        catalog,
+                        profile,
+                        lo,
+                        ignore_unlock_requirements,
+                    );
+                    if let Some(spell_id) = resolved_spell.as_deref()
+                        && let Some(spell) = catalog.magic_spells.get(spell_id)
+                    {
+                        for rc in &spell.rune_costs {
+                            push_item(&rc.item_id);
+                        }
+                    }
+                    if let Some(imb_id) = &lo.magic_imbuement
+                        && let Some(imb) = catalog.imbuements.get(imb_id)
+                    {
+                        for rc in &imb.rune_costs {
+                            push_item(&rc.item_id);
+                        }
+                    }
+                }
+                if !lo.prayers.is_empty() && lo.prayer_depletion_mode == DepletionMode::SelfSustain
+                {
+                    push_currency("MelvorBase:PrayerPoints");
                 }
             }
-        }
-        if !loadout.prayers.is_empty()
-            && loadout.prayer_depletion_mode == DepletionMode::SelfSustain
-        {
-            currencies.push("MelvorBase:PrayerPoints".to_string());
+        };
+
+    collect_loadout_ss(loadout, can_take_damage(kind), is_combat);
+    if let SourceKind::SlayerMaster { master_id } = kind
+        && let Some(prof) = profile
+        && let Some(master) = catalog.slayer_masters.get(master_id)
+    {
+        let (_, available_pool) = crate::combat::slayer::slayer_master_available_enemies(
+            catalog,
+            prof,
+            master,
+            ignore_unlock_requirements,
+        );
+        for (eid, _) in available_pool {
+            if let Some(elo) = prof.slayer_preferences.enemy_loadouts.get(&eid) {
+                collect_loadout_ss(elo, true, true);
+            }
         }
     }
 
@@ -1606,8 +3364,23 @@ pub(crate) fn collect_finite_deplete_consumables_for_profile(
             set.insert(item_id.clone());
         }
     }
-    for item_id in loadout.equipment.values() {
-        if loadout.ammo.as_ref().is_some_and(|a| a.item_id == *item_id) {
+    for (slot_id, item_id) in &loadout.equipment {
+        if loadout
+            .ammo
+            .as_ref()
+            .is_some_and(|a| a.enabled && a.item_id == *item_id)
+        {
+            continue;
+        }
+        if loadout
+            .extra_consumables
+            .get(slot_id)
+            .is_some_and(|c| c.enabled)
+            || loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.enabled && c.item_id == *item_id)
+        {
             continue;
         }
         if catalog
@@ -2066,6 +3839,59 @@ pub(crate) fn source_would_cycle(
     source_cycle_checked(catalog, req, item_id, src, ancestor_items, ancestor_sources, None)
 }
 
+fn self_sustain_passive_foods_for_source(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    kind: &SourceKind,
+    skill_id: Option<&str>,
+    ov: Option<&ChainNodeOverride>,
+    setup: Option<&SkillLoadout>,
+) -> Vec<String> {
+    if !can_take_damage(kind) {
+        return Vec::new();
+    }
+    let loadout = setup.cloned().unwrap_or_else(|| {
+        effective_loadout_for_source(
+            catalog,
+            &req.profile,
+            kind,
+            skill_id,
+            ov,
+            None,
+            false,
+            req.no_bank_consumables,
+        )
+    });
+    let mut foods = Vec::new();
+    let mut push_food = |lo: &SkillLoadout| {
+        if let Some(f) = lo.food.as_ref()
+            && f.enabled
+            && f.depletion_mode == DepletionMode::SelfSustain
+            && food_has_passive_bonuses(catalog, &f.item_id)
+            && !foods.iter().any(|x| x == &f.item_id)
+        {
+            foods.push(f.item_id.clone());
+        }
+    };
+    push_food(&loadout);
+    if let SourceKind::SlayerMaster { master_id } = kind
+        && let Some(master) = catalog.slayer_masters.get(master_id)
+    {
+        let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+            catalog,
+            &req.profile,
+            master,
+            req.preview_locked,
+        );
+        for (eid, _) in pool {
+            if let Some(elo) = req.profile.slayer_preferences.enemy_loadouts.get(&eid) {
+                push_food(elo);
+            }
+        }
+    }
+    foods
+}
+
 fn source_cycle_checked(
     catalog: &GameCatalog,
     req: &ChainRequest,
@@ -2104,33 +3930,61 @@ fn source_cycle_checked(
             return true;
         }
     }
-    if access::is_goal_procurement_mode(&req.mode)
-        && let SourceKind::Gathering {
-            skill_id,
-            recipe_id,
-        } = &src.kind
-        && skill_id == "MelvorBase:Thieving"
+    if (access::is_goal_procurement_mode(&req.mode) || req.no_bank_consumables)
+        && let Some(skill_target) = source_kind_to_skill_target(catalog, &src.kind, None, None)
     {
         let ov = find_override(req, item_id, item_id);
         let loadout = effective_loadout_for_source(
             catalog,
             &req.profile,
             &src.kind,
-            Some(skill_id),
+            Some(skill_target.skill_id()),
             ov,
             None,
-            true,
+            access::is_goal_procurement_mode(&req.mode),
+            req.no_bank_consumables,
         );
-        for req_cons in access::thieving_self_sustain_access_consumables(
+        for req_cons in access::skill_self_sustain_access_consumables(
             catalog,
             &req.profile,
             &loadout,
-            recipe_id,
+            &skill_target,
         ) {
             if let Some(t) = &mut checks {
                 t.item(&req_cons.item_id);
             }
             if ancestor_items.iter().any(|a| a == &req_cons.item_id) {
+                return true;
+            }
+        }
+    }
+    if can_take_damage(&src.kind) {
+        let ov = find_override(req, item_id, item_id);
+        for fid in self_sustain_passive_foods_for_source(
+            catalog,
+            req,
+            &src.kind,
+            src.skill_id.as_deref(),
+            ov,
+            None,
+        ) {
+            if let Some(t) = &mut checks {
+                t.item(&fid);
+            }
+            if ancestor_items.iter().any(|a| a == &fid) {
+                return true;
+            }
+            let (reachable, hit_avoid) = ReachableSourceCache::item_avoiding_cycle_status(
+                catalog,
+                &req.profile,
+                &fid,
+                ancestor_items,
+                ancestor_sources,
+                Some(&src.source_id),
+                req.preview_locked,
+                checks.as_deref_mut(),
+            );
+            if !reachable && hit_avoid {
                 return true;
             }
         }
@@ -2220,14 +4074,36 @@ pub(crate) fn source_kind_to_skill_target(
             }),
             "MelvorBase:Astrology" => {
                 // `recipe_id` may be a constellation ID or an AstrologyItemEvent ID
+                let min_level = |c: &mi2_data::AstrologyConstellation| -> u32 {
+                    c.requirements
+                        .iter()
+                        .filter_map(|r| match &r.kind {
+                            RequirementKind::Level { skill_id, level }
+                                if skill_id == "MelvorBase:Astrology" =>
+                            {
+                                Some(*level)
+                            }
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(1)
+                };
                 let cid = if catalog.astrology_constellations.contains_key(recipe_id) {
                     recipe_id.clone()
                 } else {
                     catalog
                         .astrology_constellations
                         .values()
-                        .find(|c| c.events.iter().any(|e| e == recipe_id))
-                        .or_else(|| catalog.astrology_constellations.values().next())
+                        .filter(|c| c.events.iter().any(|e| e == recipe_id))
+                        .min_by(|a, b| min_level(a).cmp(&min_level(b)).then_with(|| a.id.cmp(&b.id)))
+                        .or_else(|| {
+                            catalog
+                                .astrology_constellations
+                                .values()
+                                .min_by(|a, b| {
+                                    min_level(a).cmp(&min_level(b)).then_with(|| a.id.cmp(&b.id))
+                                })
+                        })
                         .map(|c| c.id.clone())?
                 };
                 Some(SkillActionTarget::Astrology {
@@ -2809,14 +4685,9 @@ fn estimate_source_unit_standalone(
             ..SkillSimConfig::default()
         };
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51A7_E571);
-        let mut adjusted_loadout;
-        let probe_loadout = if matches!(skill_target, SkillActionTarget::Thieving { .. }) {
-            adjusted_loadout = loadout.clone();
-            access::apply_self_sustain_min_qty(catalog, profile, loadout, &mut adjusted_loadout, kind);
-            &adjusted_loadout
-        } else {
-            loadout
-        };
+        let mut adjusted_loadout = loadout.clone();
+        access::apply_self_sustain_min_qty(catalog, profile, loadout, &mut adjusted_loadout, kind);
+        let probe_loadout = &adjusted_loadout;
         let quote = probes::skill(probes, &skill_target, probe_loadout, preview_locked, || {
             simulate_skill_trial(
                 catalog,
@@ -2996,42 +4867,40 @@ fn estimate_source_unit_standalone(
                 }
             }
         }
-        if let SkillActionTarget::Thieving { recipe_id } = &skill_target {
-            for req_cons in access::thieving_self_sustain_access_consumables(
-                catalog,
-                profile,
-                loadout,
-                recipe_id,
-            ) {
-                let spent = out
-                    .consumables_consumed
-                    .get(&req_cons.item_id)
-                    .copied()
-                    .unwrap_or(0);
-                let peak = out
-                    .preserved_consumable_peaks
-                    .get(&req_cons.item_id)
-                    .copied()
-                    .unwrap_or(0);
-                let startup = u64::from(req_cons.min_quantity.max(1));
-                let required = spent
-                    .max(peak)
-                    .max(spent.saturating_add(startup.saturating_sub(1)))
-                    .max(startup);
-                if required > 0 && supplies.insert(req_cons.item_id.clone()) {
-                    let min_req = if spent == 0 {
-                        peak.max(startup)
-                    } else {
-                        startup
-                    };
-                    push_dep(
-                        &mut item_deps,
-                        req_cons.item_id,
-                        spent as f64 / denom_qty,
-                        min_req,
-                        required as f64 / denom_qty,
-                    );
-                }
+        for req_cons in access::skill_self_sustain_access_consumables(
+            catalog,
+            profile,
+            loadout,
+            &skill_target,
+        ) {
+            let spent = out
+                .consumables_consumed
+                .get(&req_cons.item_id)
+                .copied()
+                .unwrap_or(0);
+            let peak = out
+                .preserved_consumable_peaks
+                .get(&req_cons.item_id)
+                .copied()
+                .unwrap_or(0);
+            let startup = u64::from(req_cons.min_quantity.max(1));
+            let required = spent
+                .max(peak)
+                .max(spent.saturating_add(startup.saturating_sub(1)))
+                .max(startup);
+            if required > 0 && supplies.insert(req_cons.item_id.clone()) {
+                let min_req = if spent == 0 {
+                    peak.max(startup)
+                } else {
+                    startup
+                };
+                push_dep(
+                    &mut item_deps,
+                    req_cons.item_id,
+                    spent as f64 / denom_qty,
+                    min_req,
+                    required as f64 / denom_qty,
+                );
             }
         }
         for (cid, &q) in &out.consumables_consumed {
@@ -3352,14 +5221,19 @@ fn memo_compatible(
 }
 
 type HuntKey = (Option<String>, Option<String>);
-type StandaloneKey = (String, String, String, Option<HuntKey>, Option<u64>);
-type FiniteMemoKey = (String, u64, bool, u8);
+type FiniteSubKey = (u64, bool, u8);
+type FiniteMemoMap = rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<FiniteSubKey, MemoUnitResult>>;
+type StandaloneSubKey = (String, Option<HuntKey>, Option<u64>);
+type StandaloneMap = rustc_hash::FxHashMap<
+    String,
+    rustc_hash::FxHashMap<String, Vec<(StandaloneSubKey, StandaloneProbeResult)>>,
+>;
 
 fn hunt_key(kit: &SkillLoadout) -> HuntKey {
     (kit.trap.as_ref().map(|s| s.item_id.clone()), kit.bait.as_ref().map(|s| s.item_id.clone()))
 }
 
-type CandidatePrices = HashMap<Option<String>, HashMap<StandaloneKey, StandaloneProbeResult>>;
+type CandidatePrices = rustc_hash::FxHashMap<Option<String>, StandaloneMap>;
 
 /// Repeated quantity orders from one immutable mastery pricing profile
 /// share only source lists and unexpanded activity rates. Each order still
@@ -3385,18 +5259,20 @@ struct DagOptimizer<'a> {
     /// True if `req.node_overrides` contains any path-qualified (`a/b`) override key.
     has_path_overrides: bool,
     /// Memoized unconstrained optimal `(source_id, UnitEstimate, subtree footprint)` for items at ANY depth.
-    item_memo: HashMap<String, MemoUnitResult>,
+    item_memo: rustc_hash::FxHashMap<String, MemoUnitResult>,
     /// Memoized unconstrained optimal `(source_id, UnitEstimate, subtree footprint)` for currencies at ANY depth.
-    curr_memo: HashMap<String, MemoUnitResult>,
-    /// Bounded finite-demand memo keyed by `(item_id, demand_units, bank_drawn, hunting_depth)`.
-    finite_item_memo: HashMap<FiniteMemoKey, MemoUnitResult>,
-    /// Bounded finite-demand memo keyed by `(currency_id, demand_units, bank_drawn, hunting_depth)`.
-    finite_curr_memo: HashMap<FiniteMemoKey, MemoUnitResult>,
+    curr_memo: rustc_hash::FxHashMap<String, MemoUnitResult>,
+    /// Bounded finite-demand memo keyed by `item_id -> (demand_units, bank_drawn, hunting_depth)`.
+    finite_item_memo: FiniteMemoMap,
+    /// Bounded finite-demand memo keyed by `currency_id -> (demand_units, bank_drawn, hunting_depth)`.
+    finite_curr_memo: FiniteMemoMap,
+    finite_item_memo_len: usize,
+    finite_curr_memo_len: usize,
     /// Remaining finite-demand cache-miss budget for this pass (prevents diamond blowups).
     finite_eval_budget: usize,
     /// Different Hunting setups can have both different speeds and different
     /// dependency trees. Cache their individual probes, never a chosen setup.
-    standalone_cache: HashMap<StandaloneKey, StandaloneProbeResult>,
+    standalone_cache: StandaloneMap,
     /// Estimated GP or XP per hour of the finished order.
     time_price: f64,
     /// Price only the missing portion of a finite bill. The replenishment
@@ -3414,7 +5290,7 @@ struct DagOptimizer<'a> {
 struct HuntingSupplies {
     depth: u8,
     requested: BTreeSet<String>,
-    quotes: HashMap<String, MemoUnitResult>,
+    quotes: rustc_hash::FxHashMap<String, MemoUnitResult>,
     contexts: contexts::Contexts,
 }
 
@@ -3438,6 +5314,8 @@ impl DagOptimizer<'_> {
         let currencies = std::mem::take(&mut self.curr_memo);
         let finite_items = std::mem::take(&mut self.finite_item_memo);
         let finite_currencies = std::mem::take(&mut self.finite_curr_memo);
+        let finite_items_len = std::mem::take(&mut self.finite_item_memo_len);
+        let finite_currencies_len = std::mem::take(&mut self.finite_curr_memo_len);
         let prev_depth = self.hunting.depth;
         self.hunting.depth = MAX_HUNTING_FINITE_DEPTH;
         let mut round = 0;
@@ -3481,6 +5359,8 @@ impl DagOptimizer<'_> {
         self.curr_memo = currencies;
         self.finite_item_memo = finite_items;
         self.finite_curr_memo = finite_currencies;
+        self.finite_item_memo_len = finite_items_len;
+        self.finite_curr_memo_len = finite_currencies_len;
     }
 }
 
@@ -3513,12 +5393,14 @@ impl<'a> DagOptimizer<'a> {
             schedule: req.effective_afk_schedule(),
             target_skill_id,
             has_path_overrides,
-            item_memo: HashMap::new(),
-            curr_memo: HashMap::new(),
-            finite_item_memo: HashMap::new(),
-            finite_curr_memo: HashMap::new(),
+            item_memo: rustc_hash::FxHashMap::default(),
+            curr_memo: rustc_hash::FxHashMap::default(),
+            finite_item_memo: rustc_hash::FxHashMap::default(),
+            finite_curr_memo: rustc_hash::FxHashMap::default(),
+            finite_item_memo_len: 0,
+            finite_curr_memo_len: 0,
             finite_eval_budget: MAX_FINITE_EVAL_BUDGET,
-            standalone_cache: HashMap::new(),
+            standalone_cache: rustc_hash::FxHashMap::default(),
             time_price: 0.0,
             price_shortfall: true,
             seeding_currency: false,
@@ -3531,6 +5413,8 @@ impl<'a> DagOptimizer<'a> {
         self.curr_memo.clear();
         self.finite_item_memo.clear();
         self.finite_curr_memo.clear();
+        self.finite_item_memo_len = 0;
+        self.finite_curr_memo_len = 0;
         self.finite_eval_budget = MAX_FINITE_EVAL_BUDGET;
     }
 
@@ -3704,28 +5588,48 @@ impl<'a> DagOptimizer<'a> {
                 (path_key.is_none() && self.req.node_overrides.contains_key(item_id))
                     .then_some(item_id)
             })
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         let passive_quantity = finite_demand
             .filter(|_| self.price_shortfall)
             .and_then(|fd| passive_quote_quantity(self.catalog, &cand.kind, item_id, fd.units));
-        let cache_key = (
-            item_id.to_string(),
-            cand.source_id.clone(),
-            cache_ov_key,
-            setup.map(hunt_key),
-            passive_quantity,
-        );
-        let computed = if let Some(hit) = self.standalone_cache.get(&cache_key) {
-            hit.clone()
+        let hunt_k = setup.map(hunt_key);
+        let find_probe = |map: &StandaloneMap| -> Option<StandaloneProbeResult> {
+            map.get(item_id)
+                .and_then(|m| m.get(&cand.source_id))
+                .and_then(|list| {
+                    list.iter()
+                        .find(|((ov_k, hk, pq), _)| {
+                            ov_k.as_str() == cache_ov_key && *hk == hunt_k && *pq == passive_quantity
+                        })
+                        .map(|(_, v)| v.clone())
+                })
+        };
+        let insert_probe = |map: &mut StandaloneMap, sub_k: StandaloneSubKey, val: StandaloneProbeResult| {
+            let list = map
+                .entry(item_id.to_string())
+                .or_default()
+                .entry(cand.source_id.clone())
+                .or_default();
+            if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == &sub_k) {
+                *slot = val;
+            } else {
+                list.push((sub_k, val));
+            }
+        };
+        let computed = if let Some(hit) = find_probe(&self.standalone_cache) {
+            hit
         } else if let Some(hit) = self
             .order_prices
             .as_ref()
             .and_then(|p| p.get(&self.target_skill_id))
-            .and_then(|map| map.get(&cache_key))
+            .and_then(find_probe)
         {
-            self.standalone_cache.insert(cache_key, hit.clone());
-            hit.clone()
+            insert_probe(
+                &mut self.standalone_cache,
+                (cache_ov_key.to_string(), hunt_k, passive_quantity),
+                hit.clone(),
+            );
+            hit
         } else {
             let loadout = setup.cloned().unwrap_or_else(|| {
                 effective_loadout_for_source(
@@ -3736,6 +5640,7 @@ impl<'a> DagOptimizer<'a> {
                     ov,
                     None,
                     access::is_goal_procurement_mode(&self.req.mode),
+                    self.req.no_bank_consumables,
                 )
             });
             let fishing_prio = match &self.req.target {
@@ -3785,13 +5690,15 @@ impl<'a> DagOptimizer<'a> {
                 passive_quantity,
                 self.probes.as_ref(),
             );
+            let sub_k = (cache_ov_key.to_string(), hunt_k, passive_quantity);
             if let Some(shared) = self.order_prices.as_mut() {
-                shared
-                    .entry(self.target_skill_id.clone())
-                    .or_default()
-                    .insert(cache_key.clone(), computed.clone());
+                insert_probe(
+                    shared.entry(self.target_skill_id.clone()).or_default(),
+                    sub_k.clone(),
+                    computed.clone(),
+                );
             }
-            self.standalone_cache.insert(cache_key, computed.clone());
+            insert_probe(&mut self.standalone_cache, sub_k, computed.clone());
             computed
         };
         (computed, passive_quantity.is_some())
@@ -3845,7 +5752,7 @@ impl<'a> DagOptimizer<'a> {
                     && self.req.objective != ObjectiveMetric::BestAfkSchedule;
                 let any_viable = setups.iter().any(|(_, kit)| {
                     let adjusted;
-                    let kit = if ov.is_some() {
+                    let kit = if ov.is_some() || self.req.no_bank_consumables {
                         adjusted = effective_loadout_for_source(
                             self.catalog,
                             &self.req.profile,
@@ -3854,6 +5761,7 @@ impl<'a> DagOptimizer<'a> {
                             ov,
                             Some(kit.clone()),
                             false,
+                            self.req.no_bank_consumables,
                         );
                         &adjusted
                     } else {
@@ -3905,9 +5813,16 @@ impl<'a> DagOptimizer<'a> {
             }
             for (_, kit) in setups.iter() {
                 let adjusted;
-                let kit = if ov.is_some() {
+                let kit = if ov.is_some() || self.req.no_bank_consumables {
                     adjusted = effective_loadout_for_source(
-                        self.catalog, &self.req.profile, &cand.kind, Some(skill_id), ov, Some(kit.clone()), false,
+                        self.catalog,
+                        &self.req.profile,
+                        &cand.kind,
+                        Some(skill_id),
+                        ov,
+                        Some(kit.clone()),
+                        false,
+                        self.req.no_bank_consumables,
                     );
                     &adjusted
                 } else {
@@ -4118,6 +6033,32 @@ impl<'a> DagOptimizer<'a> {
 
         let mut used_items = vec![item_id.to_string()];
         let mut used_sources = vec![cand.source_id.clone()];
+        if can_take_damage(&cand.kind) {
+            for fid in self_sustain_passive_foods_for_source(
+                self.catalog,
+                self.req,
+                &cand.kind,
+                cand.skill_id.as_deref(),
+                ov,
+                setup,
+            ) {
+                push_unique_str(&mut used_items, &fid);
+                if let Some((w_items, w_sources)) =
+                    ReachableSourceCache::find_repeatable_item_witness_avoiding(
+                        self.catalog,
+                        &self.req.profile,
+                        &fid,
+                        ancestor_items,
+                        ancestor_sources,
+                        Some(&cand.source_id),
+                        self.req.preview_locked,
+                    )
+                {
+                    extend_unique_strs(&mut used_items, &w_items);
+                    extend_unique_strs(&mut used_sources, &w_sources);
+                }
+            }
+        }
         let mut hit_external_cycle = false;
         let hunting_input = matches!(&cand.kind, SourceKind::Gathering { skill_id, .. }
             if skill_id == "MelvorBase:Hunting");
@@ -4909,13 +6850,12 @@ impl<'a> DagOptimizer<'a> {
             } else {
                 &self.finite_item_memo
             };
-            let key = (
-                item_id.to_string(),
+            let sub_key = (
                 ceil_finite(fd.units).max(1),
                 fd.bank_drawn,
                 self.hunting.depth,
             );
-            if let Some(cached) = finite_map.get(&key)
+            if let Some(cached) = finite_map.get(item_id).and_then(|m| m.get(&sub_key))
                 && memo_compatible(cached, proper_anc_items, ancestor_sources)
             {
                 return Some((cached, true));
@@ -4951,19 +6891,25 @@ impl<'a> DagOptimizer<'a> {
                 }
             } else {
                 entry.quantity_invariant = false;
-                let map = if is_currency {
-                    &mut self.finite_curr_memo
+                let (map, len) = if is_currency {
+                    (&mut self.finite_curr_memo, &mut self.finite_curr_memo_len)
                 } else {
-                    &mut self.finite_item_memo
+                    (&mut self.finite_item_memo, &mut self.finite_item_memo_len)
                 };
-                if map.len() < MAX_FINITE_MEMO_TOTAL {
-                    let key = (
-                        item_id.to_string(),
+                if *len < MAX_FINITE_MEMO_TOTAL {
+                    let sub_key = (
                         ceil_finite(fd.units).max(1),
                         fd.bank_drawn,
                         self.hunting.depth,
                     );
-                    map.insert(key, entry);
+                    if map
+                        .entry(item_id.to_string())
+                        .or_default()
+                        .insert(sub_key, entry)
+                        .is_none()
+                    {
+                        *len += 1;
+                    }
                 }
             }
         } else {
@@ -5369,15 +7315,20 @@ impl<'a> DagOptimizer<'a> {
         let passive_quantity = units.and_then(|n| passive_quote_quantity(
             self.catalog, &node.source_kind, &node.item_id, n,
         ));
-        let cache_key = (
-            node.item_id.clone(),
-            node.source_id.clone(),
-            cache_ov_key,
-            node.auto_hunt.then(|| hunt_key(&node.loadout)),
-            passive_quantity,
-        );
-        if let Some(hit) = self.standalone_cache.get(&cache_key) {
-            return hit.clone();
+        let hunt_k = node.auto_hunt.then(|| hunt_key(&node.loadout));
+        if let Some(hit) = self
+            .standalone_cache
+            .get(&node.item_id)
+            .and_then(|m| m.get(&node.source_id))
+            .and_then(|list| {
+                list.iter()
+                    .find(|((ov_k, hk, pq), _)| {
+                        ov_k.as_str() == cache_ov_key && *hk == hunt_k && *pq == passive_quantity
+                    })
+                    .map(|(_, v)| v.clone())
+            })
+        {
+            return hit;
         }
         let hint = if matches!(
             &node.source_kind,
@@ -5418,7 +7369,18 @@ impl<'a> DagOptimizer<'a> {
             passive_quantity,
             self.probes.as_ref(),
         );
-        self.standalone_cache.insert(cache_key, computed.clone());
+        let sub_k = (cache_ov_key, hunt_k, passive_quantity);
+        let list = self
+            .standalone_cache
+            .entry(node.item_id.clone())
+            .or_default()
+            .entry(node.source_id.clone())
+            .or_default();
+        if let Some((_, slot)) = list.iter_mut().find(|(k, _)| k == &sub_k) {
+            *slot = computed.clone();
+        } else {
+            list.push((sub_k, computed.clone()));
+        }
         computed
     }
 
@@ -6369,6 +8331,16 @@ fn price_order(
     pricing: Option<&mut OrderPrices>,
     price_shortfall: bool,
 ) -> Result<ResolvedDagPlan, String> {
+    let sanitized_req;
+    let req = if req.no_bank_consumables {
+        let mut r = req.clone();
+        r.profile = sanitize_profile_for_no_bank(catalog, &req.profile);
+        r.use_bank_for_submaterials = false;
+        sanitized_req = r;
+        &sanitized_req
+    } else {
+        req
+    };
     debug_assert!(pricing.is_none() || (
         matches!(req.mode, CalcMode::TargetQuantity(_))
         && matches!(req.target, ChainTarget::Item { .. } | ChainTarget::Currency { .. })
@@ -6425,10 +8397,11 @@ fn price_order(
     let schedule = optimizer.schedule.clone();
 
     optimizer.price_shortfall = price_shortfall;
-    optimizer.price_time();
-
     let (root_item_id, root_is_currency, root_cand, root_reason, root_cycle, root_cycle_note) =
-        infer_root_source_and_item(catalog, req, &mut optimizer)?;
+        match optimizer.price_time() {
+            Some(resolved) => resolved,
+            None => infer_root_source_and_item(catalog, req, &mut optimizer)?,
+        };
 
     let target_skill_id = req
         .target_skill_id
@@ -6834,15 +8807,16 @@ fn expand_dag_node(
         None
     };
     let auto_hunt = selected_hunt.is_some();
-    let loadout = selected_hunt.map(|s| *s).unwrap_or_else(|| effective_loadout_for_source(
+    let loadout = effective_loadout_for_source(
         catalog,
         &req.profile,
         &source_kind,
         cand.skill_id.as_deref(),
         ov.as_ref(),
-        None,
+        selected_hunt.map(|s| *s),
         access::is_goal_procurement_mode(&req.mode),
-    ));
+        req.no_bank_consumables,
+    );
     let timed_yield = select_timed_agility_path(
         catalog,
         &req.profile,
@@ -6854,13 +8828,36 @@ fn expand_dag_node(
     let bank_only = matches!(cand.kind, SourceKind::UseBankStock);
     let bank_pinned = bank_only && bank_is_pinned(req, &item_id, ov.as_ref());
     let use_bank_first = !dedicated_harvest && should_use_bank_first(req, is_root, ov.as_ref(), bank_only, bank_pinned);
-    let (ss_items, ss_currencies) = collect_self_sustain_consumables(
+    let (mut ss_items, ss_currencies) = collect_self_sustain_consumables(
         catalog,
         Some(&req.profile),
         &loadout,
         &source_kind,
         req.preview_locked,
     );
+    // A 100%-safe Thieving target consumes zero food, so do not expand a Farming/Cooking
+    // food supply subtree for plain healing food (keeping fixed-duration SteadyState trials
+    // intact in No Bank mode). Passive-bonus food (e.g. CombinationPizza / Sushi) stays in
+    // `ss_items` so unowned/uncookable food can never leak free bonuses without a supply node.
+    if let SourceKind::Gathering {
+        skill_id,
+        recipe_id,
+    } = &source_kind
+        && skill_id == "MelvorBase:Thieving"
+        && let Some(food) = loadout.food.as_ref().filter(|f| f.enabled)
+        && !food_has_passive_bonuses(catalog, &food.item_id)
+        && let Some(recipe) = catalog.thieving_recipes.get(recipe_id)
+        && !crate::thieving_advisor::evaluate_thieving_advisory(
+            catalog,
+            &req.profile,
+            &loadout,
+            recipe,
+            0.0,
+        )
+        .needs_food
+    {
+        ss_items.retain(|id| id != &food.item_id);
+    }
     let mut self_sustain_set: BTreeSet<String> = ss_items.iter().cloned().collect();
     self_sustain_set.extend(ss_currencies.iter().cloned());
 
@@ -7439,14 +9436,14 @@ fn consumable_qty_override_for_item(loadout: &SkillLoadout, item_id: &str) -> Op
     .into_iter()
     .flatten()
     {
-        if slot.item_id == item_id && slot.quantity_override.is_some() {
+        if slot.enabled && slot.item_id == item_id && slot.quantity_override.is_some() {
             return slot.quantity_override;
         }
     }
     loadout
         .extra_consumables
         .values()
-        .find(|c| c.item_id == item_id && c.quantity_override.is_some())
+        .find(|c| c.enabled && c.item_id == item_id && c.quantity_override.is_some())
         .and_then(|c| c.quantity_override)
 }
 
@@ -7567,7 +9564,31 @@ pub(crate) fn simulate_chain_trial(
     trial_seed: u64,
     capture_stats: bool,
 ) -> ChainTrialSample {
-    let mut sample = simulate_chain_trial_at(
+    let sanitized_req;
+    let req = if req.no_bank_consumables {
+        let mut r = req.clone();
+        r.profile = sanitize_profile_for_no_bank(catalog, &req.profile);
+        r.use_bank_for_submaterials = false;
+        sanitized_req = r;
+        &sanitized_req
+    } else {
+        req
+    };
+    simulate_chain_trial_presanitized(catalog, req, plan, cache, trial_seed, capture_stats)
+}
+
+/// Same as [`simulate_chain_trial`], assuming `req.profile` has already been sanitized for
+/// `no_bank_consumables` (e.g., once before a multi-trial Rayon loop). Preserves
+/// `req.no_bank_consumables` for any downstream checks.
+pub(crate) fn simulate_chain_trial_presanitized(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    plan: &ResolvedDagPlan,
+    cache: Option<&MicroBracketCache>,
+    trial_seed: u64,
+    capture_stats: bool,
+) -> ChainTrialSample {
+    let mut sample = simulate_chain_trial_at_presanitized(
         catalog, req, plan, cache, trial_seed, capture_stats,
         PassiveStartSchedule::default(),
     );
@@ -7625,7 +9646,7 @@ pub(crate) fn simulate_chain_trial(
             break;
         }
         seen.push(starts);
-        sample = simulate_chain_trial_at(
+        sample = simulate_chain_trial_at_presanitized(
             catalog, req, plan, cache, trial_seed, capture_stats,
             PassiveStartSchedule { base_hours: 0., by_node: seen.last() },
         );
@@ -7637,6 +9658,36 @@ pub(crate) fn simulate_chain_trial(
 
 /// Top-level trial dispatcher anchoring passive nodes to `passive_starts`.
 pub(crate) fn simulate_chain_trial_at(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    plan: &ResolvedDagPlan,
+    cache: Option<&MicroBracketCache>,
+    trial_seed: u64,
+    capture_stats: bool,
+    passive_starts: PassiveStartSchedule<'_>,
+) -> ChainTrialSample {
+    let sanitized_req;
+    let req = if req.no_bank_consumables {
+        let mut r = req.clone();
+        r.profile = sanitize_profile_for_no_bank(catalog, &req.profile);
+        r.use_bank_for_submaterials = false;
+        sanitized_req = r;
+        &sanitized_req
+    } else {
+        req
+    };
+    simulate_chain_trial_at_presanitized(
+        catalog,
+        req,
+        plan,
+        cache,
+        trial_seed,
+        capture_stats,
+        passive_starts,
+    )
+}
+
+fn simulate_chain_trial_at_presanitized(
     catalog: &GameCatalog,
     req: &ChainRequest,
     plan: &ResolvedDagPlan,
@@ -8299,6 +10350,7 @@ fn execute_dag_node_demand(
     let mut item_child_demands: BTreeMap<String, u64> = BTreeMap::new();
     let mut cons_child_demands: BTreeMap<String, u64> = BTreeMap::new();
     let mut required_on_preserve = BTreeMap::new();
+    let mut slayer_fought_enemies: BTreeSet<String> = BTreeSet::new();
     samples[node_idx].qty_farmed += remaining as f64;
 
     match &node.source_kind {
@@ -8529,14 +10581,12 @@ fn execute_dag_node_demand(
                             *cons_child_demands.entry(f.item_id.clone()).or_insert(0) +=
                                 res.food_consumed;
                         }
-                        if let SkillActionTarget::Thieving { recipe_id } = &st
-                            && (res.sub_actions_performed > 0 || res.actions_completed > 0)
-                        {
-                            for req_cons in access::thieving_self_sustain_access_consumables(
+                        if res.sub_actions_performed > 0 || res.actions_completed > 0 {
+                            for req_cons in access::skill_self_sustain_access_consumables(
                                 catalog,
                                 &plan.active_working_profile,
                                 &node.loadout,
-                                recipe_id,
+                                &st,
                             ) {
                                 if !node.self_sustain_items.contains(&req_cons.item_id) {
                                     continue;
@@ -8626,6 +10676,9 @@ fn execute_dag_node_demand(
                         }
                     }
                 } else {
+                    let by_duration = node_idx == plan.root_idx
+                        && matches!(req.mode, CalcMode::SteadyState)
+                        && matches!(st, SkillActionTarget::Thieving { .. });
                     let by_actions = is_activity_root || use_actions_for_skill_goal(req, node);
                     let mut need = remaining;
                     loop {
@@ -8636,7 +10689,9 @@ fn execute_dag_node_demand(
                         } else {
                             plan.probe_units(catalog, node, need)
                         };
-                        let stop = if by_traps {
+                        let stop = if by_duration {
+                            StopCondition::DurationHours(req.steady_state_hours.max(0.05))
+                        } else if by_traps {
                             if let Some(trap) = &mut sim_loadout.trap {
                                 trap.depletion_mode = DepletionMode::Deplete;
                                 trap.quantity_override = Some(sampled);
@@ -8664,7 +10719,7 @@ fn execute_dag_node_demand(
                         let mut res =
                             simulate_skill_trial(catalog, &ledger.active, &sim_loadout, &st, &cfg, rng);
                         let projection = order::Projection { catalog, node, ledger };
-                        let split = sampled < need && res.deaths == 0 && if by_traps {
+                        let split = !by_duration && sampled < need && res.deaths == 0 && if by_traps {
                             projection.project_traps(&mut res, need, sampled, &mut sim_loadout)
                         } else {
                             !by_actions && projection.project_skill(&mut res, need, sampled, &mut sim_loadout)
@@ -8723,6 +10778,11 @@ fn execute_dag_node_demand(
                         &cfg,
                         rng,
                     ).into_inventory();
+                    for (eid, b) in &res.per_enemy {
+                        if b.kills > 0 || b.elapsed_hours > 0.0 || b.deaths > 0 {
+                            slayer_fought_enemies.insert(eid.clone());
+                        }
+                    }
                     samples[node_idx].active_hours += res.elapsed_hours;
                     samples[node_idx].actions_completed += res.total_kills as f64;
                     samples[node_idx].replay_sub_actions += res.player_attacks_performed;
@@ -8751,23 +10811,18 @@ fn execute_dag_node_demand(
                             res.required_prayer_points
                         } else {
                             let item_peak = res.required_items.get(id).copied().unwrap_or(0);
-                            let food_peak = res
-                                .food_required_by_item
-                                .get(id)
-                                .copied()
-                                .unwrap_or(0)
-                                .max(
-                                    if node
-                                        .loadout
-                                        .food
-                                        .as_ref()
-                                        .is_some_and(|f| f.item_id == *id)
-                                    {
-                                        res.food_required
-                                    } else {
-                                        0
-                                    },
-                                );
+                            let food_peak = if !res.food_required_by_item.is_empty() {
+                                res.food_required_by_item.get(id).copied().unwrap_or(0)
+                            } else if node
+                                .loadout
+                                .food
+                                .as_ref()
+                                .is_some_and(|f| f.enabled && f.item_id == *id)
+                            {
+                                res.food_required
+                            } else {
+                                0
+                            };
                             item_peak.max(food_peak)
                         };
                         if peak > 0 {
@@ -8867,11 +10922,13 @@ fn execute_dag_node_demand(
                                     res.required_prayer_points
                                 } else {
                                     let item_peak = res.required_items.get(id).copied().unwrap_or(0);
-                                    let food_peak = if node
+                                    let food_peak = if !res.food_required_by_item.is_empty() {
+                                        res.food_required_by_item.get(id).copied().unwrap_or(0)
+                                    } else if node
                                         .loadout
                                         .food
                                         .as_ref()
-                                        .is_some_and(|f| f.item_id == *id)
+                                        .is_some_and(|f| f.enabled && f.item_id == *id)
                                     {
                                         res.food_required
                                     } else {
@@ -8946,6 +11003,7 @@ fn execute_dag_node_demand(
                                 &batch_cfg,
                                 rng,
                             ).into_inventory();
+                            slayer_fought_enemies.extend(res.slayer_fought_enemies.iter().cloned());
                             let done = match &ct {
                                 CombatTarget::Dungeon(_) => res.dungeon_clears,
                                 _ => res.kills,
@@ -9006,6 +11064,7 @@ fn execute_dag_node_demand(
                                 &cfg,
                                 rng,
                             ).into_inventory();
+                            slayer_fought_enemies.extend(res.slayer_fought_enemies.iter().cloned());
                             let split = !by_actions && sampled < need && res.deaths == 0
                                 && (order::Projection { catalog, node, ledger }).project_loot(&mut res, need, sampled, &sim_loadout);
                             record_combat_batch(
@@ -9028,6 +11087,42 @@ fn execute_dag_node_demand(
                             sim_loadout = loadout_for_batch(ledger, &samples[node_idx]);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Ensure any active SelfSustain passive-bonus food (e.g. CombinationPizza, Sushi, MulletStew,
+    // combat buff foods) demands >= 1 unit from its supply chain even when 0 units are eaten, so
+    // it can never grant free bonuses from 0 stock or falsely appear Endless.
+    if samples[node_idx].active_hours > 0.0 || samples[node_idx].actions_completed > 0.0 {
+        let mut ensure_passive_food = |food: &Option<ConsumableSlotConfig>| {
+            if let Some(f) = food.as_ref()
+                && f.enabled
+                && node.self_sustain_items.contains(&f.item_id)
+                && food_has_passive_bonuses(catalog, &f.item_id)
+            {
+                required_on_preserve
+                    .entry(f.item_id.clone())
+                    .and_modify(|v: &mut u64| *v = (*v).max(1))
+                    .or_insert(1);
+                let min_entry = samples[node_idx]
+                    .replay_minimum_inputs
+                    .entry(f.item_id.clone())
+                    .or_default();
+                *min_entry = (*min_entry).max(1);
+            }
+        };
+        ensure_passive_food(&node.loadout.food);
+        if matches!(node.source_kind, SourceKind::SlayerMaster { .. }) {
+            for eid in &slayer_fought_enemies {
+                if let Some(elo) = plan
+                    .active_working_profile
+                    .slayer_preferences
+                    .enemy_loadouts
+                    .get(eid)
+                {
+                    ensure_passive_food(&elo.food);
                 }
             }
         }
@@ -10048,6 +12143,7 @@ fn record_skill_outcome(
     if res.deaths > 0 {
         out_sample.died = true;
     }
+    out_sample.lethal_oneshot_warning |= res.lethal_oneshot_warning;
     for (sid, &xp) in &res.xp_gained {
         *out_sample.xp_by_skill.entry(sid.clone()).or_insert(0.0) += xp;
     }
@@ -10227,12 +12323,14 @@ fn record_combat_outcome(
                     .entry(cid.clone())
                     .or_default() += finite_debit;
                 let ov_initial = consumable_qty_override_for_item(&node.loadout, &cid).or_else(|| {
-                    ledger
-                        .active
-                        .slayer_preferences
-                        .enemy_loadouts
-                        .values()
-                        .find_map(|kit| consumable_qty_override_for_item(kit, &cid))
+                    res.slayer_fought_enemies.iter().find_map(|eid| {
+                        ledger
+                            .active
+                            .slayer_preferences
+                            .enemy_loadouts
+                            .get(eid)
+                            .and_then(|kit| consumable_qty_override_for_item(kit, &cid))
+                    })
                 });
                 let before = ov_initial.unwrap_or_else(|| ledger.available_item(&cid));
                 ledger.draw_item(&cid, finite_debit);
@@ -10352,16 +12450,16 @@ pub(crate) fn is_deplete_consumable_on_loadout_with_unlocks(
     .into_iter()
     .flatten()
     {
-        if slot.item_id == item_id {
-            return slot.enabled && slot.depletion_mode == DepletionMode::Deplete;
+        if slot.enabled && slot.item_id == item_id {
+            return slot.depletion_mode == DepletionMode::Deplete;
         }
     }
     if let Some(cfg) = loadout
         .extra_consumables
         .values()
-        .find(|c| c.item_id == item_id)
+        .find(|c| c.enabled && c.item_id == item_id)
     {
-        return cfg.enabled && cfg.depletion_mode == DepletionMode::Deplete;
+        return cfg.depletion_mode == DepletionMode::Deplete;
     }
     if loadout.toolbelt.values().any(|id| id == item_id) {
         return catalog
@@ -11579,7 +13677,7 @@ fn run_stock_trial(
             let res = match (&st, cooking) {
                 (SkillActionTarget::Cooking { recipe_id }, Some(rows)) =>
                     crate::skills::artisan::simulate_cooking(
-                        catalog, &ledger.active, &sim_loadout, &st, recipe_id, &cfg, rng, Some(rows),
+                        catalog, &ledger.active, &sim_loadout, &st, recipe_id, &cfg, rng, Some(rows), None,
                     ),
                 _ => simulate_skill_trial(catalog, &ledger.active, &sim_loadout, &st, &cfg, rng),
             };
@@ -12147,14 +14245,95 @@ pub(crate) fn aggregate_chain_trials(
         nr.death_probability = deaths as f64 / n;
 
         // Populate ConsumableUsageSummary entries
+        let working_profile = &plan.active_working_profile;
         for (cid, total_consumed) in cons_totals {
-            let mode = consumable_mode_for_item(catalog, Some(&req.profile), &node.loadout, &cid, req.preview_locked);
             let is_curr = catalog.currencies.contains_key(&cid);
-            let start_stock = if is_curr || cid == "MelvorBase:PrayerPoints" {
-                req.profile.owned_pool.currency(&cid).max(0) as u64
+            let mode = if let SourceKind::SlayerMaster { master_id } = &node.source_kind {
+                let has_finite_debit = samples.iter().any(|s| {
+                    s.node_samples[idx]
+                        .replay_finite_debits
+                        .get(&cid)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                });
+                if has_finite_debit {
+                    DepletionMode::Deplete
+                } else if node.self_sustain_items.contains(&cid) {
+                    DepletionMode::SelfSustain
+                } else {
+                    // Since zero finite stock was debited, never let an inactive `Deplete` slot outrank `Infinite`.
+                    let mode_rank = |m: DepletionMode| match m {
+                        DepletionMode::Infinite => 3,
+                        DepletionMode::SelfSustain => 2,
+                        DepletionMode::Deplete => 1,
+                    };
+                    let mut best: Option<DepletionMode> = consumable_mode_for_item_opt(
+                        catalog,
+                        Some(working_profile),
+                        &node.loadout,
+                        &cid,
+                        req.preview_locked,
+                    );
+                    if let Some(master) = catalog.slayer_masters.get(master_id) {
+                        let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                            catalog,
+                            working_profile,
+                            master,
+                            req.preview_locked,
+                        );
+                        for (eid, _) in pool {
+                            if let Some(elo) =
+                                working_profile.slayer_preferences.enemy_loadouts.get(&eid)
+                                && let Some(m) = consumable_mode_for_item_opt(
+                                    catalog,
+                                    Some(working_profile),
+                                    elo,
+                                    &cid,
+                                    req.preview_locked,
+                                )
+                                && best.is_none_or(|cur| mode_rank(m) > mode_rank(cur))
+                            {
+                                best = Some(m);
+                            }
+                        }
+                    }
+                    best.unwrap_or(DepletionMode::Deplete)
+                }
             } else {
-                consumable_qty_override_for_item(&node.loadout, &cid)
-                    .unwrap_or_else(|| req.profile.owned_pool.consumable_quantity(&cid))
+                consumable_mode_for_item(
+                    catalog,
+                    Some(working_profile),
+                    &node.loadout,
+                    &cid,
+                    req.preview_locked,
+                )
+            };
+            let start_stock = if is_curr || cid == "MelvorBase:PrayerPoints" {
+                working_profile.owned_pool.currency(&cid).max(0) as u64
+            } else {
+                let mut ov = consumable_qty_override_for_item(&node.loadout, &cid);
+                if ov.is_none()
+                    && let SourceKind::SlayerMaster { master_id } = &node.source_kind
+                    && let Some(master) = catalog.slayer_masters.get(master_id)
+                {
+                    let (_, pool) = crate::combat::slayer::slayer_master_available_enemies(
+                        catalog,
+                        working_profile,
+                        master,
+                        req.preview_locked,
+                    );
+                    for (eid, _) in pool {
+                        if let Some(elo) =
+                            working_profile.slayer_preferences.enemy_loadouts.get(&eid)
+                            && let Some(qty) = consumable_qty_override_for_item(elo, &cid)
+                        {
+                            ov = Some(qty);
+                            break;
+                        }
+                    }
+                }
+                ov.unwrap_or_else(|| working_profile.owned_pool.consumable_quantity(&cid))
             };
             let burn_rate = safe_div(total_consumed, node_h);
             let runtime = if mode == DepletionMode::Deplete && burn_rate > 1e-9 {
@@ -12539,15 +14718,15 @@ pub(crate) fn aggregate_chain_trials(
     }
 }
 
-fn consumable_mode_for_item(
+pub(crate) fn consumable_mode_for_item_opt(
     catalog: &GameCatalog,
     profile: Option<&PlayerProfile>,
     loadout: &SkillLoadout,
     item_id: &str,
     ignore_unlock_requirements: bool,
-) -> DepletionMode {
+) -> Option<DepletionMode> {
     if item_id == "MelvorBase:PrayerPoints" {
-        return loadout.prayer_depletion_mode;
+        return (!loadout.prayers.is_empty()).then_some(loadout.prayer_depletion_mode);
     }
     for slot in [
         &loadout.food,
@@ -12559,14 +14738,25 @@ fn consumable_mode_for_item(
     .into_iter()
     .flatten()
     {
-        if slot.item_id == item_id {
-            return slot.depletion_mode;
+        if slot.enabled && slot.item_id == item_id {
+            return Some(slot.depletion_mode);
         }
     }
     for cfg in loadout.extra_consumables.values() {
-        if cfg.item_id == item_id {
-            return cfg.depletion_mode;
+        if cfg.enabled && cfg.item_id == item_id {
+            return Some(cfg.depletion_mode);
         }
+    }
+    if loadout.toolbelt.values().any(|id| id == item_id)
+        && is_consumable_toolbelt_item(catalog, item_id)
+    {
+        return Some(DepletionMode::Deplete);
+    }
+    if crate::combat::resolved_loadout_ammo_id(catalog, loadout).as_deref() == Some(item_id)
+        || (loadout.equipment.values().any(|id| id == item_id)
+            && is_consumable_equipment_item(catalog, item_id))
+    {
+        return Some(DepletionMode::Deplete);
     }
     let resolved_spell = crate::combat::resolved_loadout_spell_id(
         catalog,
@@ -12584,9 +14774,32 @@ fn consumable_mode_for_item(
             .and_then(|iid| catalog.imbuements.get(iid))
             .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == item_id));
     if is_rune {
-        return loadout.rune_depletion_mode;
+        return Some(loadout.rune_depletion_mode);
     }
-    DepletionMode::Deplete
+    None
+}
+
+fn consumable_mode_for_item(
+    catalog: &GameCatalog,
+    profile: Option<&PlayerProfile>,
+    loadout: &SkillLoadout,
+    item_id: &str,
+    ignore_unlock_requirements: bool,
+) -> DepletionMode {
+    consumable_mode_for_item_opt(
+        catalog,
+        profile,
+        loadout,
+        item_id,
+        ignore_unlock_requirements,
+    )
+    .unwrap_or_else(|| {
+        if item_id == "MelvorBase:PrayerPoints" {
+            loadout.prayer_depletion_mode
+        } else {
+            DepletionMode::Deplete
+        }
+    })
 }
 
 fn build_node_tree(plan: &ResolvedDagPlan, flat: &[NodeReport], idx: usize) -> NodeReport {
@@ -12958,12 +15171,12 @@ mod tests {
         assert!((est.active_hours * 3600.0 - 2.0).abs() < 1e-6);
         assert!(
             opt.standalone_cache
-                .keys()
-                .any(|k| k.1 == "recipe:MelvorBase:Smithing:Test:bb_slow"),
+                .values()
+                .any(|m| m.contains_key("recipe:MelvorBase:Smithing:Test:bb_slow")),
             "slower recipe should be standalone-priced"
         );
         assert!(
-            !opt.standalone_cache.keys().any(|k| k.0 == "Test:DeepMat"),
+            !opt.standalone_cache.contains_key("Test:DeepMat"),
             "slower recipe's dependency should be pruned before expansion"
         );
     }
@@ -13191,5 +15404,733 @@ mod tests {
         );
         assert_eq!(est2.active_hours, seeded_hours);
         assert_eq!(est1.active_hours, seeded_hours);
+    }
+
+    #[test]
+    fn sanitize_profile_for_no_bank_is_idempotent_and_preserves_permanent_gear_and_infinite() {
+        let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Mining".into(),
+            mi2_data::Skill {
+                id: "MelvorBase:Mining".into(),
+                display_name: "Mining".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: false,
+                requirements: vec![],
+            },
+        );
+        let make_item = |id: &str, caps: mi2_data::ItemCapabilities| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 0,
+            },
+            capabilities: caps,
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        catalog.items.insert(
+            "MelvorBase:PermPick".into(),
+            make_item(
+                "MelvorBase:PermPick",
+                mi2_data::ItemCapabilities {
+                    toolbelt: Some(mi2_data::ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:MiningTool".into(),
+                        requirements: vec![],
+                        bonuses: None,
+                        can_equip_quantity: false,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "MelvorBase:InfLog".into(),
+            make_item(
+                "MelvorBase:InfLog",
+                mi2_data::ItemCapabilities {
+                    toolbelt: Some(mi2_data::ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:MiningLog".into(),
+                        requirements: vec![],
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![mi2_data::TypedData {
+                            kind: "MelvorBase:MiningMineRock".into(),
+                            data: serde_json::json!({}),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "MelvorBase:OptPot".into(),
+            make_item(
+                "MelvorBase:OptPot",
+                mi2_data::ItemCapabilities {
+                    toolbelt: Some(mi2_data::ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:MiningPotion".into(),
+                        requirements: vec![],
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        consumes_on: vec![mi2_data::TypedData {
+                            kind: "MelvorBase:MiningMineRock".into(),
+                            data: serde_json::json!({}),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.items.insert(
+            "MelvorBase:BareArrow".into(),
+            make_item(
+                "MelvorBase:BareArrow",
+                mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Ammo".into(),
+                        occupies_slots: vec!["MelvorBase:Ammo".into()],
+                        requirements: vec![],
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: Some("MelvorBase:Arrow".into()),
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        catalog.mining_recipes.insert(
+            "MelvorBase:Star".into(),
+            mi2_data::MiningRecipe {
+                id: "MelvorBase:Star".into(),
+                display_name: "Star".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1_000.0,
+                base_product_chance: 1.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:Star".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![Requirement {
+                    kind: RequirementKind::ToolbeltItemEquipped {
+                        skill_id: "MelvorBase:Mining".into(),
+                        item_id: "MelvorBase:InfLog".into(),
+                        quantity: 1,
+                    },
+                    is_or: false,
+                }],
+                display_requirements: vec![],
+            },
+        );
+        let mut raw = PlayerProfile::default();
+        raw.owned_pool
+            .bank_quantities
+            .insert("MelvorBase:PermPick".into(), 1);
+        raw.owned_pool
+            .set_consumable_quantity("MelvorBase:InfLog", 5);
+        raw.owned_pool
+            .set_consumable_quantity("MelvorBase:OptPot", 5);
+        let mut m_lo = SkillLoadout::default();
+        m_lo.toolbelt
+            .insert("MelvorBase:MiningTool".into(), "MelvorBase:PermPick".into());
+        m_lo.toolbelt
+            .insert("MelvorBase:MiningLog".into(), "MelvorBase:InfLog".into());
+        m_lo.extra_consumables.insert(
+            "MelvorBase:MiningLog".into(),
+            ConsumableSlotConfig::new("MelvorBase:InfLog", DepletionMode::Infinite),
+        );
+        m_lo.potion = Some(ConsumableSlotConfig::new(
+            "MelvorBase:OptPot",
+            DepletionMode::Deplete,
+        ));
+        raw.skill_loadouts.insert("MelvorBase:Mining".into(), m_lo);
+        let mut c_lo = SkillLoadout::default();
+        c_lo.equipment
+            .insert("MelvorBase:Ammo".into(), "MelvorBase:BareArrow".into());
+        raw.skill_loadouts.insert("MelvorBase:Combat".into(), c_lo);
+
+        let once = sanitize_profile_for_no_bank(&catalog, &raw);
+        let twice = sanitize_profile_for_no_bank(&catalog, &once);
+        assert_eq!(once, twice);
+        assert!(once.owned_pool.is_owned("MelvorBase:PermPick"));
+        assert!(once.owned_pool.bank_quantities.is_empty());
+        assert!(once.owned_pool.consumable_quantities.is_empty());
+        assert!(once.skill_loadouts["MelvorBase:Mining"].potion.is_none());
+        assert_eq!(
+            once.skill_loadouts["MelvorBase:Combat"]
+                .ammo
+                .as_ref()
+                .map(|a| (a.item_id.as_str(), a.depletion_mode)),
+            Some(("MelvorBase:BareArrow", DepletionMode::SelfSustain))
+        );
+        let mut star_lo = once.skill_loadouts["MelvorBase:Mining"].clone();
+        sanitize_loadout_for_source_no_bank(
+            &catalog,
+            &once,
+            &SourceKind::Gathering {
+                skill_id: "MelvorBase:Mining".into(),
+                recipe_id: "MelvorBase:Star".into(),
+            },
+            Some("MelvorBase:Mining"),
+            &mut star_lo,
+        );
+        assert_eq!(
+            star_lo
+                .extra_consumables
+                .get("MelvorBase:MiningLog")
+                .map(|c| c.depletion_mode),
+            Some(DepletionMode::Infinite)
+        );
+    }
+
+    #[test]
+    fn collect_finite_deplete_consumables_skips_covered_equipment_and_tracks_bare_or_disabled() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "MelvorBase:LitLantern".into(),
+            mi2_data::Item {
+                id: "MelvorBase:LitLantern".into(),
+                display_name: "Lit Lantern".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 0,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    equipment: Some(mi2_data::EquipmentCapability {
+                        equipment_type: "MelvorBase:Lantern".into(),
+                        occupies_slots: vec!["MelvorBase:Lantern".into()],
+                        requirements: vec![],
+                        stats: mi2_data::CombatStatsBlock::default(),
+                        bonuses: None,
+                        can_equip_quantity: true,
+                        attacks: vec![],
+                        ammo_type: None,
+                        consumes_on: vec![mi2_data::TypedData {
+                            kind: "MelvorBase:Action".into(),
+                            data: serde_json::json!({}),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let kind = SourceKind::CombatDrop {
+            enemy_id: "MelvorBase:Golbin".into(),
+            area_ids: Vec::new(),
+        };
+
+        let mut bare_lo = SkillLoadout::default();
+        bare_lo
+            .equipment
+            .insert("MelvorBase:Lantern".into(), "MelvorBase:LitLantern".into());
+        assert!(
+            collect_finite_deplete_consumables_for_profile(&catalog, None, &bare_lo, &kind, false)
+                .contains("MelvorBase:LitLantern")
+        );
+
+        for mode in [DepletionMode::Infinite, DepletionMode::SelfSustain] {
+            let mut covered_lo = bare_lo.clone();
+            covered_lo.extra_consumables.insert(
+                "MelvorBase:Lantern".into(),
+                ConsumableSlotConfig::new("MelvorBase:LitLantern", mode),
+            );
+            assert!(
+                !collect_finite_deplete_consumables_for_profile(
+                    &catalog,
+                    None,
+                    &covered_lo,
+                    &kind,
+                    false
+                )
+                .contains("MelvorBase:LitLantern"),
+                "enabled {mode:?} extra_consumables entry must cover consuming equipment"
+            );
+        }
+
+        let mut disabled_lo = bare_lo;
+        let mut disabled_cfg =
+            ConsumableSlotConfig::new("MelvorBase:LitLantern", DepletionMode::Infinite);
+        disabled_cfg.enabled = false;
+        disabled_lo
+            .extra_consumables
+            .insert("MelvorBase:Lantern".into(), disabled_cfg);
+        assert!(
+            collect_finite_deplete_consumables_for_profile(
+                &catalog,
+                None,
+                &disabled_lo,
+                &kind,
+                false
+            )
+            .contains("MelvorBase:LitLantern"),
+            "disabled extra_consumables entry must not mask consuming equipment"
+        );
+    }
+
+    #[test]
+    fn sanitize_combat_preset_and_multi_slot_profile_no_bank_cycles() {
+        let mk_skill = |id: &str, name: &str, is_combat: bool| mi2_data::Skill {
+            id: id.into(),
+            display_name: name.into(),
+            icon: String::new(),
+            category: None,
+            is_combat,
+            requirements: vec![],
+        };
+        let mk_item = |id: &str, caps: mi2_data::ItemCapabilities| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: caps,
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        let mk_bonus_food = |id: &str| {
+            mk_item(
+                id,
+                mi2_data::ItemCapabilities {
+                    food: Some(mi2_data::FoodCapability {
+                        base_healing: 100,
+                        bonuses: Some(mi2_data::ModifierBundle::default()),
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let mk_cook = |id: &str, ing: &str, prod: &str| mi2_data::CookingRecipe {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            difficulty: 0.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: ing.into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
+            },
+            products: vec![mi2_data::ChanceItemQty {
+                item_id: prod.into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
+            requirements: vec![],
+            display_requirements: vec![],
+        };
+
+        let mut catalog = GameCatalog::default();
+        catalog
+            .skills
+            .insert("MelvorBase:Combat".into(), mk_skill("MelvorBase:Combat", "Combat", true));
+        catalog
+            .skills
+            .insert("MelvorBase:Cooking".into(), mk_skill("MelvorBase:Cooking", "Cooking", false));
+        catalog
+            .skills
+            .insert("MelvorBase:Thieving".into(), mk_skill("MelvorBase:Thieving", "Thieving", false));
+        for fid in ["MelvorBase:ApplePie", "MelvorBase:FoodA", "MelvorBase:FoodB"] {
+            catalog.items.insert(fid.into(), mk_bonus_food(fid));
+        }
+        for iid in ["MelvorBase:Apple", "MelvorBase:DropA", "MelvorBase:DropB"] {
+            catalog
+                .items
+                .insert(iid.into(), mk_item(iid, mi2_data::ItemCapabilities::default()));
+        }
+        catalog.cooking_recipes.insert(
+            "MelvorBase:ApplePie".into(),
+            mk_cook("MelvorBase:ApplePie", "MelvorBase:Apple", "MelvorBase:ApplePie"),
+        );
+        catalog.cooking_recipes.insert(
+            "MelvorBase:FoodA".into(),
+            mk_cook("MelvorBase:FoodA", "MelvorBase:DropB", "MelvorBase:FoodA"),
+        );
+        catalog.cooking_recipes.insert(
+            "MelvorBase:FoodB".into(),
+            mk_cook("MelvorBase:FoodB", "MelvorBase:DropA", "MelvorBase:FoodB"),
+        );
+        catalog.enemies.insert(
+            "e:AppleMob".into(),
+            mi2_data::Enemy {
+                id: "e:AppleMob".into(),
+                display_name: "Apple Mob".into(),
+                icon: String::new(),
+                levels: BTreeMap::new(),
+                stats: mi2_data::CombatStatsBlock::default(),
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![
+                        mi2_data::ItemRange {
+                            item_id: "MelvorBase:Apple".into(),
+                            min_quantity: 1,
+                            max_quantity: 1,
+                        },
+                        mi2_data::ItemRange {
+                            item_id: "MelvorBase:DropA".into(),
+                            min_quantity: 1,
+                            max_quantity: 1,
+                        },
+                    ],
+                    item_tables: vec![],
+                    fixed_currencies: vec![],
+                },
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.thieving_recipes.insert(
+            "t:StallB".into(),
+            mi2_data::ThievingRecipe {
+                id: "t:StallB".into(),
+                display_name: "Stall B".into(),
+                icon: String::new(),
+                category: "loc:Town".into(),
+                recipe_type: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                stages: 1,
+                perception: 10.0,
+                damage: 0,
+                base_currency_loot_chance: 0.0,
+                currency_reward: None,
+                base_common_loot_chance: 1.0,
+                common_drop_table: vec![mi2_data::WeightedItemDrop {
+                    item_id: "MelvorBase:DropB".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 1.0,
+                }],
+                base_rare_loot_chance: 0.0,
+                rare_drop_table: vec![],
+                completion_drop_table: vec![],
+                heist_bonuses: vec![],
+                requirements: vec![],
+                access_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        // 1. sanitize_combat_preset_no_bank strips cyclic Deplete ApplePie (kills Mut-R6-P1-1b).
+        let mut prof_preset = PlayerProfile::default();
+        for sid in catalog.skills.keys() {
+            prof_preset.set_skill_level(sid, 99);
+        }
+        let mut preset = SkillLoadout {
+            food: Some(ConsumableSlotConfig::new(
+                "MelvorBase:ApplePie",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        let mut reach_cache = ReachableSourceCache::default();
+        sanitize_combat_preset_no_bank(&catalog, &prof_preset, &mut preset, &mut reach_cache);
+        assert!(
+            preset.food.is_none(),
+            "sanitize_combat_preset_no_bank must strip cyclic Deplete ApplePie"
+        );
+
+        // 2. Mutual 2-slot cycle (Combat:FoodA <-> Thieving:FoodB) resolves cleanly and is idempotent.
+        let mut prof_mut = prof_preset;
+        prof_mut.skill_loadouts.insert(
+            "MelvorBase:Combat".into(),
+            SkillLoadout {
+                food: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:FoodA",
+                    DepletionMode::Deplete,
+                )),
+                ..Default::default()
+            },
+        );
+        prof_mut.skill_loadouts.insert(
+            "MelvorBase:Thieving".into(),
+            SkillLoadout {
+                food: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:FoodB",
+                    DepletionMode::Deplete,
+                )),
+                ..Default::default()
+            },
+        );
+        let once = sanitize_profile_for_no_bank(&catalog, &prof_mut);
+        let twice = sanitize_profile_for_no_bank(&catalog, &once);
+        assert_eq!(once, twice, "sanitize_profile_for_no_bank must be idempotent");
+        assert!(
+            once.skill_loadouts["MelvorBase:Combat"].food.is_none(),
+            "Phase 2 must break the mutual cycle by stripping Combat FoodA"
+        );
+        assert_eq!(
+            once.skill_loadouts["MelvorBase:Thieving"]
+                .food
+                .as_ref()
+                .map(|f| (f.item_id.as_str(), f.depletion_mode)),
+            Some(("MelvorBase:FoodB", DepletionMode::SelfSustain))
+        );
+        assert!(
+            ReachableSourceCache::default().has_repeatable_item_source(
+                &catalog,
+                &once,
+                "MelvorBase:FoodB"
+            ),
+            "surviving FoodB must remain transitively reachable after breaking the mutual cycle"
+        );
+    }
+
+    #[test]
+    fn dag_optimizer_memo_does_not_reuse_combat_drop_across_two_hop_passive_food_witness() {
+        let mk_skill = |id: &str, name: &str, is_combat: bool| mi2_data::Skill {
+            id: id.into(),
+            display_name: name.into(),
+            icon: String::new(),
+            category: None,
+            is_combat,
+            requirements: vec![],
+        };
+        let mk_item = |id: &str, caps: mi2_data::ItemCapabilities| mi2_data::Item {
+            id: id.into(),
+            display_name: id.into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: caps,
+            bank_tags: vec![],
+            ignore_completion: false,
+        };
+        let mut catalog = GameCatalog::default();
+        catalog
+            .skills
+            .insert("MelvorBase:Combat".into(), mk_skill("MelvorBase:Combat", "Combat", true));
+        catalog
+            .skills
+            .insert("MelvorBase:Cooking".into(), mk_skill("MelvorBase:Cooking", "Cooking", false));
+        catalog.skills.insert(
+            "MelvorBase:Woodcutting".into(),
+            mk_skill("MelvorBase:Woodcutting", "Woodcutting", false),
+        );
+        catalog.items.insert(
+            "MelvorBase:BonusPie".into(),
+            mk_item(
+                "MelvorBase:BonusPie",
+                mi2_data::ItemCapabilities {
+                    food: Some(mi2_data::FoodCapability {
+                        base_healing: 100,
+                        bonuses: Some(mi2_data::ModifierBundle::default()),
+                        bonuses_component: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        for iid in ["MelvorBase:Wheat", "MelvorBase:SharedIng"] {
+            catalog
+                .items
+                .insert(iid.into(), mk_item(iid, mi2_data::ItemCapabilities::default()));
+        }
+        catalog.cooking_recipes.insert(
+            "MelvorBase:BonusPie".into(),
+            mi2_data::CookingRecipe {
+                id: "MelvorBase:BonusPie".into(),
+                display_name: "Bonus Pie".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                difficulty: 0.0,
+                ingredients: CostBundle {
+                    items: vec![ItemQty {
+                        item_id: "MelvorBase:Wheat".into(),
+                        quantity: 1,
+                    }],
+                    currencies: vec![],
+                },
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "MelvorBase:BonusPie".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.woodcutting_recipes.insert(
+            "WheatTree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "WheatTree".into(),
+                display_name: "Wheat Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 1000.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:Wheat".into(),
+                    quantity: 1,
+                },
+                base_max_health: 1,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.woodcutting_recipes.insert(
+            "SlowTree".into(),
+            mi2_data::WoodcuttingRecipe {
+                id: "SlowTree".into(),
+                display_name: "Slow Tree".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 10.0,
+                base_interval: 60_000.0,
+                product: ItemQty {
+                    item_id: "MelvorBase:SharedIng".into(),
+                    quantity: 1,
+                },
+                base_max_health: 10,
+                random_products_per_hit: vec![],
+                random_products_per_cut: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.enemies.insert(
+            "e:FastMob".into(),
+            mi2_data::Enemy {
+                id: "e:FastMob".into(),
+                display_name: "Fast Mob".into(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 1)]),
+                stats: mi2_data::CombatStatsBlock {
+                    stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                    ..Default::default()
+                },
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "MelvorBase:SharedIng".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    }],
+                    item_tables: vec![],
+                    fixed_currencies: vec![],
+                },
+                attacks: vec![],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        for sid in catalog.skills.keys() {
+            profile.set_skill_level(sid, 99);
+        }
+        for sid in [
+            "MelvorBase:Attack",
+            "MelvorBase:Strength",
+            "MelvorBase:Defence",
+            "MelvorBase:Hitpoints",
+        ] {
+            profile.set_skill_level(sid, 99);
+        }
+        profile.skill_loadouts.insert(
+            "MelvorBase:Combat".into(),
+            SkillLoadout {
+                food: Some(ConsumableSlotConfig::new(
+                    "MelvorBase:BonusPie",
+                    DepletionMode::SelfSustain,
+                )),
+                ..Default::default()
+            },
+        );
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::Item {
+                item_id: "MelvorBase:SharedIng".into(),
+            },
+        );
+        req.objective = ObjectiveMetric::FastestTime;
+        req.no_bank_consumables = true;
+
+        let mut choices = choices::Choices::default();
+        let mut opt = DagOptimizer::new(&catalog, &req, None, None, &mut choices, None);
+
+        // Step 1: unconstrained query picks fast e:FastMob and records BonusPie + Wheat witness.
+        opt.best_unit_for_item("MelvorBase:SharedIng", None, &mut vec![], &mut vec![], None);
+        let memo = &opt.item_memo["MelvorBase:SharedIng"];
+        assert_eq!(memo.source_id, "enemy:e:FastMob");
+        assert!(
+            memo.used_items.iter().any(|u| u == "MelvorBase:BonusPie")
+                && memo.used_items.iter().any(|u| u == "MelvorBase:Wheat"),
+            "evaluate_with_setup must record BonusPie and Wheat in used_items witness: {:?}",
+            memo.used_items
+        );
+
+        // Step 2: querying with Wheat in ancestor_items must NOT reuse e:FastMob memo (kills Mut-R6-P1-2b).
+        let (_, _, used_sources, _, _) = opt.best_unit_for_item(
+            "MelvorBase:SharedIng",
+            None,
+            &mut vec!["MelvorBase:Wheat".into()],
+            &mut vec![],
+            None,
+        );
+        assert!(
+            !used_sources.iter().any(|s| s == "enemy:e:FastMob"),
+            "memo must not reuse enemy:e:FastMob when Wheat is in ancestor_items: {used_sources:?}"
+        );
+        assert!(
+            used_sources
+                .iter()
+                .any(|s| s == "gather:MelvorBase:Woodcutting:SlowTree"),
+            "expected Woodcutting SlowTree fallback, got {used_sources:?}"
+        );
     }
 }

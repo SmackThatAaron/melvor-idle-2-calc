@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use mi2_data::GameCatalog;
 use mi2_data::profile::{AgilityTechniqueProgress, PlayerProfile, SkillLoadout};
-use mi2_data::requirements::evaluate_requirements_with_lookup;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::skills::{
@@ -621,6 +620,7 @@ pub(crate) fn simulate_agility(
     path_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
     let Some(course) = catalog.agility_courses.get(course_id) else {
@@ -637,18 +637,13 @@ pub(crate) fn simulate_agility(
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
-    if !cfg.ignore_unlock_requirements
-        && !evaluate_requirements_with_lookup(
-            &catalog.effective_agility_course_requirements(course),
-            &rt.working_profile,
-            catalog.acquisition_index.lookup(),
-        )
-        .is_unlocked()
-    {
+    let effective_reqs = catalog.effective_agility_course_requirements(course);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
     let Some(obstacles) = path
         .obstacles
@@ -689,7 +684,10 @@ pub(crate) fn simulate_agility(
     timed_rewards.sort_by(|a, b| a.time_in_ms.total_cmp(&b.time_in_ms));
 
     rt.init_auto_eat();
-    let mut cache = build_agility_cache(&rt, course, path, &obstacles);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_agility_cache(&rt, course, path, &obstacles)),
+        None => std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles)),
+    };
     // Recheck at course boundaries after a temporary speed buff expires.
     let timed_target = match &cfg.stop_condition {
         crate::skills::StopCondition::TargetItemQty { item_id, .. }
@@ -728,9 +726,13 @@ pub(crate) fn simulate_agility(
         BTreeMap::new()
     };
 
-    while !rt.should_stop_now() {
+    'course: while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
-            cache = build_agility_cache(&rt, course, path, &obstacles);
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break 'course;
+            }
+            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
             check_timing = true;
             rt.clear_stats_dirty();
         }
@@ -786,9 +788,15 @@ pub(crate) fn simulate_agility(
             }
             if obs_idx + 1 < cache.obstacles.len() {
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                access.snapshot_before(&rt);
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
+                access.record_after(&mut rt);
                 if rt.is_stats_dirty() {
-                    cache = build_agility_cache(&rt, course, path, &obstacles);
+                    if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                        rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        break 'course;
+                    }
+                    cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
                     check_timing = true;
                     rt.clear_stats_dirty();
                 }
@@ -809,11 +817,17 @@ pub(crate) fn simulate_agility(
                     }
                     if obs_idx + 1 < cache.obstacles.len() {
                         let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                        access.snapshot_before(&rt);
                         emit_agility_obstacle_attempted(
                             &mut rt, course, path, &skip_oid, true, rng,
                         );
+                        access.record_after(&mut rt);
                         if rt.is_stats_dirty() {
-                            cache = build_agility_cache(&rt, course, path, &obstacles);
+                            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                                break 'course;
+                            }
+                            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
                             check_timing = true;
                             rt.clear_stats_dirty();
                         }
@@ -879,9 +893,15 @@ pub(crate) fn simulate_agility(
 
             if obs_idx + 1 < cache.obstacles.len() {
                 let oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                access.snapshot_before(&rt);
                 emit_agility_obstacle_attempted(&mut rt, course, path, &oid, true, rng);
+                access.record_after(&mut rt);
                 if rt.is_stats_dirty() {
-                    cache = build_agility_cache(&rt, course, path, &obstacles);
+                    if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                        rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                        break 'course;
+                    }
+                    cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
                     check_timing = true;
                     rt.clear_stats_dirty();
                 }
@@ -902,11 +922,17 @@ pub(crate) fn simulate_agility(
                     }
                     if obs_idx + 1 < cache.obstacles.len() {
                         let skip_oid = cache.obstacles[obs_idx].obstacle_id.clone();
+                        access.snapshot_before(&rt);
                         emit_agility_obstacle_attempted(
                             &mut rt, course, path, &skip_oid, true, rng,
                         );
+                        access.record_after(&mut rt);
                         if rt.is_stats_dirty() {
-                            cache = build_agility_cache(&rt, course, path, &obstacles);
+                            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                                break 'course;
+                            }
+                            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
                             check_timing = true;
                             rt.clear_stats_dirty();
                         }
@@ -920,6 +946,7 @@ pub(crate) fn simulate_agility(
             }
 
             if obs_idx >= cache.obstacles.len() {
+                access.snapshot_before(&rt);
                 complete_agility_path(
                     &mut rt,
                     course,
@@ -931,6 +958,7 @@ pub(crate) fn simulate_agility(
                     &mut current_obstacle_reward,
                     rng,
                 );
+                access.record_after(&mut rt);
                 need_start_course = true;
             }
         } else {
@@ -951,7 +979,9 @@ pub(crate) fn simulate_agility(
             }
             let repeat_failed = !died_and_stop && roll_chance(rng, obs_c.repeat_failed_chance);
             let fail_oid = obs_c.obstacle_id.clone();
+            access.snapshot_before(&rt);
             emit_agility_obstacle_attempted(&mut rt, course, path, &fail_oid, false, rng);
+            access.record_after(&mut rt);
 
             if died_and_stop {
                 break;
@@ -964,7 +994,7 @@ pub(crate) fn simulate_agility(
     }
 
     if rt.is_stats_dirty() {
-        cache = build_agility_cache(&rt, course, path, &obstacles);
+        cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
     }
     let final_stats = cache
         .obstacles

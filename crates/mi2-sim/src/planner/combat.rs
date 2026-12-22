@@ -239,7 +239,20 @@ pub(super) fn plan_until(
         let calibration_stock = CombatSupplyVector::calibration(&scope);
         set_stock(&mut calibration_profile, &scope, &calibration_stock);
         let setup = simulation.inspect_setup(&calibration_profile, &loadout, &fights)?;
-        let mut calibration_runs = simulation.run(&calibration_profile, &loadout, &setup, 0)?;
+        let calibration_batch = CombatBatch::new(
+            catalog,
+            &calibration_profile,
+            &loadout,
+            &req.target,
+            &simulation.cfg,
+        );
+        let mut calibration_runs = simulation.run(
+            &calibration_profile,
+            &loadout,
+            &setup,
+            0,
+            calibration_batch.as_ref(),
+        )?;
         let mut calibration = summarize_trials(&calibration_runs, &calibration_stock, setup.lethal);
         let demands = full_demands(&calibration_runs, &calibration_stock);
         let mut mean_stock = rounded_mean(&demands).max_union(&setup.reserve);
@@ -263,14 +276,21 @@ pub(super) fn plan_until(
             // draw nor any of its prefix samples counts toward validation.
             stock = stock.max_union(minimum);
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(req.seed);
-            let run = simulation.trial(&calibration_profile, &loadout, &setup, &mut rng);
+            let run = simulation.trial_with_start(
+                &calibration_profile,
+                &loadout,
+                &setup,
+                &mut rng,
+                calibration_batch.as_ref(),
+            );
             check_cancel(token)?;
             if run.completed() && !run.lethal {
                 stock = stock.max_union(&run.demand());
             }
         }
         set_stock(&mut planned_profile, &scope, &stock);
-        let mut validation_runs = simulation.run(&planned_profile, &loadout, &setup, 1)?;
+        let mut validation_runs =
+            simulation.run(&planned_profile, &loadout, &setup, 1, None)?;
         let mut validation = summarize_trials(&validation_runs, &stock, setup.lethal);
         let mut used_final_holdout = false;
         for holdout in [2, 4] {
@@ -290,6 +310,7 @@ pub(super) fn plan_until(
                     &loadout,
                     &setup,
                     3,
+                    calibration_batch.as_ref(),
                 )?);
                 calibration = summarize_trials(&calibration_runs, &calibration_stock, setup.lethal);
                 let demands = full_demands(&calibration_runs, &calibration_stock);
@@ -302,17 +323,34 @@ pub(super) fn plan_until(
             // those draws with ample stock, then test the revised order
             // on a separate cohort. Never count a replay as a holdout.
             let cohort = if holdout == 2 { 1 } else { 2 };
-            for (i, run) in validation_runs.iter().enumerate() {
-                if !run.food_deaths && run.stop != CombatStopReason::CannotAttackDepleted
-                    && stock.covers(&run.demand()) {
-                    continue;
-                }
-                check_cancel(token)?;
-                let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed(req.seed, cohort, i));
-                let full = simulation.trial(&calibration_profile, &loadout, &setup, &mut rng);
-                if full.completed() && !full.lethal {
-                    wider = wider.max_union(&full.demand());
-                }
+            let failed_indices: Vec<usize> = validation_runs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, run)| {
+                    (run.food_deaths
+                        || run.stop == CombatStopReason::CannotAttackDepleted
+                        || !stock.covers(&run.demand()))
+                    .then_some(i)
+                })
+                .collect();
+            let replays: Result<Vec<_>, SimError> = failed_indices
+                .par_iter()
+                .map(|&i| {
+                    check_cancel(token)?;
+                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed(req.seed, cohort, i));
+                    let full = simulation.trial_with_start(
+                        &calibration_profile,
+                        &loadout,
+                        &setup,
+                        &mut rng,
+                        calibration_batch.as_ref(),
+                    );
+                    check_cancel(token)?;
+                    Ok((full.completed() && !full.lethal).then(|| full.demand()))
+                })
+                .collect();
+            for demand in replays?.into_iter().flatten() {
+                wider = wider.max_union(&demand);
             }
             check_cancel(token)?;
             if wider == stock {
@@ -320,7 +358,8 @@ pub(super) fn plan_until(
             }
             stock = wider;
             set_stock(&mut planned_profile, &scope, &stock);
-            validation_runs = simulation.run(&planned_profile, &loadout, &setup, holdout)?;
+            validation_runs =
+                simulation.run(&planned_profile, &loadout, &setup, holdout, None)?;
             validation = summarize_trials(&validation_runs, &stock, setup.lethal);
             used_final_holdout = true;
         }
@@ -1084,6 +1123,7 @@ impl BlockSim<'_> {
         loadout: &SkillLoadout,
         setup: &Setup,
         cohort: u64,
+        existing_batch: Option<&CombatBatch<'_>>,
     ) -> Result<Vec<BlockTrial>, SimError> {
         check_cancel(self.token)?;
         let trials = if cohort == 3 {
@@ -1091,14 +1131,19 @@ impl BlockSim<'_> {
         } else {
             self.trials
         };
-        let batch = CombatBatch::new(self.catalog, profile, loadout, &self.req.target, &self.cfg);
+        let owned_batch = if existing_batch.is_none() {
+            CombatBatch::new(self.catalog, profile, loadout, &self.req.target, &self.cfg)
+        } else {
+            None
+        };
+        let batch = existing_batch.or(owned_batch.as_ref());
         (0..trials)
             .into_par_iter()
             .map(|index| {
                 check_cancel(self.token)?;
                 let mut rng =
                     Xoshiro256PlusPlus::seed_from_u64(trial_seed(self.req.seed, cohort, index));
-                let out = self.trial_with_start(profile, loadout, setup, &mut rng, batch.as_ref());
+                let out = self.trial_with_start(profile, loadout, setup, &mut rng, batch);
                 check_cancel(self.token)?;
                 Ok(out)
             })

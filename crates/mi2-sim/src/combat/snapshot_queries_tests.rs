@@ -63,7 +63,7 @@ fn snapshot_queries_match_separate_defense_and_evasion_with_stance_bonuses() {
         ctx.player_combat_style = ctx.combat_style.clone();
         ctx.enemy_combat_style = ctx.combat_style.clone();
         ctx.element = Some("Fire".into());
-        let query = |c: &ModifierContext| aggregate_stats(&catalog, &profile, &loadout, c);
+        let query = |c: &ModifierContext| crate::stats::aggregate_stats(&catalog, &profile, &loadout, c);
         let base = query(&ctx);
         for (style, stance) in [
             ("Melee", "Stab"),

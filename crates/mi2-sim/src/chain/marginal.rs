@@ -58,22 +58,31 @@ impl DagOptimizer<'_> {
         }
     }
 
-    pub(super) fn price_time(&mut self) {
+    pub(super) fn price_time(
+        &mut self,
+    ) -> Option<(
+        String,
+        bool,
+        CandidateSource,
+        SourceSelectionReason,
+        bool,
+        Option<String>,
+    )> {
         let req = self.req;
         if matches!(req.mode, CalcMode::MaxFromStock) {
-            return;
+            return None;
         }
         let mut prices = Prices::default();
-        while let Ok((item, currency, root, _, _, _)) =
-            infer_root_source_and_item(self.catalog, req, self)
-        {
-            let cfg = find_override(req, &item, &item);
-            let (demand, uses_bank) = root_node_finite_demand(req, &item, currency, cfg);
+        let mut last_root = None;
+        while let Ok(resolved) = infer_root_source_and_item(self.catalog, req, self) {
+            let (item, currency, root, _, _, _) = &resolved;
+            let cfg = find_override(req, item, item);
+            let (demand, uses_bank) = root_node_finite_demand(req, item, *currency, cfg);
             self.quantity_sensitive |= uses_bank;
             let (unit, _, _, _, sensitive) = self.evaluate_candidate_unit(
-                &item,
-                &root,
-                Some(&item),
+                item,
+                root,
+                Some(item),
                 &mut vec![item.clone()],
                 &mut Vec::new(),
                 0,
@@ -85,24 +94,26 @@ impl DagOptimizer<'_> {
                 if self.optimistic_hunts && (unit.unpriced_hunt || !unit.feasible()) {
                     self.optimistic_hunts = false;
                     self.clear_memo();
+                    return None;
                 }
-                return;
+                return Some(resolved);
             }
             let hours = denominator_hours(unit.active_hours, unit.passive_hours, req.denominator);
             let income = match req.objective {
                 ObjectiveMetric::TotalXpPerHr => unit.total_xp,
                 ObjectiveMetric::EffectiveTargetXpPerHr => unit.target_xp,
                 ObjectiveMetric::BestAfkSchedule => {
-                    unit.net_gp + self.root_sale_value(&item) + 0.1 * unit.total_xp
+                    unit.net_gp + self.root_sale_value(item) + 0.1 * unit.total_xp
                 }
-                _ => unit.net_gp + self.root_sale_value(&item),
+                _ => unit.net_gp + self.root_sale_value(item),
             };
-            let score = self.score_unit(&item, &unit, true);
+            let score = self.score_unit(item, &unit, true);
             let next = if hours > 1e-6 {
                 (income / hours).max(0.)
             } else {
                 self.time_price
             };
+            last_root = Some((self.time_price, resolved));
             if !prices.record(self.time_price, score, next) {
                 break;
             }
@@ -111,6 +122,9 @@ impl DagOptimizer<'_> {
         if let Some((_, price)) = prices.best {
             self.set_price(price);
         }
+        last_root
+            .filter(|(p, _)| *p == self.time_price)
+            .map(|(_, r)| r)
     }
 }
 

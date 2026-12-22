@@ -91,12 +91,8 @@ struct Tier {
 }
 type Curves = BTreeMap<String, Vec<Tier>>;
 
-// Temporary events and optional stacks must not last to 99. They remain on
-// the actual ledger. A new consumable is valued only for its finite batch.
-// Preserve survival food and required toolbelt access consumables (e.g.
-// lockpicks/keys) so Thieving/Agility curves do not collapse to 0 from deaths.
-fn permanent(catalog: &GameCatalog, profile: &mut PlayerProfile) {
-    let required_toolbelt: std::collections::BTreeSet<String> = catalog
+fn required_toolbelt_items(catalog: &GameCatalog) -> std::collections::BTreeSet<String> {
+    catalog
         .thieving_recipes
         .values()
         .flat_map(|r| r.requirements.iter())
@@ -106,7 +102,18 @@ fn permanent(catalog: &GameCatalog, profile: &mut PlayerProfile) {
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+// Temporary events and optional stacks must not last to 99. They remain on
+// the actual ledger. A new consumable is valued only for its finite batch.
+// Preserve survival food and required toolbelt access consumables (e.g.
+// lockpicks/keys) so Thieving/Agility curves do not collapse to 0 from deaths.
+fn permanent_with_required(
+    catalog: &GameCatalog,
+    required_toolbelt: &std::collections::BTreeSet<String>,
+    profile: &mut PlayerProfile,
+) {
     profile.active_astrology_bonus_event = None;
     profile.active_rare_bonus_events.clear();
     for lo in profile.skill_loadouts.values_mut() {
@@ -133,9 +140,12 @@ const SCREEN_SEED: u64 = SEED + 41000;
 // all the way to 99. Include future actions gated solely on this skill.
 // Measure only the active training time here. Pricing the gathering again
 // inside every artisan skill would double count the same hours.
-fn curves(ctx: &Context<'_>, rows: &[RankingCandidate], training: &Training) -> Curves {
-    let mut base = ctx.req.profile.clone();
-    permanent(ctx.catalog(), &mut base);
+fn curves(
+    ctx: &Context<'_>,
+    rows: &[RankingCandidate],
+    training: &Training,
+    base: &PlayerProfile,
+) -> Curves {
     let mut tiers: Vec<_> = rows
         .par_iter()
         .filter_map(|row| {
@@ -157,7 +167,7 @@ fn curves(ctx: &Context<'_>, rows: &[RankingCandidate], training: &Training) -> 
             if level >= 99 {
                 return None;
             }
-            let start = xp(&base, id).max(standard_xp_for_level(level));
+            let start = xp(base, id).max(standard_xp_for_level(level));
             let mut projected = base.clone();
             projected.set_skill_progress(id, level, start);
             let lo = setup(&projected, batch);
@@ -189,8 +199,14 @@ fn curves(ctx: &Context<'_>, rows: &[RankingCandidate], training: &Training) -> 
     result
 }
 
+type PaceCacheKey = (String, usize, u32, u64, u64, u64);
+type PaceCache = std::sync::Mutex<rustc_hash::FxHashMap<PaceCacheKey, Option<Pace>>>;
+
+#[allow(clippy::too_many_arguments)]
 fn gross_for(
     ctx: &Context<'_>,
+    base_reference: &PlayerProfile,
+    pace_cache: &PaceCache,
     after: &PlayerProfile,
     batch: &supplies::Batch,
     tiers: &[Tier],
@@ -214,19 +230,28 @@ fn gross_for(
                 .max(1.) as u64,
         };
         let now = &ctx.req.profile;
-        let measure =
-            |p: &PlayerProfile| pace(ctx, p, &setup(p, batch), &batch.target, n, SCREEN_SEED);
-        let (Some(old), Some(new)) = (measure(now), measure(after)) else {
+        let old_key = (id.to_owned(), usize::MAX, 0u32, 0u64, n, SCREEN_SEED);
+        let cached = pace_cache.lock().unwrap().get(&old_key).copied();
+        let old = match cached {
+            Some(cached) => cached,
+            None => {
+                let measured = pace(ctx, now, &setup(now, batch), &batch.target, n, SCREEN_SEED);
+                if !ctx.token.is_cancelled() {
+                    pace_cache.lock().unwrap().insert(old_key, measured);
+                }
+                measured
+            }
+        };
+        let new = pace(ctx, after, &setup(after, batch), &batch.target, n, SCREEN_SEED);
+        let (Some(old), Some(new)) = (old, new) else {
             return 0.;
         };
         let amount = (n as f64 * new.xp).min(cap - start);
         return old.cost(amount) - new.cost(amount);
     }
     let mut upgraded = after.clone();
-    permanent(ctx.catalog(), &mut upgraded);
     let lo = setup(&upgraded, batch);
-    let mut reference = ctx.req.profile.clone();
-    permanent(ctx.catalog(), &mut reference);
+    let mut reference = base_reference.clone();
     let base_lo = setup(&reference, batch);
     // Extra drop rolls can change the random stream even for a tool that
     // only changes loot. Require agreement on independent pairs before
@@ -242,14 +267,26 @@ fn gross_for(
         let level = tier.level.max(after.skill_level(id));
         upgraded.set_skill_progress(id, level, from);
         reference.set_skill_progress(id, level, from);
-        for (i, saved) in samples.iter_mut().enumerate().take(attempts) {
+        for (j, saved) in samples.iter_mut().enumerate().take(attempts) {
             let (n, seed) = if refine {
-                (256, SCREEN_SEED + 7000 + i as u64 * 223)
+                (256, SCREEN_SEED + 7000 + j as u64 * 223)
             } else {
                 (SCREEN, SCREEN_SEED)
             };
             let old = if refine || level != tier.level {
-                let Some(value) = pace(ctx, &reference, &base_lo, &tier.target, n, seed) else {
+                let key = (id.to_owned(), i, level, from.to_bits(), n, seed);
+                let cached = pace_cache.lock().unwrap().get(&key).copied();
+                let value = match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = pace(ctx, &reference, &base_lo, &tier.target, n, seed);
+                        if !ctx.token.is_cancelled() {
+                            pace_cache.lock().unwrap().insert(key, v);
+                        }
+                        v
+                    }
+                };
+                let Some(value) = value else {
                     continue;
                 };
                 value
@@ -571,6 +608,9 @@ struct Forecast<'a> {
     training: &'a Training,
     curves: Curves,
     bundled: Amounts,
+    required_toolbelt: std::collections::BTreeSet<String>,
+    reference: PlayerProfile,
+    pace_cache: PaceCache,
 }
 
 impl Forecast<'_> {
@@ -582,12 +622,20 @@ impl Forecast<'_> {
         finite: bool,
         refine: bool,
     ) -> Amounts {
+        let stripped = (!finite).then(|| {
+            let mut copy = profile.clone();
+            permanent_with_required(ctx.catalog(), &self.required_toolbelt, &mut copy);
+            copy
+        });
+        let after = stripped.as_ref().unwrap_or(profile);
         let mut gains = Amounts::new();
         for id in skills {
             if let Some(tiers) = self.curves.get(id) {
                 let saved = gross_for(
                     ctx,
-                    profile,
+                    &self.reference,
+                    &self.pace_cache,
+                    after,
                     &self.training[id],
                     tiers,
                     self.bundled.get(id).copied().unwrap_or_default(),
@@ -778,10 +826,17 @@ pub(super) fn compare(
         covered.remove(b.target.skill_id());
         covered
     });
+    let required_toolbelt = required_toolbelt_items(ctx.catalog());
+    let mut reference = ctx.req.profile.clone();
+    permanent_with_required(ctx.catalog(), &required_toolbelt, &mut reference);
+    let curves = curves(ctx, rows, training, &reference);
     let forecast = Forecast {
         training,
-        curves: curves(ctx, rows, training),
+        curves,
         bundled,
+        required_toolbelt,
+        reference,
+        pace_cache: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
     };
     let study = offers
         .iter()

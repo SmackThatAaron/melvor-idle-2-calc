@@ -11,7 +11,7 @@ pub(super) struct Batch {
     pub inputs: supplies::Inputs,
 }
 
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 struct Key {
     animal: String,
     trap: Option<String>,
@@ -20,17 +20,20 @@ struct Key {
     first_attempt: bool,
 }
 
+#[derive(Default)]
+pub(super) struct StageBatches(std::sync::RwLock<rustc_hash::FxHashMap<Key, Option<Batch>>>);
+
 // A batch can only be reused within the profile snapshot it measured.
 pub(super) struct Batches<'a> {
     profile: &'a PlayerProfile,
-    samples: HashMap<Key, Option<Batch>>,
+    shared: std::sync::Arc<StageBatches>,
 }
 
 impl<'a> Batches<'a> {
-    pub fn new(profile: &'a PlayerProfile) -> Self {
+    pub fn with_shared(profile: &'a PlayerProfile, shared: &std::sync::Arc<StageBatches>) -> Self {
         Self {
             profile,
-            samples: HashMap::new(),
+            shared: std::sync::Arc::clone(shared),
         }
     }
 
@@ -94,77 +97,86 @@ impl<'a> Batches<'a> {
             first_attempt,
         };
         let profile = self.profile;
-        self.samples
-            .entry(key)
-            .or_insert_with(|| {
-                let cfg = SkillSimConfig {
-                    stop_condition: if first_attempt {
-                        StopCondition::HuntingFirstAttemptCatches(quantity)
-                    } else {
-                        StopCondition::Actions(quantity)
-                    },
-                    cancel_token: Some(token.clone()),
-                    max_duration_hours: 96.0,
-                    progression_mode: ProgressionMode::Dynamic,
-                    time_weather: Some(profile.time_weather.clone()),
-                    ..Default::default()
+        if let Some(cached) = self.shared.0.read().unwrap().get(&key) {
+            return cached.clone();
+        }
+        // Never hold any lock across nested Rayon parallel trials.
+        let cfg = SkillSimConfig {
+            stop_condition: if first_attempt {
+                StopCondition::HuntingFirstAttemptCatches(quantity)
+            } else {
+                StopCondition::Actions(quantity)
+            },
+            cancel_token: Some(token.clone()),
+            max_duration_hours: 96.0,
+            progression_mode: ProgressionMode::Dynamic,
+            time_weather: Some(profile.time_weather.clone()),
+            ..Default::default()
+        };
+        let group = crate::skills::SkillTrials::new(catalog, profile, setup.clone(), target, cfg);
+        let trials: Vec<_> = (0..trial_count)
+            .into_par_iter()
+            .map(|i| {
+                if token.is_cancelled() {
+                    return None;
+                }
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x4855_4e54_0000_0000 + i as u64);
+                let out = group.run(&mut rng);
+                let caught = if first_attempt {
+                    out.hunting_traps_without_fail
+                } else {
+                    out.actions_completed
                 };
-                let group =
-                    crate::skills::SkillTrials::new(catalog, profile, setup.clone(), target, cfg);
-                let trials: Vec<_> = (0..trial_count)
-                    .into_par_iter()
-                    .map(|i| {
-                        if token.is_cancelled() {
-                            return None;
-                        }
-                        let mut rng =
-                            Xoshiro256PlusPlus::seed_from_u64(0x4855_4e54_0000_0000 + i as u64);
-                        let out = group.run(&mut rng);
-                        let caught = if first_attempt {
-                            out.hunting_traps_without_fail
-                        } else {
-                            out.actions_completed
-                        };
-                        (caught >= quantity).then_some(out)
-                    })
-                    .collect();
-                let mut batch = Batch::default();
-                for trial in trials {
-                    let out = trial?;
-                    batch.hours += out.elapsed_hours;
-                    batch.catches += out.actions_completed as f64 / trial_count as f64;
-                    batch.xp += out
-                        .xp_gained
-                        .get(target.skill_id())
-                        .copied()
-                        .unwrap_or_default();
-                    batch.journal += out
-                        .hunting_journal_xp_gained
-                        .get(animal_id)
-                        .copied()
-                        .unwrap_or_default();
-                    for (id, peak) in &out.preserved_consumable_peaks {
-                        let used = out.consumables_consumed.get(id).copied().unwrap_or(0);
-                        // Average full-probe requirements before rounding.
-                        // The final preserved trap is reusable after this block.
-                        *batch.inputs.reserve.entry(id.clone()).or_default() +=
-                            peak.saturating_sub(used) as f64 / trial_count as f64;
-                        batch.inputs.per_hour.entry(id.clone()).or_default();
-                        batch.inputs.minimum.insert(id.clone(), 1);
-                    }
-                    for (id, q) in out.consumables_consumed {
-                        *batch.inputs.per_hour.entry(id).or_default() += q as f64;
-                    }
-                }
-                for v in batch.inputs.per_hour.values_mut() {
-                    *v /= batch.hours.max(1e-9);
-                }
-                batch.xp /= trial_count as f64;
-                batch.journal /= trial_count as f64;
-                batch.hours /= trial_count as f64;
-                Some(batch)
+                (caught >= quantity).then_some(out)
             })
-            .clone()
+            .collect();
+        let mut batch = Batch::default();
+        for trial in trials {
+            let Some(out) = trial else {
+                if !token.is_cancelled() {
+                    self.shared.0.write().unwrap().insert(key, None);
+                }
+                return None;
+            };
+            batch.hours += out.elapsed_hours;
+            batch.catches += out.actions_completed as f64 / trial_count as f64;
+            batch.xp += out
+                .xp_gained
+                .get(target.skill_id())
+                .copied()
+                .unwrap_or_default();
+            batch.journal += out
+                .hunting_journal_xp_gained
+                .get(animal_id)
+                .copied()
+                .unwrap_or_default();
+            for (id, peak) in &out.preserved_consumable_peaks {
+                let used = out.consumables_consumed.get(id).copied().unwrap_or(0);
+                // Average full-probe requirements before rounding.
+                // The final preserved trap is reusable after this block.
+                *batch.inputs.reserve.entry(id.clone()).or_default() +=
+                    peak.saturating_sub(used) as f64 / trial_count as f64;
+                batch.inputs.per_hour.entry(id.clone()).or_default();
+                batch.inputs.minimum.insert(id.clone(), 1);
+            }
+            for (id, q) in out.consumables_consumed {
+                *batch.inputs.per_hour.entry(id).or_default() += q as f64;
+            }
+        }
+        for v in batch.inputs.per_hour.values_mut() {
+            *v /= batch.hours.max(1e-9);
+        }
+        batch.xp /= trial_count as f64;
+        batch.journal /= trial_count as f64;
+        batch.hours /= trial_count as f64;
+        if !token.is_cancelled() {
+            self.shared
+                .0
+                .write()
+                .unwrap()
+                .insert(key, Some(batch.clone()));
+        }
+        Some(batch)
     }
 }
 

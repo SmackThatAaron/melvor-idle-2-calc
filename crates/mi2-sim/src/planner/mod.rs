@@ -486,7 +486,7 @@ impl Context<'_> {
         {
             return Ok(());
         }
-        let mut req = ChainRequest::new(p.ledger.profile.clone(), target.clone());
+        let mut req = ChainRequest::new(PlayerProfile::default(), target.clone());
         req.objective = ObjectiveMetric::FastestTime;
         req.denominator = RateDenominator::WallClockMax;
         req.use_bank_for_submaterials = true;
@@ -504,7 +504,6 @@ impl Context<'_> {
                 .profile
                 .skill_loadouts
                 .insert(id.into(), lo.clone());
-            req.profile.skill_loadouts.insert(id.into(), lo.clone());
         }
         if let (
             Some(lo),
@@ -703,11 +702,16 @@ impl Context<'_> {
                 p.chain_phases(start, label.clone());
             }
             Op::Bulk { mean, recommended } => {
-                let mut average = p.clone();
-                self.procure(&mut average, mean, seed)?;
                 let before = p.ready();
-                self.procure(p, recommended, seed)?;
-                let mean_hours = average.ready() - before;
+                let mean_hours = if mean == recommended {
+                    self.procure(p, recommended, seed)?;
+                    p.ready() - before
+                } else {
+                    let mut average = p.clone();
+                    self.procure(&mut average, mean, seed)?;
+                    self.procure(p, recommended, seed)?;
+                    average.ready() - before
+                };
                 let prepared_hours = p.ready() - before;
                 p.bulk_prep = Some(BulkCost {
                     mean_hours,
@@ -918,11 +922,18 @@ pub fn plan_route(
     req: &PlannerRequest,
     token: &SimJobToken,
 ) -> Result<PlannerReport> {
+    let lease = runner
+        .cache()
+        .prices
+        .checkout_ref(runner.catalog(), &req.profile, token);
     let ctx = Context {
         runner,
         req,
         token,
-        plans: ledger::Plans::for_job(&req.goal, token),
+        plans: ledger::Plans::for_job_with_probes(
+            &req.goal,
+            lease.with_job_state(token, BTreeSet::new(), Default::default()),
+        ),
     };
     ctx.check()?;
     req.profile
@@ -962,9 +973,10 @@ pub fn plan_route(
             break;
         }
         avoided.append(&mut new_hazards);
-        let mut plans = ledger::Plans::for_job(&req.goal, token);
-        plans.probes.avoided_sources.clone_from(&avoided);
-        plans.probes.guild.clone_from(&guild);
+        let mut plans = ledger::Plans::for_job_with_probes(
+            &req.goal,
+            lease.with_job_state(token, avoided.clone(), guild.clone()),
+        );
         plans.fight_checks.clone_from(&fight_checks);
         let retry = Context { runner, req, token, plans };
         retry.check()?;

@@ -14,6 +14,7 @@ mi2-data = { path = "../mi2-data" }
 rand_core.workspace = true
 rand_xoshiro.workspace = true
 rayon.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

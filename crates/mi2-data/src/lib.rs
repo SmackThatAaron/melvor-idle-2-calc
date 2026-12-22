@@ -8,6 +8,7 @@ pub mod statistic_inputs;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use mi2_pck::ExtractedBundle;
 use mi2_pck::po::parse_po;
@@ -18,8 +19,8 @@ use crate::acquisition::AcquisitionIndex;
 use crate::availability::{Tier1FilterStats, apply_tier1_availability_gate};
 pub use crate::profile::{
     AfkSchedule, ConsumableSlotConfig, DepletionMode, FarmingProfileState, MasteryTaskProgress,
-    OwnedPool, PlayerProfile, RanchingProfileState, SkillLoadout, SkillProgress, SlayerPreferences,
-    TimeWeatherConfig,
+    OwnedPool, PlayerProfile, RanchingProfileState, Shared, SkillLoadout, SkillProgress,
+    SlayerPreferences, TimeWeatherConfig,
 };
 use crate::raw::{
     KNOWN_CONDITION_TYPES, KNOWN_SCALING_TYPES, RawAttackChance, RawBuryCapability,
@@ -1598,7 +1599,7 @@ pub struct CombatEffectDef {
     pub display_name: String,
     pub icon: String,
     pub is_positive: bool,
-    pub modifiers: Vec<ComponentModifier>,
+    pub modifiers: Shared<Vec<ComponentModifier>>,
     pub default_turns: Option<i64>,
     pub default_attacks: Option<i64>,
     pub removal_effect: Option<serde_json::Value>,
@@ -1635,9 +1636,42 @@ pub struct RareBonusesEvent {
 
 // ==================== GameCatalog ====================
 
+/// Unique identity token for a live [`GameCatalog`] instance, used to key
+/// cross-job caches without requiring callers to pass an `Arc<GameCatalog>`.
+/// Always mints a fresh identity on `Default` and `Clone` so mutated clones
+/// never alias cached entries from the original catalog.
+#[derive(Debug)]
+pub struct CatalogIdentity(Arc<()>);
+
+impl Default for CatalogIdentity {
+    fn default() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+impl Clone for CatalogIdentity {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CatalogIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl CatalogIdentity {
+    pub fn downgrade(&self) -> Weak<()> {
+        Arc::downgrade(&self.0)
+    }
+}
+
 /// Complete normalized, Tier-1-filtered Melvor Idle 2 game catalog.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GameCatalog {
+    #[serde(skip)]
+    pub identity: CatalogIdentity,
     pub namespace: String,
     pub global_modifier_descriptions: Vec<GlobalModifierDescription>,
     pub component_modifier_descriptions: Vec<ComponentModifierDescription>,
@@ -5743,11 +5777,11 @@ pub fn load_catalog_from_str(
                 display_name: resolve_dn(&catalog.localization, &eff.display_name),
                 icon: eff.icon.clone().unwrap_or_default(),
                 is_positive: eff.is_positive,
-                modifiers: normalize_component_modifiers(
+                modifiers: Shared::new(normalize_component_modifiers(
                     &eff.modifiers,
                     &format!("{p}.Modifiers"),
                     &mut warnings,
-                ),
+                )),
                 default_turns: eff.default_turns,
                 default_attacks: eff.default_attacks,
                 removal_effect: eff.removal_effect.clone(),

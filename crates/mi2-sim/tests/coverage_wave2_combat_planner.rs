@@ -69,7 +69,7 @@ fn empty_effect_def(id: &str, is_positive: bool) -> CombatEffectDef {
         display_name: id.into(),
         icon: String::new(),
         is_positive,
-        modifiers: vec![],
+        modifiers: Vec::new().into(),
         default_turns: None,
         default_attacks: None,
         removal_effect: None,
@@ -313,7 +313,7 @@ fn combat_tick_math_parsed_attack_and_worst_case_random_magnitude() {
     let mut rm_eff = empty_effect_def("eff_vuln_rand", false);
     rm_eff.default_min_stacks = Some(2);
     rm_eff.default_max_stacks = Some(5);
-    rm_eff.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageTaken", 0.10)];
+    rm_eff.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageTaken", 0.10)].into();
     c.random_magnitude_effects
         .insert("eff_vuln_rand".into(), rm_eff);
 

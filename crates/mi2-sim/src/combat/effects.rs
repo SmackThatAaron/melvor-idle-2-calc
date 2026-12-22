@@ -819,7 +819,7 @@ pub struct ActiveEffect {
     pub is_positive: bool,
     pub source: CombatSide,
     pub target: CombatSide,
-    pub modifiers: Vec<ComponentModifier>,
+    pub modifiers: mi2_data::Shared<Vec<ComponentModifier>>,
     pub state: ActiveEffectState,
 }
 
@@ -929,7 +929,7 @@ impl CombatEffectsStore {
             if mult == 0.0 {
                 continue;
             }
-            for m in &active.modifiers {
+            for m in active.modifiers.iter() {
                 if m.stat.stats_type == "MelvorBase:CombatEffect"
                     && m.stat.name == "AvoidanceChance"
                     && matches_effect_filter(m, effect_id)
@@ -948,7 +948,7 @@ impl CombatEffectsStore {
             if mult == 0.0 {
                 continue;
             }
-            for m in &active.modifiers {
+            for m in active.modifiers.iter() {
                 if m.stat.stats_type == "MelvorBase:CombatEffect"
                     && m.stat.name == "PercentDamageTaken"
                     && matches_effect_filter(m, effect_id)
@@ -967,7 +967,7 @@ impl CombatEffectsStore {
             if mult == 0.0 {
                 continue;
             }
-            for m in &active.modifiers {
+            for m in active.modifiers.iter() {
                 if m.stat.stats_type == "MelvorBase:CombatEffect"
                     && m.stat.name == "EffectLifesteal"
                     && matches_effect_filter(m, effect_id)
@@ -1390,20 +1390,21 @@ impl CombatEffectsStore {
             let mut remove_now = false;
             let source = list[idx].source;
             let target = list[idx].target;
-            let effect_id = list[idx].effect_id.clone();
             let (src_roll, tgt_roll) = match (source, target) {
                 (CombatSide::Player, CombatSide::Player) => (player_roll, player_roll),
                 (CombatSide::Player, CombatSide::Enemy) => (player_roll, enemy_roll),
                 (CombatSide::Enemy, CombatSide::Player) => (enemy_roll, player_roll),
                 (CombatSide::Enemy, CombatSide::Enemy) => (enemy_roll, enemy_roll),
             };
+            let item = &mut list[idx];
 
-            match &mut list[idx].state {
+            match &mut item.state {
                 ActiveEffectState::EndOfTurnDamage {
                     damage_per_turn,
                     damage_type,
                 } => {
                     let raw = roll_damage_entry(damage_per_turn, src_roll, tgt_roll, rng);
+                    let effect_id = item.effect_id.clone();
                     // ModifyEffectDamage applies its one-point floor after mitigation,
                     // even when the end-of-turn formula truncates to zero.
                     events.push(EffectTickEvent::DealEffectDamage {
@@ -1603,6 +1604,44 @@ pub struct DynamicCharMods {
     pub flat_combat_levels: BTreeMap<String, f64>,
 }
 
+impl DynamicCharMods {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.flat_max_hit == 0.0
+            && self.percent_max_hit == 0.0
+            && self.flat_min_hit == 0.0
+            && self.min_hit_based_on_max_hit == 0.0
+            && self.percent_accuracy_rating == 0.0
+            && self.flat_evasion_rating == 0.0
+            && self.percent_evasion_rating == 0.0
+            && self.flat_attack_interval == 0.0
+            && self.percent_attack_interval == 0.0
+            && self.flat_max_hitpoints == 0.0
+            && self.percent_max_hitpoints == 0.0
+            && self.disable_lifesteal == 0.0
+            && self.percent_damage_taken == 0.0
+            && self.percent_damage_dealt == 0.0
+            && self.attack_damage_negation_chance == 0.0
+            && self.double_ward_damage_chance == 0.0
+            && self.flat_crit_chance == 0.0
+            && self.flat_crit_multiplier == 0.0
+            && self.percent_attack_reflect == 0.0
+            && self.flat_hit_chance == 0.0
+            && self.percent_damage_taken_from == 0.0
+            && self.percent_damage_taken_from_attacks == 0.0
+            && self.immunity_from == 0.0
+            && self.flat_power_ratings.is_empty()
+            && self.percent_power_ratings.is_empty()
+            && self.flat_protection_ratings.is_empty()
+            && self.percent_protection_ratings.is_empty()
+            && self.flat_resistances.is_empty()
+            && self.percent_resistances.is_empty()
+            && self.flat_combat_stats.is_empty()
+            && self.percent_combat_stats.is_empty()
+            && self.flat_combat_levels.is_empty()
+    }
+}
+
 /// Evaluates all dynamic modifiers contributed by active effects on `side` given both
 /// self context `(self_style, self_stance, self_element)` across all relevant `damage_types`
 /// and incoming attacker context `(opp_style, opp_stance, opp_element)` for Evasion &
@@ -1625,7 +1664,7 @@ pub fn compute_dynamic_char_mods(
         if mult == 0.0 {
             continue;
         }
-        for m in &active.modifiers {
+        for m in active.modifiers.iter() {
             let val = m.value * mult;
             match m.stat.stats_type.as_str() {
                 "MelvorBase:Character" => match m.stat.name.as_str() {

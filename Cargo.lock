@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-data"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "dirs 6.0.0",
  "mi2-pck",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-pck"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "dirs 6.0.0",
  "md-5",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-save"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-sim"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "mi2-data",
  "mi2-pck",
@@ -1910,6 +1910,7 @@ dependencies = [
  "rand_core",
  "rand_xoshiro",
  "rayon",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tempfile",
@@ -1918,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "mi2-tauri"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "dirs 6.0.0",
  "mi2-data",

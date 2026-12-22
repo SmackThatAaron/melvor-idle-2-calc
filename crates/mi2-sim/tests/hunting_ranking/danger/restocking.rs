@@ -18,7 +18,7 @@ fn less_than_one_traps_wood_cannot_limit_renewable_hunting() {
     assert_eq!(row.bank_limited_actions, None);
     assert_eq!(row.sustainable_hours, None);
     assert_eq!(row.stock_warning, None);
-    assert!(row.is_endless);
+    assert!(!row.is_endless);
 }
 
 fn add_unfunded_bait_recipe(catalog: &mut GameCatalog) {

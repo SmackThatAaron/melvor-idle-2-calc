@@ -15,6 +15,19 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.13",
+    date: "2026-12-21",
+    title: "No-Bank enforcement, core-producer Endless, Thieving EV overhaul, Stealth clarity & simulator speedups",
+    highlights: [
+      "Core-producer Endless rule: only self-contained activities that require no external item inputs or non-Infinite consumables are tagged ∞ Endless; multi-step or input-requiring methods (such as Meat Bait, smelting, trapped Hunting, or recipes using ingredients) now show Needs Inputs (or Bank-Limited / Unsafe) while remaining ranked under All Runs.",
+      "Thieving Money Guide overhaul: switched Thieving rankings to exact closed-form drop-table EV covering Currency, Common, Rare, Completion, Same-Area pickpockets, and Openable EV with zero rare-drop variance; gated lethal/no-food targets cleanly as Unsafe instead of ranking noisy short death trials; kept SteadyState Thieving on fixed durations; and added per-target Best Owned Thieving gear & food optimization.",
+      "Quest Book & Thieving Stealth clarity: clarified Stealth advisories to read Your Stealth X vs Target Perception Y · Need Z total for T% (matching the live Melvor Idle 2 formula) and added Perception-reduction suggestions such as Commoner Shoes and Thieving Distractions.",
+      "No-Bank consumables enforcement: Money Guide, Calculator, Rankings, and AFK Schedule now strip optional finite banked/equipped consumables in No Bank mode, self-sustain required access consumables (such as Meteorite Sightings Logs), halt mid-trial when required toolbelt or access consumables deplete, preserve explicit Infinite/SelfSustain slots, and carry No-Bank settings cleanly when opening rows in the Calculator.",
+      "Zero-accuracy-loss simulator speedups: optimized stats aggregation, combat ticks, active-skill inner loops, copy-on-write profile cloning (Shared<T>), DAG resolver and probe caches, Route Planner (plus fixed a MutexGuard self-deadlock during Next deep payback search), Upgrade ROI, AFK Schedule, and Quests with bit-for-bit identical results across all 8 benchmark checksums.",
+      "Desktop disk cache batching & cache v39: added trailing 150 ms write debouncing, reference-counted suspend/flush batching during prewarm, pagehide/visibilitychange flushes, immediate delete flushing, and bumped simCache to v39.",
+    ],
+  },
+  {
     version: "0.1.12",
     date: "2026-12-21",
     title: "Mastery Rush prep breakdowns, Route Planner & stance fixes, and live DLL formula parity",

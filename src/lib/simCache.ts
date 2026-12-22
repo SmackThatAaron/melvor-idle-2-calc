@@ -35,7 +35,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 37;
+const CACHE_VERSION = 39;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -110,9 +110,14 @@ const hydratedBuckets = new Set<CacheBucketName>();
 const cacheListeners = new Set<(bucket: CacheBucketName, key: string) => void>();
 
 // Serialized per-bucket disk write queues so rapid cache updates never race or overlap.
+const DISK_WRITE_DEBOUNCE_MS = 150;
 const diskWriteChains = new Map<CacheBucketName, Promise<void>>();
 // Coalesced pending disk ops: serialize lazily on flush so burst updates skip redundant JSON.stringify work.
 const diskWritePending = new Map<CacheBucketName, "write" | "delete">();
+const forceFlushBuckets = new Set<CacheBucketName>();
+const diskWriteTimers = new Map<CacheBucketName, ReturnType<typeof setTimeout>>();
+let diskWriteSuspendDepth = 0;
+let lifecycleHooksInstalled = false;
 let ipcModulePromise: Promise<typeof import("./ipc")> | null = null;
 const dirtyDuringLoad = new Set<CacheBucketName>();
 const deletedDuringLoad = new Set<string>();
@@ -380,6 +385,7 @@ export function buildChainCacheKey(
     seed: req.seed ?? null,
     preview_locked: Boolean(req.preview_locked),
     use_bank_for_submaterials: Boolean(req.use_bank_for_submaterials),
+    ...(req.no_bank_consumables ? { no_bank_consumables: true } : {}),
     ...(req.self_supply_quantity ? { self_supply_quantity: true } : {}),
     ...(req.fund_gp ? { fund_gp: true, funding_model: 3 } : {}),
     node_overrides: req.node_overrides ?? {},
@@ -478,6 +484,7 @@ export function buildAfkScheduleCacheKey(
     target_skill_id: chainReq.target_skill_id ?? null,
     time_weather: chainReq.time_weather ?? null,
     use_bank_for_submaterials: Boolean(chainReq.use_bank_for_submaterials),
+    ...(chainReq.no_bank_consumables ? { no_bank_consumables: true } : {}),
     displace_global_buffs: chainReq.displace_global_buffs ?? null,
     steady_state_hours: chainReq.steady_state_hours ?? 1,
     denominator: chainReq.denominator,
@@ -617,9 +624,43 @@ export function initSimCachePersistence(): Promise<void> {
   return diskInitPromise;
 }
 
-function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete") {
-  diskWritePending.set(bucket, op);
-  if (diskWriteChains.has(bucket)) {
+function cancelDiskWriteTimer(bucket: CacheBucketName) {
+  const timer = diskWriteTimers.get(bucket);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    diskWriteTimers.delete(bucket);
+  }
+}
+
+function flushPendingDiskBucketsNow(force = false) {
+  for (const [bucket] of [...diskWritePending]) {
+    startDiskBucketFlush(bucket, force);
+  }
+}
+
+function ensureLifecycleFlushHooks() {
+  if (lifecycleHooksInstalled) return;
+  lifecycleHooksInstalled = true;
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingDiskBucketsNow(true);
+      }
+    });
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      flushPendingDiskBucketsNow(true);
+    });
+  }
+}
+
+function startDiskBucketFlush(bucket: CacheBucketName, force = false) {
+  cancelDiskWriteTimer(bucket);
+  if (force) {
+    forceFlushBuckets.add(bucket);
+  }
+  if (!diskWritePending.has(bucket) || diskWriteChains.has(bucket)) {
     return;
   }
   const flush = async () => {
@@ -627,7 +668,11 @@ function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete"
       const { saveSimCacheBucket, deleteSimCacheBucket } = await loadIpcModule();
       while (diskWritePending.has(bucket)) {
         const nextOp = diskWritePending.get(bucket);
+        if (nextOp === "write" && diskWriteSuspendDepth > 0 && !forceFlushBuckets.has(bucket)) {
+          break;
+        }
         diskWritePending.delete(bucket);
+        forceFlushBuckets.delete(bucket);
         try {
           if (nextOp === "delete") {
             await deleteSimCacheBucket(`${DISK_BUCKET_PREFIX}${bucket}`);
@@ -642,15 +687,61 @@ function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete"
     } catch {
       // A failed import should not queue itself again indefinitely.
       diskWritePending.delete(bucket);
+      forceFlushBuckets.delete(bucket);
     } finally {
       diskWriteChains.delete(bucket);
-      if (diskWritePending.has(bucket)) {
-        const next = diskWritePending.get(bucket)!;
+      const next = diskWritePending.get(bucket);
+      if (next === "delete") {
+        startDiskBucketFlush(bucket);
+      } else if (next === "write" && forceFlushBuckets.has(bucket)) {
+        startDiskBucketFlush(bucket, true);
+      } else if (next === "write" && diskWriteSuspendDepth === 0) {
         scheduleDiskBucketWrite(bucket, next);
+      } else {
+        forceFlushBuckets.delete(bucket);
       }
     }
   };
   diskWriteChains.set(bucket, flush());
+}
+
+/**
+ * Reference-counted batching for multi-step background writers (e.g. prewarm).
+ * While suspended, `"write"` ops remain coalesced in memory until the outermost
+ * `flushDiskCacheWrites()` call (or page hide / visibility hidden). Explicit `"delete"`
+ * ops always flush immediately.
+ */
+export function suspendDiskCacheWrites(): void {
+  ensureLifecycleFlushHooks();
+  diskWriteSuspendDepth += 1;
+}
+
+/** Releases one `suspendDiskCacheWrites()` hold and flushes coalesced writes when depth hits 0. */
+export function flushDiskCacheWrites(): void {
+  if (diskWriteSuspendDepth > 0) {
+    diskWriteSuspendDepth -= 1;
+  }
+  if (diskWriteSuspendDepth === 0) {
+    flushPendingDiskBucketsNow();
+  }
+}
+
+function scheduleDiskBucketWrite(bucket: CacheBucketName, op: "write" | "delete") {
+  ensureLifecycleFlushHooks();
+  diskWritePending.set(bucket, op);
+  if (op === "delete") {
+    startDiskBucketFlush(bucket);
+    return;
+  }
+  if (diskWriteChains.has(bucket) || diskWriteSuspendDepth > 0) {
+    return;
+  }
+  cancelDiskWriteTimer(bucket);
+  const timer = setTimeout(() => {
+    diskWriteTimers.delete(bucket);
+    startDiskBucketFlush(bucket);
+  }, DISK_WRITE_DEBOUNCE_MS);
+  diskWriteTimers.set(bucket, timer);
 }
 
 function persistBucket(bucket: CacheBucketName, maxEntries: number) {
@@ -1006,7 +1097,9 @@ export function clearSimCache(): void {
   for (const [bucket] of ALL_BUCKETS) {
     memoryBuckets[bucket].clear();
     hydratedBuckets.delete(bucket);
+    cancelDiskWriteTimer(bucket);
     diskWritePending.delete(bucket);
+    forceFlushBuckets.delete(bucket);
     try {
       storage?.removeItem(`${STORAGE_PREFIX}.${bucket}`);
     } catch {

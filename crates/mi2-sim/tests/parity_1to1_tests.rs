@@ -187,7 +187,7 @@ fn make_combat_effect_def(id: &str, name: &str) -> CombatEffectDef {
         display_name: name.to_string(),
         icon: String::new(),
         is_positive: false,
-        modifiers: Vec::new(),
+        modifiers: Vec::new().into(),
         default_turns: Some(3),
         default_attacks: None,
         removal_effect: None,

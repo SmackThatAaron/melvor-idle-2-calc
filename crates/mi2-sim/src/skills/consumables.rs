@@ -346,7 +346,16 @@ impl SimRuntime<'_> {
         }
     }
 
+    #[inline]
     pub fn emit_trigger(&mut self, ev: &TriggerEvent<'_>, rng: &mut Xoshiro256PlusPlus) {
+        if !self.has_triggers() {
+            return;
+        }
+        self.emit_trigger_slow(ev, rng);
+    }
+
+    #[cold]
+    fn emit_trigger_slow(&mut self, ev: &TriggerEvent<'_>, rng: &mut Xoshiro256PlusPlus) {
         if !self.consumers.is_empty() {
             let kind = short_kind(ev.kind);
             // Move the vector, including its capacity, to permit updates to

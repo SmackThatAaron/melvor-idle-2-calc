@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rustc_hash::FxHashMap;
+
 use mi2_data::GameCatalog;
 use mi2_data::profile::{
     ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout, TimeWeatherConfig,
@@ -152,9 +154,70 @@ impl MicroBracketEntry {
     }
 }
 
+const BRACKET_SHARDS: usize = 32;
+type BracketBucket = Vec<(MicroBracketKey, Option<Arc<MicroBracketEntry>>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn hash_bracket_key_fields(
+    target_id: &str,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    fighting_slayer_task: bool,
+    slayer_master_id: Option<&str>,
+    loadout_hash: u64,
+    level_bracket: CombatLevelBracket,
+    env_hash: u64,
+) -> u64 {
+    let mut h = FnvHasher::new();
+    target_id.hash(&mut h);
+    area_id.hash(&mut h);
+    is_dungeon.hash(&mut h);
+    fighting_slayer_task.hash(&mut h);
+    slayer_master_id.hash(&mut h);
+    loadout_hash.hash(&mut h);
+    level_bracket.hash(&mut h);
+    env_hash.hash(&mut h);
+    h.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bracket_key_matches(
+    k: &MicroBracketKey,
+    target_id: &str,
+    area_id: Option<&str>,
+    is_dungeon: bool,
+    fighting_slayer_task: bool,
+    slayer_master_id: Option<&str>,
+    loadout_hash: u64,
+    level_bracket: CombatLevelBracket,
+    env_hash: u64,
+) -> bool {
+    k.target_id == target_id
+        && k.area_id.as_deref() == area_id
+        && k.is_dungeon == is_dungeon
+        && k.fighting_slayer_task == fighting_slayer_task
+        && k.slayer_master_id.as_deref() == slayer_master_id
+        && k.loadout_hash == loadout_hash
+        && k.level_bracket == level_bracket
+        && k.env_hash == env_hash
+}
+
+fn levels_tuple(b: CombatLevelBracket) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+    (
+        b.attack,
+        b.strength,
+        b.defence,
+        b.hitpoints,
+        b.ranged,
+        b.magic,
+        b.prayer,
+        b.slayer,
+    )
+}
+
 type InFlightSlot = Arc<Mutex<Option<Option<Arc<MicroBracketEntry>>>>>;
 
-/// Thread-safe (`RwLock`-backed) cache of literal tick-simulated combat encounter samples keyed
+/// Thread-safe (`RwLock`-sharded) cache of literal tick-simulated combat encounter samples keyed
 /// by `(target_id, loadout_hash, level_bracket, env_hash)`.
 ///
 /// Designed for safe sharing (`&MicroBracketCache` / `Arc<MicroBracketCache>`) across Rayon
@@ -168,8 +231,8 @@ pub struct MicroBracketCache {
     pub(crate) rankings: crate::runner::ranking_cache::RankingCache,
     pub(crate) prices: crate::chain::probes::PricePool,
     sample_count: usize,
-    entries: RwLock<HashMap<MicroBracketKey, Option<Arc<MicroBracketEntry>>>>,
-    in_flight: Mutex<HashMap<MicroBracketKey, InFlightSlot>>,
+    entries: [RwLock<FxHashMap<u64, BracketBucket>>; BRACKET_SHARDS],
+    in_flight: Mutex<FxHashMap<MicroBracketKey, InFlightSlot>>,
 }
 
 impl Default for MicroBracketCache {
@@ -188,8 +251,8 @@ impl MicroBracketCache {
             rankings: Default::default(),
             prices: Default::default(),
             sample_count: sample_count.max(8),
-            entries: RwLock::new(HashMap::new()),
-            in_flight: Mutex::new(HashMap::new()),
+            entries: std::array::from_fn(|_| RwLock::new(FxHashMap::default())),
+            in_flight: Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -199,9 +262,19 @@ impl MicroBracketCache {
 
     pub fn len(&self) -> usize {
         self.entries
-            .read()
-            .map(|g| g.values().filter(|entry| entry.is_some()).count())
-            .unwrap_or(0)
+            .iter()
+            .map(|shard| {
+                shard
+                    .read()
+                    .map(|g| {
+                        g.values()
+                            .flat_map(|b| b.iter())
+                            .filter(|(_, entry)| entry.is_some())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,8 +284,10 @@ impl MicroBracketCache {
     pub fn clear(&self) {
         self.rankings.clear();
         self.prices.clear();
-        if let Ok(mut guard) = self.entries.write() {
-            guard.clear();
+        for shard in &self.entries {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
         }
     }
 
@@ -234,21 +309,97 @@ impl MicroBracketCache {
             || session.active_rare_bonus_event.is_some()
             || !session.player_effects.player.is_empty()
             || !session.mask.food_active
-            || session.has_missing_configured_supply(catalog, cfg)
         {
             return None;
         }
 
         let cfg_key = hash_cfg_env(cfg);
-        let (env_hash, loadout_hash) = match session.cached_bracket_hashes.get() {
-            Some((cached_cfg, env, kit)) if cached_cfg == cfg_key => (env, kit),
+        let level_bracket = CombatLevelBracket::from_profile(&session.profile);
+        let lvls = levels_tuple(level_bracket);
+        if let Some(handle) = session.cached_bracket_handle.borrow().as_ref()
+            && handle.target_id == target_id
+            && handle.area_id.as_deref() == area_id
+            && handle.is_dungeon == is_dungeon
+            && handle.populate_bracket_cache == cfg.populate_bracket_cache
+            && handle.cfg_key == cfg_key
+            && handle.fighting_slayer_task == cfg.fighting_slayer_task
+            && handle.slayer_master_id.as_deref() == cfg.slayer_master_id.as_deref()
+            && handle.levels == lvls
+        {
+            return handle.entry.clone();
+        }
+
+        if session.has_missing_configured_supply(catalog, cfg) {
+            return None;
+        }
+
+        let env_hash = match session.cached_env_hash.get() {
+            Some((cached_cfg, env)) if cached_cfg == cfg_key => env,
             _ => {
                 let env = hash_env(&session.profile, cfg, Some(catalog));
-                let kit = hash_effective_loadout(&session.base_loadout, &session.mask);
-                session.cached_bracket_hashes.set(Some((cfg_key, env, kit)));
-                (env, kit)
+                session.cached_env_hash.set(Some((cfg_key, env)));
+                env
             }
         };
+        let loadout_hash = match session.cached_loadout_hash.get() {
+            Some(kit) => kit,
+            None => {
+                let kit = hash_effective_loadout(&session.base_loadout, &session.mask);
+                session.cached_loadout_hash.set(Some(kit));
+                kit
+            }
+        };
+
+        let bucket = hash_bracket_key_fields(
+            target_id,
+            area_id,
+            is_dungeon,
+            cfg.fighting_slayer_task,
+            cfg.slayer_master_id.as_deref(),
+            loadout_hash,
+            level_bracket,
+            env_hash,
+        );
+        let shard = &self.entries[(bucket as usize) & (BRACKET_SHARDS - 1)];
+        let store_handle = |entry: &Option<Arc<MicroBracketEntry>>| {
+            *session.cached_bracket_handle.borrow_mut() = Some(
+                crate::combat::tick::CachedBracketHandle {
+                    target_id: target_id.to_owned(),
+                    area_id: area_id.map(str::to_owned),
+                    is_dungeon,
+                    populate_bracket_cache: cfg.populate_bracket_cache,
+                    cfg_key,
+                    fighting_slayer_task: cfg.fighting_slayer_task,
+                    slayer_master_id: cfg.slayer_master_id.clone(),
+                    levels: lvls,
+                    entry: entry.clone(),
+                },
+            );
+        };
+
+        if let Ok(guard) = shard.read()
+            && let Some(items) = guard.get(&bucket)
+            && let Some((_, existing)) = items.iter().find(|(k, _)| {
+                bracket_key_matches(
+                    k,
+                    target_id,
+                    area_id,
+                    is_dungeon,
+                    cfg.fighting_slayer_task,
+                    cfg.slayer_master_id.as_deref(),
+                    loadout_hash,
+                    level_bracket,
+                    env_hash,
+                )
+            })
+        {
+            store_handle(existing);
+            return existing.clone();
+        }
+
+        if !cfg.populate_bracket_cache {
+            return None;
+        }
 
         let key = build_bracket_key_with_hashes(
             &session.profile,
@@ -260,24 +411,16 @@ impl MicroBracketCache {
             env_hash,
         );
 
-        if let Ok(guard) = self.entries.read()
-            && let Some(existing) = guard.get(&key)
-        {
-            return existing.clone();
-        }
-
-        if !cfg.populate_bracket_cache {
-            return None;
-        }
-
         // Single-flight deduplication: if another Rayon thread is already populating this exact
         // bracket key, wait on its per-key slot rather than running 64 duplicate fights.
         let slot = {
             let mut map = self.in_flight.lock().ok()?;
             // Re-check populated cache under lock in case the prior leader just finished
-            if let Ok(guard) = self.entries.read()
-                && let Some(existing) = guard.get(&key)
+            if let Ok(guard) = shard.read()
+                && let Some(items) = guard.get(&bucket)
+                && let Some((_, existing)) = items.iter().find(|(k, _)| k == &key)
             {
+                store_handle(existing);
                 return existing.clone();
             }
             Arc::clone(
@@ -288,21 +431,24 @@ impl MicroBracketCache {
 
         let mut slot_guard = slot.lock().ok()?;
         if let Some(done) = slot_guard.as_ref() {
+            store_handle(done);
             return done.clone();
         }
 
         // Re-check entries after acquiring slot lock (leader may have already inserted)
-        if let Ok(guard) = self.entries.read()
-            && let Some(existing) = guard.get(&key)
+        if let Ok(guard) = shard.read()
+            && let Some(items) = guard.get(&bucket)
+            && let Some((_, existing)) = items.iter().find(|(k, _)| k == &key)
         {
             let res = existing.clone();
             *slot_guard = Some(res.clone());
+            store_handle(&res);
             return res;
         }
 
         // Drop guard guarantees in_flight cleanup even if populate_bracket unwinds
         struct InFlightCleanup<'a> {
-            in_flight: &'a Mutex<HashMap<MicroBracketKey, InFlightSlot>>,
+            in_flight: &'a Mutex<FxHashMap<MicroBracketKey, InFlightSlot>>,
             key: MicroBracketKey,
         }
         impl Drop for InFlightCleanup<'_> {
@@ -336,13 +482,20 @@ impl MicroBracketCache {
         if cfg.cancelled() {
             return None;
         }
-        let result = if let Ok(mut guard) = self.entries.write() {
-            guard.entry(key).or_insert(entry).clone()
+        let result = if let Ok(mut guard) = shard.write() {
+            let items = guard.entry(bucket).or_default();
+            if let Some((_, existing)) = items.iter().find(|(k, _)| k == &key) {
+                existing.clone()
+            } else {
+                items.push((key, entry.clone()));
+                entry
+            }
         } else {
             entry
         };
 
         *slot_guard = Some(result.clone());
+        store_handle(&result);
         result
     }
 }
@@ -477,14 +630,14 @@ pub fn can_safely_bootstrap_next(
             .base_loadout
             .potion
             .as_ref()
-            .filter(|p| &p.item_id == item_id)
+            .filter(|p| p.enabled && &p.item_id == item_id)
             .map(|p| p.depletion_mode == DepletionMode::Deplete)
             .or_else(|| {
                 session
                     .base_loadout
                     .extra_consumables
                     .values()
-                    .find(|c| &c.item_id == item_id)
+                    .find(|c| c.enabled && &c.item_id == item_id)
                     .map(|c| c.depletion_mode == DepletionMode::Deplete)
             })
             .unwrap_or(true);
@@ -517,25 +670,28 @@ fn session_item_is_deplete(
     let mut matched = false;
     let mut any_deplete = false;
     if let Some(f) = &session.base_loadout.food
+        && f.enabled
         && f.item_id == item_id
     {
         matched = true;
         any_deplete |= f.depletion_mode == DepletionMode::Deplete;
     }
     if let Some(p) = &session.base_loadout.potion
+        && p.enabled
         && p.item_id == item_id
     {
         matched = true;
         any_deplete |= p.depletion_mode == DepletionMode::Deplete;
     }
     if let Some(a) = &session.base_loadout.ammo
+        && a.enabled
         && a.item_id == item_id
     {
         matched = true;
         any_deplete |= a.depletion_mode == DepletionMode::Deplete;
     }
     for c in session.base_loadout.extra_consumables.values() {
-        if c.item_id == item_id {
+        if c.enabled && c.item_id == item_id {
             matched = true;
             any_deplete |= c.depletion_mode == DepletionMode::Deplete;
         }
@@ -627,7 +783,7 @@ pub fn apply_bootstrapped_sample_to_session(
             .base_loadout
             .food
             .as_ref()
-            .filter(|f| f.depletion_mode == DepletionMode::Deplete)
+            .filter(|f| f.enabled && f.depletion_mode == DepletionMode::Deplete)
             .map(|f| f.item_id.clone())
     {
         session.auto_eat.food_remaining = session
@@ -685,14 +841,14 @@ pub fn apply_bootstrapped_sample_to_session(
             .base_loadout
             .potion
             .as_ref()
-            .filter(|p| &p.item_id == item_id)
+            .filter(|p| p.enabled && &p.item_id == item_id)
             .map(|p| p.depletion_mode)
             .or_else(|| {
                 session
                     .base_loadout
                     .extra_consumables
                     .values()
-                    .find(|c| &c.item_id == item_id)
+                    .find(|c| c.enabled && &c.item_id == item_id)
                     .map(|c| c.depletion_mode)
             })
             .unwrap_or(DepletionMode::Deplete);

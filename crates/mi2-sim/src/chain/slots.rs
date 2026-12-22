@@ -8,7 +8,51 @@ use super::{
 use crate::passive::{
     built_enclosures, detect_farming_plot_global_buff, detect_ranching_land_global_buffs,
 };
+use mi2_data::profile::PlayerProfile;
 use mi2_data::requirements::evaluate_requirements;
+
+/// Returns `true` iff `profile` has at least one usable passive slot for `target`,
+/// mirroring the exact unlock, occupancy, and global-buff protection checks in `shortfall`.
+pub(crate) fn has_usable_passive_slot(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    target: &PassiveTarget,
+) -> bool {
+    match target {
+        PassiveTarget::Farming { recipe_id } => {
+            let Some(recipe) = catalog.farming_recipes.get(recipe_id) else {
+                return false;
+            };
+            let allow = profile.farming.displace_global_buffs;
+            catalog.farming_plots.iter().any(|(id, plot)| {
+                plot.category == recipe.category
+                    && profile.is_farming_plot_unlocked(id)
+                    && (allow || detect_farming_plot_global_buff(catalog, profile, id).is_none())
+            })
+        }
+        PassiveTarget::GrainMill { .. } => {
+            catalog.grain_mills.is_empty()
+                || catalog.grain_mills.values().any(|mill| {
+                    evaluate_requirements(&mill.requirements, profile, catalog).is_unlocked()
+                })
+        }
+        PassiveTarget::Ranching { animal_id, .. } => {
+            let allow = profile.ranching.displace_global_buffs;
+            built_enclosures(catalog, profile)
+                .into_iter()
+                .any(|(land, pen, assignment)| {
+                    pen.animals.iter().any(|id| id == animal_id)
+                        && (allow
+                            || (!assignment
+                                .animals
+                                .iter()
+                                .any(|a| a.count > 0 && a.animal_id != *animal_id)
+                                && detect_ranching_land_global_buffs(catalog, profile, &land)
+                                    .is_empty()))
+                })
+        }
+    }
+}
 
 pub(crate) fn shortfall(
     catalog: &GameCatalog,

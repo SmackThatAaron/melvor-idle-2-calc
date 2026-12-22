@@ -1,7 +1,8 @@
 //! Price a task's expected input batch, once, at the current bank state.
 //! Keep hunting setup and procurement separate from the successful-catch rate.
 use super::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use rustc_hash::FxHashMap;
 use crate::chain::{is_gp_currency, remaining_shop_purchases, shop_purchase_yield};
 use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, currency_balance_key};
 
@@ -584,7 +585,7 @@ impl Bill {
 // One estimator owns one immutable scoring state. Reuse a pilot only
 // when the resolved route, sampled units and all scaled balances agree.
 // Even non-node balances can affect a trial (e.g. equipped consumables).
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Pilot {
     item: String,
     units: u64,
@@ -707,9 +708,98 @@ fn guaranteed_change(
 // even if it is not an ingredient of the final recipe.
 type Order = (String, u64, Stock);
 type Price = Arc<OnceLock<Option<Bill>>>;
+type HuntingTrialBucket = Vec<(HuntingTrialKey, Option<SkillTrialOutcome>)>;
+
+enum SharedRoute {
+    Stable(Arc<crate::chain::ResolvedDagPlan>),
+    Competing,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct HuntingTrialKey {
+    pub animal_id: String,
+    pub setup: SkillLoadout,
+    pub stop_is_species: bool,
+    pub stop_species_id: String,
+    pub stop_count_or_level: u64,
+}
+
+fn hash_hunting_trial_key(key: &HuntingTrialKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    key.animal_id.hash(&mut h);
+    crate::chain::probes::hash_loadout_bucket(&key.setup, &mut h);
+    key.stop_is_species.hash(&mut h);
+    key.stop_species_id.hash(&mut h);
+    key.stop_count_or_level.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Default)]
-pub(super) struct Orders(Mutex<HashMap<Order, Price>>);
+pub(super) struct Orders {
+    orders: RwLock<FxHashMap<Order, Price>>,
+    samples: RwLock<FxHashMap<Pilot, Option<Bill>>>,
+    routes: RwLock<FxHashMap<String, SharedRoute>>,
+    template_req: OnceLock<Arc<ChainRequest>>,
+    hunting_trials: RwLock<FxHashMap<u64, HuntingTrialBucket>>,
+}
+
+impl Orders {
+    fn get_order(&self, key: Order) -> Price {
+        if let Some(cell) = self.orders.read().unwrap().get(&key) {
+            return Arc::clone(cell);
+        }
+        let mut map = self.orders.write().unwrap();
+        Arc::clone(map.entry(key).or_default())
+    }
+
+    fn get_sample(&self, key: &Pilot) -> Option<Option<Bill>> {
+        self.samples.read().unwrap().get(key).cloned()
+    }
+
+    fn put_sample(&self, key: Pilot, val: Option<Bill>) {
+        self.samples.write().unwrap().insert(key, val);
+    }
+
+    fn get_route(&self, id: &str) -> Option<Route> {
+        match self.routes.read().unwrap().get(id)? {
+            SharedRoute::Stable(p) => Some(Route::Stable(Box::new((**p).clone()))),
+            SharedRoute::Competing => Some(Route::Competing),
+        }
+    }
+
+    fn set_route_stable(&self, id: &str, plan: &crate::chain::ResolvedDagPlan) {
+        let mut map = self.routes.write().unwrap();
+        if !matches!(map.get(id), Some(SharedRoute::Competing)) {
+            map.insert(id.to_owned(), SharedRoute::Stable(Arc::new(plan.clone())));
+        }
+    }
+
+    fn set_route_competing(&self, id: &str) {
+        self.routes
+            .write()
+            .unwrap()
+            .insert(id.to_owned(), SharedRoute::Competing);
+    }
+
+    pub(super) fn get_hunting_trial(&self, key: &HuntingTrialKey) -> Option<Option<SkillTrialOutcome>> {
+        let hash = hash_hunting_trial_key(key);
+        self.hunting_trials
+            .read()
+            .unwrap()
+            .get(&hash)
+            .and_then(|bucket| bucket.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+    }
+
+    pub(super) fn put_hunting_trial(&self, key: HuntingTrialKey, val: Option<SkillTrialOutcome>) {
+        let hash = hash_hunting_trial_key(&key);
+        let mut map = self.hunting_trials.write().unwrap();
+        let bucket = map.entry(hash).or_default();
+        if !bucket.iter().any(|(k, _)| k == &key) {
+            bucket.push((key, val));
+        }
+    }
+}
 
 pub(super) struct Estimator<'a> {
     pub pilots: Pilots,
@@ -719,7 +809,7 @@ pub(super) struct Estimator<'a> {
     use_bank: bool,
     cache: Option<&'a MicroBracketCache>,
     token: &'a SimJobToken,
-    orders: Arc<Orders>,
+    pub(super) orders: Arc<Orders>,
     probes: Option<&'a ProbeBook>,
 }
 impl<'a> Estimator<'a> {
@@ -752,7 +842,7 @@ impl<'a> Estimator<'a> {
     }
     fn priced(&mut self, id: &str, qty: u64, reserved: &Stock) -> Option<Bill> {
         let key = (id.to_owned(), qty, reserved.clone());
-        let cell = self.orders.0.lock().unwrap().entry(key).or_default().clone();
+        let cell = self.orders.get_order(key);
         cell.get_or_init(|| self.supply(id, qty, reserved)).clone()
     }
     fn available(&self, id: &str) -> u64 {
@@ -1032,22 +1122,31 @@ impl<'a> Estimator<'a> {
                 bill.prep_steps = collect_prep_steps(self.catalog, plan, &sample, 1.0);
                 Ok(bill)
             };
-            match run() {
-                Ok(b) => {
-                    if let Some(k) = key {
-                        self.pilots.samples.insert(k, Some(b.clone()));
+            if let Some(k) = key {
+                if let Some(cached) = self.orders.get_sample(&k) {
+                    self.pilots.samples.insert(k, cached.clone());
+                    cached.ok_or(None)?
+                } else {
+                    match run() {
+                        Ok(b) => {
+                            if !self.token.is_cancelled() {
+                                self.orders.put_sample(k.clone(), Some(b.clone()));
+                            }
+                            self.pilots.samples.insert(k, Some(b.clone()));
+                            b
+                        }
+                        Err(None) => {
+                            if !self.token.is_cancelled() {
+                                self.orders.put_sample(k.clone(), None);
+                                self.pilots.samples.insert(k, None);
+                            }
+                            return Err(None);
+                        }
+                        Err(Some(bad)) => return Err(Some(bad)),
                     }
-                    b
                 }
-                Err(None) => {
-                    if !self.token.is_cancelled()
-                        && let Some(k) = key
-                    {
-                        self.pilots.samples.insert(k, None);
-                    }
-                    return Err(None);
-                }
-                Err(Some(bad)) => return Err(Some(bad)),
+            } else {
+                run()?
             }
         };
         let scale_factor = total as f64 / sampled as f64;
@@ -1084,18 +1183,21 @@ impl<'a> Estimator<'a> {
         }
         // Fully banked tasks and input-free skills need no chain profile clone.
         let mut req = self.req.take().unwrap_or_else(|| {
-            let mut req = ChainRequest::new(self.profile.clone(), ChainTarget::default());
-            // A frozen procurement run never reads the guild task table.
-            // Ranks, rewards and all other requirements remain in the profile.
-            req.profile.mastery_guild_task_progress.clear();
-            req.objective = ObjectiveMetric::FastestTime;
-            req.denominator = RateDenominator::WallClockMax;
-            req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
-            req.self_supply_quantity = !self.use_bank;
-            req.fund_gp = true;
-            req.use_bank_for_submaterials = self.use_bank;
-            req.time_weather = Some(self.profile.time_weather.clone());
-            req
+            let tmpl = self.orders.template_req.get_or_init(|| {
+                let mut req = ChainRequest::new(self.profile.clone(), ChainTarget::default());
+                // A frozen procurement run never reads the guild task table.
+                // Ranks, rewards and all other requirements remain in the profile.
+                req.profile.mastery_guild_task_progress.clear();
+                req.objective = ObjectiveMetric::FastestTime;
+                req.denominator = RateDenominator::WallClockMax;
+                req.progression_mode = Some(ProgressionMode::FrozenSnapshot);
+                req.self_supply_quantity = !self.use_bank;
+                req.fund_gp = true;
+                req.use_bank_for_submaterials = self.use_bank;
+                req.time_weather = Some(self.profile.time_weather.clone());
+                Arc::new(req)
+            });
+            (**tmpl).clone()
         });
         let out = self.supply_with_req(&mut req, id, qty, reserved);
         self.req = Some(req);
@@ -1127,7 +1229,12 @@ impl<'a> Estimator<'a> {
         // Reserved balances change the profile, so always resolve them anew.
         let mut reusable = false;
         let mut plan = if reserved.is_empty() {
-            match self.pilots.routes.remove(id) {
+            let local_or_shared = self
+                .pilots
+                .routes
+                .remove(id)
+                .or_else(|| self.orders.get_route(id));
+            match local_or_shared {
                 Some(Route::Stable(plan)) => {
                     reusable = true;
                     plan
@@ -1171,6 +1278,7 @@ impl<'a> Estimator<'a> {
                         reusable = true;
                     } else {
                         self.pilots.routes.insert(id.to_owned(), Route::Competing);
+                        self.orders.set_route_competing(id);
                     }
                     Box::new(first)
                 }
@@ -1188,12 +1296,14 @@ impl<'a> Estimator<'a> {
         let mut bad_source = match first {
             Ok(bill) => {
                 if reusable {
+                    self.orders.set_route_stable(id, &plan);
                     self.pilots.routes.insert(id.to_owned(), Route::Stable(plan));
                 }
                 return Some(bill);
             }
             Err(None) => {
                 if reusable {
+                    self.orders.set_route_stable(id, &plan);
                     self.pilots.routes.insert(id.to_owned(), Route::Stable(plan));
                 }
                 return None;
@@ -1202,6 +1312,7 @@ impl<'a> Estimator<'a> {
         };
         if reserved.is_empty() {
             self.pilots.routes.insert(id.to_owned(), Route::Competing);
+            self.orders.set_route_competing(id);
         }
         let mut retry_probes = self
             .probes

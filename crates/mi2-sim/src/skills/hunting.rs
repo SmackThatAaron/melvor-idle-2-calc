@@ -147,6 +147,7 @@ struct HuntingCache {
     xp_per_survey: f64,
     products: Vec<HuntingProductSpec>,
     surveying_products: Vec<HuntingProductSpec>,
+    eligible_rare_species: Vec<mi2_data::WeightedSpeciesRef>,
 }
 
 /// These rows live only inside one SkillTrials group. Profile, animal, time
@@ -447,6 +448,27 @@ fn build_hunting_cache(
         0.0
     };
 
+    let eligible_rare_species = animal
+        .rare_species
+        .iter()
+        .filter(|r| {
+            rt.catalog
+                .hunting_animal_species
+                .get(&r.species_id)
+                .is_some_and(|sp| {
+                    rt.cfg.ignore_unlock_requirements
+                        || sp.requirements.is_empty()
+                        || evaluate_requirements(
+                            &sp.requirements,
+                            &rt.working_profile,
+                            rt.catalog,
+                        )
+                        .is_unlocked()
+                })
+        })
+        .cloned()
+        .collect();
+
     HuntingCache {
         stats,
         survey_ticks: ms_to_ticks(survey_ms),
@@ -467,6 +489,7 @@ fn build_hunting_cache(
         xp_per_survey,
         products,
         surveying_products,
+        eligible_rare_species,
     }
 }
 
@@ -565,15 +588,18 @@ pub(super) fn simulate_hunting(
         unreachable!("Hunting simulation requires a Hunting target");
     };
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(animal) = catalog
-        .hunting_animals
-        .get(animal_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_hunting_animal_requirements(r)))
-    else {
+    let Some(animal) = catalog.hunting_animals.get(animal_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_hunting_animal_requirements(animal);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
     let max_journal_lvl = if animal.log_to_journal {
         HUNTING_JOURNAL_LEVEL_CAP
@@ -702,6 +728,10 @@ pub(super) fn simulate_hunting(
     let mut in_progress = false;
     while !rt.should_stop_now() {
         in_progress = true;
+        if !access.is_empty() && rt.is_stats_dirty() && !rt.entry_unlocked_slice(&effective_reqs) {
+            rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+            break;
+        }
         let cache = attempts.get(&mut rt, trap_fail_count);
         match state {
             HuntState::Surveying => {
@@ -739,6 +769,7 @@ pub(super) fn simulate_hunting(
                     }
                 }
 
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -749,6 +780,7 @@ pub(super) fn simulate_hunting(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
             }
 
             HuntState::Tracking => {
@@ -774,6 +806,7 @@ pub(super) fn simulate_hunting(
                     current_step += 1;
                 }
 
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -784,33 +817,42 @@ pub(super) fn simulate_hunting(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
 
                 if current_step >= required_steps {
                     state = HuntState::Trapping;
                     // Roll rare species once upon entering Trapping (`ActiveHuntingAnimal.SetState`)
                     if !species_set && !animal.rare_species.is_empty() {
-                        let eligible: Vec<&mi2_data::WeightedSpeciesRef> = animal
-                            .rare_species
-                            .iter()
-                            .filter(|r| {
-                                catalog
-                                    .hunting_animal_species
-                                    .get(&r.species_id)
-                                    .is_some_and(|sp| {
-                                        cfg.ignore_unlock_requirements
-                                            || sp.requirements.is_empty()
-                                            || evaluate_requirements(
-                                                &sp.requirements,
-                                                &rt.working_profile,
-                                                catalog,
-                                            )
-                                            .is_unlocked()
-                                    })
-                            })
-                            .collect();
-                        if !eligible.is_empty()
+                        if rt.is_stats_dirty() {
+                            let eligible: Vec<_> = animal
+                                .rare_species
+                                .iter()
+                                .filter(|r| {
+                                    catalog
+                                        .hunting_animal_species
+                                        .get(&r.species_id)
+                                        .is_some_and(|sp| {
+                                            cfg.ignore_unlock_requirements
+                                                || sp.requirements.is_empty()
+                                                || evaluate_requirements(
+                                                    &sp.requirements,
+                                                    &rt.working_profile,
+                                                    catalog,
+                                                )
+                                                .is_unlocked()
+                                        })
+                                })
+                                .collect();
+                            if !eligible.is_empty()
+                                && roll_chance(rng, cache.rare_species_chance)
+                                && let Some(chosen) = roll_weighted(rng, &eligible, |r| r.weight)
+                            {
+                                current_species = Some(chosen.species_id.clone());
+                            }
+                        } else if !cache.eligible_rare_species.is_empty()
                             && roll_chance(rng, cache.rare_species_chance)
-                            && let Some(chosen) = roll_weighted(rng, &eligible, |r| r.weight)
+                            && let Some(chosen) =
+                                roll_weighted(rng, &cache.eligible_rare_species, |r| r.weight)
                         {
                             current_species = Some(chosen.species_id.clone());
                         }
@@ -938,6 +980,7 @@ pub(super) fn simulate_hunting(
 
                     // Positive XP fires `MelvorBase:GainExperience` ONLY on successful trap
                     rt.add_skill_xp("MelvorBase:Hunting", cache.xp_per_trap * stat_pct, rng);
+                    access.snapshot_before(&rt);
                     rt.emit_trigger(
                         &TriggerEvent {
                             kind: "MelvorBase:GlobalActionPerformed",
@@ -949,6 +992,7 @@ pub(super) fn simulate_hunting(
                         },
                         rng,
                     );
+                    access.record_after(&mut rt);
 
                     trap_fail_count = 0;
                     let cache = attempts.get(&mut rt, trap_fail_count);
@@ -975,6 +1019,7 @@ pub(super) fn simulate_hunting(
                     rt.failures += 1;
                     trap_fail_count += 1;
                     // Note: NO XP awarded on trap failure -> `GainExperience` does NOT fire.
+                    access.snapshot_before(&rt);
                     rt.emit_trigger(
                         &TriggerEvent {
                             kind: "MelvorBase:GlobalActionPerformed",
@@ -986,6 +1031,7 @@ pub(super) fn simulate_hunting(
                         },
                         rng,
                     );
+                    access.record_after(&mut rt);
 
                     if requires_trap && trap_depleted {
                         // Credit progress from this attempt before asking for another trap.

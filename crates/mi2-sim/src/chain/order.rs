@@ -175,6 +175,9 @@ impl Scale {
         result.food_required = self
             .count(food_paid)
             .saturating_add(result.food_required.saturating_sub(food_paid));
+        self.peaks(&mut result.food_required_by_item, |id| {
+            result.food_consumed_by_item.get(id).copied().unwrap_or(0)
+        });
         result.player_attacks_performed = self.count(result.player_attacks_performed);
         result.auto_eat_triggers = self.count(result.auto_eat_triggers);
         result.food_consumed = self.count(result.food_consumed);
@@ -187,6 +190,9 @@ impl Scale {
         result.finite_prayer_points_consumed = self.count(result.finite_prayer_points_consumed);
         if !result.food_consumed_by_item.is_empty() {
             result.food_consumed = result.food_consumed_by_item.values().sum();
+        }
+        if !result.food_required_by_item.is_empty() {
+            result.food_required = result.food_required_by_item.values().sum();
         }
         if !result.ammo_consumed_by_item.is_empty() {
             result.ammo_consumed = result.ammo_consumed_by_item.values().sum();
@@ -218,20 +224,30 @@ fn deplete_qty_override(kit: &SkillLoadout, id: &str) -> Option<u64> {
 impl Projection<'_> {
     /// Use this batch's remaining charges. The next batch reads updated
     /// balances after the simulator records what the current one spent.
-    fn limit(&self, scale: &mut Scale, kit: &SkillLoadout, id: &str, spent: u64, peak: u64) {
+    fn limit(
+        &self,
+        scale: &mut Scale,
+        kit: &SkillLoadout,
+        id: &str,
+        spent: u64,
+        peak: u64,
+        force_deplete: bool,
+    ) {
         if self.node.self_sustain_items.contains(id) || spent == 0 {
             return;
         }
         if id == "MelvorBase:PrayerPoints" {
-            if kit.prayer_depletion_mode == DepletionMode::Deplete {
+            if force_deplete || kit.prayer_depletion_mode == DepletionMode::Deplete {
                 scale.restrict(self.ledger.available_currency(id), spent, peak);
             }
-        } else if super::is_deplete_consumable_on_loadout_for_profile(
-            self.catalog,
-            Some(&self.ledger.active),
-            kit,
-            id,
-        ) {
+        } else if force_deplete
+            || super::is_deplete_consumable_on_loadout_for_profile(
+                self.catalog,
+                Some(&self.ledger.active),
+                kit,
+                id,
+            )
+        {
             let available =
                 deplete_qty_override(kit, id).unwrap_or_else(|| self.ledger.available_item(id));
             scale.restrict(available, spent, peak);
@@ -247,19 +263,25 @@ impl Projection<'_> {
         let total = scale.total;
         let is_slayer = matches!(result.target, crate::combat::CombatTarget::SlayerMaster(_));
         for (id, spent) in combat_charges(self.catalog, kit, result) {
-            let peak = result.required_items.get(&id).copied().unwrap_or(0).max(
-                if kit.food.as_ref().is_some_and(|f| f.item_id == id) {
-                    result.food_required
-                } else {
-                    0
-                },
-            );
+            let food_peak = if !result.food_required_by_item.is_empty() {
+                result.food_required_by_item.get(&id).copied().unwrap_or(0)
+            } else if kit.food.as_ref().is_some_and(|f| f.enabled && f.item_id == id) {
+                result.food_required
+            } else {
+                0
+            };
+            let peak = result
+                .required_items
+                .get(&id)
+                .copied()
+                .unwrap_or(0)
+                .max(food_peak);
             if is_slayer {
                 if let Some(&finite) = result.finite_item_debits.get(&id) {
-                    self.limit(&mut scale, kit, &id, finite, peak);
+                    self.limit(&mut scale, kit, &id, finite, peak, true);
                 }
             } else {
-                self.limit(&mut scale, kit, &id, spent, peak);
+                self.limit(&mut scale, kit, &id, spent, peak, false);
             }
         }
         let prayer_spent = if is_slayer {
@@ -273,6 +295,7 @@ impl Projection<'_> {
             "MelvorBase:PrayerPoints",
             prayer_spent,
             result.required_prayer_points,
+            is_slayer,
         );
         let split = scale.total < total;
         scale.combat(result);
@@ -422,7 +445,7 @@ impl Projection<'_> {
                     .get(&id)
                     .copied()
                     .unwrap_or(0);
-                self.limit(&mut scale, kit, &id, spent, peak);
+                self.limit(&mut scale, kit, &id, spent, peak, false);
             }
             scale.skill(result);
         }
@@ -684,5 +707,150 @@ mod tests {
             assert_eq!(res.items_produced["MelvorBase:CommonLoot"], 2);
             assert_eq!(res.consumables_consumed["MelvorBase:Lockpick"], 2);
         }
+    }
+
+    #[test]
+    fn combat_scale_and_projection_per_item_food_peak_and_slayer_debits() {
+        let catalog = GameCatalog::default();
+
+        // A. Scale::combat scales food_required_by_item using pre-scaled food_consumed_by_item
+        //    and recomputes food_required as the sum of scaled per-item peaks (kills Mut-R6-P2-3a).
+        let mut out_a = CombatTrialOutcome {
+            elapsed_hours: 1.0,
+            kills: 1,
+            food_consumed: 3,
+            food_required: 5,
+            food_consumed_by_item: BTreeMap::from([("Shark".into(), 1), ("Shrimp".into(), 2)]),
+            food_required_by_item: BTreeMap::from([("Shark".into(), 2), ("Shrimp".into(), 3)]),
+            ..Default::default()
+        };
+        Scale {
+            total: 4,
+            sampled: 1,
+        }
+        .combat(&mut out_a);
+        assert_eq!(out_a.food_required_by_item["Shark"], 5);
+        assert_eq!(out_a.food_required_by_item["Shrimp"], 9);
+        assert_eq!(out_a.food_consumed_by_item["Shark"], 4);
+        assert_eq!(out_a.food_consumed_by_item["Shrimp"], 8);
+        assert_eq!(out_a.food_required, 14);
+
+        // B. Projection::combat for mixed-food SlayerMaster uses per-item food_required_by_item
+        //    instead of cross-food food_required (kills Mut-R6-P2-3b).
+        let mut prof_b = mi2_data::profile::PlayerProfile::default();
+        prof_b.owned_pool.set_bank_quantity("Shark", 10);
+        let ledger_b = TrialStockLedger::from_profile(&prof_b);
+        let kit_b = SkillLoadout {
+            food: Some(mi2_data::profile::ConsumableSlotConfig::new(
+                "Shark",
+                DepletionMode::Deplete,
+            )),
+            ..Default::default()
+        };
+        let node_b = test_thieving_node("Loot", kit_b.clone(), Default::default());
+        let mut res_b = CombatTrialOutcome {
+            target: crate::combat::CombatTarget::SlayerMaster("m:Kuren".into()),
+            elapsed_hours: 1.0,
+            kills: 1,
+            food_consumed: 11,
+            food_required: 11,
+            food_consumed_by_item: BTreeMap::from([("Shark".into(), 1), ("Shrimp".into(), 10)]),
+            food_required_by_item: BTreeMap::from([("Shark".into(), 1), ("Shrimp".into(), 10)]),
+            finite_item_debits: BTreeMap::from([("Shark".into(), 1)]),
+            ..Default::default()
+        };
+        let split_b = Projection {
+            catalog: &catalog,
+            node: &node_b,
+            ledger: &ledger_b,
+        }
+        .combat(
+            Scale {
+                total: 5,
+                sampled: 1,
+            },
+            &mut res_b,
+            &kit_b,
+        );
+        assert!(!split_b, "mixed-food Slayer must not restrict Shark by Shrimp peak");
+        assert_eq!(res_b.kills, 5);
+
+        // C. Disabled kit.food must not contribute food_required fallback to peak (kills Mut-R6-P2-3b).
+        let mut prof_c = mi2_data::profile::PlayerProfile::default();
+        prof_c.owned_pool.set_bank_quantity("Shark", 5);
+        let ledger_c = TrialStockLedger::from_profile(&prof_c);
+        let mut disabled_food =
+            mi2_data::profile::ConsumableSlotConfig::new("Shark", DepletionMode::Deplete);
+        disabled_food.enabled = false;
+        let mut kit_c = SkillLoadout {
+            food: Some(disabled_food),
+            ..Default::default()
+        };
+        kit_c.extra_consumables.insert(
+            "slot".into(),
+            mi2_data::profile::ConsumableSlotConfig::new("Shark", DepletionMode::Deplete),
+        );
+        let node_c = test_thieving_node("Loot", kit_c.clone(), Default::default());
+        let mut res_c = CombatTrialOutcome {
+            target: crate::combat::CombatTarget::Enemy("e:Golbin".into()),
+            elapsed_hours: 1.0,
+            kills: 1,
+            food_consumed: 0,
+            food_required: 10,
+            consumables_consumed: BTreeMap::from([("Shark".into(), 1)]),
+            ..Default::default()
+        };
+        let split_c = Projection {
+            catalog: &catalog,
+            node: &node_c,
+            ledger: &ledger_c,
+        }
+        .combat(
+            Scale {
+                total: 5,
+                sampled: 1,
+            },
+            &mut res_c,
+            &kit_c,
+        );
+        assert!(!split_c, "disabled kit.food must not over-restrict via food_required fallback");
+        assert_eq!(res_c.kills, 5);
+
+        // D. Slayer enemy-override finite debits restrict scale even when default kit is Infinite (P3-1).
+        let mut prof_d = mi2_data::profile::PlayerProfile::default();
+        prof_d.owned_pool.set_bank_quantity("Pot", 5);
+        let ledger_d = TrialStockLedger::from_profile(&prof_d);
+        let kit_d = SkillLoadout {
+            potion: Some(mi2_data::profile::ConsumableSlotConfig::new(
+                "Pot",
+                DepletionMode::Infinite,
+            )),
+            prayer_depletion_mode: DepletionMode::Infinite,
+            ..Default::default()
+        };
+        let node_d = test_thieving_node("Loot", kit_d.clone(), Default::default());
+        let mut res_d = CombatTrialOutcome {
+            target: crate::combat::CombatTarget::SlayerMaster("m:Kuren".into()),
+            elapsed_hours: 1.0,
+            kills: 1,
+            consumables_consumed: BTreeMap::from([("Pot".into(), 2)]),
+            finite_item_debits: BTreeMap::from([("Pot".into(), 2)]),
+            ..Default::default()
+        };
+        let split_d = Projection {
+            catalog: &catalog,
+            node: &node_d,
+            ledger: &ledger_d,
+        }
+        .combat(
+            Scale {
+                total: 4,
+                sampled: 1,
+            },
+            &mut res_d,
+            &kit_d,
+        );
+        assert!(split_d, "Slayer finite_item_debits must restrict scale despite Infinite default kit");
+        assert_eq!(res_d.kills, 2);
     }
 }

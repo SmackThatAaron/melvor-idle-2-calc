@@ -10,6 +10,7 @@ import {
 import {
   buildRoiCacheKey,
   createPrewarmKeyPlan,
+  flushDiskCacheWrites,
   getCachedMasteryRush,
   getCachedQuestProgression,
   getCachedRankings,
@@ -20,6 +21,7 @@ import {
   setCachedRankings,
   setCachedUpgradeRoi,
   storePlanner,
+  suspendDiskCacheWrites,
 } from "./simCache";
 import { beginBackgroundSim, hasActiveForegroundSim } from "./simScheduler";
 import type {
@@ -485,55 +487,65 @@ export async function prewarmProfileCache(opts: {
     }
     activeLabel = "Mastery Rush (All Skills)";
     activeStepWeight = MASTERY_STEP_WEIGHT;
-    for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
-      if (isAborted()) break;
-      const m = builtMasterySpecs[idx];
-      if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
-        skippedCached += 1;
-        continue;
-      }
-      emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
-      const releaseBackground = beginBackgroundSim(m.cacheKey);
-      try {
-        const report = await prewarmMasteryRush(m.req);
-        if (!canPublish()) break;
-        if (report && typeof report.skill_id === "string") {
-          setCachedMasteryRush(m.cacheKey, profile.id, report);
-          populated += 1;
+    suspendDiskCacheWrites();
+    try {
+      for (let idx = 0; idx < builtMasterySpecs.length; idx += 1) {
+        if (isAborted()) break;
+        const m = builtMasterySpecs[idx];
+        if (!forceRefresh && getCachedMasteryRush(m.cacheKey) !== null) {
+          skippedCached += 1;
+          continue;
         }
-      } catch {
-        // Keep prewarming remaining skills even if one skill fails
-      } finally {
-        releaseBackground();
+        emitProgress(idx, builtMasterySpecs.length, m.skill.display_name);
+        const releaseBackground = beginBackgroundSim(m.cacheKey);
+        try {
+          const report = await prewarmMasteryRush(m.req);
+          if (!canPublish()) break;
+          if (report && typeof report.skill_id === "string") {
+            setCachedMasteryRush(m.cacheKey, profile.id, report);
+            populated += 1;
+          }
+        } catch {
+          // Keep prewarming remaining skills even if one skill fails
+        } finally {
+          releaseBackground();
+        }
       }
+    } finally {
+      flushDiskCacheWrites();
     }
     completedSteps += 1;
     completedWeight += MASTERY_STEP_WEIGHT;
   };
 
   try {
-    for (const [key, req] of routes) {
-      if (isAborted()) return { populated, skippedCached };
-      activeLabel = req.deep
-        ? "Route Planner · refining"
-        : "Route Planner · first estimate";
-      activeStepWeight = MASTERY_STEP_WEIGHT;
-      emitProgress(0, 0, Object.keys(req.goal)[0]);
-      const releaseBackground = beginBackgroundSim(key);
-      try {
-        const report = await planRoute(req, true);
-        if (!canPublish()) return { populated, skippedCached };
-        if (report && Array.isArray(report.rejected)) {
-          storePlanner(key, profile, report);
-          populated++;
+    suspendDiskCacheWrites();
+    try {
+      for (const [key, req] of routes) {
+        if (isAborted()) return { populated, skippedCached };
+        activeLabel = req.deep
+          ? "Route Planner · refining"
+          : "Route Planner · first estimate";
+        activeStepWeight = MASTERY_STEP_WEIGHT;
+        emitProgress(0, 0, Object.keys(req.goal)[0]);
+        const releaseBackground = beginBackgroundSim(key);
+        try {
+          const report = await planRoute(req, true);
+          if (!canPublish()) return { populated, skippedCached };
+          if (report && Array.isArray(report.rejected)) {
+            storePlanner(key, profile, report);
+            populated++;
+          }
+        } catch {
+          /* Continue warming other views if a goal was removed by a patch. */
+        } finally {
+          releaseBackground();
         }
-      } catch {
-        /* Continue warming other views if a goal was removed by a patch. */
-      } finally {
-        releaseBackground();
+        completedSteps++;
+        completedWeight += activeStepWeight;
       }
-      completedSteps++;
-      completedWeight += activeStepWeight;
+    } finally {
+      flushDiskCacheWrites();
     }
     if (priority?.activeTab === "quests" && questCacheKey) {
       await runQuestStep();
@@ -541,18 +553,33 @@ export async function prewarmProfileCache(opts: {
     }
 
     if (priority?.activeTab === "rankings") {
-      for (const item of builtRankingSpecs) {
-        if (!(await runRankingSpec(item))) return { populated, skippedCached };
+      suspendDiskCacheWrites();
+      try {
+        for (const item of builtRankingSpecs) {
+          if (!(await runRankingSpec(item))) return { populated, skippedCached };
+        }
+      } finally {
+        flushDiskCacheWrites();
       }
     } else {
       // On calculator/default views: warm fast Combat rankings first, then ALL Mastery Rush
       // plans (active skill #1!) before the longer Money Guide scans.
-      for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id === "MelvorBase:Combat")) {
-        if (!(await runRankingSpec(item))) return { populated, skippedCached };
+      suspendDiskCacheWrites();
+      try {
+        for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id === "MelvorBase:Combat")) {
+          if (!(await runRankingSpec(item))) return { populated, skippedCached };
+        }
+      } finally {
+        flushDiskCacheWrites();
       }
       await runMasteryStep();
-      for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id !== "MelvorBase:Combat")) {
-        if (!(await runRankingSpec(item))) return { populated, skippedCached };
+      suspendDiskCacheWrites();
+      try {
+        for (const item of builtRankingSpecs.filter((s) => s.spec.skill_id !== "MelvorBase:Combat")) {
+          if (!(await runRankingSpec(item))) return { populated, skippedCached };
+        }
+      } finally {
+        flushDiskCacheWrites();
       }
     }
 
@@ -569,41 +596,46 @@ export async function prewarmProfileCache(opts: {
       if (roiTargets.length > 0) {
         activeLabel = "Upgrades ROI";
         activeStepWeight = ROI_STEP_WEIGHT;
-        for (let idx = 0; idx < roiTargets.length; idx += 1) {
-          if (isAborted()) break;
-          const rt = roiTargets[idx];
-          emitProgress(
-            idx,
-            roiTargets.length,
-            rt.useBank ? "Top Use-Bank Upgrades" : "Top No-Bank Upgrades",
-          );
-          const roiReq: UpgradeRoiRequest = {
-            profile,
-            target: rt.target,
-            objective: "TrueNetGpPerHr",
-            use_bank_stock: rt.useBank,
-            include_unaffordable: true,
-            max_results: 12,
-          };
-          const roiKey = buildRoiCacheKey(roiReq, catalog);
-          if (!forceRefresh && getCachedUpgradeRoi(roiKey) !== null) {
-            skippedCached += 1;
-            continue;
-          }
-          const releaseBackground = beginBackgroundSim(roiKey);
-          try {
-            const report = await prewarmUpgradeRoi(roiReq);
-            if (!canPublish()) break;
-            if (report && Array.isArray(report.entries)) {
-              setCachedUpgradeRoi(roiKey, profile.id, report);
-              populated += 1;
+        suspendDiskCacheWrites();
+        try {
+          for (let idx = 0; idx < roiTargets.length; idx += 1) {
+            if (isAborted()) break;
+            const rt = roiTargets[idx];
+            emitProgress(
+              idx,
+              roiTargets.length,
+              rt.useBank ? "Top Use-Bank Upgrades" : "Top No-Bank Upgrades",
+            );
+            const roiReq: UpgradeRoiRequest = {
+              profile,
+              target: rt.target,
+              objective: "TrueNetGpPerHr",
+              use_bank_stock: rt.useBank,
+              include_unaffordable: true,
+              max_results: 12,
+            };
+            const roiKey = buildRoiCacheKey(roiReq, catalog);
+            if (!forceRefresh && getCachedUpgradeRoi(roiKey) !== null) {
+              skippedCached += 1;
+              continue;
             }
-          } catch {
-            if (isAborted() || !canPublish()) break;
-            continue;
-          } finally {
-            releaseBackground();
+            const releaseBackground = beginBackgroundSim(roiKey);
+            try {
+              const report = await prewarmUpgradeRoi(roiReq);
+              if (!canPublish()) break;
+              if (report && Array.isArray(report.entries)) {
+                setCachedUpgradeRoi(roiKey, profile.id, report);
+                populated += 1;
+              }
+            } catch {
+              if (isAborted() || !canPublish()) break;
+              continue;
+            } finally {
+              releaseBackground();
+            }
           }
+        } finally {
+          flushDiskCacheWrites();
         }
         completedSteps += 1;
         completedWeight += ROI_STEP_WEIGHT;

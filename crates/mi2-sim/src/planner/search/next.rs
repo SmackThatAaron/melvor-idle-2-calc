@@ -678,26 +678,37 @@ pub(super) fn recommend(ctx: &Context<'_>) -> Result<PlannerReport> {
     let training = payback::training_methods(&pilots);
     let mut finalists = vec![];
     let limit = if ctx.req.deep { 6 } else { 3 };
-    for (p, _) in pilots.into_iter().take(limit * 3) {
+    let mut pilot_iter = pilots.into_iter().take(limit * 3).collect::<Vec<_>>();
+    let mut cursor = 0;
+    while cursor < pilot_iter.len() && finalists.len() < limit {
         ctx.check()?;
-        let mut progress = Progress::default();
-        let result = calibrate(ctx, &p).and_then(|calibrated| {
-            validate_with(ctx, &calibrated, |paths| {
-                progress = Progress::measure(&gaps, paths)
+        let need = limit - finalists.len();
+        let end = (cursor + need).min(pilot_iter.len());
+        let batch_slice = &pilot_iter[cursor..end];
+        let batch_results: Vec<_> = batch_slice
+            .par_iter()
+            .map(|(p, _)| {
+                let mut progress = Progress::default();
+                let result = calibrate(ctx, p).and_then(|calibrated| {
+                    validate_with(ctx, &calibrated, |paths| {
+                        progress = Progress::measure(&gaps, paths)
+                    })
+                });
+                (result, progress)
             })
-        });
-        match result {
-            Ok(route) if !progress.xp.is_empty() && progress.hours > 0. => {
-                progress.update_rates(&mut rates);
-                finalists.push((route, progress, p.ops));
-                if finalists.len() >= limit {
-                    break;
+            .collect();
+        for (idx, (result, progress)) in batch_results.into_iter().enumerate() {
+            match result {
+                Ok(route) if !progress.xp.is_empty() && progress.hours > 0. => {
+                    progress.update_rates(&mut rates);
+                    finalists.push((route, progress, std::mem::take(&mut pilot_iter[cursor + idx].0.ops)));
                 }
+                Ok(_) => (),
+                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                Err(e) => search.reject(message(e)),
             }
-            Ok(_) => (),
-            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-            Err(e) => search.reject(message(e)),
         }
+        cursor = end;
     }
     ctx.check()?;
     report.validated = finalists.len();

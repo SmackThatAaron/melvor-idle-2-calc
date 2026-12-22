@@ -4389,13 +4389,22 @@ pub fn plan_mastery_rush_with_progress(
     token: &SimJobToken,
     on_progress: &(dyn Fn(usize, usize, &str) + Sync),
 ) -> Result<MasteryRushReport, SimError> {
+    let lease = cache.map(|c| c.prices.checkout_ref(catalog, &req.profile, token));
+    let fresh;
+    let probes: &ProbeBook = match &lease {
+        Some(l) => l,
+        None => {
+            fresh = ProbeBook::for_job(token);
+            &fresh
+        }
+    };
     plan_mastery_with_handoff_cost_and_progress(
         catalog,
         req,
         cache,
         token,
         0.,
-        &ProbeBook::for_job(token),
+        probes,
         &Default::default(),
         0.,
         on_progress,
@@ -4652,11 +4661,16 @@ fn plan_mastery_with_handoff_cost_and_progress(
 
     // Helper: score every incomplete (not yet committed) task at `eval_profile` using `eval_rates`.
     // Returns `(rows, xp_per_hr_per_row)`.
+    let linked_targets: rustc_hash::FxHashSet<&str> = tasks
+        .iter()
+        .filter_map(|other| other.linked_task.as_deref())
+        .collect();
     let mut blocked_inputs = BTreeSet::new();
     // A failed ceiling can require an immediate unrestricted rescore. All
     // prices for that exact profile and reservation set still apply.
     let mut priced_profile: Option<PlayerProfile> = None;
     let mut orders = std::sync::Arc::new(supplies::Orders::default());
+    let mut stage_hunts = std::sync::Arc::new(hunts::StageBatches::default());
     let mut score_tasks_at_state = |eval_profile: &PlayerProfile,
                                     ranching: &crate::passive::RanchContinuation,
                                     eval_rates: &[ActivityRate],
@@ -4668,20 +4682,27 @@ fn plan_mastery_with_handoff_cost_and_progress(
                                     emit_chunk_progress: bool|
      -> (Vec<MasteryRushTaskRow>, Vec<f64>) {
         // Only simultaneous alternatives are independent. Commit changes and
-        // rebuild the order cache between stages. Indexed chunks preserve task
+        // rebuild the order cache between stages. Indexed dispatch preserves task
         // order, including all ties in the route solver.
         if priced_profile.as_ref() != Some(eval_profile) {
             if priced_profile.is_some() {
                 orders = std::sync::Arc::new(supplies::Orders::default());
+                stage_hunts = std::sync::Arc::new(hunts::StageBatches::default());
             }
             priced_profile = Some(eval_profile.clone());
         }
-        let scored_count = std::sync::atomic::AtomicUsize::new(0);
         let total_tasks = tasks.len();
-        let score_chunk = |chunk: &[&MasteryGuildTask]| {
-            let mut out_rows: Vec<MasteryRushTaskRow> = Vec::new();
-            let mut out_xp: Vec<f64> = Vec::new();
-            let mut hunts = hunts::Batches::new(eval_profile);
+        let active_tasks: Vec<(usize, &MasteryGuildTask)> = tasks
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, t)| !done_ids.contains(&t.id))
+            .collect();
+        let skipped = total_tasks.saturating_sub(active_tasks.len());
+        let scored_count = std::sync::atomic::AtomicUsize::new(skipped);
+        let score_chunk = |chunk: &[(usize, &MasteryGuildTask)]| {
+            let mut out_items: Vec<(usize, MasteryRushTaskRow, f64)> = Vec::new();
+            let mut hunts = hunts::Batches::with_shared(eval_profile, &stage_hunts);
             let mut prices = supplies::Estimator::new(
                 catalog,
                 eval_profile,
@@ -4689,11 +4710,8 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 cache,
                 token,
             ).with_probes(probes).with_orders(&orders);
-            for task in chunk {
+            for &(orig_idx, task) in chunk {
                 if token.is_cancelled() { break; }
-                if done_ids.contains(&task.id) {
-                    continue;
-                }
                 let mut condition_title = None;
                 let (cur_prog, max_prog, is_comp) = if let Some(cond) = &task.condition_goal {
                     let (c, m, ok, title) = evaluate_condition_goal_progress(catalog, eval_profile, cond);
@@ -4896,17 +4914,14 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 };
 
                 let chain_root = if task.linked_task.is_some()
-                    || tasks
-                        .iter()
-                        .any(|other| other.linked_task.as_deref() == Some(task.id.as_str()))
+                    || linked_targets.contains(task.id.as_str())
                 {
                     Some(resolve_chain_root(&task.id))
                 } else {
                     None
                 };
 
-                out_xp.push(xp_rate);
-                out_rows.push(MasteryRushTaskRow {
+                out_items.push((orig_idx, MasteryRushTaskRow {
                     task_id: task.id.clone(),
                     category_id: task.category.clone(),
                     category_name: cat_name,
@@ -4957,7 +4972,7 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     level_after_step: None,
                     xp_gained_during_step: 0.0,
                     thieving_advisory: best_act.and_then(|a| a.thieving_advisory.clone()),
-                });
+                }, xp_rate));
             }
             if emit_chunk_progress {
                 let done = scored_count
@@ -4966,15 +4981,22 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     .min(total_tasks);
                 on_progress(done, total_tasks, "Scoring mastery tasks…");
             }
-            (out_rows, out_xp, prices.pilots.blocked_inputs)
+            (out_items, prices.pilots.blocked_inputs)
         };
-        let mut out_rows = Vec::with_capacity(tasks.len());
-        let mut out_xp = Vec::with_capacity(tasks.len());
-        let chunks: Vec<_> = tasks.par_chunks(6).map(score_chunk).collect();
-        for (mut rows, mut rates, mut blocked) in chunks {
-            out_rows.append(&mut rows);
-            out_xp.append(&mut rates);
+        let mut collected: Vec<(usize, MasteryRushTaskRow, f64)> =
+            Vec::with_capacity(active_tasks.len());
+        let chunk_size = if active_tasks.len() > 24 { 2 } else { 1 };
+        let chunks: Vec<_> = active_tasks.par_chunks(chunk_size).map(score_chunk).collect();
+        for (mut items, mut blocked) in chunks {
+            collected.append(&mut items);
             blocked_inputs.append(&mut blocked);
+        }
+        collected.sort_by_key(|(orig_idx, _, _)| *orig_idx);
+        let mut out_rows = Vec::with_capacity(collected.len());
+        let mut out_xp = Vec::with_capacity(collected.len());
+        for (_, row, xp) in collected {
+            out_rows.push(row);
+            out_xp.push(xp);
         }
         (out_rows, out_xp)
     };

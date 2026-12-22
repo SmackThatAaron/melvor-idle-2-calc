@@ -176,7 +176,7 @@ function saveExcludedMobs(ids: string[]) {
 const SUSTAINABILITY_FILTERS: Array<{ id: SustainabilityFilter; label: string }> = [
   { id: "All", label: "All Runs" },
   { id: "Endless", label: "∞ Endless" },
-  { id: "Finite", label: "Bank-Limited" },
+  { id: "Finite", label: "Inputs / Bank-Limited" },
 ];
 
 const MONEY_GUIDE_CATEGORIES: MoneyGuideCategory[] = [
@@ -1267,6 +1267,7 @@ export function RankingsView({
     mode: "SteadyState", objective: backendObjective, denominator: "WallClockMax",
     progression_mode: "Dynamic", steady_state_hours: 24, preview_locked: previewLocked,
     fund_gp: false,
+    ...(!useBankStock ? { no_bank_consumables: true } : {}),
     afk_schedule: effectiveScheduleAware
       ? profile.afk_schedule === "Continuous"
         ? { SingleWindow: { hours: 24, offline_cap_hours: profile.offline_cap_hours } }
@@ -2284,48 +2285,81 @@ export function RankingsView({
                                 {row.blocked_reason}
                               </span>
                             ) : row.is_endless === false ? (
-                              <span
-                                title={row.stock_warning ?? (
-                                  row.uses_bank_stock
-                                    ? "Estimated stock duration includes preparation after ready ingredients run out. The hourly rate is for the quoted batch."
-                                    : "Limited by finite consumable or input stock"
-                                )}
-                                className="mi2-mono inline-flex items-center gap-1 rounded border border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[#f5d388]"
-                              >
-                                {row.uses_bank_stock && bankIconUrl && (
-                                  <GameIcon
-                                    iconUrl={bankIconUrl}
-                                    label="Bank"
-                                    size={11}
-                                    decorative
-                                    className="mi2-sprite"
-                                  />
-                                )}
-                                <span>
-                                  {row.stock_warning ? "Quoted batch" : row.uses_bank_stock ? "Bank-Limited" : "Finite"}
-                                  {(() => {
-                                    const bankCrafts =
-                                      row.bank_limited_actions ??
-                                      (row.actions_per_hr != null &&
-                                      row.sustainable_hours != null &&
-                                      Number.isFinite(row.sustainable_hours)
-                                        ? Math.floor(row.actions_per_hr * row.sustainable_hours)
-                                        : null);
-                                    const fmtCrafts = (n: number) =>
-                                      n < 10_000 ? formatNumber(Math.round(n), 0) : formatCompact(n);
-                                    const craftsPart =
-                                      bankCrafts != null && bankCrafts > 0
-                                        ? ` · ${fmtCrafts(bankCrafts)} ${actionLabel}`
-                                        : "";
-                                    const hoursPart =
-                                      row.sustainable_hours != null &&
-                                      Number.isFinite(row.sustainable_hours)
-                                        ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
-                                        : "";
-                                    return `${craftsPart}${hoursPart}`;
-                                  })()}
-                                </span>
-                              </span>
+                              (() => {
+                                const isUnsafe =
+                                  !row.uses_bank_stock &&
+                                  !row.stock_warning &&
+                                  row.sustainable_hours == null &&
+                                  (row.lethal_oneshot_warning || row.death_probability > 0.001);
+                                const isNeedsInputs =
+                                  !row.uses_bank_stock &&
+                                  !row.stock_warning &&
+                                  row.sustainable_hours == null &&
+                                  !isUnsafe;
+                                const toneClass = isUnsafe
+                                  ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
+                                  : isNeedsInputs
+                                    ? "border-sky-500/35 bg-sky-500/10 text-sky-200"
+                                    : "border-[var(--mi2-gold-border)] bg-[var(--mi2-gold-soft)] text-[#f5d388]";
+                                const badgeTitle = isUnsafe
+                                  ? "Stops on death — cannot run endlessly"
+                                  : isNeedsInputs
+                                    ? "Requires external inputs or supply steps — only self-contained core material producers are Endless"
+                                    : (row.stock_warning ??
+                                      (row.uses_bank_stock
+                                        ? "Estimated stock duration includes preparation after ready ingredients run out. The hourly rate is for the quoted batch."
+                                        : "Limited by finite consumable or input stock"));
+                                const badgeLabel = isUnsafe
+                                  ? "Unsafe"
+                                  : isNeedsInputs
+                                    ? "Needs Inputs"
+                                    : row.stock_warning
+                                      ? "Quoted batch"
+                                      : row.uses_bank_stock
+                                        ? "Bank-Limited"
+                                        : "Finite";
+                                return (
+                                  <span
+                                    title={badgeTitle}
+                                    className={`mi2-mono inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${toneClass}`}
+                                  >
+                                    {row.uses_bank_stock && !isNeedsInputs && !isUnsafe && bankIconUrl && (
+                                      <GameIcon
+                                        iconUrl={bankIconUrl}
+                                        label="Bank"
+                                        size={11}
+                                        decorative
+                                        className="mi2-sprite"
+                                      />
+                                    )}
+                                    <span>
+                                      {badgeLabel}
+                                      {(() => {
+                                        if (isNeedsInputs || isUnsafe) return "";
+                                        const bankCrafts =
+                                          row.bank_limited_actions ??
+                                          (row.actions_per_hr != null &&
+                                          row.sustainable_hours != null &&
+                                          Number.isFinite(row.sustainable_hours)
+                                            ? Math.floor(row.actions_per_hr * row.sustainable_hours)
+                                            : null);
+                                        const fmtCrafts = (n: number) =>
+                                          n < 10_000 ? formatNumber(Math.round(n), 0) : formatCompact(n);
+                                        const craftsPart =
+                                          bankCrafts != null && bankCrafts > 0
+                                            ? ` · ${fmtCrafts(bankCrafts)} ${actionLabel}`
+                                            : "";
+                                        const hoursPart =
+                                          row.sustainable_hours != null &&
+                                          Number.isFinite(row.sustainable_hours)
+                                            ? ` · ${row.sustainable_hours <= 1e-4 ? "0 stock" : formatHours(row.sustainable_hours)}`
+                                            : "";
+                                        return `${craftsPart}${hoursPart}`;
+                                      })()}
+                                    </span>
+                                  </span>
+                                );
+                              })()
                             ) : (
                               <span
                                 title="Self-sustaining method — can run indefinitely without draining bank stock"

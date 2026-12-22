@@ -1147,4 +1147,42 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     check.mockRestore();
     install.mockRestore();
   });
+
+  it("clarifies Thieving stealth vs target perception and distinguishes Needs Inputs from Endless", async () => {
+    const { ThievingAdvisoryBadge } = await import("../ThievingAdvisoryCard");
+    render(
+      <ThievingAdvisoryBadge
+        advisory={{
+          recipe_id: "MelvorBase:Archivist",
+          stealth: 129,
+          perception: 550,
+          success_chance: 229 / 650,
+          min_success_threshold: 0.85,
+          meets_threshold: false,
+          stealth_needed_for_threshold: 324,
+          stealth_needed_for_100: 421,
+          levels_needed_for_threshold: 324,
+          levels_needed_for_100: 421,
+          max_damage: 140,
+          damage_avoidance_chance: 0,
+          stun_avoidance_chance: 0,
+          max_hitpoints: 500,
+          auto_eat_threshold_hp: 125,
+          needs_food: true,
+          lethal_oneshot_warning: true,
+          estimated_food_per_hr: 0,
+          damage_per_hr: 0,
+          summary_badge: "35% · Need +324 Stealth for 85%",
+          suggestions: [],
+        }}
+        defaultExpanded
+      />,
+    );
+    expect(
+      screen.getByText(/Your Stealth 129 vs Target Perception 550 \(35% · Need 453 total for 85%\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/\+324 more Stealth \(453 total\) for 85% min/i),
+    ).toBeInTheDocument();
+  });
 });

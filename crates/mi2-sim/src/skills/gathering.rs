@@ -153,6 +153,7 @@ fn build_woodcutting_cache(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_woodcutting(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -161,29 +162,48 @@ pub(crate) fn simulate_woodcutting(
     recipe_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .woodcutting_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_woodcutting_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.woodcutting_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_woodcutting_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
     let mut active_overgrowth: BTreeMap<String, u32> = BTreeMap::new();
-    let mut cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_woodcutting_cache(&rt, recipe, &active_overgrowth)),
+        None => std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth)),
+    };
     rt.clear_stats_dirty();
 
+    let fast_primary = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && rt.stop_target_item.as_deref() != Some(recipe.product.item_id.as_str());
+    let mut buffered_primary = 0u64;
     let mut tree_hp = cache.max_health;
     let mut need_reset = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            if buffered_primary > 0 {
+                super::accumulate(&mut rt.items_produced, &recipe.product.item_id, buffered_primary);
+                buffered_primary = 0;
+            }
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
             let old_max = cache.max_health;
-            cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
+            cache = std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth));
             rt.clear_stats_dirty();
             if !need_reset && cache.max_health != old_max {
                 tree_hp = tree_hp.min(cache.max_health).max(1);
@@ -252,6 +272,7 @@ pub(crate) fn simulate_woodcutting(
         }
 
         // `TreeDamaged` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every hit
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:WoodcuttingDamageTree",
@@ -265,6 +286,7 @@ pub(crate) fn simulate_woodcutting(
             },
             rng,
         );
+        access.record_after(&mut rt);
 
         let cut = tree_hp == 0;
         if cut {
@@ -290,7 +312,11 @@ pub(crate) fn simulate_woodcutting(
                 qty *= 2;
                 rt.doubling_procs += 1;
             }
-            rt.record_primary_item(&recipe.product.item_id, qty, rng);
+            if fast_primary {
+                buffered_primary += qty;
+            } else {
+                rt.record_primary_item(&recipe.product.item_id, qty, rng);
+            }
             rt.add_skill_xp("MelvorBase:Woodcutting", cache.xp_per_cut, rng);
 
             // Decrement overgrowth stacks on cut (`WoodcuttingTree.OnCut`)
@@ -308,6 +334,7 @@ pub(crate) fn simulate_woodcutting(
                 rt.mark_stats_dirty();
             }
 
+            access.snapshot_before(&rt);
             rt.emit_trigger(
                 &TriggerEvent {
                     kind: "MelvorBase:WoodcuttingCutTree",
@@ -321,27 +348,35 @@ pub(crate) fn simulate_woodcutting(
                 },
                 rng,
             );
+            access.record_after(&mut rt);
 
             // Defer tree_hp reset until after top-of-loop `is_stats_dirty()` rebuild
             need_reset = true;
         }
     }
 
-    if rt.is_stats_dirty() {
-        cache = build_woodcutting_cache(&rt, recipe, &active_overgrowth);
+    if buffered_primary > 0 {
+        super::accumulate(&mut rt.items_produced, &recipe.product.item_id, buffered_primary);
     }
-    rt.finish(cache.stats)
+    if rt.is_stats_dirty() {
+        cache = std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth));
+    }
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }
 
 // ==================== Mining (docs/formula-spec.md §5.3) ====================
 
-struct MiningDropSpec<'a> {
-    item_id: &'a str,
+struct MiningDropSpec {
+    item_id: String,
     chance: f64,
     quantity: u64,
 }
 
-struct MiningCache<'a> {
+struct MiningCache {
     stats: AggregatedStats,
     interval_ticks: u64,
     product_qty: u64,
@@ -352,13 +387,10 @@ struct MiningCache<'a> {
     shatter_chance: f64,
     bar_chance: f64,
     xp_per_break: f64,
-    on_hit_items: Vec<MiningDropSpec<'a>>,
+    on_hit_items: Vec<MiningDropSpec>,
 }
 
-fn build_mining_cache<'a>(
-    rt: &SimRuntime<'a>,
-    recipe: &'a mi2_data::MiningRecipe,
-) -> MiningCache<'a> {
+fn build_mining_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::MiningRecipe) -> MiningCache {
     let mut ctx = rt.base_modifier_context().with_recipe(&recipe.id);
     if let Some(cat) = &recipe.category {
         ctx = ctx.with_category(cat);
@@ -394,7 +426,7 @@ fn build_mining_cache<'a>(
         // A nonpositive or nonfinite probability does not consume RNG.
         if chance.is_finite() && chance > 0.0 {
             on_hit_items.push(MiningDropSpec {
-                item_id: &entry.item_id,
+                item_id: entry.item_id.clone(),
                 chance,
                 quantity: entry.quantity.max(1) as u64,
             });
@@ -421,7 +453,7 @@ fn build_mining_cache<'a>(
         if chance.is_finite() && chance > 0.0 {
             let extra = extra.as_ref().filter(|id| !items.contains(id));
             on_hit_items.extend(items.iter().chain(extra).map(|id| MiningDropSpec {
-                item_id: id,
+                item_id: id.clone(),
                 chance,
                 quantity: 1,
             }));
@@ -447,6 +479,7 @@ fn build_mining_cache<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_mining(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -455,19 +488,26 @@ pub(crate) fn simulate_mining(
     recipe_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .mining_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_mining_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.mining_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_mining_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
-    let mut cache = build_mining_cache(&rt, recipe);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_mining_cache(&rt, recipe)),
+        None => std::sync::Arc::new(build_mining_cache(&rt, recipe)),
+    };
     rt.clear_stats_dirty();
     let mut progress = cache.min_prospecting;
     let primary = &recipe.product.item_id;
@@ -492,6 +532,10 @@ pub(crate) fn simulate_mining(
         _ => None,
     };
     let mut primary_produced = 0;
+    let fast_primary = !rt.has_triggers()
+        && !matches!(cfg.stop_condition, StopCondition::MasteryTasks(_))
+        && (primary_goal.is_some() || rt.stop_target_item.as_deref() != Some(primary.as_str()));
+    let mut buffered_primary = 0u64;
     let mut hit_event = TriggerEvent {
         kind: "MelvorBase:MiningMineRock",
         global_action_sub: Some(false),
@@ -503,10 +547,25 @@ pub(crate) fn simulate_mining(
 
     while match primary_goal {
         Some(goal) if primary_produced < goal => rt.stop_reason.is_none(),
-        _ => !rt.should_stop_now(),
+        Some(_) => {
+            rt.stop_target_produced = primary_produced;
+            !rt.should_stop_now()
+        }
+        None => !rt.should_stop_now(),
     } {
         if rt.is_stats_dirty() {
-            cache = build_mining_cache(&rt, recipe);
+            if buffered_primary > 0 {
+                super::accumulate(&mut rt.items_produced, primary, buffered_primary);
+                if rt.stop_target_item.as_deref() == Some(primary.as_str()) {
+                    rt.stop_target_produced += buffered_primary;
+                }
+                buffered_primary = 0;
+            }
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
+            cache = std::sync::Arc::new(build_mining_cache(&rt, recipe));
             rt.clear_stats_dirty();
             if progress < cache.min_prospecting {
                 progress = cache.min_prospecting;
@@ -526,7 +585,7 @@ pub(crate) fn simulate_mining(
                     qty *= 2;
                     rt.doubling_procs += 1;
                 }
-                rt.record_byproduct(drop.item_id, qty, rng);
+                rt.record_byproduct(&drop.item_id, qty, rng);
             }
         }
 
@@ -564,7 +623,11 @@ pub(crate) fn simulate_mining(
                 qty *= 3;
                 xp_mult = 2.0;
             }
-            rt.record_primary_item(primary, qty, rng);
+            if fast_primary {
+                buffered_primary += qty;
+            } else {
+                rt.record_primary_item(primary, qty, rng);
+            }
             primary_produced += qty;
             rt.add_skill_xp("MelvorBase:Mining", cache.xp_per_break * xp_mult, rng);
 
@@ -583,13 +646,25 @@ pub(crate) fn simulate_mining(
 
         hit_event.was_broken = Some(broke);
         hit_event.was_early = Some(was_early);
+        access.snapshot_before(&rt);
         rt.emit_trigger(&hit_event, rng);
+        access.record_after(&mut rt);
     }
 
-    if rt.is_stats_dirty() {
-        cache = build_mining_cache(&rt, recipe);
+    if buffered_primary > 0 {
+        super::accumulate(&mut rt.items_produced, primary, buffered_primary);
+        if rt.stop_target_item.as_deref() == Some(primary.as_str()) {
+            rt.stop_target_produced += buffered_primary;
+        }
     }
-    rt.finish(cache.stats)
+    if rt.is_stats_dirty() {
+        cache = std::sync::Arc::new(build_mining_cache(&rt, recipe));
+    }
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }
 
 // ==================== Fishing (docs/formula-spec.md §5.4) ====================
@@ -728,17 +803,21 @@ pub(crate) fn simulate_fishing(
     priority_product_id: Option<&str>,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .fishing_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_fishing_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.fishing_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_fishing_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
     let is_priority_unlocked = |rt: &SimRuntime<'_>| -> bool {
         if priority_product_id.is_none() {
@@ -755,13 +834,20 @@ pub(crate) fn simulate_fishing(
                 .is_unlocked()
     };
 
-    let mut cache = build_fishing_cache(&rt, recipe);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_fishing_cache(&rt, recipe)),
+        None => std::sync::Arc::new(build_fishing_cache(&rt, recipe)),
+    };
     let mut priority_unlocked = is_priority_unlocked(&rt);
     rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
-            cache = build_fishing_cache(&rt, recipe);
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
+            cache = std::sync::Arc::new(build_fishing_cache(&rt, recipe));
             priority_unlocked = is_priority_unlocked(&rt);
             rt.clear_stats_dirty();
         }
@@ -871,6 +957,7 @@ pub(crate) fn simulate_fishing(
             }
         }
 
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:FishingFishRecipe",
@@ -884,10 +971,15 @@ pub(crate) fn simulate_fishing(
             },
             rng,
         );
+        access.record_after(&mut rt);
     }
 
     if rt.is_stats_dirty() {
-        cache = build_fishing_cache(&rt, recipe);
+        cache = std::sync::Arc::new(build_fishing_cache(&rt, recipe));
     }
-    rt.finish(cache.stats)
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }

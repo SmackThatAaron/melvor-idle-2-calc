@@ -595,6 +595,163 @@ fn find_best_skill_xp_method(
     best
 }
 
+type EtaCacheMap = rustc_hash::FxHashMap<(SkillActionTarget, Option<String>), Option<(f64, u64)>>;
+
+struct QuestPlanCache<'a> {
+    best_weapon_by_style: rustc_hash::FxHashMap<&'static str, &'a str>,
+    item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget>,
+    eta_cache: std::sync::Mutex<EtaCacheMap>,
+}
+
+impl<'a> QuestPlanCache<'a> {
+    fn build(catalog: &'a GameCatalog, profile: &PlayerProfile) -> Self {
+        let mut best_weapons: rustc_hash::FxHashMap<&'static str, (i64, &'a str)> =
+            rustc_hash::FxHashMap::default();
+        for it in catalog.items.values() {
+            if !profile.owned_pool.is_owned(&it.id) {
+                continue;
+            }
+            let Some(style) = weapon_combat_style(catalog, it) else {
+                continue;
+            };
+            let unlocked = it.capabilities.equipment.as_ref().is_none_or(|eq| {
+                evaluate_requirements(&eq.requirements, profile, catalog).is_unlocked()
+            });
+            if !unlocked {
+                continue;
+            }
+            let price = it.sells_for.quantity;
+            match best_weapons.get(&style) {
+                Some(&(cur_price, _)) if price <= cur_price => {}
+                _ => {
+                    best_weapons.insert(style, (price, it.display_name.as_str()));
+                }
+            }
+        }
+        let best_weapon_by_style = best_weapons
+            .into_iter()
+            .map(|(style, (_, name))| (style, name))
+            .collect();
+
+        let mut item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget> =
+            rustc_hash::FxHashMap::default();
+        for r in catalog.artisan_recipes.values() {
+            if evaluate_requirements(
+                &catalog.effective_artisan_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+            {
+                for p in &r.products {
+                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
+                        ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                            skill_id: r.skill_id.clone(),
+                            recipe_id: r.id.clone(),
+                            alternative_reward_mode_id: None,
+                        })
+                    });
+                }
+            }
+        }
+        for r in catalog.herblore_recipes.values() {
+            if evaluate_requirements(
+                &catalog.effective_herblore_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+            {
+                for p in &r.products {
+                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
+                        ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                            recipe_id: r.id.clone(),
+                        })
+                    });
+                }
+            }
+        }
+        for r in catalog.cooking_recipes.values() {
+            if evaluate_requirements(
+                &catalog.effective_cooking_recipe_requirements(r),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+            {
+                for p in &r.products {
+                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
+                        ChainTarget::SkillAction(SkillActionTarget::Cooking {
+                            recipe_id: r.id.clone(),
+                        })
+                    });
+                }
+            }
+        }
+
+        Self {
+            best_weapon_by_style,
+            item_best_target,
+            eta_cache: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
+        }
+    }
+
+    fn resolve_item_target(&self, item_id: &str) -> ChainTarget {
+        self.item_best_target
+            .get(item_id)
+            .cloned()
+            .unwrap_or_else(|| ChainTarget::Item {
+                item_id: item_id.to_string(),
+            })
+    }
+
+    fn eta_hours(
+        &self,
+        catalog: &GameCatalog,
+        profile: &PlayerProfile,
+        target: &ChainTarget,
+        qty: u64,
+        item_filter: Option<&str>,
+    ) -> f64 {
+        if qty == 0 {
+            return 0.0;
+        }
+        let ChainTarget::SkillAction(sa) = target else {
+            return quick_target_eta_hours(catalog, profile, target, qty, item_filter);
+        };
+        let key = (sa.clone(), item_filter.map(str::to_owned));
+        let cached = self.eta_cache.lock().unwrap().get(&key).copied();
+        let entry = match cached {
+            Some(v) => v,
+            None => {
+                let loadout = profile.loadout_for_skill(sa.skill_id());
+                let cfg = SkillSimConfig {
+                    stop_condition: StopCondition::DurationHours(0.5),
+                    progression_mode: ProgressionMode::FrozenSnapshot,
+                    max_duration_hours: 1.0,
+                    enforce_ingredient_stock: false,
+                    stop_on_death: true,
+                    time_weather: Some(profile.time_weather.clone()),
+                    ..SkillSimConfig::default()
+                };
+                let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x9E37_79B9);
+                let res = simulate_skill_trial(catalog, profile, &loadout, sa, &cfg, &mut rng);
+                let completed =
+                    item_filter.map_or(res.actions_completed, |id| res.total_produced(id));
+                let val = (completed > 0 && res.deaths == 0 && res.elapsed_hours > 0.0)
+                    .then_some((res.elapsed_hours, completed));
+                self.eta_cache.lock().unwrap().insert(key, val);
+                val
+            }
+        };
+        match entry {
+            Some((elapsed_hours, completed)) => qty as f64 * elapsed_hours / completed as f64,
+            None => 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
 fn evaluate_quest_combat_advisory(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -602,6 +759,26 @@ fn evaluate_quest_combat_advisory(
     kills_required: u64,
     required_player_style: Option<&str>,
     area_override: Option<&str>,
+) -> Option<QuestCombatAdvisory> {
+    evaluate_quest_combat_advisory_cached(
+        catalog,
+        profile,
+        enemy_id,
+        kills_required,
+        required_player_style,
+        area_override,
+        None,
+    )
+}
+
+fn evaluate_quest_combat_advisory_cached(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    enemy_id: &str,
+    kills_required: u64,
+    required_player_style: Option<&str>,
+    area_override: Option<&str>,
+    best_weapons: Option<&rustc_hash::FxHashMap<&'static str, &str>>,
 ) -> Option<QuestCombatAdvisory> {
     let enemy = catalog.enemies.get(enemy_id)?;
     let area_id = area_override
@@ -672,22 +849,26 @@ fn evaluate_quest_combat_advisory(
         .and_then(|it| weapon_combat_style(catalog, it));
     let cur_matches_style = cur_weapon_style == Some(recommended_style);
     if !cur_matches_style {
-        let mut owned_weapons: Vec<&mi2_data::Item> = catalog
-            .items
-            .values()
-            .filter(|it| {
-                profile.owned_pool.is_owned(&it.id)
-                    && weapon_combat_style(catalog, it) == Some(recommended_style)
-                    && it.capabilities.equipment.as_ref().is_none_or(|eq| {
-                        evaluate_requirements(&eq.requirements, profile, catalog).is_unlocked()
-                    })
-            })
-            .collect();
-        owned_weapons.sort_by_key(|a| std::cmp::Reverse(a.sells_for.quantity));
-        if let Some(best_w) = owned_weapons.first() {
+        let best_name: Option<&str> = if let Some(map) = best_weapons {
+            map.get(recommended_style).copied()
+        } else {
+            let mut owned_weapons: Vec<&mi2_data::Item> = catalog
+                .items
+                .values()
+                .filter(|it| {
+                    profile.owned_pool.is_owned(&it.id)
+                        && weapon_combat_style(catalog, it) == Some(recommended_style)
+                        && it.capabilities.equipment.as_ref().is_none_or(|eq| {
+                            evaluate_requirements(&eq.requirements, profile, catalog).is_unlocked()
+                        })
+                })
+                .collect();
+            owned_weapons.sort_by_key(|a| std::cmp::Reverse(a.sells_for.quantity));
+            owned_weapons.first().map(|it| it.display_name.as_str())
+        };
+        if let Some(best_w) = best_name {
             gear_tips.push(format!(
-                "Owned weapon ready: equip {} ({recommended_style}).",
-                best_w.display_name
+                "Owned weapon ready: equip {best_w} ({recommended_style})."
             ));
         }
     }
@@ -800,58 +981,6 @@ fn quick_target_eta_hours(
     }
 }
 
-fn resolve_item_best_target(
-    catalog: &GameCatalog,
-    profile: &PlayerProfile,
-    item_id: &str,
-) -> ChainTarget {
-    // Prefer an accessible direct recipe. Otherwise keep item lookup available.
-    if let Some(r) = catalog.artisan_recipes.values().find(|r| {
-        r.products.iter().any(|p| p.item_id == item_id)
-            && evaluate_requirements(
-                &catalog.effective_artisan_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-    }) {
-        return ChainTarget::SkillAction(SkillActionTarget::Artisan {
-            skill_id: r.skill_id.clone(),
-            recipe_id: r.id.clone(),
-            alternative_reward_mode_id: None,
-        });
-    }
-    if let Some(r) = catalog.herblore_recipes.values().find(|r| {
-        r.products.iter().any(|p| p.item_id == item_id)
-            && evaluate_requirements(
-                &catalog.effective_herblore_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-    }) {
-        return ChainTarget::SkillAction(SkillActionTarget::Herblore {
-            recipe_id: r.id.clone(),
-        });
-    }
-    if let Some(r) = catalog.cooking_recipes.values().find(|r| {
-        r.products.iter().any(|p| p.item_id == item_id)
-            && evaluate_requirements(
-                &catalog.effective_cooking_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-    }) {
-        return ChainTarget::SkillAction(SkillActionTarget::Cooking {
-            recipe_id: r.id.clone(),
-        });
-    }
-    ChainTarget::Item {
-        item_id: item_id.to_string(),
-    }
-}
-
 fn item_name_and_icon(catalog: &GameCatalog, item_id: &str) -> (String, Option<String>) {
     catalog
         .items
@@ -916,6 +1045,7 @@ pub fn plan_quest_progression(
         .collect();
 
     // 2. Evaluate each quest in parallel
+    let plan_cache = QuestPlanCache::build(catalog, profile);
     let thiev_loadout = profile.loadout_for_skill("MelvorBase:Thieving");
     let quests: Result<Vec<QuestPlanSummary>, SimError> = playable
         .par_iter()
@@ -1090,11 +1220,11 @@ pub fn plan_quest_progression(
                             need
                         };
                         let (iname, icon) = item_name_and_icon(catalog, &ci.item_id);
-                        let target = resolve_item_best_target(catalog, profile, &ci.item_id);
+                        let target = plan_cache.resolve_item_target(&ci.item_id);
                         let eta = if step_done || rem == 0 {
                             0.0
                         } else {
-                            quick_target_eta_hours(catalog, profile, &target, rem, Some(&ci.item_id))
+                            plan_cache.eta_hours(catalog, profile, &target, rem, Some(&ci.item_id))
                         };
                         step_h += eta;
                         let detail = if rem == 0 {
@@ -1141,13 +1271,14 @@ pub fn plan_quest_progression(
                             "MelvorBase:CombatKillEnemy" => {
                                 if let Some(eid) = d_str("Enemy") {
                                     let req_style = d_str("PlayerCombatStyle");
-                                    let adv = evaluate_quest_combat_advisory(
+                                    let adv = evaluate_quest_combat_advisory_cached(
                                         catalog,
                                         profile,
                                         eid,
                                         max_p,
                                         req_style,
                                         None,
+                                        Some(&plan_cache.best_weapon_by_style),
                                     );
                                     let ename = catalog
                                         .enemies
@@ -1215,13 +1346,14 @@ pub fn plan_quest_progression(
                                         .and_then(|d| d.waves.last())
                                         .and_then(|w| w.enemies.first())
                                         .and_then(|we| {
-                                            evaluate_quest_combat_advisory(
+                                            evaluate_quest_combat_advisory_cached(
                                                 catalog,
                                                 profile,
                                                 &we.enemy_id,
                                                 max_p,
                                                 None,
                                                 Some(did),
+                                                Some(&plan_cache.best_weapon_by_style),
                                             )
                                         });
                                     let eta = if step_done {
@@ -1293,7 +1425,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     if let Some(a) = &adv
@@ -1324,11 +1456,11 @@ pub fn plan_quest_progression(
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
                                     let bank = profile.owned_pool.consumable_quantity(iid);
-                                    let target = resolve_item_best_target(catalog, profile, iid);
+                                    let target = plan_cache.resolve_item_target(iid);
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, Some(iid))
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, Some(iid))
                                     };
                                     step_h += eta;
                                     let comp_entity = data
@@ -1373,7 +1505,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
@@ -1403,7 +1535,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
@@ -1433,7 +1565,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
@@ -1463,7 +1595,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
@@ -1493,7 +1625,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     let trap_hint = a
@@ -1530,7 +1662,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else if let Some(ref t) = target {
-                                        quick_target_eta_hours(catalog, profile, t, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, t, max_p, None)
                                     } else {
                                         0.0
                                     };
@@ -1562,7 +1694,7 @@ pub fn plan_quest_progression(
                                     let eta = if step_done {
                                         0.0
                                     } else {
-                                        quick_target_eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
                                     };
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {

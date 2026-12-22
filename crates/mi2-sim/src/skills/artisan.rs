@@ -220,17 +220,21 @@ pub(crate) fn simulate_artisan(
     alternative_reward_mode_id: Option<&str>,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .artisan_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_artisan_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.artisan_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_artisan_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
     if !recipe.skill_id.is_empty() && recipe.skill_id != skill_id {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
@@ -270,15 +274,22 @@ pub(crate) fn simulate_artisan(
         return rt.finish(stats);
     }
 
-    let mut cache = build_artisan_cache(&rt, recipe);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_artisan_cache(&rt, recipe)),
+        None => std::sync::Arc::new(build_artisan_cache(&rt, recipe)),
+    };
     rt.clear_stats_dirty();
     let mut health = cache.steps;
     let mut need_reset = false;
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
             let old_steps = cache.steps;
-            cache = build_artisan_cache(&rt, recipe);
+            cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
             rt.clear_stats_dirty();
             if !need_reset && cache.steps != old_steps {
                 health = health.min(cache.steps).max(1);
@@ -309,6 +320,7 @@ pub(crate) fn simulate_artisan(
         health = (health - dmg).max(0);
 
         // `ArtisanPerformStep` + `EventBus.ActionPerformed` (`IsSubAction: false`) fire on every step
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:ArtisanPerformStep",
@@ -321,7 +333,9 @@ pub(crate) fn simulate_artisan(
             },
             rng,
         );
+        access.record_after(&mut rt);
         if skipped_step {
+            access.snapshot_before(&rt);
             rt.emit_trigger(
                 &TriggerEvent {
                     kind: "MelvorBase:ArtisanSkipStep",
@@ -333,6 +347,7 @@ pub(crate) fn simulate_artisan(
                 },
                 rng,
             );
+            access.record_after(&mut rt);
         }
 
         if health > 0 {
@@ -371,6 +386,7 @@ pub(crate) fn simulate_artisan(
                 rt.add_skill_xp(skill_id, cache.xp_per_craft, rng);
             }
 
+            access.snapshot_before(&rt);
             rt.emit_trigger(
                 &TriggerEvent {
                     kind: "MelvorBase:ArtisanCreateRecipe",
@@ -382,13 +398,18 @@ pub(crate) fn simulate_artisan(
                 },
                 rng,
             );
+            access.record_after(&mut rt);
         }
     }
 
     if rt.is_stats_dirty() {
-        cache = build_artisan_cache(&rt, recipe);
+        cache = std::sync::Arc::new(build_artisan_cache(&rt, recipe));
     }
-    rt.finish(cache.stats)
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }
 
 // ==================== Cooking (docs/formula-spec.md §5.5) ====================
@@ -541,27 +562,51 @@ pub(crate) fn simulate_cooking(
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
     mut replay: Option<&mut CookingReplay>,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .cooking_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_cooking_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.cooking_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_cooking_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
+    enum CookingCacheRef {
+        Shared(std::sync::Arc<CookingCache>),
+        Replay(Rc<CookingCache>),
+    }
+    impl std::ops::Deref for CookingCacheRef {
+        type Target = CookingCache;
+        fn deref(&self) -> &Self::Target {
+            match self {
+                Self::Shared(c) => c,
+                Self::Replay(c) => c,
+            }
+        }
+    }
     let mut rates = |rt: &SimRuntime<'_>| match replay.as_deref_mut() {
-        Some(rows) => rows.get(rt, recipe),
-        None => Rc::new(build_cooking_cache(rt, recipe)),
+        Some(rows) => CookingCacheRef::Replay(rows.get(rt, recipe)),
+        None => CookingCacheRef::Shared(std::sync::Arc::new(build_cooking_cache(rt, recipe))),
     };
-    let mut cache = rates(&rt);
+    let mut cache = match shared {
+        Some(s) => CookingCacheRef::Shared(s.get_or_init(|| build_cooking_cache(&rt, recipe))),
+        None => rates(&rt),
+    };
     rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
             cache = rates(&rt);
             rt.clear_stats_dirty();
         }
@@ -609,6 +654,7 @@ pub(crate) fn simulate_cooking(
             rt.failures += 1;
         }
 
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:CookRecipe",
@@ -621,14 +667,21 @@ pub(crate) fn simulate_cooking(
             },
             rng,
         );
+        access.record_after(&mut rt);
     }
 
     if rt.is_stats_dirty() {
         cache = rates(&rt);
     }
-    let stats = match Rc::try_unwrap(cache) {
-        Ok(last) => last.stats,
-        Err(saved) => saved.stats.clone(),
+    let stats = match cache {
+        CookingCacheRef::Shared(c) => match std::sync::Arc::try_unwrap(c) {
+            Ok(last) => last.stats,
+            Err(saved) => saved.stats.clone(),
+        },
+        CookingCacheRef::Replay(c) => match Rc::try_unwrap(c) {
+            Ok(last) => last.stats,
+            Err(saved) => saved.stats.clone(),
+        },
     };
     rt.finish(stats)
 }
@@ -751,6 +804,7 @@ fn build_herblore_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::HerbloreRecipe) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_herblore(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -759,19 +813,26 @@ pub(crate) fn simulate_herblore(
     recipe_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .herblore_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_herblore_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.herblore_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_herblore_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
-    let mut cache = build_herblore_cache(&rt, recipe);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_herblore_cache(&rt, recipe)),
+        None => std::sync::Arc::new(build_herblore_cache(&rt, recipe)),
+    };
     rt.clear_stats_dirty();
 
     let mut phase = HerblorePhase::Preparing;
@@ -779,7 +840,11 @@ pub(crate) fn simulate_herblore(
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
-            cache = build_herblore_cache(&rt, recipe);
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
+            cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
             rt.clear_stats_dirty();
         }
 
@@ -803,6 +868,7 @@ pub(crate) fn simulate_herblore(
         match phase {
             HerblorePhase::Preparing => {
                 rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -814,10 +880,12 @@ pub(crate) fn simulate_herblore(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
                 phase = HerblorePhase::Heating;
             }
             HerblorePhase::Heating => {
                 rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -829,10 +897,12 @@ pub(crate) fn simulate_herblore(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
                 phase = HerblorePhase::Stirring;
             }
             HerblorePhase::Stirring => {
                 rt.record_cost_peaks(&cache.item_costs, &cache.currency_costs);
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -844,6 +914,7 @@ pub(crate) fn simulate_herblore(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
                 phase = HerblorePhase::Bottling;
                 bottles_remaining = HERBLORE_MAX_BOTTLED_COUNT;
             }
@@ -873,6 +944,7 @@ pub(crate) fn simulate_herblore(
                     }
                 }
                 rt.add_skill_xp("MelvorBase:Herblore", cache.xp_per_bottle, rng);
+                access.snapshot_before(&rt);
                 rt.emit_trigger(
                     &TriggerEvent {
                         kind: "MelvorBase:GlobalActionPerformed",
@@ -884,6 +956,7 @@ pub(crate) fn simulate_herblore(
                     },
                     rng,
                 );
+                access.record_after(&mut rt);
 
                 bottles_remaining = bottles_remaining.saturating_sub(1);
                 if bottles_remaining == 0 {
@@ -895,12 +968,22 @@ pub(crate) fn simulate_herblore(
     }
 
     if rt.is_stats_dirty() {
-        cache = build_herblore_cache(&rt, recipe);
+        cache = std::sync::Arc::new(build_herblore_cache(&rt, recipe));
     }
-    rt.finish(cache.stats)
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }
 
 // ==================== Firemaking (docs/formula-spec.md §5.7, ZERO Bonfires) ====================
+
+struct FiremakingEventSpec {
+    chance: f64,
+    reward_item_id: String,
+    reward_quantity: i64,
+}
 
 struct FiremakingCache {
     stats: AggregatedStats,
@@ -913,6 +996,7 @@ struct FiremakingCache {
     preservation_chance: f64,
     doubling_chance: f64,
     xp_per_burn: f64,
+    events: Vec<FiremakingEventSpec>,
 }
 
 fn build_firemaking_cache(
@@ -983,6 +1067,27 @@ fn build_firemaking_cache(
     let doubling_chance = stats.component_value("MelvorBase:FiremakingAction", "DoublingChance");
     let xp_per_burn = stats.compute_xp_to_add(recipe.base_experience).final_value;
 
+    let events = rt
+        .catalog
+        .firemaking_events
+        .values()
+        .filter_map(|ev| {
+            let reward = ev.reward.as_ref()?;
+            if ev.category.is_some() && ev.category != recipe.category {
+                return None;
+            }
+            let req_ok = rt.cfg.ignore_unlock_requirements
+                || ev.requirements.is_empty()
+                || evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                    .is_unlocked();
+            req_ok.then(|| FiremakingEventSpec {
+                chance: ev.chance,
+                reward_item_id: reward.item_id.clone(),
+                reward_quantity: reward.quantity,
+            })
+        })
+        .collect();
+
     FiremakingCache {
         stats,
         interval_ticks,
@@ -994,9 +1099,11 @@ fn build_firemaking_cache(
         preservation_chance,
         doubling_chance,
         xp_per_burn,
+        events,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_firemaking(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -1005,24 +1112,35 @@ pub(crate) fn simulate_firemaking(
     recipe_id: &str,
     cfg: &SkillSimConfig,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
-    let Some(recipe) = catalog
-        .firemaking_recipes
-        .get(recipe_id)
-        .filter(|r| rt.entry_unlocked(|| catalog.effective_firemaking_recipe_requirements(r)))
-    else {
+    let Some(recipe) = catalog.firemaking_recipes.get(recipe_id) else {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     };
+    let effective_reqs = catalog.effective_firemaking_recipe_requirements(recipe);
+    if !rt.entry_unlocked_slice(&effective_reqs) {
+        rt.stop_reason = Some(StopReason::InvalidTarget);
+        let stats = rt.aggregate(&rt.base_modifier_context());
+        return rt.finish(stats);
+    }
+    let mut access = rt.track_required_access(&[&effective_reqs]);
 
-    let mut cache = build_firemaking_cache(&rt, recipe);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_firemaking_cache(&rt, recipe)),
+        None => std::sync::Arc::new(build_firemaking_cache(&rt, recipe)),
+    };
     rt.clear_stats_dirty();
 
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
-            cache = build_firemaking_cache(&rt, recipe);
+            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
+            cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
             rt.clear_stats_dirty();
         }
 
@@ -1070,28 +1188,37 @@ pub(crate) fn simulate_firemaking(
         rt.add_skill_xp("MelvorBase:Firemaking", cache.xp_per_burn, rng);
 
         // Firemaking events (`docs/formula-spec.md` §5.7)
-        for ev in catalog.firemaking_events.values() {
-            let cat_ok = ev.category.is_none() || ev.category == recipe.category;
-            if !cat_ok {
-                continue;
+        if rt.is_stats_dirty() {
+            for ev in rt.catalog.firemaking_events.values() {
+                let Some(reward) = ev.reward.as_ref() else {
+                    continue;
+                };
+                if ev.category.is_some() && ev.category != recipe.category {
+                    continue;
+                }
+                let req_ok = rt.cfg.ignore_unlock_requirements
+                    || ev.requirements.is_empty()
+                    || evaluate_requirements(&ev.requirements, &rt.working_profile, rt.catalog)
+                        .is_unlocked();
+                if req_ok && roll_chance(rng, ev.chance) {
+                    let qty = ((reward.quantity as f64) * (cache.wait_time_ms / 1000.0))
+                        .trunc()
+                        .max(1.0) as u64;
+                    rt.record_byproduct(&reward.item_id, qty, rng);
+                }
             }
-            let req_ok = cfg.ignore_unlock_requirements
-                || ev.requirements.is_empty()
-                || evaluate_requirements(&ev.requirements, &rt.working_profile, catalog)
-                    .is_unlocked();
-            if !req_ok {
-                continue;
-            }
-            if let Some(reward) = &ev.reward
-                && roll_chance(rng, ev.chance)
-            {
-                let qty = ((reward.quantity as f64) * (cache.wait_time_ms / 1000.0))
-                    .trunc()
-                    .max(1.0) as u64;
-                rt.record_byproduct(&reward.item_id, qty, rng);
+        } else {
+            for ev in &cache.events {
+                if roll_chance(rng, ev.chance) {
+                    let qty = ((ev.reward_quantity as f64) * (cache.wait_time_ms / 1000.0))
+                        .trunc()
+                        .max(1.0) as u64;
+                    rt.record_byproduct(&ev.reward_item_id, qty, rng);
+                }
             }
         }
 
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:FiremakingBurnRecipe",
@@ -1104,10 +1231,15 @@ pub(crate) fn simulate_firemaking(
             },
             rng,
         );
+        access.record_after(&mut rt);
     }
 
     if rt.is_stats_dirty() {
-        cache = build_firemaking_cache(&rt, recipe);
+        cache = std::sync::Arc::new(build_firemaking_cache(&rt, recipe));
     }
-    rt.finish(cache.stats)
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }

@@ -30,7 +30,7 @@ use crate::skills::{
 };
 use crate::stats::{
     AggregatedStats, AutoEatConfig, AutoEatState, COMBAT_MIN_INTERVAL_MS, CombatQueries, ModifierContext,
-    RARE_EVENT_TIMER_TICKS, TICKS_PER_SECOND, aggregate_stats, component_values, ms_to_ticks,
+    RARE_EVENT_TIMER_TICKS, TICKS_PER_SECOND, component_values, ms_to_ticks,
     populate_profile_bonus_events,
 };
 
@@ -582,6 +582,84 @@ pub struct ActivePrayerRuntime {
 }
 
 #[derive(Debug, Clone)]
+enum DynamicTriggerCond {
+    PrayerActive(Option<String>),
+    CharacterHasWard {
+        is_player: bool,
+        min_ward: Option<i64>,
+        max_ward: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum CompiledTriggerConditions {
+    AlwaysTrue,
+    Dynamic(Vec<Vec<DynamicTriggerCond>>),
+}
+
+impl CompiledTriggerConditions {
+    #[inline]
+    fn matches(
+        &self,
+        snap: &FightStaticSnapshot,
+        player_base_max_ward: i64,
+        enemy_base_max_ward: i64,
+    ) -> bool {
+        let Self::Dynamic(groups) = self else {
+            return true;
+        };
+        groups.iter().all(|group| {
+            group.iter().any(|cond| match cond {
+                DynamicTriggerCond::PrayerActive(None) => snap.player_prayers.iter().any(|p| p.active),
+                DynamicTriggerCond::PrayerActive(Some(pid)) => snap
+                    .player_prayers
+                    .iter()
+                    .any(|p| p.active && p.prayer_id == *pid),
+                DynamicTriggerCond::CharacterHasWard {
+                    is_player,
+                    min_ward,
+                    max_ward,
+                } => {
+                    let ward = if *is_player {
+                        player_base_max_ward
+                    } else {
+                        enemy_base_max_ward
+                    };
+                    if let Some(lo) = min_ward
+                        && ward < *lo
+                    {
+                        return false;
+                    }
+                    if let Some(hi) = max_ward
+                        && ward > *hi
+                    {
+                        return false;
+                    }
+                    if min_ward.is_none() && max_ward.is_none() {
+                        ward > 0
+                    } else {
+                        true
+                    }
+                }
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledConsumableTrigger {
+    kind: String,
+    chance: f64,
+    req_enemy: Option<String>,
+    xp_matches_combat: bool,
+    was_hit: Option<bool>,
+    total_attack_count: Option<u32>,
+    total_hit_count: Option<u32>,
+    total_miss_count: Option<u32>,
+    conditions: CompiledTriggerConditions,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConsumableTriggerItem {
     pub item_id: String,
     pub is_equipment: bool,
@@ -590,6 +668,7 @@ pub struct ConsumableTriggerItem {
     /// e.g. `+8%` from `QimicanMajor2` for `MelvorBase:Potion`).
     pub toolbelt_preservation_chance: f64,
     pub consumes_on: Vec<TypedData>,
+    pub(crate) compiled_triggers: Vec<CompiledConsumableTrigger>,
 }
 
 /// Resolved static combat snapshot for one stationary `(player_loadout, levels, enemy, enemy_stance, area)`
@@ -647,6 +726,7 @@ pub(crate) struct ConfiguredPrayerSupply {
 pub(crate) struct ConfiguredConsumableSupply {
     pub item_id: String,
     pub consumes_on: Vec<TypedData>,
+    pub compiled_triggers: Vec<CompiledConsumableTrigger>,
     pub affects_spawn_interval: bool,
     pub affects_slayer_kill_rewards: bool,
 }
@@ -712,6 +792,10 @@ pub struct FightSnapshotShared {
     pub player_loot_buriable_double: f64,
     pub player_loot_currency_double: f64,
     pub player_consumable_triggers: Vec<ConsumableTriggerItem>,
+    pub(crate) has_compiled_player_triggers: bool,
+    pub(crate) has_compiled_configured_triggers: bool,
+    pub base_player_live: Arc<LiveCombatantStats>,
+    pub base_enemy_live: Arc<LiveCombatantStats>,
 
     pub enemy_style: String,
     pub enemy_stance: String,
@@ -801,20 +885,42 @@ impl LiveCombatantStats {
     }
 }
 
+struct CombatModLevels([i64; 6]);
+
+impl CombatModLevels {
+    #[inline]
+    fn get(&self, id: &str) -> i64 {
+        self.get_or(id, 1)
+    }
+
+    #[inline]
+    fn get_or(&self, id: &str, default: i64) -> i64 {
+        match id {
+            "MelvorBase:Attack" => self.0[0],
+            "MelvorBase:Strength" => self.0[1],
+            "MelvorBase:Defence" => self.0[2],
+            "MelvorBase:Hitpoints" => self.0[3],
+            "MelvorBase:Ranged" => self.0[4],
+            "MelvorBase:Magic" => self.0[5],
+            _ => default,
+        }
+    }
+}
+
 fn effective_level_from_ratios(
     ratios: &[LevelRatio],
-    mod_levels: &BTreeMap<&str, i64>,
+    mod_levels: &CombatModLevels,
     fallback: &[(&str, f64)],
 ) -> f64 {
     if !ratios.is_empty() {
         ratios
             .iter()
-            .map(|r| (mod_levels.get(r.level_id.as_str()).copied().unwrap_or(1) as f64) * r.ratio)
+            .map(|r| (mod_levels.get(r.level_id.as_str()) as f64) * r.ratio)
             .sum()
     } else {
         fallback
             .iter()
-            .map(|&(id, ratio)| (mod_levels.get(id).copied().unwrap_or(1) as f64) * ratio)
+            .map(|&(id, ratio)| (mod_levels.get(id) as f64) * ratio)
             .sum()
     }
 }
@@ -880,15 +986,18 @@ pub fn compute_live_stats(
     area_darkness: i64,
     is_enemy: bool,
 ) -> LiveCombatantStats {
-    let mut mod_levels: BTreeMap<&str, i64> = BTreeMap::new();
-    for lvl_id in [
+    let mut mod_levels_arr = [1i64; 6];
+    for (slot, lvl_id) in [
         "MelvorBase:Attack",
         "MelvorBase:Strength",
         "MelvorBase:Defence",
         "MelvorBase:Hitpoints",
         "MelvorBase:Ranged",
         "MelvorBase:Magic",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let base_l = i64::from(base_levels.get(lvl_id).copied().unwrap_or(1));
         let flat_l = s_mods
             .flat_combat_levels
@@ -900,8 +1009,9 @@ pub fn compute_live_stats(
                 .get(lvl_id)
                 .copied()
                 .unwrap_or(0.0);
-        mod_levels.insert(lvl_id, compute_modified_combat_level(base_l, flat_l));
+        mod_levels_arr[slot] = compute_modified_combat_level(base_l, flat_l);
     }
+    let mod_levels = CombatModLevels(mod_levels_arr);
 
     let style_def = catalog.combat_styles.get(style_id);
     let stance_def = catalog.attack_stances.get(stance_id);
@@ -927,7 +1037,7 @@ pub fn compute_live_stats(
     let hp_level_id = style_def
         .map(|s| s.max_hitpoints_level.as_str())
         .unwrap_or("MelvorBase:Hitpoints");
-    let hp_level = mod_levels.get(hp_level_id).copied().unwrap_or(10);
+    let hp_level = mod_levels.get_or(hp_level_id, 10);
     let base_max_hp = hp_level * 10;
     let max_hp = crate::stats::compute_max_hitpoints_from_values(
         u32::try_from(hp_level.max(0)).unwrap_or(u32::MAX),
@@ -1161,7 +1271,7 @@ fn compute_style_base_max_hit(
     base_stats: &CombatStatsBlock,
     s_mods: &StaticCharMods,
     d_mods: &DynamicCharMods,
-    mod_levels: &BTreeMap<&str, i64>,
+    mod_levels: &CombatModLevels,
 ) -> i64 {
     if let Some(f) = formula {
         match f.kind.as_str() {
@@ -1178,11 +1288,11 @@ fn compute_style_base_max_hit(
                             item.get("Level").and_then(serde_json::Value::as_str),
                             item.get("Ratio").and_then(serde_json::Value::as_f64),
                         ) {
-                            eff += (mod_levels.get(lid).copied().unwrap_or(1) as f64) * ratio;
+                            eff += (mod_levels.get(lid) as f64) * ratio;
                         }
                     }
                 } else {
-                    eff = mod_levels.get("MelvorBase:Strength").copied().unwrap_or(1) as f64;
+                    eff = mod_levels.get("MelvorBase:Strength") as f64;
                 }
                 let str_bonus = modified_combat_stat(catalog, base_stats, s_mods, d_mods, stat_id);
                 return compute_strength_base_max_hit(eff, str_bonus);
@@ -1205,11 +1315,11 @@ fn compute_style_base_max_hit(
                             item.get("Level").and_then(serde_json::Value::as_str),
                             item.get("Ratio").and_then(serde_json::Value::as_f64),
                         ) {
-                            eff += (mod_levels.get(lid).copied().unwrap_or(1) as f64) * ratio;
+                            eff += (mod_levels.get(lid) as f64) * ratio;
                         }
                     }
                 } else {
-                    eff = mod_levels.get("MelvorBase:Magic").copied().unwrap_or(1) as f64;
+                    eff = mod_levels.get("MelvorBase:Magic") as f64;
                 }
                 let spell_mh = modified_combat_stat(catalog, base_stats, s_mods, d_mods, mh_stat);
                 let dmg_bonus = modified_combat_stat(catalog, base_stats, s_mods, d_mods, dmg_stat);
@@ -1221,7 +1331,7 @@ fn compute_style_base_max_hit(
 
     match style_id {
         "MelvorBase:Ranged" => {
-            let eff = mod_levels.get("MelvorBase:Ranged").copied().unwrap_or(1) as f64;
+            let eff = mod_levels.get("MelvorBase:Ranged") as f64;
             let sb = modified_combat_stat(
                 catalog,
                 base_stats,
@@ -1232,7 +1342,7 @@ fn compute_style_base_max_hit(
             compute_strength_base_max_hit(eff, sb)
         }
         "MelvorBase:Magic" => {
-            let eff = mod_levels.get("MelvorBase:Magic").copied().unwrap_or(1) as f64;
+            let eff = mod_levels.get("MelvorBase:Magic") as f64;
             let sm = modified_combat_stat(
                 catalog,
                 base_stats,
@@ -1250,7 +1360,7 @@ fn compute_style_base_max_hit(
             compute_magic_base_max_hit(sm, db, eff)
         }
         _ => {
-            let eff = mod_levels.get("MelvorBase:Strength").copied().unwrap_or(1) as f64;
+            let eff = mod_levels.get("MelvorBase:Strength") as f64;
             let sb = modified_combat_stat(
                 catalog,
                 base_stats,
@@ -1606,16 +1716,17 @@ pub(crate) fn resolved_loadout_ammo_depletes(
     item_id: &str,
 ) -> bool {
     if let Some(ammo_cfg) = &loadout.ammo
+        && ammo_cfg.enabled
         && ammo_cfg.item_id == item_id
     {
-        return ammo_cfg.enabled && ammo_cfg.depletion_mode == DepletionMode::Deplete;
+        return ammo_cfg.depletion_mode == DepletionMode::Deplete;
     }
     if let Some(extra_cfg) = loadout
         .extra_consumables
         .values()
-        .find(|c| c.item_id == item_id)
+        .find(|c| c.enabled && c.item_id == item_id)
     {
-        return extra_cfg.enabled && extra_cfg.depletion_mode == DepletionMode::Deplete;
+        return extra_cfg.depletion_mode == DepletionMode::Deplete;
     }
     resolved_loadout_ammo_id(catalog, loadout).as_deref() == Some(item_id)
 }
@@ -1928,20 +2039,14 @@ pub fn build_fight_snapshot(
             let mode = loadout
                 .ammo
                 .as_ref()
-                .filter(|a| equipped_ammo == Some(&a.item_id))
+                .filter(|a| a.enabled && equipped_ammo == Some(&a.item_id))
                 .or_else(|| {
                     loadout
                         .extra_consumables
                         .values()
-                        .find(|c| equipped_ammo == Some(&c.item_id))
+                        .find(|c| c.enabled && equipped_ammo == Some(&c.item_id))
                 })
-                .map(|a| {
-                    if a.enabled {
-                        a.depletion_mode
-                    } else {
-                        DepletionMode::Deplete
-                    }
-                })
+                .map(|a| a.depletion_mode)
                 .unwrap_or(DepletionMode::Deplete);
             (equipped_ammo.cloned(), mode)
         } else {
@@ -2090,13 +2195,11 @@ pub fn build_fight_snapshot(
         0
     };
 
-    let mut player_static_mods = snapshot_char_mods(
-        &player_ctx,
-        player_agg,
+    let mut player_static_mods = snapshot_char_mods_from_queries(
+        &player_queries,
         &enemy_style,
         &enemy_stance,
         &enemy_element,
-        |ctx| aggregate_stats(catalog, profile, &loadout, ctx),
     );
 
     // Enemy base context (populate Player style/stance for cross-component conditions like `StrengthRank4`)
@@ -2120,32 +2223,22 @@ pub fn build_fight_snapshot(
     enemy_ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
 
     let enemy_queries = CombatQueries::new(catalog, profile, &loadout, &enemy_ctx);
-    let enemy_agg = &enemy_queries.base;
 
-    let mut enemy_static_mods = snapshot_char_mods(
-        &enemy_ctx,
-        enemy_agg,
+    let mut enemy_static_mods = snapshot_char_mods_from_queries(
+        &enemy_queries,
         &player_style,
         &player_stance,
         &player_element,
-        |ctx| aggregate_stats(catalog, profile, &loadout, ctx),
     );
 
     // Populate per-DamageType PowerRating, ProtectionRating, and Resistance modifiers
     // (`TargetCharacterStats.ResistanceStats[damageType]` & `CharacterStats.PowerRatings/ProtectionRatings`)
     for dt in &relevant_damage_types {
-        for (ctx, base, mods) in [
-            (&player_ctx, player_agg, &mut player_static_mods),
-            (&enemy_ctx, enemy_agg, &mut enemy_static_mods),
+        for (queries, mods) in [
+            (&player_queries, &mut player_static_mods),
+            (&enemy_queries, &mut enemy_static_mods),
         ] {
-            if ctx.damage_type.as_ref() == Some(dt) {
-                populate_damage_type_mods(mods, dt, base);
-            } else {
-                let mut dc = ctx.clone();
-                dc.damage_type = Some(dt.clone());
-                let stats = aggregate_stats(catalog, profile, &loadout, &dc);
-                populate_damage_type_mods(mods, dt, &stats);
-            }
+            populate_damage_type_mods_values(mods, dt, queries.damage_type(dt));
         }
     }
 
@@ -2364,6 +2457,7 @@ pub fn build_fight_snapshot(
                     depletion_mode: mode,
                     toolbelt_preservation_chance: query_tb_preservation(item_id),
                     consumes_on: tb.consumes_on.clone(),
+                    compiled_triggers: Vec::new(),
                 });
             }
         }
@@ -2382,6 +2476,7 @@ pub fn build_fight_snapshot(
                 depletion_mode: pot.depletion_mode,
                 toolbelt_preservation_chance: query_tb_preservation(&pot.item_id),
                 consumes_on: tb.consumes_on.clone(),
+                compiled_triggers: Vec::new(),
             });
         }
     }
@@ -2408,6 +2503,7 @@ pub fn build_fight_snapshot(
                     depletion_mode: extra_cfg.depletion_mode,
                     toolbelt_preservation_chance: query_tb_preservation(&extra_cfg.item_id),
                     consumes_on: tb.consumes_on.clone(),
+                    compiled_triggers: Vec::new(),
                 });
             }
         }
@@ -2429,6 +2525,7 @@ pub fn build_fight_snapshot(
                 depletion_mode: mode,
                 toolbelt_preservation_chance: query_equip_preservation(item_id),
                 consumes_on: eq.consumes_on.clone(),
+                compiled_triggers: Vec::new(),
             });
         }
     }
@@ -2534,7 +2631,7 @@ pub fn build_fight_snapshot(
         .values()
         .any(|e| e.player_element == player_element && e.enemy_element == enemy_element);
 
-    let configured_supplies = build_configured_supplies(
+    let mut configured_supplies = build_configured_supplies(
         catalog,
         profile,
         base_loadout,
@@ -2545,6 +2642,44 @@ pub fn build_fight_snapshot(
         &player_prayers,
         cfg,
     );
+    let compile_ctx = TriggerCompileCtx {
+        area_id,
+        area_category_id: area_category_id.as_deref(),
+        fighting_slayer_task: cfg.fighting_slayer_task,
+        player_style: &player_style,
+        player_stance: &player_stance,
+        enemy_style: &enemy_style,
+        enemy_stance: &enemy_stance,
+        player_spell_id: player_spell_id.as_deref(),
+        active_equip_slots: &active_equip_slots,
+    };
+    for item in &mut player_consumable_triggers {
+        item.compiled_triggers = compile_consumable_triggers(&item.consumes_on, &compile_ctx);
+    }
+    for item in &mut configured_supplies.consumables {
+        item.compiled_triggers = compile_consumable_triggers(&item.consumes_on, &compile_ctx);
+    }
+    let has_compiled_player_triggers = player_consumable_triggers
+        .iter()
+        .any(|t| !t.compiled_triggers.is_empty());
+    let has_compiled_configured_triggers = configured_supplies
+        .consumables
+        .iter()
+        .any(|t| !t.compiled_triggers.is_empty());
+    let base_player_live = Arc::new(initial_player_live);
+    let base_enemy_live = Arc::new(compute_live_stats(
+        catalog,
+        &enemy.levels,
+        &enemy.stats,
+        &enemy_static_mods,
+        &zero_dyn,
+        &enemy_style,
+        &enemy_stance,
+        &player_stance,
+        &relevant_damage_types,
+        0,
+        true,
+    ));
 
     let food_restored_snapshot = if !mask.food_active
         && base_loadout
@@ -2632,6 +2767,10 @@ pub fn build_fight_snapshot(
             player_loot_currency_double: player_agg
                 .component_value("MelvorBase:CombatLoot", "CurrencyDoublingChance"),
             player_consumable_triggers,
+            has_compiled_player_triggers,
+            has_compiled_configured_triggers,
+            base_player_live,
+            base_enemy_live,
             enemy_style,
             enemy_stance,
             enemy_element,
@@ -3060,6 +3199,7 @@ fn build_configured_supplies(
                 consumables.push(ConfiguredConsumableSupply {
                     item_id: item_id.to_string(),
                     consumes_on: consumes_on.to_vec(),
+                    compiled_triggers: Vec::new(),
                     affects_spawn_interval: bonuses.is_some_and(bundle_affects_spawn_interval),
                     affects_slayer_kill_rewards: bonuses
                         .is_some_and(bundle_affects_slayer_kill_rewards),
@@ -3167,34 +3307,28 @@ fn relevant_combat_stats(
     set.into_iter().collect()
 }
 
-fn populate_damage_type_mods(target: &mut StaticCharMods, dt: &str, agg: &AggregatedStats) {
-    let fp = agg.component_value("MelvorBase:Character", "FlatPowerRating");
+fn populate_damage_type_mods_values(target: &mut StaticCharMods, dt: &str, v: [f64; 7]) {
+    let [fp, pp, fpr, ppr, fr, pr, rt] = v;
     if fp != 0.0 {
         target.flat_power_ratings.insert(dt.to_string(), fp);
     }
-    let pp = agg.component_value("MelvorBase:Character", "PercentPowerRating");
     if pp != 0.0 {
         target.percent_power_ratings.insert(dt.to_string(), pp);
     }
-    let fpr = agg.component_value("MelvorBase:Character", "FlatProtectionRating");
     if fpr != 0.0 {
         target.flat_protection_ratings.insert(dt.to_string(), fpr);
     }
-    let ppr = agg.component_value("MelvorBase:Character", "PercentProtectionRating");
     if ppr != 0.0 {
         target
             .percent_protection_ratings
             .insert(dt.to_string(), ppr);
     }
-    let fr = agg.component_value("MelvorBase:Target", "FlatResistance");
     if fr != 0.0 {
         target.flat_resistances.insert(dt.to_string(), fr);
     }
-    let pr = agg.component_value("MelvorBase:Target", "PercentResistance");
     if pr != 0.0 {
         target.percent_resistances.insert(dt.to_string(), pr);
     }
-    let rt = agg.component_value("MelvorBase:Target", "ResistanceCombatTriangle");
     if rt != 0.0 {
         target
             .resistance_combat_triangles
@@ -3244,6 +3378,24 @@ fn collect_fight_effect_ids(
 #[path = "snapshot_queries_tests.rs"]
 mod snapshot_queries_tests;
 
+fn snapshot_char_mods_from_queries(
+    queries: &CombatQueries<'_>,
+    incoming_style: &str,
+    incoming_stance: &str,
+    incoming_element: &str,
+) -> StaticCharMods {
+    let eva = queries.evasion(incoming_style, incoming_stance);
+    let def = queries.defense(incoming_style, incoming_stance, incoming_element);
+    let mut mods = extract_static_char_mods(&queries.base, &queries.base, &queries.base);
+    mods.flat_evasion_rating = eva[0];
+    mods.percent_evasion_rating = eva[1];
+    mods.percent_damage_taken_from = def[0];
+    mods.percent_damage_taken_from_attacks = def[1];
+    mods.immunity_from = def[2];
+    mods
+}
+
+#[cfg(test)]
 fn snapshot_char_mods(
     ctx: &ModifierContext,
     base: &AggregatedStats,
@@ -3555,33 +3707,8 @@ fn summarize_snapshot_shared(
     catalog: &GameCatalog,
     snap: &FightSnapshotShared,
 ) -> CombatEncounterSummary {
-    let zero_dyn = DynamicCharMods::default();
-    let p_live = compute_live_stats(
-        catalog,
-        &snap.player_base_levels,
-        &snap.player_base_stats,
-        &snap.player_static_mods,
-        &zero_dyn,
-        &snap.player_style,
-        &snap.player_stance,
-        &snap.enemy_stance,
-        &snap.relevant_damage_types,
-        snap.area_darkness,
-        false,
-    );
-    let e_live = compute_live_stats(
-        catalog,
-        &snap.enemy_base_levels,
-        &snap.enemy_base_stats,
-        &snap.enemy_static_mods,
-        &zero_dyn,
-        &snap.enemy_style,
-        &snap.enemy_stance,
-        &snap.player_stance,
-        &snap.relevant_damage_types,
-        0,
-        true,
-    );
+    let p_live = &snap.base_player_live;
+    let e_live = &snap.base_enemy_live;
 
     let player_hit_chance = if e_live.immunity_from > 0.0 {
         0.0
@@ -3603,8 +3730,8 @@ fn summarize_snapshot_shared(
     };
 
     // Player resistance against Enemy's incoming DamageType; Enemy resistance against Player's outgoing DamageType
-    let player_res = p_live.resistance_against(&e_live, &snap.enemy_damage_type);
-    let enemy_res = e_live.resistance_against(&p_live, &snap.player_damage_type);
+    let player_res = p_live.resistance_against(e_live, &snap.enemy_damage_type);
+    let enemy_res = e_live.resistance_against(p_live, &snap.player_damage_type);
 
     let player_eff_max = (((p_live.max_hit as f64)
         * (1.0 + p_live.percent_damage_dealt)
@@ -3624,7 +3751,7 @@ fn summarize_snapshot_shared(
         .max(1.0)) as i64;
 
     let enemy_worst_case_hit =
-        compute_enemy_worst_case_hit_shared(catalog, snap, &p_live, &e_live);
+        compute_enemy_worst_case_hit_shared(catalog, snap, p_live, e_live);
     let safe_max = snap.auto_eat_cfg.safe_max_hit();
     let lethal_oneshot_warning =
         hit_exceeds_health_guard(enemy_worst_case_hit, safe_max, p_live.max_hitpoints);
@@ -3641,7 +3768,7 @@ fn summarize_snapshot_shared(
             &snap.player_element,
             &snap.player_damage_type,
             &snap.enemy_stance,
-            &p_live,
+            p_live,
         ),
         enemy_snapshot: to_char_snapshot(
             &snap.enemy_style,
@@ -3649,7 +3776,7 @@ fn summarize_snapshot_shared(
             &snap.enemy_element,
             &snap.enemy_damage_type,
             &snap.player_stance,
-            &e_live,
+            e_live,
         ),
         player_hit_chance,
         enemy_hit_chance,
@@ -3880,6 +4007,33 @@ impl EncounterSample {
             rng,
         );
     }
+
+    /// Zero-clone drop rolling into reusable scratch maps for bootstrapped encounters.
+    pub(super) fn roll_loot_into(
+        &self,
+        catalog: &GameCatalog,
+        pool: &DropPool,
+        items_out: &mut BTreeMap<String, u64>,
+        currency_out: &mut BTreeMap<String, u64>,
+        rng: &mut Xoshiro256PlusPlus,
+    ) -> bool {
+        let Some([items, buriable, currency]) = self.loot_chances else {
+            return false;
+        };
+        items_out.clear();
+        currency_out.clear();
+        roll_drop_pool(
+            catalog,
+            pool,
+            items,
+            buriable,
+            currency,
+            items_out,
+            currency_out,
+            rng,
+        );
+        true
+    }
 }
 
 /// Complete literal-tick outcome of a single encounter (1 enemy kill/death or 1 dungeon clear/death).
@@ -3958,6 +4112,12 @@ impl LiveStatsCache {
         side: CombatSide,
         mods: DynamicCharMods,
     ) -> Arc<LiveCombatantStats> {
+        if mods.is_empty() {
+            return match side {
+                CombatSide::Player => Arc::clone(&snap.base_player_live),
+                CombatSide::Enemy => Arc::clone(&snap.base_enemy_live),
+            };
+        }
         if self
             .snapshot
             .as_ref()
@@ -4015,6 +4175,20 @@ impl LiveStatsCache {
     }
 }
 
+/// Session-local cached handle for the most recently resolved stationary bracket
+/// (including negative `None` entries) to skip per-kill hashing and lock acquisitions.
+pub(super) struct CachedBracketHandle {
+    pub(super) target_id: String,
+    pub(super) area_id: Option<String>,
+    pub(super) is_dungeon: bool,
+    pub(super) populate_bracket_cache: bool,
+    pub(super) cfg_key: u64,
+    pub(super) fighting_slayer_task: bool,
+    pub(super) slayer_master_id: Option<String>,
+    pub(super) levels: (u32, u32, u32, u32, u32, u32, u32, u32),
+    pub(super) entry: Option<std::sync::Arc<super::cache::MicroBracketEntry>>,
+}
+
 /// Persistent player combat inventory, health, XP, and consumable state carried across fights
 /// in a single trial (single enemy, Dungeon waves, or Slayer Master task loop).
 pub struct CombatSessionState {
@@ -4045,9 +4219,10 @@ pub struct CombatSessionState {
     pub active_rare_bonus_event: Option<ActiveRareBonusEvent>,
     pub rare_event_timer_ticks: u64,
     pub snapshot_cache: BTreeMap<(String, String, Option<String>, bool), FightStaticSnapshot>,
-    /// Configuration, environment and effective kit hashes. Level changes, kit
-    /// switches and consumable mask changes invalidate all three together.
-    pub(super) cached_bracket_hashes: std::cell::Cell<Option<(u64, u64, u64)>>,
+    /// Split env vs effective-loadout hashes so mask/consumable changes avoid rehashing `hash_env`.
+    pub(super) cached_env_hash: std::cell::Cell<Option<(u64, u64)>>,
+    pub(super) cached_loadout_hash: std::cell::Cell<Option<u64>>,
+    pub(super) cached_bracket_handle: std::cell::RefCell<Option<CachedBracketHandle>>,
 }
 
 impl CombatSessionState {
@@ -4175,7 +4350,9 @@ impl CombatSessionState {
             snapshot_cache: BTreeMap::new(),
             live_stats_cache: LiveStatsCache::default(),
             guild: None,
-            cached_bracket_hashes: std::cell::Cell::new(None),
+            cached_env_hash: std::cell::Cell::new(None),
+            cached_loadout_hash: std::cell::Cell::new(None),
+            cached_bracket_handle: std::cell::RefCell::new(None),
         }
     }
 
@@ -4217,7 +4394,16 @@ impl CombatSessionState {
 
     pub fn invalidate_snapshots(&mut self) {
         self.snapshot_cache.clear();
-        self.cached_bracket_hashes.set(None);
+        self.cached_env_hash.set(None);
+        self.cached_loadout_hash.set(None);
+        self.cached_bracket_handle.borrow_mut().take();
+    }
+
+    /// Invalidates loadout/mask-dependent snapshots and bracket keys while preserving `cached_env_hash`.
+    pub(crate) fn invalidate_loadout_snapshots(&mut self) {
+        self.snapshot_cache.clear();
+        self.cached_loadout_hash.set(None);
+        self.cached_bracket_handle.borrow_mut().take();
     }
 
     /// Returns `true` if any configured, eligible supply on `base_loadout` is currently
@@ -5041,9 +5227,11 @@ pub fn run_enemy_encounter(
     // Spawn wait loop: runs `advance_rare_event_timer` + `CombatEffects.Tick()` (with Armour
     // subtraction and full Auto-Eat side-effects) on EVERY spawn tick including the final tick
     // (e.g. tick 180) before `spawn_timer.tick()` finishes spawning.
+    static DEFAULT_NORMAL_ATTACK: std::sync::LazyLock<Arc<ParsedAttack>> =
+        std::sync::LazyLock::new(|| Arc::new(ParsedAttack::default_normal()));
     let mut snapshot_dirty = false;
     let mut spawn_p_turn = TurnActionState::Attack {
-        attack: Arc::new(ParsedAttack::default_normal()),
+        attack: Arc::clone(&DEFAULT_NORMAL_ATTACK),
         turn_id: 0,
         is_executing: false,
         is_started: false,
@@ -5069,20 +5257,29 @@ pub fn run_enemy_encounter(
             recorded_spawn_interval_supplies = true;
         }
 
-        if session.active_rare_bonus_event.is_none() {
-            let remaining = max_ticks_budget.map_or(u64::MAX, |budget| budget - ticks_spent);
-            let skip = spawn_timer
-                .ticks_before_fire()
-                .min(session.player_effects.ticks_before_proc())
-                .min(remaining);
-            if skip > 0 {
-                spawn_timer.skip_idle_ticks(skip);
-                session.player_effects.skip_idle_ticks(skip);
-                ticks_spent += skip;
-                session.elapsed_ticks += skip;
-                if max_ticks_budget == Some(ticks_spent) {
-                    continue;
-                }
+        let remaining = max_ticks_budget.map_or(u64::MAX, |budget| budget - ticks_spent);
+        let ticks_before_rare = if session.active_rare_bonus_event.is_some() {
+            RARE_EVENT_TIMER_TICKS
+                .saturating_sub(1)
+                .saturating_sub(session.rare_event_timer_ticks)
+        } else {
+            u64::MAX
+        };
+        let skip = spawn_timer
+            .ticks_before_fire()
+            .min(session.player_effects.ticks_before_proc())
+            .min(ticks_before_rare)
+            .min(remaining);
+        if skip > 0 && skip != u64::MAX {
+            spawn_timer.skip_idle_ticks(skip);
+            session.player_effects.skip_idle_ticks(skip);
+            if session.active_rare_bonus_event.is_some() {
+                session.rare_event_timer_ticks += skip;
+            }
+            ticks_spent += skip;
+            session.elapsed_ticks += skip;
+            if max_ticks_budget == Some(ticks_spent) {
+                continue;
             }
         }
 
@@ -5364,11 +5561,19 @@ pub fn run_enemy_encounter(
 
         // Advance combat and effect timers only up to the next event. Keep the
         // original ordering on the event tick itself.
-        if session.active_rare_bonus_event.is_none() && !player_is_dying && !enemy_is_dying {
+        if !player_is_dying && !enemy_is_dying {
             let p_hit = player_turn.active_hit_timer();
             let e_hit = enemy_turn.active_hit_timer();
             let remaining = max_ticks_budget.map_or(u64::MAX, |budget| budget - ticks_spent);
+            let ticks_before_rare = if session.active_rare_bonus_event.is_some() {
+                RARE_EVENT_TIMER_TICKS
+                    .saturating_sub(1)
+                    .saturating_sub(session.rare_event_timer_ticks)
+            } else {
+                u64::MAX
+            };
             let skip = remaining
+                .min(ticks_before_rare)
                 .min(session.player_effects.ticks_before_proc())
                 .min(player_turn_timer.ticks_before_fire())
                 .min(enemy_turn_timer.ticks_before_fire())
@@ -5388,6 +5593,9 @@ pub fn run_enemy_encounter(
                 enemy_turn_timer.skip_idle_ticks(skip);
                 for timer in p_hit.into_iter().chain(e_hit) {
                     timer.skip_idle_ticks(skip);
+                }
+                if session.active_rare_bonus_event.is_some() {
+                    session.rare_event_timer_ticks += skip;
                 }
                 ticks_spent += skip;
                 session.elapsed_ticks += skip;
@@ -8061,8 +8269,11 @@ fn fire_attack_and_defend_triggers(
     let e_exec = enemy_turn.is_executing();
     let p_atk = attacker == CombatSide::Player;
     let e_atk = attacker == CombatSide::Enemy;
-    let triggers = snap.combat_effect_triggers.clone();
-    for b in &triggers {
+    if snap.shared.combat_effect_triggers.is_empty() {
+        return;
+    }
+    let shared = Arc::clone(&snap.shared);
+    for b in &shared.combat_effect_triggers {
         let should_fire = match b.trigger {
             CombatEffectTriggerKind::OnAttack(sub) if b.owner == attacker => {
                 matches_on_attack_trigger(
@@ -8118,6 +8329,221 @@ fn fire_attack_and_defend_triggers(
             rng,
         );
     }
+}
+
+struct TriggerCompileCtx<'a> {
+    area_id: Option<&'a str>,
+    area_category_id: Option<&'a str>,
+    fighting_slayer_task: bool,
+    player_style: &'a str,
+    player_stance: &'a str,
+    enemy_style: &'a str,
+    enemy_stance: &'a str,
+    player_spell_id: Option<&'a str>,
+    active_equip_slots: &'a [String],
+}
+
+fn compile_trigger_conditions(
+    conds_val: Option<&serde_json::Value>,
+    ctx: &TriggerCompileCtx<'_>,
+) -> Option<CompiledTriggerConditions> {
+    let Some(arr) = conds_val.and_then(serde_json::Value::as_array) else {
+        return Some(CompiledTriggerConditions::AlwaysTrue);
+    };
+    if arr.is_empty() {
+        return Some(CompiledTriggerConditions::AlwaysTrue);
+    }
+    enum Eval {
+        Static(bool),
+        Dynamic(DynamicTriggerCond),
+    }
+    let eval_one = |cond: &serde_json::Value| -> Eval {
+        let Some(kind) = cond.get("Type").and_then(serde_json::Value::as_str) else {
+            return Eval::Static(true);
+        };
+        let data = cond.get("Data").unwrap_or(&serde_json::Value::Null);
+        let comp_name = data
+            .get("Component")
+            .and_then(|c| c.get("Component"))
+            .and_then(serde_json::Value::as_str);
+        match kind {
+            "MelvorBase:CombatInArea" => {
+                if ctx.area_id.is_none() && ctx.area_category_id.is_none() {
+                    return Eval::Static(false);
+                }
+                let area = data.get("Area").and_then(serde_json::Value::as_str);
+                let cat = data.get("Category").and_then(serde_json::Value::as_str);
+                Eval::Static(
+                    area.is_none_or(|a| ctx.area_id == Some(a))
+                        && cat.is_none_or(|c| ctx.area_category_id == Some(c)),
+                )
+            }
+            "MelvorBase:FightingSlayerTask" => {
+                if !ctx.fighting_slayer_task {
+                    return Eval::Static(false);
+                }
+                let style = data.get("PlayerStyle").and_then(serde_json::Value::as_str);
+                Eval::Static(style.is_none_or(|s| s == ctx.player_style))
+            }
+            "MelvorBase:PrayerActive" => {
+                let target = data
+                    .get("Prayer")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                Eval::Dynamic(DynamicTriggerCond::PrayerActive(target))
+            }
+            "MelvorBase:CharacterUsingCombatStyle" => {
+                let target = data.get("Style").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    ctx.enemy_style
+                } else {
+                    ctx.player_style
+                };
+                Eval::Static(target.is_some_and(|s| s == active))
+            }
+            "MelvorBase:CharacterUsingStance" => {
+                let target = data.get("Stance").and_then(serde_json::Value::as_str);
+                let active = if comp_name == Some("Enemy") {
+                    ctx.enemy_stance
+                } else {
+                    ctx.player_stance
+                };
+                Eval::Static(target.is_some_and(|s| s == active))
+            }
+            "MelvorBase:UsingSpell" => {
+                let target = data.get("Spell").and_then(serde_json::Value::as_str);
+                Eval::Static(target.is_some() && ctx.player_spell_id == target)
+            }
+            "MelvorBase:EquipmentSlotEquipped" => {
+                let Some(slot) = data.get("Slot").and_then(serde_json::Value::as_str) else {
+                    return Eval::Static(false);
+                };
+                Eval::Static(ctx.active_equip_slots.iter().any(|s| s == slot))
+            }
+            "MelvorBase:CharacterHasWard" => Eval::Dynamic(DynamicTriggerCond::CharacterHasWard {
+                is_player: comp_name == Some("Player"),
+                min_ward: data.get("MinWard").and_then(serde_json::Value::as_i64),
+                max_ward: data.get("MaxWard").and_then(serde_json::Value::as_i64),
+            }),
+            _ => Eval::Static(true),
+        }
+    };
+
+    let is_or_at = |idx: usize| -> bool {
+        arr[idx]
+            .get("Data")
+            .and_then(|d| d.get("IsOr"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let mut and_entries: Vec<&serde_json::Value> = Vec::new();
+    let mut or_groups: Vec<Vec<&serde_json::Value>> = Vec::new();
+    let mut current_or: Option<Vec<&serde_json::Value>> = None;
+    for (i, cond) in arr.iter().enumerate() {
+        if is_or_at(i)
+            && let Some(group) = current_or.as_mut()
+        {
+            group.push(cond);
+            continue;
+        }
+        if let Some(group) = current_or.take() {
+            or_groups.push(group);
+        }
+        if i + 1 < arr.len() && is_or_at(i + 1) {
+            current_or = Some(vec![cond]);
+        } else {
+            and_entries.push(cond);
+        }
+    }
+    if let Some(group) = current_or {
+        or_groups.push(group);
+    }
+
+    let mut dyn_groups: Vec<Vec<DynamicTriggerCond>> = Vec::new();
+    for cond in and_entries {
+        match eval_one(cond) {
+            Eval::Static(true) => {}
+            Eval::Static(false) => return None,
+            Eval::Dynamic(d) => dyn_groups.push(vec![d]),
+        }
+    }
+    for group in or_groups {
+        let mut kept = Vec::new();
+        let mut satisfied = false;
+        for cond in group {
+            match eval_one(cond) {
+                Eval::Static(true) => {
+                    satisfied = true;
+                    break;
+                }
+                Eval::Static(false) => {}
+                Eval::Dynamic(d) => kept.push(d),
+            }
+        }
+        if satisfied {
+            continue;
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        dyn_groups.push(kept);
+    }
+    if dyn_groups.is_empty() {
+        Some(CompiledTriggerConditions::AlwaysTrue)
+    } else {
+        Some(CompiledTriggerConditions::Dynamic(dyn_groups))
+    }
+}
+
+fn compile_consumable_triggers(
+    consumes_on: &[TypedData],
+    ctx: &TriggerCompileCtx<'_>,
+) -> Vec<CompiledConsumableTrigger> {
+    let mut out = Vec::with_capacity(consumes_on.len());
+    for co in consumes_on {
+        let Some(conditions) = compile_trigger_conditions(co.data.get("Conditions"), ctx) else {
+            continue;
+        };
+        let req_enemy = co
+            .data
+            .get("Enemy")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let xp_matches_combat = combat_trigger_component_matches_xp(&co.data);
+        let was_hit = co.data.get("WasHit").and_then(serde_json::Value::as_bool);
+        let total_attack_count = co
+            .data
+            .get("TotalAttackCount")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as u32);
+        let total_hit_count = co
+            .data
+            .get("TotalHitCount")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as u32);
+        let total_miss_count = co
+            .data
+            .get("TotalMissCount")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as u32);
+        let chance = co
+            .data
+            .get("Chance")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+        out.push(CompiledConsumableTrigger {
+            kind: co.kind.clone(),
+            chance,
+            req_enemy,
+            xp_matches_combat,
+            was_hit,
+            total_attack_count,
+            total_hit_count,
+            total_miss_count,
+            conditions,
+        });
+    }
+    out
 }
 
 /// Evaluates a Melvor Idle 2 `ConditionGroup` (`Conditions` array with `IsOr` semantics) attached
@@ -8302,87 +8728,80 @@ fn consume_triggers_for_event(
     sample: &mut EncounterSample,
     rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
+    if !snap.has_compiled_player_triggers && !snap.has_compiled_configured_triggers {
+        return false;
+    }
     let mut dirty = false;
     // Account for configured items already missing/depleted BEFORE this event whose deterministic
     // triggers match right now (e.g. a dual-trigger item depleted earlier on the same tick),
     // without touching RNG.
-    for item in &snap.configured_supplies.consumables {
-        let already_missing = session.mask.depleted_items.contains(&item.item_id)
-            || !snap
-                .player_consumable_triggers
-                .iter()
-                .any(|t| t.item_id == item.item_id);
-        if !already_missing {
-            continue;
-        }
-        for co in &item.consumes_on {
-            if co.kind != event_type {
+    if snap.has_compiled_configured_triggers {
+        for item in &snap.configured_supplies.consumables {
+            if item.compiled_triggers.is_empty() {
                 continue;
             }
-            if event_type == "MelvorBase:EnemyKilled"
-                && let Some(req_enemy) = co.data.get("Enemy").and_then(serde_json::Value::as_str)
-                && req_enemy != snap.enemy_id
-            {
+            let already_missing = session.mask.depleted_items.contains(&item.item_id)
+                || !snap
+                    .player_consumable_triggers
+                    .iter()
+                    .any(|t| t.item_id == item.item_id);
+            if !already_missing {
                 continue;
             }
-            if event_type == "MelvorBase:GainExperience"
-                && !combat_trigger_component_matches_xp(&co.data)
-            {
-                continue;
-            }
-            if !combat_trigger_conditions_met(
-                co.data.get("Conditions"),
-                snap,
-                player_base_max_ward,
-                enemy_base_max_ward,
-            ) {
-                continue;
-            }
-            let chance = co
-                .data
-                .get("Chance")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0);
-            if chance >= 1.0 {
-                sample.require_item(&item.item_id, 1);
+            for co in &item.compiled_triggers {
+                if co.kind != event_type {
+                    continue;
+                }
+                if event_type == "MelvorBase:EnemyKilled"
+                    && let Some(req_enemy) = co.req_enemy.as_deref()
+                    && req_enemy != snap.enemy_id
+                {
+                    continue;
+                }
+                if event_type == "MelvorBase:GainExperience" && !co.xp_matches_combat {
+                    continue;
+                }
+                if !co
+                    .conditions
+                    .matches(snap, player_base_max_ward, enemy_base_max_ward)
+                {
+                    continue;
+                }
+                if co.chance >= 1.0 {
+                    sample.require_item(&item.item_id, 1);
+                }
             }
         }
     }
-    for item in &snap.player_consumable_triggers {
-        if session.mask.depleted_items.contains(&item.item_id) {
-            continue;
-        }
-        for co in &item.consumes_on {
-            if co.kind != event_type {
-                continue;
-            }
-            if event_type == "MelvorBase:EnemyKilled"
-                && let Some(req_enemy) = co.data.get("Enemy").and_then(serde_json::Value::as_str)
-                && req_enemy != snap.enemy_id
+    if snap.has_compiled_player_triggers {
+        for item in &snap.player_consumable_triggers {
+            if item.compiled_triggers.is_empty()
+                || session.mask.depleted_items.contains(&item.item_id)
             {
                 continue;
             }
-            if event_type == "MelvorBase:GainExperience"
-                && !combat_trigger_component_matches_xp(&co.data)
-            {
-                continue;
-            }
-            if !combat_trigger_conditions_met(
-                co.data.get("Conditions"),
-                snap,
-                player_base_max_ward,
-                enemy_base_max_ward,
-            ) {
-                continue;
-            }
-            let chance = co
-                .data
-                .get("Chance")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0);
-            if !roll_chance(rng, chance) {
-                continue;
-            }
+            for co in &item.compiled_triggers {
+                if co.kind != event_type {
+                    continue;
+                }
+                if event_type == "MelvorBase:EnemyKilled"
+                    && let Some(req_enemy) = co.req_enemy.as_deref()
+                    && req_enemy != snap.enemy_id
+                {
+                    continue;
+                }
+                if event_type == "MelvorBase:GainExperience" && !co.xp_matches_combat {
+                    continue;
+                }
+                if !co
+                    .conditions
+                    .matches(snap, player_base_max_ward, enemy_base_max_ward)
+                {
+                    continue;
+                }
+                if !roll_chance(rng, co.chance) {
+                    continue;
+                }
             sample.require_item(&item.item_id, 1);
             if roll_chance(rng, item.toolbelt_preservation_chance) {
                 continue;
@@ -8422,6 +8841,7 @@ fn consume_triggers_for_event(
                 dirty = true;
             }
         }
+    }
     }
     dirty
 }
@@ -8442,119 +8862,95 @@ fn consume_triggers_for_event_attack(
     rng: &mut Xoshiro256PlusPlus,
 ) -> bool {
     let mut dirty = false;
-    for item in &snap.configured_supplies.consumables {
-        let already_missing = session.mask.depleted_items.contains(&item.item_id)
-            || !snap
-                .player_consumable_triggers
-                .iter()
-                .any(|t| t.item_id == item.item_id);
-        if !already_missing {
-            continue;
-        }
-        for co in &item.consumes_on {
-            if co.kind != event_type {
+    if snap.has_compiled_configured_triggers {
+        for item in &snap.configured_supplies.consumables {
+            if item.compiled_triggers.is_empty() {
                 continue;
             }
-            if let Some(req_hit) = co.data.get("WasHit").and_then(serde_json::Value::as_bool)
-                && req_hit != was_hit
-            {
+            let already_missing = session.mask.depleted_items.contains(&item.item_id)
+                || !snap
+                    .player_consumable_triggers
+                    .iter()
+                    .any(|t| t.item_id == item.item_id);
+            if !already_missing {
                 continue;
             }
-            if let Some(req_tac) = co
-                .data
-                .get("TotalAttackCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_tac as u32 != total_attack_count
-            {
-                continue;
-            }
-            if let Some(req_thc) = co
-                .data
-                .get("TotalHitCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_thc as u32 != total_hit_count
-            {
-                continue;
-            }
-            if let Some(req_tmc) = co
-                .data
-                .get("TotalMissCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_tmc as u32 != total_miss_count
-            {
-                continue;
-            }
-            if !combat_trigger_conditions_met(
-                co.data.get("Conditions"),
-                snap,
-                player_base_max_ward,
-                enemy_base_max_ward,
-            ) {
-                continue;
-            }
-            let chance = co
-                .data
-                .get("Chance")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0);
-            if chance >= 1.0 {
-                sample.require_item(&item.item_id, 1);
+            for co in &item.compiled_triggers {
+                if co.kind != event_type {
+                    continue;
+                }
+                if let Some(req_hit) = co.was_hit
+                    && req_hit != was_hit
+                {
+                    continue;
+                }
+                if let Some(req_tac) = co.total_attack_count
+                    && req_tac != total_attack_count
+                {
+                    continue;
+                }
+                if let Some(req_thc) = co.total_hit_count
+                    && req_thc != total_hit_count
+                {
+                    continue;
+                }
+                if let Some(req_tmc) = co.total_miss_count
+                    && req_tmc != total_miss_count
+                {
+                    continue;
+                }
+                if !co
+                    .conditions
+                    .matches(snap, player_base_max_ward, enemy_base_max_ward)
+                {
+                    continue;
+                }
+                if co.chance >= 1.0 {
+                    sample.require_item(&item.item_id, 1);
+                }
             }
         }
     }
-    for item in &snap.player_consumable_triggers {
-        if session.mask.depleted_items.contains(&item.item_id) {
-            continue;
-        }
-        for co in &item.consumes_on {
-            if co.kind != event_type {
-                continue;
-            }
-            if let Some(req_hit) = co.data.get("WasHit").and_then(serde_json::Value::as_bool)
-                && req_hit != was_hit
+    if snap.has_compiled_player_triggers {
+        for item in &snap.player_consumable_triggers {
+            if item.compiled_triggers.is_empty()
+                || session.mask.depleted_items.contains(&item.item_id)
             {
                 continue;
             }
-            if let Some(req_tac) = co
-                .data
-                .get("TotalAttackCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_tac as u32 != total_attack_count
-            {
-                continue;
-            }
-            if let Some(req_thc) = co
-                .data
-                .get("TotalHitCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_thc as u32 != total_hit_count
-            {
-                continue;
-            }
-            if let Some(req_tmc) = co
-                .data
-                .get("TotalMissCount")
-                .and_then(serde_json::Value::as_u64)
-                && req_tmc as u32 != total_miss_count
-            {
-                continue;
-            }
-            if !combat_trigger_conditions_met(
-                co.data.get("Conditions"),
-                snap,
-                player_base_max_ward,
-                enemy_base_max_ward,
-            ) {
-                continue;
-            }
-            let chance = co
-                .data
-                .get("Chance")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(1.0);
-            if !roll_chance(rng, chance) {
-                continue;
-            }
+            for co in &item.compiled_triggers {
+                if co.kind != event_type {
+                    continue;
+                }
+                if let Some(req_hit) = co.was_hit
+                    && req_hit != was_hit
+                {
+                    continue;
+                }
+                if let Some(req_tac) = co.total_attack_count
+                    && req_tac != total_attack_count
+                {
+                    continue;
+                }
+                if let Some(req_thc) = co.total_hit_count
+                    && req_thc != total_hit_count
+                {
+                    continue;
+                }
+                if let Some(req_tmc) = co.total_miss_count
+                    && req_tmc != total_miss_count
+                {
+                    continue;
+                }
+                if !co
+                    .conditions
+                    .matches(snap, player_base_max_ward, enemy_base_max_ward)
+                {
+                    continue;
+                }
+                if !roll_chance(rng, co.chance) {
+                    continue;
+                }
             sample.require_item(&item.item_id, 1);
             if roll_chance(rng, item.toolbelt_preservation_chance) {
                 continue;
@@ -8594,6 +8990,7 @@ fn consume_triggers_for_event_attack(
                 dirty = true;
             }
         }
+    }
     }
 
     // Drain active AstrologyBonusesEvent (`BlueMoon`, `BloodMoon`) on `CharacterAttacked`
@@ -8697,6 +9094,29 @@ pub(crate) fn merge_sample_into_outcome_with_budget(
     s: &EncounterSample,
     consumed_by_item: &mut BTreeMap<String, u64>,
 ) {
+    merge_sample_into_outcome_borrowed(
+        out,
+        s,
+        &s.items_looted,
+        &s.currency_looted,
+        s.food_required,
+        s.food_consumed,
+        None,
+        consumed_by_item,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_sample_into_outcome_borrowed(
+    out: &mut CombatTrialOutcome,
+    s: &EncounterSample,
+    items_looted: &BTreeMap<String, u64>,
+    currency_looted: &BTreeMap<String, u64>,
+    eff_food_required: u64,
+    eff_food_consumed: u64,
+    food_deduct: Option<(&str, u64, u64)>, // (food_id, avail_deduct, used_deduct)
+    consumed_by_item: &mut BTreeMap<String, u64>,
+) {
     out.elapsed_ticks += s.elapsed_ticks;
     out.lethal_oneshot_warning |= s.lethal_oneshot_warning;
     out.inherent_lethal_oneshot_warning |= s.inherent_lethal_oneshot_warning;
@@ -8721,35 +9141,77 @@ pub(crate) fn merge_sample_into_outcome_with_budget(
     out.food_eaten += s.food_eaten;
     out.food_required = out
         .food_required
-        .max(out.food_consumed.saturating_add(s.food_required));
-    out.food_consumed += s.food_consumed;
+        .max(out.food_consumed.saturating_add(eff_food_required));
+    out.food_consumed += eff_food_consumed;
     out.required_prayer_points = out
         .required_prayer_points
         .max(out.prayer_points_consumed.saturating_add(s.required_prayer_points));
     out.prayer_points_consumed += s.prayer_points_consumed;
     for (k, &peak) in &s.required_items {
+        let peak_eff = match food_deduct {
+            Some((fid, avail, _)) if k == fid => peak.saturating_sub(avail),
+            _ => peak,
+        };
+        if peak_eff == 0 && matches!(food_deduct, Some((fid, _, _)) if k == fid) {
+            continue;
+        }
         let prior = consumed_by_item.get(k).copied().unwrap_or(0);
-        let entry = out.required_items.entry(k.clone()).or_default();
-        *entry = (*entry).max(prior.saturating_add(peak));
+        if let Some(entry) = out.required_items.get_mut(k.as_str()) {
+            *entry = (*entry).max(prior.saturating_add(peak_eff));
+        } else {
+            out.required_items
+                .insert(k.clone(), prior.saturating_add(peak_eff));
+        }
     }
     for (k, &qty) in &s.items_consumed {
-        *consumed_by_item.entry(k.clone()).or_insert(0) += qty;
+        let qty_eff = match food_deduct {
+            Some((fid, _, used)) if k == fid => qty.saturating_sub(used),
+            _ => qty,
+        };
+        if qty_eff == 0 {
+            continue;
+        }
+        if let Some(entry) = consumed_by_item.get_mut(k.as_str()) {
+            *entry += qty_eff;
+        } else {
+            consumed_by_item.insert(k.clone(), qty_eff);
+        }
     }
     for (k, &v) in &s.runes_consumed {
-        *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
+        if let Some(entry) = out.runes_consumed.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.runes_consumed.insert(k.clone(), v);
+        }
     }
     out.ammo_consumed += s.ammo_consumed;
     for (k, &v) in &s.consumables_consumed {
-        *out.consumables_consumed.entry(k.clone()).or_insert(0) += v;
+        if let Some(entry) = out.consumables_consumed.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.consumables_consumed.insert(k.clone(), v);
+        }
     }
-    for (k, &v) in &s.items_looted {
-        *out.items_looted.entry(k.clone()).or_insert(0) += v;
+    for (k, &v) in items_looted {
+        if let Some(entry) = out.items_looted.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.items_looted.insert(k.clone(), v);
+        }
     }
-    for (k, &v) in &s.currency_looted {
-        *out.currency_looted.entry(k.clone()).or_insert(0) += v;
+    for (k, &v) in currency_looted {
+        if let Some(entry) = out.currency_looted.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.currency_looted.insert(k.clone(), v);
+        }
     }
     for (k, &v) in &s.xp_gained {
-        *out.xp_gained.entry(k.clone()).or_insert(0.0) += v;
+        if let Some(entry) = out.xp_gained.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.xp_gained.insert(k.clone(), v);
+        }
     }
     out.player_attacks_performed += s.player_attacks_performed;
     out.player_hits_landed += s.player_hits_landed;
@@ -8762,7 +9224,11 @@ pub(crate) fn merge_sample_into_outcome_with_budget(
     out.total_effect_healing += s.total_effect_healing;
     out.total_reflect_damage += s.total_reflect_damage;
     for (k, &v) in &s.effects_applied {
-        *out.effects_applied.entry(k.clone()).or_insert(0) += v;
+        if let Some(entry) = out.effects_applied.get_mut(k.as_str()) {
+            *entry += v;
+        } else {
+            out.effects_applied.insert(k.clone(), v);
+        }
     }
 }
 

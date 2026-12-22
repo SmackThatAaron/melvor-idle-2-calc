@@ -739,16 +739,22 @@ impl Search {
             choices.push((Some(s.source_id), s.label));
         }
         let limit = if ctx.req.deep { 16 } else { 3 };
-        for (source, label) in choices.into_iter().take(limit) {
-            ctx.check()?;
-            let op = Op::Chain {
-                label: format!("{label} ×{count}"),
-                target: target.clone(),
-                mode: CalcMode::TargetQuantity(count),
-                source,
-                loadout: None,
-            };
-            if let Some(p) = self.take(run_ops(ctx, prefix, &[op], SEED))? {
+        let choices: Vec<_> = choices.into_iter().take(limit).collect();
+        let choice_results: Vec<_> = choices
+            .into_par_iter()
+            .map(|(source, label)| {
+                let op = Op::Chain {
+                    label: format!("{label} ×{count}"),
+                    target: target.clone(),
+                    mode: CalcMode::TargetQuantity(count),
+                    source,
+                    loadout: None,
+                };
+                run_ops(ctx, prefix, &[op], SEED)
+            })
+            .collect();
+        for res in choice_results {
+            if let Some(p) = self.take(res)? {
                 if final_bank && p.ledger.profile.owned_pool.bank_quantity(id) < n {
                     self.reject("Crafting spent some of the final stock");
                     continue;
@@ -1583,15 +1589,17 @@ fn upgrades_for(ctx: &Context<'_>, p: &Path, targets: &[ChainTarget]) -> Vec<Upg
     use upgrades::{UpgradeSetup, UpgradeSlot};
     let mut by_kind: BTreeMap<u8, Vec<UpgradeCandidate>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut memo = upgrades::UpgradeMemo::default();
     for target in targets.iter().take(4) {
         if ctx.token.is_cancelled() {
             break;
         }
-        for c in upgrades::discover_upgrades(
+        for c in upgrades::discover_upgrades_memo(
             ctx.catalog(),
             &p.ledger.profile,
             target,
             &ctx.req.excluded_skills,
+            &mut memo,
         ) {
             if !seen.insert(c.id.clone())
                 || p.ops
@@ -1789,10 +1797,20 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
             } else {
                 3
             };
-            for c in candidates.into_iter().take(budget.min(remaining)) {
-                remaining -= 1;
-                let op = Op::Equip(Box::new(c.clone()));
-                let Some(p) = s.take(run_ops(ctx, path, &[op], SEED))? else {
+            let candidates: Vec<_> = candidates
+                .into_iter()
+                .take(budget.min(remaining))
+                .collect();
+            remaining -= candidates.len();
+            let cand_trials: Vec<_> = candidates
+                .par_iter()
+                .map(|c| {
+                    let op = Op::Equip(Box::new(c.clone()));
+                    run_ops(ctx, path, &[op], SEED)
+                })
+                .collect();
+            for (c, trial) in candidates.into_iter().zip(cand_trials) {
+                let Some(p) = s.take(trial)? else {
                     continue;
                 };
                 let old_len = s.candidates.len();
@@ -2418,20 +2436,31 @@ pub(super) fn search(ctx: &Context<'_>) -> Result<PlannerReport> {
         };
         let before = routes.len();
         let bulk = bulk_variant(ctx, &calibrated);
-        if let Ok(Some(batch)) = bulk {
-            total += 1;
-            s.evaluated += 1;
-            match validate(ctx, &batch) {
-                Ok(r) => routes.push(r),
-                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                Err(e) => s.reject(format!("Bulk preparation · {}", message(e))),
+        let (bulk_validation, cal_validation) = match bulk {
+            Ok(Some(batch)) => {
+                total += 2;
+                s.evaluated += 1;
+                let (b, c) = rayon::join(|| validate(ctx, &batch), || validate(ctx, &calibrated));
+                (Some(Ok(b)), c)
             }
-        } else if let Err(err) = bulk {
-            ctx.check()?;
-            s.reject(format!("Staged preparation needed · {}", message(err)));
+            Ok(None) => {
+                total += 1;
+                (None, validate(ctx, &calibrated))
+            }
+            Err(err) => {
+                ctx.check()?;
+                total += 1;
+                (Some(Err(err)), validate(ctx, &calibrated))
+            }
+        };
+        match bulk_validation {
+            Some(Ok(Ok(r))) => routes.push(r),
+            Some(Ok(Err(SimError::Cancelled))) => return Err(SimError::Cancelled),
+            Some(Ok(Err(e))) => s.reject(format!("Bulk preparation · {}", message(e))),
+            Some(Err(err)) => s.reject(format!("Staged preparation needed · {}", message(err))),
+            None => {}
         }
-        total += 1;
-        match validate(ctx, &calibrated) {
+        match cal_validation {
             Ok(route) => routes.push(route),
             Err(SimError::Cancelled) => return Err(SimError::Cancelled),
             Err(e) => {

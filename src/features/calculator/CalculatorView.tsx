@@ -584,6 +584,9 @@ export function CalculatorView({
         target_skill_id: rankingSelection.skillId,
         steady_state_hours: rankingSelection.settings.steady_state_hours,
         use_bank_for_submaterials: rankingSelection.bankFirst && !selfSupply && mode !== "MaxFromStock",
+        ...(rankingSelection.settings.no_bank_consumables && mode !== "MaxFromStock" && {
+          no_bank_consumables: true,
+        }),
       }),
       fund_gp: settings && mode === settings.mode
         ? settings.fund_gp
@@ -1988,7 +1991,7 @@ export function CalculatorView({
               {selfSupply ? " · Self-supply" : " · Bank first, gather missing inputs"}
               {" · "}<button className="underline" onClick={() => handleChangeMode("MaxFromStock")}>Use full stock only</button>
             </> : mode === "SteadyState" && <>
-              {" · "}{settings?.steady_state_hours}h rate setting{chainRequest?.use_bank_for_submaterials && " · Bank first"}
+              {" · "}{settings?.steady_state_hours}h rate setting{chainRequest?.use_bank_for_submaterials && " · Bank first"}{chainRequest?.no_bank_consumables && " · No bank"}
               {rankingSelection.legacy && " · Estimated settings"}
             </>}
           {rankingSelection.stockWarning && matchesQuote && (

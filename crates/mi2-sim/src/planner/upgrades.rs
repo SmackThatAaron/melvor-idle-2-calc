@@ -635,6 +635,14 @@ fn allowed_item_sources(
     sources
 }
 
+#[derive(Default)]
+pub(super) struct UpgradeMemo {
+    training: BTreeMap<String, Vec<CombatTrainingOption>>,
+    combat_stance: Option<Vec<UpgradeCandidate>>,
+    astrology: rustc_hash::FxHashMap<BTreeSet<String>, Vec<UpgradeCandidate>>,
+    gear: rustc_hash::FxHashMap<String, Vec<UpgradeCandidate>>,
+}
+
 /// Deterministic and bounded. Call with a newly replayed profile to discover newly available setups.
 pub fn discover_upgrades(
     catalog: &GameCatalog,
@@ -642,9 +650,19 @@ pub fn discover_upgrades(
     goal: &ChainTarget,
     excluded_skills: &BTreeSet<String>,
 ) -> Vec<UpgradeCandidate> {
+    let mut memo = UpgradeMemo::default();
+    discover_upgrades_memo(catalog, profile, goal, excluded_skills, &mut memo)
+}
+
+pub(super) fn discover_upgrades_memo(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    goal: &ChainTarget,
+    excluded_skills: &BTreeSet<String>,
+    memo: &mut UpgradeMemo,
+) -> Vec<UpgradeCandidate> {
     let scope = goal_scope(catalog, profile, goal);
     let mut candidates = Vec::new();
-    let mut training = BTreeMap::new();
     for animal_id in scope.hunting_animals.iter().take(MAX_HUNTING_TARGETS) {
         if let Some(animal) = catalog.hunting_animals.get(animal_id) {
             candidates.extend(hunting_setups(
@@ -652,33 +670,46 @@ pub fn discover_upgrades(
                 profile,
                 animal,
                 excluded_skills,
-                &mut training,
+                &mut memo.training,
             ));
         }
     }
     if scope.skills.contains(COMBAT) {
-        let loadout = profile.loadout_for_skill(COMBAT);
-        for stance_id in weapon_stances(catalog, &loadout) {
-            if loadout.attack_stance.as_ref() != Some(stance_id)
-                && let Some(stance) = catalog.attack_stances.get(stance_id)
-            {
-                candidates.push(UpgradeCandidate {
-                    id: format!("stance:{stance_id}"),
-                    label: format!("Use {} stance", stance.display_name),
-                    prep: vec![],
-                    setup: UpgradeSetup::CombatStance {
-                        stance_id: stance_id.clone(),
-                    },
-                    target_skill_ids: BTreeSet::from([COMBAT.into()]),
-                });
+        let stances = memo.combat_stance.get_or_insert_with(|| {
+            let mut out = Vec::new();
+            let loadout = profile.loadout_for_skill(COMBAT);
+            for stance_id in weapon_stances(catalog, &loadout) {
+                if loadout.attack_stance.as_ref() != Some(stance_id)
+                    && let Some(stance) = catalog.attack_stances.get(stance_id)
+                {
+                    out.push(UpgradeCandidate {
+                        id: format!("stance:{stance_id}"),
+                        label: format!("Use {} stance", stance.display_name),
+                        prep: vec![],
+                        setup: UpgradeSetup::CombatStance {
+                            stance_id: stance_id.clone(),
+                        },
+                        target_skill_ids: BTreeSet::from([COMBAT.into()]),
+                    });
+                }
             }
-        }
+            out
+        });
+        candidates.extend(stances.iter().cloned());
     }
     if !skill_excluded(excluded_skills, ASTROLOGY) {
-        candidates.extend(astrology_setups(catalog, profile, &scope.skills));
+        let astro = memo
+            .astrology
+            .entry(scope.skills.clone())
+            .or_insert_with(|| astrology_setups(catalog, profile, &scope.skills));
+        candidates.extend(astro.iter().cloned());
     }
     for skill_id in scope.skills.iter().take(MAX_SKILL_CONTEXTS) {
-        candidates.extend(gear_setups(catalog, profile, skill_id, excluded_skills));
+        let gear = memo
+            .gear
+            .entry(skill_id.clone())
+            .or_insert_with(|| gear_setups(catalog, profile, skill_id, excluded_skills));
+        candidates.extend(gear.iter().cloned());
     }
     candidates
 }
@@ -1215,15 +1246,24 @@ pub fn combat_training_options(
             .take(2)
             .map(|(_, index)| index),
     );
-    let mut rated = Vec::new();
     let config = CombatSimConfig {
         progression_mode: ProgressionMode::FrozenSnapshot,
         populate_bracket_cache: false,
         ..CombatSimConfig::default()
     };
-    for loadout in loadouts {
-        for &index in enemy_indices.iter().take(MAX_TRAINING_ENEMIES) {
-            let (area, enemy) = enemies[index];
+    let selected_enemies: Vec<_> = enemy_indices
+        .into_iter()
+        .take(MAX_TRAINING_ENEMIES)
+        .map(|index| enemies[index])
+        .collect();
+    let pairs: Vec<_> = loadouts
+        .iter()
+        .flat_map(|loadout| selected_enemies.iter().map(move |&e| (loadout, e)))
+        .collect();
+    use rayon::prelude::*;
+    let mut rated: Vec<_> = pairs
+        .into_par_iter()
+        .filter_map(|(loadout, (area, enemy))| {
             let target = CombatTarget::EnemyInArea {
                 enemy_id: enemy.id.clone(),
                 area_id: area.id.clone(),
@@ -1232,7 +1272,7 @@ pub fn combat_training_options(
             let trial = simulate_combat_trial_with_config(
                 catalog,
                 profile,
-                &loadout,
+                loadout,
                 &target,
                 CombatStopCondition::DurationHours(0.04),
                 None,
@@ -1246,7 +1286,7 @@ pub fn combat_training_options(
                 || !gain.is_finite()
                 || gain <= 0.0
             {
-                continue;
+                return None;
             }
             let stance = loadout.attack_stance.as_deref().unwrap_or_default();
             let stance_name = catalog
@@ -1263,7 +1303,7 @@ pub fn combat_training_options(
             } else {
                 0.0
             };
-            rated.push((
+            Some((
                 gain,
                 trial.starting_food_spent(),
                 CombatTrainingOption {
@@ -1273,9 +1313,9 @@ pub fn combat_training_options(
                     xp_per_hr,
                     key,
                 },
-            ));
-        }
-    }
+            ))
+        })
+        .collect();
     rated.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))

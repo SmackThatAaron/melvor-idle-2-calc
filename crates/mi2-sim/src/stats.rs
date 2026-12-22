@@ -636,6 +636,21 @@ impl AggregatedStats {
 
     /// Convenience accessor returning the final numeric value for a Component stat.
     pub fn component_value(&self, stats_type: &str, name: &str) -> f64 {
+        let len = stats_type.len() + 2 + name.len();
+        if len <= 160 {
+            let mut buf = [0u8; 160];
+            let a = stats_type.len();
+            buf[..a].copy_from_slice(stats_type.as_bytes());
+            buf[a] = b':';
+            buf[a + 1] = b':';
+            buf[a + 2..len].copy_from_slice(name.as_bytes());
+            // Both inputs are valid UTF-8 and "::" is ASCII.
+            let key = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+            return self
+                .component_stats
+                .get(key)
+                .map_or(0.0, |stat| stat.final_value);
+        }
         self.component_stats
             .get(&component_stat_key(stats_type, name))
             .map_or(0.0, |stat| stat.final_value)
@@ -844,8 +859,8 @@ struct ResolvedContext<'a> {
     active_prayers: BTreeSet<String>,
 
     time_weather: TimeWeatherConfig,
-    day_segment_weights: BTreeMap<String, f64>,
-    weather_weights: BTreeMap<String, f64>,
+    day_segment_weights: std::sync::Arc<BTreeMap<String, f64>>,
+    weather_weights: std::sync::Arc<BTreeMap<String, f64>>,
 }
 
 #[derive(Default)]
@@ -869,6 +884,29 @@ pub(crate) fn is_combat_skill(skill_id: &str) -> bool {
             | "MelvorBase:Prayer"
             | "MelvorBase:Slayer"
     )
+}
+
+type WeightMapArc = std::sync::Arc<BTreeMap<String, f64>>;
+
+fn cached_time_weather_weights(catalog: &GameCatalog) -> (WeightMapArc, WeightMapArc) {
+    type WeightCache = (
+        std::sync::Weak<()>,
+        std::sync::Arc<BTreeMap<String, f64>>,
+        std::sync::Arc<BTreeMap<String, f64>>,
+    );
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<WeightCache>>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    let id = catalog.identity.downgrade();
+    if let Some((w, ds, wt)) = lock.read().unwrap().as_ref()
+        && w.ptr_eq(&id)
+    {
+        return (std::sync::Arc::clone(ds), std::sync::Arc::clone(wt));
+    }
+    let ds = std::sync::Arc::new(compute_day_segment_weights(catalog));
+    let wt = std::sync::Arc::new(compute_weather_weights(catalog));
+    *lock.write().unwrap() = Some((id, std::sync::Arc::clone(&ds), std::sync::Arc::clone(&wt)));
+    (ds, wt)
 }
 
 fn compute_day_segment_weights(catalog: &GameCatalog) -> BTreeMap<String, f64> {
@@ -1301,6 +1339,7 @@ fn build_resolved_context<'a>(
         .clone()
         .unwrap_or_else(|| profile.time_weather.clone());
 
+    let (day_segment_weights, weather_weights) = cached_time_weather_weights(catalog);
     ResolvedContext {
         raw: ctx,
         active_components,
@@ -1355,8 +1394,8 @@ fn build_resolved_context<'a>(
         occupied_only_equipment_slots,
         active_prayers,
         time_weather,
-        day_segment_weights: compute_day_segment_weights(catalog),
-        weather_weights: compute_weather_weights(catalog),
+        day_segment_weights,
+        weather_weights,
     }
 }
 
@@ -2151,13 +2190,26 @@ impl StatSelection<'_> {
     }
 }
 
+#[inline]
+fn matches_stat_key(key: &str, stats_type: &str, name: &str) -> bool {
+    let a = stats_type.len();
+    key.len() == a + 2 + name.len()
+        && key.as_bytes()[a] == b':'
+        && key.as_bytes()[a + 1] == b':'
+        && &key[..a] == stats_type
+        && &key[a + 2..] == name
+}
+
 struct Collector<'a, 'query> {
     selectors: Option<&'query mut CombatSelectors>,
     selection: Option<StatSelection<'a>>,
+    numeric_only: bool,
     profile: &'a PlayerProfile,
     resolved: &'a ResolvedContext<'a>,
     global_contribs: BTreeMap<String, Vec<ModifierContribution>>,
     component_contribs: BTreeMap<String, Vec<ModifierContribution>>,
+    global_nums: Vec<(&'static str, Vec<f64>)>,
+    component_nums: Vec<(String, Vec<f64>)>,
     unmodeled: Vec<SchemaWarning>,
 }
 
@@ -2169,27 +2221,35 @@ impl<'a, 'query> Collector<'a, 'query> {
         selection: Option<StatSelection<'a>>,
         selectors: Option<&'query mut CombatSelectors>,
     ) -> Self {
-        let unmodeled: Vec<SchemaWarning> = catalog
-            .unmodeled_schema_warnings
-            .iter()
-            .filter(|w| {
-                matches!(
-                    w.kind,
-                    SchemaWarningKind::UnknownModifier
-                        | SchemaWarningKind::UnknownCondition
-                        | SchemaWarningKind::UnknownScaling
-                )
-            })
-            .cloned()
-            .collect();
+        let numeric_only = selection.is_some();
+        let unmodeled: Vec<SchemaWarning> = if numeric_only {
+            Vec::new()
+        } else {
+            catalog
+                .unmodeled_schema_warnings
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        w.kind,
+                        SchemaWarningKind::UnknownModifier
+                            | SchemaWarningKind::UnknownCondition
+                            | SchemaWarningKind::UnknownScaling
+                    )
+                })
+                .cloned()
+                .collect()
+        };
 
         Self {
             selection,
             selectors,
+            numeric_only,
             profile,
             resolved,
             global_contribs: BTreeMap::new(),
             component_contribs: BTreeMap::new(),
+            global_nums: Vec::new(),
+            component_nums: Vec::new(),
             unmodeled,
         }
     }
@@ -2253,15 +2313,21 @@ impl<'a, 'query> Collector<'a, 'query> {
         modifier: &GlobalModifier,
         source_multiplier: f64,
     ) {
-        if let Some(selection) = self.selection
-            && !GLOBAL_STAT_GROUP_ATTACHMENTS.iter().any(|(group, targets)| {
-                *group == modifier.stat_group
-                    && targets.iter().any(|(ty, name)| selection.contains(ty, name))
-            })
-        {
+        let matched_group: Option<&'static str> = if let Some(selection) = self.selection {
+            GLOBAL_STAT_GROUP_ATTACHMENTS
+                .iter()
+                .find(|(group, targets)| {
+                    *group == modifier.stat_group
+                        && targets.iter().any(|(ty, name)| selection.contains(ty, name))
+                })
+                .map(|(group, _)| *group)
+        } else {
+            None
+        };
+        if self.selection.is_some() && matched_group.is_none() {
             return;
         }
-        if !is_known_global_stat_group(&modifier.stat_group) {
+        if !self.numeric_only && !is_known_global_stat_group(&modifier.stat_group) {
             self.unmodeled.push(SchemaWarning {
                 kind: SchemaWarningKind::UnknownModifier,
                 path: format!("{source_kind:?}:{source_id}"),
@@ -2285,6 +2351,19 @@ impl<'a, 'query> Collector<'a, 'query> {
         );
         let effective = modifier.value * source_multiplier * scaling * cond_weight;
         if effective == 0.0 {
+            return;
+        }
+        if self.numeric_only {
+            let group_static = matched_group.expect("matched_group is Some when selection is Some");
+            if let Some((_, vals)) = self
+                .global_nums
+                .iter_mut()
+                .find(|(g, _)| *g == group_static)
+            {
+                vals.push(effective);
+            } else {
+                self.global_nums.push((group_static, vec![effective]));
+            }
             return;
         }
         self.global_contribs
@@ -2317,7 +2396,9 @@ impl<'a, 'query> Collector<'a, 'query> {
         {
             return;
         }
-        if !is_known_component_stat(&modifier.stat.stats_type, &modifier.stat.name) {
+        if !self.numeric_only
+            && !is_known_component_stat(&modifier.stat.stats_type, &modifier.stat.name)
+        {
             let full = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
             self.unmodeled.push(SchemaWarning {
                 kind: SchemaWarningKind::UnknownModifier,
@@ -2350,6 +2431,19 @@ impl<'a, 'query> Collector<'a, 'query> {
         if effective == 0.0 {
             return;
         }
+        if self.numeric_only {
+            if let Some((_, vals)) = self
+                .component_nums
+                .iter_mut()
+                .find(|(k, _)| matches_stat_key(k, &modifier.stat.stats_type, &modifier.stat.name))
+            {
+                vals.push(effective);
+            } else {
+                let key = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
+                self.component_nums.push((key, vec![effective]));
+            }
+            return;
+        }
         let key = component_stat_key(&modifier.stat.stats_type, &modifier.stat.name);
         self.component_contribs
             .entry(key)
@@ -2368,6 +2462,13 @@ impl<'a, 'query> Collector<'a, 'query> {
     }
 
     fn current_component_sum(&self, stats_type: &str, name: &str) -> f64 {
+        if self.numeric_only {
+            return self
+                .component_nums
+                .iter()
+                .find(|(k, _)| matches_stat_key(k, stats_type, name))
+                .map_or(0.0, |(_, v)| v.iter().copied().sum());
+        }
         let key = component_stat_key(stats_type, name);
         self.component_contribs
             .get(&key)
@@ -3545,6 +3646,22 @@ fn aggregate_selected(
             let Some(bonuses) = &recipe.bonuses_when_grown else {
                 continue;
             };
+            // Pre-filter before spawning a nested `PercentBonusesWhileGrowing` query.
+            if let Some(sel) = selection {
+                let relevant = bonuses
+                    .component
+                    .iter()
+                    .any(|c| sel.needs(&c.stat.stats_type, &c.stat.name))
+                    || bonuses.global.iter().any(|g| {
+                        GLOBAL_STAT_GROUP_ATTACHMENTS.iter().any(|(group, targets)| {
+                            *group == g.stat_group
+                                && targets.iter().any(|(ty, nm)| sel.contains(ty, nm))
+                        })
+                    });
+                if !relevant {
+                    continue;
+                }
+            }
             let mult = if assignment.providing_bonuses {
                 1.0
             } else if assignment.is_growing == Some(false) {
@@ -3676,6 +3793,53 @@ fn aggregate_selected(
     // never queried or applied here.
 
     // ==================== Finalize Global & Attached Component StatBreakdowns ====================
+    if collector.numeric_only {
+        let mut merged_nums = collector.component_nums;
+        for &(group_name, targets) in GLOBAL_STAT_GROUP_ATTACHMENTS {
+            if let Some((_, g_vals)) = collector.global_nums.iter().find(|(g, _)| *g == group_name)
+            {
+                for &(stats_type, stat_name) in targets {
+                    if let Some((_, dst)) = merged_nums
+                        .iter_mut()
+                        .find(|(k, _)| matches_stat_key(k, stats_type, stat_name))
+                    {
+                        dst.extend_from_slice(g_vals);
+                    } else {
+                        merged_nums
+                            .push((component_stat_key(stats_type, stat_name), g_vals.clone()));
+                    }
+                }
+            }
+        }
+        let mut component_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
+        for (key, vals) in merged_nums {
+            let raw: f64 = vals.into_iter().sum();
+            let (min, max) = match key.split_once("::") {
+                Some((st, nm)) if is_standalone_probability_stat(st, nm) => (Some(0.0), Some(1.0)),
+                _ => (None, None),
+            };
+            let (final_value, clamped_from) = StatBreakdown::apply_clamp(raw, min, max);
+            component_stats.insert(
+                key.clone(),
+                StatBreakdown {
+                    stat_key: key,
+                    final_value,
+                    clamped_from,
+                    contributions: Vec::new(),
+                },
+            );
+        }
+        return AggregatedStats {
+            global_stats: BTreeMap::new(),
+            component_stats,
+            auto_eat_threshold: StatBreakdown::empty("MelvorBase:CombatFood::AutoEatThreshold"),
+            auto_eat_limit: StatBreakdown::empty("MelvorBase:CombatFood::AutoEatLimit"),
+            auto_eat_efficiency: StatBreakdown::empty("MelvorBase:CombatFood::AutoEatEfficiency"),
+            ranching_pack_satisfaction: None,
+            unmodeled_modifiers: Vec::new(),
+        };
+    }
+
     let mut global_stats: BTreeMap<String, StatBreakdown> = BTreeMap::new();
     for (group, contribs) in &collector.global_contribs {
         global_stats.insert(
@@ -4081,9 +4245,14 @@ pub fn compute_player_max_hp(
     loadout: &SkillLoadout,
     ctx: &ModifierContext,
 ) -> f64 {
-    let combat_stats = aggregate_stats(catalog, profile, loadout, ctx);
+    let [flat_hp, pct_hp] = component_values(
+        catalog,
+        profile,
+        loadout,
+        ctx,
+        "MelvorBase:Character",
+        ["FlatMaxHitpoints", "PercentMaxHitpoints"],
+    );
     let hp_level = profile.skill_level("MelvorBase:Hitpoints").max(1);
-    let flat_hp = combat_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints");
-    let pct_hp = combat_stats.component_value("MelvorBase:Character", "PercentMaxHitpoints");
     compute_max_hitpoints_from_values(hp_level, flat_hp, pct_hp) as f64
 }

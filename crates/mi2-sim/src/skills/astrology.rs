@@ -109,14 +109,10 @@ fn compute_bonuses_event_charges(
     let mut ctx = rt.base_modifier_context().with_recipe(&constellation.id);
     ctx.astrology_constellation_id = Some(constellation.id.clone());
     ctx.astrology_event_id = Some(ev.id.clone());
-    let stats = rt.aggregate(&ctx);
-    let pct_c = stats.component_value(
+    let [pct_c, flat_c] = rt.components(
+        &ctx,
         "MelvorBase:AstrologyBonusesEvent",
-        "PercentBonusesEventCharges",
-    );
-    let flat_c = stats.component_value(
-        "MelvorBase:AstrologyBonusesEvent",
-        "FlatBonusesEventCharges",
+        ["PercentBonusesEventCharges", "FlatBonusesEventCharges"],
     );
     (combine_group_b(ev.charges as f64, flat_c, pct_c).trunc() as i64).max(1)
 }
@@ -245,6 +241,7 @@ pub(crate) fn simulate_astrology(
     cfg: &SkillSimConfig,
     knowledge_target: Option<f64>,
     rng: &mut Xoshiro256PlusPlus,
+    shared: Option<&super::SharedInitialCache>,
 ) -> SkillTrialOutcome {
     let mut rt = SimRuntime::new(catalog, profile, loadout, target, cfg);
     let Some(constellation) = catalog.astrology_constellations.get(constellation_id) else {
@@ -255,19 +252,21 @@ pub(crate) fn simulate_astrology(
 
     // AstrologyActionComponent.AreConstellationRequirementsMet checks each
     // group independently, including the alternative secondary skill levels.
+    let req_groups = [
+        constellation.requirements.as_slice(),
+        constellation.secondary_requirements.as_slice(),
+        constellation.display_requirements.as_slice(),
+    ];
     if !cfg.ignore_unlock_requirements
-        && [
-            &constellation.requirements,
-            &constellation.secondary_requirements,
-            &constellation.display_requirements,
-        ]
-        .into_iter()
-        .any(|group| !evaluate_requirements(group, &rt.working_profile, catalog).is_unlocked())
+        && req_groups
+            .iter()
+            .any(|group| !rt.entry_unlocked_slice(group))
     {
         rt.stop_reason = Some(StopReason::InvalidTarget);
         let stats = rt.aggregate(&rt.base_modifier_context());
         return rt.finish(stats);
     }
+    let mut access = rt.track_required_access(&req_groups);
 
     let state_entry = match rt
         .working_profile
@@ -297,7 +296,10 @@ pub(crate) fn simulate_astrology(
         }
     }
 
-    let mut cache = build_astrology_cache(&rt, constellation, &all_event_ids);
+    let mut cache = match shared {
+        Some(s) => s.get_or_init(|| build_astrology_cache(&rt, constellation, &all_event_ids)),
+        None => std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids)),
+    };
     rt.clear_stats_dirty();
 
     loop {
@@ -309,7 +311,15 @@ pub(crate) fn simulate_astrology(
             break;
         }
         if rt.is_stats_dirty() {
-            cache = build_astrology_cache(&rt, constellation, &all_event_ids);
+            if !access.is_empty()
+                && req_groups
+                    .iter()
+                    .any(|group| !rt.entry_unlocked_slice(group))
+            {
+                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                break;
+            }
+            cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
             rt.clear_stats_dirty();
         }
 
@@ -394,6 +404,7 @@ pub(crate) fn simulate_astrology(
 
         // 4. Emit `AstrologyConstellationStudied` + `EventBus.ActionPerformed` (`IsSubAction: false`)
         //    (consumes Astrology potions and ONLY matching pre-activated bonus events such as `Aurora`).
+        access.snapshot_before(&rt);
         rt.emit_trigger(
             &TriggerEvent {
                 kind: "MelvorBase:AstrologyConstellationStudied",
@@ -403,10 +414,15 @@ pub(crate) fn simulate_astrology(
             },
             rng,
         );
+        access.record_after(&mut rt);
     }
 
     if rt.is_stats_dirty() {
-        cache = build_astrology_cache(&rt, constellation, &all_event_ids);
+        cache = std::sync::Arc::new(build_astrology_cache(&rt, constellation, &all_event_ids));
     }
-    rt.finish(cache.stats)
+    let final_stats = match std::sync::Arc::try_unwrap(cache) {
+        Ok(c) => c.stats,
+        Err(c) => c.stats.clone(),
+    };
+    rt.finish(final_stats)
 }

@@ -62,9 +62,11 @@ fn extract_thieving_mods(
     mods: &[ComponentModifier],
     recipe: &ThievingRecipe,
     allow_template_placeholder: bool,
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64, f64) {
     let mut flat_stealth = 0.0;
     let mut pct_stealth = 0.0;
+    let mut flat_perc = 0.0;
+    let mut pct_perc = 0.0;
     let mut dmg_avoid = 0.0;
     let mut stun_avoid = 0.0;
 
@@ -94,12 +96,14 @@ fn extract_thieving_mods(
         match m.stat.name.as_str() {
             "FlatStealth" => flat_stealth += m.value,
             "PercentStealth" => pct_stealth += m.value,
+            "FlatPerception" => flat_perc += m.value,
+            "PercentPerception" => pct_perc += m.value,
             "DamageAvoidanceChance" => dmg_avoid += m.value,
             "StunAvoidanceChance" => stun_avoid += m.value,
             _ => {}
         }
     }
-    (flat_stealth, pct_stealth, dmg_avoid, stun_avoid)
+    (flat_stealth, pct_stealth, flat_perc, pct_perc, dmg_avoid, stun_avoid)
 }
 
 fn compute_player_max_hp(
@@ -131,8 +135,12 @@ pub fn evaluate_thieving_advisory(
     ctx.recipe_type = recipe.recipe_type.clone();
     ctx.time_weather = Some(profile.time_weather.clone());
     ctx.require_consumable_stock = true;
+    crate::stats::populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Thieving"));
 
-    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+    let eff_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog, profile, loadout,
+    );
+    let stats = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
 
     let flat_int = stats.component_value("MelvorBase:ThievingAction", "FlatInterval");
     let pct_int = stats.component_value("MelvorBase:ThievingAction", "PercentInterval");
@@ -289,8 +297,8 @@ pub fn evaluate_thieving_advisory(
                 continue;
             }
             let owned_mods: Vec<ComponentModifier> = mods.into_iter().cloned().collect();
-            let (fs, ps, da, sa) = extract_thieving_mods(&owned_mods, recipe, false);
-            if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
+            let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&owned_mods, recipe, false);
+            if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
             let currently_equipped = equipped_ids.contains(item.id.as_str());
@@ -298,7 +306,17 @@ pub fn evaluate_thieving_advisory(
                 continue;
             }
 
-            let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
+            let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                .floor()
+                .max(0.0);
+            let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
+                .floor()
+                .max(0.0);
+            let net_gain = (new_stealth - stealth) + (perception - new_perc);
+            if net_gain <= 0.0 && da <= 0.0 && sa <= 0.0 {
+                continue;
+            }
+            let est_gain = net_gain.max(0.0);
             let bank_qty = profile.owned_pool.consumable_quantity(&item.id);
             let owned = profile.owned_pool.is_owned(&item.id) || bank_qty > 0;
 
@@ -370,11 +388,21 @@ pub fn evaluate_thieving_advisory(
                 if profile.thieving_distractions.contains(dist_id) || derived_ok {
                     continue;
                 }
-                let (fs, ps, da, sa) = extract_thieving_mods(&dist.bonuses, recipe, true);
-                if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
+                let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&dist.bonuses, recipe, true);
+                if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                     continue;
                 }
-                let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
+                let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                    .floor()
+                    .max(0.0);
+                let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
+                    .floor()
+                    .max(0.0);
+                let net_gain = (new_stealth - stealth) + (perception - new_perc);
+                if net_gain <= 0.0 && da <= 0.0 && sa <= 0.0 {
+                    continue;
+                }
+                let est_gain = net_gain.max(0.0);
                 suggestions.push(ThievingStealthSuggestion {
                     kind: "Distraction".to_string(),
                     id: dist.id.clone(),
@@ -401,11 +429,21 @@ pub fn evaluate_thieving_advisory(
             let Some(bonuses) = &sp.provides.bonuses else {
                 continue;
             };
-            let (fs, ps, da, sa) = extract_thieving_mods(&bonuses.component, recipe, false);
-            if fs <= 0.0 && ps <= 0.0 && da <= 0.0 && sa <= 0.0 {
+            let (fs, ps, fp, pp, da, sa) = extract_thieving_mods(&bonuses.component, recipe, false);
+            if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
-            let est_gain = fs * pct_mult + (f64::from(thieving_lvl) + flat_stealth) * ps;
+            let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                .floor()
+                .max(0.0);
+            let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
+                .floor()
+                .max(0.0);
+            let net_gain = (new_stealth - stealth) + (perception - new_perc);
+            if net_gain <= 0.0 && da <= 0.0 && sa <= 0.0 {
+                continue;
+            }
+            let est_gain = net_gain.max(0.0);
             let unlocked = evaluate_requirements(
                 &catalog.effective_shop_purchase_requirements(sp),
                 profile,
@@ -800,5 +838,122 @@ mod tests {
         profile.owned_pool.set_consumable_quantity("i:Food", 0);
         let adv_empty = evaluate_thieving_advisory(&catalog, &profile, &lo, &recipe, 1.0);
         assert!(adv_empty.lethal_oneshot_warning);
+    }
+
+    #[test]
+    fn archivist_stealth_deficit_and_perception_reduction_suggestions() {
+        let mut catalog = GameCatalog::default();
+        catalog.thieving_locations.insert(
+            "loc:Athenaeum".into(),
+            ThievingLocation {
+                id: "loc:Athenaeum".into(),
+                display_name: "Ivory Athenaeum".into(),
+                icon: String::new(),
+                available_distractions: vec!["dist:Noise".into()],
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        catalog.thieving_distractions.insert(
+            "dist:Noise".into(),
+            ThievingDistraction {
+                id: "dist:Noise".into(),
+                display_name: "Library Distraction".into(),
+                bonuses: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:ThievingAction".into(),
+                        name: "PercentPerception".into(),
+                    },
+                    value: -0.05,
+                    local_context: Some(serde_json::json!({ "Category": "Placeholder:Placeholder" })),
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                requirements: vec![],
+                linked_shop_purchase: None,
+            },
+        );
+        catalog.items.insert(
+            "i:Shoes".into(),
+            Item {
+                id: "i:Shoes".into(),
+                display_name: "Commoner Shoes".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GP".into(),
+                    quantity: 0,
+                },
+                capabilities: mi2_data::ItemCapabilities {
+                    toolbelt: Some(mi2_data::ToolbeltCapability {
+                        fits_in_slot: "MelvorBase:ThievingBoots".into(),
+                        requirements: vec![],
+                        bonuses: Some(ModifierBundle {
+                            component: vec![ComponentModifier {
+                                stat: StatKey {
+                                    stats_type: "MelvorBase:ThievingAction".into(),
+                                    name: "FlatPerception".into(),
+                                },
+                                value: -35.0,
+                                local_context: None,
+                                from_context: None,
+                                condition: None,
+                                scaling: None,
+                            }],
+                            ..Default::default()
+                        }),
+                        can_equip_quantity: false,
+                        consumes_on: vec![],
+                    }),
+                    ..Default::default()
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let archivist = ThievingRecipe {
+            id: "MelvorBase:Archivist".into(),
+            display_name: "Archivist".into(),
+            icon: String::new(),
+            category: "loc:Athenaeum".into(),
+            recipe_type: Some("MelvorBase:NPC".into()),
+            base_experience: 48.0,
+            base_interval: 3000.0,
+            stages: 1,
+            perception: 550.0,
+            damage: 140,
+            base_currency_loot_chance: 1.0,
+            currency_reward: None,
+            base_common_loot_chance: 0.7,
+            common_drop_table: vec![],
+            base_rare_loot_chance: 0.01,
+            rare_drop_table: vec![],
+            completion_drop_table: vec![],
+            heist_bonuses: vec![],
+            requirements: vec![],
+            access_requirements: vec![],
+            display_requirements: vec![],
+        };
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Thieving", 129);
+        profile.owned_pool.mark_owned("i:Shoes");
+        let adv = evaluate_thieving_advisory(
+            &catalog,
+            &profile,
+            &SkillLoadout::default(),
+            &archivist,
+            0.85,
+        );
+        assert_eq!(adv.stealth, 129.0);
+        assert_eq!(adv.perception, 550.0);
+        assert!((adv.success_chance - 229.0 / 650.0).abs() < 1e-9);
+        assert_eq!(adv.stealth_needed_for_threshold, 324);
+        assert_eq!(adv.stealth_needed_for_100, 421);
+        let shoes = adv.suggestions.iter().find(|s| s.id == "i:Shoes").expect("Commoner Shoes suggestion");
+        assert_eq!(shoes.estimated_stealth_gain, 35.0);
+        let dist = adv.suggestions.iter().find(|s| s.id == "dist:Noise").expect("Distraction suggestion");
+        assert!((dist.estimated_stealth_gain - 28.0).abs() < 1e-9, "floor(550*0.95)=522 -> gain 28, got {}", dist.estimated_stealth_gain);
     }
 }

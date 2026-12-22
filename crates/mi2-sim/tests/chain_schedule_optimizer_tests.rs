@@ -9752,13 +9752,13 @@ fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
         .find(|r| r.target_id == "MelvorBase:SmeltCopperBar")
         .expect("SmeltCopperBar present in no-bank rankings");
     assert!(
-        !smelt_nobank.uses_bank_stock && smelt_nobank.is_endless,
-        "SmeltCopperBar in No Bank mode should be self-sustaining endless, got {:?}",
+        !smelt_nobank.uses_bank_stock && !smelt_nobank.is_endless && smelt_nobank.blocked_reason.is_none(),
+        "SmeltCopperBar in No Bank mode requires CopperOre so it is not core-producer Endless, got {:?}",
         smelt_nobank
     );
     assert!(
         smelt_nobank.sustainable_hours.is_none(),
-        "Endless method should have sustainable_hours = None, got {:?}",
+        "Renewable input-requiring method should have sustainable_hours = None, got {:?}",
         smelt_nobank.sustainable_hours
     );
     assert!(

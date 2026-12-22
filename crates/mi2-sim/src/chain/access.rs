@@ -15,7 +15,7 @@ use mi2_data::requirements::{
 use super::{
     CalcMode, ChainNodeOverride, ChainRequest, effective_loadout_for_source, find_override,
     is_repeatable_source, probes, remaining_shop_purchases, reward_mode_recipe,
-    shop_purchase_yield, source_can_produce_item,
+    shop_purchase_yield, source_can_produce_item, source_kind_to_skill_target,
 };
 use crate::skills::SkillActionTarget;
 
@@ -502,17 +502,17 @@ pub(crate) fn promote_thieving_loadout_for_goal(
     promoted
 }
 
-/// Returns active `SelfSustain` required access consumables for a Thieving source node.
-pub(crate) fn thieving_self_sustain_access_consumables(
+/// Returns active `SelfSustain` required access consumables for any `SkillActionTarget`.
+pub(crate) fn skill_self_sustain_access_consumables(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
-    recipe_id: &str,
+    target: &SkillActionTarget,
 ) -> Vec<RequiredAccessConsumable> {
     if !loadout_has_self_sustain_slot(loadout) {
         return Vec::new();
     }
-    let required = thieving_required_access_consumables(catalog, profile, loadout, recipe_id, None);
+    let required = skill_required_access_consumables(catalog, profile, loadout, target, false);
     required
         .into_iter()
         .filter(|req| match &req.slot {
@@ -529,6 +529,110 @@ pub(crate) fn thieving_self_sustain_access_consumables(
         .collect()
 }
 
+/// Identifies required equipped `ToolbeltItemEquipped` access consumables for any
+/// `SourceKind` (active skills as well as combat enemies, areas, and dungeons).
+pub(crate) fn source_required_access_consumables(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    kind: &SourceKind,
+    ignore_quantity_override: bool,
+) -> Vec<RequiredAccessConsumable> {
+    if !loadout_has_consumable_slots(loadout) {
+        return Vec::new();
+    }
+    if let Some(st) = source_kind_to_skill_target(catalog, kind, None, None) {
+        return skill_required_access_consumables(
+            catalog,
+            profile,
+            loadout,
+            &st,
+            ignore_quantity_override,
+        );
+    }
+    let mut groups: Vec<&[Requirement]> = Vec::new();
+    match kind {
+        SourceKind::CombatDrop { enemy_id, area_ids } => {
+            if let Some(skill) = catalog.skills.get("MelvorBase:Combat")
+                && !skill.requirements.is_empty()
+            {
+                groups.push(skill.requirements.as_slice());
+            }
+            if let Some(enemy) = catalog.enemies.get(enemy_id) {
+                if !enemy.requirements.is_empty() {
+                    groups.push(enemy.requirements.as_slice());
+                }
+                if !enemy.display_requirements.is_empty() {
+                    groups.push(enemy.display_requirements.as_slice());
+                }
+            }
+            if !area_ids.is_empty() {
+                for aid in area_ids {
+                    if let Some(area) = catalog.combat_areas.get(aid) {
+                        if !area.unlock_requirements.is_empty() {
+                            groups.push(area.unlock_requirements.as_slice());
+                        }
+                        if !area.display_requirements.is_empty() {
+                            groups.push(area.display_requirements.as_slice());
+                        }
+                    }
+                }
+            } else if let Some(area) = catalog
+                .combat_areas
+                .values()
+                .find(|a| a.enemies.contains(enemy_id))
+            {
+                if !area.unlock_requirements.is_empty() {
+                    groups.push(area.unlock_requirements.as_slice());
+                }
+                if !area.display_requirements.is_empty() {
+                    groups.push(area.display_requirements.as_slice());
+                }
+            }
+        }
+        SourceKind::CombatAreaReward { area_id } => {
+            if let Some(skill) = catalog.skills.get("MelvorBase:Combat")
+                && !skill.requirements.is_empty()
+            {
+                groups.push(skill.requirements.as_slice());
+            }
+            if let Some(area) = catalog.combat_areas.get(area_id) {
+                if !area.unlock_requirements.is_empty() {
+                    groups.push(area.unlock_requirements.as_slice());
+                }
+                if !area.display_requirements.is_empty() {
+                    groups.push(area.display_requirements.as_slice());
+                }
+            }
+        }
+        SourceKind::DungeonReward { dungeon_id } => {
+            if let Some(skill) = catalog.skills.get("MelvorBase:Combat")
+                && !skill.requirements.is_empty()
+            {
+                groups.push(skill.requirements.as_slice());
+            }
+            if let Some(dungeon) = catalog.dungeons.get(dungeon_id) {
+                if !dungeon.unlock_requirements.is_empty() {
+                    groups.push(dungeon.unlock_requirements.as_slice());
+                }
+                if !dungeon.display_requirements.is_empty() {
+                    groups.push(dungeon.display_requirements.as_slice());
+                }
+            }
+        }
+        _ => return Vec::new(),
+    }
+    collect_required_access_consumables(
+        catalog,
+        profile,
+        loadout,
+        "MelvorBase:Combat",
+        groups,
+        None,
+        ignore_quantity_override,
+    )
+}
+
 /// Ensures `SelfSustain` / `Infinite` required access consumables satisfy `min_quantity > 1`
 /// even when current bank/ledger stock is zero.
 pub(crate) fn apply_self_sustain_min_qty(
@@ -538,17 +642,14 @@ pub(crate) fn apply_self_sustain_min_qty(
     loadout: &mut SkillLoadout,
     kind: &SourceKind,
 ) {
-    let SourceKind::Gathering {
-        skill_id,
-        recipe_id,
-    } = kind
-    else {
-        return;
-    };
-    if skill_id != THIEVING_SKILL_ID || !loadout_has_self_sustain_slot(configured) {
+    if !loadout_has_self_sustain_slot(configured) {
         return;
     }
-    let groups = thieving_requirement_groups(catalog, recipe_id);
+    let Some(target) = source_kind_to_skill_target(catalog, kind, None, None) else {
+        return;
+    };
+    let skill_id = target.skill_id();
+    let groups = skill_target_requirement_groups(catalog, &target);
     let has_multi_qty = groups.iter().any(|group| {
         group.iter().any(|req| {
             matches!(
@@ -557,7 +658,7 @@ pub(crate) fn apply_self_sustain_min_qty(
                     skill_id: s,
                     quantity,
                     ..
-                } if s == THIEVING_SKILL_ID && *quantity > 1
+                } if s == skill_id && *quantity > 1
             )
         })
     });
@@ -566,7 +667,7 @@ pub(crate) fn apply_self_sustain_min_qty(
     }
     // prepare_sim_loadout converts funded charges to Infinite. Resolve
     // which slots were funded from the original configuration.
-    for req in thieving_self_sustain_access_consumables(catalog, profile, configured, recipe_id) {
+    for req in skill_self_sustain_access_consumables(catalog, profile, configured, &target) {
         if req.min_quantity > 1 {
             set_slot_mode(
                 loadout,
@@ -744,6 +845,7 @@ fn thieving_status_rec(
         override_cfg,
         None,
         false,
+        req_opt.is_some_and(|r| r.no_bank_consumables),
     );
     let all_reqs = effective_thieving_requirements_with_skill(catalog, recipe_id);
     let lookup = catalog.acquisition_index.lookup();
@@ -834,6 +936,7 @@ pub(super) fn thieving_status_for_chain(
             override_cfg,
             None,
             false,
+            req.no_bank_consumables,
         );
         let eval_profile = profile_with_skill_loadout(&req.profile, THIEVING_SKILL_ID, &loadout);
         return evaluate_requirements_with_lookup(

@@ -18,6 +18,7 @@ set -euo pipefail
 # Options:
 #   --with-windows        Trigger & download Windows NSIS build via GitHub Actions (build-windows.yml)
 #   --windows-dir <dir>   Use pre-downloaded Windows *-setup.exe + .sig from <dir>
+#   --linux-dir <dir>     Use pre-downloaded Linux *.AppImage + .sig from <dir> (skips rebuild & local key)
 #   --skip-linux-build    Reuse existing target/release/bundle/appimage/*.AppImage (skip rebuild)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +30,7 @@ OTA_CONTAINER="${MI2_OTA_CONTAINER:-melvor-calc-updater}"
 
 WITH_WINDOWS=0
 WINDOWS_DIR=""
+LINUX_DIR=""
 SKIP_LINUX_BUILD=0
 POSITIONAL=()
 
@@ -40,6 +42,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --windows-dir)
       WINDOWS_DIR="$2"
+      shift 2
+      ;;
+    --linux-dir)
+      LINUX_DIR="$2"
+      SKIP_LINUX_BUILD=1
       shift 2
       ;;
     --skip-linux-build)
@@ -56,7 +63,7 @@ done
 NEW_VERSION="${POSITIONAL[0]:-}"
 RELEASE_NOTES="${POSITIONAL[1]:-}"
 
-if [[ ! -f "$KEY_PATH" ]]; then
+if [[ "$SKIP_LINUX_BUILD" -eq 0 && ! -f "$KEY_PATH" ]]; then
   echo "ERROR: Tauri signing private key not found at $KEY_PATH" >&2
   exit 1
 fi
@@ -116,8 +123,8 @@ if [[ "$SKIP_LINUX_BUILD" -eq 0 ]]; then
   npx tauri build --bundles appimage
 fi
 
-BUNDLE_DIR="$REPO_ROOT/target/release/bundle/appimage"
-APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 1 -type f -name "*_${VERSION}_amd64.AppImage" -print -quit)"
+BUNDLE_DIR="${LINUX_DIR:-$REPO_ROOT/target/release/bundle/appimage}"
+APPIMAGE_PATH="$(find "$BUNDLE_DIR" -maxdepth 2 -type f -name "*_${VERSION}_amd64.AppImage" -print -quit)"
 APPIMAGE_SIG_PATH="${APPIMAGE_PATH}.sig"
 if [[ -z "$APPIMAGE_PATH" || ! -f "$APPIMAGE_PATH" || ! -f "$APPIMAGE_SIG_PATH" ]]; then
   echo "ERROR: Signed Linux AppImage (.AppImage + .sig) not found in $BUNDLE_DIR" >&2

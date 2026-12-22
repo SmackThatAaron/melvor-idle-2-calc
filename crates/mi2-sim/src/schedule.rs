@@ -1875,6 +1875,14 @@ fn profile_step_fast(
             }
             let mut norm_lo = step.loadout.clone();
             normalize_self_sustain_to_deplete(&mut norm_lo);
+            let norm_enemy_kits: Vec<SkillLoadout> =
+                fight::enemy_kits(catalog, base_profile, &step.target, preview_locked)
+                    .map(|kit| {
+                        let mut kn = kit.clone();
+                        normalize_self_sustain_to_deplete(&mut kn);
+                        kn
+                    })
+                    .collect();
             let finite = |id: &str| {
                 is_step_deplete_item_with_unlocks(
                     catalog,
@@ -1882,19 +1890,15 @@ fn profile_step_fast(
                     &norm_lo,
                     id,
                     preview_locked,
-                ) || fight::enemy_kits(catalog, base_profile, &step.target, preview_locked).any(
-                    |kit| {
-                        let mut kn = kit.clone();
-                        normalize_self_sustain_to_deplete(&mut kn);
-                        is_step_deplete_item_with_unlocks(
-                            catalog,
-                            Some(base_profile),
-                            &kn,
-                            id,
-                            preview_locked,
-                        )
-                    },
-                )
+                ) || norm_enemy_kits.iter().any(|kn| {
+                    is_step_deplete_item_with_unlocks(
+                        catalog,
+                        Some(base_profile),
+                        kn,
+                        id,
+                        preview_locked,
+                    )
+                })
             };
             if res.prayer_points_consumed > 0 && finite(PRAYER_POINTS_CURRENCY) {
                 fp.prayer_points_consumed_per_hr += res.prayer_points_consumed as f64 / h;
@@ -2425,7 +2429,14 @@ pub(crate) fn optimize_afk_schedule_for_chain(
 
     let mut sched_req = req.clone();
     sched_req.afk_schedule = Some(schedule.clone());
-    let probes = crate::chain::probes::ProbeBook::for_job(token);
+    let sanitized: Option<PlayerProfile> = sched_req
+        .no_bank_consumables
+        .then(|| crate::chain::sanitize_profile_for_no_bank(runner.catalog(), &sched_req.profile));
+    let checkout_profile = sanitized.as_ref().unwrap_or(&sched_req.profile);
+    let probes = runner
+        .cache()
+        .prices
+        .checkout_ref(runner.catalog(), checkout_profile, token);
     let plan = resolve_dag_plan_with_probes(
         runner.catalog(),
         &sched_req,
@@ -2557,7 +2568,6 @@ pub(crate) fn optimize_afk_schedule_for_plan(
     let root_step_idx = explicit_root_idx.unwrap_or_else(|| candidates.len() - 1);
     let passive_root =
         source_kind_to_passive_target(&root.source_kind, Some(&root.item_id)).is_some();
-    let mut fast_profiles: Vec<FastStepProfile> = Vec::with_capacity(candidates.len());
     let probe = StepProbeOptions {
         preview_locked: req.preview_locked,
         measure_craft: schedule.is_continuous()
@@ -2566,21 +2576,24 @@ pub(crate) fn optimize_afk_schedule_for_plan(
             }),
         max_probe_hours: max_block.clamp(24.0, 48.0),
     };
-    for c in &candidates {
-        let mut profile = profile_step_fast(
-            catalog,
-            &plan.active_working_profile,
-            c,
-            &shop_items,
-            probe,
-            cache,
-            token,
-        )?;
-        if offers.supplies(&c.node_path_key) {
-            profile.upstream_rates = Some(offers.upstream_rates(&profile));
-        }
-        fast_profiles.push(profile);
-    }
+    let fast_profiles: Vec<FastStepProfile> = candidates
+        .par_iter()
+        .map(|c| {
+            let mut profile = profile_step_fast(
+                catalog,
+                &plan.active_working_profile,
+                c,
+                &shop_items,
+                probe,
+                cache,
+                token,
+            )?;
+            if offers.supplies(&c.node_path_key) {
+                profile.upstream_rates = Some(offers.upstream_rates(&profile));
+            }
+            Ok(profile)
+        })
+        .collect::<Result<Vec<_>, SimError>>()?;
 
     // For a single-window check-in (e.g., "once a day = 24h") on a multi-step supply chain where
     // the root target stalls without upstream replenishment, expand to a 2-window alternating
@@ -2978,7 +2991,20 @@ pub(crate) fn optimize_afk_schedule_for_plan(
         })
     };
 
-    let baseline_eval = eval_plan_with_shop(&blocks, &naive_indices, 0)?;
+    let mut initial_plans: Vec<(&[f64], &[usize])> = vec![(&blocks, &naive_indices)];
+    let has_best = best_blocks != blocks || best_indices != naive_indices;
+    if has_best {
+        initial_plans.push((&best_blocks, &best_indices));
+    }
+    if let Some((ref cont_blocks, ref cont_indices)) = continuous_split {
+        initial_plans.push((cont_blocks, cont_indices));
+    }
+    let initial_evals: Vec<AfkScheduleEvaluation> = initial_plans
+        .par_iter()
+        .map(|(eb, idx)| eval_plan_with_shop(eb, idx, 0))
+        .collect::<Result<Vec<_>, SimError>>()?;
+    let mut eval_iter = initial_evals.into_iter();
+    let baseline_eval = eval_iter.next().unwrap();
     let rank = |eval: &AfkScheduleEvaluation| {
         scoring::rank(
             eval, req, explicit_root_idx.map(|i| &candidates[i]),
@@ -2986,14 +3012,7 @@ pub(crate) fn optimize_afk_schedule_for_plan(
         )
     };
     let mut best_eval = baseline_eval.clone();
-    if best_blocks != blocks || best_indices != naive_indices {
-        let candidate = eval_plan_with_shop(&best_blocks, &best_indices, 0)?;
-        if rank(&candidate) > rank(&best_eval) {
-            best_eval = candidate;
-        }
-    }
-    if let Some((cont_blocks, cont_indices)) = continuous_split {
-        let candidate = eval_plan_with_shop(&cont_blocks, &cont_indices, 0)?;
+    for candidate in eval_iter {
         if rank(&candidate) > rank(&best_eval) {
             best_eval = candidate;
         }
@@ -3027,8 +3046,11 @@ pub(crate) fn optimize_afk_schedule_for_plan(
                 handoffs.push((blocks.clone(), indices));
             }
         }
-        for (hours, indices) in handoffs {
-            let candidate = eval_plan_with_shop(&hours, &indices, 0)?;
+        let handoff_evals: Vec<AfkScheduleEvaluation> = handoffs
+            .par_iter()
+            .map(|(hours, indices)| eval_plan_with_shop(hours, indices, 0))
+            .collect::<Result<Vec<_>, SimError>>()?;
+        for candidate in handoff_evals {
             if rank(&candidate) > rank(&best_eval) {
                 best_eval = candidate;
             }

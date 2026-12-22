@@ -1639,6 +1639,67 @@ describe("RankingsView", () => {
     expect(within(roiDrawer).getByText(/\+12\.0K GP\/hr/i)).toBeInTheDocument();
     expect(within(roiDrawer).getByText(/10h payback/i)).toBeInTheDocument();
   });
+
+  it("forwards no_bank_consumables when opening legacy rows without calculator_settings in No Bank mode", async () => {
+    clearSimCache();
+    onTestFinished(() => clearSimCache());
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = buildMockProfile(catalog);
+    const legacyRow: SkillRankingRow = {
+      ...buildSampleRankingRows()[0],
+      calculator_settings: null,
+      uses_bank_stock: false,
+    };
+    let job = 0;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "start_skill_rankings" ? { job_id: ++job } : null,
+    );
+    const onSelectTarget = vi.fn();
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onSelectTarget={onSelectTarget}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(job).toBe(1));
+    act(() =>
+      emitTauriEvent("rankings:complete", {
+        job_id: job,
+        total_rows: 1,
+        rows: [legacyRow],
+      }),
+    );
+    await user.click(screen.getByText(legacyRow.display_name));
+    expect(onSelectTarget).toHaveBeenLastCalledWith(
+      legacyRow.target,
+      expect.objectContaining({
+        legacy: true,
+        settings: expect.not.objectContaining({ no_bank_consumables: true }),
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "No Bank" }));
+    await waitFor(() => expect(job).toBe(2));
+    act(() =>
+      emitTauriEvent("rankings:complete", {
+        job_id: job,
+        total_rows: 1,
+        rows: [legacyRow],
+      }),
+    );
+    await user.click(screen.getByText(legacyRow.display_name));
+    expect(onSelectTarget).toHaveBeenLastCalledWith(
+      legacyRow.target,
+      expect.objectContaining({
+        legacy: true,
+        settings: expect.objectContaining({ no_bank_consumables: true }),
+      }),
+    );
+  });
 });
 
 describe("MasteryRushPanel background prewarm handoff", () => {

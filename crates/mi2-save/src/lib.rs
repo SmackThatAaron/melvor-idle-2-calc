@@ -1030,17 +1030,17 @@ fn map_decoded_save_to_profile(
     profile.sync_unlock_mirrors();
 
     // 16. Statistics Trackers & Discovered Items
-    profile.item_statistics = decoded.item_statistics;
-    profile.currency_statistics = decoded.currency_statistics;
-    profile.enemy_statistics = decoded.enemy_statistics;
-    profile.dungeon_statistics = decoded.dungeon_statistics;
-    profile.slayer_master_statistics = decoded.slayer_master_statistics;
-    profile.agility_course_statistics = decoded.agility_course_statistics;
-    profile.astrology_event_statistics = decoded.astrology_event_statistics;
-    profile.hunting_animal_statistics = decoded.hunting_animal_statistics;
-    profile.hunting_species_statistics = decoded.hunting_species_statistics;
-    profile.farming_recipe_statistics = decoded.farming_recipe_statistics;
-    profile.ranching_animal_statistics = decoded.ranching_animal_statistics;
+    profile.item_statistics = decoded.item_statistics.into();
+    profile.currency_statistics = decoded.currency_statistics.into();
+    profile.enemy_statistics = decoded.enemy_statistics.into();
+    profile.dungeon_statistics = decoded.dungeon_statistics.into();
+    profile.slayer_master_statistics = decoded.slayer_master_statistics.into();
+    profile.agility_course_statistics = decoded.agility_course_statistics.into();
+    profile.astrology_event_statistics = decoded.astrology_event_statistics.into();
+    profile.hunting_animal_statistics = decoded.hunting_animal_statistics.into();
+    profile.hunting_species_statistics = decoded.hunting_species_statistics.into();
+    profile.farming_recipe_statistics = decoded.farming_recipe_statistics.into();
+    profile.ranching_animal_statistics = decoded.ranching_animal_statistics.into();
     profile.simple_statistics = decoded.simple_statistics;
 
     if let Some(found_map) = profile.item_statistics.get("MelvorBase:BankItemFound") {

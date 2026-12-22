@@ -368,7 +368,8 @@ fn fully_credited_side_drop_does_not_make_a_ranked_recipe_bank_limited() {
 
     let row = rank(&runner, &profile, false, false);
     assert!(!row.uses_bank_stock);
-    assert!(row.is_endless);
+    assert!(!row.is_endless);
+    assert_eq!(row.sustainable_hours, None);
     assert_eq!(row.bank_limited_actions, None);
     assert!((row.effective_target_xp_per_hr - 600.0 / 7.0).abs() < 1e-9);
 }
