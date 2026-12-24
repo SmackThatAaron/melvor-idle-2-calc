@@ -18,7 +18,10 @@ pub(super) fn method_gates(
     let mut choices = BTreeMap::new();
     for method in methods {
         let status = &method.requirement_status;
-        if !status.unmet().iter().any(|m| matches!(m.kind.as_str(), "ShopPurchase" | "QuestComplete"))
+        if !status
+            .unmet()
+            .iter()
+            .any(|m| matches!(m.kind.as_str(), "ShopPurchase" | "QuestComplete"))
             || !plannable_gates(status, profile)
         {
             continue;
@@ -107,7 +110,7 @@ pub(super) fn shortlist(
             skills.insert("MelvorBase:Combat".into());
         }
         Goal::Item { .. } => (),
-        Goal::Next {} => return vec![],
+        Goal::Next {} | Goal::Guide { .. } => return vec![],
     }
     for target in &search.targets {
         skills.extend(upgrades::goal_scope(catalog, profile, target).skills);
@@ -165,8 +168,11 @@ impl Context<'_> {
             })
             .filter_map(|r| {
                 let task = catalog.mastery_guild_tasks.get(&r.task_id)?;
-                task.goal.as_ref().or(task.condition_goal.as_ref())
-                    .or_else(||catalog.mastery_guild_triggers.get(&r.task_id))?.get("Data")
+                task.goal
+                    .as_ref()
+                    .or(task.condition_goal.as_ref())
+                    .or_else(|| catalog.mastery_guild_triggers.get(&r.task_id))?
+                    .get("Data")
             })
             .collect::<Vec<_>>();
         if filters.is_empty() {
@@ -178,12 +184,13 @@ impl Context<'_> {
             None
         };
         let mut tried = BTreeSet::new();
-        for row in
-            self.training_candidates(&path.ledger.profile, Some(skill), true)
-        {
+        for row in self.training_candidates(&path.ledger.profile, Some(skill), true) {
             self.check()?;
             let status = &row.requirement_status;
-            if !status.unmet().iter().any(|m| matches!(m.kind.as_str(), "ShopPurchase" | "QuestComplete"))
+            if !status
+                .unmet()
+                .iter()
+                .any(|m| matches!(m.kind.as_str(), "ShopPurchase" | "QuestComplete"))
                 || !plannable_gates(status, &path.ledger.profile)
             {
                 continue;
@@ -200,7 +207,10 @@ impl Context<'_> {
                 if let Some(animal) = catalog.ranching_animals.get(id)
                     && let Some(item) = data["Item"].as_str()
                 {
-                    return animal.products.iter().any(|product| product.item_id == item);
+                    return animal
+                        .products
+                        .iter()
+                        .any(|product| product.item_id == item);
                 }
                 if let Some(r) = catalog.herblore_recipes.get(id) {
                     let mut restricted = false;

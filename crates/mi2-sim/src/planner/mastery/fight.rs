@@ -79,7 +79,11 @@ fn hash_fight_stop(stop: &Stop, h: &mut rustc_hash::FxHasher) {
     std::mem::discriminant(stop).hash(h);
     match stop {
         Stop::DurationHours(hrs) => {
-            let bits = if *hrs == 0.0 { 0.0f64.to_bits() } else { hrs.to_bits() };
+            let bits = if *hrs == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                hrs.to_bits()
+            };
             bits.hash(h);
         }
         Stop::Kills(n) | Stop::DungeonClears(n) => n.hash(h),
@@ -569,7 +573,10 @@ impl Context<'_> {
             }
         })?;
         let start = p.ledger.steps.len();
-        if !p.ledger.apply_verified_combat(self.catalog(), target, step)? {
+        if !p
+            .ledger
+            .apply_verified_combat(self.catalog(), target, step)?
+        {
             return Err(invalid("Combat supplies unavailable after prep"));
         }
         let profile = &mut p.ledger.profile;

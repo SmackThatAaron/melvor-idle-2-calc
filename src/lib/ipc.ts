@@ -344,6 +344,34 @@ export function deleteSimCacheBucket(bucket: string): Promise<void> {
   return invoke<void>("delete_sim_cache_bucket", { bucket });
 }
 
-export function planRoute(req: import("./planner").PlannerRequest, background = false) {
-  return invoke<import("./planner").PlannerReport>("plan_route", { req, background });
+export function planRoute(
+  req: import("./planner").PlannerRequest,
+  background = false,
+  requestId?: string | null,
+) {
+  const args: Record<string, unknown> = { req, background };
+  if (requestId != null) {
+    args.request_id = requestId;
+  }
+  return invoke<import("./planner").PlannerReport>("plan_route", args);
+}
+
+export async function onPlannerProgress(
+  handler: (payload: import("./planner").PlannerProgressPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<import("./planner").PlannerProgressPayload>(
+    "planner:progress",
+    (ev) => handler(ev.payload),
+  );
+}
+
+export async function onPlannerPreview(
+  handler: (payload: import("./planner").PlannerPreviewPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<import("./planner").PlannerPreviewPayload>(
+    "planner:preview",
+    (ev) => handler(ev.payload),
+  );
 }

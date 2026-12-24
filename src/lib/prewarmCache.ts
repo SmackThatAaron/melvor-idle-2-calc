@@ -275,7 +275,7 @@ export async function prewarmProfileCache(opts: {
   const routes = new Map<string, PlannerRequest>();
   for (const settings of rememberedRoutes(profile.id)) {
     // All-skills history restores the controls only, even on a forced refresh.
-    if ("Next" in settings.goal) continue;
+    if ("Next" in settings.goal || "Guide" in settings.goal) continue;
     for (const deep of [false, true]) {
       const req = { ...settings, profile, deep };
       const key = keyPlan.buildPlannerCacheKey(req);

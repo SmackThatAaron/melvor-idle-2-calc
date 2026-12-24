@@ -2,8 +2,8 @@
 //! frontier is truncated. Only the subsequent funded replay can win.
 use super::*;
 use crate::passive::{
-    PassiveDemand, PassiveSlotRef, PassiveTarget, training_slots, passive_rate_horizon,
-    simulate_passive_goal_at,
+    PassiveDemand, PassiveSlotRef, PassiveTarget, passive_rate_horizon, simulate_passive_goal_at,
+    training_slots,
 };
 
 pub(super) fn score(
@@ -24,7 +24,9 @@ pub(super) fn score(
     if let PassiveTarget::Ranching { animal_id, .. } = target {
         plan.ranching = path.ranching.clone();
         plan.allocations.first_mut()?.assigned_slots.retain(|s| {
-            let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &s.slot else { return false };
+            let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &s.slot else {
+                return false;
+            };
             plan.ranching.can_stock(profile, land_id, animal_id)
         });
     }

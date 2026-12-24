@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mi2_pck::ctex::decode_ctex_payload;
 use mi2_pck::pck::PckArchive;
@@ -490,7 +490,12 @@ fn test_windows_pe_embedded_pck_section_and_authenticode_signed_exe() {
 
 #[test]
 fn test_extract_from_local_steam_install() {
-    let steam_dir = Path::new("/home/aaron/.local/share/Steam/steamapps/common/Melvor Idle 2");
+    let steam_dir = std::env::var_os("MI2_STEAM_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            dirs::data_local_dir().map(|d| d.join("Steam/steamapps/common/Melvor Idle 2"))
+        })
+        .unwrap_or_default();
     if !steam_dir.exists() {
         eprintln!(
             "Skipping test_extract_from_local_steam_install: {} not present",
@@ -500,7 +505,7 @@ fn test_extract_from_local_steam_install() {
     }
 
     let install =
-        detect_melvor_install(Some(steam_dir)).expect("should detect local Steam install");
+        detect_melvor_install(Some(&steam_dir)).expect("should detect local Steam install");
     assert_eq!(install.root_dir, steam_dir);
     assert!(install.binary_path.exists());
 

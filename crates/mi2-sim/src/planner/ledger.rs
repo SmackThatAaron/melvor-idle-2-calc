@@ -63,6 +63,10 @@ pub struct PlanStep {
     pub bank_withdrawals: Stock,
     /// Balances of items handled by this step at the time it finishes.
     pub leftovers: Stock,
+    /// Technical downstream material requirement before any built-in supply buffer,
+    /// so UI displays e.g. `Coal ×10,400 (req 10,000)` on a single combined step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub required_outputs: Stock,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -324,11 +328,11 @@ pub(super) struct Plans {
     next_step: bool,
 }
 impl Plans {
-    pub(super) fn for_job_with_probes(
-        goal: &super::Goal,
-        probes: ProbeBook,
-    ) -> Self {
-        Self { probes, ..Self::for_goal(goal) }
+    pub(super) fn for_job_with_probes(goal: &super::Goal, probes: ProbeBook) -> Self {
+        Self {
+            probes,
+            ..Self::for_goal(goal)
+        }
     }
     pub(super) fn for_job(goal: &super::Goal, token: &SimJobToken) -> Self {
         Self::for_job_with_probes(goal, ProbeBook::for_job(token))
@@ -362,7 +366,12 @@ impl Plans {
             .lock()
             .unwrap()
             .get(&hash)
-            .and_then(|bucket| bucket.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
     }
 
     pub(super) fn put_calibration(&self, hash: u64, key: CalibKey, value: CalibValue) {
@@ -381,6 +390,16 @@ impl Plans {
         hazards
     }
 
+    pub(super) fn with_avoided_sources(&self, avoided_sources: BTreeSet<String>) -> Self {
+        let mut probes = self.probes.clone();
+        probes.avoided_sources = avoided_sources;
+        Self {
+            probes,
+            next_step: self.next_step,
+            ..Default::default()
+        }
+    }
+
     fn entry(&self, req: &ChainRequest) -> PlanCell {
         let hash = hash_chain_request_bucket(req);
         if let Some(cell) = self
@@ -393,7 +412,9 @@ impl Plans {
                 bucket
                     .iter()
                     .rev()
-                    .find(|(_, key, _)| key.target == req.target && key.mode == req.mode && key == req)
+                    .find(|(_, key, _)| {
+                        key.target == req.target && key.mode == req.mode && key == req
+                    })
                     .map(|(_, _, value)| Arc::clone(value))
             })
         {
@@ -478,7 +499,10 @@ impl Ledger {
         let clock = Clock::new(&self.schedule, &self.profile)?;
         let (index, _, _) = clock.interval(ready);
         let duration = clock.blocks[(index % clock.blocks.len() as u64) as usize];
-        super::combat::block_hours(&self.profile, Some(duration.min(clock.cap.unwrap_or(f64::INFINITY))))
+        super::combat::block_hours(
+            &self.profile,
+            Some(duration.min(clock.cap.unwrap_or(f64::INFINITY))),
+        )
     }
 
     /// A larger food order can move the fight back into a short block.
@@ -506,7 +530,9 @@ impl Ledger {
             }
             start += block;
         }
-        Err(SimError::UnsafeRoute("No check-in matches the validated combat duration".into()))
+        Err(SimError::UnsafeRoute(
+            "No check-in matches the validated combat duration".into(),
+        ))
     }
 
     // Preparation can move the final action into a different check-in window.
@@ -713,9 +739,11 @@ impl Ledger {
 
         // Mastery rewards are settled at the actual rank milestone. A quest
         // claim is already earned and must be consumed exactly once.
-        if let Some(node) = plan.nodes.iter().find(|node| {
-            matches!(node.source_kind, SourceKind::MasteryGuildReward { .. })
-        }) {
+        if let Some(node) = plan
+            .nodes
+            .iter()
+            .find(|node| matches!(node.source_kind, SourceKind::MasteryGuildReward { .. }))
+        {
             return Ok(ChainExecution {
                 warnings: vec![format!("{} requires a one-time claim", node.display_name)],
                 ..ChainExecution::default()
@@ -736,7 +764,15 @@ impl Ledger {
                     by_node: (!passive_starts.is_empty()).then_some(&passive_starts),
                 };
                 let simulate = |req: &ChainRequest| {
-                    simulate_chain_trial_at(catalog, req, &plan, cache, seed, false, schedule_starts)
+                    simulate_chain_trial_at(
+                        catalog,
+                        req,
+                        &plan,
+                        cache,
+                        seed,
+                        false,
+                        schedule_starts,
+                    )
                 };
                 let mut sample = simulate(&req);
                 let mut partial = false;
@@ -852,7 +888,10 @@ impl Ledger {
                 if !draw.died && !draw.lethal_oneshot_warning {
                     continue;
                 }
-                if matches!(node.selection_reason, crate::chain::SourceSelectionReason::AutoOptimized) {
+                if matches!(
+                    node.selection_reason,
+                    crate::chain::SourceSelectionReason::AutoOptimized
+                ) {
                     hazards.insert(node.source_id.clone());
                 }
                 if danger.is_none() || draw.died {
@@ -952,7 +991,9 @@ impl Ledger {
         let mut slot_busy_until: BTreeMap<String, f64> = BTreeMap::new();
         let mut completed_at = vec![self.elapsed_hours; queued.len()];
         let priority = elapsed::preparation_order(
-            queued.iter().map(|q| q.step.as_ref().map_or(0., |s| s.passive_hours)),
+            queued
+                .iter()
+                .map(|q| q.step.as_ref().map_or(0., |s| s.passive_hours)),
             |i| queued[i].dependencies.iter(),
         );
 
@@ -967,7 +1008,8 @@ impl Ledger {
                             || !working.profile.claimable_quests.contains(&id)
                         {
                             return Err(SimError::InvalidTarget(format!(
-                                "{} is no longer claimable", step.step.label
+                                "{} is no longer claimable",
+                                step.step.label
                             )));
                         }
                         working.profile.complete_quest(id);
@@ -1019,7 +1061,8 @@ impl Ledger {
                 } else {
                     slot_available.max(active_until)
                 };
-                let needs_click = !entry.continuing && needs_interaction(&working, step, is_passive, earliest);
+                let needs_click =
+                    !entry.continuing && needs_interaction(&working, step, is_passive, earliest);
                 let start = if needs_click {
                     clock.interaction(earliest).0
                 } else {
@@ -1041,7 +1084,10 @@ impl Ledger {
                     .as_ref()
                     .is_some_and(|s| !is_passive_step(&queued[index], s));
                 let occupies_skill = non_passive
-                    && queued[index].step.as_ref().is_some_and(|s| s.active_hours > 0.);
+                    && queued[index]
+                        .step
+                        .as_ref()
+                        .is_some_and(|s| s.active_hours > 0.);
                 let continues_last = non_passive
                     && queued[index].step.as_ref().is_some_and(|s| {
                         working.last_setup.as_ref().is_some_and(|(a, k, ended)| {
@@ -1085,14 +1131,19 @@ impl Ledger {
                     .iter()
                     .map(|id| currency_balance_key(&working.profile, id).to_owned())
                     .collect();
-                let shortage =
-                    first_shortage(&working.profile, &step, &intra_block_currencies).or_else(|| {
+                let shortage = first_shortage(&working.profile, &step, &intra_block_currencies)
+                    .or_else(|| {
                         queued[index]
                             .minimum_inputs
                             .iter()
                             .find(|&(id, &required)| {
                                 if catalog.currencies.contains_key(id) || is_gp_currency(id) {
-                                    (working.profile.owned_pool.currency(currency_balance_key(&working.profile, id)).max(0) as u64) < required
+                                    (working
+                                        .profile
+                                        .owned_pool
+                                        .currency(currency_balance_key(&working.profile, id))
+                                        .max(0) as u64)
+                                        < required
                                 } else {
                                     working.profile.owned_pool.bank_quantity(id) < required
                                 }
@@ -1112,7 +1163,8 @@ impl Ledger {
                 queued[index].deferred_currency_fees =
                     spend_inputs(&mut working.profile, &step, &intra_block_currencies);
                 let is_passive = step.passive_hours > 0.0 || !queued[index].slots.is_empty();
-                let click = !queued[index].continuing && needs_interaction(&working, &step, is_passive, time);
+                let click = !queued[index].continuing
+                    && needs_interaction(&working, &step, is_passive, time);
                 if click {
                     if let Some(check_in) = clock.interaction(time).1.filter(|&index| index > 0) {
                         working.check_in_indices.insert(check_in);
@@ -1193,6 +1245,7 @@ impl Ledger {
                     next_interaction_hours: clock.interaction(finish).0,
                     bank_withdrawals: std::mem::take(&mut queued[index].bank_withdrawals),
                     leftovers: Stock::new(),
+                    required_outputs: Stock::new(),
                 });
                 running.push((index, working.steps.len() - 1));
                 continue;
@@ -1220,18 +1273,16 @@ fn is_passive_step(entry: &QueuedStep, step: &TimedStep) -> bool {
     step.passive_hours > 0.0 || !entry.slots.is_empty()
 }
 
-fn needs_interaction(
-    ledger: &Ledger,
-    step: &TimedStep,
-    is_passive: bool,
-    earliest: f64,
-) -> bool {
+fn needs_interaction(ledger: &Ledger, step: &TimedStep, is_passive: bool, earliest: f64) -> bool {
     is_passive
-        || ledger.last_setup.as_ref().is_none_or(|(activity, setup, ended_at)| {
-            activity != &step.activity_id
-                || setup != &step.setup_key
-                || (earliest - *ended_at).abs() > TIME_EPSILON
-        })
+        || ledger
+            .last_setup
+            .as_ref()
+            .is_none_or(|(activity, setup, ended_at)| {
+                activity != &step.activity_id
+                    || setup != &step.setup_key
+                    || (earliest - *ended_at).abs() > TIME_EPSILON
+            })
 }
 
 fn validate_time(step: &TimedStep) -> Result<(), SimError> {
@@ -1570,7 +1621,11 @@ pub(crate) fn passive_supply_hours(
     sample: &ChainTrialSample,
     token: &SimJobToken,
 ) -> Option<f64> {
-    if sample.node_samples.iter().all(|s| s.passive_wall_hours <= 0.) {
+    if sample
+        .node_samples
+        .iter()
+        .all(|s| s.passive_wall_hours <= 0.)
+    {
         return Some(sample.denominator_hours);
     }
     let profile = &plan.active_working_profile;
@@ -1668,8 +1723,11 @@ fn chain_steps(
                     add_quantity(
                         &mut bank_withdrawals,
                         &child.item_id,
-                        used.min(quantity(sample.node_samples[child_idx].qty_from_bank)
-                            .saturating_sub(sample.node_samples[child_idx].qty_returned_to_bank)),
+                        used.min(
+                            quantity(sample.node_samples[child_idx].qty_from_bank).saturating_sub(
+                                sample.node_samples[child_idx].qty_returned_to_bank,
+                            ),
+                        ),
                     );
                 }
             }
@@ -1703,7 +1761,11 @@ fn chain_steps(
                 if !step.currencies_spent.contains_key(&node.item_id) {
                     intra_block_currencies.insert(node.item_id.clone());
                 }
-                add_quantity(&mut step.currencies_spent, &node.item_id, outcome.replay_slayer_fees);
+                add_quantity(
+                    &mut step.currencies_spent,
+                    &node.item_id,
+                    outcome.replay_slayer_fees,
+                );
             }
             let has_activity = step.actions > 0
                 || outcome.replay_slayer_fees > 0
@@ -1783,7 +1845,10 @@ mod tests {
         }
         set_item_balance(&mut profile, "nest", 0);
         assert_eq!(profile.item_statistic(stat, "nest"), 5.);
-        assert_eq!(profile.item_statistic("MelvorBase:ThievingItemGained", "nest"), 20.);
+        assert_eq!(
+            profile.item_statistic("MelvorBase:ThievingItemGained", "nest"),
+            20.
+        );
         assert_eq!(profile.owned_pool.bank_quantity("nest"), 0);
     }
 
@@ -1819,8 +1884,14 @@ mod tests {
         assert!(plans.probes.excluded_skills.is_empty());
         assert_eq!(optional.probes.excluded_skills, excluded);
         assert!(!Arc::ptr_eq(&plans.entry(&req), &optional.entry(&req)));
-        assert!(Arc::ptr_eq(&optional.entry(&req), &plans.optional(&excluded).entry(&req)));
-        assert!(Arc::ptr_eq(&plans.entry(&req), &plans.optional(&BTreeSet::new()).entry(&req)));
+        assert!(Arc::ptr_eq(
+            &optional.entry(&req),
+            &plans.optional(&excluded).entry(&req)
+        ));
+        assert!(Arc::ptr_eq(
+            &plans.entry(&req),
+            &plans.optional(&BTreeSet::new()).entry(&req)
+        ));
         optional.hazards.lock().unwrap().insert("dangerous".into());
         assert_eq!(plans.take_hazards(), BTreeSet::from(["dangerous".into()]));
         assert!(plans.take_hazards().is_empty());
@@ -2286,20 +2357,41 @@ mod tests {
     fn rejected_supply_sources_affect_children_only_inside_the_new_search() {
         let mut catalog = item_fixture(&[("Ore", 1)]);
         for (id, delay) in [("Quick", 1_000.), ("Safe", 5_000.)] {
-            catalog.woodcutting_recipes.insert(id.into(), mi2_data::WoodcuttingRecipe {
-                id: id.into(), display_name: id.into(), icon: String::new(), category: None,
-                subcategory: None, base_experience: 10., base_interval: delay,
-                product: ItemQty { item_id: "Ore".into(), quantity: 1 },
-                base_max_health: 1, random_products_per_hit: vec![], random_products_per_cut: vec![],
-                requirements: vec![], display_requirements: vec![],
-            });
+            catalog.woodcutting_recipes.insert(
+                id.into(),
+                mi2_data::WoodcuttingRecipe {
+                    id: id.into(),
+                    display_name: id.into(),
+                    icon: String::new(),
+                    category: None,
+                    subcategory: None,
+                    base_experience: 10.,
+                    base_interval: delay,
+                    product: ItemQty {
+                        item_id: "Ore".into(),
+                        quantity: 1,
+                    },
+                    base_max_health: 1,
+                    random_products_per_hit: vec![],
+                    random_products_per_cut: vec![],
+                    requirements: vec![],
+                    display_requirements: vec![],
+                },
+            );
         }
         let ledger = Ledger::new(PlayerProfile::default(), AfkSchedule::Continuous);
         let mut req = request(&mut catalog, &ledger, 1);
         let normal = Plans::default();
         let source = |plans: &Plans, req: &ChainRequest| {
-            plans.get(&catalog, req, None).unwrap().nodes.iter()
-                .find(|n| n.item_id == "Ore").unwrap().source_id.clone()
+            plans
+                .get(&catalog, req, None)
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|n| n.item_id == "Ore")
+                .unwrap()
+                .source_id
+                .clone()
         };
         let quick = source(&normal, &req);
         assert!(quick.ends_with("Quick"), "{quick}");
@@ -2308,7 +2400,10 @@ mod tests {
         assert!(source(&second, &req).ends_with("Safe"));
         assert_eq!(source(&normal, &req), quick);
         req.profile.preferred_sources.insert("Ore".into(), quick);
-        assert!(second.get(&catalog, &req, None).is_err(), "respect explicit choices");
+        assert!(
+            second.get(&catalog, &req, None).is_err(),
+            "respect explicit choices"
+        );
     }
 
     #[test]
@@ -2567,9 +2662,21 @@ mod tests {
 
         // 2. Direct apply_timed across separate calls: active -> passive gap -> same active.
         let mut timed = Ledger::new(PlayerProfile::default(), schedule.clone());
-        assert!(timed.apply_timed(&catalog, operation("Craft", 0.25, 0.0)).unwrap());
-        assert!(timed.apply_timed(&catalog, operation("GrowGem", 0.0, 1.0)).unwrap());
-        assert!(timed.apply_timed(&catalog, operation("Craft", 0.25, 0.0)).unwrap());
+        assert!(
+            timed
+                .apply_timed(&catalog, operation("Craft", 0.25, 0.0))
+                .unwrap()
+        );
+        assert!(
+            timed
+                .apply_timed(&catalog, operation("GrowGem", 0.0, 1.0))
+                .unwrap()
+        );
+        assert!(
+            timed
+                .apply_timed(&catalog, operation("Craft", 0.25, 0.0))
+                .unwrap()
+        );
         assert!((timed.steps[1].start_hours - 4.0).abs() < 1e-9);
         assert!((timed.steps[1].finish_hours - 5.0).abs() < 1e-9);
         assert!((timed.steps[2].start_hours - 8.0).abs() < 1e-9);
@@ -2667,7 +2774,14 @@ mod tests {
         let mut mill_prof = PlayerProfile::default();
         add_test_farming_plots(&mut mill_cat, &mut mill_prof, &["PlotA"], false);
         add_test_mine(&mut mill_cat, "MineSeed", 0.5, "Seed");
-        add_test_crop(&mut mill_cat, "GrowWheat", 1.5, "Wheat", 6_500, Some(("Seed", 1)));
+        add_test_crop(
+            &mut mill_cat,
+            "GrowWheat",
+            1.5,
+            "Wheat",
+            6_500,
+            Some(("Seed", 1)),
+        );
         mill_cat.grain_mill_recipes.insert(
             "MillFlour".into(),
             GrainMillRecipe {
@@ -2723,7 +2837,9 @@ mod tests {
         add_test_crop(&mut catalog, "Grow", 4., "Herb", 1, Some(("Gem", 1)));
         let plot = profile.farming.plot_assignments.get_mut("Plot").unwrap();
         plot.recipe_id = Some("Grow".into());
-        plot.crop = Some(mi2_data::profile::FarmingCrop::Growing { ticks_left: 216_000 });
+        plot.crop = Some(mi2_data::profile::FarmingCrop::Growing {
+            ticks_left: 216_000,
+        });
         let mut ledger = Ledger::new(profile.clone(), AfkSchedule::Continuous);
         let mut req = request(&mut catalog, &ledger, 1);
         req.stage1_trials = 2;
@@ -2734,12 +2850,27 @@ mod tests {
         // First harvest after an hour, second four hours later. Only one
         // new seed is needed and its half hour of mining overlaps growth.
         let expected = 5. + 1. / 3600.;
-        assert!((report.wall_clock_hours - expected).abs() < 1e-6,
-            "elapsed {}, warnings {:?}", report.wall_clock_hours, report.warnings);
-        let result = ledger.apply_chain(&catalog, &req, None, 11, &token).unwrap();
+        assert!(
+            (report.wall_clock_hours - expected).abs() < 1e-6,
+            "elapsed {}, warnings {:?}",
+            report.wall_clock_hours,
+            report.warnings
+        );
+        let result = ledger
+            .apply_chain(&catalog, &req, None, 11, &token)
+            .unwrap();
         assert!(result.complete, "{result:?}");
         assert!((ledger.elapsed_hours - expected).abs() < 1e-6);
-        assert_eq!(ledger.steps.iter().find(|s| s.step.activity_id == "GetSeed").unwrap().step.actions, 1);
+        assert_eq!(
+            ledger
+                .steps
+                .iter()
+                .find(|s| s.step.activity_id == "GetSeed")
+                .unwrap()
+                .step
+                .actions,
+            1
+        );
     }
 
     #[test]
@@ -2767,16 +2898,21 @@ mod tests {
             let token = SimJobToken::new();
             let runner = crate::runner::SimRunner::new(Arc::new(catalog.clone()), profile);
             let report = runner.run_chain_two_stage(&req, &token, |_| {}).unwrap();
-            let result = ledger.apply_chain(&catalog, &req, None, 11, &token).unwrap();
+            let result = ledger
+                .apply_chain(&catalog, &req, None, 11, &token)
+                .unwrap();
             assert!(result.complete, "{result:?}");
             let expected = finish + 1. / 3600.;
             // The crop itself runs from 0.5 to 4.5, or 10 to 12. Do not
             // include the wait for its seed in the passive work column.
             let passive = if schedule.is_continuous() { 4. } else { 2. };
             assert!((report.passive_wall_hours - passive).abs() < 1e-6);
-            assert!((report.wall_clock_hours - expected).abs() < 1e-6,
+            assert!(
+                (report.wall_clock_hours - expected).abs() < 1e-6,
                 "{schedule:?}, quote {}, replay {}, expected {expected}",
-                report.wall_clock_hours, ledger.elapsed_hours);
+                report.wall_clock_hours,
+                ledger.elapsed_hours
+            );
             assert!((ledger.elapsed_hours - expected).abs() < 1e-6);
             assert_eq!(ledger.steps[0].step.activity_id, "GetSeed");
         }
@@ -2905,22 +3041,30 @@ mod tests {
     fn slayer_chain_replays_paid_fees_once_from_gross_loot() {
         const SC: &str = "MelvorBase:SlayerCoins";
         let mut catalog = slayer_master_catalog("test:Master", SC);
-        catalog.currencies.insert(SC.into(), mi2_data::Currency {
-            id: SC.into(),
-            display_name: "Slayer Coins".into(),
-            display_name_short: "SC".into(),
-            icon: String::new(),
-            display_priority: 1,
-        });
+        catalog.currencies.insert(
+            SC.into(),
+            mi2_data::Currency {
+                id: SC.into(),
+                display_name: "Slayer Coins".into(),
+                display_name_short: "SC".into(),
+                icon: String::new(),
+                display_priority: 1,
+            },
+        );
         catalog.acquisition_index = AcquisitionIndex::build(&catalog);
         let mut ledger = Ledger::new(PlayerProfile::default(), AfkSchedule::Continuous);
-        let mut req = ChainRequest::new(ledger.profile.clone(), ChainTarget::Currency {
-            currency_id: SC.into(),
-        });
+        let mut req = ChainRequest::new(
+            ledger.profile.clone(),
+            ChainTarget::Currency {
+                currency_id: SC.into(),
+            },
+        );
         req.mode = CalcMode::TargetQuantity(13);
         let plan = Plans::default().get(&catalog, &req, None).unwrap();
         let mut sample = ChainTrialSample::default();
-        sample.node_samples.resize_with(plan.nodes.len(), Default::default);
+        sample
+            .node_samples
+            .resize_with(plan.nodes.len(), Default::default);
         let draw = &mut sample.node_samples[plan.root_idx];
         draw.active_hours = 0.25;
         draw.record_slayer_currency(&crate::combat::SlayerTaskOutcome {
@@ -2934,7 +3078,11 @@ mod tests {
         assert_eq!(draw.qty_produced, 13.);
         let queued = chain_steps(&catalog, &plan, &sample);
         let result = ledger.replay(&catalog, queued, None).unwrap();
-        assert!(result.completed.contains(&plan.root_idx), "{:?}", result.blocked);
+        assert!(
+            result.completed.contains(&plan.root_idx),
+            "{:?}",
+            result.blocked
+        );
         assert_eq!(ledger.profile.owned_pool.currency(SC), 13);
         assert_eq!(ledger.steps[0].step.currencies_gained[SC], 20);
         assert_eq!(ledger.steps[0].step.currencies_spent[SC], 7);
@@ -2970,7 +3118,10 @@ mod tests {
             );
             assert_eq!(ledger.profile.owned_pool.currency(SC), expected_final);
             assert_eq!(ledger.steps.len(), 1);
-            assert_eq!(ledger.steps[0].step.currencies_gained.get(SC), Some(&gained));
+            assert_eq!(
+                ledger.steps[0].step.currencies_gained.get(SC),
+                Some(&gained)
+            );
             assert_eq!(ledger.steps[0].step.currencies_spent.get(SC), Some(&spent));
         }
 
@@ -2990,17 +3141,24 @@ mod tests {
         );
         assert_eq!(gp_ledger.profile.owned_pool.currency("MelvorBase:GP"), 25);
         assert_eq!(
-            gp_ledger.steps[0].step.currencies_gained.get("MelvorBase:GP"),
+            gp_ledger.steps[0]
+                .step
+                .currencies_gained
+                .get("MelvorBase:GP"),
             Some(&40)
         );
         assert_eq!(
-            gp_ledger.steps[0].step.currencies_spent.get("MelvorBase:GP"),
+            gp_ledger.steps[0]
+                .step
+                .currencies_spent
+                .get("MelvorBase:GP"),
             Some(&25)
         );
     }
 
     #[test]
-    fn intra_block_currency_funding_rejects_shortfalls_non_slayer_other_currencies_items_and_generic_apply_timed() {
+    fn intra_block_currency_funding_rejects_shortfalls_non_slayer_other_currencies_items_and_generic_apply_timed()
+     {
         use crate::combat::CombatTarget;
 
         const SC: &str = "MelvorBase:SlayerCoins";
@@ -3068,7 +3226,11 @@ mod tests {
         let mut partial_ledger = Ledger::new(PlayerProfile::default(), AfkSchedule::Continuous);
         assert!(
             !partial_ledger
-                .apply_verified_combat(&catalog, &slayer_target, combat_step((SC, 58), (SC, 557), false))
+                .apply_verified_combat(
+                    &catalog,
+                    &slayer_target,
+                    combat_step((SC, 58), (SC, 557), false)
+                )
                 .unwrap()
         );
         assert!(partial_ledger.steps.is_empty());

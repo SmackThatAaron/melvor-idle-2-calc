@@ -1,6 +1,7 @@
 //! Goal-first routes. Each edge is replayed against a private copy of the last
 //! checkpoint. A rejected alternative cannot spend another alternative's bank.
 pub mod combat;
+pub mod guide;
 pub mod ledger;
 mod mastery;
 mod purchases;
@@ -36,6 +37,25 @@ const COVERAGE: f64 = 0.95;
 pub enum Goal {
     /// Pick a useful, executable batch toward level 99 in every catalog skill.
     Next {},
+    /// Full tailored multi-skill or all-skills leveling guide from current save state.
+    Guide {
+        /// Per-skill target levels. Empty map targets all live catalog skills to 99.
+        #[serde(default)]
+        targets: BTreeMap<String, u32>,
+        /// Per-skill target Mastery Guild Rank IDs (`skill_id -> rank_id`).
+        #[serde(default)]
+        mastery_targets: BTreeMap<String, String>,
+        /// Target the highest Mastery Guild Rank for every selected skill (or every
+        /// catalog skill with Mastery Guild ranks when `targets` is empty).
+        #[serde(default)]
+        max_all_masteries: bool,
+        /// Allow selling newly produced surplus byproducts for GP (never starting bank stock).
+        #[serde(default = "default_true_guide")]
+        allow_sell_surplus: bool,
+        /// Use existing bank stock & consumables toward the guide.
+        #[serde(default = "default_true_guide")]
+        use_bank_stock: bool,
+    },
     Level {
         skill_id: String,
         level: u32,
@@ -82,6 +102,8 @@ pub struct PlannerReport {
     pub deep: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<NextAdvice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<guide::GuideReport>,
     pub fastest: Option<Route>,
     /// Absent when the fastest route already wins the secondary objective.
     pub fewer_switches: Option<Route>,
@@ -228,8 +250,14 @@ enum Op {
     Equip(Box<UpgradeCandidate>),
     Claim(String),
     Purchase(Box<purchases::Purchase>),
-    Ranch { order: Box<ranch::Investment>, required: bool },
-    ReservePen { land: String, species: String },
+    Ranch {
+        order: Box<ranch::Investment>,
+        required: bool,
+    },
+    ReservePen {
+        land: String,
+        species: String,
+    },
     Guild {
         skill: String,
         rank: String,
@@ -350,7 +378,8 @@ impl Path {
         if !optional {
             return run(self);
         }
-        let reserved: Vec<_> = keys.into_iter()
+        let reserved: Vec<_> = keys
+            .into_iter()
             .filter(|key| self.reserved_upgrades.insert(key.clone()))
             .collect();
         if self.optional_depth == 0 {
@@ -439,7 +468,9 @@ fn target_skill(target: &ChainTarget) -> Option<&str> {
     }
 }
 fn slayer_currency<'a>(catalog: &'a GameCatalog, target: &CombatTarget) -> Option<&'a str> {
-    let CombatTarget::SlayerMaster(id) = target else { return None };
+    let CombatTarget::SlayerMaster(id) = target else {
+        return None;
+    };
     let currency = catalog.slayer_masters.get(id)?.reward_currency.as_str();
     (!currency.is_empty()).then_some(currency)
 }
@@ -544,13 +575,19 @@ impl Context<'_> {
         if result.died {
             return Err(SimError::UnsafeRoute(format!(
                 "{} caused a death",
-                result.danger.as_deref().unwrap_or_else(|| short(target_key(target)))
+                result
+                    .danger
+                    .as_deref()
+                    .unwrap_or_else(|| short(target_key(target)))
             )));
         }
         if result.lethal {
             return Err(SimError::UnsafeRoute(format!(
                 "{} has a lethal hit risk",
-                result.danger.as_deref().unwrap_or_else(|| short(target_key(target)))
+                result
+                    .danger
+                    .as_deref()
+                    .unwrap_or_else(|| short(target_key(target)))
             )));
         }
         if !result.complete {
@@ -635,10 +672,9 @@ impl Context<'_> {
                         }
                     }
                 }
-                if p.ledger.steps[start..]
-                    .iter()
-                    .any(|s| upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step))
-                {
+                if p.ledger.steps[start..].iter().any(|s| {
+                    upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step)
+                }) {
                     return Err(invalid(format!(
                         "{} would require an excluded optional skill",
                         c.label
@@ -721,8 +757,7 @@ impl Context<'_> {
                 p.bulk_offset += 1;
             }
             Op::BulkRaw { items, span_ops } => {
-                let base_seed =
-                    seed.wrapping_sub(p.ops.len().saturating_sub(p.bulk_offset) as u64);
+                let base_seed = seed.wrapping_sub(p.ops.len().saturating_sub(p.bulk_offset) as u64);
                 let step_start = p.ledger.steps.len();
                 let probe = search::run_ops(self, p, span_ops, base_seed)?;
                 let mut target = Stock::new();
@@ -824,9 +859,16 @@ impl Context<'_> {
                 if p.ledger.profile.has_completed_quest(id) {
                     return Ok(());
                 }
-                let quest = self.catalog().quests.get(id).ok_or_else(|| invalid("Unknown quest"))?;
+                let quest = self
+                    .catalog()
+                    .quests
+                    .get(id)
+                    .ok_or_else(|| invalid("Unknown quest"))?;
                 if !p.ledger.profile.claimable_quests.contains(id) {
-                    return Err(invalid(format!("Finish {} before claiming it", quest.display_name)));
+                    return Err(invalid(format!(
+                        "Finish {} before claiming it",
+                        quest.display_name
+                    )));
                 }
                 let (outputs, currencies_gained) =
                     purchases::quantities(&quest.rewards.items, &quest.rewards.currencies)?;
@@ -850,19 +892,33 @@ impl Context<'_> {
             Op::Ranch { order, required } => purchases::invest(self, p, order, *required, seed)?,
             Op::ReservePen { land, species } => {
                 let catalog = self.catalog();
-                let pen = p.ledger.profile.ranching.enclosures.get(land)
+                let pen = p
+                    .ledger
+                    .profile
+                    .ranching
+                    .enclosures
+                    .get(land)
                     .filter(|pen| pen.animals.iter().all(|a| a.count == 0))
                     .and_then(|pen| catalog.ranching_enclosures.get(&pen.enclosure_id))
                     .filter(|enc| enc.animals.contains(species))
                     .ok_or_else(|| invalid("The reserved enclosure is occupied or incompatible"))?;
-                let land_name = catalog.ranching_lands.get(land)
-                    .map_or_else(||short(land), |l| l.display_name.as_str());
-                let animal = catalog.ranching_animals.get(species)
+                let land_name = catalog
+                    .ranching_lands
+                    .get(land)
+                    .map_or_else(|| short(land), |l| l.display_name.as_str());
+                let animal = catalog
+                    .ranching_animals
+                    .get(species)
                     .ok_or_else(|| invalid("Missing Ranching species"))?;
                 p.ranching.reserved.insert(land.clone(), species.clone());
-                p.phase(start, "Milestone", format!(
-                    "Use {} on {} for {} only", pen.display_name, land_name, animal.display_name
-                ));
+                p.phase(
+                    start,
+                    "Milestone",
+                    format!(
+                        "Use {} on {} for {} only",
+                        pen.display_name, land_name, animal.display_name
+                    ),
+                );
             }
             Op::Guild { skill, rank, batch } => {
                 let before = p.ready();
@@ -886,9 +942,9 @@ impl Context<'_> {
                     || p.upgrade_count() > self.req.max_upgrades
                     || p.current_setup_hours() > self.req.setup_hours + 1e-9
                     || upgrades::excludes_training(self.catalog(), &self.req.excluded_skills, skill)
-                    || p.ledger.steps[start..]
-                        .iter()
-                        .any(|s| upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step))
+                    || p.ledger.steps[start..].iter().any(|s| {
+                        upgrades::excludes_step(self.catalog(), &self.req.excluded_skills, &s.step)
+                    })
                 {
                     return Err(invalid(
                         "Guild bonus could not be earned within the setup limits",
@@ -907,7 +963,12 @@ impl Context<'_> {
             }
             Op::Task(t) => self.task(p, t, seed)?,
             Op::Skill(b) => self.skill(p, b, seed)?,
-            Op::Block { candidate, hours, target, slayer_wallet } => {
+            Op::Block {
+                candidate,
+                hours,
+                target,
+                slayer_wallet,
+            } => {
                 self.block(p, candidate, target, *hours, *slayer_wallet, seed)?;
             }
         }
@@ -917,11 +978,205 @@ impl Context<'_> {
     }
 }
 
+fn default_true_guide() -> bool {
+    true
+}
+
+/// Transactionally replay a skill's Mastery Guild rank target (`rank_id`) starting from an
+/// existing validated `Ledger`, honoring `excluded_skills` and retrying around any detected
+/// lethal/death hazards. `step0_profile` must be the exact step-0 baseline profile before
+/// any `ledger.steps` ran so `refresh_found` / `refresh_statistics` never double-count prior
+/// step outputs. Never mutates the caller's `Ledger` on error or unsafe steps.
+pub(crate) fn run_mastery_on_ledger(
+    runner: &SimRunner,
+    step0_profile: &PlayerProfile,
+    ledger: &Ledger,
+    skill_id: &str,
+    rank_id: &str,
+    excluded_skills: &BTreeSet<String>,
+    token: &SimJobToken,
+) -> Result<Ledger> {
+    if upgrades::excludes_training(runner.catalog(), excluded_skills, skill_id) {
+        return Err(invalid(format!(
+            "Skill {skill_id} is excluded from training"
+        )));
+    }
+    let mreq = PlannerRequest {
+        profile: step0_profile.clone(),
+        goal: Goal::Mastery {
+            skill_id: skill_id.to_string(),
+            rank_id: Some(rank_id.to_string()),
+            min_thieving_success_chance: None,
+        },
+        max_upgrades: 0,
+        setup_hours: 0.0,
+        excluded_skills: excluded_skills.clone(),
+        deep: false,
+    };
+    let lease = runner
+        .cache()
+        .prices
+        .checkout_ref(runner.catalog(), &ledger.profile, token);
+    let mut avoided = BTreeSet::new();
+    let mut guild = crate::mastery::projections::Projections::default();
+    let start_step_len = ledger.steps.len();
+
+    for _attempt in 0..4usize {
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        let mut probes = lease.with_job_state(token, avoided.clone(), guild.clone());
+        if !excluded_skills.is_empty() {
+            probes = probes.with_excluded_skills(excluded_skills.clone());
+        }
+        let ctx = Context {
+            runner,
+            req: &mreq,
+            token,
+            plans: ledger::Plans::for_job_with_probes(&mreq.goal, probes),
+        };
+        let mut path = Path::new(&mreq);
+        path.ledger = ledger.clone();
+        match ctx.mastery_path(path, skill_id, Some(rank_id), None, 0.0) {
+            Ok(mut out) => {
+                // If incidental progress during leveling already earned enough points for
+                // `rank_id` (`points_needed == 0`), `mastery_path` returns immediately without
+                // writing the rank ID into `mastery_guild_ranks`. Verify via the authoritative
+                // mastery evaluator and claim every honestly earned rank up to `rank_id`!
+                if !out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id)
+                    && let Ok(report) = crate::mastery::plan_mastery_with_handoff_cost(
+                        runner.catalog(),
+                        &crate::mastery::MasteryRushRequest {
+                            profile: out.ledger.profile.clone(),
+                            skill_id: skill_id.to_string(),
+                            target_rank_id: Some(rank_id.to_string()),
+                            use_bank_stock: true,
+                            include_locked: true,
+                            min_thieving_success_chance: None,
+                        },
+                        Some(runner.cache()),
+                        token,
+                        0.0,
+                        &ctx.plans.probes,
+                        &out.ranching,
+                        out.ready(),
+                    )
+                    && let Some(target_summary) = report.target_rank.as_ref()
+                    && (target_summary.unlocked || report.points_needed == 0)
+                {
+                    let max_pct = target_summary.point_percent_required;
+                    for r in &report.all_ranks {
+                        if r.point_percent_required <= max_pct
+                            && (r.unlocked || report.earned_points >= r.required_points)
+                        {
+                            out.ledger
+                                .profile
+                                .unlock_mastery_guild_rank(skill_id, &r.id);
+                            for bonus in runner.catalog().mastery_guild_bonuses.values() {
+                                if bonus.requirements.iter().any(|req_item| {
+                                    matches!(
+                                        &req_item.kind,
+                                        mi2_data::requirements::RequirementKind::MasteryGuildRank {
+                                            skill_id: bs,
+                                            rank_id: br,
+                                        } if bs == skill_id && br == &r.id
+                                    )
+                                }) && mi2_data::requirements::evaluate_requirements(
+                                    &bonus.requirements,
+                                    &out.ledger.profile,
+                                    runner.catalog(),
+                                )
+                                .is_unlocked()
+                                    && out
+                                        .ledger
+                                        .profile
+                                        .mastery_guild_bonuses
+                                        .insert(bonus.id.clone())
+                                {
+                                    for it in &bonus.rewards.items {
+                                        let pool = &mut out.ledger.profile.owned_pool;
+                                        let n = pool
+                                            .bank_quantity(&it.item_id)
+                                            .saturating_add(it.quantity.max(0) as u64);
+                                        pool.set_bank_quantity(&it.item_id, n);
+                                        if pool.consumable_quantities.contains_key(&it.item_id) {
+                                            pool.set_consumable_quantity(&it.item_id, n);
+                                        }
+                                    }
+                                    for c in &bonus.rewards.currencies {
+                                        let pool = &mut out.ledger.profile.owned_pool;
+                                        pool.set_currency(
+                                            &c.currency_id,
+                                            pool.currency(&c.currency_id)
+                                                .saturating_add(c.quantity),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let rank_met = out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id);
+                let new_steps = &out.ledger.steps[start_step_len..];
+                let all_complete = new_steps.iter().all(|s| s.step.complete);
+                let trains_excluded = new_steps.iter().any(|s| {
+                    upgrades::excludes_step(runner.catalog(), excluded_skills, &s.step)
+                        || guide::matrix::xp_map_trains_excluded(
+                            runner.catalog(),
+                            excluded_skills,
+                            &s.step.xp_by_skill,
+                        )
+                });
+                if rank_met && all_complete && !trains_excluded {
+                    return Ok(out.ledger);
+                }
+                let new_hazards = ctx.plans.take_hazards();
+                let new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+                let prev_a = avoided.len();
+                let prev_f = guild.excluded.len();
+                avoided.extend(new_hazards);
+                for f in new_fights {
+                    if !guild.excluded.contains(&f) {
+                        guild.excluded.push(f);
+                    }
+                }
+                if avoided.len() == prev_a && guild.excluded.len() == prev_f {
+                    return Err(invalid(format!(
+                        "Mastery replay for {skill_id} did not satisfy rank {rank_id} cleanly"
+                    )));
+                }
+            }
+            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+            Err(err) => {
+                let new_hazards = ctx.plans.take_hazards();
+                let new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+                let prev_a = avoided.len();
+                let prev_f = guild.excluded.len();
+                avoided.extend(new_hazards);
+                for f in new_fights {
+                    if !guild.excluded.contains(&f) {
+                        guild.excluded.push(f);
+                    }
+                }
+                if avoided.len() == prev_a && guild.excluded.len() == prev_f {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(invalid(format!(
+        "Could not complete Mastery rank {rank_id} for {skill_id} without hazards"
+    )))
+}
+
 pub fn plan_route(
     runner: &SimRunner,
     req: &PlannerRequest,
     token: &SimJobToken,
 ) -> Result<PlannerReport> {
+    if matches!(req.goal, Goal::Guide { .. }) {
+        return guide::plan_guide(runner, req, token);
+    }
     let lease = runner
         .cache()
         .prices
@@ -978,7 +1233,12 @@ pub fn plan_route(
             lease.with_job_state(token, avoided.clone(), guild.clone()),
         );
         plans.fight_checks.clone_from(&fight_checks);
-        let retry = Context { runner, req, token, plans };
+        let retry = Context {
+            runner,
+            req,
+            token,
+            plans,
+        };
         retry.check()?;
         let mut alternative = search::search(&retry)?;
         new_hazards = retry.plans.take_hazards();

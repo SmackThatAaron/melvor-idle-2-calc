@@ -581,7 +581,15 @@ export function RouteResults({
                       )}
                       {Object.keys(s.outputs).length > 0 && (
                         <p className="route-ok">
-                          <b>Get</b> {amounts(s.outputs)}
+                          <b>Get</b>{" "}
+                          {Object.entries(s.outputs)
+                            .map(([id, n]) => {
+                              const req = s.required_outputs?.[id];
+                              return req && req > 0 && n > req
+                                ? `${name(id)} ×${formatNumber(n)} (req ${formatNumber(req)})`
+                                : `${name(id)} ×${formatNumber(n)}`;
+                            })
+                            .join(" · ")}
                         </p>
                       )}
                       {Object.keys(s.currencies_spent).length > 0 && (

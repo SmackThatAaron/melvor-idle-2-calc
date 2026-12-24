@@ -68,7 +68,11 @@ fn probe(ctx: &Context<'_>, row: &RankingCandidate) -> Vec<Probe> {
             }
             let mut probe_setup = setup.clone();
             crate::chain::access::promote_skill_for_probe(
-                catalog, profile, &mut probe_setup, target, false,
+                catalog,
+                profile,
+                &mut probe_setup,
+                target,
+                false,
             );
             let out = simulate_skill_trial(
                 catalog,
@@ -451,7 +455,12 @@ fn fights(
                 continue;
             }
             let evaluated = run_combat_order(
-                ctx, &Path::new(ctx.req), &cfg, &mut c, plan.duration_hours, |_, _| None,
+                ctx,
+                &Path::new(ctx.req),
+                &cfg,
+                &mut c,
+                plan.duration_hours,
+                |_, _| None,
             );
             if let Some(path) = s.take(evaluated)? {
                 s.candidates.push(path);
@@ -627,6 +636,7 @@ pub(super) fn recommend(ctx: &Context<'_>) -> Result<PlannerReport> {
     let mut report = PlannerReport {
         deep: ctx.req.deep,
         next: None,
+        guide: None,
         fastest: None,
         fewer_switches: None,
         alternatives: vec![],
@@ -706,7 +716,11 @@ pub(super) fn recommend(ctx: &Context<'_>) -> Result<PlannerReport> {
             match result {
                 Ok(route) if !progress.xp.is_empty() && progress.hours > 0. => {
                     progress.update_rates(&mut rates);
-                    finalists.push((route, progress, std::mem::take(&mut pilot_iter[cursor + idx].0.ops)));
+                    finalists.push((
+                        route,
+                        progress,
+                        std::mem::take(&mut pilot_iter[cursor + idx].0.ops),
+                    ));
                 }
                 Ok(_) => (),
                 Err(SimError::Cancelled) => return Err(SimError::Cancelled),

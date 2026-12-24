@@ -396,10 +396,20 @@ pub(crate) fn apply_astrology(
         // Imported saves may have explicit lifetime counters. Profiles
         // without those counters derive the totals from the unlocked sets.
         for (id, before, now) in [
-            ("MelvorBase:AstrologyTotalMinorNodesUnlocked",
-               original.as_ref().map_or(0,|s|s.unlocked_minor_nodes.len()),after.unlocked_minor_nodes.len()),
-            ("MelvorBase:AstrologyTotalMajorNodesUnlocked",
-               original.as_ref().map_or(0,|s|s.unlocked_major_nodes.len()),after.unlocked_major_nodes.len()),
+            (
+                "MelvorBase:AstrologyTotalMinorNodesUnlocked",
+                original
+                    .as_ref()
+                    .map_or(0, |s| s.unlocked_minor_nodes.len()),
+                after.unlocked_minor_nodes.len(),
+            ),
+            (
+                "MelvorBase:AstrologyTotalMajorNodesUnlocked",
+                original
+                    .as_ref()
+                    .map_or(0, |s| s.unlocked_major_nodes.len()),
+                after.unlocked_major_nodes.len(),
+            ),
         ] {
             if let Some(n) = profile.simple_statistics.get_mut(id) {
                 *n += now.saturating_sub(before) as f64;
@@ -583,10 +593,12 @@ pub(super) fn excludes_step(
     excluded: &BTreeSet<String>,
     step: &super::TimedStep,
 ) -> bool {
-    !excluded.is_empty() && (excludes_training(catalog, excluded, &step.skill_id)
-        || step.xp_by_skill.iter().any(|(skill, &xp)| {
-            xp > 0. && excludes_training(catalog, excluded, skill)
-        }))
+    !excluded.is_empty()
+        && (excludes_training(catalog, excluded, &step.skill_id)
+            || step
+                .xp_by_skill
+                .iter()
+                .any(|(skill, &xp)| xp > 0. && excludes_training(catalog, excluded, skill)))
 }
 
 fn allowed_source(source: &CandidateSource, excluded: &BTreeSet<String>) -> bool {
@@ -1930,7 +1942,12 @@ mod weight_tests {
     use super::*;
     use mi2_data::{ComponentModifier, ModifierBundle, StatKey};
 
-    fn comp(stats_type: &str, name: &str, value: f64, component: Option<&str>) -> ComponentModifier {
+    fn comp(
+        stats_type: &str,
+        name: &str,
+        value: f64,
+        component: Option<&str>,
+    ) -> ComponentModifier {
         ComponentModifier {
             stat: StatKey {
                 stats_type: stats_type.into(),
@@ -1956,11 +1973,21 @@ mod weight_tests {
             ),
             (
                 "MelvorBase:Artisan",
-                comp("MelvorBase:ArtisanAction", "PercentIngredientCost", -0.2, None),
+                comp(
+                    "MelvorBase:ArtisanAction",
+                    "PercentIngredientCost",
+                    -0.2,
+                    None,
+                ),
             ),
             (
                 "MelvorBase:Ranching",
-                comp("MelvorBase:RanchingAction", "PercentMaintenanceInterval", 0.5, None),
+                comp(
+                    "MelvorBase:RanchingAction",
+                    "PercentMaintenanceInterval",
+                    0.5,
+                    None,
+                ),
             ),
             (
                 COMBAT,
@@ -1972,11 +1999,21 @@ mod weight_tests {
             ),
             (
                 COMBAT,
-                comp("MelvorBase:Character", "FlatCombatStatValue", -2.0, Some("Enemy")),
+                comp(
+                    "MelvorBase:Character",
+                    "FlatCombatStatValue",
+                    -2.0,
+                    Some("Enemy"),
+                ),
             ),
             (
                 COMBAT,
-                comp("MelvorBase:Character", "PercentAttackInterval", 0.1, Some("Enemy")),
+                comp(
+                    "MelvorBase:Character",
+                    "PercentAttackInterval",
+                    0.1,
+                    Some("Enemy"),
+                ),
             ),
         ] {
             let bundle = ModifierBundle {

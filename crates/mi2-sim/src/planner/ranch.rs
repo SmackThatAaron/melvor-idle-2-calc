@@ -34,7 +34,7 @@ enum Action {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Investment {
+pub(crate) struct Investment {
     pub id: String,
     pub label: String,
     pub land: String,
@@ -2163,9 +2163,7 @@ mod tests {
         };
         let assert_err = |action: Action, costs: CostBundle, p: &PlayerProfile, needle: &str| {
             let mut copy = p.clone();
-            let err = inv(action, costs)
-                .apply(&cat, &mut copy)
-                .expect_err(needle);
+            let err = inv(action, costs).apply(&cat, &mut copy).expect_err(needle);
             assert!(
                 err.contains(needle),
                 "expected error containing {needle:?}, got {err:?}"
@@ -2216,7 +2214,10 @@ mod tests {
             "already unlocked",
         );
         let mut locked_with_rec = base_p.clone();
-        locked_with_rec.ranching.unlocked_lands.insert("Land2".into());
+        locked_with_rec
+            .ranching
+            .unlocked_lands
+            .insert("Land2".into());
         locked_with_rec.ranching.enclosures.insert(
             "Land1".into(),
             RanchingEnclosureAssignment {

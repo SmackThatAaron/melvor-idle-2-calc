@@ -9770,11 +9770,13 @@ fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
 
 #[test]
 fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
-    let cache_path =
-        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
-    let save_path = std::path::PathBuf::from(
-        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
-    );
+    let (Some(cache_path), Some(save_path)) = (
+        std::env::var_os("MI2_TEST_CATALOG").map(std::path::PathBuf::from),
+        std::env::var_os("MI2_TEST_PROFILE").map(std::path::PathBuf::from),
+    ) else {
+        eprintln!("Skipping live-save whole-activity test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)");
+        return;
+    };
     if !cache_path.exists() || !save_path.exists() {
         eprintln!("Skipping live-save whole-activity test (cache or profile not present)");
         return;
@@ -10020,11 +10022,13 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
 
 #[test]
 fn test_wave2_deep_mc_best_owned_sacrificial_anvil_and_upgrade_roi() {
-    let cache_path =
-        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
-    let save_path = std::path::PathBuf::from(
-        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
-    );
+    let (Some(cache_path), Some(save_path)) = (
+        std::env::var_os("MI2_TEST_CATALOG").map(std::path::PathBuf::from),
+        std::env::var_os("MI2_TEST_PROFILE").map(std::path::PathBuf::from),
+    ) else {
+        eprintln!("Skipping live-save Wave 2 test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)");
+        return;
+    };
     if !cache_path.exists() || !save_path.exists() {
         eprintln!("Skipping live-save Wave 2 test (cache or profile not present)");
         return;
@@ -10276,11 +10280,13 @@ fn live_hunting_no_bank_craft_ups_and_expanded_upgrade_roi() {
 
 #[test]
 fn test_live_save_two_stage_combat_rankings_speed_and_accuracy() {
-    let cache_path =
-        std::path::PathBuf::from("/home/aaron/.cache/melvor-idle-2-calc/MelvorBase.json");
-    let save_path = std::path::PathBuf::from(
-        "/home/aaron/.local/share/melvor-idle-2-calc/profiles/save_83c59cc0-d3e7-4ebd-b432-80efab8af0ad.json",
-    );
+    let (Some(cache_path), Some(save_path)) = (
+        std::env::var_os("MI2_TEST_CATALOG").map(std::path::PathBuf::from),
+        std::env::var_os("MI2_TEST_PROFILE").map(std::path::PathBuf::from),
+    ) else {
+        eprintln!("Skipping live-save two-stage combat test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)");
+        return;
+    };
     if !cache_path.exists() || !save_path.exists() {
         eprintln!("Skipping live-save two-stage combat test (cache or profile not present)");
         return;

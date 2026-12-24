@@ -666,9 +666,34 @@ impl AppState {
         req: PlannerRequest,
         token: SimJobToken,
     ) -> Result<PlannerReport, String> {
+        self.plan_route_with_callbacks(req, token, |_| {}, |_| {})
+    }
+
+    pub fn plan_route_with_callbacks<FP, FV>(
+        &self,
+        req: PlannerRequest,
+        token: SimJobToken,
+        on_progress: FP,
+        on_preview: FV,
+    ) -> Result<PlannerReport, String>
+    where
+        FP: FnMut(mi2_sim::planner::guide::GuideProgressEvent),
+        FV: FnMut(&PlannerReport),
+    {
         let (catalog, cache) = self.require_catalog()?;
         let runner = SimRunner::with_shared_cache(catalog, cache, req.profile.clone());
-        mi2_sim::planner::plan_route(&runner, &req, &token).map_err(|e| e.to_string())
+        if matches!(req.goal, mi2_sim::planner::Goal::Guide { .. }) {
+            mi2_sim::planner::guide::plan_guide_with_callbacks(
+                &runner,
+                &req,
+                &token,
+                on_progress,
+                on_preview,
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            mi2_sim::planner::plan_route(&runner, &req, &token).map_err(|e| e.to_string())
+        }
     }
 
     pub fn plan_mastery_rush_with_token(
@@ -678,14 +703,9 @@ impl AppState {
         on_progress: impl Fn(usize, usize, &str) + Sync,
     ) -> Result<MasteryRushReport, String> {
         let (catalog, cache) = self.require_catalog()?;
-        let mut rep = sim_plan_mastery_rush_with_progress(
-            &catalog,
-            &req,
-            Some(&cache),
-            &token,
-            &on_progress,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut rep =
+            sim_plan_mastery_rush_with_progress(&catalog, &req, Some(&cache), &token, &on_progress)
+                .map_err(|e| e.to_string())?;
         let resolve_thiev_icons = |adv: &mut ThievingSafetyAdvisory| {
             for sug in &mut adv.suggestions {
                 if let Some(icon) = sug.icon.as_deref()
@@ -1298,10 +1318,13 @@ pub async fn prewarm_upgrade_roi(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn plan_route(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     req: PlannerRequest,
     background: bool,
+    request_id: Option<String>,
 ) -> Result<PlannerReport, String> {
+    use tauri::Emitter;
     let channel = if background {
         SimChannel::Prewarm
     } else {
@@ -1309,11 +1332,57 @@ pub async fn plan_route(
     };
     let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
+    let emit_token = token.clone();
+    let preview_token = token.clone();
+    let req_id = request_id.unwrap_or_else(|| token.generation().to_string());
+    let req_id_progress = req_id.clone();
+    let req_id_preview = req_id;
+    let app_progress = app.clone();
+    let app_preview = app;
     run_blocking(move || {
+        let run_inner = |st: &Arc<AppState>| {
+            st.jobs().wait_emit_barrier(channel);
+            let st_progress = Arc::clone(st);
+            let st_preview = Arc::clone(st);
+            st.plan_route_with_callbacks(
+                req,
+                token,
+                move |ev| {
+                    if !background {
+                        st_progress
+                            .jobs()
+                            .emit_with_barrier(channel, &emit_token, || {
+                                let _ = app_progress.emit(
+                                    crate::jobs::EVENT_PLANNER_PROGRESS,
+                                    crate::jobs::PlannerProgressPayload {
+                                        request_id: req_id_progress.clone(),
+                                        event: ev,
+                                    },
+                                );
+                            });
+                    }
+                },
+                move |preview| {
+                    if !background {
+                        st_preview
+                            .jobs()
+                            .emit_with_barrier(channel, &preview_token, || {
+                                let _ = app_preview.emit(
+                                    crate::jobs::EVENT_PLANNER_PREVIEW,
+                                    crate::jobs::PlannerPreviewPayload {
+                                        request_id: req_id_preview.clone(),
+                                        report: Box::new(preview.clone()),
+                                    },
+                                );
+                            });
+                    }
+                },
+            )
+        };
         if background {
-            st.bg_pool.install(|| st.plan_route_with_token(req, token))
+            st.bg_pool.install(|| run_inner(&st))
         } else {
-            st.plan_route_with_token(req, token)
+            run_inner(&st)
         }
     })
     .await

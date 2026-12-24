@@ -242,7 +242,14 @@ fn gross_for(
                 measured
             }
         };
-        let new = pace(ctx, after, &setup(after, batch), &batch.target, n, SCREEN_SEED);
+        let new = pace(
+            ctx,
+            after,
+            &setup(after, batch),
+            &batch.target,
+            n,
+            SCREEN_SEED,
+        );
         let (Some(old), Some(new)) = (old, new) else {
             return 0.;
         };
@@ -653,7 +660,9 @@ impl Forecast<'_> {
     fn affordable_gates(&self, ctx: &Context<'_>, levels: &Levels) -> bool {
         let mut hours = 0.;
         for (id, level) in levels {
-            if upgrades::excludes_training(ctx.catalog(), &ctx.req.excluded_skills, id) || *level > 99 {
+            if upgrades::excludes_training(ctx.catalog(), &ctx.req.excluded_skills, id)
+                || *level > 99
+            {
                 return false;
             }
             let Some(tiers) = self.curves.get(id) else {
@@ -802,7 +811,8 @@ pub(super) fn compare(
     baseline: Option<&(Route, Progress, Vec<Op>)>,
 ) -> Result<Option<(Route, Progress, UpgradePayback)>> {
     let mut skills: BTreeSet<_> = training.keys().cloned().collect();
-    if ctx.catalog().skills.contains_key(ASTROLOGY) && !upgrades::excludes_training(ctx.catalog(), &ctx.req.excluded_skills, ASTROLOGY)
+    if ctx.catalog().skills.contains_key(ASTROLOGY)
+        && !upgrades::excludes_training(ctx.catalog(), &ctx.req.excluded_skills, ASTROLOGY)
     {
         skills.insert(ASTROLOGY.into());
     }

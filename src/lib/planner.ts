@@ -8,8 +8,17 @@ import type {
   SkillLoadout,
 } from "./types";
 
+export type GuideGoal = {
+  targets: Record<string, number>;
+  mastery_targets?: Record<string, string>;
+  max_all_masteries?: boolean;
+  allow_sell_surplus: boolean;
+  use_bank_stock: boolean;
+};
+
 export type PlannerGoal =
   | { Next: Record<string, never> }
+  | { Guide: GuideGoal }
   | { Level: { skill_id: string; level: number; pin?: ChainTarget | null } }
   | { Item: { item_id: string; quantity: number; final_bank: boolean } }
   | {
@@ -58,6 +67,7 @@ export interface PlanStep {
   currencies_gained: Stock;
   bank_withdrawals: Stock;
   leftovers: Stock;
+  required_outputs?: Stock;
   xp_by_skill: Stock;
   complete: boolean;
 }
@@ -144,6 +154,112 @@ export interface CombatSetup {
   actionable_reasons: string[];
   used_final_holdout: boolean;
 }
+export interface GuideProgressEvent {
+  stage: string;
+  stage_index: number;
+  stage_total: number;
+  fraction: number;
+  detail: string;
+  elapsed_ms: number;
+}
+
+export interface PlannerProgressPayload {
+  request_id: string;
+  event: GuideProgressEvent;
+}
+
+export interface PlannerPreviewPayload {
+  request_id: string;
+  report: PlannerReport;
+}
+
+export interface PassiveDirective {
+  lane: string;
+  activity_id: string;
+  label: string;
+  slots: number;
+  duration_hours: number;
+  supplies_needed: Stock;
+  expected_outputs: Stock;
+  expected_xp: number;
+  note: string;
+}
+
+export interface UnlockMilestone {
+  id: string;
+  kind: string;
+  label: string;
+  affected_skills: string[];
+  setup_hours: number;
+  saved_hours: number;
+  net_hours: number;
+  prereq_levels: Record<string, number>;
+  check_items?: string[];
+}
+
+export interface GuidePhase {
+  id: string;
+  title: string;
+  summary: string;
+  kind: string;
+  start_hours: number;
+  finish_hours: number;
+  duration_hours: number;
+  active_step_start: number;
+  active_step_end: number;
+  skills_advanced: Record<string, [number, number]>;
+  target_checkpoints: Record<string, number>;
+  synergies: string[];
+  unlocks_gained: UnlockMilestone[];
+  passive_directives: PassiveDirective[];
+}
+
+export interface NextActionCard {
+  phase_id: string;
+  step_index: number;
+  active_label: string;
+  active_skill_id: string;
+  active_actions: number;
+  active_hours: number;
+  next_interaction_hours: number;
+  collect_targets: Stock;
+  collect_required?: Stock;
+  passive_directives: PassiveDirective[];
+  upcoming_unlock?: string | null;
+  reason: string;
+}
+
+export interface GuideStrategy {
+  label: string;
+  route: RoutePlan;
+  macro_phases: GuidePhase[];
+  what_to_do_next?: NextActionCard | null;
+  unlock_summary: UnlockMilestone[];
+  synergy_highlights: string[];
+  passive_summary: PassiveDirective[];
+  total_hours: number;
+  active_hours: number;
+  passive_hours: number;
+  is_preview: boolean;
+  final_mastery_ranks?: Record<string, string[]>;
+}
+
+export interface GuideReport {
+  targets: Record<string, number>;
+  already_complete: Record<string, number>;
+  mastery_targets?: Record<string, string>;
+  already_complete_masteries?: Record<string, string>;
+  allow_sell_surplus: boolean;
+  use_bank_stock: boolean;
+  is_preview: boolean;
+  elapsed_ms: number;
+  fastest?: GuideStrategy | null;
+  fewer_switches?: GuideStrategy | null;
+  synergy_highlights: string[];
+  unlock_summary: UnlockMilestone[];
+  shadow_price_top_items: [string, number][];
+}
+
 export interface PlannerReport {
   next?: {
     at_99: number;
@@ -158,6 +274,7 @@ export interface PlannerReport {
       net_hours: number;
     } | null;
   } | null;
+  guide?: GuideReport | null;
   deep: boolean;
   fastest: RoutePlan | null;
   fewer_switches: RoutePlan | null;
@@ -172,12 +289,58 @@ const defaultUpgrades = { max_upgrades: 2, setup_hours: 8 };
 // A major Astrology node alone can require four minors. Leave room for
 // another investment while keeping specific-goal defaults unchanged.
 export const defaultNextUpgrades = { max_upgrades: 6, setup_hours: 24 };
+export const defaultGuideUpgrades = { max_upgrades: 10, setup_hours: 120 };
+
+export function defaultGuideSettings(
+  targets: Record<string, number> = {},
+  maxAllMasteries = false,
+): PlannerSettings {
+  return {
+    goal: {
+      Guide: {
+        targets,
+        mastery_targets: {},
+        max_all_masteries: maxAllMasteries,
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+      },
+    },
+    ...defaultGuideUpgrades,
+    excluded_skills: [],
+  };
+}
+
 // Match the Rust serde defaults. The planner, ranking badge and prewarm
 // history can all describe the same goal with different optional fields.
 export function canonicalSettings(settings: PlannerSettings): PlannerSettings {
   const { goal, max_upgrades, setup_hours, excluded_skills } = settings;
   let normalized = goal;
-  if ("Mastery" in goal) {
+  if ("Guide" in goal) {
+    const g = goal.Guide;
+    const sortedTargets: Record<string, number> = {};
+    for (const k of Object.keys(g.targets ?? {}).sort()) {
+      const v = g.targets[k];
+      if (Number.isInteger(v) && v >= 1 && v <= MAX_LIVE_SKILL_LEVEL) {
+        sortedTargets[k] = v;
+      }
+    }
+    const sortedMasteries: Record<string, string> = {};
+    for (const k of Object.keys(g.mastery_targets ?? {}).sort()) {
+      const v = g.mastery_targets?.[k];
+      if (typeof v === "string" && v.length > 0) {
+        sortedMasteries[k] = v;
+      }
+    }
+    normalized = {
+      Guide: {
+        targets: sortedTargets,
+        mastery_targets: sortedMasteries,
+        max_all_masteries: Boolean(g.max_all_masteries),
+        allow_sell_surplus: g.allow_sell_surplus ?? true,
+        use_bank_stock: g.use_bank_stock ?? true,
+      },
+    };
+  } else if ("Mastery" in goal) {
     const m = goal.Mastery;
     normalized = { Mastery: {
       skill_id: m.skill_id,
@@ -287,6 +450,67 @@ export function initialSpecificRoute(
   skill?: string | null,
   recent = rememberedRoutes(profile.id),
 ): PlannerSettings {
-  const previous = recent.find((s) => !("Next" in s.goal)) ?? defaultRoute(profile, catalog, skill);
-  return goal && !("Next" in goal) ? { ...previous, goal } : previous;
+  const previous =
+    recent.find((s) => !("Next" in s.goal) && !("Guide" in s.goal)) ??
+    defaultRoute(profile, catalog, skill);
+  return goal && !("Next" in goal) && !("Guide" in goal)
+    ? { ...previous, goal }
+    : previous;
+}
+
+export interface PinnedGuideRecord {
+  version: 1;
+  savedAtMs: number;
+  settings: PlannerSettings;
+  report: PlannerReport;
+  baselineLevels: Record<string, number>;
+  baselineBank: Record<string, number>;
+}
+
+const pinnedGuideKey = (profileId: string) => "mi2.activeGuide.v1." + profileId;
+
+export function loadPinnedGuide(profileId: string): PinnedGuideRecord | null {
+  try {
+    const raw = localStorage.getItem(pinnedGuideKey(profileId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PinnedGuideRecord;
+    if (parsed?.version !== 1 || !parsed.report?.guide) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function savePinnedGuide(
+  profileId: string,
+  settings: PlannerSettings,
+  report: PlannerReport,
+  profile: PlayerProfile,
+): void {
+  if (!report.guide || report.guide.is_preview) return;
+  try {
+    const baselineLevels: Record<string, number> = {};
+    for (const [sid, prog] of Object.entries(profile.skills)) {
+      baselineLevels[sid] = prog.level;
+    }
+    const record: PinnedGuideRecord = {
+      version: 1,
+      savedAtMs: Date.now(),
+      settings: canonicalSettings(settings),
+      report,
+      baselineLevels,
+      baselineBank: { ...profile.owned_pool.bank_quantities },
+    };
+    localStorage.setItem(pinnedGuideKey(profileId), JSON.stringify(record));
+  } catch {
+    /* Ignore storage quota errors gracefully. */
+  }
+}
+
+export function clearPinnedGuide(profileId: string): void {
+  try {
+    localStorage.removeItem(pinnedGuideKey(profileId));
+  } catch {
+    /* Ignore storage errors. */
+  }
 }

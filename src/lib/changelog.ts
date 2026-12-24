@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.15",
+    date: "2026-12-24",
+    title: "Tailored Leveling Guide (All-99 + Masteries), cross-skill synergy optimization & built-in supply buffers",
+    highlights: [
+      "Tailored Multi-Skill & All-99 Leveling Guide: new Guide planner builds an end-to-end phased roadmap from your live save across any mix of skills (All 99, Skilling, Combat, or Custom), combining multi-commodity flow LP planning, concurrent Farming/Ranching/Grain Mill passive lanes, ROI upgrade search (Shop upgrades, Mastery Guilds, Astrology, Quests, Gear, Potions, Slayer areas), and honest stateful Monte Carlo validation with live streaming progress and preview.",
+      "All Masteries + All 99 Skills support: added the All 99 + Masteries preset, Max Mastery Guild ranks toggle, and per-skill Mastery rank selectors so you can plan maxed Mastery Guilds alongside level 99s — complete with phase-tracked food prep, zero double-counting of BankItemFound/Agility statistics, and live .sav progress sync (including ready-to-claim Mastery ranks).",
+      "Major All-99 route optimizations: eliminated needless Meat Bait / raw-meat Hunting loops (trapless vs. trap/bait evaluation), prioritized cost-1 Prayer efficiency with safe bone-farming fallbacks, scaled high-yield Cooking food and top Magic spells, expanded Ranching to pick optimal multi-enclosure animals, and added mid-phase Herblore ingredient sourcing and full combat/passive unlock gating.",
+      "Built-in supply buffers: downstream safety buffers (4%) are now folded directly into each gathering/crafting step instead of emitting separate mini-buffer steps, displaying the buffered total alongside the exact technical requirement (e.g. Coal ×10,400 (req 10,000)) across the What To Do Next card, Phased Roadmap, and Route views. Cache bumped to v40.",
+    ],
+  },
+  {
     version: "0.1.14",
     date: "2026-12-22",
     title: "Navigation responsiveness, progressive table windowing, progress isolation & background compute throttling",

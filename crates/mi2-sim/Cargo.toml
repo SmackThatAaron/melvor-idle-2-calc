@@ -11,6 +11,7 @@ verify-stat-selection = []
 
 [dependencies]
 mi2-data = { path = "../mi2-data" }
+microlp.workspace = true
 rand_core.workspace = true
 rand_xoshiro.workspace = true
 rayon.workspace = true

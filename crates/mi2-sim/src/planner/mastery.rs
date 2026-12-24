@@ -34,7 +34,10 @@ fn is_item_goal(catalog: &GameCatalog, row: &MasteryRushTaskRow) -> bool {
 
 fn bundle_end(catalog: &GameCatalog, rows: &[MasteryRushTaskRow], start: usize) -> usize {
     let row = &rows[start];
-    if rows.get(start + 1).is_some_and(|r| r.supply_bill.parallel_pen) {
+    if rows
+        .get(start + 1)
+        .is_some_and(|r| r.supply_bill.parallel_pen)
+    {
         let mut end = start + 2;
         while end < rows.len() && rows[end].supply_bill.parallel_pen {
             end += 1;
@@ -58,9 +61,11 @@ fn bundle_end(catalog: &GameCatalog, rows: &[MasteryRushTaskRow], start: usize) 
         } else {
             !is_item_goal(catalog, row) && !is_item_goal(catalog, &rows[end])
         })
-        && (!matches!(row.best_activity_target, Some(ChainTarget::SkillAction(_) | ChainTarget::Combat(_)))
-            || (condition(catalog, &row.task_id).is_none()
-                && condition(catalog, &rows[end].task_id).is_none()))
+        && (!matches!(
+            row.best_activity_target,
+            Some(ChainTarget::SkillAction(_) | ChainTarget::Combat(_))
+        ) || (condition(catalog, &row.task_id).is_none()
+            && condition(catalog, &rows[end].task_id).is_none()))
         && rows[end].best_activity_target == row.best_activity_target
         && (passive || rows[end].best_activity_name == row.best_activity_name)
         && rows[end].supply_bill.setup == row.supply_bill.setup
@@ -76,7 +81,10 @@ fn planned_combat_blocks(catalog: &GameCatalog, rows: &[MasteryRushTaskRow]) -> 
     let mut start = 0;
     let mut blocks = 0;
     while start < rows.len() {
-        if matches!(rows[start].best_activity_target, Some(ChainTarget::Combat(_))) {
+        if matches!(
+            rows[start].best_activity_target,
+            Some(ChainTarget::Combat(_))
+        ) {
             blocks += 1;
         }
         start = bundle_end(catalog, rows, start);
@@ -103,7 +111,10 @@ fn achieved(
     let Some(task) = catalog.mastery_guild_tasks.get(id) else {
         return false;
     };
-    let saved = profile.mastery_guild_task_progress.get(skill).and_then(|m| m.get(id));
+    let saved = profile
+        .mastery_guild_task_progress
+        .get(skill)
+        .and_then(|m| m.get(id));
     if saved.is_some_and(|entry| entry.completed) {
         return true;
     }
@@ -146,7 +157,8 @@ fn achieved(
                 profile.ranching_animal_statistic(
                     d["Statistic"].as_str().unwrap_or_default(),
                     d["Animal"].as_str().unwrap_or_default(),
-                ) + 1e-9 >= target
+                ) + 1e-9
+                    >= target
             }
             Some("MelvorBase:SlayerMasterStatistic") => {
                 profile.slayer_master_statistic(
@@ -154,13 +166,15 @@ fn achieved(
                     d["Master"].as_str().unwrap_or_default(),
                 ) >= target
             }
-            Some("MelvorBase:AstrologyEventStatistic") => profile.astrology_event_statistic(
-                d["Statistic"].as_str().unwrap_or_default(),
-                d["Event"].as_str().unwrap_or_default()
-            ) >= target,
-            _ => journal_met(profile, cond).unwrap_or_else(||
+            Some("MelvorBase:AstrologyEventStatistic") => {
+                profile.astrology_event_statistic(
+                    d["Statistic"].as_str().unwrap_or_default(),
+                    d["Event"].as_str().unwrap_or_default(),
+                ) >= target
+            }
+            _ => journal_met(profile, cond).unwrap_or_else(|| {
                 crate::mastery::evaluate_condition_goal_progress(catalog, profile, cond).2
-            ),
+            }),
         };
     }
     task.goal.is_some()
@@ -248,9 +262,17 @@ impl Context<'_> {
             if progress.is_some_and(|entry| entry.completed)
                 || ((!task.has_trigger_goal || triggered)
                     && task.goal.is_none()
-                    && task.condition_goal.as_ref().map_or(task.has_trigger_goal, |cond| {
-                        crate::mastery::evaluate_condition_goal_progress(catalog, &p.ledger.profile, cond).2
-                    }))
+                    && task
+                        .condition_goal
+                        .as_ref()
+                        .map_or(task.has_trigger_goal, |cond| {
+                            crate::mastery::evaluate_condition_goal_progress(
+                                catalog,
+                                &p.ledger.profile,
+                                cond,
+                            )
+                            .2
+                        }))
             {
                 earned += points;
             }
@@ -391,40 +413,69 @@ impl Context<'_> {
     }
 
     fn finish_training(
-        &self, p:&mut Path, t:&Task, row:&MasteryRushTaskRow,
-        work:&crate::mastery::training::Work, seed:u64,
+        &self,
+        p: &mut Path,
+        t: &Task,
+        row: &MasteryRushTaskRow,
+        work: &crate::mastery::training::Work,
+        seed: u64,
     ) -> Result<()> {
-        let catalog=self.catalog();
-        if let Some(equip)=&work.equip {
-            let id=&equip.item;
-            if !upgrades::profile_owns(&p.ledger.profile,id) {
-                self.procure(p,&Stock::from([(id.clone(),1)]),seed)?;
+        let catalog = self.catalog();
+        if let Some(equip) = &work.equip {
+            let id = &equip.item;
+            if !upgrades::profile_owns(&p.ledger.profile, id) {
+                self.procure(p, &Stock::from([(id.clone(), 1)]), seed)?;
             }
-            let profile=&mut p.ledger.profile;
-            let item=catalog.items.get(id).ok_or_else(||invalid("Unknown guild equipment"))?;
-            if !upgrades::profile_owns(profile,id)
-                || !upgrades::gear_requirements_met(catalog,profile,&equip.skill,item,&equip.slot)
+            let profile = &mut p.ledger.profile;
+            let item = catalog
+                .items
+                .get(id)
+                .ok_or_else(|| invalid("Unknown guild equipment"))?;
+            if !upgrades::profile_owns(profile, id)
+                || !upgrades::gear_requirements_met(
+                    catalog,
+                    profile,
+                    &equip.skill,
+                    item,
+                    &equip.slot,
+                )
             {
-                return Err(invalid(format!("Cannot equip {}",item.display_name)));
+                return Err(invalid(format!("Cannot equip {}", item.display_name)));
             }
             // A deliberate equip event, followed by a return to the old kit.
             // All matching guilds observe the same event. No attacks, ammunition
             // charges or permanent loadout changes are assumed here.
-            let trigger=&catalog.mastery_guild_triggers[&row.task_id];
-            for (other,g) in &catalog.mastery_guild_triggers {
-                if g != trigger {continue;}
-                if let Some(sid)=catalog.mastery_guild_tasks.get(other).and_then(|task|task.skill_id.as_ref()){
-                    let entry=profile.mastery_guild_task_progress.entry(sid.clone()).or_default().entry(other.clone()).or_default();
-                    entry.trigger_met=true;
-                    entry.completed=true;
-                    entry.progress=1.;
+            let trigger = &catalog.mastery_guild_triggers[&row.task_id];
+            for (other, g) in &catalog.mastery_guild_triggers {
+                if g != trigger {
+                    continue;
+                }
+                if let Some(sid) = catalog
+                    .mastery_guild_tasks
+                    .get(other)
+                    .and_then(|task| task.skill_id.as_ref())
+                {
+                    let entry = profile
+                        .mastery_guild_task_progress
+                        .entry(sid.clone())
+                        .or_default()
+                        .entry(other.clone())
+                        .or_default();
+                    entry.trigger_met = true;
+                    entry.completed = true;
+                    entry.progress = 1.;
                 }
             }
-            p.phase(p.ledger.steps.len(),"Milestone",row.detail.clone());
+            p.phase(p.ledger.steps.len(), "Milestone", row.detail.clone());
         }
-        if work.legs.iter().any(|l|matches!(l.target,SkillActionTarget::Astrology {..})){
-            work.apply_nodes(catalog,&mut p.ledger.profile).map_err(invalid)?;
-            p.phase(p.ledger.steps.len(),"Milestone",t.label.clone());
+        if work
+            .legs
+            .iter()
+            .any(|l| matches!(l.target, SkillActionTarget::Astrology { .. }))
+        {
+            work.apply_nodes(catalog, &mut p.ledger.profile)
+                .map_err(invalid)?;
+            p.phase(p.ledger.steps.len(), "Milestone", t.label.clone());
         }
         Ok(())
     }
@@ -464,13 +515,12 @@ impl Context<'_> {
             // Neither an estimated duration nor an incidental projection
             // earns credit. The replay must have crossed this exact threshold.
             if !achieved(
-                    self.catalog(),
-                    profile,
-                    &t.skill,
-                    &row.task_id,
-                    row.target_progress,
-                )
-            {
+                self.catalog(),
+                profile,
+                &t.skill,
+                &row.task_id,
+                row.target_progress,
+            ) {
                 return Err(invalid(format!("{} stopped short", row.title)));
             }
             let entry = profile
@@ -533,7 +583,7 @@ impl Context<'_> {
             label: String::new(),
             rows: vec![],
             milestone: None,
-                combat: None,
+            combat: None,
         }));
         self.advance(&mut path, &init, SEED)?;
         let mut wanted = rank.map(str::to_owned);
@@ -542,8 +592,12 @@ impl Context<'_> {
         let mut fight_count = 0;
         // A replay can diverge from the rate projection after each funded
         // task. Each extra restart below completes at least one new task.
-        let tasks = self.catalog().mastery_guild_tasks.values()
-            .filter(|task|task.skill_id.as_deref() == Some(skill)).count();
+        let tasks = self
+            .catalog()
+            .mastery_guild_tasks
+            .values()
+            .filter(|task| task.skill_id.as_deref() == Some(skill))
+            .count();
         for _ in 0..=self.catalog().mastery_guild_ranks.len() + tasks + 3 {
             self.check()?;
             let report = plan_mastery_with_handoff_cost(
@@ -612,39 +666,56 @@ impl Context<'_> {
                 }
                 let gained = (report.earned_points - milestone.earned).max(0);
                 let initial = (goal.required_points - milestone.earned).max(0);
-                let mut blocked: Vec<_> = report.all_tasks.iter().filter_map(|r| {
-                    let reason = r.lock_reason.as_deref()?;
-                    Some((r, reason))
-                }).collect();
+                let mut blocked: Vec<_> = report
+                    .all_tasks
+                    .iter()
+                    .filter_map(|r| {
+                        let reason = r.lock_reason.as_deref()?;
+                        Some((r, reason))
+                    })
+                    .collect();
                 // Lead with an attempted task or a concrete gate, then a
                 // different example. A failed search does not prove that
                 // all other methods are impossible.
-                blocked.sort_by_key(|(r, reason)| (
-                    r.current_progress <= 0.,
-                    reason.starts_with("No matching opponent") || reason.starts_with("No currently unlocked"),
-                    r.status == crate::mastery::MasteryTaskStatus::ManualOrRng,
-                ));
+                blocked.sort_by_key(|(r, reason)| {
+                    (
+                        r.current_progress <= 0.,
+                        reason.starts_with("No matching opponent")
+                            || reason.starts_with("No currently unlocked"),
+                        r.status == crate::mastery::MasteryTaskStatus::ManualOrRng,
+                    )
+                });
                 let mut hints = Vec::new();
                 let mut seen = BTreeSet::new();
                 for (r, reason) in blocked {
                     if seen.insert(reason) {
                         hints.push(format!("{} — {reason}", r.title));
-                        if hints.len() == 2 { break; }
+                        if hints.len() == 2 {
+                            break;
+                        }
                     }
                 }
                 if hints.is_empty() {
-                    hints.push("Check tasks that require manual progress or have no measured rate.".to_string());
+                    hints.push(
+                        "Check tasks that require manual progress or have no measured rate."
+                            .to_string(),
+                    );
                 }
                 return Err(invalid(format!(
                     "This route earned {gained} of {initial} additional points toward {}. The rank needs {} more. {}",
-                    goal.display_name, report.points_needed, hints.join(" · ")
+                    goal.display_name,
+                    report.points_needed,
+                    hints.join(" · ")
                 )));
             }
             let rows = report.recommended_steps;
-            let finished_fights = path.ops.iter().filter(|op| {
-                matches!(op, Op::Task(task) if task.combat.is_some())
-            }).count();
-            fight_count = fight_count.max(finished_fights + planned_combat_blocks(self.catalog(), &rows));
+            let finished_fights = path
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Task(task) if task.combat.is_some()))
+                .count();
+            fight_count =
+                fight_count.max(finished_fights + planned_combat_blocks(self.catalog(), &rows));
             let mut start = 0;
             let mut restart = false;
             let mut earned_in_replay = false;
@@ -652,9 +723,17 @@ impl Context<'_> {
                 let row = &rows[start];
                 // A projected incidental drop might not arrive on this roll.
                 // Recompute its outstanding work from the funded replay.
-                if start > 0 && row.best_activity_target.is_none()
-                    && row.supply_bill.training.is_none() && row.remaining_progress <= 0.
-                    && !achieved(self.catalog(), &path.ledger.profile, skill, &row.task_id, row.target_progress)
+                if start > 0
+                    && row.best_activity_target.is_none()
+                    && row.supply_bill.training.is_none()
+                    && row.remaining_progress <= 0.
+                    && !achieved(
+                        self.catalog(),
+                        &path.ledger.profile,
+                        skill,
+                        &row.task_id,
+                        row.target_progress,
+                    )
                 {
                     restart = true;
                     break;
@@ -677,14 +756,16 @@ impl Context<'_> {
                         }
                         let op = Op::Skill(Box::new(supplies::Batch {
                             target: leg.target.clone(),
-                            setup: leg.setup.clone().unwrap_or_else(|| path.ledger.profile.loadout_for_skill(leg.target.skill_id())),
+                            setup: leg.setup.clone().unwrap_or_else(|| {
+                                path.ledger.profile.loadout_for_skill(leg.target.skill_id())
+                            }),
                             stop: leg.stop.clone(),
                             label: leg.label.clone(),
                             buffer: None,
                             item_statistic: None,
-                            guard_hours: Some((leg.hours*12.).clamp(8.,10_000.)),
+                            guard_hours: Some((leg.hours * 12.).clamp(8., 10_000.)),
                         }));
-                        let seed=SEED + path.ops.len() as u64;
+                        let seed = SEED + path.ops.len() as u64;
                         self.advance(&mut path, &op, seed)?;
                     }
                 } else if let Some(ChainTarget::SkillAction(target)) = &row.best_activity_target {
@@ -709,9 +790,14 @@ impl Context<'_> {
                             skill_id: Some(skill.into()),
                             target_level: row.target_progress as u32,
                         })
-                    } else if let Some(cond) = cond.filter(|c| c["Type"] == "MelvorBase:AstrologyEventStatistic") {
+                    } else if let Some(cond) =
+                        cond.filter(|c| c["Type"] == "MelvorBase:AstrologyEventStatistic")
+                    {
                         Some(StopCondition::AstrologyObservation {
-                            event_id: cond["Data"]["Event"].as_str().ok_or_else(||invalid("Missing event"))?.into(),
+                            event_id: cond["Data"]["Event"]
+                                .as_str()
+                                .ok_or_else(|| invalid("Missing event"))?
+                                .into(),
                             count: row.target_progress.ceil() as u64,
                         })
                     } else if let Some(c) = item_goal {
@@ -756,7 +842,7 @@ impl Context<'_> {
                         }));
                         let seed = SEED + path.ops.len() as u64;
                         self.advance(&mut path, &op, seed)?;
-                        }
+                    }
                 }
                 let mut task = Task {
                     skill: skill.into(),
@@ -785,7 +871,7 @@ impl Context<'_> {
                         label: String::new(),
                         rows: vec![],
                         milestone: Some(milestone),
-                combat: None,
+                        combat: None,
                     }));
                     self.advance(&mut path, &op, seed + 1)?;
                     if points >= goal.required_points {
@@ -798,10 +884,12 @@ impl Context<'_> {
                 // or later than its rate estimate. Reprice the remaining
                 // bundles from the replayed bank, XP and available methods.
                 if end < rows.len()
-                    && bundle.last().and_then(|r|r.level_after_step)
-                        .is_some_and(|level|level != path.ledger.profile.skill_level(skill))
+                    && bundle
+                        .last()
+                        .and_then(|r| r.level_after_step)
+                        .is_some_and(|level| level != path.ledger.profile.skill_level(skill))
                 {
-                    restart=true;
+                    restart = true;
                     break;
                 }
                 start = end;
@@ -976,7 +1064,12 @@ mod tests {
         let mut goal = logs(8);
         goal["Data"]["Statistic"] = json!(STAT);
         let path = replay_with(&[goal], profile, |catalog| {
-            catalog.woodcutting_recipes.get_mut(TREE).unwrap().product.quantity = 2;
+            catalog
+                .woodcutting_recipes
+                .get_mut(TREE)
+                .unwrap()
+                .product
+                .quantity = 2;
         });
         assert_eq!(path.ledger.steps.len(), 1);
         assert_eq!(path.ledger.steps[0].step.actions, 3);
@@ -990,8 +1083,20 @@ mod tests {
         let mut goal = logs(7);
         goal["Data"]["Statistic"] = json!("MelvorBase:WoodcuttingItemGained");
         let path = replay(&[cuts(10), goal], Default::default());
-        assert_eq!(path.ledger.steps.iter().map(|s|s.step.actions).sum::<u64>(), 10);
-        assert_eq!(path.ledger.profile.item_statistic("MelvorBase:WoodcuttingItemGained", LOG), 10.);
+        assert_eq!(
+            path.ledger
+                .steps
+                .iter()
+                .map(|s| s.step.actions)
+                .sum::<u64>(),
+            10
+        );
+        assert_eq!(
+            path.ledger
+                .profile
+                .item_statistic("MelvorBase:WoodcuttingItemGained", LOG),
+            10.
+        );
     }
 
     #[test]
@@ -1003,13 +1108,16 @@ mod tests {
             let tree = c.woodcutting_recipes.get_mut(TREE).unwrap();
             tree.base_max_health = 5;
             tree.random_products_per_hit.push(mi2_data::ChanceItemQty {
-                item_id: "test:Stick".into(), quantity: 2, chance: 1., is_collectable: false,
+                item_id: "test:Stick".into(),
+                quantity: 2,
+                chance: 1.,
+                is_collectable: false,
             });
         });
         let hit = &path.ledger.steps[0].step;
-        assert_eq!((hit.sub_actions,hit.actions),(1,0));
-        assert_eq!(hit.outputs["test:Stick"],2);
-        assert_eq!(path.ledger.profile.owned_pool.bank_quantity(LOG),0);
+        assert_eq!((hit.sub_actions, hit.actions), (1, 0));
+        assert_eq!(hit.outputs["test:Stick"], 2);
+        assert_eq!(path.ledger.profile.owned_pool.bank_quantity(LOG), 0);
     }
 
     #[test]
@@ -1021,26 +1129,45 @@ mod tests {
         let path = replay_with(&[logs(1), second], profile, |catalog| {
             // The first whole cut pays both logs and 25 XP, enough to
             // unlock the faster tree before the second item batch.
-            catalog.woodcutting_recipes.get_mut(TREE).unwrap().product.quantity=2;
-            for (id, interval, locked) in [("test:Slow", 10_000.,false),("test:Fast",1_000.,true)] {
-                let mut tree=catalog.woodcutting_recipes[TREE].clone();
-                tree.id=id.into();
-                tree.display_name=id.into();
-                tree.product=ItemQty { item_id:"test:NewLog".into(), quantity:1 };
-                tree.base_interval=interval;
-                tree.base_experience=0.;
+            catalog
+                .woodcutting_recipes
+                .get_mut(TREE)
+                .unwrap()
+                .product
+                .quantity = 2;
+            for (id, interval, locked) in
+                [("test:Slow", 10_000., false), ("test:Fast", 1_000., true)]
+            {
+                let mut tree = catalog.woodcutting_recipes[TREE].clone();
+                tree.id = id.into();
+                tree.display_name = id.into();
+                tree.product = ItemQty {
+                    item_id: "test:NewLog".into(),
+                    quantity: 1,
+                };
+                tree.base_interval = interval;
+                tree.base_experience = 0.;
                 if locked {
                     tree.requirements.push(mi2_data::requirements::Requirement {
-                        kind: RequirementKind::Level {skill_id:SKILL.into(),level:2},is_or:false,
+                        kind: RequirementKind::Level {
+                            skill_id: SKILL.into(),
+                            level: 2,
+                        },
+                        is_or: false,
                     });
                 }
-                catalog.woodcutting_recipes.insert(id.into(),tree);
+                catalog.woodcutting_recipes.insert(id.into(), tree);
             }
         });
-        let actions=path.ledger.steps.iter().map(|s|(s.step.activity_id.as_str(),s.step.actions)).collect::<Vec<_>>();
-        assert!(actions.contains(&("test:Fast",5)),"{actions:?}");
-        assert!(!actions.iter().any(|(id,_)|*id=="test:Slow"));
-        assert_eq!(path.ledger.profile.owned_pool.bank_quantity(LOG),2);
+        let actions = path
+            .ledger
+            .steps
+            .iter()
+            .map(|s| (s.step.activity_id.as_str(), s.step.actions))
+            .collect::<Vec<_>>();
+        assert!(actions.contains(&("test:Fast", 5)), "{actions:?}");
+        assert!(!actions.iter().any(|(id, _)| *id == "test:Slow"));
+        assert_eq!(path.ledger.profile.owned_pool.bank_quantity(LOG), 2);
     }
 
     #[test]
@@ -1064,13 +1191,19 @@ mod tests {
     #[test]
     fn legacy_non_trigger_progress_cannot_promote_a_partial_task() {
         let mut profile = PlayerProfile::default();
-        let saved = profile.mastery_guild_task_progress.entry(SKILL.into()).or_default();
+        let saved = profile
+            .mastery_guild_task_progress
+            .entry(SKILL.into())
+            .or_default();
         for i in 0..2 {
-            saved.insert(format!("task{i}"), mi2_data::MasteryTaskProgress {
-                progress: 1.,
-                completed: false,
-                trigger_met: true,
-            });
+            saved.insert(
+                format!("task{i}"),
+                mi2_data::MasteryTaskProgress {
+                    progress: 1.,
+                    completed: false,
+                    trigger_met: true,
+                },
+            );
         }
         let mut second = cuts(5);
         second["Data"]["Recipe"] = json!("MelvorBase:SecondTree");

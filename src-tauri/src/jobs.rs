@@ -8,6 +8,7 @@ use mi2_data::GameCatalog;
 use mi2_data::profile::PlayerProfile;
 use mi2_sim::chain::{ChainRequest, ChainSimulationReport, ObjectiveMetric};
 use mi2_sim::combat::MicroBracketCache;
+use mi2_sim::planner::{PlannerReport, guide::GuideProgressEvent};
 use mi2_sim::runner::{
     RankingSimOptions, SimError, SimJobToken, SimProgressEvent, SimRunner, SkillRankingRow,
 };
@@ -25,6 +26,8 @@ pub const EVENT_RANKINGS_COMPLETE: &str = "rankings:complete";
 pub const EVENT_RANKINGS_ERROR: &str = "rankings:error";
 pub const EVENT_PREWARM_PROGRESS: &str = "prewarm:progress";
 pub const EVENT_MASTERY_PROGRESS: &str = "mastery:progress";
+pub const EVENT_PLANNER_PROGRESS: &str = "planner:progress";
+pub const EVENT_PLANNER_PREVIEW: &str = "planner:preview";
 pub const EVENT_SYNC_STATUS: &str = "sync:status";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,6 +123,18 @@ pub struct MasteryProgressPayload {
     pub done: usize,
     pub total: usize,
     pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannerProgressPayload {
+    pub request_id: String,
+    pub event: GuideProgressEvent,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlannerPreviewPayload {
+    pub request_id: String,
+    pub report: Box<PlannerReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,6 +413,26 @@ impl JobCoordinator {
             }
             other => self.channel_ctrl(other).wait_emit_barrier(),
         }
+    }
+
+    /// Runs `emit` under the channel's emit barrier mutex if `token` is still current.
+    /// Prevents cancelled or superseded jobs from emitting stale streaming IPC events.
+    pub fn emit_with_barrier<F: FnOnce()>(
+        &self,
+        channel: SimChannel,
+        token: &SimJobToken,
+        emit: F,
+    ) -> bool {
+        if token.is_cancelled() {
+            return false;
+        }
+        let ctrl = self.channel_ctrl(channel);
+        let _guard = ctrl.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if token.is_cancelled() {
+            return false;
+        }
+        emit();
+        true
     }
 
     pub fn next_token(&self, channel: SimChannel) -> SimJobToken {

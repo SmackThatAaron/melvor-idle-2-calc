@@ -263,11 +263,19 @@ impl Context<'_> {
                 let res = result
                     .ok_or_else(|| invalid(format!("{} has no feasible harvest", row.title)))?;
                 if let Some(supplied) = &row.supply_bill.supplied_treats
-                    && let Some(animal) = catalog.ranching_animals.get(plan.allocations[0].demand.target.target_id())
+                    && let Some(animal) = catalog
+                        .ranching_animals
+                        .get(plan.allocations[0].demand.target.target_id())
                 {
                     for treat in &animal.treats {
                         let id = &treat.item_id;
-                        if supplied.contains(id) || animal.eats.iter().chain(&animal.purchase_costs.items).any(|i| &i.item_id == id) {
+                        if supplied.contains(id)
+                            || animal
+                                .eats
+                                .iter()
+                                .chain(&animal.purchase_costs.items)
+                                .any(|i| &i.item_id == id)
+                        {
                             continue;
                         }
                         if let Some(&spent) = res.ingredients_consumed.get(id) {
@@ -357,7 +365,10 @@ impl Context<'_> {
             };
             let label = if let Some(animal) = catalog.ranching_animals.get(target.target_id())
                 && row.supply_bill.supplied_treats.is_some()
-                && !animal.treats.iter().any(|t| result.ingredients_consumed.contains_key(&t.item_id))
+                && !animal
+                    .treats
+                    .iter()
+                    .any(|t| result.ingredients_consumed.contains_key(&t.item_id))
             {
                 label.replace("(with treats)", "(no treats)")
             } else {
@@ -438,7 +449,12 @@ impl Context<'_> {
     }
 
     pub(super) fn passive_task(&self, p: &mut Path, t: &Task, seed: u64) -> Result<()> {
-        if !t.rows.iter().any(|row| row.supply_bill.supplied_treats.as_ref().is_some_and(|ids| !ids.is_empty())) {
+        if !t.rows.iter().any(|row| {
+            row.supply_bill
+                .supplied_treats
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+        }) {
             return self.run_passive_task(p, t, seed);
         }
         // A fast quote can still lose a check-in after procurement. Compare

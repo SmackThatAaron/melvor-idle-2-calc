@@ -54,7 +54,10 @@ pub(crate) fn elapsed(
     mut starts: Option<&mut BTreeMap<usize, f64>>,
 ) -> Option<TrialTiming> {
     if passive <= 0. && schedule.is_continuous() {
-        return Some(TrialTiming { elapsed: active, passive: 0. });
+        return Some(TrialTiming {
+            elapsed: active,
+            passive: 0.,
+        });
     }
     let clock = Clock::new(schedule, &plan.active_working_profile).ok()?;
     let mut check_ins = CheckIns::default();
@@ -175,5 +178,8 @@ pub(crate) fn elapsed(
         left -= 1;
         elapsed = elapsed.max(finish);
     }
-    Some(TrialTiming { elapsed, passive: passive_hours })
+    Some(TrialTiming {
+        elapsed,
+        passive: passive_hours,
+    })
 }

@@ -24,16 +24,25 @@ impl Context<'_> {
     ) -> Vec<crate::runner::RankingCandidate> {
         let thieving = skill.is_none_or(|id| id == "MelvorBase:Thieving");
         let mut rows = self.runner.enumerate_ranking_candidates(
-            profile, skill, include_locked || thieving, false,
+            profile,
+            skill,
+            include_locked || thieving,
+            false,
         );
         if thieving {
             for row in &mut rows {
-                if let ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id }) = &row.target
-                    && row.requirement_status.unmet().iter().any(|r|
-                        matches!(r.kind.as_str(), "ToolbeltItemEquipped" | "OrGroup"))
+                if let ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id }) =
+                    &row.target
+                    && row
+                        .requirement_status
+                        .unmet()
+                        .iter()
+                        .any(|r| matches!(r.kind.as_str(), "ToolbeltItemEquipped" | "OrGroup"))
                 {
                     row.requirement_status = crate::chain::access::thieving_training_status(
-                        self.catalog(), profile, recipe_id,
+                        self.catalog(),
+                        profile,
+                        recipe_id,
                     );
                 }
             }
@@ -74,7 +83,9 @@ fn plannable_gates(status: &RequirementStatus, profile: &PlayerProfile) -> bool 
     status.unmet().iter().all(|r| {
         matches!(r.kind.as_str(), "Level" | "ShopPurchase")
             || (r.kind == "QuestComplete"
-                && r.target_id.as_ref().is_some_and(|id| profile.claimable_quests.contains(id)))
+                && r.target_id
+                    .as_ref()
+                    .is_some_and(|id| profile.claimable_quests.contains(id)))
     })
 }
 fn gate(status: &RequirementStatus, skill: &str) -> Option<u32> {
@@ -88,7 +99,11 @@ fn gate(status: &RequirementStatus, skill: &str) -> Option<u32> {
 // Training this skill can only clear a checkpoint when every remaining
 // prerequisite is one of its own levels. Other gates are planned separately.
 fn reachable_level(status: &RequirementStatus, skill: &str) -> Option<u32> {
-    if status.unmet().iter().any(|r| r.kind != "Level" || r.target_id.as_deref() != Some(skill)) {
+    if status
+        .unmet()
+        .iter()
+        .any(|r| r.kind != "Level" || r.target_id.as_deref() != Some(skill))
+    {
         return None;
     }
     gate(status, skill)
@@ -112,14 +127,26 @@ fn op_target(op: &Op) -> Option<ChainTarget> {
 /// A random payout or earlier incidental progress may shorten a mastery
 /// batch. Keep using the last funded method only until the next method's
 /// level gate is met. Other requirements must still be satisfied normally.
-fn cover_guild_level_gap(ctx: &Context<'_>, path: &mut Path, next: &supplies::Batch, seed: u64) -> Result<()> {
+fn cover_guild_level_gap(
+    ctx: &Context<'_>,
+    path: &mut Path,
+    next: &supplies::Batch,
+    seed: u64,
+) -> Result<()> {
     let skill = next.target.skill_id();
     let catalog = ctx.catalog();
     let profile = &path.ledger.profile;
-    let Some(mut prior) = path.ops.iter().rev().find_map(|op| match op {
-        Op::Skill(b) if b.target.skill_id() == skill => Some(b),
-        _ => None,
-    }).filter(|b| b.target.target_id() != next.target.target_id()).cloned() else {
+    let Some(mut prior) = path
+        .ops
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Op::Skill(b) if b.target.skill_id() == skill => Some(b),
+            _ => None,
+        })
+        .filter(|b| b.target.target_id() != next.target.target_id())
+        .cloned()
+    else {
         return Ok(());
     };
     if next.done(catalog, profile) {
@@ -128,18 +155,29 @@ fn cover_guild_level_gap(ctx: &Context<'_>, path: &mut Path, next: &supplies::Ba
     let (_, _, _, next_label, requirements) =
         crate::chain::skill_target_to_root_source(catalog, &next.target).map_err(invalid)?;
     let status = mi2_data::requirements::evaluate_requirements(&requirements, profile, catalog);
-    let Some(level) = reachable_level(&status, skill) else { return Ok(()) };
-    let (_, _, _, previous_label, _) = crate::chain::skill_target_to_root_source(catalog, &prior.target).map_err(invalid)?;
-    prior.stop = StopCondition::TargetLevel { skill_id: Some(skill.into()), target_level: level };
+    let Some(level) = reachable_level(&status, skill) else {
+        return Ok(());
+    };
+    let (_, _, _, previous_label, _) =
+        crate::chain::skill_target_to_root_source(catalog, &prior.target).map_err(invalid)?;
+    prior.stop = StopCondition::TargetLevel {
+        skill_id: Some(skill.into()),
+        target_level: level,
+    };
     prior.item_statistic = None;
     prior.buffer = None;
     prior.guard_hours = None;
     prior.label = format!("Continue {previous_label} to level {level} for {next_label}");
-    if !profile.afk_schedule.is_continuous() || matches!(prior.target, SkillActionTarget::Hunting { .. }) {
+    if !profile.afk_schedule.is_continuous()
+        || matches!(prior.target, SkillActionTarget::Hunting { .. })
+    {
         prior.calibrate(ctx, profile)?;
     }
     let action = Op::Gate {
-        skill: skill.into(), level, required: true, actions: vec![Op::Skill(prior)]
+        skill: skill.into(),
+        level,
+        required: true,
+        actions: vec![Op::Skill(prior)],
     };
     ctx.advance(path, &action, seed)?;
     path.conditions.insert(format!(
@@ -152,8 +190,7 @@ fn cover_guild_level_gap(ctx: &Context<'_>, path: &mut Path, next: &supplies::Ba
 pub(super) fn run_ops(ctx: &Context<'_>, prefix: &Path, ops: &[Op], seed: u64) -> Result<Path> {
     let mut path = prefix.clone();
     for op in ops {
-        let seed =
-            seed.wrapping_add(path.ops.len().saturating_sub(path.bulk_offset) as u64);
+        let seed = seed.wrapping_add(path.ops.len().saturating_sub(path.bulk_offset) as u64);
         if matches!(ctx.req.goal, Goal::Mastery { .. })
             && let Op::Skill(next) = op
         {
@@ -198,7 +235,9 @@ fn run_combat_order(
                 break;
             }
             if !tried.insert(after) || tried.len() > 8 {
-                return Err(invalid("Slayer fees and supplies kept changing. Bank the full order and retry."));
+                return Err(invalid(
+                    "Slayer fees and supplies kept changing. Bank the full order and retry.",
+                ));
             }
             wallet = Some(after);
             let mut adjusted = profile.clone();
@@ -210,9 +249,16 @@ fn run_combat_order(
                 ..config.clone()
             };
             let plan = combat::plan_combat_block_with_pricing(
-                ctx.catalog(), &adjusted, &check, ctx.token, &price,
+                ctx.catalog(),
+                &adjusted,
+                &check,
+                ctx.token,
+                &price,
             )?;
-            let mut updated = plan.candidates.into_iter().next()
+            let mut updated = plan
+                .candidates
+                .into_iter()
+                .next()
                 .ok_or_else(|| invalid("No combat setup after paying for Slayer supplies"))?;
             updated.label = candidate.label.clone();
             *candidate = updated;
@@ -230,14 +276,13 @@ fn run_combat_order(
 /// A checkpoint is an opportunity to change methods, not a forced stop.
 /// Price the single longer order from the state before the first batch.
 /// Keep the staged edge too: earlier training may unlock cheaper supplies.
-fn extend_training(
-    ctx: &Context<'_>,
-    prefix: &Path,
-    path: &Path,
-    op: &Op,
-) -> Option<Result<Path>> {
+fn extend_training(ctx: &Context<'_>, prefix: &Path, path: &Path, op: &Op) -> Option<Result<Path>> {
     let Op::Skill(next) = op else { return None };
-    let StopCondition::TargetLevel { skill_id, target_level } = &next.stop else {
+    let StopCondition::TargetLevel {
+        skill_id,
+        target_level,
+    } = &next.stop
+    else {
         return None;
     };
     let tail = path.ops.get(prefix.ops.len()..)?;
@@ -375,9 +420,14 @@ impl Context<'_> {
             _ => return self.chain(p, target, &mode, None, None, seed),
         };
         if p.optional_depth > 0 && !self.req.excluded_skills.is_empty() {
-            sources.retain(|source| !crate::chain::probes::source_uses_excluded_skill(
-                catalog, profile, &self.req.excluded_skills, &source.source_id,
-            ));
+            sources.retain(|source| {
+                !crate::chain::probes::source_uses_excluded_skill(
+                    catalog,
+                    profile,
+                    &self.req.excluded_skills,
+                    &source.source_id,
+                )
+            });
         }
         // Count outstanding supplies, excluding shop and training cycle guards.
         if p.acquiring.contains(id)
@@ -442,11 +492,12 @@ impl Context<'_> {
         for option in locked.into_iter().take(if self.req.deep { 3 } else { 1 }) {
             self.check()?;
             let mut search = Search::default();
-            let mut acquired = match search.train_gates(self, &start, &option.status, required, None) {
-                Ok(trained) => trained,
-                Err(SimError::Cancelled) => return Err(SimError::Cancelled),
-                Err(_) => continue,
-            };
+            let mut acquired =
+                match search.train_gates(self, &start, &option.status, required, None) {
+                    Ok(trained) => trained,
+                    Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                    Err(_) => continue,
+                };
             let remaining = count.saturating_sub(self.balance(&acquired.ledger.profile, id));
             if remaining > 0 {
                 match self.chain(
@@ -521,7 +572,10 @@ impl Search {
         // Replay it before pricing either training or the shop order.
         let mut claimed = None;
         for gate in status.unmet().iter().filter(|r| r.kind == "QuestComplete") {
-            let id = gate.target_id.as_ref().ok_or_else(|| invalid(&gate.description))?;
+            let id = gate
+                .target_id
+                .as_ref()
+                .ok_or_else(|| invalid(&gate.description))?;
             let path = claimed.get_or_insert_with(|| prefix.clone());
             ctx.advance(path, &Op::Claim(id.clone()), SEED)?;
         }
@@ -562,7 +616,10 @@ impl Search {
             }
             match self.prepare_unlock(ctx, prefix, goals, Some(purchase), required) {
                 Ok(path) => {
-                    if best.as_ref().is_none_or(|prior| path_order(&path, prior).is_lt()) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|prior| path_order(&path, prior).is_lt())
+                    {
                         best = Some(path);
                     }
                 }
@@ -634,7 +691,8 @@ impl Search {
                     skill_id,
                     pin: Some(pin),
                     ..
-                } if skill_id == &skill => ctx.training_candidates(&path.ledger.profile, Some(&skill), false)
+                } if skill_id == &skill => ctx
+                    .training_candidates(&path.ledger.profile, Some(&skill), false)
                     .iter()
                     .any(|m| target_key(&m.target) == target_key(pin))
                     .then_some(pin),
@@ -970,9 +1028,14 @@ impl Search {
                 }
                 let start = self.candidates.len();
                 self.train_methods(ctx, &prepared, skill, goal, pin, None)?;
-                if ctx.req.deep && prefix.ops.is_empty() && prefix.acquiring.is_empty()
+                if ctx.req.deep
+                    && prefix.ops.is_empty()
+                    && prefix.acquiring.is_empty()
                     && matches!(&ctx.req.goal, Goal::Level { skill_id, level, .. } if skill_id == skill && *level == goal)
-                    && let Some(best) = self.candidates[start..].iter().map(Path::cost).min_by(f64::total_cmp)
+                    && let Some(best) = self.candidates[start..]
+                        .iter()
+                        .map(Path::cost)
+                        .min_by(f64::total_cmp)
                 {
                     self.openings.push((prepared, best));
                 }
@@ -1005,9 +1068,9 @@ impl Search {
                 ctx.check()?;
                 let profile = &path.ledger.profile;
                 let current = profile.skill_level(skill);
-                let mut candidates = initial.take().unwrap_or_else(|| {
-                    ctx.training_candidates(profile, Some(skill), true)
-                });
+                let mut candidates = initial
+                    .take()
+                    .unwrap_or_else(|| ctx.training_candidates(profile, Some(skill), true));
                 let mut methods = Vec::new();
                 let mut next_unlock = goal;
                 let mut stop_at_pin = false;
@@ -1157,7 +1220,10 @@ impl Search {
                 // Short frozen probes order the frontier. Every retained edge is
                 // separately simulated to the real XP crossing with dynamic stats.
                 let need_xp = standard_xp_for_level(goal)
-                    - profile.skills.get(skill).map_or(0., |s| s.xp.max(standard_xp_for_level(s.level)));
+                    - profile
+                        .skills
+                        .get(skill)
+                        .map_or(0., |s| s.xp.max(standard_xp_for_level(s.level)));
                 let mut scored: Vec<_> = raw
                     .into_par_iter()
                     .filter_map(|(target, setup, label, preset_xp_hr)| {
@@ -1339,12 +1405,19 @@ impl Search {
                     .map(|(op, finish)| {
                         // The uninterrupted finish was already tried at the
                         // previous level. Only intermediate gates add a new edge.
-                        let merged = if finish { None } else { extend_training(ctx, prefix, path, &op) };
+                        let merged = if finish {
+                            None
+                        } else {
+                            extend_training(ctx, prefix, path, &op)
+                        };
                         (run_ops(ctx, path, &[op], SEED), merged, finish)
                     })
                     .collect();
                 for (result, finish) in results.into_iter().flat_map(|(staged, merged, finish)| {
-                    merged.into_iter().chain([staged]).map(move |trial| (trial, finish))
+                    merged
+                        .into_iter()
+                        .chain([staged])
+                        .map(move |trial| (trial, finish))
                 }) {
                     if let Some(p) = self.take(result)? {
                         let lvl = p.ledger.profile.skill_level(skill);
@@ -1363,7 +1436,8 @@ impl Search {
                 && depth < 3
                 && let Some(state) = next.first()
             {
-                let targets: Vec<_> = ctx.training_candidates(&state.ledger.profile, Some(skill), false)
+                let targets: Vec<_> = ctx
+                    .training_candidates(&state.ledger.profile, Some(skill), false)
                     .into_iter()
                     .filter(|m| pin.is_none_or(|t| target_key(t) == target_key(&m.target)))
                     .map(|m| m.target)
@@ -1463,7 +1537,11 @@ impl Search {
             price
         };
         let plan = combat::plan_combat_block_with_pricing(
-            ctx.catalog(), &prefix.ledger.profile, &config, ctx.token, price,
+            ctx.catalog(),
+            &prefix.ledger.profile,
+            &config,
+            ctx.token,
+            price,
         )?;
         for mut candidate in plan.candidates {
             if !baseline {
@@ -1475,12 +1553,19 @@ impl Search {
             loop {
                 ctx.check()?;
                 attempted.insert(hours.to_bits());
-                let evaluated = run_combat_order(ctx, prefix, &config, &mut candidate, hours, price);
-                if candidate.feasible && let Err(err) = &evaluated {
+                let evaluated =
+                    run_combat_order(ctx, prefix, &config, &mut candidate, hours, price);
+                if candidate.feasible
+                    && let Err(err) = &evaluated
+                {
                     candidate.feasible = false;
-                    candidate.actionable_reasons.push(format!("Supply preparation failed. {err}"));
+                    candidate
+                        .actionable_reasons
+                        .push(format!("Supply preparation failed. {err}"));
                 }
-                let Some(p) = self.take(evaluated)? else { break };
+                let Some(p) = self.take(evaluated)? else {
+                    break;
+                };
                 let ready = prefix.ready() + p.buffers.last().map_or(0., |b| b.prepared_hours);
                 let landed = if duration_hours.is_some() {
                     hours
@@ -1507,9 +1592,15 @@ impl Search {
                     ..config.clone()
                 };
                 let fresh = combat::plan_combat_block_with_pricing(
-                    ctx.catalog(), &prefix.ledger.profile, &updated, ctx.token, price,
+                    ctx.catalog(),
+                    &prefix.ledger.profile,
+                    &updated,
+                    ctx.token,
+                    price,
                 )?;
-                let Some(mut next) = fresh.candidates.into_iter().next() else {break;};
+                let Some(mut next) = fresh.candidates.into_iter().next() else {
+                    break;
+                };
                 next.label = candidate.label.clone();
                 candidate = next;
                 hours = landed;
@@ -1525,7 +1616,9 @@ impl Search {
     fn expand(&mut self, ctx: &Context<'_>, prefix: &Path) -> Result<()> {
         ctx.check()?;
         match &ctx.req.goal {
-            Goal::Next {} => unreachable!("account recommendations use a separate comparison"),
+            Goal::Next {} | Goal::Guide { .. } => {
+                unreachable!("account recommendations use a separate comparison")
+            }
             Goal::Item {
                 item_id,
                 quantity,
@@ -1571,7 +1664,8 @@ impl Search {
                     self.candidates.push(path);
                 }
                 if self.targets.is_empty() {
-                    for m in ctx.training_candidates(&prefix.ledger.profile, Some(skill_id), false)
+                    for m in ctx
+                        .training_candidates(&prefix.ledger.profile, Some(skill_id), false)
                         .into_iter()
                         .take(3)
                     {
@@ -1800,10 +1894,7 @@ fn candidate_routes(ctx: &Context<'_>, s: &mut Search) -> Result<()> {
             } else {
                 3
             };
-            let candidates: Vec<_> = candidates
-                .into_iter()
-                .take(budget.min(remaining))
-                .collect();
+            let candidates: Vec<_> = candidates.into_iter().take(budget.min(remaining)).collect();
             remaining -= candidates.len();
             let cand_trials: Vec<_> = candidates
                 .par_iter()
@@ -1860,13 +1951,23 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
     let mut calibrated = original.clone();
     // A later rank can add combat after early orders have been measured.
     // Price the final sequence, using the state after prior AFK buffers.
-    let fights = path.ops.iter().filter(|op| {
-        matches!(op, Op::Task(t) if matches!(t.execution(), Some(ChainTarget::Combat(_))))
-    }).count();
+    let fights = path
+        .ops
+        .iter()
+        .filter(
+            |op| matches!(op, Op::Task(t) if matches!(t.execution(), Some(ChainTarget::Combat(_)))),
+        )
+        .count();
     // Incidental healing, XP and kills change the later goals. Price
     // their joint stock on independent prefixes before checking the
     // complete route on fresh seeds. Keep pilot paths out of the report.
-    let count = if fights <= 1 { 0 } else if ctx.req.deep { 24 } else { 8 };
+    let count = if fights <= 1 {
+        0
+    } else if ctx.req.deep {
+        24
+    } else {
+        8
+    };
     let mut prefixes: Vec<_> = (0..count)
         .map(|i| (SEED + 10_000 + i * 211, original.clone()))
         .collect();
@@ -1887,13 +1988,21 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
         }
         ctx.advance(&mut calibrated, &op, seed)?;
         if !prefixes.is_empty() {
-            let updates: Vec<_> = prefixes.par_iter_mut().map(|(base, prefix)| {
-                let seed = *base + prefix.ops.len() as u64;
-                if let Op::Skill(next) = &op {
-                    cover_guild_level_gap(ctx, prefix, next, seed.wrapping_add(0x627269646765))?;
-                }
-                ctx.advance(prefix, &op, seed)
-            }).collect();
+            let updates: Vec<_> = prefixes
+                .par_iter_mut()
+                .map(|(base, prefix)| {
+                    let seed = *base + prefix.ops.len() as u64;
+                    if let Op::Skill(next) = &op {
+                        cover_guild_level_gap(
+                            ctx,
+                            prefix,
+                            next,
+                            seed.wrapping_add(0x627269646765),
+                        )?;
+                    }
+                    ctx.advance(prefix, &op, seed)
+                })
+                .collect();
             for result in updates {
                 result?;
             }
@@ -2086,9 +2195,7 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
 fn coalesce_adjacent_steps(steps: &mut Vec<PlanStep>, phases: &mut [Phase]) {
     let mut i = 0;
     while i + 1 < steps.len() {
-        let crosses_phase = phases
-            .iter()
-            .any(|ph| ph.start == i + 1 || ph.end == i + 1);
+        let crosses_phase = phases.iter().any(|ph| ph.start == i + 1 || ph.end == i + 1);
         let can_merge = !crosses_phase && {
             let a = &steps[i];
             let b = &steps[i + 1];
@@ -2207,7 +2314,9 @@ fn validate_with(
     } else {
         5
     };
-    let offset = if calibrated.ops.iter().any(|op| matches!(op, Op::Task(t) if matches!(t.execution(), Some(ChainTarget::Combat(_))))) {
+    let offset = if calibrated.ops.iter().any(
+        |op| matches!(op, Op::Task(t) if matches!(t.execution(), Some(ChainTarget::Combat(_)))),
+    ) {
         30_000
     } else {
         10_000
@@ -2258,14 +2367,20 @@ fn validate_with(
     let hours = successful.iter().map(Path::cost).sum::<f64>() / completed as f64;
     // Use the same completed trials for both parts of the ETA. The
     // displayed example can include a check-in other runs didn't need.
-    let wait_hours = successful.iter().map(|p| p.ledger.idle_hours()).sum::<f64>() / completed as f64;
+    let wait_hours = successful
+        .iter()
+        .map(|p| p.ledger.idle_hours())
+        .sum::<f64>()
+        / completed as f64;
     let p10 = successful[(completed - 1) / 10].cost();
     let p90 = successful[((completed - 1) * 9).div_ceil(10)].cost();
     let crafts = craft_estimates(ctx.catalog(), &successful);
     // Keep conditional instructions even when the displayed representative
     // trial earned the access level without additional training.
-    let conditional: BTreeSet<_> = successful.iter()
-        .flat_map(|path| path.conditions.iter().cloned()).collect();
+    let conditional: BTreeSet<_> = successful
+        .iter()
+        .flat_map(|path| path.conditions.iter().cloned())
+        .collect();
     // Display one internally consistent execution nearest the expected time.
     // Averaging step counts would invent fractional crafts and inventory.
     let mut p = successful
@@ -2342,7 +2457,10 @@ fn choose(routes: &mut [Route]) -> (Option<Route>, Option<Route>) {
     };
     let simple = routes
         .iter()
-        .filter(|r| time_key(r.hours) <= time_key(first.hours * 1.05) && r.manual_switches < first.manual_switches)
+        .filter(|r| {
+            time_key(r.hours) <= time_key(first.hours * 1.05)
+                && r.manual_switches < first.manual_switches
+        })
         .min_by(|a, b| {
             a.manual_switches
                 .cmp(&b.manual_switches)
@@ -2368,7 +2486,11 @@ fn replay_order(pilots: &[(f64, u64)], limit: usize) -> Vec<usize> {
             switches = count;
         }
     }
-    let keep = frontier.into_iter().rev().take(limit / 2).collect::<BTreeSet<_>>();
+    let keep = frontier
+        .into_iter()
+        .rev()
+        .take(limit / 2)
+        .collect::<BTreeSet<_>>();
     std::iter::once(0)
         .chain(keep.iter().copied())
         .chain((1..pilots.len()).filter(|i| !keep.contains(i)))
@@ -2394,7 +2516,10 @@ pub(super) fn search(ctx: &Context<'_>) -> Result<PlannerReport> {
     } else {
         3
     };
-    let pilots = candidates.iter().map(|p| (p.cost(), p.ledger.manual_switches)).collect::<Vec<_>>();
+    let pilots = candidates
+        .iter()
+        .map(|p| (p.cost(), p.ledger.manual_switches))
+        .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     let mut validated_paths = 0;
     // A discarded pilot (e.g. an unsafe alternative) is not necessarily
@@ -2513,7 +2638,9 @@ pub(super) fn search(ctx: &Context<'_>) -> Result<PlannerReport> {
             total
         ));
     }
-    if routes.is_empty() && let Some(detail) = first_replay_error {
+    if routes.is_empty()
+        && let Some(detail) = first_replay_error
+    {
         s.rejected.retain(|reason| reason != &detail);
         s.rejected.insert(0, detail);
         s.rejected.truncate(64);
@@ -2535,6 +2662,7 @@ pub(super) fn search(ctx: &Context<'_>) -> Result<PlannerReport> {
     Ok(PlannerReport {
         deep: ctx.req.deep,
         next: None,
+        guide: None,
         fastest,
         fewer_switches,
         alternatives,
@@ -2579,42 +2707,62 @@ mod tests {
         assert_eq!(path.upgrade_count(), req.max_upgrades);
         assert_eq!(path.upgrade_count_with(&path.upgrade_keys(&candidate)), 3);
 
-        path.ledger.profile.astrology_constellations
+        path.ledger
+            .profile
+            .astrology_constellations
             .entry("stars".into())
             .or_default()
             .unlocked_minor_nodes
             .insert("new".into());
-        assert_eq!(path.upgrade_count_with(&path.upgrade_keys(&candidate)), req.max_upgrades);
+        assert_eq!(
+            path.upgrade_count_with(&path.upgrade_keys(&candidate)),
+            req.max_upgrades
+        );
 
-        candidate.setup = upgrades::UpgradeSetup::CombatStance { stance_id: "stance".into() };
-        assert_eq!(path.upgrade_count_with(&path.upgrade_keys(&candidate)), req.max_upgrades);
+        candidate.setup = upgrades::UpgradeSetup::CombatStance {
+            stance_id: "stance".into(),
+        };
+        assert_eq!(
+            path.upgrade_count_with(&path.upgrade_keys(&candidate)),
+            req.max_upgrades
+        );
     }
 
     #[test]
     fn planner_upgrade_limits_required_training_only_charges_eta() {
         const MINING: &str = "MelvorBase:Mining";
         let mut catalog = GameCatalog::default();
-        catalog.mining_recipes.insert("rock".into(), mi2_data::MiningRecipe {
-            id: "rock".into(),
-            display_name: "Rock".into(),
-            icon: String::new(),
-            category: None,
-            subcategory: None,
-            base_experience: 100.,
-            base_interval: 1000.,
-            base_product_chance: 1.,
-            product: mi2_data::ItemQty { item_id: "ore".into(), quantity: 1 },
-            random_products_per_hit: vec![],
-            bar_item: None,
-            stone_item: None,
-            essence_item: None,
-            requirements: vec![],
-            display_requirements: vec![],
-        });
+        catalog.mining_recipes.insert(
+            "rock".into(),
+            mi2_data::MiningRecipe {
+                id: "rock".into(),
+                display_name: "Rock".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 100.,
+                base_interval: 1000.,
+                base_product_chance: 1.,
+                product: mi2_data::ItemQty {
+                    item_id: "ore".into(),
+                    quantity: 1,
+                },
+                random_products_per_hit: vec![],
+                bar_item: None,
+                stone_item: None,
+                essence_item: None,
+                requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
         let runner = SimRunner::new(catalog.into(), PlayerProfile::default());
         let req = PlannerRequest {
             profile: PlayerProfile::default(),
-            goal: Goal::Item { item_id: "ore".into(), quantity: 1, final_bank: true },
+            goal: Goal::Item {
+                item_id: "ore".into(),
+                quantity: 1,
+                final_bank: true,
+            },
             max_upgrades: 0,
             setup_hours: 0.,
             excluded_skills: BTreeSet::from([MINING.into()]),
@@ -2628,7 +2776,9 @@ mod tests {
         };
         let path = Path::new(&req);
         let actions = vec![method(
-            ChainTarget::SkillAction(SkillActionTarget::Mining { recipe_id: "rock".into() }),
+            ChainTarget::SkillAction(SkillActionTarget::Mining {
+                recipe_id: "rock".into(),
+            }),
             None,
             "Mine rock".into(),
             MINING,
@@ -2651,14 +2801,20 @@ mod tests {
         let mut optional_req = req.clone();
         optional_req.excluded_skills.clear();
         optional_req.max_upgrades = 1;
-        let ctx = Context { req: &optional_req, ..ctx };
+        let ctx = Context {
+            req: &optional_req,
+            ..ctx
+        };
         assert!(run_ops(&ctx, &path, &[gate(false)], SEED).is_err());
 
         let optional_req = PlannerRequest {
             setup_hours: 1.,
             ..optional_req.clone()
         };
-        let ctx = Context { req: &optional_req, ..ctx };
+        let ctx = Context {
+            req: &optional_req,
+            ..ctx
+        };
         let optional = run_ops(&ctx, &path, &[gate(false)], SEED).unwrap();
         assert_eq!(optional.upgrade_count(), 1);
         assert_eq!(optional.setup_hours, required.cost());
@@ -2697,10 +2853,17 @@ mod tests {
         let mut catalog = GameCatalog::default();
         for key in ["Attack", "Magic", "Hitpoints"] {
             let id = format!("MelvorBase:{key}");
-            catalog.skills.insert(id.clone(), mi2_data::Skill {
-                id, display_name: key.into(), icon: String::new(), category: None,
-                is_combat: true, requirements: vec![],
-            });
+            catalog.skills.insert(
+                id.clone(),
+                mi2_data::Skill {
+                    id,
+                    display_name: key.into(),
+                    icon: String::new(),
+                    category: None,
+                    is_combat: true,
+                    requirements: vec![],
+                },
+            );
         }
         let mut step = TimedStep {
             skill_id: "MelvorBase:Combat".into(),
@@ -2731,7 +2894,9 @@ mod tests {
     fn replay_fastest_and_in_band_switch_options_before_slow_outliers() {
         let pilots = [(1., 2), (1.01, 2), (1.03, 1), (2., 0)];
         assert_eq!(replay_order(&pilots, 3), [0, 2, 1, 3]);
-        let pilots = (0..=12).map(|i| (1. + i as f64 / 100., 12-i)).collect::<Vec<_>>();
+        let pilots = (0..=12)
+            .map(|i| (1. + i as f64 / 100., 12 - i))
+            .collect::<Vec<_>>();
         let order = replay_order(&pilots, 10);
         assert_eq!(&order[..6], &[0, 1, 2, 3, 4, 5]);
         assert_eq!(order.into_iter().collect::<BTreeSet<_>>().len(), 13);

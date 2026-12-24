@@ -40,7 +40,7 @@ function isTauriDesktop(): boolean {
 }
 
 // Reports from earlier engines cannot be used as provisional results either.
-const CACHE_VERSION = 39;
+const CACHE_VERSION = 40;
 const STORAGE_PREFIX = `mi2.simCache.v${CACHE_VERSION}`;
 const DISK_BUCKET_PREFIX = `v${CACHE_VERSION}_`;
 
@@ -295,14 +295,21 @@ function plannerReqSig(req: PlannerRequest, catalog: CatalogIndexDto): string {
   return stableHash({
     ...canonicalSettings(req),
     deep: req.deep,
-    schema: "Next" in req.goal ? 14 : "Mastery" in req.goal ? 12 : 11,
+    schema:
+      "Guide" in req.goal
+        ? 15
+        : "Next" in req.goal
+          ? 14
+          : "Mastery" in req.goal
+            ? 12
+            : 11,
     warnings: catalog.unmodeled_schema_warnings,
     profileSchema: req.profile.schema_version,
   });
 }
 
 function plannerProjectionOpts(req: PlannerRequest): FingerprintProjectionOptions {
-  if ("Next" in req.goal) {
+  if ("Next" in req.goal || "Guide" in req.goal) {
     return { projectOutputStock: false, taskScope: undefined };
   }
   return {

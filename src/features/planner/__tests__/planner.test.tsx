@@ -25,10 +25,20 @@ import { PlannerView } from "../PlannerView";
 import { calculatorGoal } from "../PlannerLink";
 
 const invoke = vi.fn();
+const eventListeners = new Map<string, Set<(ev: { payload: unknown }) => void>>();
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invoke(...args),
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, cb: (ev: { payload: unknown }) => void) => {
+    const set = eventListeners.get(name) ?? new Set();
+    set.add(cb);
+    eventListeners.set(name, set);
+    return () => {
+      set.delete(cb);
+    };
+  },
+}));
 const sid = "game:Crafting";
 const catalog = {
   namespace: "game",
@@ -300,7 +310,8 @@ describe("planner cache", () => {
 });
 
 describe("planner controls", () => {
-  it("stops next-level links at 99 and ignores old over-cap route history", () => {
+  it("stops next-level links at 99 and ignores old over-cap route history", async () => {
+    const user = userEvent.setup();
     const { profile, settings } = fixture();
     profile.skills[sid] = { level: 98, xp: 0 };
     expect(calculatorGoal(profile, null, sid, "SteadyState")).toMatchObject({
@@ -312,6 +323,7 @@ describe("planner controls", () => {
     expect(rememberedRoutes(profile.id)).toEqual([]);
     render(<PlannerView catalog={catalog} profile={profile} initialGoal={null}
       activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    await user.click(screen.getByRole("button", { name: "Skill level" }));
     expect(screen.getByLabelText("Level")).toHaveAttribute("max", "99");
     expect(screen.getByLabelText("Level")).toBeDisabled();
     expect(screen.getByText(/Maximum level 99 reached/)).toHaveAttribute("role", "status");
@@ -573,90 +585,155 @@ describe("What to do next", () => {
     expect(buildPlannerCacheKey(req, catalog)).not.toBe(changed);
   });
 
-  it("runs both passes, hides outdated advice and keeps the specific goal draft", async () => {
+  it("builds a tailored Leveling Guide, keeps specific goal draft, and live-syncs on save updates", async () => {
     const { profile } = fixture();
-    profile.id = "next-ui";
-    profile.farming.plot_assignments.field = {
-      recipe_id: "game:Carrot", is_growing: true, providing_bonuses: false,
-      auto_plant: false, auto_harvest: false, auto_compost: false, auto_water: false,
-    };
-    profile.ranching.enclosures.meadow = {
-      enclosure_id: "game:Pen", active_upgrades: [], auto_buy_animals: ["game:Cow"],
-      animals: [{ animal_id: "game:Cow", count: 4 }, { animal_id: "game:Sheep", count: 2 }],
-    };
+    profile.id = "guide-ui";
     const props = {
-      catalog, profile, initialGoal: null, activeSkill: sid,
-      onSchedule: () => {}, cancelGeneration: 0,
+      catalog,
+      profile,
+      initialGoal: null,
+      activeSkill: sid,
+      onSchedule: () => {},
+      cancelGeneration: 0,
     };
-    const batch = {
-      ...path,
-      label: "Make staffs",
-      steps: [
+    const guideStrategy = {
+      label: "Fastest Leveling Guide",
+      route: path,
+      macro_phases: [
         {
-          ...path.steps[0], label: "Mine ore", skill_id: "game:Mining",
-          actions: 8, finish_hours: 1, next_interaction_hours: 2,
-          inputs: {}, outputs: { "game:Ore": 4, "game:Junk": 2 },
+          id: "phase-0",
+          title: "Mining + Crafting Synergy",
+          summary: "4.0h active",
+          kind: "Synergy",
+          start_hours: 0,
+          finish_hours: 4,
+          duration_hours: 4,
+          active_step_start: 0,
+          active_step_end: 1,
+          skills_advanced: { [sid]: [5, 6] as [number, number] },
+          target_checkpoints: { [sid]: 6 },
+          synergies: ["Coal w/ Essence Pickaxe yields Coal + Rune Essence"],
+          unlocks_gained: [],
+          passive_directives: [
+            {
+              lane: "Farming",
+              activity_id: "farm:potato",
+              label: "Potato",
+              slots: 2,
+              duration_hours: 4,
+              supplies_needed: { "game:Ore": 2 },
+              expected_outputs: { "game:Staff": 4 },
+              expected_xp: 500,
+              note: "Concurrent Farming",
+            },
+          ],
         },
-        path.steps[0],
       ],
+      what_to_do_next: {
+        phase_id: "phase-0",
+        step_index: 0,
+        active_label: "Staff",
+        active_skill_id: sid,
+        active_actions: 4,
+        active_hours: 4,
+        next_interaction_hours: 5,
+        collect_targets: { "game:Staff": 8 },
+        passive_directives: [],
+        upcoming_unlock: "Buy Dragon Pickaxe Head",
+        reason: "Optimal opening step.",
+      },
+      unlock_summary: [
+        {
+          id: "shop:game:Pick:1",
+          kind: "Shop",
+          label: "Buy Dragon Pickaxe Head",
+          affected_skills: ["game:Mining"],
+          setup_hours: 0.5,
+          saved_hours: 12,
+          net_hours: 11.5,
+          prereq_levels: {},
+        },
+      ],
+      synergy_highlights: ["Coal w/ Essence Pickaxe yields Coal + Rune Essence"],
+      passive_summary: [],
+      total_hours: 4,
+      active_hours: 4,
+      passive_hours: 4,
+      is_preview: false,
     };
-    invoke.mockImplementation(async (name, args) =>
-      name === "plan_route"
-        ? { ...report, fastest: batch, next, deep: args.req.deep }
-        : undefined,
+    const guideReport: PlannerReport = {
+      ...report,
+      deep: true,
+      guide: {
+        targets: { [sid]: 6, "game:Mining": 10 },
+        already_complete: {},
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+        is_preview: false,
+        elapsed_ms: 120,
+        fastest: guideStrategy,
+        fewer_switches: null,
+        synergy_highlights: guideStrategy.synergy_highlights,
+        unlock_summary: guideStrategy.unlock_summary,
+        shadow_price_top_items: [],
+      },
+    };
+    invoke.mockImplementation(async (name) =>
+      name === "plan_route" ? guideReport : undefined,
     );
     const user = userEvent.setup();
     const { rerender } = render(<PlannerView {...props} />);
+    await user.click(screen.getByRole("button", { name: "Skill level" }));
     await user.clear(screen.getByLabelText("Level"));
     await user.type(screen.getByLabelText("Level"), "78");
-    await user.click(screen.getByRole("button", { name: "What to do next" }));
-    await screen.findByText(/Deeper search/);
-    expect(invoke.mock.calls.map(([, args]) => args.req.deep)).toEqual([false, true]);
-    expect(rememberedRoutes(profile.id)[0]).toMatchObject({
-      goal: { Next: {} }, max_upgrades: 6, setup_hours: 24, excluded_skills: [],
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await screen.findByText(/Deep validated guide/);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls[0][1].req.goal).toMatchObject({
+      Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true },
     });
-    expect(screen.getByText("Optional upgrades")).toBeInTheDocument();
-    expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(6);
-    expect(screen.getByLabelText("Prep hours")).toHaveValue(24);
-    expect(screen.getByText(
-      "Alongside training · 1 plot growing · 6 animals housed. Check feed and harvests. Background XP is excluded from this estimate.",
-    )).toBeInTheDocument();
-    expect(screen.getByText("Start with Mine ore")).toBeInTheDocument();
-    expect(screen.getByText(/8 actions · Finish in 1h · Check back in 2h/)).toBeInTheDocument();
-    expect(screen.getByText("Aim to collect Ore ×4 for the next steps.")).toBeInTheDocument();
-    expect(screen.getByText("Full batch · Make staffs · 4h")).toBeInTheDocument();
-    expect(screen.getByText("Crafting +80 XP")).toBeInTheDocument();
-    expect(screen.queryByText(/Fastest found|within 5%/)).toBeNull();
-    rerender(<PlannerView {...props} profile={{ ...profile, skills: {} }} />);
+    expect(screen.getByText(/What to do next/)).toBeInTheDocument();
+    expect(screen.getByText("Start with Staff")).toBeInTheDocument();
+    expect(screen.getAllByText(/Buy Dragon Pickaxe Head/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Keep running concurrently/)).toBeInTheDocument();
+
+    // Live .sav re-sync: advancing Crafting to Lv 6 checks off phase-0 automatically!
+    const updatedProfile = {
+      ...profile,
+      skills: { ...profile.skills, [sid]: { level: 6, xp: 2000 } },
+    };
+    rerender(<PlannerView {...props} profile={updatedProfile} />);
     await settle();
-    expect(screen.queryByText("Start with Mine ore")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
-    expect(invoke).toHaveBeenCalledTimes(2);
-    await user.click(screen.getByRole("button", { name: "What to do next" }));
-    await screen.findByText(/Deeper search/);
-    expect(invoke).toHaveBeenCalledTimes(4);
-    expect(invoke.mock.calls[3][1].req.profile.skills).toEqual({});
+    expect(invoke).toHaveBeenCalledTimes(1); // Does NOT auto-recompute on save import!
+    expect(screen.getByText(/1\/1 phases \(100%\)/)).toBeInTheDocument();
+
+    // Draft specific goal is preserved when switching back to Skill level.
     await user.click(screen.getByRole("button", { name: "Skill level" }));
     expect(screen.getByLabelText("Level")).toHaveValue(78);
-    expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(2);
   });
 
-  it("restores all-skills settings without running until asked, even with a saved goal", async () => {
+  it("restores saved guide settings without running until asked", async () => {
     const { profile, settings } = fixture();
-    profile.id = "next-manual";
-    const goal = { Next: {} };
+    profile.id = "guide-manual";
+    const goal = {
+      Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true },
+    };
     rememberRoute(profile.id, { ...settings, goal, max_upgrades: 4 });
     const props = {
-      catalog, profile, initialGoal: null, activeSkill: sid,
-      onSchedule: () => {}, cancelGeneration: 0,
+      catalog,
+      profile,
+      initialGoal: null,
+      activeSkill: sid,
+      onSchedule: () => {},
+      cancelGeneration: 0,
     };
     const user = userEvent.setup();
-    invoke.mockImplementation(async (_, args) => ({ ...report, next, deep: args.req.deep }));
-    const first = render(<PlannerView {...props} />);
+    invoke.mockImplementation(async () => ({ ...report, deep: true }));
+    render(<PlannerView {...props} />);
     await settle();
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(4);
     expect(invoke).not.toHaveBeenCalled();
-    const upgrades = screen.getByLabelText("Include new upgrades and unlocks");
+    const upgrades = screen.getByLabelText(/Include ROI-positive upgrades/i);
     await user.click(upgrades);
     expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(0);
     await user.click(upgrades);
@@ -664,67 +741,85 @@ describe("What to do next", () => {
     await user.click(upgrades);
     await settle();
     expect(invoke).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "What to do next" }));
-    await screen.findByText(/Deeper search/);
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await screen.findByText(/Deep validated guide/);
     expect(invoke.mock.calls.map(([, args]) => args)).toMatchObject([
-      { background: false, req: { goal, max_upgrades: 0, deep: false } },
       { background: false, req: { goal, max_upgrades: 0, deep: true } },
     ]);
-    first.unmount();
-    render(<PlannerView {...props} initialGoal={goal} />);
-    await settle();
-    expect(invoke).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText(/Deeper search/)).toBeNull();
-    expect(screen.getByLabelText("Include new upgrades and unlocks")).not.toBeChecked();
-    await user.click(screen.getByRole("button", { name: "What to do next" }));
-    await screen.findByText(/Deeper search/);
-    expect(invoke).toHaveBeenCalledTimes(4);
   });
 
-  it("cancels a pending recommendation without resuming it on profile, catalog or tab changes", async () => {
+  it("cancels a pending guide run cleanly on catalog or tab changes", async () => {
     const { profile } = fixture();
-    profile.id = "next-leave";
+    profile.id = "guide-leave";
     const onLeaveRunning = vi.fn();
     const props = {
-      catalog, profile, initialGoal: null, activeSkill: sid, onLeaveRunning,
-      onSchedule: () => {}, cancelGeneration: 0,
+      catalog,
+      profile,
+      initialGoal: null,
+      activeSkill: sid,
+      onLeaveRunning,
+      onSchedule: () => {},
+      cancelGeneration: 0,
     };
     let finish: () => void = () => {};
     invoke.mockImplementation(async (name) => {
-      if (name === "plan_route") return new Promise((resolve) => {
-        finish = () => resolve({ ...report, next, deep: false });
-      });
+      if (name === "plan_route")
+        return new Promise((resolve) => {
+          finish = () => resolve({ ...report, deep: true });
+        });
     });
     const user = userEvent.setup();
     const { rerender, unmount } = render(<PlannerView {...props} />);
-    const run = () => user.click(screen.getByRole("button", { name: "What to do next" }));
+    const run = () =>
+      user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
     await run();
     await screen.findByRole("button", { name: "Stop" });
     rerender(<PlannerView {...props} catalog={{ ...catalog, namespace: "new" }} />);
     await act(async () => finish());
     await settle();
     expect(invoke.mock.calls.map(([name]) => name)).toEqual(["plan_route", "cancel_sim"]);
-    expect(screen.queryByText(/First estimate/)).toBeNull();
     await run();
     await screen.findByRole("button", { name: "Stop" });
     unmount();
     await act(async () => finish());
     expect(onLeaveRunning).not.toHaveBeenCalled();
     expect(invoke.mock.calls.map(([name]) => name)).toEqual([
-      "plan_route", "cancel_sim", "plan_route", "cancel_sim",
+      "plan_route",
+      "cancel_sim",
+      "plan_route",
+      "cancel_sim",
     ]);
   });
 
-  it("uses the draft upgrade limits and exclusions for both Next passes", async () => {
+  it("passes custom skill targets, surplus policy, upgrade limits, and exclusions to Guide", async () => {
     const { profile } = fixture();
-    profile.id = "next-custom";
-    invoke.mockImplementation(async (_, args) => ({ ...report, next, deep: args.req.deep }));
+    profile.id = "guide-custom";
+    invoke.mockImplementation(async () => ({ ...report, deep: true }));
     const user = userEvent.setup();
-    const withCombat = { ...catalog, skills: [
-      ...catalog.skills, { ...catalog.skills[0], id: "MelvorBase:Magic", display_name: "Magic", is_combat: true },
-    ] };
-    render(<PlannerView catalog={withCombat} profile={profile} initialGoal={null}
-      activeSkill={sid} onSchedule={() => {}} cancelGeneration={0} />);
+    const withCombat = {
+      ...catalog,
+      skills: [
+        ...catalog.skills,
+        {
+          ...catalog.skills[0],
+          id: "MelvorBase:Magic",
+          display_name: "Magic",
+          is_combat: true,
+        },
+      ],
+    };
+    render(
+      <PlannerView
+        catalog={withCombat}
+        profile={profile}
+        initialGoal={null}
+        activeSkill={sid}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Skilling" }));
+    await user.click(screen.getByLabelText(/Sell newly produced surplus/i));
     await user.clear(screen.getByLabelText("Maximum upgrades"));
     await user.type(screen.getByLabelText("Maximum upgrades"), "4");
     await user.clear(screen.getByLabelText("Prep hours"));
@@ -732,13 +827,21 @@ describe("What to do next", () => {
     await user.click(screen.getByText(/Exclude optional skills/));
     await user.click(screen.getByRole("checkbox", { name: "Mining" }));
     await user.click(screen.getByRole("checkbox", { name: "All combat" }));
-    await user.click(screen.getByRole("button", { name: "What to do next" }));
-    await screen.findByText(/Deeper search/);
-    const settings = { goal: { Next: {} }, max_upgrades: 4, setup_hours: 24,
-      excluded_skills: ["game:Mining", "MelvorBase:Combat"] };
-    expect(invoke.mock.calls.map(([, args]) => args.req)).toMatchObject([
-      { ...settings, deep: false }, { ...settings, deep: true },
-    ]);
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await screen.findByText(/Deep validated guide/);
+    expect(invoke.mock.calls[0][1].req).toMatchObject({
+      goal: {
+        Guide: {
+          targets: { [sid]: 99, "game:Mining": 99 },
+          allow_sell_surplus: false,
+          use_bank_stock: true,
+        },
+      },
+      max_upgrades: 4,
+      setup_hours: 24,
+      excluded_skills: ["game:Mining", "MelvorBase:Combat"],
+      deep: true,
+    });
   });
 
   it("distinguishes provisional advice from ordered upgrades and timed work", () => {
@@ -948,4 +1051,160 @@ it("counts a land purchase and construction separately within a single optional 
   expect(screen.getByText(/Optional setup/)).toHaveTextContent("2 upgrades");
   expect(screen.getByText("Optional construction")).toBeInTheDocument();
   expect(screen.getByText("Ore ×2")).toHaveTextContent("Use Ore ×2");
+});
+
+describe("Leveling Guide UI regression guards", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    eventListeners.clear();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it("ignores stale request_id progress and preview events on Guide runs", async () => {
+    const { profile } = fixture();
+    const user = userEvent.setup();
+    let capturedRequestId = "";
+    let finish: (r: PlannerReport) => void = () => {};
+    invoke.mockImplementation(async (name, args) => {
+      if (name === "plan_route") {
+        capturedRequestId = String(args.request_id ?? "");
+        return new Promise<PlannerReport>((resolve) => {
+          finish = resolve;
+        });
+      }
+      return undefined;
+    });
+
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        initialGoal={null}
+        activeSkill={sid}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await waitFor(() => expect(capturedRequestId).not.toBe(""));
+
+    const stalePreview: PlannerReport = {
+      ...report,
+      guide: {
+        targets: { [sid]: 99 },
+        already_complete: {},
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+        is_preview: true,
+        elapsed_ms: 50,
+        fastest: {
+          label: "Stale Preview",
+          route: path,
+          macro_phases: [],
+          what_to_do_next: null,
+          unlock_summary: [],
+          synergy_highlights: ["STALE_SYNERGY_SHOULD_NOT_APPEAR"],
+          passive_summary: [],
+          total_hours: 1,
+          active_hours: 1,
+          passive_hours: 0,
+          is_preview: true,
+        },
+        fewer_switches: null,
+        synergy_highlights: ["STALE_SYNERGY_SHOULD_NOT_APPEAR"],
+        unlock_summary: [],
+        shadow_price_top_items: [],
+      },
+    };
+
+    // Emit stale request_id events — must be ignored!
+    await act(async () => {
+      for (const cb of eventListeners.get("planner:progress") ?? []) {
+        cb({
+          payload: {
+            request_id: "stale-other-job",
+            event: {
+              stage: "STALE_STAGE",
+              stage_index: 1,
+              stage_total: 4,
+              fraction: 0.25,
+              detail: "Should be ignored",
+              elapsed_ms: 10,
+            },
+          },
+        });
+      }
+      for (const cb of eventListeners.get("planner:preview") ?? []) {
+        cb({
+          payload: {
+            request_id: "stale-other-job",
+            report: stalePreview,
+          },
+        });
+      }
+    });
+    expect(screen.queryByText(/STALE_STAGE/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/STALE_SYNERGY_SHOULD_NOT_APPEAR/)).not.toBeInTheDocument();
+
+    // Emit matching request_id progress — must render!
+    await act(async () => {
+      for (const cb of eventListeners.get("planner:progress") ?? []) {
+        cb({
+          payload: {
+            request_id: capturedRequestId,
+            event: {
+              stage: "Stage 2 · Beam Search",
+              stage_index: 2,
+              stage_total: 4,
+              fraction: 0.5,
+              detail: "Evaluating unlocks",
+              elapsed_ms: 200,
+            },
+          },
+        });
+      }
+    });
+    expect(screen.getByText(/Stage 2 · Beam Search/)).toBeInTheDocument();
+
+    // Resolve the run cleanly.
+    await act(async () => finish(report));
+  });
+
+  it("keeps custom skill selection empty and disables Build when unchecking the last skill", async () => {
+    const { profile } = fixture();
+    const user = userEvent.setup();
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        initialGoal={null}
+        activeSkill={sid}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Custom" }));
+    const craftingBox = screen.getByRole("checkbox", { name: /Crafting \(/ });
+    const miningBox = screen.getByRole("checkbox", { name: /Mining \(/ });
+    expect(craftingBox).toBeChecked();
+    expect(miningBox).toBeChecked();
+
+    await user.click(craftingBox);
+    await user.click(miningBox);
+
+    expect(craftingBox).not.toBeChecked();
+    expect(miningBox).not.toBeChecked();
+    expect(
+      screen.getByText(/Select at least one skill below or switch to All 99/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Build Leveling Guide" }),
+    ).toBeDisabled();
+  });
 });

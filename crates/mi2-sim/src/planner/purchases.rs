@@ -215,12 +215,7 @@ impl Discovery<'_> {
                             purchase_id,
                             amount,
                         } => {
-                            next.extend(self.shop_plans(
-                                plan.clone(),
-                                purchase_id,
-                                *amount,
-                                stack,
-                            ));
+                            next.extend(self.shop_plans(plan.clone(), purchase_id, *amount, stack));
                         }
                         RequirementKind::QuestComplete { quest_id }
                             if self.profile.claimable_quests.contains(quest_id) =>
@@ -262,15 +257,17 @@ fn has_instant_source(catalog: &GameCatalog, profile: &PlayerProfile, id: &str) 
             .planning_sources_for_item(lookup, profile)
     };
     sources.iter().any(|s| {
-        (s.status.is_unlocked() && matches!(s.kind, SourceKind::QuestReward { .. })) || matches!(
-            &s.kind,
-            SourceKind::ShopPurchase { .. }
-                | SourceKind::Openable { .. }
-                | SourceKind::BuryItem { .. }
-        ) || matches!(
-            &s.kind,
-            SourceKind::Recipe { skill_id, .. } if skill_id == "MelvorBase:ItemUpgrade"
-        )
+        (s.status.is_unlocked() && matches!(s.kind, SourceKind::QuestReward { .. }))
+            || matches!(
+                &s.kind,
+                SourceKind::ShopPurchase { .. }
+                    | SourceKind::Openable { .. }
+                    | SourceKind::BuryItem { .. }
+            )
+            || matches!(
+                &s.kind,
+                SourceKind::Recipe { skill_id, .. } if skill_id == "MelvorBase:ItemUpgrade"
+            )
     })
 }
 
@@ -631,11 +628,20 @@ pub(super) fn invest(
     if order.count == 2 {
         keys.push(format!("ranch:land:{}", order.land));
     }
-    if optional && (p.upgrade_count() + keys.len() > ctx.req.max_upgrades
-        || keys.iter().any(|id| p.upgrades.contains(id) || p.reserved_upgrades.contains(id))
-        || upgrades::excludes_training(catalog, &ctx.req.excluded_skills, "MelvorBase:Ranching"))
+    if optional
+        && (p.upgrade_count() + keys.len() > ctx.req.max_upgrades
+            || keys
+                .iter()
+                .any(|id| p.upgrades.contains(id) || p.reserved_upgrades.contains(id))
+            || upgrades::excludes_training(
+                catalog,
+                &ctx.req.excluded_skills,
+                "MelvorBase:Ranching",
+            ))
     {
-        return Err(invalid("Ranching construction exceeds the selected setup limits"));
+        return Err(invalid(
+            "Ranching construction exceeds the selected setup limits",
+        ));
     }
     let (inputs, currencies_spent) = quantities(&order.costs.items, &order.costs.currencies)?;
     let mut needs = inputs.clone();
@@ -651,7 +657,9 @@ pub(super) fn invest(
     let build = p.ledger.steps.len();
     // Check gates against the inventory before paying. The transaction and
     // the new pen only become visible to the next planner operation together.
-    order.apply(catalog, &mut p.ledger.profile).map_err(invalid)?;
+    order
+        .apply(catalog, &mut p.ledger.profile)
+        .map_err(invalid)?;
     let step = TimedStep {
         activity_id: order.id.clone(),
         skill_id: "MelvorBase:Ranching".into(),
@@ -666,8 +674,11 @@ pub(super) fn invest(
     if !p.ledger.apply_timed(catalog, step)? {
         return Err(invalid(format!("Cannot pay for {}", order.label)));
     }
-    if order.keeps_animals() && let Some(assignment) = p.ledger.profile.ranching.enclosures.get(&order.land) {
-        p.ranching.upgrade_pen(&order.land, &assignment.enclosure_id);
+    if order.keeps_animals()
+        && let Some(assignment) = p.ledger.profile.ranching.enclosures.get(&order.land)
+    {
+        p.ranching
+            .upgrade_pen(&order.land, &assignment.enclosure_id);
     }
     if optional {
         p.upgrades.extend(keys);
@@ -676,13 +687,21 @@ pub(super) fn invest(
         }
         if p.upgrade_count() > ctx.req.max_upgrades
             || p.current_setup_hours() > ctx.req.setup_hours + 1e-9
-            || p.ledger.steps[start..].iter()
+            || p.ledger.steps[start..]
+                .iter()
                 .any(|s| upgrades::excludes_step(catalog, &ctx.req.excluded_skills, &s.step))
         {
-            return Err(invalid(format!("{} exceeds the optional setup limits", order.label)));
+            return Err(invalid(format!(
+                "{} exceeds the optional setup limits",
+                order.label
+            )));
         }
     }
-    p.phase(build, if optional { "Upgrade" } else { "Prepare" }, order.label.clone());
+    p.phase(
+        build,
+        if optional { "Upgrade" } else { "Prepare" },
+        order.label.clone(),
+    );
     Ok(())
 }
 
@@ -700,7 +719,8 @@ pub(super) fn buy(ctx: &Context<'_>, p: &mut Path, c: &Purchase, seed: u64) -> R
         }
         let key = entry.key();
         let extra = usize::from(!p.reserved_upgrades.contains(&key));
-        if optional && (p.upgrades.contains(&key) || p.upgrade_count() + extra > ctx.req.max_upgrades)
+        if optional
+            && (p.upgrades.contains(&key) || p.upgrade_count() + extra > ctx.req.max_upgrades)
         {
             return Err(invalid("Optional upgrade limit reached"));
         }
@@ -942,7 +962,11 @@ mod tests {
         }
     }
 
-    fn test_shop(id: &str, reqs: Vec<Requirement>, bonus: Option<mi2_data::ModifierBundle>) -> ShopPurchase {
+    fn test_shop(
+        id: &str,
+        reqs: Vec<Requirement>,
+        bonus: Option<mi2_data::ModifierBundle>,
+    ) -> ShopPurchase {
         ShopPurchase {
             id: id.into(),
             display_name: id.into(),
@@ -1026,7 +1050,11 @@ mod tests {
                 .iter()
                 .any(|p| p.levels.get("MelvorBase:Smithing") == Some(&50) && p.steps.len() == 1)
         );
-        assert!(plans.iter().any(|p| p.levels.is_empty() && p.steps.len() == 2));
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.levels.is_empty() && p.steps.len() == 2)
+        );
 
         let status = evaluate_requirements(
             &[Requirement {
@@ -1117,9 +1145,10 @@ mod tests {
             quantity: 1,
         });
         catalog.shop_purchases.insert(pack.id.clone(), pack);
-        catalog
-            .mining_recipes
-            .insert("test:OreNode".into(), test_mining("test:OreNode", 1000.0, "test:Ore"));
+        catalog.mining_recipes.insert(
+            "test:OreNode".into(),
+            test_mining("test:OreNode", 1000.0, "test:Ore"),
+        );
 
         let mut token_upgrade = test_shop(
             "test:TokenUpgrade",
@@ -1219,8 +1248,16 @@ mod tests {
             .find(|p| p.id == "shop:test:OreUpgrade:1")
             .unwrap();
 
-        assert!(mining_branch.priority(&ctx, &path, &skills, &empty, None).is_none());
-        assert!(side_branch.priority(&ctx, &path, &skills, &empty, None).is_none());
+        assert!(
+            mining_branch
+                .priority(&ctx, &path, &skills, &empty, None)
+                .is_none()
+        );
+        assert!(
+            side_branch
+                .priority(&ctx, &path, &skills, &empty, None)
+                .is_none()
+        );
         // Goal checkpoint (< 99) + instant shop-pack source is eligible at setup_hours == 0.0.
         assert!(
             checkpoint_branch
@@ -1228,7 +1265,11 @@ mod tests {
                 .is_some()
         );
         // Non-instant-only missing item is filtered out at setup_hours == 0.0.
-        assert!(ore_plan.priority(&ctx, &path, &skills, &empty, None).is_none());
+        assert!(
+            ore_plan
+                .priority(&ctx, &path, &skills, &empty, None)
+                .is_none()
+        );
     }
 
     #[test]

@@ -16,8 +16,9 @@ use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
 };
 use crate::combat::{
-    CombatBatch, CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget, slayer_stop_condition,
+    CombatBatch, CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget,
     simulate_combat_trial_with_config, simulate_slayer_master_trial_with_config,
+    slayer_stop_condition,
 };
 use crate::optimizer::{equip_item_safely, precompute_owned_combat_presets};
 use crate::runner::{SimError, SimJobToken};
@@ -161,7 +162,8 @@ pub(super) fn plan_until(
     let order_target = order_coverage(planned_blocks);
     let route_minimum = goal.as_ref().map(|(_, _, stock)| *stock);
     let duration_hours = if goal.is_some() {
-        req.duration_hours.filter(|h| h.is_finite() && *h > 0.)
+        req.duration_hours
+            .filter(|h| h.is_finite() && *h > 0.)
             .ok_or_else(|| SimError::InvalidTarget("Missing combat goal forecast".into()))?
     } else {
         block_hours(profile, req.duration_hours)?
@@ -191,7 +193,10 @@ pub(super) fn plan_until(
         catalog,
         req,
         cfg,
-        stop: goal.map_or(CombatStopCondition::DurationHours(duration_hours), |(_, stop, _)| stop),
+        stop: goal.map_or(
+            CombatStopCondition::DurationHours(duration_hours),
+            |(_, stop, _)| stop,
+        ),
         trials: req.trials.clamp(20, MAX_TRIALS),
         token,
     };
@@ -289,13 +294,14 @@ pub(super) fn plan_until(
             }
         }
         set_stock(&mut planned_profile, &scope, &stock);
-        let mut validation_runs =
-            simulation.run(&planned_profile, &loadout, &setup, 1, None)?;
+        let mut validation_runs = simulation.run(&planned_profile, &loadout, &setup, 1, None)?;
         let mut validation = summarize_trials(&validation_runs, &stock, setup.lethal);
         let mut used_final_holdout = false;
         for holdout in [2, 4] {
             if (validation.coverage >= order_target
-                && validation.deaths == 0 && !validation.lethal_hit_warning && validation.stalled == 0)
+                && validation.deaths == 0
+                && !validation.lethal_hit_warning
+                && validation.stalled == 0)
                 || (validation.depleted == 0 && validation.stalled == 0)
                 || calibration.deaths > 0
                 || calibration.lethal_hit_warning
@@ -337,7 +343,8 @@ pub(super) fn plan_until(
                 .par_iter()
                 .map(|&i| {
                     check_cancel(token)?;
-                    let mut rng = Xoshiro256PlusPlus::seed_from_u64(trial_seed(req.seed, cohort, i));
+                    let mut rng =
+                        Xoshiro256PlusPlus::seed_from_u64(trial_seed(req.seed, cohort, i));
                     let full = simulation.trial_with_start(
                         &calibration_profile,
                         &loadout,
@@ -358,8 +365,7 @@ pub(super) fn plan_until(
             }
             stock = wider;
             set_stock(&mut planned_profile, &scope, &stock);
-            validation_runs =
-                simulation.run(&planned_profile, &loadout, &setup, holdout, None)?;
+            validation_runs = simulation.run(&planned_profile, &loadout, &setup, holdout, None)?;
             validation = summarize_trials(&validation_runs, &stock, setup.lethal);
             used_final_holdout = true;
         }
@@ -424,25 +430,34 @@ fn draw_goal(
     goal: GoalRun<'_>,
     stock: Option<&CombatSupplyVector>,
 ) -> Result<(BlockTrial, Setup), SimError> {
-    let GoalRun {req, loadout, skill, stop} = goal;
+    let GoalRun {
+        req,
+        loadout,
+        skill,
+        stop,
+    } = goal;
     check_cancel(token)?;
     let mut funded = profile.clone();
     let mut scope = BTreeSet::new();
     collect_stock_scope(catalog, loadout, &mut scope);
-    funded.skill_loadouts.insert(COMBAT.into(),loadout.clone());
+    funded.skill_loadouts.insert(COMBAT.into(), loadout.clone());
     let slayer = matches!(req.target, CombatTarget::SlayerMaster(_));
     let fights = target_fights(catalog, profile, &req.target)?;
     if slayer {
-        for (id,setup) in &mut funded.slayer_preferences.enemy_loadouts {
+        for (id, setup) in &mut funded.slayer_preferences.enemy_loadouts {
             if fights.iter().any(|f| f.enemy.id == *id) {
                 *setup = finite_loadout(std::mem::take(setup));
-                collect_stock_scope(catalog,setup,&mut scope);
+                collect_stock_scope(catalog, setup, &mut scope);
             }
         }
     }
     // Inspect the intended kit before limiting the replay to its actual
     // order. A missing stack must not silently disable an enemy override.
-    set_stock(&mut funded, &scope, &CombatSupplyVector::calibration(&scope));
+    set_stock(
+        &mut funded,
+        &scope,
+        &CombatSupplyVector::calibration(&scope),
+    );
     let cfg = CombatSimConfig {
         mastery_skill_id: Some(skill.into()),
         cancel_token: Some(token.clone()),
@@ -457,12 +472,24 @@ fn draw_goal(
         },
         ..Default::default()
     };
-    let sim = BlockSim {catalog,req,cfg,stop,trials:1,token};
-    let setup = sim.inspect_setup(&funded,loadout,&fights)?;
+    let sim = BlockSim {
+        catalog,
+        req,
+        cfg,
+        stop,
+        trials: 1,
+        token,
+    };
+    let setup = sim.inspect_setup(&funded, loadout, &fights)?;
     if let Some(stock) = stock {
         set_stock(&mut funded, &scope, stock);
     }
-    let trial = sim.trial(&funded,loadout,&setup,&mut Xoshiro256PlusPlus::seed_from_u64(req.seed));
+    let trial = sim.trial(
+        &funded,
+        loadout,
+        &setup,
+        &mut Xoshiro256PlusPlus::seed_from_u64(req.seed),
+    );
     check_cancel(token)?;
     Ok((trial, setup))
 }
@@ -478,15 +505,29 @@ pub(super) fn goal_demand(
     skill: &str,
     stop: CombatStopCondition,
 ) -> Result<CombatSupplyVector, SimError> {
-    let (trial, setup) = draw_goal(catalog, profile, token,
-        GoalRun {req, loadout: &checked.loadout, skill, stop}, None)?;
+    let (trial, setup) = draw_goal(
+        catalog,
+        profile,
+        token,
+        GoalRun {
+            req,
+            loadout: &checked.loadout,
+            skill,
+            stop,
+        },
+        None,
+    )?;
     if trial.deaths || trial.lethal || setup.lethal {
         return Err(SimError::UnsafeRoute(format!(
-            "{} was unsafe even with full supplies. Check hit protection and combat style.", checked.label
+            "{} was unsafe even with full supplies. Check hit protection and combat style.",
+            checked.label
         )));
     }
     if !trial.completed() {
-        return Err(super::invalid(format!("{} did not finish with full supplies", checked.label)));
+        return Err(super::invalid(format!(
+            "{} did not finish with full supplies",
+            checked.label
+        )));
     }
     Ok(trial.demand())
 }
@@ -501,14 +542,24 @@ pub(super) fn replay_goal(
     checked: &CombatBlockCandidate,
     skill: &str,
     stop: CombatStopCondition,
-) -> Result<(super::TimedStep, BTreeMap<String,u64>, u64),SimError> {
+) -> Result<(super::TimedStep, BTreeMap<String, u64>, u64), SimError> {
     let loadout = &checked.loadout;
     let stock = &checked.recommended_stock;
     if stock.additional(profile).units() > 0 {
         return Err(super::invalid("Combat supplies unavailable after prep"));
     }
-    let (mut trial, setup) = draw_goal(catalog, profile, token,
-        GoalRun {req, loadout, skill, stop}, Some(stock))?;
+    let (mut trial, setup) = draw_goal(
+        catalog,
+        profile,
+        token,
+        GoalRun {
+            req,
+            loadout,
+            skill,
+            stop,
+        },
+        Some(stock),
+    )?;
     let demand = trial.demand();
     // Every death still disqualifies the route. Do not imply that a hit
     // bypassed protection when a finite order ran out of food.
@@ -524,28 +575,42 @@ pub(super) fn replay_goal(
         } else {
             "caused a death. Check equipment, food and enemy effects."
         };
-        return Err(SimError::UnsafeRoute(format!("{} {why}",checked.label)));
+        return Err(SimError::UnsafeRoute(format!("{} {why}", checked.label)));
     }
     if !stock.covers(&demand) {
         let mut missing = Vec::new();
         for (id, &needed) in &demand.items {
             let held = stock.items.get(id).copied().unwrap_or(0);
             if needed > held {
-                let name = catalog.items.get(id).map_or(id.as_str(), |item| &item.display_name);
+                let name = catalog
+                    .items
+                    .get(id)
+                    .map_or(id.as_str(), |item| &item.display_name);
                 missing.push(format!("{name} (prepared {held}, need at least {needed})"));
             }
         }
         if demand.prayer_points > stock.prayer_points {
-            missing.push(format!("Prayer Points (prepared {}, need at least {})",
-                stock.prayer_points, demand.prayer_points));
+            missing.push(format!(
+                "Prayer Points (prepared {}, need at least {})",
+                stock.prayer_points, demand.prayer_points
+            ));
         }
-        return Err(super::invalid(format!("{} ran short of {}", checked.label, missing.join(", "))));
+        return Err(super::invalid(format!(
+            "{} ran short of {}",
+            checked.label,
+            missing.join(", ")
+        )));
     }
     if !trial.completed() {
-        return Err(super::invalid(format!("{} stopped short of the target ({:?})", checked.label, trial.stop)));
+        return Err(super::invalid(format!(
+            "{} stopped short of the target ({:?})",
+            checked.label, trial.stop
+        )));
     }
     if trial.consumed.prayer_points > 0 {
-        trial.currency_consumed.insert(PRAYER_POINTS.into(),trial.consumed.prayer_points);
+        trial
+            .currency_consumed
+            .insert(PRAYER_POINTS.into(), trial.consumed.prayer_points);
     }
     let step = super::TimedStep {
         activity_id: super::target_key(&super::ChainTarget::Combat(req.target.clone())).into(),
@@ -559,11 +624,11 @@ pub(super) fn replay_goal(
         currencies_gained: trial.currency,
         currencies_spent: trial.currency_consumed,
         xp_by_skill: trial.xp,
-        setup_key:serde_json::to_string(loadout).unwrap_or_default(),
-        complete:true,
+        setup_key: serde_json::to_string(loadout).unwrap_or_default(),
+        complete: true,
         ..Default::default()
     };
-    Ok((step,trial.mastery,trial.clears))
+    Ok((step, trial.mastery, trial.clears))
 }
 
 fn check_cancel(token: &SimJobToken) -> Result<(), SimError> {
@@ -615,8 +680,12 @@ fn target_fights<'a>(
             .enemies
             .get(enemy_id)
             .ok_or_else(|| SimError::InvalidTarget(format!("Unknown enemy {enemy_id}")))?;
-        if !evaluate_requirements(&catalog.effective_enemy_requirements(enemy), profile, catalog)
-            .is_unlocked()
+        if !evaluate_requirements(
+            &catalog.effective_enemy_requirements(enemy),
+            profile,
+            catalog,
+        )
+        .is_unlocked()
         {
             return Err(SimError::InvalidTarget(format!(
                 "Requirements for {} are unmet",
@@ -992,8 +1061,11 @@ impl BlockSim<'_> {
     }
 
     fn trial(
-        &self, profile:&PlayerProfile, loadout:&SkillLoadout, setup:&Setup,
-        rng:&mut Xoshiro256PlusPlus,
+        &self,
+        profile: &PlayerProfile,
+        loadout: &SkillLoadout,
+        setup: &Setup,
+        rng: &mut Xoshiro256PlusPlus,
     ) -> BlockTrial {
         self.trial_with_start(profile, loadout, setup, rng, None)
     }
@@ -1015,7 +1087,8 @@ impl BlockSim<'_> {
                 None,
                 &self.cfg,
                 rng,
-            ).into_inventory();
+            )
+            .into_inventory();
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1025,10 +1098,13 @@ impl BlockSim<'_> {
                 .values()
                 .filter(|enemy| enemy.elapsed_hours > 0.0)
                 .filter_map(|enemy| setup.task_reserves.get(&enemy.enemy_id))
-                .fold(CombatSupplyVector {
-                    items: result.required_items,
-                    prayer_points: result.required_prayer_points,
-                }, |stock, reserve| stock.max_union(reserve));
+                .fold(
+                    CombatSupplyVector {
+                        items: result.required_items,
+                        prayer_points: result.required_prayer_points,
+                    },
+                    |stock, reserve| stock.max_union(reserve),
+                );
             for (id, peak) in result.food_required_by_item {
                 minimum.require(&id, peak);
             }
@@ -1074,10 +1150,17 @@ impl BlockSim<'_> {
                 batch.draw(self.stop.clone(), rng)
             } else {
                 simulate_combat_trial_with_config(
-                    self.catalog, profile, loadout, &self.req.target,
-                    self.stop.clone(), None, &self.cfg, rng,
+                    self.catalog,
+                    profile,
+                    loadout,
+                    &self.req.target,
+                    self.stop.clone(),
+                    None,
+                    &self.cfg,
+                    rng,
                 )
-            }.into_inventory();
+            }
+            .into_inventory();
             let mut consumed = CombatSupplyVector {
                 items: result.consumables_consumed,
                 prayer_points: result.prayer_points_consumed,
@@ -1173,11 +1256,17 @@ struct BlockTrial {
 
 impl BlockTrial {
     fn completed(&self) -> bool {
-        !self.deaths && matches!(self.stop,
-            CombatStopReason::DurationReached | CombatStopReason::MasteryReached
-            | CombatStopReason::TargetItemReached | CombatStopReason::KillsReached
-            | CombatStopReason::TargetLevelReached | CombatStopReason::DungeonClearsReached
-            | CombatStopReason::TasksReached)
+        !self.deaths
+            && matches!(
+                self.stop,
+                CombatStopReason::DurationReached
+                    | CombatStopReason::MasteryReached
+                    | CombatStopReason::TargetItemReached
+                    | CombatStopReason::KillsReached
+                    | CombatStopReason::TargetLevelReached
+                    | CombatStopReason::DungeonClearsReached
+                    | CombatStopReason::TasksReached
+            )
     }
 
     fn demand(&self) -> CombatSupplyVector {
@@ -1295,7 +1384,9 @@ impl CombatSupplyVector {
             proposed.require(id, held.saturating_add(delta));
         }
         let extra = changed.prayer_points.saturating_sub(base.prayer_points);
-        proposed.prayer_points = proposed.prayer_points.max(self.prayer_points.saturating_add(extra));
+        proposed.prayer_points = proposed
+            .prayer_points
+            .max(self.prayer_points.saturating_add(extra));
         proposed
     }
 
@@ -1469,9 +1560,14 @@ fn explain_candidate(
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if duration_block.is_none() && validation.coverage < TARGET_COVERAGE {
-        reasons.push(format!("Only {} of {} trials reached the guild goal with supplies.", validation.covered, validation.trials));
+        reasons.push(format!(
+            "Only {} of {} trials reached the guild goal with supplies.",
+            validation.covered, validation.trials
+        ));
     }
-    if let Some(dungeon) = duration_block && !completed_target(validation, dungeon) {
+    if let Some(dungeon) = duration_block
+        && !completed_target(validation, dungeon)
+    {
         let unit = if dungeon { "a full clear" } else { "a kill" };
         reasons.push(format!(
             "No validation block finished {unit} in the AFK window."
@@ -1828,7 +1924,10 @@ mod tests {
         assert_eq!(order.with_prefix_cost(&base, &base), order);
         // If the paired draw alone needs more, cover it even when
         // earlier progress helped rather than hurt.
-        assert_eq!(order.with_prefix_cost(&stock(250, 8), &stock(249, 13)), stock(249, 15));
+        assert_eq!(
+            order.with_prefix_cost(&stock(250, 8), &stock(249, 13)),
+            stock(249, 15)
+        );
     }
 
     #[test]
@@ -1910,10 +2009,16 @@ mod tests {
     fn split_stockout_budget_protects_multifight_routes() {
         assert_eq!(order_coverage(1), TARGET_COVERAGE);
         let demands = (1..=32).map(|i| stock(i, 0)).collect::<Vec<_>>();
-        let required = |n| joint_stock(
-            &stock(16, 0), &demands, 32, order_coverage(n),
-            &PlayerProfile::default(), &|_| None,
-        );
+        let required = |n| {
+            joint_stock(
+                &stock(16, 0),
+                &demands,
+                32,
+                order_coverage(n),
+                &PlayerProfile::default(),
+                &|_| None,
+            )
+        };
         assert_eq!(required(1), stock(31, 0));
         assert_eq!(required(4), stock(32, 0));
     }
