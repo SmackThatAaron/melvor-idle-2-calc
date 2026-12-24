@@ -4,8 +4,6 @@ A cross-platform portable desktop **simulator, supply-chain calculator, Combat/A
 
 Every item, skill, recipe, combat area, dungeon, Slayer Master, quest, shop upgrade, Mastery Guild, modifier, and icon is extracted directly from your local Steam installation of Melvor Idle 2 — **strictly read-only, zero bundled game assets, and automatically patch-aware**.
 
-**Downloads (Windows `.exe` & Linux `.AppImage` with signed OTA updates):** [melvor.ardynt.net](https://melvor.ardynt.net/)
-
 ## Workspaces
 
 1. **Route Planner & Tailored Leveling Guide (`Planner`)**
