@@ -108,6 +108,7 @@ jobs:
       - name: Build Tauri bundles via tauri-action
         uses: tauri-apps/tauri-action@v0
         env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
@@ -146,6 +147,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ github.ref_name }}

@@ -11,7 +11,7 @@ on:
 jobs:
   build-linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,6 +53,7 @@ jobs:
 
       - name: Build signed Linux AppImage (.AppImage + .sig)
         env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
