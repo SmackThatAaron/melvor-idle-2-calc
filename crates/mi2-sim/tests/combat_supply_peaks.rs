@@ -83,9 +83,24 @@ fn base_catalog() -> GameCatalog {
     let mut c = GameCatalog::default();
 
     for (id, style, acc, eva) in [
-        ("MelvorBase:Stab", "MelvorBase:Melee", "MelvorBase:StabAttackBonus", "MelvorBase:StabDefenceBonus"),
-        ("MelvorBase:Accurate", "MelvorBase:Ranged", "MelvorBase:AccurateAttackBonus", "MelvorBase:RangedDefenceBonus"),
-        ("MelvorBase:Cast", "MelvorBase:Magic", "MelvorBase:MagicAttackBonus", "MelvorBase:MagicDefenceBonus"),
+        (
+            "MelvorBase:Stab",
+            "MelvorBase:Melee",
+            "MelvorBase:StabAttackBonus",
+            "MelvorBase:StabDefenceBonus",
+        ),
+        (
+            "MelvorBase:Accurate",
+            "MelvorBase:Ranged",
+            "MelvorBase:AccurateAttackBonus",
+            "MelvorBase:RangedDefenceBonus",
+        ),
+        (
+            "MelvorBase:Cast",
+            "MelvorBase:Magic",
+            "MelvorBase:MagicAttackBonus",
+            "MelvorBase:MagicDefenceBonus",
+        ),
     ] {
         c.attack_stances.insert(
             id.into(),
@@ -146,12 +161,16 @@ fn base_catalog() -> GameCatalog {
     }
 
     // Attacks: player deterministic 100 dmg; enemy slow 1 dmg or customizable
-    c.attacks.insert("test:Player100".into(), fixed_attack("test:Player100", 100));
-    c.attacks.insert("test:Enemy10".into(), fixed_attack("test:Enemy10", 10));
+    c.attacks
+        .insert("test:Player100".into(), fixed_attack("test:Player100", 100));
+    c.attacks
+        .insert("test:Enemy10".into(), fixed_attack("test:Enemy10", 10));
 
     // Bow + Arrows
     let mut bow_stats = CombatStatsBlock::default();
-    bow_stats.stats.insert("MelvorBase:AttackInterval".into(), 1000.0);
+    bow_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 1000.0);
     c.items.insert(
         "test:Bow".into(),
         base_item(
@@ -292,7 +311,10 @@ fn base_catalog() -> GameCatalog {
             },
         ),
     );
-    c.items.insert("test:FireRune".into(), base_item("test:FireRune", ItemCapabilities::default()));
+    c.items.insert(
+        "test:FireRune".into(),
+        base_item("test:FireRune", ItemCapabilities::default()),
+    );
 
     c.magic_spells.insert(
         "test:FireBolt".into(),
@@ -326,7 +348,12 @@ fn base_catalog() -> GameCatalog {
             unlock_requirements: vec![],
             // Self-discount: base 3 -> modified 2
             bonuses: Some(ModifierBundle {
-                component: vec![comp_mod("MelvorBase:MagicSpell", "FlatRuneCost", -1.0, None)],
+                component: vec![comp_mod(
+                    "MelvorBase:MagicSpell",
+                    "FlatRuneCost",
+                    -1.0,
+                    None,
+                )],
                 ..Default::default()
             }),
         },
@@ -537,7 +564,9 @@ fn base_catalog() -> GameCatalog {
     // Enemies: 1-hit (100 HP) and 2-hit (180 HP), slow attacks (300s) so player hits cleanly
     for (id, hp_lvl) in [("test:OneHit", 10), ("test:TwoHit", 18)] {
         let mut stats = CombatStatsBlock::default();
-        stats.stats.insert("MelvorBase:AttackInterval".into(), 300_000.0);
+        stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 300_000.0);
         c.enemies.insert(
             id.into(),
             Enemy {
@@ -594,7 +623,10 @@ fn default_window_does_not_shrink_the_fight_to_win_on_finish_time() {
             base_experience: 1.,
             base_interval: 1_000.,
             base_product_chance: 1.,
-            product: ItemQty { item_id: ARROW.into(), quantity: 10 },
+            product: ItemQty {
+                item_id: ARROW.into(),
+                quantity: 10,
+            },
             random_products_per_hit: vec![],
             bar_item: None,
             stone_item: None,
@@ -609,7 +641,8 @@ fn default_window_does_not_shrink_the_fight_to_win_on_finish_time() {
         ammo: Some(ConsumableSlotConfig::new(ARROW, DepletionMode::Deplete)),
         ..Default::default()
     };
-    kit.equipment.insert("MelvorBase:Weapon".into(), "test:Bow".into());
+    kit.equipment
+        .insert("MelvorBase:Weapon".into(), "test:Bow".into());
     kit.equipment.insert("MelvorBase:Ammo".into(), ARROW.into());
     let runner = SimRunner::new(std::sync::Arc::new(catalog), PlayerProfile::default());
     // If even a short fight needs arrows, preparation genuinely lands on
@@ -632,9 +665,15 @@ fn default_window_does_not_shrink_the_fight_to_win_on_finish_time() {
             excluded_skills: Default::default(),
         };
         let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
-        let route = report.fastest.unwrap_or_else(|| panic!("{arrows} arrows: {:?}", report.rejected));
+        let route = report
+            .fastest
+            .unwrap_or_else(|| panic!("{arrows} arrows: {:?}", report.rejected));
         let last = route.steps.last().unwrap();
-        assert_eq!(last.step.active_hours, expected, "{arrows} arrows, {:?}", route.warnings);
+        assert_eq!(
+            last.step.active_hours, expected,
+            "{arrows} arrows, {:?}",
+            route.warnings
+        );
     }
 }
 
@@ -643,16 +682,31 @@ fn last_payment_on_terminal_kill_does_not_add_extra_unit() {
     let catalog = base_catalog();
     let mut loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Accurate".into()),
-        potion: Some(ConsumableSlotConfig::new("test:AttackPotion", DepletionMode::Deplete)),
-        ammo: Some(ConsumableSlotConfig::new("test:Arrow", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "test:AttackPotion",
+            DepletionMode::Deplete,
+        )),
+        ammo: Some(ConsumableSlotConfig::new(
+            "test:Arrow",
+            DepletionMode::Deplete,
+        )),
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Bow".into());
-    loadout.equipment.insert("MelvorBase:Ammo".into(), "test:Arrow".into());
-    loadout.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Bow".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "test:Arrow".into());
+    loadout
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
 
-    let stocked = base_profile(10_000, &[("test:Arrow", 10_000), ("test:AttackPotion", 10_000)]);
+    let stocked = base_profile(
+        10_000,
+        &[("test:Arrow", 10_000), ("test:AttackPotion", 10_000)],
+    );
     let cal = simulate_combat_trial(
         &catalog,
         &stocked,
@@ -685,7 +739,10 @@ fn last_payment_on_terminal_kill_does_not_add_extra_unit() {
     );
     assert_eq!(replay.stop_reason, CombatStopReason::KillsReached);
     assert_eq!(replay.elapsed_ticks, cal.elapsed_ticks);
-    assert_eq!(replay.total_damage_dealt_to_enemy, cal.total_damage_dealt_to_enemy);
+    assert_eq!(
+        replay.total_damage_dealt_to_enemy,
+        cal.total_damage_dealt_to_enemy
+    );
     assert_eq!(replay.required_items, cal.required_items);
     assert_eq!(replay.required_prayer_points, cal.required_prayer_points);
 }
@@ -694,10 +751,22 @@ fn last_payment_on_terminal_kill_does_not_add_extra_unit() {
 fn preserved_payments_record_pre_preservation_peaks_and_distinguish_order() {
     let mut catalog = base_catalog();
     // 100% preservation on ammo, toolbelt, runes, prayer
-    let bow = catalog.items.get_mut("test:Bow").unwrap().capabilities.equipment.as_mut().unwrap();
+    let bow = catalog
+        .items
+        .get_mut("test:Bow")
+        .unwrap()
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap();
     bow.bonuses = Some(ModifierBundle {
         component: vec![
-            comp_mod("MelvorBase:AmmoConsumption", "AmmoPreservationChance", 1.0, None),
+            comp_mod(
+                "MelvorBase:AmmoConsumption",
+                "AmmoPreservationChance",
+                1.0,
+                None,
+            ),
             comp_mod("MelvorBase:Toolbelt", "PreservationChance", 1.0, None),
             comp_mod("MelvorBase:Prayer", "CostPreservationChance", 1.0, None),
         ],
@@ -705,14 +774,26 @@ fn preserved_payments_record_pre_preservation_peaks_and_distinguish_order() {
     });
     let mut loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Accurate".into()),
-        potion: Some(ConsumableSlotConfig::new("test:AttackPotion", DepletionMode::Deplete)),
-        ammo: Some(ConsumableSlotConfig::new("test:Arrow", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "test:AttackPotion",
+            DepletionMode::Deplete,
+        )),
+        ammo: Some(ConsumableSlotConfig::new(
+            "test:Arrow",
+            DepletionMode::Deplete,
+        )),
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Bow".into());
-    loadout.equipment.insert("MelvorBase:Ammo".into(), "test:Arrow".into());
-    loadout.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Bow".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "test:Arrow".into());
+    loadout
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
 
     let profile = base_profile(100, &[("test:Arrow", 100), ("test:AttackPotion", 100)]);
     let out = simulate_combat_trial(
@@ -734,9 +815,21 @@ fn preserved_payments_record_pre_preservation_peaks_and_distinguish_order() {
 
     // 50% preservation on a 2-hit kill: find one seed where hit 1 pays & hit 2 preserves (req=2, consumed=1)
     // and one seed where hit 1 preserves & hit 2 pays (req=1, consumed=1).
-    let bow = catalog.items.get_mut("test:Bow").unwrap().capabilities.equipment.as_mut().unwrap();
+    let bow = catalog
+        .items
+        .get_mut("test:Bow")
+        .unwrap()
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap();
     bow.bonuses = Some(ModifierBundle {
-        component: vec![comp_mod("MelvorBase:AmmoConsumption", "AmmoPreservationChance", 0.5, None)],
+        component: vec![comp_mod(
+            "MelvorBase:AmmoConsumption",
+            "AmmoPreservationChance",
+            0.5,
+            None,
+        )],
         ..Default::default()
     });
     loadout.potion = None;
@@ -802,10 +895,15 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
     //    stock=1 and stock=0 must still report required > stock.
     let mut start_loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
-        potion: Some(ConsumableSlotConfig::new("test:StartPotion", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "test:StartPotion",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
-    start_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    start_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
     for (stock, expected_consumed, expected_req) in [(100, 1, 2), (1, 1, 2), (0, 0, 1)] {
         let prof = base_profile(0, &[("test:StartPotion", stock)]);
         let r = simulate_combat_trial(
@@ -817,7 +915,13 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
             None,
             &mut Xoshiro256PlusPlus::seed_from_u64(11),
         );
-        assert_eq!(r.consumables_consumed.get("test:StartPotion").copied().unwrap_or(0), expected_consumed);
+        assert_eq!(
+            r.consumables_consumed
+                .get("test:StartPotion")
+                .copied()
+                .unwrap_or(0),
+            expected_consumed
+        );
         assert_eq!(r.required_items["test:StartPotion"], expected_req);
     }
 
@@ -829,9 +933,15 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    dual_prayer.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
-    dual_prayer.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
-    dual_prayer.prayers.insert(SLOT_2.into(), "test:DefPrayer".into());
+    dual_prayer
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    dual_prayer
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
+    dual_prayer
+        .prayers
+        .insert(SLOT_2.into(), "test:DefPrayer".into());
     for (pts, expected_req) in [(100, 11), (11, 11), (10, 11), (6, 11), (5, 8), (0, 6)] {
         let prof = base_profile(pts, &[]);
         let r = simulate_combat_trial(
@@ -843,7 +953,10 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
             None,
             &mut Xoshiro256PlusPlus::seed_from_u64(11),
         );
-        assert_eq!(r.required_prayer_points, expected_req, "starting prayer points = {pts}");
+        assert_eq!(
+            r.required_prayer_points, expected_req,
+            "starting prayer points = {pts}"
+        );
         if pts < 11 {
             assert!(r.required_prayer_points > pts as u64);
         }
@@ -854,7 +967,9 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
         attack_stance: Some("MelvorBase:Accurate".into()),
         ..Default::default()
     };
-    knife_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Knife".into());
+    knife_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Knife".into());
     let short_knife = simulate_combat_trial(
         &catalog,
         &base_profile(0, &[("test:Knife", 1)]),
@@ -885,7 +1000,9 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
         rune_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    magic_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Staff".into());
+    magic_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Staff".into());
     let magic_full = simulate_combat_trial(
         &catalog,
         &base_profile(0, &[("test:FireRune", 100)]),
@@ -927,8 +1044,12 @@ fn subsequent_event_retention_and_missing_slots_cannot_silently_get_cheaper() {
         attack_stance: Some("MelvorBase:Stab".into()),
         ..Default::default()
     };
-    lantern_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
-    lantern_loadout.equipment.insert("MelvorBase:Offhand".into(), "test:Lantern".into());
+    lantern_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    lantern_loadout
+        .equipment
+        .insert("MelvorBase:Offhand".into(), "test:Lantern".into());
     let lantern_full = simulate_combat_trial(
         &lantern_cat,
         &base_profile(0, &[("test:Lantern", 10)]),
@@ -958,9 +1079,13 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
     // Enemy hits for 210 raw damage every 1s; player has 200 base HP.
     // DefenseFood adds +200 FlatMaxHitpoints (total 400 HP; threshold 25% = 100, safe max hit ~100..200)
     // and +60% FlatResistance -> incoming hit is 210 * 0.4 = 84 HP (SAFE with food, LETHAL 210 >= 200 without food!).
-    catalog.attacks.insert("test:Boss210".into(), fixed_attack("test:Boss210", 210));
+    catalog
+        .attacks
+        .insert("test:Boss210".into(), fixed_attack("test:Boss210", 210));
     let mut enemy_stats = CombatStatsBlock::default();
-    enemy_stats.stats.insert("MelvorBase:AttackInterval".into(), 1000.0);
+    enemy_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 1000.0);
     catalog.enemies.insert(
         "test:GuardCheck".into(),
         Enemy {
@@ -1019,10 +1144,15 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
 
     let mut loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
-        food: Some(ConsumableSlotConfig::new("test:DefenseFood", DepletionMode::Deplete)),
+        food: Some(ConsumableSlotConfig::new(
+            "test:DefenseFood",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
-    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
     // Slow down player attacks so only enemy hits drive the timeline
     catalog
         .items
@@ -1038,8 +1168,30 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
 
     let dry_profile = base_profile(0, &[("test:DefenseFood", 0)]);
     let one_food_profile = base_profile(0, &[("test:DefenseFood", 1)]);
-    assert!(!build_encounter_summary(&catalog, &one_food_profile, &loadout, "test:GuardCheck", None, false).unwrap().lethal_oneshot_warning);
-    assert!(build_encounter_summary(&catalog, &dry_profile, &loadout, "test:GuardCheck", None, false).unwrap().lethal_oneshot_warning);
+    assert!(
+        !build_encounter_summary(
+            &catalog,
+            &one_food_profile,
+            &loadout,
+            "test:GuardCheck",
+            None,
+            false
+        )
+        .unwrap()
+        .lethal_oneshot_warning
+    );
+    assert!(
+        build_encounter_summary(
+            &catalog,
+            &dry_profile,
+            &loadout,
+            "test:GuardCheck",
+            None,
+            false
+        )
+        .unwrap()
+        .lethal_oneshot_warning
+    );
 
     let cfg = CombatSimConfig::default();
     let target = CombatTarget::Enemy("test:GuardCheck".into());
@@ -1078,8 +1230,15 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
         assert_eq!(out.food_required, 1);
         assert_eq!(out.required_items["test:DefenseFood"], 1);
         assert!(out.food_exhausted);
-        assert!(!out.lethal_oneshot_warning, "tick {t} must not trigger post-stop false lethal warning");
-        assert_eq!(out.final_stats.component_value("MelvorBase:Character", "FlatMaxHitpoints"), 0.0);
+        assert!(
+            !out.lethal_oneshot_warning,
+            "tick {t} must not trigger post-stop false lethal warning"
+        );
+        assert_eq!(
+            out.final_stats
+                .component_value("MelvorBase:Character", "FlatMaxHitpoints"),
+            0.0
+        );
     }
 
     // Once the next enemy attack executes (+60 ticks = 1000ms) while food is depleted:
@@ -1092,9 +1251,13 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
     // Plain healing food missing an Auto-Eat trigger without dying must still demand consumed + 1,
     // and food-exhaustion death must also demand consumed + 1.
     let mut plain_cat = base_catalog();
-    plain_cat.attacks.insert("test:Hit160".into(), fixed_attack("test:Hit160", 160));
+    plain_cat
+        .attacks
+        .insert("test:Hit160".into(), fixed_attack("test:Hit160", 160));
     let mut fast_enemy_stats = CombatStatsBlock::default();
-    fast_enemy_stats.stats.insert("MelvorBase:AttackInterval".into(), 1000.0);
+    fast_enemy_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 1000.0);
     plain_cat.enemies.insert(
         "test:Bruiser".into(),
         Enemy {
@@ -1119,10 +1282,15 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
     );
     let mut plain_loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
-        food: Some(ConsumableSlotConfig::new("test:PlainFood", DepletionMode::Deplete)),
+        food: Some(ConsumableSlotConfig::new(
+            "test:PlainFood",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
-    plain_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    plain_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
     // Player has 200 HP (auto-eat threshold 25% = 50 HP). First hit deals 160 -> 40 HP <= 50 (survives, missed eat!).
     // Second hit deals 160 -> dies (food_exhaustion_death).
     let no_food = base_profile(0, &[("test:PlainFood", 0)]);
@@ -1175,7 +1343,10 @@ fn post_stop_food_depletion_avoids_false_lethal_warning_and_keeps_food_required_
         ),
     );
     let mut big_plain_loadout = plain_loadout;
-    big_plain_loadout.food = Some(ConsumableSlotConfig::new("test:BigPlainFood", DepletionMode::Deplete));
+    big_plain_loadout.food = Some(ConsumableSlotConfig::new(
+        "test:BigPlainFood",
+        DepletionMode::Deplete,
+    ));
     let food_death = simulate_combat_trial_with_config(
         &plain_cat,
         &base_profile(0, &[("test:BigPlainFood", 1)]),
@@ -1231,19 +1402,38 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
 
     let mut loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Accurate".into()),
-        food: Some(ConsumableSlotConfig::new("test:PlainFood", DepletionMode::Deplete)),
-        ammo: Some(ConsumableSlotConfig::new("test:Arrow", DepletionMode::Deplete)),
-        potion: Some(ConsumableSlotConfig::new("test:KillPotion", DepletionMode::Deplete)),
+        food: Some(ConsumableSlotConfig::new(
+            "test:PlainFood",
+            DepletionMode::Deplete,
+        )),
+        ammo: Some(ConsumableSlotConfig::new(
+            "test:Arrow",
+            DepletionMode::Deplete,
+        )),
+        potion: Some(ConsumableSlotConfig::new(
+            "test:KillPotion",
+            DepletionMode::Deplete,
+        )),
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Bow".into());
-    loadout.equipment.insert("MelvorBase:Ammo".into(), "test:Arrow".into());
-    loadout.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Bow".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "test:Arrow".into());
+    loadout
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
 
     let stocked = base_profile(
         10_000,
-        &[("test:PlainFood", 10_000), ("test:Arrow", 10_000), ("test:KillPotion", 10_000)],
+        &[
+            ("test:PlainFood", 10_000),
+            ("test:Arrow", 10_000),
+            ("test:KillPotion", 10_000),
+        ],
     );
     // 2 clears = 6 arrows (3 per clear), 4 KillPotions (2 per clear), 36 prayer points (18 per clear)
     let dung_direct = simulate_combat_trial(
@@ -1276,10 +1466,16 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
     );
     assert!(dung_cached.used_cache);
     assert_eq!(dung_cached.required_items, dung_direct.required_items);
-    assert_eq!(dung_cached.required_prayer_points, dung_direct.required_prayer_points);
+    assert_eq!(
+        dung_cached.required_prayer_points,
+        dung_direct.required_prayer_points
+    );
 
     // Missing KillPotion must bypass cache and still demand required_items["test:KillPotion"] >= 1.
-    let no_pot = base_profile(10_000, &[("test:PlainFood", 10_000), ("test:Arrow", 10_000)]);
+    let no_pot = base_profile(
+        10_000,
+        &[("test:PlainFood", 10_000), ("test:Arrow", 10_000)],
+    );
     let dung_missing = simulate_combat_trial(
         &catalog,
         &no_pot,
@@ -1338,29 +1534,48 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    kit_spell.equipment.insert("MelvorBase:Weapon".into(), "test:Staff".into());
-    kit_spell.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
+    kit_spell
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Staff".into());
+    kit_spell
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
 
     // Enemy 2 kit: Sword + FireImb (unmodified initial 3 FireRune, modified turn 2) + OffPrayer + SlayerKillPotion
     let mut kit_imb = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
         magic_imbuement: Some("test:FireImb".into()),
-        potion: Some(ConsumableSlotConfig::new("test:SlayerKillPotion", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "test:SlayerKillPotion",
+            DepletionMode::Deplete,
+        )),
         rune_depletion_mode: DepletionMode::Deplete,
         prayer_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    kit_imb.equipment.insert("MelvorBase:Weapon".into(), "test:Sword".into());
-    kit_imb.prayers.insert(SLOT_1.into(), "test:OffPrayer".into());
+    kit_imb
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Sword".into());
+    kit_imb
+        .prayers
+        .insert(SLOT_1.into(), "test:OffPrayer".into());
 
     let mut sl_prof = base_profile(
         10_000,
         &[("test:FireRune", 10_000), ("test:SlayerKillPotion", 10_000)],
     );
     sl_prof.set_skill_level("MelvorBase:Slayer", 1);
-    sl_prof.skill_loadouts.insert("MelvorBase:Combat".into(), kit_spell.clone());
-    sl_prof.slayer_preferences.enemy_loadouts.insert("test:OneHit".into(), kit_spell.clone());
-    sl_prof.slayer_preferences.enemy_loadouts.insert("test:TwoHit".into(), kit_imb.clone());
+    sl_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), kit_spell.clone());
+    sl_prof
+        .slayer_preferences
+        .enemy_loadouts
+        .insert("test:OneHit".into(), kit_spell.clone());
+    sl_prof
+        .slayer_preferences
+        .enemy_loadouts
+        .insert("test:TwoHit".into(), kit_imb.clone());
 
     let cfg = CombatSimConfig::default();
     let sl = simulate_slayer_master_trial_with_config(
@@ -1387,13 +1602,24 @@ fn multicombat_dungeon_cache_and_slayer_shared_budget_peaks() {
         sl.required_prayer_points as i64,
         &[
             ("test:FireRune", sl.required_items["test:FireRune"]),
-            ("test:SlayerKillPotion", sl.required_items["test:SlayerKillPotion"]),
+            (
+                "test:SlayerKillPotion",
+                sl.required_items["test:SlayerKillPotion"],
+            ),
         ],
     );
     exact_sl_prof.set_skill_level("MelvorBase:Slayer", 1);
-    exact_sl_prof.skill_loadouts.insert("MelvorBase:Combat".into(), kit_spell.clone());
-    exact_sl_prof.slayer_preferences.enemy_loadouts.insert("test:OneHit".into(), kit_spell.clone());
-    exact_sl_prof.slayer_preferences.enemy_loadouts.insert("test:TwoHit".into(), kit_imb);
+    exact_sl_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), kit_spell.clone());
+    exact_sl_prof
+        .slayer_preferences
+        .enemy_loadouts
+        .insert("test:OneHit".into(), kit_spell.clone());
+    exact_sl_prof
+        .slayer_preferences
+        .enemy_loadouts
+        .insert("test:TwoHit".into(), kit_imb);
 
     let sl_replay = simulate_slayer_master_trial_with_config(
         &catalog,
@@ -1562,18 +1788,26 @@ fn thrown_weapon_is_priced_in_chain_and_debited_in_afk_schedule() {
         attack_stance: Some("MelvorBase:Accurate".into()),
         ..Default::default()
     };
-    knife_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Knife".into());
+    knife_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Knife".into());
     let mut p = base_profile(0, &[("test:Knife", 100)]);
-    p.skill_loadouts.insert("MelvorBase:Combat".into(), knife_loadout.clone());
+    p.skill_loadouts
+        .insert("MelvorBase:Combat".into(), knife_loadout.clone());
     let runner = SimRunner::new(catalog.clone(), p.clone());
 
-    let mut req = ChainRequest::new(p.clone(), ChainTarget::Combat(CombatTarget::Enemy("test:OneHit".into())));
+    let mut req = ChainRequest::new(
+        p.clone(),
+        ChainTarget::Combat(CombatTarget::Enemy("test:OneHit".into())),
+    );
     req.mode = CalcMode::TargetQuantity(5);
     req.objective = ObjectiveMetric::TrueNetGpPerHr;
     req.denominator = RateDenominator::WallClockMax;
     req.stage1_trials = 1;
     req.stage2_trials = 1;
-    let chain_rep = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+    let chain_rep = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .unwrap();
     assert!(
         chain_rep.gp_non_self_farmed_consumables > 0.0,
         "thrown weapon must incur non-self-farmed consumable GP cost"
@@ -1588,7 +1822,11 @@ fn thrown_weapon_is_priced_in_chain_and_debited_in_afk_schedule() {
 
     req.mode = CalcMode::AfkSchedule;
     let sched = runner
-        .optimize_afk_schedule(&req, &AfkSchedule::Repeating(vec![0.02; 2]), &SimJobToken::new())
+        .optimize_afk_schedule(
+            &req,
+            &AfkSchedule::Repeating(vec![0.02; 2]),
+            &SimJobToken::new(),
+        )
         .unwrap();
     assert_eq!(sched.blocks.len(), 2);
     let b1 = sched.blocks[0].supplies.as_ref().unwrap();
@@ -1614,14 +1852,24 @@ fn fallback_spell_runes_are_finite_in_afk_demand() {
         rune_depletion_mode: DepletionMode::Deplete,
         ..Default::default()
     };
-    magic_loadout.equipment.insert("MelvorBase:Weapon".into(), "test:Staff".into());
+    magic_loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Staff".into());
     let mut p = base_profile(0, &[]);
-    p.skill_loadouts.insert("MelvorBase:Combat".into(), magic_loadout);
+    p.skill_loadouts
+        .insert("MelvorBase:Combat".into(), magic_loadout);
     let runner = SimRunner::new(catalog, p.clone());
-    let mut req = ChainRequest::new(p, ChainTarget::Combat(CombatTarget::Enemy("test:OneHit".into())));
+    let mut req = ChainRequest::new(
+        p,
+        ChainTarget::Combat(CombatTarget::Enemy("test:OneHit".into())),
+    );
     req.mode = CalcMode::AfkSchedule;
     let sched = runner
-        .optimize_afk_schedule(&req, &AfkSchedule::Repeating(vec![0.02]), &SimJobToken::new())
+        .optimize_afk_schedule(
+            &req,
+            &AfkSchedule::Repeating(vec![0.02]),
+            &SimJobToken::new(),
+        )
         .unwrap();
     let rune = sched.blocks[0]
         .stock_requirements
@@ -1629,7 +1877,10 @@ fn fallback_spell_runes_are_finite_in_afk_demand() {
         .find(|r| r.item_id == "test:FireRune")
         .expect("fallback Fire Bolt must report test:FireRune demand");
     assert_eq!(rune.kind, "Rune");
-    assert!(!rune.assumed_supply, "fallback spell runes must be classified as finite supplies");
+    assert!(
+        !rune.assumed_supply,
+        "fallback spell runes must be classified as finite supplies"
+    );
     assert!(rune.has_p90_shortfall && rune.p90_shortfall > 0.0);
 }
 
@@ -1700,8 +1951,7 @@ fn self_sustain_combat_preserves_zero_stock_demands_starting_runes() {
         .insert("MelvorBase:Weapon".into(), "test:Staff".into());
     let mut p = base_profile(0, &[]);
     p.owned_pool.set_currency(GP, 100);
-    p.skill_loadouts
-        .insert("MelvorBase:Combat".into(), loadout);
+    p.skill_loadouts.insert("MelvorBase:Combat".into(), loadout);
 
     let runner = SimRunner::new(catalog, p.clone());
     let mut req = ChainRequest::new(
@@ -1828,7 +2078,11 @@ fn fallback_spell_runes_halt_schedule_expand_self_sustain_and_ignore_melee_overr
     );
     req_dep.mode = CalcMode::AfkSchedule;
     let sched_dep = runner_dep
-        .optimize_afk_schedule(&req_dep, &AfkSchedule::Repeating(vec![0.02]), &SimJobToken::new())
+        .optimize_afk_schedule(
+            &req_dep,
+            &AfkSchedule::Repeating(vec![0.02]),
+            &SimJobToken::new(),
+        )
         .unwrap();
     assert_eq!(
         sched_dep.blocks[0].completed_actions, 0.0,
@@ -1899,11 +2153,17 @@ fn fallback_spell_runes_halt_schedule_expand_self_sustain_and_ignore_melee_overr
     let runner_sl = SimRunner::new(catalog, p_sl.clone());
     let mut req_sl = ChainRequest::new(
         p_sl,
-        ChainTarget::Combat(CombatTarget::SlayerMaster("test:MeleeOverrideMaster".into())),
+        ChainTarget::Combat(CombatTarget::SlayerMaster(
+            "test:MeleeOverrideMaster".into(),
+        )),
     );
     req_sl.mode = CalcMode::AfkSchedule;
     let sched_sl = runner_sl
-        .optimize_afk_schedule(&req_sl, &AfkSchedule::Repeating(vec![0.02]), &SimJobToken::new())
+        .optimize_afk_schedule(
+            &req_sl,
+            &AfkSchedule::Repeating(vec![0.02]),
+            &SimJobToken::new(),
+        )
         .unwrap();
     assert!(
         !sched_sl.blocks[0]

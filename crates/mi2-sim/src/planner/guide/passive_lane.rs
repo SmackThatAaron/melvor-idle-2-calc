@@ -19,11 +19,18 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use super::PassiveDirective;
 use super::lp::LpSolution;
-use super::matrix::{ActivityKind, ActivityMatrix, ColumnAction, PassiveLane};
-use crate::passive::{PassiveDemand, PassiveTarget, simulate_passive_goal_at, training_slots};
+use super::matrix::{
+    ActivityKind, ActivityMatrix, ColumnAction, PassiveLane, PassiveSlotBucket,
+    count_passive_bucket_slots, passive_target_bucket,
+};
+use crate::passive::{
+    PassiveDemand, PassiveTarget, RanchContinuation, simulate_passive_goal_at, training_slots,
+};
 use crate::planner::ledger::Ledger;
 use crate::runner::SimJobToken;
 use crate::skills::{standard_level_from_xp, standard_xp_for_level};
+
+const ALIVE: &str = "MelvorBase:RanchingAnimalTimeSpentAliveStatistic";
 
 /// Verify BOTH parent-skill unlock requirements (`Farming` / `Ranching`) AND the full
 /// effective recipe/animal requirements (`effective_farming_recipe_requirements`,
@@ -80,7 +87,7 @@ pub(crate) fn passive_target_unlocked(
 
 #[derive(Clone, Debug)]
 struct LaneAssignment {
-    lane: PassiveLane,
+    bucket: PassiveSlotBucket,
     skill_id: String,
     min_level_required: u32,
     activity_id: String,
@@ -109,11 +116,13 @@ pub struct PassiveLaneEngine {
     /// Target skill levels so Farming / Ranching keep leveling seamlessly across epochs
     /// instead of sitting idle whenever an LP epoch finishes or awaits a higher level.
     target_levels: BTreeMap<String, u32>,
-    /// All probed passive columns per lane sorted by descending primary-skill XP/slot-hr,
+    /// All probed passive columns per concrete slot bucket sorted by descending XP/slot-hr,
     /// used to bridge level gaps or continue training targeted passive skills to target level.
-    templates: BTreeMap<PassiveLane, Vec<PassiveTemplate>>,
-    /// Accumulated wall-clock hours per lane for continuous fallback training.
-    fallback_pending_wall_h: BTreeMap<PassiveLane, f64>,
+    templates: BTreeMap<PassiveSlotBucket, Vec<PassiveTemplate>>,
+    /// Accumulated wall-clock hours per concrete slot bucket for continuous fallback training.
+    fallback_pending_wall_h: BTreeMap<PassiveSlotBucket, f64>,
+    /// Stateful Ranching continuation carried across passive chunks & Farming harvests.
+    pub(crate) ranching: RanchContinuation,
     /// Cumulative items harvested by the passive lane (tracked as newly produced).
     pub harvested_items: BTreeMap<String, u64>,
     /// Cumulative supplies consumed by the passive lane.
@@ -129,8 +138,16 @@ impl PassiveLaneEngine {
         }
     }
 
+    fn fallback_bucket(lane: PassiveLane) -> PassiveSlotBucket {
+        match lane {
+            PassiveLane::Farming => PassiveSlotBucket::FarmingCategory(String::new()),
+            PassiveLane::Ranching => PassiveSlotBucket::RanchingFamily(String::new()),
+            PassiveLane::GrainMill => PassiveSlotBucket::GrainMill,
+        }
+    }
+
     /// Initialize from the LP's passive column allocations and full passive catalog templates.
-    pub fn from_lp(matrix: &ActivityMatrix, sol: &LpSolution) -> Self {
+    pub fn from_lp(catalog: &GameCatalog, matrix: &ActivityMatrix, sol: &LpSolution) -> Self {
         let mut assignments = Vec::new();
         for &(col_idx, slot_hours) in &sol.column_allocations {
             if slot_hours <= 1e-4 {
@@ -140,8 +157,13 @@ impl PassiveLaneEngine {
             if let (ActivityKind::Passive(lane), ColumnAction::Passive { target, .. }) =
                 (col.kind, &col.action)
             {
+                let bucket = col
+                    .passive_bucket
+                    .clone()
+                    .or_else(|| passive_target_bucket(catalog, target))
+                    .unwrap_or_else(|| Self::fallback_bucket(lane));
                 assignments.push(LaneAssignment {
-                    lane,
+                    bucket,
                     skill_id: target.skill_id().to_string(),
                     min_level_required: col.min_level_required,
                     activity_id: col.id.clone(),
@@ -161,11 +183,11 @@ impl PassiveLaneEngine {
                 .then_with(|| a.activity_id.cmp(&b.activity_id))
         });
 
-        // Build per-lane deduplicated templates from all probed passive columns in `matrix`
+        // Build per-bucket deduplicated templates from all probed passive columns in `matrix`
         // (merging multi-epoch duplicates of the same crop/animal so top-N replenishment and
         // live XP/hr selection consider every unique unlocked crop/animal rather than repeating
         // one species across 6 epochs!).
-        let mut dedup: BTreeMap<(PassiveLane, String), PassiveTemplate> = BTreeMap::new();
+        let mut dedup: BTreeMap<(PassiveSlotBucket, String), PassiveTemplate> = BTreeMap::new();
         for col in &matrix.columns {
             if let (ActivityKind::Passive(lane), ColumnAction::Passive { target, .. }) =
                 (col.kind, &col.action)
@@ -175,7 +197,12 @@ impl PassiveLaneEngine {
                 if xp <= 0.0 {
                     continue;
                 }
-                let key = (lane, target.target_id().to_string());
+                let bucket = col
+                    .passive_bucket
+                    .clone()
+                    .or_else(|| passive_target_bucket(catalog, target))
+                    .unwrap_or_else(|| Self::fallback_bucket(lane));
+                let key = (bucket, target.target_id().to_string());
                 dedup
                     .entry(key)
                     .and_modify(|e| {
@@ -203,9 +230,9 @@ impl PassiveLaneEngine {
                     });
             }
         }
-        let mut templates: BTreeMap<PassiveLane, Vec<PassiveTemplate>> = BTreeMap::new();
-        for ((lane, _), tpl) in dedup {
-            templates.entry(lane).or_default().push(tpl);
+        let mut templates: BTreeMap<PassiveSlotBucket, Vec<PassiveTemplate>> = BTreeMap::new();
+        for ((bucket, _), tpl) in dedup {
+            templates.entry(bucket).or_default().push(tpl);
         }
         for list in templates.values_mut() {
             list.sort_by(|a, b| {
@@ -220,14 +247,16 @@ impl PassiveLaneEngine {
             target_levels: matrix.target_levels.clone(),
             templates,
             fallback_pending_wall_h: BTreeMap::new(),
+            ranching: RanchContinuation::default(),
             harvested_items: BTreeMap::new(),
             consumed_supplies: BTreeMap::new(),
         }
     }
 
-    /// True if `lane` needs continuous leveling because its skill is below target level OR
+    /// True if `bucket` needs continuous leveling because its skill is below target level OR
     /// has a pending LP assignment waiting on a higher level requirement.
-    fn lane_needs_leveling(&self, profile: &PlayerProfile, lane: PassiveLane) -> bool {
+    fn bucket_needs_leveling(&self, profile: &PlayerProfile, bucket: &PassiveSlotBucket) -> bool {
+        let lane = bucket.lane();
         if lane == PassiveLane::GrainMill {
             return false;
         }
@@ -236,24 +265,24 @@ impl PassiveLaneEngine {
         if self.target_levels.get(sid).is_some_and(|&tgt| cur < tgt) {
             return true;
         }
-        self.assignments
-            .iter()
-            .any(|a| a.lane == lane && a.remaining_slot_hours > 1e-3 && a.min_level_required > cur)
+        self.assignments.iter().any(|a| {
+            a.bucket == *bucket && a.remaining_slot_hours > 1e-3 && a.min_level_required > cur
+        })
     }
 
-    /// Pick the highest-XP currently unlocked passive template for `lane` on `profile`.
+    /// Pick the highest-XP currently unlocked passive template for `bucket` on `profile`.
     /// Prefers a template whose required inputs are currently stocked in bank, falling back
     /// to the highest-XP unlocked template so `required_replenishments` can source its inputs.
-    fn pick_best_unlocked_template(
+    fn pick_best_unlocked_template_for_bucket(
         &self,
         catalog: &GameCatalog,
         profile: &PlayerProfile,
-        lane: PassiveLane,
+        bucket: &PassiveSlotBucket,
         prefer_stocked: bool,
     ) -> Option<&PassiveTemplate> {
-        let sid = Self::lane_skill_id(lane);
+        let sid = Self::lane_skill_id(bucket.lane());
         let cur_lvl = profile.skill_level(sid);
-        let list = self.templates.get(&lane)?;
+        let list = self.templates.get(bucket)?;
         let is_eligible = |tpl: &&PassiveTemplate| -> bool {
             if tpl.min_level_required > cur_lvl
                 || !passive_target_unlocked(catalog, profile, &tpl.target)
@@ -309,7 +338,8 @@ impl PassiveLaneEngine {
     }
 
     /// Project supplies needed by concurrent passive lanes over the next `window_hours`
-    /// (with a 10% safety buffer) and return any shortfall relative to current bank stock.
+    /// (with a 15% safety buffer) partitioned per concrete slot bucket and return any
+    /// shortfall relative to current bank stock.
     pub fn required_replenishments(
         &self,
         catalog: &GameCatalog,
@@ -319,21 +349,16 @@ impl PassiveLaneEngine {
         if window_hours <= 1e-6 {
             return BTreeMap::new();
         }
-        let lane_slots = super::matrix::count_passive_lane_slots(catalog, profile);
+        let bucket_slots = count_passive_bucket_slots(catalog, profile);
         let mut projected_need: BTreeMap<String, f64> = BTreeMap::new();
 
-        for lane in [
-            PassiveLane::Farming,
-            PassiveLane::Ranching,
-            PassiveLane::GrainMill,
-        ] {
-            let slots = lane_slots.get(&lane).copied().unwrap_or(0.0);
+        for (bucket, &slots) in &bucket_slots {
             if slots <= 0.0 {
                 continue;
             }
             let mut budget_slot_h = slots * window_hours;
             for a in self.assignments.iter().filter(|a| {
-                a.lane == lane
+                a.bucket == *bucket
                     && a.remaining_slot_hours > 1e-3
                     && profile.skill_level(&a.skill_id) >= a.min_level_required
                     && passive_target_unlocked(catalog, profile, &a.target)
@@ -349,12 +374,13 @@ impl PassiveLaneEngine {
                     }
                 }
             }
-            // If the lane still has budget and needs leveling (e.g. Farming/Ranching below 99
+            // If the bucket still has budget and needs leveling (e.g. Farming/Ranching below 99
             // or bridging to a higher-level LP crop/animal), project supplies for the best
-            // unlocked continuous-leveling template so it never starves!
+            // unlocked continuous-leveling template in this bucket so it never starves!
             if budget_slot_h > 1e-4
-                && self.lane_needs_leveling(profile, lane)
-                && let Some(tpl) = self.pick_best_unlocked_template(catalog, profile, lane, false)
+                && self.bucket_needs_leveling(profile, bucket)
+                && let Some(tpl) =
+                    self.pick_best_unlocked_template_for_bucket(catalog, profile, bucket, false)
             {
                 for (iid, &rate) in &tpl.inputs_per_slot_hr {
                     if rate > 0.0 {
@@ -379,7 +405,8 @@ impl PassiveLaneEngine {
         shortfall
     }
 
-    /// Execute one real passive simulation step on `Ledger` and return `Some((directive, actual_wall_h))`.
+    /// Execute one real passive simulation step on `Ledger` and return
+    /// `Some((directive, actual_wall_h, actual_slots))`.
     #[allow(clippy::too_many_arguments)]
     fn run_passive_chunk(
         &mut self,
@@ -389,12 +416,11 @@ impl PassiveLaneEngine {
         target: &PassiveTarget,
         activity_id: &str,
         label: &str,
-        slot_count: usize,
         from_hours: f64,
         total_wall_h: f64,
         rng: &mut Xoshiro256PlusPlus,
         token: &SimJobToken,
-    ) -> Option<(PassiveDirective, f64)> {
+    ) -> Option<(PassiveDirective, f64, usize)> {
         if !passive_target_unlocked(catalog, &ledger.profile, target) {
             return None;
         }
@@ -404,12 +430,13 @@ impl PassiveLaneEngine {
             assume_infinite_inputs: false,
             ..PassiveDemand::farming("", 0)
         };
-        let plan = training_slots(catalog, &ledger.profile, demand);
-        if plan
+        let mut plan = training_slots(catalog, &ledger.profile, demand);
+        plan.ranching = self.ranching.clone();
+        let actual_slots = plan
             .allocations
             .first()
-            .is_none_or(|al| al.assigned_slots.is_empty())
-        {
+            .map_or(0, |al| al.assigned_slots.len());
+        if actual_slots == 0 {
             return None;
         }
         let t = simulate_passive_goal_at(
@@ -423,6 +450,25 @@ impl PassiveLaneEngine {
         )?;
         if t.xp_by_skill.is_empty() && t.products.is_empty() && t.byproducts.is_empty() {
             return None;
+        }
+
+        // Compute mastery task increments & pen updates before decomposing `t`.
+        let increments = crate::mastery::passive_goal_increments(
+            catalog,
+            target.skill_id(),
+            target.target_id(),
+            &t,
+        );
+        crate::mastery::register_pen_updates(catalog, &mut ledger.profile, &t);
+        crate::planner::ledger::credit_tasks(catalog, &mut ledger.profile, &increments);
+        for (animal, minutes) in &t.ranching_animal_minutes_alive {
+            *ledger
+                .profile
+                .ranching_animal_statistics
+                .entry(ALIVE.into())
+                .or_default()
+                .entry(animal.clone())
+                .or_default() += *minutes as f64 / 60.0;
         }
 
         let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
@@ -444,6 +490,9 @@ impl PassiveLaneEngine {
             }
         }
         let xp_map = t.xp_by_skill;
+        let successor_plots = t.successor_plots;
+        let successor_ranching = t.successor_ranching;
+        let passive_wall_hours = t.passive_wall_hours;
 
         // Debit real consumed currencies (F5: Ranching auto-buy / automation GP fees).
         for (cid, &qty) in &t.currencies_consumed {
@@ -486,6 +535,7 @@ impl PassiveLaneEngine {
                 actual_consumed.insert(iid, take);
             }
         }
+        let gained_stat = format!("{}ItemGained", target.skill_id());
         let mut actual_produced = BTreeMap::new();
         for (iid, qty) in produced {
             if qty > 0 {
@@ -504,6 +554,19 @@ impl PassiveLaneEngine {
                         .owned_pool
                         .set_consumable_quantity(&iid, cur_c.saturating_add(qty).max(next_b));
                 }
+                let prev_gained = ledger.profile.item_statistic(&gained_stat, &iid);
+                ledger
+                    .profile
+                    .set_item_statistic(&gained_stat, &iid, prev_gained + qty as f64);
+                let prev_found = ledger
+                    .profile
+                    .item_statistic("MelvorBase:BankItemFound", &iid);
+                ledger.profile.set_item_statistic(
+                    "MelvorBase:BankItemFound",
+                    &iid,
+                    prev_found + qty as f64,
+                );
+                ledger.profile.discovered_items.insert(iid.clone());
                 *self.harvested_items.entry(iid.clone()).or_default() += qty;
                 actual_produced.insert(iid, qty);
             }
@@ -524,26 +587,34 @@ impl PassiveLaneEngine {
             }
         }
 
-        let actual_wall_h = t.passive_wall_hours.min(total_wall_h);
+        // Persist successor plots and Ranching continuation onto the live profile.
+        ledger
+            .profile
+            .farming
+            .plot_assignments
+            .extend(successor_plots);
+        self.ranching.apply(successor_ranching, &mut ledger.profile);
+
+        let actual_wall_h = passive_wall_hours.min(total_wall_h);
         let dir = PassiveDirective {
             lane: lane.as_str().into(),
             activity_id: activity_id.to_string(),
             label: label.to_string(),
-            slots: slot_count,
+            slots: actual_slots,
             duration_hours: actual_wall_h,
             supplies_needed: actual_consumed,
             expected_outputs: actual_produced,
             expected_xp: total_xp,
             note: format!(
-                "Active concurrently in {} ({slot_count} slot{})",
+                "Active concurrently in {} ({actual_slots} slot{})",
                 lane.as_str(),
-                if slot_count == 1 { "" } else { "s" }
+                if actual_slots == 1 { "" } else { "s" }
             ),
         };
-        Some((dir, actual_wall_h))
+        Some((dir, actual_wall_h, actual_slots))
     }
 
-    /// Advance all concurrent passive lanes across `[from_hours, to_hours]` on the
+    /// Advance all concurrent passive buckets across `[from_hours, to_hours]` on the
     /// live `Ledger`, debiting actual consumed supplies and crediting real harvests & XP.
     pub fn advance_window(
         &mut self,
@@ -558,28 +629,23 @@ impl PassiveLaneEngine {
         if elapsed <= 1e-6 {
             return Vec::new();
         }
-        let lane_slots = super::matrix::count_passive_lane_slots(catalog, &ledger.profile);
+        let bucket_slots = count_passive_bucket_slots(catalog, &ledger.profile);
         let mut directives = Vec::new();
 
-        for lane in [
-            PassiveLane::Farming,
-            PassiveLane::Ranching,
-            PassiveLane::GrainMill,
-        ] {
-            let slots = lane_slots.get(&lane).copied().unwrap_or(0.0);
-            if slots <= 0.0 {
+        for (bucket, slots) in bucket_slots {
+            if slots <= 0.0 || token.is_cancelled() {
                 continue;
             }
-            let slot_count = slots.round().max(1.0) as usize;
-            let mut lane_budget_slot_h = slots * elapsed;
+            let lane = bucket.lane();
+            let mut bucket_budget_slot_h = slots * elapsed;
 
-            // 1. Run all currently-unlocked LP assignments for this lane.
+            // 1. Run all currently-unlocked LP assignments belonging to this bucket.
             let assign_count = self.assignments.len();
             for idx in 0..assign_count {
-                if lane_budget_slot_h <= 1e-6 || token.is_cancelled() {
+                if bucket_budget_slot_h <= 1e-6 || token.is_cancelled() {
                     break;
                 }
-                if self.assignments[idx].lane != lane
+                if self.assignments[idx].bucket != bucket
                     || self.assignments[idx].remaining_slot_hours <= 1e-3
                 {
                     continue;
@@ -598,7 +664,7 @@ impl PassiveLaneEngine {
                 }
                 let slot_h = self.assignments[idx]
                     .remaining_slot_hours
-                    .min(lane_budget_slot_h);
+                    .min(bucket_budget_slot_h);
                 let wall_h = slot_h / slots;
                 if wall_h <= 1e-5 {
                     continue;
@@ -609,68 +675,67 @@ impl PassiveLaneEngine {
                 let activity_id = self.assignments[idx].activity_id.clone();
                 let label = self.assignments[idx].label.clone();
 
-                if let Some((dir, actual_wall_h)) = self.run_passive_chunk(
+                if let Some((dir, actual_wall_h, actual_slots)) = self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
                     &target,
                     &activity_id,
                     &label,
-                    slot_count,
                     from_hours,
                     total_wall_h,
                     rng,
                     token,
                 ) {
                     self.assignments[idx].pending_wall_hours = 0.0;
-                    let actual_slot_h = actual_wall_h * slots;
+                    let actual_slot_h = actual_wall_h * (actual_slots as f64);
                     self.assignments[idx].remaining_slot_hours =
                         (self.assignments[idx].remaining_slot_hours - actual_slot_h).max(0.0);
-                    lane_budget_slot_h = (lane_budget_slot_h - slot_h).max(0.0);
+                    bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
                     directives.push(dir);
                 } else {
                     // Window shorter than 1 growth/product cycle (or awaiting supplies):
-                    // carry time forward cleanly and reserve lane slot-hours.
+                    // carry time forward cleanly and reserve bucket slot-hours.
                     self.assignments[idx].pending_wall_hours = total_wall_h;
-                    lane_budget_slot_h = (lane_budget_slot_h - slot_h).max(0.0);
+                    bucket_budget_slot_h = (bucket_budget_slot_h - slot_h).max(0.0);
                 }
             }
 
-            // 2. Continuous leveling sustain: if this lane still has unused slot-hours AND
-            // either its target skill is below target level OR a higher-level LP assignment is
-            // waiting on a level-up, keep training the best currently-unlocked crop/animal so
-            // Farming & Ranching NEVER stall idle across the active campaign!
-            if lane_budget_slot_h > 1e-4
+            // 2. Continuous leveling sustain per concrete bucket: if this bucket still has unused
+            // slot-hours AND either its target skill is below target level OR a higher-level LP
+            // assignment in this bucket is waiting on a level-up, keep training the best
+            // currently-unlocked crop/animal for THIS bucket!
+            if bucket_budget_slot_h > 1e-4
                 && !token.is_cancelled()
-                && self.lane_needs_leveling(&ledger.profile, lane)
+                && self.bucket_needs_leveling(&ledger.profile, &bucket)
                 && let Some(tpl) = self
-                    .pick_best_unlocked_template(catalog, &ledger.profile, lane, true)
+                    .pick_best_unlocked_template_for_bucket(catalog, &ledger.profile, &bucket, true)
                     .cloned()
             {
-                let wall_h = lane_budget_slot_h / slots;
+                let wall_h = bucket_budget_slot_h / slots;
                 let prev_pending = self
                     .fallback_pending_wall_h
-                    .get(&lane)
+                    .get(&bucket)
                     .copied()
                     .unwrap_or(0.0);
                 let total_wall_h = prev_pending + wall_h;
-                if let Some((dir, _actual_wall_h)) = self.run_passive_chunk(
+                if let Some((dir, _actual_wall_h, _actual_slots)) = self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
                     &tpl.target,
                     &tpl.activity_id,
                     &tpl.label,
-                    slot_count,
                     from_hours,
                     total_wall_h,
                     rng,
                     token,
                 ) {
-                    self.fallback_pending_wall_h.insert(lane, 0.0);
+                    self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
                     directives.push(dir);
                 } else {
-                    self.fallback_pending_wall_h.insert(lane, total_wall_h);
+                    self.fallback_pending_wall_h
+                        .insert(bucket.clone(), total_wall_h);
                 }
             }
         }
@@ -680,8 +745,8 @@ impl PassiveLaneEngine {
 
     /// Project supplies needed for Phase C passive finishing for a SPECIFIC lane (`Farming` or
     /// `Ranching`), dry-probing across ALL owned plots/enclosures (`assume_infinite_inputs: true`)
-    /// so every enclosure's maintenance items (e.g., `TeakLog` + `MapleLog` + `AdamantiteBar`)
-    /// and animal feed/treats are discovered and ordered by **highest live XP/hr first**!
+    /// partitioned by concrete category/enclosure bucket so every usable bucket's supplies are
+    /// discovered and ordered by **highest live XP/hr first**!
     pub fn required_replenishments_for_lane(
         &self,
         catalog: &GameCatalog,
@@ -699,22 +764,29 @@ impl PassiveLaneEngine {
         if target_lvl == 0 || profile.skill_level(sid) >= target_lvl {
             return Vec::new();
         }
-        let lane_slots = super::matrix::count_passive_lane_slots(catalog, profile);
-        let slots = lane_slots.get(&lane).copied().unwrap_or(0.0);
-        if slots <= 0.0 {
+        let bucket_slots = count_passive_bucket_slots(catalog, profile);
+        let usable_buckets: Vec<PassiveSlotBucket> = bucket_slots
+            .into_iter()
+            .filter(|(b, s)| b.lane() == lane && *s > 0.0)
+            .map(|(b, _)| b)
+            .collect();
+        if usable_buckets.is_empty() {
             return Vec::new();
         }
         let cur_lvl = profile.skill_level(sid);
         let mut probed_templates: Vec<(f64, BTreeMap<String, f64>)> = Vec::new();
         let mut probe_rng = Xoshiro256PlusPlus::seed_from_u64(0x9E37_79B9_7F4A_7C15);
-        if let Some(list) = self.templates.get(&lane) {
+        for bucket in &usable_buckets {
+            let Some(list) = self.templates.get(bucket) else {
+                continue;
+            };
             for tpl in list
                 .iter()
                 .filter(|t| {
                     t.min_level_required <= cur_lvl
                         && passive_target_unlocked(catalog, profile, &t.target)
                 })
-                .take(12)
+                .take(8)
             {
                 if token.is_cancelled() {
                     break;
@@ -725,7 +797,8 @@ impl PassiveLaneEngine {
                     assume_infinite_inputs: true,
                     ..PassiveDemand::farming("", 0)
                 };
-                let plan = training_slots(catalog, profile, demand);
+                let mut plan = training_slots(catalog, profile, demand);
+                plan.ranching = self.ranching.clone();
                 if plan
                     .allocations
                     .first()
@@ -762,7 +835,6 @@ impl PassiveLaneEngine {
                         *needs.entry(iid.clone()).or_default() += scaled;
                     }
                 }
-                // Check all projected inputs are either stocked or have a non-bank source.
                 let obtainable = needs.keys().all(|iid| {
                     profile.owned_pool.bank_quantity(iid) > 0
                         || catalog
@@ -780,7 +852,7 @@ impl PassiveLaneEngine {
 
         let mut order: Vec<String> = Vec::new();
         let mut projected_need: BTreeMap<String, f64> = BTreeMap::new();
-        for (_, needs) in probed_templates.into_iter().take(4) {
+        for (_, needs) in probed_templates.into_iter().take(6) {
             for (iid, need) in needs {
                 if !projected_need.contains_key(&iid) {
                     order.push(iid.clone());
@@ -805,9 +877,10 @@ impl PassiveLaneEngine {
         shortfall
     }
 
-    /// Advance unfinished targeted passive lanes (`Farming`, `Ranching`) using ONLY their
-    /// highest-XP unlocked obtainable crop/animal (used after active steps finish so low-XP
-    /// product assignments like Lv 1 Chicken never block Ranching/Farming from reaching 99!).
+    /// Advance unfinished targeted passive lanes (`Farming`, `Ranching`) per concrete
+    /// category/enclosure bucket using ONLY their highest-XP unlocked obtainable crop/animal
+    /// (used after active steps finish so low-XP product assignments like Lv 1 Chicken never
+    /// block Ranching/Farming from reaching 99!).
     pub fn finish_passive_chunk(
         &mut self,
         catalog: &GameCatalog,
@@ -820,36 +893,32 @@ impl PassiveLaneEngine {
         if chunk_hours <= 1e-6 {
             return Vec::new();
         }
-        let lane_slots = super::matrix::count_passive_lane_slots(catalog, &ledger.profile);
+        let bucket_slots = count_passive_bucket_slots(catalog, &ledger.profile);
         let mut directives = Vec::new();
 
-        for lane in [PassiveLane::Farming, PassiveLane::Ranching] {
-            if token.is_cancelled() {
-                break;
+        for (bucket, slots) in bucket_slots {
+            if token.is_cancelled() || slots <= 0.0 {
+                continue;
+            }
+            let lane = bucket.lane();
+            if !matches!(lane, PassiveLane::Farming | PassiveLane::Ranching) {
+                continue;
             }
             let sid = Self::lane_skill_id(lane);
             let target_lvl = self.target_levels.get(sid).copied().unwrap_or(0);
             if target_lvl == 0 || ledger.profile.skill_level(sid) >= target_lvl {
                 continue;
             }
-            let slots = lane_slots.get(&lane).copied().unwrap_or(0.0);
-            if slots <= 0.0 {
-                continue;
-            }
-            let slot_count = slots.round().max(1.0) as usize;
             let cur_lvl = ledger.profile.skill_level(sid);
-            let Some(list) = self.templates.get(&lane).cloned() else {
+            let Some(list) = self.templates.get(&bucket).cloned() else {
                 continue;
             };
             let prev_pending = self
                 .fallback_pending_wall_h
-                .get(&lane)
+                .get(&bucket)
                 .copied()
                 .unwrap_or(0.0);
             let total_wall_h = prev_pending + chunk_hours;
-            // Dry-probe the top 6 unlocked templates against the LIVE `&ledger.profile` (finite
-            // stock, real enclosures!) so starved infinite-probe winners like Lv 5 `Chicken`
-            // (181 XP/h without Grain) NEVER beat live 852 XP/h `Sheep` or 816 XP/h `Cow`!
             let mut best_idx: Option<(usize, f64)> = None;
             let mut checked = 0usize;
             for (idx, tpl) in list.iter().enumerate() {
@@ -868,7 +937,8 @@ impl PassiveLaneEngine {
                     assume_infinite_inputs: false,
                     ..PassiveDemand::farming("", 0)
                 };
-                let plan = training_slots(catalog, &ledger.profile, demand);
+                let mut plan = training_slots(catalog, &ledger.profile, demand);
+                plan.ranching = self.ranching.clone();
                 if plan
                     .allocations
                     .first()
@@ -897,20 +967,19 @@ impl PassiveLaneEngine {
             let mut ran = false;
             if let Some((win_idx, _)) = best_idx {
                 let tpl = &list[win_idx];
-                if let Some((dir, _)) = self.run_passive_chunk(
+                if let Some((dir, _, _)) = self.run_passive_chunk(
                     catalog,
                     ledger,
                     lane,
                     &tpl.target,
                     &tpl.activity_id,
                     &tpl.label,
-                    slot_count,
                     from_hours,
                     total_wall_h,
                     rng,
                     token,
                 ) {
-                    self.fallback_pending_wall_h.insert(lane, 0.0);
+                    self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
                     directives.push(dir);
                     ran = true;
                 }
@@ -922,20 +991,19 @@ impl PassiveLaneEngine {
                     {
                         continue;
                     }
-                    if let Some((dir, _)) = self.run_passive_chunk(
+                    if let Some((dir, _, _)) = self.run_passive_chunk(
                         catalog,
                         ledger,
                         lane,
                         &tpl.target,
                         &tpl.activity_id,
                         &tpl.label,
-                        slot_count,
                         from_hours,
                         total_wall_h,
                         rng,
                         token,
                     ) {
-                        self.fallback_pending_wall_h.insert(lane, 0.0);
+                        self.fallback_pending_wall_h.insert(bucket.clone(), 0.0);
                         directives.push(dir);
                         ran = true;
                         break;
@@ -943,7 +1011,8 @@ impl PassiveLaneEngine {
                 }
             }
             if !ran {
-                self.fallback_pending_wall_h.insert(lane, total_wall_h);
+                self.fallback_pending_wall_h
+                    .insert(bucket.clone(), total_wall_h);
             }
         }
         directives

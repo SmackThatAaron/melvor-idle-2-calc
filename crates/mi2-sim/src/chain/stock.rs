@@ -474,6 +474,7 @@ pub(super) fn hunt_sample(
     let conversions = Search {
         catalog,
         req,
+        probes: None,
         consumable_path: Some(&trap.node_path_key),
         remaining: MAX_FINITE_EVAL_BUDGET,
         trace_costs: false,
@@ -648,9 +649,10 @@ pub(super) fn input_credit(
 // Estimate available batches only to break ties between conversion paths.
 // Actual payment, preservation, shared inputs, yields and depleted quantities
 // are checked on the trial's single stock ledger.
-struct Search<'a> {
+struct Search<'a, 'p> {
     catalog: &'a GameCatalog,
     req: &'a ChainRequest,
+    probes: Option<&'a probes::Scope<'p>>,
     consumable_path: Option<&'a str>,
     remaining: usize,
     trace_costs: bool,
@@ -662,7 +664,7 @@ struct Choice<'a> {
     costs: Vec<Charge>,
 }
 
-impl Search<'_> {
+impl Search<'_, '_> {
     fn capacity(
         &mut self,
         kind: &SourceKind,
@@ -699,8 +701,13 @@ impl Search<'_> {
                     Some(prefix) => format!("{prefix}/{}", node_path_key(&items[1..])),
                     None => node_path_key(items),
                 };
-                let subs =
-                    access::item_sources_for_chain(self.catalog, self.req, &id, Some(&path), None);
+                let subs = access::item_sources_for_chain(
+                    self.catalog,
+                    self.req,
+                    &id,
+                    Some(&path),
+                    self.probes,
+                );
                 let pin = find_override(self.req, &path, &id)
                     .and_then(|o| o.source_id.as_ref())
                     .or_else(|| {
@@ -740,6 +747,7 @@ impl Search<'_> {
                 break;
             }
             if pin.is_some_and(|p| p != &c.source_id)
+                || self.probes.is_some_and(|s| s.avoids(&c.source_id))
                 || !(self.req.preview_locked || c.status.is_unlocked())
                 || !is_repeatable_source(self.catalog, c)
                 || !convertible(self.catalog, &c.kind)
@@ -770,10 +778,12 @@ pub(super) fn select(
     candidates: &[CandidateSource],
     items: &mut Vec<String>,
     sources: &mut Vec<String>,
+    probes: Option<&probes::Scope<'_>>,
 ) -> Option<CandidateSource> {
     let mut search = Search {
         catalog,
         req,
+        probes,
         consumable_path: None,
         remaining: MAX_FINITE_EVAL_BUDGET,
         trace_costs: false,

@@ -865,11 +865,9 @@ fn nested_multi_tier_shop_for_optional_purchase_counts_each_tier() {
 #[test]
 fn optional_side_training_detour_counts_nested_shop_unlocks_without_double_time() {
     const FISHING: &str = "MelvorBase:Fishing";
-    for (max_upgrades, setup_secs, expected_funded) in [
-        (2, 3600., false),
-        (3, 24., false),
-        (3, 25., true),
-    ] {
+    for (max_upgrades, setup_secs, expected_funded) in
+        [(2, 3600., false), (3, 24., false), (3, 25., true)]
+    {
         let (mut catalog, mut req) = fixture(&[SMITHING, CRAFTING, FISHING], 36_000.);
         req.profile.set_skill_progress(CRAFTING, 1, 0.);
         req.profile.owned_pool.set_currency(GP, 20);
@@ -894,11 +892,7 @@ fn optional_side_training_detour_counts_nested_shop_unlocks_without_double_time(
         catalog.shop_purchases.insert(permit.id.clone(), permit);
 
         practice(&mut catalog, CRAFTING).requirements = vec![shop_gate("test:CraftPermit")];
-        catalog
-            .shop_purchases
-            .get_mut(SHOP)
-            .unwrap()
-            .requirements = vec![Requirement {
+        catalog.shop_purchases.get_mut(SHOP).unwrap().requirements = vec![Requirement {
             kind: RequirementKind::Level {
                 skill_id: CRAFTING.into(),
                 level: 2,
@@ -985,11 +979,9 @@ fn free_owned_swap_remains_free_at_zero_budget_and_with_counted_upgrade() {
 #[test]
 fn optional_training_ingredient_shop_unlock_counts_against_budget() {
     const FISHING: &str = "MelvorBase:Fishing";
-    for (max_upgrades, setup_secs, expected_funded) in [
-        (2, 3600., false),
-        (3, 19., false),
-        (3, 20., true),
-    ] {
+    for (max_upgrades, setup_secs, expected_funded) in
+        [(2, 3600., false), (3, 19., false), (3, 20., true)]
+    {
         let (mut catalog, mut req) = fixture(&[SMITHING, CRAFTING, FISHING], 36_000.);
         req.profile.set_skill_progress(CRAFTING, 1, 0.);
         req.profile.owned_pool.set_currency(GP, 40);
@@ -1013,11 +1005,7 @@ fn optional_training_ingredient_shop_unlock_counts_against_budget() {
             item_id: PRODUCT.into(),
             quantity: 1,
         }];
-        catalog
-            .shop_purchases
-            .get_mut(SHOP)
-            .unwrap()
-            .requirements = vec![Requirement {
+        catalog.shop_purchases.get_mut(SHOP).unwrap().requirements = vec![Requirement {
             kind: RequirementKind::Level {
                 skill_id: CRAFTING.into(),
                 level: 2,

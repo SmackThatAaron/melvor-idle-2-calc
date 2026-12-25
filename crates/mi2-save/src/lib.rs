@@ -41,6 +41,8 @@ pub struct DiscoveredSave {
 
 /// Discovers local Melvor Idle 2 `.sav` files strictly read-only across platform locations:
 /// - Linux: `~/.local/share/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav`
+/// - macOS: `~/Library/Application Support/Games By Malcs/Melvor Idle 2/steam/<steamId>/saves/*.sav`
+///   (plus `~/Library/Application Support/Godot/app_userdata/Melvor Idle 2` fallback)
 /// - Windows: `%APPDATA%\Games By Malcs\Melvor Idle 2\steam\<steamId>\saves\*.sav`
 ///   (plus `%LOCALAPPDATA%` and `Godot\app_userdata\Melvor Idle 2` fallbacks)
 pub fn discover_local_saves() -> Vec<DiscoveredSave> {
@@ -501,10 +503,11 @@ fn map_decoded_save_to_profile(
             combat_loadout
                 .equipment
                 .insert(slot_id.clone(), eq.item_id.clone());
-            *profile
+            let entry = profile
                 .equipped_items
                 .entry(eq.item_id.clone())
-                .or_insert(0) += eq.quantity;
+                .or_insert(0);
+            *entry = entry.saturating_add(eq.quantity);
             profile.owned_pool.mark_owned(eq.item_id.clone());
             profile.discovered_items.insert(eq.item_id.clone());
 
@@ -634,10 +637,11 @@ fn map_decoded_save_to_profile(
                 continue;
             }
             valid_slots.insert(slot_id.clone(), eq.item_id.clone());
-            *profile
+            let entry = profile
                 .equipped_toolbelt_items
                 .entry(eq.item_id.clone())
-                .or_insert(0) += eq.quantity;
+                .or_insert(0);
+            *entry = entry.saturating_add(eq.quantity);
             profile.owned_pool.mark_owned(eq.item_id.clone());
             profile.discovered_items.insert(eq.item_id.clone());
 

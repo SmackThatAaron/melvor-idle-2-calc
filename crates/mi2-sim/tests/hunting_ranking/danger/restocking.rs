@@ -238,7 +238,10 @@ fn hunting_duration_orders_stop_at_the_first_reachable_resupply_failure() {
         (35.5, 5, 6, 5., false),
         (36.5, 5, 6, 5., true),
     ] {
-        for mode in [CalcMode::TargetDuration(seconds / 3600.), CalcMode::AfkSchedule] {
+        for mode in [
+            CalcMode::TargetDuration(seconds / 3600.),
+            CalcMode::AfkSchedule,
+        ] {
             profile.owned_pool.set_bank_quantity("wood", wood);
             profile.owned_pool.set_bank_quantity("cord", cord);
             let mut req = ChainRequest::new(
@@ -262,9 +265,16 @@ fn hunting_duration_orders_stop_at_the_first_reachable_resupply_failure() {
                 .unwrap();
             let case = format!("{mode:?}, {seconds}s, wood {wood}, cord {cord}");
             assert_eq!(report.output_quantity, output, "{case}");
-            assert_eq!(report.death_probability, if died { 1. } else { 0. }, "{case}");
+            assert_eq!(
+                report.death_probability,
+                if died { 1. } else { 0. },
+                "{case}"
+            );
             let active_seconds = output * 7. + if died { 1. } else { 0. };
-            assert!((report.active_hours * 3600. - active_seconds).abs() < 1e-6, "{case}");
+            assert!(
+                (report.active_hours * 3600. - active_seconds).abs() < 1e-6,
+                "{case}"
+            );
             let wall_seconds = match mode {
                 CalcMode::AfkSchedule if output > 0. && died => 2. * seconds + 1.,
                 CalcMode::AfkSchedule if output > 0. => seconds + output * 4.,
@@ -276,7 +286,11 @@ fn hunting_duration_orders_stop_at_the_first_reachable_resupply_failure() {
                 report.wall_clock_hours * 3600.
             );
             assert_eq!(
-                report.xp_by_skill.get("MelvorBase:Smithing").copied().unwrap_or(0.),
+                report
+                    .xp_by_skill
+                    .get("MelvorBase:Smithing")
+                    .copied()
+                    .unwrap_or(0.),
                 output,
                 "{case}"
             );

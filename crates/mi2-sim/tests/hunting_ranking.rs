@@ -132,12 +132,13 @@ fn fixture() -> (GameCatalog, PlayerProfile) {
     (catalog, profile)
 }
 
-fn rank(
-    catalog: GameCatalog,
-    profile: &PlayerProfile,
-    use_bank_stock: bool,
-) -> SkillRankingRow {
-    rank_by(catalog, profile, use_bank_stock, ObjectiveMetric::EffectiveTargetXpPerHr)
+fn rank(catalog: GameCatalog, profile: &PlayerProfile, use_bank_stock: bool) -> SkillRankingRow {
+    rank_by(
+        catalog,
+        profile,
+        use_bank_stock,
+        ObjectiveMetric::EffectiveTargetXpPerHr,
+    )
 }
 
 fn rank_by(
@@ -420,12 +421,15 @@ fn reopen(
     req.afk_schedule = Some(quote.afk_schedule.clone());
     req.target_skill_id = Some(row.skill_id.clone());
     if let Some(gear) = &row.recommended_loadout {
-        req.profile.skill_loadouts.insert(row.skill_id.clone(), gear.clone());
+        req.profile
+            .skill_loadouts
+            .insert(row.skill_id.clone(), gear.clone());
     }
     req.stage1_trials = 4;
     req.stage2_trials = 4;
     if let Some(key) = &row.loadout_node_key {
-        req.node_overrides.entry(key.clone()).or_default().loadout = row.recommended_loadout.clone();
+        req.node_overrides.entry(key.clone()).or_default().loadout =
+            row.recommended_loadout.clone();
     }
     SimRunner::new(Arc::new(catalog), profile)
         .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
@@ -435,9 +439,17 @@ fn reopen(
 #[test]
 fn a_locked_trap_recipe_explains_how_to_unlock_it_or_hunt_without_it() {
     let (mut catalog, profile) = fixture();
-    catalog.items.get_mut("MelvorBase:Trap").unwrap().display_name = "Hare snare".into();
-    catalog.artisan_recipes.get_mut("MelvorBase:MakeTrap").unwrap()
-        .requirements.push(Requirement {
+    catalog
+        .items
+        .get_mut("MelvorBase:Trap")
+        .unwrap()
+        .display_name = "Hare snare".into();
+    catalog
+        .artisan_recipes
+        .get_mut("MelvorBase:MakeTrap")
+        .unwrap()
+        .requirements
+        .push(Requirement {
             is_or: false,
             kind: RequirementKind::Level {
                 skill_id: "MelvorBase:Smithing".into(),
@@ -448,8 +460,14 @@ fn a_locked_trap_recipe_explains_how_to_unlock_it_or_hunt_without_it() {
     let report = reopen(catalog, profile, &row);
     assert_eq!(row.blocked_reason, report.blocked_reason);
     let reason = row.blocked_reason.unwrap();
-    assert!(reason.contains("Hare snare") && reason.contains("Smithing Level 53"), "{reason}");
-    assert!(reason.contains("Trapless") && reason.contains("Hunting Level 99"), "{reason}");
+    assert!(
+        reason.contains("Hare snare") && reason.contains("Smithing Level 53"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("Trapless") && reason.contains("Hunting Level 99"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -687,8 +705,12 @@ fn bait_depletion_does_not_truncate_a_stack_of_ready_traps() {
 fn projecting_ready_traps_only_spends_banked_bait_once() {
     let (mut catalog, mut profile) = finite_traps();
     with_renewable_bait(&mut catalog, &mut profile);
-    profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 10_000);
-    profile.owned_pool.set_bank_quantity("MelvorBase:BoarBait", 200);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 10_000);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:BoarBait", 200);
     let row = rank(catalog, &profile, true);
     assert_eq!(row.bank_limited_actions, Some(10_000));
     // Four seconds per hunt plus one second to gather each missing bait.
@@ -723,7 +745,9 @@ fn check_bait_window(ready: bool) {
         slot.depletion_mode = DepletionMode::Deplete;
         slot.quantity_override = Some(bait);
         if ready {
-            profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 10_000);
+            profile
+                .owned_pool
+                .set_bank_quantity("MelvorBase:Trap", 10_000);
         } else {
             profile.owned_pool.set_bank_quantity("wood", 10_000);
         }

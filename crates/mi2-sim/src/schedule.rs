@@ -12,11 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::{
     CalcMode, ChainRequest, ChainTarget, ObjectiveMetric, ResolvedDagPlan,
-    compute_distribution_summary,
-    is_gp_currency,
-    item_opportunity_value_gp, item_sell_price_gp, resolve_dag_plan_with_probes,
-    source_direct_costs, source_kind_to_combat_target, source_kind_to_passive_target,
-    source_kind_to_skill_target,
+    compute_distribution_summary, is_gp_currency, item_drop_value_gp, item_opportunity_value_gp,
+    resolve_dag_plan_with_probes, source_direct_costs, source_kind_to_combat_target,
+    source_kind_to_passive_target, source_kind_to_skill_target,
 };
 use crate::combat::{
     CombatSimConfig, CombatStopCondition, CombatStopReason, CombatTarget, MicroBracketCache,
@@ -36,8 +34,8 @@ mod scoring;
 mod shop;
 mod stock;
 use production::ProductionRun;
-use shop::Offers;
 pub(crate) use scoring::{AFK_STALL_FRACTION, afk_utility};
+use shop::Offers;
 pub use shop::ShopOrder;
 pub use stock::BlockSupplyPlan;
 use stock::{BalanceChange, CycleState, DemandRows, Ledgers};
@@ -727,7 +725,10 @@ pub fn evaluate_afk_schedule_plan(
     let offline_cap = effective_offline_cap_hours(schedule, profile);
     let trials = trials.clamp(4, 256);
 
-    let mut state = Ledgers::new(CycleState::new(catalog, profile, assignments, false), trials);
+    let mut state = Ledgers::new(
+        CycleState::new(catalog, profile, assignments, false),
+        trials,
+    );
 
     let mut block_reports = Vec::with_capacity(block_durations.len());
     let mut all_warnings = Vec::new();
@@ -903,9 +904,9 @@ fn simulate_single_block(
                     ..Default::default()
                 };
                 for state in &mut ledgers.states {
-                    if checked
-                        .is_some_and(|stock| offers.try_buy_exact(catalog, state, &stock.recommended))
-                    {
+                    if checked.is_some_and(|stock| {
+                        offers.try_buy_exact(catalog, state, &stock.recommended)
+                    }) {
                         state.sync_balances();
                         continue;
                     }
@@ -957,9 +958,9 @@ fn simulate_single_block(
                     ..CombatSimConfig::default()
                 };
                 for state in &mut ledgers.states {
-                    if checked
-                        .is_some_and(|stock| offers.try_buy_exact(catalog, state, &stock.recommended))
-                    {
+                    if checked.is_some_and(|stock| {
+                        offers.try_buy_exact(catalog, state, &stock.recommended)
+                    }) {
                         state.sync_balances();
                         continue;
                     }
@@ -968,14 +969,17 @@ fn simulate_single_block(
                             return Err(SimError::Cancelled);
                         }
                         let mut probe_rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0xB01D_5A1E);
-                        let (done, paid) = if let Some(actions) = limit {
+                        let (done, need) = if let Some(actions) = limit {
                             let stop = match ct {
-                                CombatTarget::Dungeon(_) => CombatStopCondition::DungeonClears(actions),
+                                CombatTarget::Dungeon(_) => {
+                                    CombatStopCondition::DungeonClears(actions)
+                                }
                                 _ => CombatStopCondition::Kills(actions),
                             };
                             let mut probe_prof = profile.clone();
                             if matches!(ct, CombatTarget::SlayerMaster(_)) {
-                                for kit in probe_prof.slayer_preferences.enemy_loadouts.values_mut() {
+                                for kit in probe_prof.slayer_preferences.enemy_loadouts.values_mut()
+                                {
                                     *kit = make_infinite_consumables_loadout(catalog, kit);
                                 }
                             }
@@ -993,15 +997,52 @@ fn simulate_single_block(
                             if res.stop_reason == CombatStopReason::Cancelled {
                                 return Err(SimError::Cancelled);
                             }
-                            let mut paid = res.food_consumed_by_item.clone();
-                            crate::stock::add(&mut paid, &res.ammo_consumed_by_item);
-                            crate::stock::add(&mut paid, &res.runes_consumed);
-                            crate::stock::add(&mut paid, &res.consumables_consumed);
+                            let mut need = if !res.food_consumed_by_item.is_empty() {
+                                res.food_consumed_by_item.clone()
+                            } else if res.food_consumed > 0
+                                && let Some(f) = &inf_loadout.food
+                            {
+                                ScheduleStock::from([(f.item_id.clone(), res.food_consumed)])
+                            } else {
+                                ScheduleStock::new()
+                            };
+                            if !res.ammo_consumed_by_item.is_empty() {
+                                crate::stock::add(&mut need, &res.ammo_consumed_by_item);
+                            } else if res.ammo_consumed > 0
+                                && let Some(ammo) = resolved_ammo_item_id(catalog, &inf_loadout)
+                            {
+                                *need.entry(ammo).or_default() += res.ammo_consumed;
+                            }
+                            crate::stock::add(&mut need, &res.runes_consumed);
+                            crate::stock::add(&mut need, &res.consumables_consumed);
+                            if res.prayer_points_consumed > 0 {
+                                *need.entry(PRAYER_POINTS_CURRENCY.into()).or_default() +=
+                                    res.prayer_points_consumed;
+                            }
+                            for (id, &peak) in &res.required_items {
+                                let e = need.entry(id.clone()).or_default();
+                                *e = (*e).max(peak);
+                            }
+                            if !res.food_required_by_item.is_empty() {
+                                for (id, &peak) in &res.food_required_by_item {
+                                    let e = need.entry(id.clone()).or_default();
+                                    *e = (*e).max(peak);
+                                }
+                            } else if res.food_required > 0
+                                && let Some(f) = inf_loadout.food.as_ref().filter(|f| f.enabled)
+                            {
+                                let e = need.entry(f.item_id.clone()).or_default();
+                                *e = (*e).max(res.food_required);
+                            }
+                            if res.required_prayer_points > 0 {
+                                let e = need.entry(PRAYER_POINTS_CURRENCY.into()).or_default();
+                                *e = (*e).max(res.required_prayer_points);
+                            }
                             let done = match ct {
                                 CombatTarget::Dungeon(_) => res.dungeon_clears,
                                 _ => res.kills,
                             };
-                            (done, paid)
+                            (done, need)
                         } else {
                             let draw = fight::Draw::run(
                                 catalog,
@@ -1021,20 +1062,43 @@ fn simulate_single_block(
                                 CombatTarget::Dungeon(_) => draw.result.dungeon_clears,
                                 _ => draw.result.kills,
                             };
-                            (done, draw.paid)
+                            let mut need = draw.paid.clone();
+                            if draw.result.prayer_points_consumed > 0 {
+                                *need.entry(PRAYER_POINTS_CURRENCY.into()).or_default() +=
+                                    draw.result.prayer_points_consumed;
+                            }
+                            for (id, held_extra) in draw.held_stock() {
+                                *need.entry(id).or_default() += held_extra;
+                            }
+                            (done, need)
                         };
                         let mut inputs = ScheduleStock::new();
-                        for (id, qty) in paid {
-                            if qty == 0 || !offers.provides(&id) {
+                        for (id, qty) in need {
+                            if qty == 0 {
                                 continue;
                             }
-                            let finite = is_step_deplete_item_with_unlocks(
-                                catalog,
-                                Some(profile),
-                                &block_loadout,
-                                &id,
-                                preview_locked,
-                            ) || fight::enemy_kits(catalog, profile, &step.target, preview_locked)
+                            let finite = if id == PRAYER_POINTS_CURRENCY {
+                                block_loadout.prayer_depletion_mode == DepletionMode::Deplete
+                                    || fight::enemy_kits(
+                                        catalog,
+                                        profile,
+                                        &step.target,
+                                        preview_locked,
+                                    )
+                                    .any(|kit| kit.prayer_depletion_mode != DepletionMode::Infinite)
+                            } else {
+                                is_step_deplete_item_with_unlocks(
+                                    catalog,
+                                    Some(profile),
+                                    &block_loadout,
+                                    &id,
+                                    preview_locked,
+                                ) || fight::enemy_kits(
+                                    catalog,
+                                    profile,
+                                    &step.target,
+                                    preview_locked,
+                                )
                                 .any(|kit| {
                                     let mut kn = kit.clone();
                                     normalize_self_sustain_to_deplete(&mut kn);
@@ -1045,8 +1109,37 @@ fn simulate_single_block(
                                         &id,
                                         preview_locked,
                                     )
+                                })
+                            };
+                            if !finite {
+                                continue;
+                            }
+                            let keep = offers.provides(&id)
+                                || is_halting_deplete_consumable(
+                                    catalog,
+                                    Some(profile),
+                                    &step.target,
+                                    &block_loadout,
+                                    &id,
+                                    preview_locked,
+                                )
+                                || fight::enemy_kits(
+                                    catalog,
+                                    profile,
+                                    &step.target,
+                                    preview_locked,
+                                )
+                                .any(|kit| {
+                                    is_halting_deplete_consumable(
+                                        catalog,
+                                        Some(profile),
+                                        &step.target,
+                                        kit,
+                                        &id,
+                                        preview_locked,
+                                    )
                                 });
-                            if finite {
+                            if keep {
                                 *inputs.entry(id).or_default() += qty;
                             }
                         }
@@ -1212,7 +1305,7 @@ fn simulate_single_block(
                 {
                     change.produce(iid, q);
                     *prod_sums.entry(iid.clone()).or_insert(0.0) += q as f64;
-                    blk_gp += q as f64 * item_sell_price_gp(catalog, iid);
+                    blk_gp += q as f64 * item_drop_value_gp(catalog, iid).0;
                 }
                 for (cid, &q) in &res.currency_gained {
                     if is_gp_currency(cid) {
@@ -1416,7 +1509,7 @@ fn simulate_single_block(
                 for (iid, &q) in &res.items_looted {
                     change.produce(iid, q);
                     *prod_sums.entry(iid.clone()).or_insert(0.0) += q as f64;
-                    blk_gp += q as f64 * item_sell_price_gp(catalog, iid);
+                    blk_gp += q as f64 * item_drop_value_gp(catalog, iid).0;
                 }
                 for (cid, &q) in &res.currency_looted {
                     if is_gp_currency(cid) {
@@ -1738,7 +1831,7 @@ fn profile_step_fast(
                 .chain(res.byproducts_produced.iter())
             {
                 *fp.produced_per_hr.entry(iid.clone()).or_insert(0.0) += q as f64 / h;
-                gp += (q as f64 * item_sell_price_gp(catalog, iid)) / h;
+                gp += (q as f64 * item_drop_value_gp(catalog, iid).0) / h;
             }
             for (cid, &q) in &res.currency_gained {
                 *fp.produced_per_hr.entry(currency_key(cid)).or_default() += q as f64 / h;
@@ -1857,7 +1950,7 @@ fn profile_step_fast(
             let mut gp = 0.0;
             for (iid, &q) in &res.items_looted {
                 *fp.produced_per_hr.entry(iid.clone()).or_insert(0.0) += q as f64 / h;
-                gp += (q as f64 * item_sell_price_gp(catalog, iid)) / h;
+                gp += (q as f64 * item_drop_value_gp(catalog, iid).0) / h;
             }
             for (cid, &q) in &res.currency_looted {
                 *fp.produced_per_hr.entry(currency_key(cid)).or_default() += q as f64 / h;
@@ -2088,8 +2181,8 @@ fn fast_evaluate_assignment(
             let rate = fp.completed_actions_per_hr;
             let finished = (cap_h.min(stock_run_h).max(0.0) * rate + 1e-9).floor();
             let done_h = finished / rate;
-            let can_start_next = !stock_run_h.is_finite()
-                || stock_run_h * rate + 1e-9 >= finished + 1.0;
+            let can_start_next =
+                !stock_run_h.is_finite() || stock_run_h * rate + 1e-9 >= finished + 1.0;
             let active = if can_start_next {
                 cap_h
             } else {
@@ -2117,10 +2210,13 @@ fn fast_evaluate_assignment(
         if step_idx == root_step_idx {
             root_actions += finished;
             if finished > 0. {
-                root_quantity += finished * fp.produced_per_hr.get(&step.item_id).copied().unwrap_or(0.)
+                root_quantity += finished
+                    * fp.produced_per_hr.get(&step.item_id).copied().unwrap_or(0.)
                     / fp.completed_actions_per_hr;
             }
-            if block_unproductive < active - 1e-9 || (matches!(step.target, ChainTarget::Combat(_)) && active > 1e-9) {
+            if block_unproductive < active - 1e-9
+                || (matches!(step.target, ChainTarget::Combat(_)) && active > 1e-9)
+            {
                 root_active_hours += active;
             }
             root_cap_hours += cap_h;
@@ -2219,7 +2315,8 @@ fn score_fast_plan(s: &FastPlanScore, req: &ChainRequest, passive_root: bool) ->
         passive: passive_root,
         meaningful: !passive_root
             && scoring::is_meaningful(s.root_active_hours, s.root_cap_hours, s.cycle),
-    }.rank(req);
+    }
+    .rank(req);
     FastPlanRank {
         objective,
         fewer_stock_warnings: std::cmp::Reverse(s.p90_shortfall_count),
@@ -2310,14 +2407,16 @@ fn compute_continuous_balanced_blocks(
                     )
                 })
                 .map(|(id, &r)| (id.as_str(), r * h_i));
+            let currencies = &start.profile.owned_pool.currencies;
             let expand = |items: Vec<(&str, f64)>, inv: &mut BTreeMap<String, f64>| {
                 if shop_supplied {
-                    start.offers.upstream_amounts(items, Some(inv))
+                    start.offers.upstream_amounts(items, Some(inv), currencies)
                 } else {
                     let mut out = BTreeMap::new();
                     for (id, qty) in items {
                         if qty > 1e-9 {
-                            *out.entry(id.to_owned()).or_default() += qty;
+                            let key = mi2_data::profile::currency_balance_key(currencies, id);
+                            *out.entry(key.to_owned()).or_default() += qty;
                         }
                     }
                     out
@@ -2589,7 +2688,11 @@ pub(crate) fn optimize_afk_schedule_for_plan(
                 token,
             )?;
             if offers.supplies(&c.node_path_key) {
-                profile.upstream_rates = Some(offers.upstream_rates(&profile));
+                profile.upstream_rates =
+                    Some(offers.upstream_rates(
+                        &profile,
+                        &plan.active_working_profile.owned_pool.currencies,
+                    ));
             }
             Ok(profile)
         })
@@ -3007,8 +3110,11 @@ pub(crate) fn optimize_afk_schedule_for_plan(
     let baseline_eval = eval_iter.next().unwrap();
     let rank = |eval: &AfkScheduleEvaluation| {
         scoring::rank(
-            eval, req, explicit_root_idx.map(|i| &candidates[i]),
-            catalog, plan.target_skill_id.as_deref(),
+            eval,
+            req,
+            explicit_root_idx.map(|i| &candidates[i]),
+            catalog,
+            plan.target_skill_id.as_deref(),
         )
     };
     let mut best_eval = baseline_eval.clone();
@@ -3116,7 +3222,12 @@ mod timing_tests {
         let arrivals =
             [0.25, 0.75, 1.5].map(|hour| (hour, ScheduleStock::from([("Flour".into(), 1)])));
         let mut state = Ledgers::new(
-            CycleState::new(&GameCatalog::default(), &PlayerProfile::default(), &[], false),
+            CycleState::new(
+                &GameCatalog::default(),
+                &PlayerProfile::default(),
+                &[],
+                false,
+            ),
             1,
         );
         state.states[0].passive.deliveries = arrivals.into();

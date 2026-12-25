@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rustc_hash::FxHashMap;
@@ -272,6 +273,8 @@ fn levels_tuple(b: CombatLevelBracket) -> (u32, u32, u32, u32, u32, u32, u32, u3
 
 type InFlightSlot = Arc<Mutex<Option<Option<Arc<MicroBracketEntry>>>>>;
 
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Thread-safe (`RwLock`-sharded) cache of literal tick-simulated combat encounter samples keyed
 /// by `(target_id, loadout_hash, level_bracket, env_hash)`.
 ///
@@ -285,6 +288,8 @@ pub struct MicroBracketCache {
     /// Desktop jobs share this cache for one catalog snapshot.
     pub(crate) rankings: crate::runner::ranking_cache::RankingCache,
     pub(crate) prices: crate::chain::probes::PricePool,
+    cache_id: u64,
+    clear_epoch: AtomicU64,
     sample_count: usize,
     max_entries_per_shard: usize,
     entries: [RwLock<ShardEntries>; BRACKET_SHARDS],
@@ -310,6 +315,8 @@ impl MicroBracketCache {
         Self {
             rankings: Default::default(),
             prices: Default::default(),
+            cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            clear_epoch: AtomicU64::new(0),
             sample_count: sample_count.max(8),
             max_entries_per_shard: max_entries_per_shard.max(1),
             entries: std::array::from_fn(|_| RwLock::new(ShardEntries::default())),
@@ -337,12 +344,16 @@ impl MicroBracketCache {
     }
 
     pub fn clear(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.rankings.clear();
         self.prices.clear();
         for shard in &self.entries {
             if let Ok(mut guard) = shard.write() {
                 guard.clear();
             }
+        }
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.clear();
         }
     }
 
@@ -368,10 +379,13 @@ impl MicroBracketCache {
             return None;
         }
 
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
         let cfg_key = hash_cfg_env(cfg);
         let level_bracket = CombatLevelBracket::from_profile(&session.profile);
         let lvls = levels_tuple(level_bracket);
         if let Some(handle) = session.cached_bracket_handle.borrow().as_ref()
+            && handle.cache_id == self.cache_id
+            && handle.clear_epoch == epoch
             && handle.target_id == target_id
             && handle.area_id.as_deref() == area_id
             && handle.is_dungeon == is_dungeon
@@ -417,8 +431,13 @@ impl MicroBracketCache {
         );
         let shard = &self.entries[(bucket as usize) & (BRACKET_SHARDS - 1)];
         let store_handle = |entry: &Option<Arc<MicroBracketEntry>>| {
-            *session.cached_bracket_handle.borrow_mut() = Some(
-                crate::combat::tick::CachedBracketHandle {
+            if self.clear_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            *session.cached_bracket_handle.borrow_mut() =
+                Some(crate::combat::tick::CachedBracketHandle {
+                    cache_id: self.cache_id,
+                    clear_epoch: epoch,
                     target_id: target_id.to_owned(),
                     area_id: area_id.map(str::to_owned),
                     is_dungeon,
@@ -428,8 +447,7 @@ impl MicroBracketCache {
                     slayer_master_id: cfg.slayer_master_id.clone(),
                     levels: lvls,
                     entry: entry.clone(),
-                },
-            );
+                });
         };
 
         if let Ok(guard) = shard.read()
@@ -486,6 +504,9 @@ impl MicroBracketCache {
 
         let mut slot_guard = slot.lock().ok()?;
         if let Some(done) = slot_guard.as_ref() {
+            if self.clear_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
             store_handle(done);
             return done.clone();
         }
@@ -495,20 +516,29 @@ impl MicroBracketCache {
             && let Some(items) = guard.buckets.get(&bucket)
             && let Some((_, _, existing)) = items.iter().find(|(_, k, _)| k == &key)
         {
+            if self.clear_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
             let res = existing.clone();
             *slot_guard = Some(res.clone());
             store_handle(&res);
             return res;
         }
 
-        // Drop guard guarantees in_flight cleanup even if populate_bracket unwinds
+        // Drop guard guarantees in_flight cleanup even if populate_bracket unwinds,
+        // without removing a newer slot inserted after `clear()`.
         struct InFlightCleanup<'a> {
             in_flight: &'a Mutex<FxHashMap<MicroBracketKey, InFlightSlot>>,
             key: MicroBracketKey,
+            slot: InFlightSlot,
         }
         impl Drop for InFlightCleanup<'_> {
             fn drop(&mut self) {
-                if let Ok(mut map) = self.in_flight.lock() {
+                if let Ok(mut map) = self.in_flight.lock()
+                    && map
+                        .get(&self.key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+                {
                     map.remove(&self.key);
                 }
             }
@@ -516,6 +546,7 @@ impl MicroBracketCache {
         let _cleanup = InFlightCleanup {
             in_flight: &self.in_flight,
             key: key.clone(),
+            slot: Arc::clone(&slot),
         };
 
         let entry = populate_bracket(
@@ -538,8 +569,14 @@ impl MicroBracketCache {
             return None;
         }
         let result = if let Ok(mut guard) = shard.write() {
+            if self.clear_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
             guard.insert(bucket, key, entry, self.max_entries_per_shard)
         } else {
+            if self.clear_epoch.load(Ordering::Acquire) != epoch {
+                return None;
+            }
             entry
         };
 
@@ -748,7 +785,8 @@ fn session_item_is_deplete(
     if let Some(snap) = snapshot {
         if snap.player_ammo_item_id.as_deref() == Some(item_id) {
             matched = true;
-            any_deplete |= session_ammo_mode(catalog, session, Some(item_id)) == DepletionMode::Deplete;
+            any_deplete |=
+                session_ammo_mode(catalog, session, Some(item_id)) == DepletionMode::Deplete;
         }
         if snap
             .player_spell_rune_costs
@@ -820,7 +858,9 @@ pub fn apply_bootstrapped_sample_to_session(
     session.kills_so_far += sample.kills;
 
     let ae = &mut session.auto_eat;
-    ae.food_required = ae.food_required.max(ae.total_food_consumed.saturating_add(sample.food_required));
+    ae.food_required = ae
+        .food_required
+        .max(ae.total_food_consumed.saturating_add(sample.food_required));
     ae.total_food_consumed += sample.food_consumed;
     ae.total_food_eaten += sample.food_eaten;
     ae.total_food_preserved += sample.food_eaten.saturating_sub(sample.food_consumed);
@@ -864,11 +904,10 @@ pub fn apply_bootstrapped_sample_to_session(
                     .map(|id| (id.clone(), session_ammo_mode(catalog, session, Some(id))))
             })
             .or_else(|| {
-                super::resolved_loadout_ammo_id(catalog, &session.base_loadout)
-                    .map(|id| {
-                        let mode = session_ammo_mode(catalog, session, Some(&id));
-                        (id, mode)
-                    })
+                super::resolved_loadout_ammo_id(catalog, &session.base_loadout).map(|id| {
+                    let mode = session_ammo_mode(catalog, session, Some(&id));
+                    (id, mode)
+                })
             });
         if let Some((ammo_id, ammo_mode)) = ammo_opt
             && ammo_mode == DepletionMode::Deplete
@@ -934,7 +973,8 @@ fn populate_bracket(
         p.depletion_mode = DepletionMode::Infinite;
     }
     if let Some(ammo_id) = super::resolved_loadout_ammo_id(catalog, &stationary_loadout) {
-        stationary_loadout.ammo = Some(ConsumableSlotConfig::new(&ammo_id, DepletionMode::Infinite));
+        stationary_loadout.ammo =
+            Some(ConsumableSlotConfig::new(&ammo_id, DepletionMode::Infinite));
         for c in stationary_loadout.extra_consumables.values_mut() {
             if c.item_id == ammo_id {
                 c.depletion_mode = DepletionMode::Infinite;
@@ -957,9 +997,10 @@ fn populate_bracket(
                 .values()
                 .any(|c| c.item_id == item_id)
         {
-            stationary_loadout
-                .extra_consumables
-                .insert(slot_id, ConsumableSlotConfig::new(item_id, DepletionMode::Infinite));
+            stationary_loadout.extra_consumables.insert(
+                slot_id,
+                ConsumableSlotConfig::new(item_id, DepletionMode::Infinite),
+            );
         }
     }
     for (slot_id, item_id) in stationary_loadout.toolbelt.clone() {
@@ -973,9 +1014,10 @@ fn populate_bracket(
                 .values()
                 .any(|c| c.item_id == item_id)
         {
-            stationary_loadout
-                .extra_consumables
-                .insert(slot_id, ConsumableSlotConfig::new(item_id, DepletionMode::Infinite));
+            stationary_loadout.extra_consumables.insert(
+                slot_id,
+                ConsumableSlotConfig::new(item_id, DepletionMode::Infinite),
+            );
         }
     }
     stationary_loadout.rune_depletion_mode = DepletionMode::Infinite;
@@ -1202,37 +1244,55 @@ fn build_bracket_key_with_hashes(
 }
 
 fn hash_skill_loadout_fields(loadout: &SkillLoadout, h: &mut FnvHasher) {
+    loadout.equipment.len().hash(h);
     for (k, v) in &loadout.equipment {
         k.hash(h);
         v.hash(h);
     }
     0xFFu8.hash(h);
+    loadout.toolbelt.len().hash(h);
     for (k, v) in &loadout.toolbelt {
         k.hash(h);
         v.hash(h);
     }
     0xFEu8.hash(h);
     if let Some(f) = &loadout.food {
+        1u8.hash(h);
         f.item_id.hash(h);
         f.enabled.hash(h);
+        (f.quantity_override == Some(0)).hash(h);
+    } else {
+        0u8.hash(h);
     }
     if let Some(p) = &loadout.potion {
+        1u8.hash(h);
         p.item_id.hash(h);
         p.enabled.hash(h);
+        (p.quantity_override == Some(0)).hash(h);
+    } else {
+        0u8.hash(h);
     }
     if let Some(a) = &loadout.ammo {
+        1u8.hash(h);
         a.item_id.hash(h);
         a.enabled.hash(h);
+        (a.quantity_override == Some(0)).hash(h);
+    } else {
+        0u8.hash(h);
     }
     0xFDu8.hash(h);
+    loadout.extra_consumables.len().hash(h);
     for (slot_id, c) in &loadout.extra_consumables {
         slot_id.hash(h);
         c.item_id.hash(h);
         c.enabled.hash(h);
+        (c.quantity_override == Some(0)).hash(h);
     }
     loadout.attack_stance.hash(h);
     loadout.magic_spell.hash(h);
     loadout.magic_imbuement.hash(h);
+    0xFCu8.hash(h);
+    loadout.prayers.len().hash(h);
     for (k, v) in &loadout.prayers {
         k.hash(h);
         v.hash(h);
@@ -1330,10 +1390,14 @@ fn hash_gate_statistics(
         }),
         |(id, vals), eh| {
             id.hash(eh);
-            hash_unordered(vals, |(key, &v), sh| {
-                key.hash(sh);
-                hash_f64_bits(v, sh);
-            }, eh);
+            hash_unordered(
+                vals,
+                |(key, &v), sh| {
+                    key.hash(sh);
+                    hash_f64_bits(v, sh);
+                },
+                eh,
+            );
         },
         h,
     );
@@ -1378,7 +1442,8 @@ fn hash_equipment_unlocks(catalog: &GameCatalog, profile: &PlayerProfile, h: &mu
         }
     };
     for spell in catalog.magic_spells.values() {
-        hash_group(&spell.unlock_requirements);
+        let reqs = catalog.effective_magic_spell_requirements(spell);
+        hash_group(&reqs);
     }
     for imb in catalog.imbuements.values() {
         hash_group(&imb.unlock_requirements);
@@ -1428,6 +1493,7 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         },
         &mut h,
     );
+    profile.completed_quests.len().hash(&mut h);
     for q in &profile.completed_quests {
         q.hash(&mut h);
     }
@@ -1439,9 +1505,11 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         },
         &mut h,
     );
+    profile.owned_pets.len().hash(&mut h);
     for p in &profile.owned_pets {
         p.hash(&mut h);
     }
+    profile.mastery_guild_bonuses.len().hash(&mut h);
     for b in &profile.mastery_guild_bonuses {
         b.hash(&mut h);
     }
@@ -1449,6 +1517,7 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         profile.mastery_guild_ranks.iter(),
         |(sk, ranks), eh| {
             sk.hash(eh);
+            ranks.len().hash(eh);
             for r in ranks {
                 r.hash(eh);
             }
@@ -1459,9 +1528,11 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         profile.astrology_constellations.iter(),
         |(cid, st), eh| {
             cid.hash(eh);
+            st.unlocked_minor_nodes.len().hash(eh);
             for mn in &st.unlocked_minor_nodes {
                 mn.hash(eh);
             }
+            st.unlocked_major_nodes.len().hash(eh);
             for mj in &st.unlocked_major_nodes {
                 mj.hash(eh);
             }
@@ -1495,12 +1566,15 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         },
         &mut h,
     );
+    profile.agility_shortcuts.len().hash(&mut h);
     for s in &profile.agility_shortcuts {
         s.hash(&mut h);
     }
+    profile.thieving_distractions.len().hash(&mut h);
     for d in &profile.thieving_distractions {
         d.hash(&mut h);
     }
+    profile.thieving_heist_bonuses.len().hash(&mut h);
     for hb in &profile.thieving_heist_bonuses {
         hb.hash(&mut h);
     }
@@ -1512,6 +1586,7 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
         },
         &mut h,
     );
+    profile.discovered_items.len().hash(&mut h);
     for item_id in &profile.discovered_items {
         item_id.hash(&mut h);
     }
@@ -1554,12 +1629,15 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
     profile.farming.displace_global_buffs.hash(&mut h);
     profile.farming.default_compost_item.hash(&mut h);
     profile.farming.default_water_plots.hash(&mut h);
+    profile.farming.unlocked_plots.len().hash(&mut h);
     for pid in &profile.farming.unlocked_plots {
         pid.hash(&mut h);
     }
+    profile.unlocked_farming_plots.len().hash(&mut h);
     for pid in &profile.unlocked_farming_plots {
         pid.hash(&mut h);
     }
+    profile.farming.plot_assignments.len().hash(&mut h);
     for (pid, a) in &profile.farming.plot_assignments {
         pid.hash(&mut h);
         a.recipe_id.hash(&mut h);
@@ -1578,18 +1656,23 @@ fn hash_env(profile: &PlayerProfile, cfg: &CombatSimConfig, catalog: Option<&Gam
 
     // Ranching global buffs (unlocked lands, enclosures, upgrades, animals)
     profile.ranching.displace_global_buffs.hash(&mut h);
+    profile.ranching.unlocked_lands.len().hash(&mut h);
     for lid in &profile.ranching.unlocked_lands {
         lid.hash(&mut h);
     }
+    profile.unlocked_ranching_lands.len().hash(&mut h);
     for lid in &profile.unlocked_ranching_lands {
         lid.hash(&mut h);
     }
+    profile.ranching.enclosures.len().hash(&mut h);
     for (lid, enc) in &profile.ranching.enclosures {
         lid.hash(&mut h);
         enc.enclosure_id.hash(&mut h);
+        enc.active_upgrades.len().hash(&mut h);
         for upg in &enc.active_upgrades {
             upg.hash(&mut h);
         }
+        enc.animals.len().hash(&mut h);
         for slot in &enc.animals {
             slot.animal_id.hash(&mut h);
             slot.variant_id.hash(&mut h);
@@ -1654,11 +1737,23 @@ mod tests {
         );
         let base_hash = base_key.env_hash;
 
-        type Case = (&'static str, Box<dyn Fn(&mut PlayerProfile, &mut CombatSimConfig)>);
+        type Case = (
+            &'static str,
+            Box<dyn Fn(&mut PlayerProfile, &mut CombatSimConfig)>,
+        );
         let cases: Vec<Case> = vec![
-            ("skills", Box::new(|p, _| p.set_skill_level("MelvorBase:Woodcutting", 50))),
-            ("shop_purchases", Box::new(|p, _| p.set_shop_purchase("shop:a", 1))),
-            ("completed_quests", Box::new(|p, _| p.complete_quest("quest:a"))),
+            (
+                "skills",
+                Box::new(|p, _| p.set_skill_level("MelvorBase:Woodcutting", 50)),
+            ),
+            (
+                "shop_purchases",
+                Box::new(|p, _| p.set_shop_purchase("shop:a", 1)),
+            ),
+            (
+                "completed_quests",
+                Box::new(|p, _| p.complete_quest("quest:a")),
+            ),
             (
                 "active_quest_steps",
                 Box::new(|p, _| {
@@ -1830,7 +1925,8 @@ mod tests {
                 "farming_loadout",
                 Box::new(|p, _| {
                     let mut lo = SkillLoadout::default();
-                    lo.equipment.insert("MelvorBase:Ring".into(), "ring:f".into());
+                    lo.equipment
+                        .insert("MelvorBase:Ring".into(), "ring:f".into());
                     p.skill_loadouts.insert("MelvorBase:Farming".into(), lo);
                 }),
             ),
@@ -1884,7 +1980,10 @@ mod tests {
             let mut c = base_cfg.clone();
             mutate(&mut p, &mut c);
             let k = build_bracket_key(&p, &base_loadout, &base_mask, "e", Some("a"), false, &c);
-            assert_ne!(k.env_hash, base_hash, "env_hash unchanged for field {label}");
+            assert_ne!(
+                k.env_hash, base_hash,
+                "env_hash unchanged for field {label}"
+            );
         }
     }
 
@@ -1962,7 +2061,9 @@ mod tests {
         let mut e_levels = BTreeMap::new();
         e_levels.insert("MelvorBase:Hitpoints".into(), 1u32);
         let mut e_stats = CombatStatsBlock::default();
-        e_stats.stats.insert("MelvorBase:AttackInterval".into(), 60_000.0);
+        e_stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 60_000.0);
         catalog.enemies.insert(
             "enemy:1".into(),
             Enemy {
@@ -2032,7 +2133,9 @@ mod tests {
         profile.owned_pool.set_bank_quantity("tb:charge", 100);
         profile.owned_pool.set_bank_quantity("extra:1", 100);
         profile.owned_pool.set_bank_quantity("rune:1", 100);
-        profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 100);
+        profile
+            .owned_pool
+            .set_currency("MelvorBase:PrayerPoints", 100);
 
         let mut loadout = SkillLoadout {
             food: Some(ConsumableSlotConfig::new("food:1", DepletionMode::Deplete)),
@@ -2040,8 +2143,12 @@ mod tests {
             prayer_depletion_mode: DepletionMode::Deplete,
             ..Default::default()
         };
-        loadout.equipment.insert("MelvorBase:Ring".into(), "eq:charge".into());
-        loadout.toolbelt.insert("MelvorBase:Lantern".into(), "tb:charge".into());
+        loadout
+            .equipment
+            .insert("MelvorBase:Ring".into(), "eq:charge".into());
+        loadout
+            .toolbelt
+            .insert("MelvorBase:Lantern".into(), "tb:charge".into());
         loadout.extra_consumables.insert(
             "slot:extra".into(),
             ConsumableSlotConfig::new("extra:1", DepletionMode::Deplete),
@@ -2071,7 +2178,9 @@ mod tests {
             ..EncounterSample::default()
         };
         synthetic_sample.runes_consumed.insert("rune:1".into(), 2);
-        synthetic_sample.consumables_consumed.insert("extra:1".into(), 4);
+        synthetic_sample
+            .consumables_consumed
+            .insert("extra:1".into(), 4);
         let mut synthetic_entry = MicroBracketEntry::from_samples(
             vec![synthetic_sample.clone()],
             e_entry.snapshot.clone(),
@@ -2083,7 +2192,11 @@ mod tests {
         let mut ok_session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
         ok_session.auto_eat.current_hp = 990.0;
         ok_session.hp_initialized = true;
-        assert!(can_safely_bootstrap_next(&catalog, &ok_session, &synthetic_entry));
+        assert!(can_safely_bootstrap_next(
+            &catalog,
+            &ok_session,
+            &synthetic_entry
+        ));
 
         apply_bootstrapped_sample_to_session(
             &catalog,
@@ -2101,13 +2214,21 @@ mod tests {
         let mut low_extra = profile.clone();
         low_extra.owned_pool.set_bank_quantity("extra:1", 4);
         let low_session = CombatSessionState::new(&catalog, &low_extra, &loadout, 990, &cfg);
-        assert!(!can_safely_bootstrap_next(&catalog, &low_session, &synthetic_entry));
+        assert!(!can_safely_bootstrap_next(
+            &catalog,
+            &low_session,
+            &synthetic_entry
+        ));
 
         // Low food stock must reject bootstrap.
         let mut low_food = profile.clone();
         low_food.owned_pool.set_bank_quantity("food:1", 2);
         let low_food_session = CombatSessionState::new(&catalog, &low_food, &loadout, 990, &cfg);
-        assert!(!can_safely_bootstrap_next(&catalog, &low_food_session, &synthetic_entry));
+        assert!(!can_safely_bootstrap_next(
+            &catalog,
+            &low_food_session,
+            &synthetic_entry
+        ));
 
         // Active rare event must reject bootstrap.
         let mut rare_session = CombatSessionState::new(&catalog, &profile, &loadout, 990, &cfg);
@@ -2116,7 +2237,11 @@ mod tests {
             charges_left: 5,
             is_activated: true,
         });
-        assert!(!can_safely_bootstrap_next(&catalog, &rare_session, &synthetic_entry));
+        assert!(!can_safely_bootstrap_next(
+            &catalog,
+            &rare_session,
+            &synthetic_entry
+        ));
     }
 
     #[test]

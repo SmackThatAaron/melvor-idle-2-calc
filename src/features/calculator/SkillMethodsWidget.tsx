@@ -435,12 +435,39 @@ export function SkillMethodsWidget({
     }
 
     if (isCombatView) {
+      const combatAreaMap = new Map((catalog.combat_areas ?? []).map((a) => [a.id, a]));
       for (const e of catalog.enemies) {
         if (isTier1DisabledEntity(e.id, e.display_name)) continue;
-        const evalReq = evaluateRequirementsLocal(e.requirements, profile, catalog);
+        const areas = (e.area_ids ?? [])
+          .map((aid) => combatAreaMap.get(aid))
+          .filter((a): a is NonNullable<typeof a> => Boolean(a));
+        let chosenArea = areas[0] ?? null;
+        let evalReq = chosenArea
+          ? evaluateRequirementsLocal(
+              [...chosenArea.unlock_requirements, ...e.requirements],
+              profile,
+              catalog,
+            )
+          : evaluateRequirementsLocal(e.requirements, profile, catalog);
+        if (chosenArea && !evalReq.unlocked) {
+          for (const candidate of areas.slice(1)) {
+            const candEval = evaluateRequirementsLocal(
+              [...candidate.unlock_requirements, ...e.requirements],
+              profile,
+              catalog,
+            );
+            if (candEval.unlocked) {
+              chosenArea = candidate;
+              evalReq = candEval;
+              break;
+            }
+          }
+        }
         if (!includeLockedRows && !evalReq.unlocked) continue;
         const maxLv = Math.max(1, ...Object.values(e.levels));
-        const target: ChainTarget = { Combat: { Enemy: e.id } };
+        const target: ChainTarget = chosenArea
+          ? { Combat: { EnemyInArea: { enemy_id: e.id, area_id: chosenArea.id } } }
+          : { Combat: { Enemy: e.id } };
         out.push({
           key: `enemy:${e.id}`,
           target,

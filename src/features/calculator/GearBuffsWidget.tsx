@@ -75,7 +75,7 @@ export function GearBuffsWidget({
         kind: "Toolbelt",
       });
     }
-    if (loadout.potion?.item_id) {
+    if (loadout.potion?.enabled && loadout.potion.item_id) {
       const item = itemById.get(loadout.potion.item_id);
       list.push({
         slot: "Potion",
@@ -85,7 +85,7 @@ export function GearBuffsWidget({
         kind: "Consumable",
       });
     }
-    if (loadout.food?.item_id) {
+    if (loadout.food?.enabled && loadout.food.item_id) {
       const item = itemById.get(loadout.food.item_id);
       list.push({
         slot: "Food",

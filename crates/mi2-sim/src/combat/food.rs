@@ -72,7 +72,13 @@ pub(super) fn settle_costs_borrowed(
                 }
                 spend(prior, id, used);
             }
-            return (emptied, eff_req, sample.food_consumed - used, available, used);
+            return (
+                emptied,
+                eff_req,
+                sample.food_consumed - used,
+                available,
+                used,
+            );
         }
     }
     (emptied, sample.food_required, sample.food_consumed, 0, 0)
@@ -95,11 +101,18 @@ pub(super) fn deposit_loot_items(
     // Dungeon rewards enter once, after the last wave. Slayer may later
     // switch to a different food that has already dropped.
     for (id, &qty) in items_looted {
-        if qty == 0
-            || !catalog
-                .items
-                .get(id)
-                .is_some_and(|i| i.capabilities.food.is_some())
+        if qty == 0 {
+            continue;
+        }
+        // Any item looted during the trial must never have its stock overwritten
+        // by a late per-enemy `quantity_override` on a subsequent Slayer kit switch.
+        if !session.initialized_override_items.contains(id) {
+            session.initialized_override_items.insert(id.clone());
+        }
+        if !catalog
+            .items
+            .get(id)
+            .is_some_and(|i| i.capabilities.food.is_some())
         {
             continue;
         }
@@ -435,7 +448,8 @@ mod tests {
         // Kill-reward stats: zero prior loot requires 1, positive prior loot requires 0.
         let mut session = CombatSessionState::new(&catalog, &profile, &default_kit, 100, &cfg);
         let enemy = &catalog.enemies["enemy:Test"];
-        let snap = session.get_or_build_snapshot(&catalog, enemy, "MelvorBase:Stab", None, false, &cfg);
+        let snap =
+            session.get_or_build_snapshot(&catalog, enemy, "MelvorBase:Stab", None, false, &cfg);
         let mut req_items = BTreeMap::new();
         let mut req_food = BTreeMap::new();
         let mut req_prayer = 0;

@@ -77,7 +77,11 @@ impl Checksum {
         self.feed_u64(v as u64);
     }
     fn feed_f64(&mut self, v: f64) {
-        let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+        let bits = if v == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            v.to_bits()
+        };
         self.feed_u64(bits);
     }
     fn feed_str(&mut self, s: &str) {
@@ -111,10 +115,7 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
     for sid in skill_ids {
         profile.set_skill_progress(sid, 85, standard_xp_for_level(85));
     }
-    profile
-        .owned_pool
-        .currencies
-        .insert(GP.into(), 50_000_000);
+    profile.owned_pool.currencies.insert(GP.into(), 50_000_000);
     for cid in catalog.currencies.keys() {
         profile
             .owned_pool
@@ -147,27 +148,43 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
             // Keep bank stock realistic and non-zero for consumables/materials.
             if idx % 3 == 0 {
                 profile.owned_pool.set_consumable_quantity(*iid, 5_000);
-                profile.owned_pool.bank_quantities.insert((*iid).clone(), 5_000);
+                profile
+                    .owned_pool
+                    .bank_quantities
+                    .insert((*iid).clone(), 5_000);
             }
             if food_id.is_none()
-                && item.capabilities.food.as_ref().is_some_and(|f| f.base_healing >= 100)
+                && item
+                    .capabilities
+                    .food
+                    .as_ref()
+                    .is_some_and(|f| f.base_healing >= 100)
             {
                 food_id = Some((*iid).clone());
                 profile.owned_pool.set_consumable_quantity(*iid, 20_000);
-                profile.owned_pool.bank_quantities.insert((*iid).clone(), 20_000);
+                profile
+                    .owned_pool
+                    .bank_quantities
+                    .insert((*iid).clone(), 20_000);
             }
             if let Some(eq) = &item.capabilities.equipment
                 && let Some(at) = &eq.ammo_type
             {
                 ammo_by_type.entry(at.clone()).or_insert_with(|| {
                     profile.owned_pool.set_consumable_quantity(*iid, 20_000);
-                    profile.owned_pool.bank_quantities.insert((*iid).clone(), 20_000);
+                    profile
+                        .owned_pool
+                        .bank_quantities
+                        .insert((*iid).clone(), 20_000);
                     (*iid).clone()
                 });
             }
         } else if idx % 4 == 0 {
             profile.owned_pool.mark_owned(*iid);
-            profile.owned_pool.bank_quantities.insert((*iid).clone(), 200);
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert((*iid).clone(), 200);
         }
 
         if let Some(eq) = &item.capabilities.equipment
@@ -208,7 +225,10 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
         }
     }
     if let Some(fid) = &food_id {
-        combat_lo.food = Some(ConsumableSlotConfig::new(fid.clone(), DepletionMode::Deplete));
+        combat_lo.food = Some(ConsumableSlotConfig::new(
+            fid.clone(),
+            DepletionMode::Deplete,
+        ));
     }
     profile.skill_loadouts.insert(COMBAT.into(), combat_lo);
 
@@ -259,14 +279,24 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
     // Seed plenty of farming seeds & grain mill inputs.
     for r in catalog.farming_recipes.values() {
         for c in &r.ingredients.items {
-            profile.owned_pool.set_consumable_quantity(&c.item_id, 50_000);
-            profile.owned_pool.bank_quantities.insert(c.item_id.clone(), 50_000);
+            profile
+                .owned_pool
+                .set_consumable_quantity(&c.item_id, 50_000);
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert(c.item_id.clone(), 50_000);
         }
     }
     for r in catalog.grain_mill_recipes.values() {
         for c in &r.ingredients.items {
-            profile.owned_pool.set_consumable_quantity(&c.item_id, 50_000);
-            profile.owned_pool.bank_quantities.insert(c.item_id.clone(), 50_000);
+            profile
+                .owned_pool
+                .set_consumable_quantity(&c.item_id, 50_000);
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert(c.item_id.clone(), 50_000);
         }
     }
 
@@ -280,7 +310,13 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
         .ranching_animals
         .iter()
         .find(|(_, a)| !a.treats.is_empty() && a.lifespan_interval >= 48.0 * 3_600_000.0)
-        .unwrap_or_else(|| catalog.ranching_animals.iter().next().expect("ranch animal"));
+        .unwrap_or_else(|| {
+            catalog
+                .ranching_animals
+                .iter()
+                .next()
+                .expect("ranch animal")
+        });
     let ranch_animal_id = ranch_animal_id.clone();
     let ranch_enclosure_id = catalog
         .ranching_enclosures
@@ -367,8 +403,13 @@ fn build_synthetic_lategame_profile(catalog: &GameCatalog) -> (PlayerProfile, Fi
     // Seed inputs for a few shop purchases so upgrade ROI evaluates rich diffs.
     for sp in catalog.shop_purchases.values().take(10) {
         for c in &sp.costs.items {
-            profile.owned_pool.set_consumable_quantity(&c.item_id, 50_000);
-            profile.owned_pool.bank_quantities.insert(c.item_id.clone(), 50_000);
+            profile
+                .owned_pool
+                .set_consumable_quantity(&c.item_id, 50_000);
+            profile
+                .owned_pool
+                .bank_quantities
+                .insert(c.item_id.clone(), 50_000);
         }
     }
 
@@ -391,7 +432,11 @@ struct FixtureIds {
     smithing_item: String,
 }
 
-fn bench_stats_and_snapshots(catalog: &GameCatalog, profile: &PlayerProfile, ids: &FixtureIds) -> (f64, u64) {
+fn bench_stats_and_snapshots(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    ids: &FixtureIds,
+) -> (f64, u64) {
     let mut cs = Checksum::default();
     let lo = profile.loadout_for_skill(COMBAT);
     let ctx = ModifierContext {
@@ -418,8 +463,14 @@ fn bench_stats_and_snapshots(catalog: &GameCatalog, profile: &PlayerProfile, ids
     }
     for i in 0..100usize {
         let enemy = if i % 2 == 0 { easy } else { tough };
-        let stance = enemy.stances.first().map(|s| s.stance_id.as_str()).unwrap_or("");
-        let snap = build_fight_snapshot(catalog, profile, &lo, &mask, enemy, stance, None, false, &cfg);
+        let stance = enemy
+            .stances
+            .first()
+            .map(|s| s.stance_id.as_str())
+            .unwrap_or("");
+        let snap = build_fight_snapshot(
+            catalog, profile, &lo, &mask, enemy, stance, None, false, &cfg,
+        );
         if i < 2 {
             cs.feed_usize(snap.player_base_levels.len());
             cs.feed_str(&snap.enemy_id);
@@ -428,7 +479,11 @@ fn bench_stats_and_snapshots(catalog: &GameCatalog, profile: &PlayerProfile, ids
     (t0.elapsed().as_secs_f64() * 1000.0, cs.finish())
 }
 
-fn bench_combat_and_slayer_mc(catalog: &GameCatalog, profile: &PlayerProfile, ids: &FixtureIds) -> (f64, u64) {
+fn bench_combat_and_slayer_mc(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    ids: &FixtureIds,
+) -> (f64, u64) {
     let mut cs = Checksum::default();
     let cache = MicroBracketCache::new();
     let lo = profile.loadout_for_skill(COMBAT);
@@ -505,7 +560,11 @@ fn bench_combat_and_slayer_mc(catalog: &GameCatalog, profile: &PlayerProfile, id
     (t0.elapsed().as_secs_f64() * 1000.0, cs.finish())
 }
 
-fn bench_skills_and_passive(catalog: &GameCatalog, profile: &PlayerProfile, ids: &FixtureIds) -> (f64, u64) {
+fn bench_skills_and_passive(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    ids: &FixtureIds,
+) -> (f64, u64) {
     let mut cs = Checksum::default();
     let cfg = SkillSimConfig {
         progression_mode: ProgressionMode::Dynamic,
@@ -515,10 +574,35 @@ fn bench_skills_and_passive(catalog: &GameCatalog, profile: &PlayerProfile, ids:
     };
     let t0 = Instant::now();
     let targets = [
-        (0x101u64, MINING, SkillActionTarget::Mining { recipe_id: ids.mining_recipe.clone() }),
-        (0x102u64, WOODCUTTING, SkillActionTarget::Woodcutting { recipe_id: ids.wc_recipe.clone() }),
-        (0x103u64, AGILITY, SkillActionTarget::Agility { course_id: ids.agility_course.clone(), path_id: ids.agility_path.clone() }),
-        (0x104u64, THIEVING, SkillActionTarget::Thieving { recipe_id: ids.thieving_recipe.clone() }),
+        (
+            0x101u64,
+            MINING,
+            SkillActionTarget::Mining {
+                recipe_id: ids.mining_recipe.clone(),
+            },
+        ),
+        (
+            0x102u64,
+            WOODCUTTING,
+            SkillActionTarget::Woodcutting {
+                recipe_id: ids.wc_recipe.clone(),
+            },
+        ),
+        (
+            0x103u64,
+            AGILITY,
+            SkillActionTarget::Agility {
+                course_id: ids.agility_course.clone(),
+                path_id: ids.agility_path.clone(),
+            },
+        ),
+        (
+            0x104u64,
+            THIEVING,
+            SkillActionTarget::Thieving {
+                recipe_id: ids.thieving_recipe.clone(),
+            },
+        ),
     ];
     for (seed, sid, target) in targets {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
@@ -555,7 +639,11 @@ fn bench_skills_and_passive(catalog: &GameCatalog, profile: &PlayerProfile, ids:
     (t0.elapsed().as_secs_f64() * 1000.0, cs.finish())
 }
 
-fn bench_auto_equip(catalog: &GameCatalog, profile: &PlayerProfile, ids: &FixtureIds) -> (f64, u64) {
+fn bench_auto_equip(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    ids: &FixtureIds,
+) -> (f64, u64) {
     let mut cs = Checksum::default();
     let cache = MicroBracketCache::new();
     let token = SimJobToken::new();
@@ -576,7 +664,9 @@ fn bench_auto_equip(catalog: &GameCatalog, profile: &PlayerProfile, ids: &Fixtur
     let res_skill = auto_equip_best_owned_with_token(
         catalog,
         profile,
-        &AutoEquipTarget::SkillAction(SkillActionTarget::Mining { recipe_id: ids.mining_recipe.clone() }),
+        &AutoEquipTarget::SkillAction(SkillActionTarget::Mining {
+            recipe_id: ids.mining_recipe.clone(),
+        }),
         AutoEquipGoal::MaxXpPerHr,
         true,
         Some(&cache),
@@ -608,10 +698,7 @@ fn bench_auto_equip(catalog: &GameCatalog, profile: &PlayerProfile, ids: &Fixtur
     (t0.elapsed().as_secs_f64() * 1000.0, cs.finish())
 }
 
-fn bench_rankings_prewarm_4x(
-    catalog: Arc<GameCatalog>,
-    profile: &PlayerProfile,
-) -> (f64, u64) {
+fn bench_rankings_prewarm_4x(catalog: Arc<GameCatalog>, profile: &PlayerProfile) -> (f64, u64) {
     let mut cs = Checksum::default();
     let cache = Arc::new(MicroBracketCache::new());
     let runner = SimRunner::with_shared_cache(catalog, cache, profile.clone());
@@ -646,12 +733,19 @@ fn bench_rankings_prewarm_4x(
                 |_| {},
                 |d, tot, name| {
                     if d == 0 || d == tot || d % 50 == 0 {
-                        eprintln!("  [rankings spec {i}] {d}/{tot} {name} ({:.1}s)", ts.elapsed().as_secs_f64());
+                        eprintln!(
+                            "  [rankings spec {i}] {d}/{tot} {name} ({:.1}s)",
+                            ts.elapsed().as_secs_f64()
+                        );
                     }
                 },
             )
             .expect("ranking spec");
-        eprintln!("  [rankings spec {i} DONE] {} rows in {:.1}s", rows.len(), ts.elapsed().as_secs_f64());
+        eprintln!(
+            "  [rankings spec {i} DONE] {} rows in {:.1}s",
+            rows.len(),
+            ts.elapsed().as_secs_f64()
+        );
         cs.feed_usize(rows.len());
         for r in rows.iter().take(12) {
             cs.feed_str(&r.target_id);
@@ -678,13 +772,26 @@ fn bench_mastery_rush(catalog: &GameCatalog, profile: &PlayerProfile) -> (f64, u
             min_thieving_success_chance: None,
         };
         let ts = Instant::now();
-        let rep = plan_mastery_rush_with_progress(catalog, &req, Some(&cache), &token, &|d, tot, phase| {
-            if d == 0 || d == tot || d % 25 == 0 {
-                eprintln!("  [mastery {sid}] {d}/{tot} {phase} ({:.1}s)", ts.elapsed().as_secs_f64());
-            }
-        })
-            .expect("mastery rush");
-        eprintln!("  [mastery {sid} DONE] {} steps in {:.1}s", rep.recommended_steps.len(), ts.elapsed().as_secs_f64());
+        let rep = plan_mastery_rush_with_progress(
+            catalog,
+            &req,
+            Some(&cache),
+            &token,
+            &|d, tot, phase| {
+                if d == 0 || d == tot || d % 25 == 0 {
+                    eprintln!(
+                        "  [mastery {sid}] {d}/{tot} {phase} ({:.1}s)",
+                        ts.elapsed().as_secs_f64()
+                    );
+                }
+            },
+        )
+        .expect("mastery rush");
+        eprintln!(
+            "  [mastery {sid} DONE] {} steps in {:.1}s",
+            rep.recommended_steps.len(),
+            ts.elapsed().as_secs_f64()
+        );
         cs.feed_str(sid);
         cs.feed_usize(rep.recommended_steps.len());
         cs.feed_f64(rep.total_rush_hours);
@@ -738,7 +845,12 @@ fn bench_route_planner_and_next(
             deep,
         };
         let rep = plan_route(&runner, &req, &token).expect("plan route");
-        eprintln!("  [planner DONE] {label} eval={} val={} in {:.1}s", rep.evaluated, rep.validated, ts.elapsed().as_secs_f64());
+        eprintln!(
+            "  [planner DONE] {label} eval={} val={} in {:.1}s",
+            rep.evaluated,
+            rep.validated,
+            ts.elapsed().as_secs_f64()
+        );
         cs.feed_usize(rep.evaluated);
         cs.feed_usize(rep.validated);
         if let Some(f) = &rep.fastest {
@@ -762,7 +874,9 @@ fn bench_roi_afk_quests(
 
     let roi_req = UpgradeRoiRequest {
         profile: profile.clone(),
-        target: ChainTarget::SkillAction(SkillActionTarget::Mining { recipe_id: ids.mining_recipe.clone() }),
+        target: ChainTarget::SkillAction(SkillActionTarget::Mining {
+            recipe_id: ids.mining_recipe.clone(),
+        }),
         objective: ObjectiveMetric::TrueNetGpPerHr,
         use_bank_stock: true,
         include_unaffordable: true,
@@ -848,7 +962,10 @@ fn perf_route_planner_parity() {
     let (profile, ids) = build_synthetic_lategame_profile(&catalog);
     let (t7, c7) = bench_route_planner_and_next(Arc::clone(&catalog), &profile, &ids);
     println!("7_route_planner_and_next     : {t7:9.2} ms | checksum={c7:#018x}");
-    assert_eq!(c7, 0xfa9be73edc7eb94e, "7_route_planner_and_next checksum drift");
+    assert_eq!(
+        c7, 0xfa9be73edc7eb94e,
+        "7_route_planner_and_next checksum drift"
+    );
 }
 
 #[test]

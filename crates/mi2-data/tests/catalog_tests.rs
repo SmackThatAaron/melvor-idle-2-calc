@@ -52,10 +52,16 @@ fn sidebar_resolves_navigation_ids_and_preserves_equal_priorities() {
         ]}}
     }"#;
     let c = load_catalog_from_str(fixture, "", HashMap::new()).unwrap();
-    assert_eq!(c.skill_sidebar_order, [
-        "MelvorBase:Attack", "MelvorBase:Farming", "MelvorBase:Woodcutting",
-        "MelvorBase:Fletching", "MelvorBase:Firemaking",
-    ]);
+    assert_eq!(
+        c.skill_sidebar_order,
+        [
+            "MelvorBase:Attack",
+            "MelvorBase:Farming",
+            "MelvorBase:Woodcutting",
+            "MelvorBase:Fletching",
+            "MelvorBase:Firemaking",
+        ]
+    );
 }
 
 #[test]

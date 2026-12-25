@@ -161,12 +161,8 @@ fn ranching_credits_each_living_animal_and_debits_base_feed() {
 
 #[test]
 fn step3_passive_fixes_expired_animal_permanent_flower_tail_minutes_and_mill() {
-    use mi2_data::profile::{
-        RanchingAnimalSnapshot, RanchingLandSnapshot, RanchingSnapshot,
-    };
-    use mi2_data::{
-        FarmingCategory, FarmingPlot, FarmingRecipe, GrainMillRecipe, ModifierBundle,
-    };
+    use mi2_data::profile::{RanchingAnimalSnapshot, RanchingLandSnapshot, RanchingSnapshot};
+    use mi2_data::{FarmingCategory, FarmingPlot, FarmingRecipe, GrainMillRecipe, ModifierBundle};
 
     let mut catalog = GameCatalog::default();
     catalog.farming_categories.insert(
@@ -277,7 +273,11 @@ fn step3_passive_fixes_expired_animal_permanent_flower_tail_minutes_and_mill() {
         &mut Xoshiro256PlusPlus::seed_from_u64(7),
     );
     assert_eq!(
-        f_out.ingredients_consumed.get("i:Seed").copied().unwrap_or(0),
+        f_out
+            .ingredients_consumed
+            .get("i:Seed")
+            .copied()
+            .unwrap_or(0),
         1,
         "permanent grown_interval=0 flower must plant once instead of replanting every hour"
     );
@@ -384,7 +384,11 @@ fn step3_passive_fixes_expired_animal_permanent_flower_tail_minutes_and_mill() {
         &mut Xoshiro256PlusPlus::seed_from_u64(11),
     );
     assert_eq!(
-        r_out.ranching_animal_minutes_alive.get(pig).copied().unwrap_or(0),
+        r_out
+            .ranching_animal_minutes_alive
+            .get(pig)
+            .copied()
+            .unwrap_or(0),
         90,
         "target_qty > 0 clipped at 1.5h must credit full 90 animal-minutes"
     );

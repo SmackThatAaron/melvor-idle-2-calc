@@ -99,6 +99,7 @@ struct CombatScreenKey {
     target_id: String,
     optimize_owned_gear: bool,
     use_bank_stock: bool,
+    preview_locked: bool,
 }
 
 struct CombatScreenEntry {
@@ -240,7 +241,10 @@ impl Scan {
             .insert(k, val);
     }
 
-    pub(super) fn get_combat_presets(&self, use_bank_stock: bool) -> Option<Arc<Vec<OwnedCombatPreset>>> {
+    pub(super) fn get_combat_presets(
+        &self,
+        use_bank_stock: bool,
+    ) -> Option<Arc<Vec<OwnedCombatPreset>>> {
         self.aux
             .read()
             .unwrap()
@@ -249,7 +253,11 @@ impl Scan {
             .cloned()
     }
 
-    pub(super) fn put_combat_presets(&self, use_bank_stock: bool, presets: Arc<Vec<OwnedCombatPreset>>) {
+    pub(super) fn put_combat_presets(
+        &self,
+        use_bank_stock: bool,
+        presets: Arc<Vec<OwnedCombatPreset>>,
+    ) {
         self.pending_aux
             .lock()
             .unwrap()
@@ -262,12 +270,14 @@ impl Scan {
         cand: &RankingCandidate,
         optimize_owned_gear: bool,
         use_bank_stock: bool,
+        preview_locked: bool,
     ) -> Option<SkillRankingRow> {
         let k = CombatScreenKey {
             skill_id: cand.skill_id.clone(),
             target_id: cand.target_id.clone(),
             optimize_owned_gear,
             use_bank_stock,
+            preview_locked: preview_locked && !cand.requirement_status.is_unlocked(),
         };
         self.aux
             .read()
@@ -287,6 +297,7 @@ impl Scan {
         cand: &RankingCandidate,
         optimize_owned_gear: bool,
         use_bank_stock: bool,
+        preview_locked: bool,
         row: SkillRankingRow,
     ) {
         let k = CombatScreenKey {
@@ -294,6 +305,7 @@ impl Scan {
             target_id: cand.target_id.clone(),
             optimize_owned_gear,
             use_bank_stock,
+            preview_locked: preview_locked && !cand.requirement_status.is_unlocked(),
         };
         let mut pending = self.pending_aux.lock().unwrap();
         let bucket = pending.combat_screens.entry(k).or_default();
@@ -526,7 +538,13 @@ mod tests {
             compare(&profile, opts);
         }
         // Bank-independent Mining row matches serialized output identically across use_bank_stock.
-        compare(&profile, RankingSimOptions { use_bank_stock: false, ..options() });
+        compare(
+            &profile,
+            RankingSimOptions {
+                use_bank_stock: false,
+                ..options()
+            },
+        );
         profile.owned_pool.set_bank_quantity("Ore", 10);
         assert!(
             foreground
@@ -632,23 +650,43 @@ mod tests {
             assert!(scan().lookup(&key()).is_none());
         }
         let mut rows = Rows::default();
-        rows.insert(Entry { key: key(), row: row.clone(), bank_independent: false });
-        rows.insert(Entry { key: key(), row: row.clone(), bank_independent: false });
+        rows.insert(Entry {
+            key: key(),
+            row: row.clone(),
+            bank_independent: false,
+        });
+        rows.insert(Entry {
+            key: key(),
+            row: row.clone(),
+            bank_independent: false,
+        });
         assert_eq!(rows.fifo.len(), 1);
         let mut other = key();
         other.owned = Some((SkillLoadout::default(), 1));
-        rows.insert(Entry { key: other, row: row.clone(), bank_independent: false });
+        rows.insert(Entry {
+            key: other,
+            row: row.clone(),
+            bank_independent: false,
+        });
         assert_eq!(rows.entries[&cand.target_id].len(), 2);
         for i in 0..LIMIT - 1 {
             let mut next = key();
             next.candidate.target_id = i.to_string();
-            rows.insert(Entry { key: next, row: row.clone(), bank_independent: false });
+            rows.insert(Entry {
+                key: next,
+                row: row.clone(),
+                bank_independent: false,
+            });
         }
         assert_eq!(rows.entries[&cand.target_id].len(), 1);
         assert!(rows.entries[&cand.target_id][0].key.owned.is_some());
         let mut next = key();
         next.candidate.target_id = "New".into();
-        rows.insert(Entry { key: next, row: row.clone(), bank_independent: false });
+        rows.insert(Entry {
+            key: next,
+            row: row.clone(),
+            bank_independent: false,
+        });
         assert_eq!(rows.entries.len(), LIMIT);
         assert!(!rows.entries.contains_key(&cand.target_id));
     }

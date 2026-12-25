@@ -59,6 +59,7 @@ import {
 } from "../../lib/types";
 import { StatInspectorDrawer } from "../calculator/StatInspectorDrawer";
 import { isTier1DisabledEntity, resolveIconForEntity } from "../calculator/TargetPicker";
+import { syncLegacyEquippedMirrors } from "../profile/legacyEquipped";
 import { AutoEatGauge } from "./AutoEatGauge";
 
 export interface CombatLabViewProps {
@@ -520,13 +521,13 @@ export function CombatLabView({
               },
             },
           }
-        : {
+        : syncLegacyEquippedMirrors({
             ...profile,
             skill_loadouts: {
               ...profile.skill_loadouts,
               "MelvorBase:Combat": activeAutoEquipResult.recommended_loadout,
             },
-          };
+          });
     setSavingAutoEquip(true);
     setLoadoutOverrideBundle(null);
     onChangeProfile(next);

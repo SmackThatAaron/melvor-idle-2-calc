@@ -914,6 +914,21 @@ fn enclosure_families(catalog: &GameCatalog) -> Vec<(&RanchingEnclosure, Vec<&Ra
     families
 }
 
+/// Canonical base (Tier-I) enclosure family ID for `enclosure_id`.
+pub(crate) fn enclosure_family_id(catalog: &GameCatalog, enclosure_id: &str) -> String {
+    base_enclosure(catalog, enclosure_id).map_or_else(|| enclosure_id.to_string(), |b| b.id.clone())
+}
+
+/// Canonical base (Tier-I) enclosure family ID capable of housing `animal_id`, if any.
+pub(crate) fn animal_enclosure_family_id(catalog: &GameCatalog, animal_id: &str) -> Option<String> {
+    catalog
+        .ranching_enclosures
+        .values()
+        .filter(|e| e.animals.iter().any(|a| a == animal_id))
+        .map(|e| enclosure_family_id(catalog, &e.id))
+        .min()
+}
+
 fn base_enclosure<'a>(
     catalog: &'a GameCatalog,
     enclosure_id: &str,

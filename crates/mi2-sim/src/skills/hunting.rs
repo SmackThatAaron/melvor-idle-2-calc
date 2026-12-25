@@ -10,8 +10,8 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::skills::{
     HUNTING_JOURNAL_LEVEL_CAP, LevelMilestone, MilestoneKind, ProgressionMode, SimRuntime,
     SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
-    hunting_journal_level_from_xp, hunting_journal_xp_for_level, next_double_range, next_inclusive_i64, roll_chance,
-    roll_weighted,
+    hunting_journal_level_from_xp, hunting_journal_xp_for_level, next_double_range,
+    next_inclusive_i64, roll_chance, roll_weighted,
 };
 use crate::stats::{
     AggregatedStats, TICK_INTERVAL_MS, combine_group_a, combine_group_c, ms_to_ticks,
@@ -384,11 +384,15 @@ fn build_hunting_cache(
     let flat_steps = stats.component_value("MelvorBase:HuntingAction", "FlatTrackingSteps");
     let flat_min_steps = stats.component_value("MelvorBase:HuntingAction", "FlatMinTrackingSteps");
     let flat_max_steps = stats.component_value("MelvorBase:HuntingAction", "FlatMaxTrackingSteps");
-    let min_steps =
-        compute_hunting_tracking_steps(animal.base_min_tracking_steps as f64, flat_steps + flat_min_steps);
-    let max_steps =
-        compute_hunting_tracking_steps(animal.base_max_tracking_steps as f64, flat_steps + flat_max_steps)
-            .max(min_steps);
+    let min_steps = compute_hunting_tracking_steps(
+        animal.base_min_tracking_steps as f64,
+        flat_steps + flat_min_steps,
+    );
+    let max_steps = compute_hunting_tracking_steps(
+        animal.base_max_tracking_steps as f64,
+        flat_steps + flat_max_steps,
+    )
+    .max(min_steps);
 
     let tracking_success_chance = combine_group_c(
         animal.base_track_success_chance,
@@ -458,12 +462,8 @@ fn build_hunting_cache(
                 .is_some_and(|sp| {
                     rt.cfg.ignore_unlock_requirements
                         || sp.requirements.is_empty()
-                        || evaluate_requirements(
-                            &sp.requirements,
-                            &rt.working_profile,
-                            rt.catalog,
-                        )
-                        .is_unlocked()
+                        || evaluate_requirements(&sp.requirements, &rt.working_profile, rt.catalog)
+                            .is_unlocked()
                 })
         })
         .cloned()
@@ -525,7 +525,11 @@ impl JournalProgress {
             return;
         }
         self.level = new_level;
-        let entry = rt.working_profile.to_mut().hunting_journal.get_mut(&animal.id)
+        let entry = rt
+            .working_profile
+            .to_mut()
+            .hunting_journal
+            .get_mut(&animal.id)
             .expect("journal entry initialized before hunting");
         entry.journal_xp = self.xp;
         entry.journal_level = new_level;
@@ -791,11 +795,7 @@ pub(super) fn simulate_hunting(
                 rt.sub_actions_performed += 1;
 
                 if is_discovered {
-                    journal.add_xp(
-                        &mut rt,
-                        animal,
-                        animal.base_journal_tracking_experience,
-                    );
+                    journal.add_xp(&mut rt, animal, animal.base_journal_tracking_experience);
                 }
 
                 if required_steps - current_step > 1
@@ -824,28 +824,15 @@ pub(super) fn simulate_hunting(
                     // Roll rare species once upon entering Trapping (`ActiveHuntingAnimal.SetState`)
                     if !species_set && !animal.rare_species.is_empty() {
                         if rt.is_stats_dirty() {
-                            let eligible: Vec<_> = animal
-                                .rare_species
-                                .iter()
-                                .filter(|r| {
-                                    catalog
-                                        .hunting_animal_species
-                                        .get(&r.species_id)
-                                        .is_some_and(|sp| {
-                                            cfg.ignore_unlock_requirements
-                                                || sp.requirements.is_empty()
-                                                || evaluate_requirements(
-                                                    &sp.requirements,
-                                                    &rt.working_profile,
-                                                    catalog,
-                                                )
-                                                .is_unlocked()
-                                        })
-                                })
-                                .collect();
-                            if !eligible.is_empty()
+                            if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
+                                rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
+                                break;
+                            }
+                            let cache = attempts.get(&mut rt, trap_fail_count);
+                            if !cache.eligible_rare_species.is_empty()
                                 && roll_chance(rng, cache.rare_species_chance)
-                                && let Some(chosen) = roll_weighted(rng, &eligible, |r| r.weight)
+                                && let Some(chosen) =
+                                    roll_weighted(rng, &cache.eligible_rare_species, |r| r.weight)
                             {
                                 current_species = Some(chosen.species_id.clone());
                             }
@@ -933,11 +920,7 @@ pub(super) fn simulate_hunting(
                     }
                     // Trap grants journal XP. ResetTracking still uses the
                     // saved discovery flag, independent of the progression mode.
-                    journal.add_xp(
-                        &mut rt,
-                        animal,
-                        animal.base_journal_trapping_experience,
-                    );
+                    journal.add_xp(&mut rt, animal, animal.base_journal_trapping_experience);
 
                     // `HuntingAnimalJournalEntry.GenerateStatEntry()`
                     let lvl_bonus = f64::from(journal.level) / 100.0;
@@ -1056,10 +1039,23 @@ pub(super) fn simulate_hunting(
     if in_progress {
         for slot in [
             rt.working_loadout.trap.as_ref().filter(|_| requires_trap),
-            rt.working_loadout.bait.as_ref().filter(|_| preferred_bait_is_active(&rt, animal)),
-        ].into_iter().flatten() {
-            let used = rt.consumables_consumed.get(&slot.item_id).copied().unwrap_or(0);
-            let peak = rt.preserved_consumable_peaks.entry(slot.item_id.clone()).or_default();
+            rt.working_loadout
+                .bait
+                .as_ref()
+                .filter(|_| preferred_bait_is_active(&rt, animal)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let used = rt
+                .consumables_consumed
+                .get(&slot.item_id)
+                .copied()
+                .unwrap_or(0);
+            let peak = rt
+                .preserved_consumable_peaks
+                .entry(slot.item_id.clone())
+                .or_default();
             *peak = (*peak).max(used.saturating_add(1));
         }
     }

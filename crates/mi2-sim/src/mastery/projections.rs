@@ -95,18 +95,18 @@ impl Projections {
             return Err(SimError::Cancelled);
         }
         let hash = hash_projection_key(skill, threshold, profile);
-        let hit = self
-            .snapshots
-            .read()
-            .unwrap()
-            .buckets
-            .get(&hash)
-            .and_then(|bucket| {
-                bucket.iter().rev().find(|e| {
-                    e.skill == skill && e.threshold == threshold && e.profile == *profile
+        let hit =
+            self.snapshots
+                .read()
+                .unwrap()
+                .buckets
+                .get(&hash)
+                .and_then(|bucket| {
+                    bucket.iter().rev().find(|e| {
+                        e.skill == skill && e.threshold == threshold && e.profile == *profile
+                    })
                 })
-            })
-            .map(|e| Arc::clone(&e.rates));
+                .map(|e| Arc::clone(&e.rates));
         let unfiltered = if let Some(rates) = hit {
             rates
         } else {
@@ -116,9 +116,10 @@ impl Projections {
             )?);
             let mut map = self.snapshots.write().unwrap();
             if let Some(existing) = map.buckets.get(&hash).and_then(|bucket| {
-                bucket.iter().rev().find(|e| {
-                    e.skill == skill && e.threshold == threshold && e.profile == *profile
-                })
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|e| e.skill == skill && e.threshold == threshold && e.profile == *profile)
             }) {
                 Arc::clone(&existing.rates)
             } else {
@@ -169,7 +170,9 @@ mod tests {
         let mut profile = PlayerProfile::default();
         let cache = Projections::default();
         let token = SimJobToken::new();
-        let measure = |p: &PlayerProfile, threshold| cache.rates(&catalog, p, "test", threshold, None, &token);
+        let measure = |p: &PlayerProfile, threshold| {
+            cache.rates(&catalog, p, "test", threshold, None, &token)
+        };
         let first = measure(&profile, 0.).unwrap();
         assert!(Arc::ptr_eq(&first, &measure(&profile, 0.).unwrap()));
         assert!(!Arc::ptr_eq(&first, &measure(&profile, 0.9).unwrap()));
@@ -186,8 +189,14 @@ mod tests {
     fn rejected_kit_filters_both_explicit_and_inherited_setup_but_keeps_other_stances() {
         let mut profile = PlayerProfile::default();
         let target = CombatTarget::Enemy("bee".into());
-        let block = SkillLoadout { attack_stance: Some("Block".into()), ..Default::default() };
-        profile.slayer_preferences.enemy_loadouts.insert("bee".into(), block.clone());
+        let block = SkillLoadout {
+            attack_stance: Some("Block".into()),
+            ..Default::default()
+        };
+        profile
+            .slayer_preferences
+            .enemy_loadouts
+            .insert("bee".into(), block.clone());
         let rejected = Fight::new(&profile, &target, None);
         let mut rate = ActivityRate {
             target: ChainTarget::Combat(target),

@@ -60,7 +60,11 @@ fn compute_slayer_kill_reward_stats(
     ctx.ignore_unlock_requirements = cfg.ignore_unlock_requirements;
     populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Slayer"));
 
-    let [task_doubling_chance, pct_reward_currency, flat_reward_currency] = component_values(
+    let [
+        task_doubling_chance,
+        pct_reward_currency,
+        flat_reward_currency,
+    ] = component_values(
         catalog,
         profile,
         &eff_loadout,
@@ -288,7 +292,9 @@ pub fn run_slayer_master_trial(
     cfg: &CombatSimConfig,
     rng: &mut Xoshiro256PlusPlus,
 ) -> SlayerTaskOutcome {
-    run_slayer_with_debits(catalog, profile, master_id, stop, cache, cfg, rng, None, None)
+    run_slayer_with_debits(
+        catalog, profile, master_id, stop, cache, cfg, rng, None, None,
+    )
 }
 
 /// The schedule seeds overrides into one shared wallet before the first task.
@@ -367,18 +373,20 @@ pub(crate) fn run_slayer_with_debits(
         &task_cfg,
     );
     if fallback_loadout.is_some() {
-        session
-            .profile
-            .skill_loadouts
-            .insert("MelvorBase:Combat".to_string(), default_combat_loadout.clone());
+        session.profile.skill_loadouts.insert(
+            "MelvorBase:Combat".to_string(),
+            default_combat_loadout.clone(),
+        );
     }
-    // Pre-seed applicable per-enemy overrides before any encounter can deposit
-    // loot, so a later kit switch adds drops on top of the starting override.
-    // Re-sync default Auto-Eat stock and consumable mask immediately afterward
-    // so shared items never split-brain against `session.item_stocks`.
+    // Pre-seed applicable per-enemy overrides for non-skipped enemies before any encounter
+    // can deposit loot, so a later kit switch adds drops on top of the starting override.
+    // Never pre-seed `skip_set` overrides at trial start (an unvisited skipped enemy with
+    // `quantity_override: Some(0)` must not corrupt starting stock), and mark all items used
+    // by default/non-skipped loadouts in `initialized_override_items` so a late switch to a
+    // skipped enemy can never clobber live stocks mid-trial.
     let mut preseeded_any = false;
     for (enemy_id, _) in &available_pool {
-        if has_non_skipped && skip_set.contains(enemy_id) {
+        if skip_set.contains(enemy_id) {
             continue;
         }
         if let Some(ov_loadout) = profile.slayer_preferences.enemy_loadouts.get(enemy_id) {
@@ -398,6 +406,15 @@ pub(crate) fn run_slayer_with_debits(
                 session.seed_override_stock_once(c);
                 preseeded_any = true;
             }
+        }
+    }
+    session.mark_loadout_items_initialized(&default_combat_loadout);
+    for (enemy_id, _) in &available_pool {
+        if skip_set.contains(enemy_id) {
+            continue;
+        }
+        if let Some(ov_loadout) = profile.slayer_preferences.enemy_loadouts.get(enemy_id) {
+            session.mark_loadout_items_initialized(ov_loadout);
         }
     }
     if preseeded_any {
@@ -421,8 +438,10 @@ pub(crate) fn run_slayer_with_debits(
         SlayerStopCondition::MasteryTasks(goals) => Some(goals.as_slice()),
         _ => None,
     };
-    let Ok(tracker) = super::guild::Tracker::new(catalog, cfg.mastery_skill_id.as_deref(), goals) else {
-        out.stop_reason = CombatStopReason::InvalidTarget; return out;
+    let Ok(tracker) = super::guild::Tracker::new(catalog, cfg.mastery_skill_id.as_deref(), goals)
+    else {
+        out.stop_reason = CombatStopReason::InvalidTarget;
+        return out;
     };
     session.guild = tracker;
     let level_goal = match &stop {
@@ -437,7 +456,12 @@ pub(crate) fn run_slayer_with_debits(
     let can_train = |profile: &PlayerProfile, skill: &str| {
         skill == "MelvorBase:Slayer"
             || available_pool.iter().any(|(id, area)| {
-                let loadout = profile.loadout_for_enemy(id);
+                let loadout = profile
+                    .slayer_preferences
+                    .enemy_loadouts
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| default_combat_loadout.clone());
                 let mut probe =
                     CombatSessionState::new(catalog, profile, &loadout, init_hp.max(10), &task_cfg);
                 probe.can_train(
@@ -501,12 +525,17 @@ pub(crate) fn run_slayer_with_debits(
             break;
         }
 
+        let default_profile = super::tick::profile_with_combat_loadout(
+            &session.profile,
+            &default_combat_loadout,
+            None,
+        );
         let default_eff_loadout = if session.base_loadout == default_combat_loadout {
             session.mask.effective_loadout(&default_combat_loadout)
         } else {
             let def_mask = ActiveConsumableMask::initial_from_stocks(
                 catalog,
-                &session.profile,
+                default_profile.as_ref(),
                 &default_combat_loadout,
                 &session.item_stocks,
                 session.prayer_points_remaining,
@@ -516,7 +545,7 @@ pub(crate) fn run_slayer_with_debits(
         };
         record_slayer_master_stat_requirements(
             catalog,
-            &session.profile,
+            default_profile.as_ref(),
             &default_combat_loadout,
             &task_cfg,
             &mut out.required_items,
@@ -538,7 +567,7 @@ pub(crate) fn run_slayer_with_debits(
         } else {
             let stats = compute_slayer_master_stats(
                 catalog,
-                &session.profile,
+                default_profile.as_ref(),
                 &default_eff_loadout,
                 master,
                 &task_cfg,
@@ -607,8 +636,14 @@ pub(crate) fn run_slayer_with_debits(
             }
         }
 
-        // 3. Switch CombatSession loadout to per-monster override (falling back to MelvorBase:Combat)
-        let enemy_loadout = session.profile.loadout_for_enemy(&assigned_enemy_id);
+        // 3. Switch CombatSession loadout to per-monster override (falling back to default_combat_loadout)
+        let enemy_loadout = session
+            .profile
+            .slayer_preferences
+            .enemy_loadouts
+            .get(&assigned_enemy_id)
+            .cloned()
+            .unwrap_or_else(|| default_combat_loadout.clone());
         switch_session_loadout(catalog, &mut session, &enemy_loadout, &task_cfg);
 
         let Some(enemy) = catalog.enemies.get(&assigned_enemy_id) else {
@@ -757,7 +792,13 @@ pub(crate) fn run_slayer_with_debits(
                     &mut out.required_items,
                     &consumed_by_item,
                 );
-                apply_bootstrapped_sample_to_session(catalog, &mut session, drawn, &entry, &task_cfg);
+                apply_bootstrapped_sample_to_session(
+                    catalog,
+                    &mut session,
+                    drawn,
+                    &entry,
+                    &task_cfg,
+                );
                 out.used_cache = true;
                 let (emptied, eff_req, eff_cons, avail, used) = super::food::settle_costs_borrowed(
                     &session,
@@ -765,13 +806,15 @@ pub(crate) fn run_slayer_with_debits(
                     &mut out.items_looted,
                     &mut out.food_from_loot,
                 );
-                let food_deduct = (avail > 0).then(|| {
-                    session
-                        .base_loadout
-                        .food
-                        .as_ref()
-                        .map(|f| (f.item_id.as_str(), avail, used))
-                }).flatten();
+                let food_deduct = (avail > 0)
+                    .then(|| {
+                        session
+                            .base_loadout
+                            .food
+                            .as_ref()
+                            .map(|f| (f.item_id.as_str(), avail, used))
+                    })
+                    .flatten();
                 let loot_items = if use_scratch_loot {
                     &scratch_loot_items
                 } else {
@@ -800,7 +843,11 @@ pub(crate) fn run_slayer_with_debits(
                         .as_deref()
                         .map(str::to_owned)
                         .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
-                    && super::resolved_loadout_ammo_depletes(catalog, &session.base_loadout, &ammo_id)
+                    && super::resolved_loadout_ammo_depletes(
+                        catalog,
+                        &session.base_loadout,
+                        &ammo_id,
+                    )
                 {
                     *out.finite_item_debits.entry(ammo_id).or_default() += drawn.ammo_consumed;
                 }
@@ -857,10 +904,14 @@ pub(crate) fn run_slayer_with_debits(
                         .map(|f| f.item_id.as_str())
                 {
                     let prior = out.food_consumed_by_item.get(food_id).copied().unwrap_or(0);
-                    let peak = out.food_required_by_item.entry(food_id.to_string()).or_default();
+                    let peak = out
+                        .food_required_by_item
+                        .entry(food_id.to_string())
+                        .or_default();
                     *peak = (*peak).max(prior.saturating_add(eff_req));
                     if eff_cons > 0 {
-                        out.food_consumed_by_item.insert(food_id.to_string(), prior + eff_cons);
+                        out.food_consumed_by_item
+                            .insert(food_id.to_string(), prior + eff_cons);
                     }
                 }
                 for (k, &peak) in &drawn.required_items {
@@ -885,9 +936,10 @@ pub(crate) fn run_slayer_with_debits(
                     }
                     *consumed_by_item.entry(k.clone()).or_insert(0) += qty_eff;
                 }
-                out.required_prayer_points = out
-                    .required_prayer_points
-                    .max(out.prayer_points_consumed.saturating_add(drawn.required_prayer_points));
+                out.required_prayer_points = out.required_prayer_points.max(
+                    out.prayer_points_consumed
+                        .saturating_add(drawn.required_prayer_points),
+                );
                 out.prayer_points_consumed += drawn.prayer_points_consumed;
                 out.ammo_consumed += drawn.ammo_consumed;
                 if drawn.ammo_consumed > 0
@@ -896,9 +948,7 @@ pub(crate) fn run_slayer_with_debits(
                         .clone()
                         .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
                 {
-                    *out.ammo_consumed_by_item
-                        .entry(ammo_id)
-                        .or_insert(0) += drawn.ammo_consumed;
+                    *out.ammo_consumed_by_item.entry(ammo_id).or_insert(0) += drawn.ammo_consumed;
                 }
                 for (k, &v) in &drawn.runes_consumed {
                     *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
@@ -1135,10 +1185,14 @@ pub(crate) fn run_slayer_with_debits(
                     .map(|f| f.item_id.as_str())
             {
                 let prior = out.food_consumed_by_item.get(food_id).copied().unwrap_or(0);
-                let peak = out.food_required_by_item.entry(food_id.to_string()).or_default();
+                let peak = out
+                    .food_required_by_item
+                    .entry(food_id.to_string())
+                    .or_default();
                 *peak = (*peak).max(prior.saturating_add(sample.food_required));
                 if sample.food_consumed > 0 {
-                    out.food_consumed_by_item.insert(food_id.to_string(), prior + sample.food_consumed);
+                    out.food_consumed_by_item
+                        .insert(food_id.to_string(), prior + sample.food_consumed);
                 }
             }
             for (k, &peak) in &sample.required_items {
@@ -1149,9 +1203,10 @@ pub(crate) fn run_slayer_with_debits(
             for (k, &qty) in &sample.items_consumed {
                 *consumed_by_item.entry(k.clone()).or_insert(0) += qty;
             }
-            out.required_prayer_points = out
-                .required_prayer_points
-                .max(out.prayer_points_consumed.saturating_add(sample.required_prayer_points));
+            out.required_prayer_points = out.required_prayer_points.max(
+                out.prayer_points_consumed
+                    .saturating_add(sample.required_prayer_points),
+            );
             out.prayer_points_consumed += sample.prayer_points_consumed;
             out.ammo_consumed += sample.ammo_consumed;
             if sample.ammo_consumed > 0
@@ -1160,9 +1215,7 @@ pub(crate) fn run_slayer_with_debits(
                     .clone()
                     .or_else(|| super::resolved_loadout_ammo_id(catalog, &session.base_loadout))
             {
-                *out.ammo_consumed_by_item
-                    .entry(ammo_id)
-                    .or_insert(0) += sample.ammo_consumed;
+                *out.ammo_consumed_by_item.entry(ammo_id).or_insert(0) += sample.ammo_consumed;
             }
             for (k, &v) in &sample.runes_consumed {
                 *out.runes_consumed.entry(k.clone()).or_insert(0) += v;
@@ -1405,6 +1458,10 @@ fn switch_session_loadout(
     }
 
     session.base_loadout = new_loadout.clone();
+    session
+        .profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".to_string(), new_loadout.clone());
     session.auto_eat.food_remaining = new_loadout
         .food
         .as_ref()
@@ -1418,7 +1475,7 @@ fn switch_session_loadout(
         cfg,
     );
     session.imbuement_activation_checked = false;
-    session.invalidate_loadout_snapshots();
+    session.invalidate_snapshots();
 }
 
 fn check_slayer_stop(

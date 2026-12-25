@@ -351,6 +351,7 @@ export function SupplyTreeTable({
   };
 
   const keepSet = useMemo(() => new Set(keepByproducts), [keepByproducts]);
+  const globalKeepSet = useMemo(() => new Set(profile.keep_items ?? []), [profile.keep_items]);
   const bankIconUrl = getGameUiIcon(catalog, "bank");
   const gpIconUrl = getGameUiIcon(catalog, "gp");
 
@@ -470,7 +471,11 @@ export function SupplyTreeTable({
               const byproductIds = Object.keys(node.byproducts_produced).filter(
                 (id) => (node.byproducts_produced[id] ?? 0) > 0,
               );
-              const keptByproductCount = byproductIds.filter((id) => keepSet.has(id)).length;
+              const keptByproductCount = byproductIds.filter(
+                (bid) =>
+                  nodeOverrides[bid]?.keep_byproduct ??
+                  (keepSet.has(bid) || globalKeepSet.has(bid)),
+              ).length;
               const allByproductsKept =
                 byproductIds.length > 0 && keptByproductCount === byproductIds.length;
               const partialByproductsKept =

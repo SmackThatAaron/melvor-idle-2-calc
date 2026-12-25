@@ -414,4 +414,299 @@ describe("guideSync", () => {
     expect(after.phaseStatus["phase-mastery"]).toBe("done");
     expect(after.allTargetsReached).toBe(true);
   });
+
+  it("back-propagates any checkpoint-free phase and marks all phases done when allTargetsReached", () => {
+    const base = makeStrategy();
+    const strategy: GuideStrategy = {
+      ...base,
+      macro_phases: [
+        {
+          id: "phase-prep",
+          title: "Gather Starter Supplies",
+          summary: "1.0h prep",
+          kind: "Prepare",
+          start_hours: 0,
+          finish_hours: 1,
+          duration_hours: 1,
+          active_step_start: 0,
+          active_step_end: 1,
+          skills_advanced: {},
+          target_checkpoints: {},
+          synergies: [],
+          unlocks_gained: [],
+          passive_directives: [],
+        },
+        base.macro_phases[0], // Optional shop unlock
+        base.macro_phases[1], // Mining 1 -> 50
+      ],
+    };
+
+    const profile = createDefaultProfile("backprop-test", "Test");
+    // Completing the optional unlock phase back-propagates to the checkpoint-free Prepare phase.
+    profile.shop_purchases["MelvorBase:IronPickaxeHead"] = 1;
+    profile.skills["MelvorBase:Mining"] = { level: 10, xp: 1500 };
+    const mid = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(mid.phaseStatus["phase-prep"]).toBe("done");
+    expect(mid.phaseStatus["phase-0"]).toBe("done");
+    expect(mid.phaseStatus["phase-1"]).toBe("active");
+
+    // Reaching all targets marks EVERY phase done (even if an optional unlock was skipped!).
+    const skippedUnlockProfile = createDefaultProfile("all-done", "Test");
+    skippedUnlockProfile.skills["MelvorBase:Mining"] = { level: 50, xp: 110_000 };
+    const done = syncGuideWithProfile(
+      strategy,
+      { "MelvorBase:Mining": 50 },
+      skippedUnlockProfile,
+      null,
+    );
+    expect(done.allTargetsReached).toBe(true);
+    expect(done.completedPhases).toBe(strategy.macro_phases.length);
+    expect(done.remainingHours).toBe(0);
+    expect(done.activePhase).toBeNull();
+    expect(done.liveNextAction).toBeNull();
+    expect(Object.values(done.phaseStatus).every((s) => s === "done")).toBe(true);
+  });
+
+  it("advances compacted multi-step phases via live XP, prorates remaining hours, and computes relative next_interaction_hours", () => {
+    const base = makeStrategy();
+    const strategy: GuideStrategy = {
+      ...base,
+      route: {
+        ...base.route,
+        steps: [
+          {
+            ...base.route.steps[0],
+            label: "Equip Bronze Pickaxe",
+            start_hours: 0,
+            finish_hours: 0,
+            next_interaction_hours: 0,
+            active_hours: 0,
+            xp_by_skill: {},
+          },
+          {
+            ...base.route.steps[1],
+            label: "Copper Ore",
+            start_hours: 0,
+            finish_hours: 2,
+            next_interaction_hours: 2,
+            active_hours: 2,
+            inputs: {},
+            outputs: { "MelvorBase:CopperOre": 200, "MelvorBase:JunkRock": 50 },
+            xp_by_skill: { "MelvorBase:Mining": 5_000 },
+          },
+          {
+            ...base.route.steps[1],
+            label: "Iron Ore",
+            start_hours: 2,
+            finish_hours: 6,
+            next_interaction_hours: 6.5,
+            active_hours: 4,
+            inputs: { "MelvorBase:CopperOre": 50 },
+            outputs: { "MelvorBase:IronOre": 400, "MelvorBase:ExtraGem": 10 },
+            xp_by_skill: { "MelvorBase:Mining": 20_000 },
+          },
+          {
+            ...base.route.steps[1],
+            label: "Coal",
+            start_hours: 6,
+            finish_hours: 12,
+            next_interaction_hours: 12,
+            active_hours: 6,
+            inputs: { "MelvorBase:IronOre": 100 },
+            outputs: { "MelvorBase:Coal": 500 },
+            xp_by_skill: { "MelvorBase:Mining": 75_000 },
+          },
+        ],
+      },
+      macro_phases: [
+        {
+          id: "phase-compacted",
+          title: "Mining 1 → 50",
+          summary: "12h active",
+          kind: "Leveling",
+          start_hours: 0,
+          finish_hours: 12,
+          duration_hours: 12,
+          active_step_start: 0,
+          active_step_end: 4,
+          skills_advanced: { "MelvorBase:Mining": [1, 50] },
+          target_checkpoints: { "MelvorBase:Mining": 50 },
+          synergies: [],
+          unlocks_gained: [],
+          passive_directives: [],
+        },
+      ],
+    };
+
+    const profile = createDefaultProfile("compacted-test", "Test");
+    // At Lv 1 (0 XP), skips the 0h equip step and picks the first timed step ("Copper Ore").
+    profile.skills["MelvorBase:Mining"] = { level: 1, xp: 0 };
+    const sStart = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(sStart.liveNextAction?.active_label).toBe("Copper Ore");
+    expect(sStart.liveNextAction?.step_index).toBe(1);
+    expect(sStart.remainingHours).toBeCloseTo(12, 3);
+    // Synthesized collect_targets filters strictly to items consumed by later steps.
+    expect(sStart.liveNextAction?.collect_targets).toEqual({ "MelvorBase:CopperOre": 200 });
+
+    // At 15,000 XP (Copper 5k done + 50% of Iron 20k done), active sub-step advances to Iron Ore!
+    profile.skills["MelvorBase:Mining"] = { level: 31, xp: 15_000 };
+    const sMid = syncGuideWithProfile(strategy, { "MelvorBase:Mining": 50 }, profile, null);
+    expect(sMid.liveNextAction?.active_label).toBe("Iron Ore");
+    expect(sMid.liveNextAction?.step_index).toBe(2);
+    // Relative next_interaction_hours: 6.5 - 2.0 = 4.5h (not absolute 6.5h).
+    expect(sMid.liveNextAction?.next_interaction_hours).toBeCloseTo(4.5, 5);
+    // Remaining hours prorated: 2h done + 2h half of Iron = 4h done => 8h remaining.
+    expect(sMid.remainingHours).toBeCloseTo(8, 3);
+    expect(sMid.liveNextAction?.collect_targets).toEqual({ "MelvorBase:IronOre": 400 });
+  });
+
+  it("preserves Rust what_to_do_next at phase 0 and synthesizes passive-growth cards for 0-step PassiveSupport phases", () => {
+    const base = makeStrategy();
+    const strategy: GuideStrategy = {
+      ...base,
+      what_to_do_next: {
+        phase_id: "phase-0",
+        step_index: 0,
+        active_label: "Rust Filtered Opening Step",
+        active_skill_id: "MelvorBase:Mining",
+        active_actions: 1,
+        active_hours: 0.1,
+        next_interaction_hours: 0.1,
+        collect_targets: { "MelvorBase:Coal": 10 },
+        passive_directives: [],
+        upcoming_unlock: "Custom Rust Unlock",
+        reason: "Rust curated reason.",
+      },
+      macro_phases: [
+        base.macro_phases[0],
+        {
+          id: "phase-passive",
+          title: "Farming Growth Window",
+          summary: "4h passive",
+          kind: "PassiveSupport",
+          start_hours: 0.1,
+          finish_hours: 4.1,
+          duration_hours: 4,
+          active_step_start: 1,
+          active_step_end: 1,
+          skills_advanced: { "MelvorBase:Farming": [1, 15] },
+          target_checkpoints: { "MelvorBase:Farming": 15 },
+          synergies: [],
+          unlocks_gained: [],
+          passive_directives: [
+            {
+              lane: "Farming",
+              activity_id: "farm:potato",
+              label: "Grow Potatoes",
+              slots: 3,
+              duration_hours: 4,
+              supplies_needed: {},
+              expected_outputs: { "MelvorBase:Potato": 30 },
+              expected_xp: 2500,
+              note: "Keep plots planted",
+            },
+          ],
+        },
+      ],
+      passive_summary: [
+        {
+          lane: "Farming",
+          activity_id: "farm:potato",
+          label: "Grow Potatoes",
+          slots: 3,
+          duration_hours: 4,
+          supplies_needed: {},
+          expected_outputs: { "MelvorBase:Potato": 30 },
+          expected_xp: 2500,
+          note: "Keep plots planted",
+        },
+      ],
+    };
+
+    const profile = createDefaultProfile("passive-card", "Test");
+    // At phase 0 (completedPhases === 0), preserves Rust's what_to_do_next and fills empty passive_directives.
+    const s0 = syncGuideWithProfile(strategy, { "MelvorBase:Farming": 15 }, profile, null);
+    expect(s0.liveNextAction?.active_label).toBe("Rust Filtered Opening Step");
+    expect(s0.liveNextAction?.reason).toBe("Rust curated reason.");
+    expect(s0.liveNextAction?.passive_directives).toHaveLength(1);
+
+    // After phase-0 completes, active phase is 0-step PassiveSupport -> constructs passive card (never falls back to phase-0!).
+    profile.shop_purchases["MelvorBase:IronPickaxeHead"] = 1;
+    const s1 = syncGuideWithProfile(strategy, { "MelvorBase:Farming": 15 }, profile, null);
+    expect(s1.activePhase?.id).toBe("phase-passive");
+    expect(s1.liveNextAction?.phase_id).toBe("phase-passive");
+    expect(s1.liveNextAction?.active_label).toBe("Farming Growth Window");
+    expect(s1.liveNextAction?.passive_directives[0]?.label).toBe("Grow Potatoes");
+    expect(s1.liveNextAction?.next_interaction_hours).toBe(4);
+  });
+
+  it("excludes guide-planned intermediate skills from drift and avoids false mid-phase supply depletion warnings", () => {
+    const base = makeStrategy();
+    const strategy: GuideStrategy = {
+      ...base,
+      route: {
+        ...base.route,
+        final_levels: { "MelvorBase:Mining": 50, "MelvorBase:Smithing": 30 },
+        steps: [
+          base.route.steps[0],
+          {
+            ...base.route.steps[1],
+            inputs: { "MelvorBase:Coal": 1000, "MelvorBase:MiningPotion": 200 },
+            xp_by_skill: { "MelvorBase:Mining": 100_000 },
+          },
+        ],
+      },
+    };
+    const targets = { "MelvorBase:Mining": 50 };
+    const profile = createDefaultProfile("no-false-drift", "Test");
+    profile.shop_purchases["MelvorBase:IronPickaxeHead"] = 1;
+    // 60% through Mining step (60k / 100k XP), consumed 600 of 1000 Coal normally (400 left covers remaining 400).
+    profile.skills["MelvorBase:Mining"] = { level: 45, xp: 60_000 };
+    // Smithing was planned up to 30 by the guide — reaching 34 (<= 30 + 4) must NOT trigger drift.
+    profile.skills["MelvorBase:Smithing"] = { level: 34, xp: 20_000 };
+    profile.owned_pool.bank_quantities["MelvorBase:Coal"] = 400;
+    // Potion stored in consumable_quantities (not bank_quantities) must be counted!
+    profile.owned_pool.consumable_quantities["MelvorBase:MiningPotion"] = 120;
+
+    const pinned: PinnedGuideRecord = {
+      version: 1,
+      savedAtMs: Date.now(),
+      settings: {
+        goal: {
+          Guide: { targets, allow_sell_surplus: true, use_bank_stock: true },
+        },
+        max_upgrades: 10,
+        setup_hours: 120,
+        excluded_skills: [],
+      },
+      report: {
+        deep: true,
+        fastest: null,
+        fewer_switches: null,
+        alternatives: [],
+        rejected: [],
+        evaluated: 10,
+        validated: 16,
+        warnings: [],
+        combat: [],
+      },
+      baselineLevels: {
+        "MelvorBase:Hitpoints": 10,
+        "MelvorBase:Mining": 1,
+        "MelvorBase:Smithing": 1,
+      },
+      baselineBank: {
+        "MelvorBase:Coal": 1000,
+        "MelvorBase:MiningPotion": 200,
+      },
+    };
+
+    const normal = syncGuideWithProfile(strategy, targets, profile, pinned);
+    expect(normal.driftReasons).toEqual([]);
+
+    // Exceeding plannedFinal + 4 (Smithing 35 > 34) DOES flag off-route skill drift.
+    profile.skills["MelvorBase:Smithing"] = { level: 35, xp: 23_000 };
+    const drifted = syncGuideWithProfile(strategy, targets, profile, pinned);
+    expect(drifted.driftReasons.join(" ")).toContain("non-target skill");
+  });
 });

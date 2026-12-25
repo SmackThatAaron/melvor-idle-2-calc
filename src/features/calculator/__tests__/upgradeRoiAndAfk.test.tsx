@@ -495,4 +495,141 @@ describe("UpgradeRoiWidget & AfkTimelineTab regressions", () => {
       unregister();
     }
   });
+
+  it("AUD-UI-06: preserves planGear profile loadouts, chainRequest afk_schedule, and no_bank_consumables in optimize_afk_schedule", async () => {
+    const catalog = makeCatalog();
+    const baseProfile = createDefaultProfile("afk-gear", "AFK Gear Hero", catalog);
+    baseProfile.afk_schedule = { Repeating: [8, 16] };
+
+    const planGearProfile: PlayerProfile = {
+      ...baseProfile,
+      skill_loadouts: {
+        ...baseProfile.skill_loadouts,
+        "MelvorBase:Smithing": {
+          equipment: {},
+          toolbelt: { "MelvorBase:SmithingHammer": "MelvorBase:DragonHammer" },
+          extra_consumables: {},
+          prayers: {},
+          rune_depletion_mode: "Deplete",
+          prayer_depletion_mode: "Deplete",
+          trapless_enabled: false,
+        },
+      },
+    };
+    const req: ChainRequest = {
+      profile: planGearProfile,
+      target: { Item: { item_id: "MelvorBase:BronzeBar" } },
+      mode: "SteadyState",
+      denominator: "WallClockMax",
+      objective: "TrueNetGpPerHr",
+      afk_schedule: { Repeating: [6, 18] },
+      no_bank_consumables: true,
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "optimize_afk_schedule") return makeAfkReport(88_000);
+      return null;
+    });
+
+    render(
+      <AfkTimelineTab
+        chainRequest={req}
+        report={null}
+        profile={baseProfile}
+        catalog={catalog}
+        onOpenAfkScheduleModal={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "optimize_afk_schedule",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            schedule: { Repeating: [6, 18] },
+            chain_request: expect.objectContaining({
+              profile: planGearProfile,
+              afk_schedule: { Repeating: [6, 18] },
+              fund_gp: true,
+              use_bank_for_submaterials: false,
+            }),
+          }),
+        }),
+      );
+    });
+  });
+
+  it("AUD-UI-09 & AUD-UI-19: UpgradeRoiWidget clears loadingRef before setCachedUpgradeRoi and cancels on preemption", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("roi-cancel", "ROI Cancel Hero", catalog);
+    const targetA: ChainTarget = { Item: { item_id: "MelvorBase:BronzeBar" } };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "evaluate_upgrade_roi") {
+        return {
+          target_label: "Bronze Bar",
+          baseline_gp_per_hr: 1000,
+          baseline_xp_per_hr: 500,
+          candidates_evaluated: 1,
+          entries: [],
+        } satisfies UpgradeRoiReport;
+      }
+      return null;
+    });
+
+    const view1 = render(
+      <UpgradeRoiWidget
+        catalog={catalog}
+        profile={profile}
+        target={targetA}
+        objective="TrueNetGpPerHr"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("evaluate_upgrade_roi", expect.anything());
+    });
+    // Wait a tick for completion & state update
+    await waitFor(() => expect(hasActiveForegroundSim()).toBe(false));
+
+    // Unmounting AFTER normal completion MUST NOT spuriously call cancel_sim("upgrade_roi")
+    view1.unmount();
+    expect(mockInvoke).not.toHaveBeenCalledWith("cancel_sim", { channel: "upgrade_roi" });
+
+    // Now test preemption while loading: clear target to null -> MUST cancel_sim("upgrade_roi")
+    clearSimCache();
+    mockInvoke.mockReset();
+    let started = false;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "evaluate_upgrade_roi") {
+        started = true;
+        return new Promise<UpgradeRoiReport>(() => {});
+      }
+      return Promise.resolve(null);
+    });
+
+    const view2 = render(
+      <UpgradeRoiWidget
+        catalog={catalog}
+        profile={profile}
+        target={targetA}
+        objective="TrueNetGpPerHr"
+      />,
+    );
+    await waitFor(() => expect(started).toBe(true));
+    expect(hasActiveForegroundSim()).toBe(true);
+
+    view2.rerender(
+      <UpgradeRoiWidget
+        catalog={catalog}
+        profile={profile}
+        target={null}
+        objective="TrueNetGpPerHr"
+      />,
+    );
+
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "upgrade_roi" });
+    expect(hasActiveForegroundSim()).toBe(false);
+    view2.unmount();
+  });
 });

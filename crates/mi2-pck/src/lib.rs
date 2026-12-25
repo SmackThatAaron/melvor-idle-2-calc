@@ -3,7 +3,7 @@ pub mod pck;
 pub mod po;
 pub mod steam;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +19,7 @@ use crate::pck::{
 use crate::steam::MelvorInstall;
 
 const MANIFEST_FILE_NAME: &str = "bundle_manifest.json";
+const BUNDLE_SCHEMA_VERSION: u32 = 2;
 const MELVOR_BASE_FILE_NAME: &str = "MelvorBase.json";
 const EN_GB_PO_FILE_NAME: &str = "en_GB.po";
 const ICONS_DIR_NAME: &str = "icons";
@@ -57,6 +58,8 @@ pub struct ExtractedBundle {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedBundleManifest {
+    #[serde(default)]
+    schema_version: u32,
     fingerprint: GameFingerprint,
     icons: HashMap<String, String>,
 }
@@ -143,7 +146,11 @@ pub fn extract_game_bundle(
             Err(err) => return Err(err),
         };
 
-        let digest = Md5::digest(res_path.as_bytes());
+        let mut hasher = Md5::new();
+        hasher.update(res_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&decoded.bytes);
+        let digest = hasher.finalize();
         let filename = format!("{}.{}", bytes_to_lower_hex(&digest), decoded.ext);
         let disk_path = icons_dir.join(&filename);
         // Atomic temp-file + rename prevents torn reads and cross-thread collisions without issuing
@@ -155,11 +162,14 @@ pub fn extract_game_bundle(
     }
 
     let cached_manifest = CachedBundleManifest {
+        schema_version: BUNDLE_SCHEMA_VERSION,
         fingerprint: fingerprint.clone(),
         icons: cached_icons,
     };
     let manifest_bytes = serde_json::to_vec(&cached_manifest)?;
     write_atomic(&manifest_path, &manifest_bytes, true)?;
+
+    prune_orphaned_icons(&icons_dir, &cached_manifest.icons);
 
     Ok(ExtractedBundle {
         fingerprint,
@@ -181,7 +191,7 @@ fn try_load_cached_bundle(
     }
     let manifest_bytes = fs::read(manifest_path).ok()?;
     let cached: CachedBundleManifest = serde_json::from_slice(&manifest_bytes).ok()?;
-    if &cached.fingerprint != expected_fp {
+    if cached.schema_version != BUNDLE_SCHEMA_VERSION || &cached.fingerprint != expected_fp {
         return None;
     }
 
@@ -229,6 +239,28 @@ fn collect_referenced_icon_paths(melvor_base_text: &str) -> BTreeSet<String> {
     }
 
     found
+}
+
+fn prune_orphaned_icons(icons_dir: &Path, active_icons: &HashMap<String, String>) {
+    let active_files: HashSet<&str> = active_icons.values().map(String::as_str).collect();
+    let Ok(entries) = fs::read_dir(icons_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || active_files.contains(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

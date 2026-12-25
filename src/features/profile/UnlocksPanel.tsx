@@ -341,8 +341,16 @@ export function UnlocksPanel({
       auto_compost: false,
       auto_water: false,
     };
-    const next = { ...cur, ...patch };
-    if (next.recipe_id !== cur.recipe_id) delete next.crop;
+    const next: FarmingPlotAssignment = { ...cur, ...patch };
+    if ("compost_item_id" in patch) {
+      next.selected_compost_item_id = next.compost_item_id;
+    }
+    if (next.recipe_id !== cur.recipe_id) {
+      delete next.crop;
+      delete next.is_growing;
+      delete next.is_watered;
+      next.selected_recipe_id = next.recipe_id;
+    }
     onChangeProfile({
       ...profile,
       farming: {

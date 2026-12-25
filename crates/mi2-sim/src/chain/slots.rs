@@ -17,13 +17,14 @@ pub(crate) fn has_usable_passive_slot(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     target: &PassiveTarget,
+    displace_global_buffs: Option<bool>,
 ) -> bool {
     match target {
         PassiveTarget::Farming { recipe_id } => {
             let Some(recipe) = catalog.farming_recipes.get(recipe_id) else {
                 return false;
             };
-            let allow = profile.farming.displace_global_buffs;
+            let allow = displace_global_buffs.unwrap_or(profile.farming.displace_global_buffs);
             catalog.farming_plots.iter().any(|(id, plot)| {
                 plot.category == recipe.category
                     && profile.is_farming_plot_unlocked(id)
@@ -37,7 +38,7 @@ pub(crate) fn has_usable_passive_slot(
                 })
         }
         PassiveTarget::Ranching { animal_id, .. } => {
-            let allow = profile.ranching.displace_global_buffs;
+            let allow = displace_global_buffs.unwrap_or(profile.ranching.displace_global_buffs);
             built_enclosures(catalog, profile)
                 .into_iter()
                 .any(|(land, pen, assignment)| {

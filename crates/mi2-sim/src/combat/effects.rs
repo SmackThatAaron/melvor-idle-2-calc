@@ -1838,7 +1838,7 @@ pub fn compute_dynamic_char_mods(
     out
 }
 
-fn local_ctx_str<'a>(m: &'a ComponentModifier, key: &str) -> Option<&'a str> {
+pub(crate) fn local_ctx_str<'a>(m: &'a ComponentModifier, key: &str) -> Option<&'a str> {
     m.local_context.as_ref()?.as_object()?.get(key)?.as_str()
 }
 
@@ -1849,7 +1849,7 @@ fn matches_effect_filter(m: &ComponentModifier, effect_id: &str) -> bool {
     }
 }
 
-fn matches_char_context(
+pub(crate) fn matches_char_context(
     m: &ComponentModifier,
     style: &str,
     stance: &str,
@@ -1922,7 +1922,10 @@ mod tests {
     fn condition_context_evaluates_all_live_branches_and_scaling() {
         let mut profile = PlayerProfile::default();
         profile.set_skill_level("MelvorBase:Strength", 42);
-        let slots = vec!["MelvorBase:Weapon".to_string(), "MelvorBase:Cape".to_string()];
+        let slots = vec![
+            "MelvorBase:Weapon".to_string(),
+            "MelvorBase:Cape".to_string(),
+        ];
         let prayers = vec!["MelvorBase:BurstOfStrength".to_string()];
         let ctx = CombatEffectConditionContext {
             profile: Some(&profile),

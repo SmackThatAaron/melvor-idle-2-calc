@@ -14,7 +14,7 @@ export interface GameFingerprint {
   pck_entry_count: number;
 }
 
-export type SteamPlatform = "Linux" | "Windows";
+export type SteamPlatform = "Linux" | "Windows" | "MacOS";
 
 export interface SteamInstallDto {
   root_dir: string;
@@ -923,6 +923,7 @@ export interface AlternativePreview {
   effective_target_xp_per_hr: number;
   total_combined_xp_per_hr: number;
   true_net_gp_per_hr: number;
+  net_gp_total?: number;
   death_probability: number;
   delta: MetricDelta;
 }
@@ -2425,81 +2426,226 @@ function labelForId(id: string, catalog?: CatalogIndexDto | null): string {
   return idx >= 0 ? id.slice(idx + 1) : id;
 }
 
-function equippedItemQuantityLocal(
+const KNOWN_EQUIPMENT_SLOT_LOCALS = new Set([
+  "Head",
+  "Helmet",
+  "HelmetSlot",
+  "Torso",
+  "Body",
+  "Platebody",
+  "Legs",
+  "Platelegs",
+  "Feet",
+  "Boots",
+  "Hands",
+  "Gloves",
+  "Back",
+  "Cape",
+  "Neck",
+  "Amulet",
+  "Ring",
+  "Ring1",
+  "Ring2",
+  "RingSlot1",
+  "RingSlot2",
+  "Weapon",
+  "WeaponSlot",
+  "Offhand",
+  "OffhandSlot",
+  "Shield",
+  "Ammo",
+  "AmmoSlot",
+  "Quiver",
+  "Passive",
+]);
+
+function slotLocalName(slotId: string): string {
+  const idx = slotId.lastIndexOf(":");
+  return idx >= 0 ? slotId.slice(idx + 1) : slotId;
+}
+
+function isKnownEquipmentSlotKey(slotId: string): boolean {
+  return KNOWN_EQUIPMENT_SLOT_LOCALS.has(slotLocalName(slotId));
+}
+
+function isPotionSlotKey(slotId: string): boolean {
+  const local = slotLocalName(slotId);
+  return local.includes("Potion") || local.includes("potion");
+}
+
+function isKnownToolbeltSlotKey(slotId: string): boolean {
+  const local = slotLocalName(slotId);
+  return (
+    local.includes("Utility") ||
+    local.includes("utility") ||
+    isPotionSlotKey(slotId) ||
+    local.includes("Toolbelt")
+  );
+}
+
+function isEquipmentExtraConsumableSlot(loadout: SkillLoadout, slotId: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(loadout.toolbelt, slotId)) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(loadout.equipment, slotId)) {
+    return true;
+  }
+  if (isKnownToolbeltSlotKey(slotId)) {
+    return false;
+  }
+  return isKnownEquipmentSlotKey(slotId);
+}
+
+function isToolbeltExtraConsumableSlot(loadout: SkillLoadout, slotId: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(loadout.equipment, slotId)) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(loadout.toolbelt, slotId)) {
+    return true;
+  }
+  return !isKnownEquipmentSlotKey(slotId);
+}
+
+function resolveConsumableSlotQty(
+  profile: PlayerProfile,
+  itemId: string,
+  cfg: ConsumableSlotConfig,
+  slotsEquipped: number,
+): number {
+  if (!cfg.enabled) return 0;
+  if (cfg.quantity_override != null) return Math.max(0, cfg.quantity_override);
+  const poolQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
+  if (poolQty > 0) return poolQty;
+  return cfg.depletion_mode === "Deplete" ? 0 : Math.max(slotsEquipped, 1);
+}
+
+export function equippedItemQuantityLocal(
   profile: PlayerProfile,
   itemId: string,
   activeLoadoutOverride?: SkillLoadout | null,
 ): number {
+  const hasCombatLoadout = Object.prototype.hasOwnProperty.call(
+    profile.skill_loadouts,
+    "MelvorBase:Combat",
+  );
   const combatLo = activeLoadoutOverride ?? profile.skill_loadouts["MelvorBase:Combat"];
-  let qty = 0;
-  if (combatLo) {
-    let slotsEquipped = 0;
-    for (const eqId of Object.values(combatLo.equipment)) {
-      if (eqId === itemId) slotsEquipped += 1;
-    }
-    const checkConsumable = (cfg?: ConsumableSlotConfig | null): number | null => {
-      if (!cfg || cfg.item_id !== itemId || !cfg.enabled) return null;
-      if (cfg.quantity_override != null) return Math.max(0, cfg.quantity_override);
-      const poolQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
-      if (poolQty > 0) return poolQty;
-      return cfg.depletion_mode === "Deplete" ? 0 : Math.max(slotsEquipped, 1);
-    };
-    const ammoQty = checkConsumable(combatLo.ammo);
-    if (ammoQty !== null) {
-      qty = Math.max(qty, ammoQty);
-    } else {
-      let extraQty: number | null = null;
-      for (const cfg of Object.values(combatLo.extra_consumables)) {
-        const q = checkConsumable(cfg);
-        if (q !== null) {
-          extraQty = extraQty === null ? q : Math.max(extraQty, q);
-        }
-      }
-      if (extraQty !== null) {
-        qty = Math.max(qty, extraQty);
-      } else if (slotsEquipped > 0) {
-        qty = Math.max(qty, slotsEquipped);
+  if (!combatLo) {
+    return activeLoadoutOverride == null && !hasCombatLoadout
+      ? (profile.equipped_items[itemId] ?? 0)
+      : 0;
+  }
+
+  let slotsEquipped = 0;
+  for (const eqId of Object.values(combatLo.equipment)) {
+    if (eqId === itemId) slotsEquipped += 1;
+  }
+
+  let matchingConsumable: ConsumableSlotConfig | null = null;
+  if (
+    combatLo.ammo &&
+    combatLo.ammo.item_id === itemId &&
+    (slotsEquipped > 0 ||
+      !Object.prototype.hasOwnProperty.call(combatLo.equipment, "MelvorBase:Ammo"))
+  ) {
+    matchingConsumable = combatLo.ammo;
+  } else {
+    for (const [slotId, cfg] of Object.entries(combatLo.extra_consumables)) {
+      if (!isEquipmentExtraConsumableSlot(combatLo, slotId)) continue;
+      if (
+        cfg.item_id === itemId &&
+        (slotsEquipped > 0 ||
+          !Object.prototype.hasOwnProperty.call(combatLo.equipment, slotId))
+      ) {
+        matchingConsumable = cfg;
+        break;
       }
     }
   }
-  const legacy = profile.equipped_items[itemId] ?? 0;
-  return Math.max(qty, legacy);
+
+  if (matchingConsumable) {
+    return resolveConsumableSlotQty(profile, itemId, matchingConsumable, slotsEquipped);
+  }
+  return slotsEquipped;
 }
 
-function toolbeltEquippedQuantityLocal(
+export function toolbeltEquippedQuantityLocal(
   profile: PlayerProfile,
   skillId: string,
   itemId: string,
   activeLoadoutOverride?: SkillLoadout | null,
 ): number {
-  const lo = activeLoadoutOverride ?? profile.skill_loadouts[skillId];
-  let qty = 0;
-  if (lo) {
-    let slotsEquipped = 0;
-    for (const tbId of Object.values(lo.toolbelt)) {
-      if (tbId === itemId) slotsEquipped += 1;
+  let lo: SkillLoadout | undefined;
+  if (activeLoadoutOverride != null) {
+    lo = activeLoadoutOverride;
+  } else {
+    const hasSkillToolbelts = Object.values(profile.skill_loadouts).some(
+      (l) =>
+        Object.keys(l.toolbelt).length > 0 ||
+        l.potion != null ||
+        Object.keys(l.extra_consumables).some((slotId) =>
+          isToolbeltExtraConsumableSlot(l, slotId),
+        ),
+    );
+    if (
+      !hasSkillToolbelts &&
+      !Object.prototype.hasOwnProperty.call(profile.skill_loadouts, skillId)
+    ) {
+      return profile.equipped_toolbelt_items[itemId] ?? 0;
     }
-    const checkConsumable = (cfg?: ConsumableSlotConfig | null): number | null => {
-      if (!cfg || cfg.item_id !== itemId || !cfg.enabled) return null;
-      if (cfg.quantity_override != null) return Math.max(0, cfg.quantity_override);
-      const poolQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
-      if (poolQty > 0) return poolQty;
-      return cfg.depletion_mode === "Deplete" ? 0 : Math.max(slotsEquipped, 1);
-    };
-    const candidates = [
-      checkConsumable(lo.potion),
-      checkConsumable(lo.bait),
-      checkConsumable(lo.trap),
-      ...Object.values(lo.extra_consumables).map((c) => checkConsumable(c)),
-    ].filter((q): q is number => q !== null);
-    if (candidates.length > 0) {
-      qty = Math.max(qty, ...candidates);
-    } else if (slotsEquipped > 0) {
-      qty = Math.max(qty, slotsEquipped);
+    lo = profile.skill_loadouts[skillId];
+    if (!lo) return 0;
+  }
+
+  let slotsEquipped = 0;
+  for (const tbId of Object.values(lo.toolbelt)) {
+    if (tbId === itemId) slotsEquipped += 1;
+  }
+
+  const hasConflictingPotionSlot = Object.entries(lo.toolbelt).some(
+    ([slotId, eqId]) => isPotionSlotKey(slotId) && eqId !== itemId,
+  );
+  const slotOverriddenBySuffix = (suffixMatcher: (local: string) => boolean) =>
+    Object.entries(lo.toolbelt).some(
+      ([slotId, eqId]) => suffixMatcher(slotLocalName(slotId)) && eqId !== itemId,
+    );
+
+  let matchingConsumable: ConsumableSlotConfig | null = null;
+  if (
+    lo.potion &&
+    lo.potion.item_id === itemId &&
+    (slotsEquipped > 0 || !hasConflictingPotionSlot)
+  ) {
+    matchingConsumable = lo.potion;
+  } else if (
+    lo.bait &&
+    lo.bait.item_id === itemId &&
+    (slotsEquipped > 0 || !slotOverriddenBySuffix((s) => s.endsWith("Bait")))
+  ) {
+    matchingConsumable = lo.bait;
+  } else if (
+    lo.trap &&
+    lo.trap.item_id === itemId &&
+    (slotsEquipped > 0 || !slotOverriddenBySuffix((s) => s.endsWith("Trap")))
+  ) {
+    matchingConsumable = lo.trap;
+  } else {
+    for (const [slotId, cfg] of Object.entries(lo.extra_consumables)) {
+      if (!isToolbeltExtraConsumableSlot(lo, slotId)) continue;
+      if (
+        cfg.item_id === itemId &&
+        (slotsEquipped > 0 ||
+          !Object.prototype.hasOwnProperty.call(lo.toolbelt, slotId))
+      ) {
+        matchingConsumable = cfg;
+        break;
+      }
     }
   }
-  const legacy = profile.equipped_toolbelt_items[itemId] ?? 0;
-  return Math.max(qty, legacy);
+
+  if (matchingConsumable) {
+    return resolveConsumableSlotQty(profile, itemId, matchingConsumable, slotsEquipped);
+  }
+  return slotsEquipped;
 }
 
 function readNestedStat(

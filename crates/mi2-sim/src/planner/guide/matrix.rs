@@ -63,6 +63,43 @@ impl PassiveLane {
     }
 }
 
+/// Concrete passive capacity partition key so Farming categories, compatible Ranching
+/// enclosure families, and the Grain Mill never pool incompatible slot capacity.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PassiveSlotBucket {
+    FarmingCategory(String),
+    RanchingFamily(String),
+    GrainMill,
+}
+
+impl PassiveSlotBucket {
+    pub fn lane(&self) -> PassiveLane {
+        match self {
+            Self::FarmingCategory(_) => PassiveLane::Farming,
+            Self::RanchingFamily(_) => PassiveLane::Ranching,
+            Self::GrainMill => PassiveLane::GrainMill,
+        }
+    }
+}
+
+/// Resolve the concrete [`PassiveSlotBucket`] for a [`PassiveTarget`].
+pub fn passive_target_bucket(
+    catalog: &GameCatalog,
+    target: &PassiveTarget,
+) -> Option<PassiveSlotBucket> {
+    match target {
+        PassiveTarget::Farming { recipe_id } => catalog
+            .farming_recipes
+            .get(recipe_id)
+            .map(|r| PassiveSlotBucket::FarmingCategory(r.category.clone())),
+        PassiveTarget::Ranching { animal_id, .. } => {
+            crate::planner::ranch::animal_enclosure_family_id(catalog, animal_id)
+                .map(PassiveSlotBucket::RanchingFamily)
+        }
+        PassiveTarget::GrainMill { .. } => Some(PassiveSlotBucket::GrainMill),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ActivityKind {
     #[default]
@@ -125,6 +162,7 @@ pub struct ActivityColumn {
     pub epoch_idx: usize,
     pub min_level_required: u32,
     pub kind: ActivityKind,
+    pub passive_bucket: Option<PassiveSlotBucket>,
     pub action: ColumnAction,
     /// Per-hour (or per-exec for Instant) XP gained by skill.
     pub xp_per_unit: BTreeMap<String, f64>,
@@ -155,20 +193,26 @@ pub struct ActivityMatrix {
     pub skill_epochs: BTreeMap<String, Vec<EpochSpec>>,
     pub columns: Vec<ActivityColumn>,
     pub passive_lane_slots: BTreeMap<PassiveLane, f64>,
+    pub passive_bucket_slots: BTreeMap<PassiveSlotBucket, f64>,
     pub active_schedule_efficiency: f64,
     pub allow_sell_surplus: bool,
     pub use_bank_stock: bool,
 }
 
 /// Normalize requested targets: empty map means all live catalog skills -> 99.
+/// Skips any skill excluded by `excluded_skills` (including `"Combat"` / short-name aliases).
 pub fn normalize_targets(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     requested: &BTreeMap<String, u32>,
+    excluded_skills: &BTreeSet<String>,
 ) -> BTreeMap<String, u32> {
     let mut out = BTreeMap::new();
     if requested.is_empty() {
         for skill_id in catalog.skills.keys() {
+            if upgrades::excludes_training(catalog, excluded_skills, skill_id) {
+                continue;
+            }
             if profile.skill_level(skill_id) < MAX_LIVE_SKILL_LEVEL {
                 out.insert(skill_id.clone(), MAX_LIVE_SKILL_LEVEL);
             }
@@ -176,7 +220,9 @@ pub fn normalize_targets(
         return out;
     }
     for (skill_id, &lvl) in requested {
-        if !catalog.skills.contains_key(skill_id) {
+        if !catalog.skills.contains_key(skill_id)
+            || upgrades::excludes_training(catalog, excluded_skills, skill_id)
+        {
             continue;
         }
         let clamped = lvl.clamp(1, MAX_LIVE_SKILL_LEVEL);
@@ -201,46 +247,76 @@ fn schedule_active_efficiency(profile: &PlayerProfile) -> f64 {
     (active / cycle).clamp(0.05, 1.0)
 }
 
-/// Count currently unlocked passive slots per lane from the live catalog & profile.
+/// Count currently usable passive slots partitioned by concrete Farming category,
+/// compatible Ranching enclosure family, and Grain Mill unlock status, honoring legacy
+/// unlock mirrors (`is_farming_plot_unlocked`, `built_enclosures`) and `displace_global_buffs`.
+pub fn count_passive_bucket_slots(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+) -> BTreeMap<PassiveSlotBucket, f64> {
+    let mut buckets: BTreeMap<PassiveSlotBucket, f64> = BTreeMap::new();
+
+    let allow_farm = profile.farming.displace_global_buffs;
+    for (plot_id, plot) in &catalog.farming_plots {
+        if plot.category == "MelvorBase:Distillery" {
+            continue;
+        }
+        if !profile.is_farming_plot_unlocked(plot_id) {
+            continue;
+        }
+        if !allow_farm
+            && crate::passive::detect_farming_plot_global_buff(catalog, profile, plot_id).is_some()
+        {
+            continue;
+        }
+        *buckets
+            .entry(PassiveSlotBucket::FarmingCategory(plot.category.clone()))
+            .or_default() += 1.0;
+    }
+
+    let allow_ranch = profile.ranching.displace_global_buffs;
+    for (land_id, enc, _assignment) in crate::passive::built_enclosures(catalog, profile) {
+        if !allow_ranch
+            && !crate::passive::detect_ranching_land_global_buffs(catalog, profile, &land_id)
+                .is_empty()
+        {
+            continue;
+        }
+        let family = crate::planner::ranch::enclosure_family_id(catalog, &enc.id);
+        *buckets
+            .entry(PassiveSlotBucket::RanchingFamily(family))
+            .or_default() += 1.0;
+    }
+
+    let mill_slots = if catalog.grain_mills.is_empty()
+        || catalog
+            .grain_mills
+            .values()
+            .any(|mill| evaluate_requirements(&mill.requirements, profile, catalog).is_unlocked())
+    {
+        1.0
+    } else {
+        0.0
+    };
+    buckets.insert(PassiveSlotBucket::GrainMill, mill_slots);
+
+    buckets
+}
+
+/// Count currently usable passive slots per lane (sum of compatible buckets per lane).
 pub fn count_passive_lane_slots(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
 ) -> BTreeMap<PassiveLane, f64> {
-    let mut slots = BTreeMap::new();
-    let farming_plots = catalog
-        .farming_plots
-        .values()
-        .filter(|plot| {
-            profile.farming.unlocked_plots.contains(&plot.id)
-                || (plot.costs.items.is_empty()
-                    && plot.costs.currencies.is_empty()
-                    && evaluate_requirements(&plot.requirements, profile, catalog).is_unlocked())
-        })
-        .count();
-    slots.insert(PassiveLane::Farming, farming_plots as f64);
-
-    let ranch_pens = catalog
-        .ranching_lands
-        .keys()
-        .filter(|land_id| {
-            profile.ranching.unlocked_lands.contains(*land_id)
-                && profile
-                    .ranching
-                    .enclosures
-                    .get(*land_id)
-                    .is_some_and(|e| !e.enclosure_id.is_empty())
-        })
-        .count();
-    slots.insert(PassiveLane::Ranching, ranch_pens as f64);
-
-    let mill_slots = catalog
-        .grain_mills
-        .values()
-        .filter(|mill| evaluate_requirements(&mill.requirements, profile, catalog).is_unlocked())
-        .count()
-        .max(usize::from(!catalog.grain_mill_recipes.is_empty()));
-    slots.insert(PassiveLane::GrainMill, mill_slots as f64);
-
+    let buckets = count_passive_bucket_slots(catalog, profile);
+    let mut slots = BTreeMap::from([
+        (PassiveLane::Farming, 0.0),
+        (PassiveLane::Ranching, 0.0),
+        (PassiveLane::GrainMill, 0.0),
+    ]);
+    for (bucket, count) in buckets {
+        *slots.entry(bucket.lane()).or_default() += count;
+    }
     slots
 }
 
@@ -673,6 +749,8 @@ pub fn build_activity_matrix(
         use_bank_stock,
         include_unlockable_synergy,
         None,
+        None,
+        true,
         token,
     )
 }
@@ -687,6 +765,8 @@ pub fn build_activity_matrix_for_skills(
     use_bank_stock: bool,
     include_unlockable_synergy: bool,
     only_skills: Option<&BTreeSet<String>>,
+    base_columns: Option<&[ActivityColumn]>,
+    rebuild_instants: bool,
     token: &SimJobToken,
 ) -> Result<ActivityMatrix, crate::runner::SimError> {
     let catalog = runner.catalog();
@@ -730,7 +810,15 @@ pub fn build_activity_matrix_for_skills(
         }
     }
 
-    let passive_lane_slots = count_passive_lane_slots(catalog, profile);
+    let passive_bucket_slots = count_passive_bucket_slots(catalog, profile);
+    let mut passive_lane_slots = BTreeMap::from([
+        (PassiveLane::Farming, 0.0),
+        (PassiveLane::Ranching, 0.0),
+        (PassiveLane::GrainMill, 0.0),
+    ]);
+    for (bucket, &count) in &passive_bucket_slots {
+        *passive_lane_slots.entry(bucket.lane()).or_default() += count;
+    }
     let active_schedule_efficiency = schedule_active_efficiency(profile);
 
     // Build work items for parallel probing across all non-excluded skills & epochs.
@@ -766,11 +854,7 @@ pub fn build_activity_matrix_for_skills(
         if only_skills.is_some_and(|set| !set.contains(skill_id)) {
             continue;
         }
-        let is_target = targets.contains_key(skill_id);
-        let skill_short = skill_id.strip_prefix("MelvorBase:").unwrap_or(skill_id);
-        let is_excluded =
-            excluded_skills.contains(skill_id) || excluded_skills.contains(skill_short);
-        if is_excluded && !is_target {
+        if upgrades::excludes_training(catalog, excluded_skills, skill_id) {
             continue;
         }
         if catalog.skills.get(skill_id).is_some_and(|s| s.is_combat) {
@@ -963,6 +1047,7 @@ pub fn build_activity_matrix_for_skills(
                 epoch_idx: job.epoch_idx,
                 min_level_required: job.min_level,
                 kind: ActivityKind::Active,
+                passive_bucket: None,
                 action: ColumnAction::Skill {
                     target: job.target,
                     loadout: job.loadout,
@@ -1065,6 +1150,7 @@ pub fn build_activity_matrix_for_skills(
                     return None;
                 }
                 let lo = projected.loadout_for_skill(&skill_id);
+                let passive_bucket = passive_target_bucket(catalog, &ptarget);
                 Some(ActivityColumn {
                     id: format!("passive:{skill_id}:e{epoch_idx}:{}", ptarget.target_id()),
                     label,
@@ -1072,6 +1158,7 @@ pub fn build_activity_matrix_for_skills(
                     epoch_idx,
                     min_level_required: min_level,
                     kind: ActivityKind::Passive(lane),
+                    passive_bucket,
                     action: ColumnAction::Passive {
                         target: ptarget,
                         loadout: lo,
@@ -1096,13 +1183,13 @@ pub fn build_activity_matrix_for_skills(
         .filter(|s| s.is_combat)
         .map(|s| s.id.clone())
         .collect();
-    let any_combat_targeted = combat_skills.iter().any(|s| targets.contains_key(s));
-    let combat_excluded = excluded_skills.contains(COMBAT)
-        || excluded_skills.contains("Combat")
-        || combat_skills.iter().all(|s| {
-            let short = s.strip_prefix("MelvorBase:").unwrap_or(s);
-            excluded_skills.contains(s) || excluded_skills.contains(short)
-        });
+    let any_combat_targeted = combat_skills.iter().any(|s| {
+        targets.contains_key(s) && !upgrades::excludes_training(catalog, excluded_skills, s)
+    });
+    let combat_excluded = upgrades::excludes_training(catalog, excluded_skills, COMBAT)
+        || combat_skills
+            .iter()
+            .all(|s| upgrades::excludes_training(catalog, excluded_skills, s));
     let any_combat_in_filter = only_skills.is_none_or(|set| {
         combat_skills.iter().any(|s| set.contains(s))
             || set.contains(COMBAT)
@@ -1112,11 +1199,14 @@ pub fn build_activity_matrix_for_skills(
     if (any_combat_targeted || !combat_excluded) && any_combat_in_filter {
         // Choose a probe food guaranteed to have a fast, in-matrix supply chain (so the LP
         // NEVER hits `Missing supply for Pike` or farms 100,000h of rare chests for food!).
-        matrix_food = pick_best_matrix_food(catalog, profile, &columns);
+        // On scoped `only_skills` rebuilds, include preserved `base_columns` so Cooking/Fishing
+        // food and Fletching/Runecrafting ammo/runes remain visible!
+        matrix_food = pick_best_matrix_food(catalog, profile, &columns, base_columns);
         // Collect all items actively produced by UNLOCKED BASE (`requires_unlock_id.is_none()`)
         // columns so Ranged/Magic combat probes ONLY pick ammo/runes with a base producer!
         let produced_in_matrix: BTreeSet<String> = columns
             .iter()
+            .chain(base_columns.into_iter().flatten())
             .filter(|c| c.requires_unlock_id.is_none())
             .flat_map(|c| {
                 c.outputs_per_unit
@@ -1138,8 +1228,8 @@ pub fn build_activity_matrix_for_skills(
         ));
     }
 
-    // 4. Zero-time instant conversions (skip on incremental skill-only rebuilds).
-    if only_skills.is_none() {
+    // 4. Zero-time instant conversions (also rebuild on Shop/Quest scoped rebuilds).
+    if only_skills.is_none() || rebuild_instants {
         columns.extend(build_instant_columns(catalog, profile));
     }
 
@@ -1156,6 +1246,7 @@ pub fn build_activity_matrix_for_skills(
         skill_epochs,
         columns,
         passive_lane_slots,
+        passive_bucket_slots,
         active_schedule_efficiency,
         allow_sell_surplus,
         use_bank_stock,
@@ -1456,6 +1547,7 @@ fn pick_best_matrix_food(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     columns: &[ActivityColumn],
+    base_columns: Option<&[ActivityColumn]>,
 ) -> Option<String> {
     // 1. Collect all items ACTUALLY produced at >= 5/hr by zero-input Active gathering columns
     // (or unlimited repeatable Shop purchases). NEVER count finite starting bank stock here —
@@ -1481,7 +1573,7 @@ fn pick_best_matrix_food(
             }
         }
     }
-    for col in columns {
+    for col in columns.iter().chain(base_columns.into_iter().flatten()) {
         if matches!(col.kind, ActivityKind::Active)
             && col.requires_unlock_id.is_none()
             && col.inputs_per_unit.is_empty()
@@ -1500,7 +1592,7 @@ fn pick_best_matrix_food(
     // 2. Find the best edible food produced by an UNLOCKED BASE Active Cooking column whose
     // inputs are ALL in `fast_raw` (ranking by `base_healing * min_input_rate.min(200)`).
     let mut best: Option<(String, f64)> = None;
-    for col in columns {
+    for col in columns.iter().chain(base_columns.into_iter().flatten()) {
         if !matches!(col.kind, ActivityKind::Active)
             || col.requires_unlock_id.is_some()
             || col.primary_skill_id.as_deref() != Some("MelvorBase:Cooking")
@@ -2237,6 +2329,7 @@ fn probe_combat_columns(
                         epoch_idx,
                         min_level_required: min_level,
                         kind: ActivityKind::Active,
+                        passive_bucket: None,
                         action: ColumnAction::Combat {
                             target,
                             loadout: None,
@@ -2316,6 +2409,7 @@ fn probe_combat_columns(
                         epoch_idx,
                         min_level_required: min_level,
                         kind: ActivityKind::Active,
+                        passive_bucket: None,
                         action: ColumnAction::Combat {
                             target,
                             loadout,
@@ -2397,6 +2491,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
             epoch_idx: 0,
             min_level_required: 1,
             kind: ActivityKind::Instant,
+            passive_bucket: None,
             action: ColumnAction::ShopBuy {
                 purchase_id: shop.id.clone(),
             },
@@ -2443,6 +2538,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
                     epoch_idx: 0,
                     min_level_required: 1,
                     kind: ActivityKind::Instant,
+                    passive_bucket: None,
                     action: ColumnAction::Openable {
                         item_id: item.id.clone(),
                     },
@@ -2468,6 +2564,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
                 epoch_idx: 0,
                 min_level_required: 1,
                 kind: ActivityKind::Instant,
+                passive_bucket: None,
                 action: ColumnAction::Bury {
                     item_id: item.id.clone(),
                 },
@@ -2488,7 +2585,12 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
     // 4. Item Upgrades (combining items/currencies into upgraded items)
     for upg in catalog.item_upgrades.values() {
         if upg.quantity_per_upgrade <= 0
-            || !evaluate_requirements(&upg.requirements, profile, catalog).is_unlocked()
+            || !evaluate_requirements(
+                &catalog.effective_item_upgrade_requirements(upg),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
         {
             continue;
         }
@@ -2519,6 +2621,7 @@ fn build_instant_columns(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<
             epoch_idx: 0,
             min_level_required: 1,
             kind: ActivityKind::Instant,
+            passive_bucket: None,
             action: ColumnAction::ItemUpgrade {
                 upgrade_id: upg.id.clone(),
             },

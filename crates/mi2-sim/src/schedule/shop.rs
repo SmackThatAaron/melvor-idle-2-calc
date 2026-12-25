@@ -49,13 +49,18 @@ impl<'a> Offers<'a> {
     /// Continuous balancing works in rates. Demand for two outputs of
     /// one pack increases its purchase rate only to the larger requirement.
     /// The actual replay rounds to whole packs and enforces purchase limits.
-    pub fn upstream_rates(&self, step: &FastStepProfile) -> BTreeMap<String, f64> {
+    pub fn upstream_rates(
+        &self,
+        step: &FastStepProfile,
+        currencies: &BTreeMap<String, i64>,
+    ) -> BTreeMap<String, f64> {
         self.upstream_amounts(
             step.consumed_ing_per_hr
                 .iter()
                 .chain(&step.consumed_deplete_per_hr)
                 .map(|(id, &rate)| (id.as_str(), rate)),
             None,
+            currencies,
         )
     }
 
@@ -63,6 +68,7 @@ impl<'a> Offers<'a> {
         &self,
         direct: impl IntoIterator<Item = (&'b str, f64)>,
         mut stock: Option<&mut BTreeMap<String, f64>>,
+        currencies: &BTreeMap<String, i64>,
     ) -> BTreeMap<String, f64> {
         let mut inputs = BTreeMap::new();
         let mut demand = BTreeMap::new();
@@ -75,12 +81,13 @@ impl<'a> Offers<'a> {
             if rate <= 1e-9 {
                 continue;
             }
-            let Some(&offer) = self.by_item.get(id) else {
-                *inputs.entry(id.to_owned()).or_default() += rate;
+            let canon = currency_balance_key(currencies, id);
+            let Some(&offer) = self.by_item.get(id).or_else(|| self.by_item.get(canon)) else {
+                *inputs.entry(canon.to_owned()).or_default() += rate;
                 continue;
             };
             if let Some(inv) = stock.as_deref_mut()
-                && let Some(held) = inv.get_mut(id)
+                && let Some(held) = inv.get_mut(canon)
                 && *held > 1e-9
             {
                 let used = rate.min(*held);
@@ -94,7 +101,7 @@ impl<'a> Offers<'a> {
             if size == 0 || depth >= self.by_item.len() {
                 continue;
             }
-            let qty = demand.entry(id).or_insert(0.);
+            let qty = demand.entry(canon).or_insert(0.);
             *qty += rate;
             let bought = orders.entry(offer.id.as_str()).or_insert(0.);
             let extra = *qty / size as f64 - *bought;
@@ -257,8 +264,15 @@ impl<'a> Offers<'a> {
         }
         if best.is_none() {
             let scale = needs.values().copied().max().unwrap_or(1);
-            if scale > 1 {
-                let (mut low, mut high) = (0u64, scale);
+            let min_mid = needs
+                .values()
+                .copied()
+                .filter(|&n| n > 0)
+                .map(|n| scale.div_ceil(n))
+                .max()
+                .unwrap_or(1);
+            if min_mid < scale {
+                let (mut low, mut high) = (min_mid - 1, scale);
                 while high - low > 1 {
                     let mid = low + (high - low) / 2;
                     let scaled: ScheduleStock = needs
@@ -268,10 +282,6 @@ impl<'a> Offers<'a> {
                             (q > 0).then(|| (id.clone(), q))
                         })
                         .collect();
-                    if scaled.is_empty() {
-                        low = mid;
-                        continue;
-                    }
                     if let Some(order) = self.reserve_order(catalog, wallet, &scaled, 1, 1) {
                         best = Some(order);
                         low = mid;
@@ -583,7 +593,11 @@ mod tests {
             .quote(&catalog, &wallet, &needs, 1)
             .expect("coprime partial prefix must succeed");
         let total_bought: u64 = q.orders.iter().map(|o| o.count).sum();
-        assert!(total_bought > 0 && total_bought < 12, "orders={:?}", q.orders);
+        assert!(
+            total_bought > 0 && total_bought < 12,
+            "orders={:?}",
+            q.orders
+        );
 
         // Non-coprime needs (gcd = 2, actions = 0) where attempt(1) = {A:5, B:3} = 650 GP > 500 GP.
         let needs_even = ScheduleStock::from([("i:A".into(), 10), ("i:B".into(), 6)]);
@@ -591,6 +605,10 @@ mod tests {
             .quote(&catalog, &wallet, &needs_even, 0)
             .expect("non-coprime partial prefix must succeed when attempt(1) fails");
         let total_even: u64 = q_even.orders.iter().map(|o| o.count).sum();
-        assert!(total_even > 0 && total_even < 8, "orders={:?}", q_even.orders);
+        assert!(
+            total_even > 0 && total_even < 8,
+            "orders={:?}",
+            q_even.orders
+        );
     }
 }

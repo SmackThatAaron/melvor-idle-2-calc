@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +25,7 @@ import type {
 import {
   agilityTechniqueXpForLevel,
   createDefaultProfile,
+  createEmptySkillLoadout,
   huntingJournalXpForLevel,
   isItemOwnedInPool,
   standardXpForLevel,
@@ -1310,7 +1311,14 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
         "run_auto_equip",
         expect.objectContaining({
           req: expect.objectContaining({
-            target: { Combat: { Enemy: "MelvorBase:Goblin" } },
+            target: {
+              Combat: {
+                EnemyInArea: {
+                  enemy_id: "MelvorBase:Goblin",
+                  area_id: "MelvorBase:GoblinVillage",
+                },
+              },
+            },
           }),
         }),
       );
@@ -1502,9 +1510,15 @@ describe("Task 10: Profile, Loadout, AFK Schedule, GameIcon & SaveImport UI", ()
     ).toBeInTheDocument();
   });
 
-  it("normalizes mi2icon:// URLs on Windows WebView2 and renders fallback badge for missing icons", () => {
+  it("normalizes mi2icon:// URLs across Linux, macOS, and Windows WebView2 and renders fallback badge for missing icons", () => {
     expect(
       normalizeGameIconUrl("mi2icon://localhost/deadbeef.webp", "Mozilla/5.0 (X11; Linux x86_64)"),
+    ).toBe("mi2icon://localhost/deadbeef.webp");
+    expect(
+      normalizeGameIconUrl(
+        "mi2icon://localhost/deadbeef.webp",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+      ),
     ).toBe("mi2icon://localhost/deadbeef.webp");
     expect(
       normalizeGameIconUrl(
@@ -3247,4 +3261,189 @@ it("clears only the newly completed quest from unclaimed rewards", async () => {
   await user.click(quest);
   expect(change.mock.lastCall?.[0].completed_quests).toContain(catalog.quests[0].id);
   expect(change.mock.lastCall?.[0].claimable_quests).toEqual(["MelvorBase:Other"]);
+});
+
+it("AUD-UI-15: updateFarmingAssignment syncs selected_compost_item_id and clears stale growth fields on crop change", async () => {
+  const user = userEvent.setup();
+  const catalog = buildMockCatalog();
+  const plot = catalog.farming_plots[0].id;
+  catalog.recipes = ["Potato", "Onion"].map((name) => ({
+    ...catalog.recipes[0],
+    id: name,
+    display_name: name,
+    kind: "farming",
+    skill_id: "MelvorBase:Farming",
+    requirements: [],
+  }));
+  const compostItem = {
+    ...catalog.items[0],
+    id: "MelvorBase:Compost",
+    display_name: "Compost",
+    is_compost: true,
+  };
+  catalog.items = [...catalog.items, compostItem];
+
+  const profile = buildTestProfile(catalog);
+  profile.farming.unlocked_plots = [plot];
+  profile.farming.plot_assignments[plot] = {
+    recipe_id: "Potato",
+    selected_recipe_id: "Potato",
+    providing_bonuses: false,
+    is_growing: true,
+    is_watered: true,
+    crop: { state: "growing", ticks_left: 500 },
+    compost_item_id: null,
+    selected_compost_item_id: null,
+    auto_plant: false,
+    auto_harvest: false,
+    auto_compost: false,
+    auto_water: false,
+  };
+
+  const change = vi.fn<(next: PlayerProfile) => void>();
+  render(
+    <UnlocksPanel catalog={catalog} profile={profile} previewLocked={false} onChangeProfile={change} />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Farming" }));
+  await user.selectOptions(screen.getByLabelText("Compost"), "MelvorBase:Compost");
+  expect(change.mock.lastCall?.[0].farming.plot_assignments[plot]).toMatchObject({
+    compost_item_id: "MelvorBase:Compost",
+    selected_compost_item_id: "MelvorBase:Compost",
+  });
+
+  await user.selectOptions(screen.getByLabelText("Planted Crop"), "Onion");
+  const afterCrop = change.mock.lastCall?.[0].farming.plot_assignments[plot];
+  expect(afterCrop?.recipe_id).toBe("Onion");
+  expect(afterCrop?.selected_recipe_id).toBe("Onion");
+  expect(afterCrop?.crop).toBeUndefined();
+  expect(afterCrop?.is_growing).toBeUndefined();
+  expect(afterCrop?.is_watered).toBeUndefined();
+});
+
+it("AUD-UI-16, AUD-UI-17, NEW-UI-02, AUD-UI-11: OwnedItemsPanel strips unowned gear, LoadoutBuilder syncs legacy mirrors, merges area requirements, and aborts stale auto-equip", async () => {
+  const user = userEvent.setup();
+  const catalog = buildMockCatalog();
+  const sword = catalog.items.find((i) => i.is_equipment) ?? catalog.items[0];
+  const areaLockedEnemy = {
+    id: "MelvorBase:LockedAreaEnemy",
+    display_name: "Area Locked Wyvern",
+    icon_url: null,
+    levels: { "MelvorBase:Attack": 20 },
+    damage_type: null,
+    element: null,
+    area_ids: ["MelvorBase:HighSlayerArea"],
+    requirements: [],
+    drop_item_ids: [],
+  };
+  catalog.combat_areas = [
+    ...catalog.combat_areas,
+    {
+      id: "MelvorBase:HighSlayerArea",
+      display_name: "High Slayer Area",
+      category: "CombatAreas",
+      icon_url: null,
+      difficulty: null,
+      darkness: 0,
+      enemies: [areaLockedEnemy.id],
+      unlock_requirements: [
+        { is_or: false, kind: { Level: { skill_id: "MelvorBase:Slayer", level: 95 } } },
+      ],
+    },
+  ];
+  catalog.enemies = [...catalog.enemies, areaLockedEnemy];
+
+  const profile = buildTestProfile(catalog);
+  profile.owned_pool.owned_items = Array.from(new Set([...profile.owned_pool.owned_items, sword.id]));
+  profile.equipped_items = { [sword.id]: 1 };
+  profile.equipped_toolbelt_items = { [sword.id]: 1 };
+  profile.skill_loadouts["MelvorBase:Combat"] = {
+    ...createEmptySkillLoadout(),
+    equipment: { "MelvorBase:Weapon": sword.id },
+    toolbelt: { "MelvorBase:ToolSlot": sword.id },
+  };
+
+  // 1. OwnedItemsPanel unchecking owned item strips it from mirrors & skill_loadouts
+  const ownedChange = vi.fn<(next: PlayerProfile) => void>();
+  const ownedView = render(
+    <OwnedItemsPanel catalog={catalog} profile={profile} onChangeProfile={ownedChange} />,
+  );
+  const ownedCheckbox = screen.getByRole("checkbox", { name: new RegExp(sword.display_name, "i") });
+  await user.click(ownedCheckbox);
+  const afterUnown = ownedChange.mock.lastCall![0];
+  expect(afterUnown.equipped_items[sword.id]).toBeUndefined();
+  expect(afterUnown.equipped_toolbelt_items[sword.id]).toBeUndefined();
+  expect(afterUnown.skill_loadouts["MelvorBase:Combat"].equipment["MelvorBase:Weapon"]).toBeUndefined();
+  expect(afterUnown.skill_loadouts["MelvorBase:Combat"].toolbelt["MelvorBase:ToolSlot"]).toBeUndefined();
+  ownedView.unmount();
+
+  // 2. LoadoutBuilder hides area-locked enemies when previewLocked=false and aborts stale runAutoEquip when profile changes mid-flight
+  let resolveAutoEquip!: (res: AutoEquipResult) => void;
+  mockInvoke.mockImplementation((cmd: string) => {
+    if (cmd === "run_auto_equip") {
+      return new Promise<AutoEquipResult>((resolve) => {
+        resolveAutoEquip = resolve;
+      });
+    }
+    return Promise.resolve(null);
+  });
+
+  const loadoutChange = vi.fn<(next: PlayerProfile) => void>();
+  const { rerender } = render(
+    <LoadoutBuilder
+      catalog={catalog}
+      profile={profile}
+      previewLocked={false}
+      onChangeProfile={loadoutChange}
+    />,
+  );
+
+  expect(screen.queryByRole("option", { name: /Area Locked Wyvern/i })).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole("button", { name: /Auto-Equip Best/i }));
+  await waitFor(() => expect(resolveAutoEquip).toBeDefined());
+
+  // Mutate profile while runAutoEquip is in-flight (same profile.id, new reference)
+  const mutatedProfile: PlayerProfile = { ...profile, updated_at_epoch_ms: profile.updated_at_epoch_ms + 1 };
+  rerender(
+    <LoadoutBuilder
+      catalog={catalog}
+      profile={mutatedProfile}
+      previewLocked={false}
+      onChangeProfile={loadoutChange}
+    />,
+  );
+
+  await act(async () => {
+    resolveAutoEquip({
+      skill_id: "MelvorBase:Combat",
+      goal: "MaxXpPerHr",
+      recommended_loadout: {
+        ...createEmptySkillLoadout(),
+        equipment: { "MelvorBase:Weapon": sword.id },
+      },
+      active_set_bonuses: [],
+      slot_diffs: [],
+      baseline_xp_per_hr: 100,
+      baseline_net_gp_per_hr: 50,
+      baseline_actions_per_hr: 10,
+      baseline_death_probability: 0,
+      baseline_lethal_oneshot_warning: false,
+      recommended_xp_per_hr: 150,
+      recommended_net_gp_per_hr: 75,
+      recommended_actions_per_hr: 12,
+      recommended_death_probability: 0,
+      recommended_lethal_oneshot_warning: false,
+      delta_xp_per_hr: 50,
+      delta_net_gp_per_hr: 25,
+      delta_actions_per_hr: 2,
+      delta_death_probability: 0,
+      consumables_modified: false,
+      candidates_evaluated: 5,
+      warnings: [],
+    });
+  });
+
+  // Stale result MUST NOT commit onto mutatedProfile
+  expect(loadoutChange).not.toHaveBeenCalled();
 });

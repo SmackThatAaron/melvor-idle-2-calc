@@ -164,11 +164,7 @@ fn add_autoeat_shop(c: &mut GameCatalog, profile: &mut PlayerProfile, thresh: f6
             "FlatAutoEatThreshold",
             (thresh - 0.25).max(0.0),
         ),
-        comp_mod(
-            "MelvorBase:CombatFood",
-            "FlatAutoEatEfficiency",
-            eff - 1.0,
-        ),
+        comp_mod("MelvorBase:CombatFood", "FlatAutoEatEfficiency", eff - 1.0),
     ]));
     c.shop_purchases.insert("shop_ae".into(), ae);
     profile.shop_purchases.insert("shop_ae".into(), 1);
@@ -219,11 +215,7 @@ fn add_sword(c: &mut GameCatalog, id: &str, str_bonus: f64, interval_ms: f64) {
     c.items.insert(id.into(), sw);
 }
 
-fn guild_task(
-    id: &str,
-    skill_id: &str,
-    goal: serde_json::Value,
-) -> MasteryGuildTask {
+fn guild_task(id: &str, skill_id: &str, goal: serde_json::Value) -> MasteryGuildTask {
     MasteryGuildTask {
         id: id.into(),
         skill_id: Some(skill_id.into()),
@@ -775,8 +767,10 @@ fn combat_tick_food_depletion_effect_lethal_and_consumable_attack_triggers() {
         },
     );
 
-    c.toolbelt_slots
-        .insert("MelvorBase:Potion".into(), toolbelt_slot("MelvorBase:Potion"));
+    c.toolbelt_slots.insert(
+        "MelvorBase:Potion".into(),
+        toolbelt_slot("MelvorBase:Potion"),
+    );
     c.items.insert(
         "pot_trigger".into(),
         toolbelt_item(
@@ -921,8 +915,10 @@ fn combat_tick_slayer_master_required_supplies_and_ammo_spell_resolution() {
     );
 
     // 2. Potion, toolbelt slot item, extra consumable, equipment with consumes_on, imbuement, prayer
-    c.toolbelt_slots
-        .insert("MelvorBase:Potion".into(), toolbelt_slot("MelvorBase:Potion"));
+    c.toolbelt_slots.insert(
+        "MelvorBase:Potion".into(),
+        toolbelt_slot("MelvorBase:Potion"),
+    );
     c.toolbelt_slots.insert(
         "MelvorBase:SlayerCharm".into(),
         toolbelt_slot("MelvorBase:SlayerCharm"),
@@ -1253,8 +1249,10 @@ fn combat_cache_bracket_debits_finite_ammo_and_consumables() {
     );
     c.enemies
         .insert("weak_rat".into(), enemy("weak_rat", 5, 1, 1, 0.0, 3000.0));
-    c.combat_areas
-        .insert("area_rat".into(), combat_area("area_rat", vec!["weak_rat"], 0));
+    c.combat_areas.insert(
+        "area_rat".into(),
+        combat_area("area_rat", vec!["weak_rat"], 0),
+    );
 
     let mut profile = PlayerProfile::default();
     set_all_levels(&c, &mut profile, 40);
@@ -1617,8 +1615,8 @@ fn stats_rng_context_filters_warnings_and_growing_farming_loadout() {
 #[test]
 fn skills_serde_defaults_herblore_interval_fishing_junk_gp_and_guild_goals() {
     // 1. SkillSimConfig serde defaults (skills/mod.rs L36-L46)
-    let sim_cfg: SkillSimConfig =
-        serde_json::from_str(r#"{"stop_condition":{"Actions":1}}"#).expect("SkillSimConfig defaults");
+    let sim_cfg: SkillSimConfig = serde_json::from_str(r#"{"stop_condition":{"Actions":1}}"#)
+        .expect("SkillSimConfig defaults");
     assert_eq!(sim_cfg.max_duration_hours, 10_000.0);
     assert!(sim_cfg.stop_on_death);
     assert!(sim_cfg.skill_level_cap >= 99);
@@ -1764,10 +1762,28 @@ fn skills_serde_defaults_herblore_interval_fishing_junk_gp_and_guild_goals() {
         },
         &mut Xoshiro256PlusPlus::seed_from_u64(9),
     );
-    assert!(wc_out.mastery_increments.get("t_wc_dd").copied().unwrap_or(0) > 0);
-    assert!(wc_out.mastery_increments.get("t_wc_ic").copied().unwrap_or(0) > 0);
+    assert!(
+        wc_out
+            .mastery_increments
+            .get("t_wc_dd")
+            .copied()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        wc_out
+            .mastery_increments
+            .get("t_wc_ic")
+            .copied()
+            .unwrap_or(0)
+            > 0
+    );
     assert_eq!(
-        wc_out.mastery_increments.get("t_wc_wrong").copied().unwrap_or(0),
+        wc_out
+            .mastery_increments
+            .get("t_wc_wrong")
+            .copied()
+            .unwrap_or(0),
         0
     );
 
@@ -1838,11 +1854,32 @@ fn skills_serde_defaults_herblore_interval_fishing_junk_gp_and_guild_goals() {
         },
         &mut Xoshiro256PlusPlus::seed_from_u64(10),
     );
-    assert_eq!(herb_out.mastery_increments.get("t_herb_times").copied(), Some(2));
-    assert!(herb_out.mastery_increments.get("t_herb_cat").copied().unwrap_or(0) >= 2);
-    assert!(herb_out.mastery_increments.get("t_herb_grp").copied().unwrap_or(0) >= 2);
     assert_eq!(
-        herb_out.mastery_increments.get("t_herb_wrong").copied().unwrap_or(0),
+        herb_out.mastery_increments.get("t_herb_times").copied(),
+        Some(2)
+    );
+    assert!(
+        herb_out
+            .mastery_increments
+            .get("t_herb_cat")
+            .copied()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert!(
+        herb_out
+            .mastery_increments
+            .get("t_herb_grp")
+            .copied()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert_eq!(
+        herb_out
+            .mastery_increments
+            .get("t_herb_wrong")
+            .copied()
+            .unwrap_or(0),
         0
     );
 
@@ -1903,10 +1940,20 @@ fn skills_serde_defaults_herblore_interval_fishing_junk_gp_and_guild_goals() {
         },
         &mut Xoshiro256PlusPlus::seed_from_u64(11),
     );
-    assert_eq!(thief_out.mastery_increments.get("t_thief_tgt").copied(), Some(5));
-    assert_eq!(thief_out.mastery_increments.get("t_thief_type").copied(), Some(5));
     assert_eq!(
-        thief_out.mastery_increments.get("t_thief_wrong").copied().unwrap_or(0),
+        thief_out.mastery_increments.get("t_thief_tgt").copied(),
+        Some(5)
+    );
+    assert_eq!(
+        thief_out.mastery_increments.get("t_thief_type").copied(),
+        Some(5)
+    );
+    assert_eq!(
+        thief_out
+            .mastery_increments
+            .get("t_thief_wrong")
+            .copied()
+            .unwrap_or(0),
         0
     );
 
@@ -1944,7 +1991,11 @@ fn skills_serde_defaults_herblore_interval_fishing_junk_gp_and_guild_goals() {
     );
     assert_eq!(agi_out.mastery_increments.get("t_agi_c").copied(), Some(3));
     assert_eq!(
-        agi_out.mastery_increments.get("t_agi_wrong").copied().unwrap_or(0),
+        agi_out
+            .mastery_increments
+            .get("t_agi_wrong")
+            .copied()
+            .unwrap_or(0),
         0
     );
 }
@@ -2226,8 +2277,10 @@ fn planner_search_hunting_locked_kits_and_deep_combat_pricing() {
     );
     c.enemies
         .insert("boar".into(), enemy("boar", 15, 10, 10, 10.0, 1800.0));
-    c.combat_areas
-        .insert("area_boar".into(), combat_area("area_boar", vec!["boar"], 0));
+    c.combat_areas.insert(
+        "area_boar".into(),
+        combat_area("area_boar", vec!["boar"], 0),
+    );
     c.acquisition_index = AcquisitionIndex::build(&c);
 
     let runner = SimRunner::new(Arc::new(c.clone()), PlayerProfile::default());
@@ -2455,7 +2508,11 @@ fn planner_purchases_agility_shortcut_thieving_distraction_and_unrelated_area_sh
         ThievingDistraction {
             id: "dist_coin".into(),
             display_name: "Coin Toss".into(),
-            bonuses: vec![comp_mod("MelvorBase:ThievingAction", "FlatInterval", -300.0)],
+            bonuses: vec![comp_mod(
+                "MelvorBase:ThievingAction",
+                "FlatInterval",
+                -300.0,
+            )],
             requirements: vec![req_shop("shop_dist")],
             linked_shop_purchase: Some("shop_dist".into()),
         },
@@ -2679,9 +2736,7 @@ fn planner_ledger_guard_errors_and_mastery_rank_rewards() {
 
     let mut profile = PlayerProfile::default();
     set_all_levels(&c, &mut profile, 10);
-    profile
-        .owned_pool
-        .set_consumable_quantity("guild_prize", 1);
+    profile.owned_pool.set_consumable_quantity("guild_prize", 1);
 
     // 1. Ledger::apply_chain error guards: MaxFromStock & preview_locked (planner/ledger.rs L575-L582)
     let mut ledger = Ledger::new(profile.clone(), AfkSchedule::Continuous);
@@ -3476,7 +3531,12 @@ fn skills_invalid_targets_and_astrology_guild_goals() {
         0
     );
     assert!(
-        astro_out.mastery_increments.get("t_astro_ev").copied().unwrap_or(0) > 0
+        astro_out
+            .mastery_increments
+            .get("t_astro_ev")
+            .copied()
+            .unwrap_or(0)
+            > 0
             && astro_out
                 .mastery_increments
                 .get("t_astro_ev_any")
@@ -3530,8 +3590,10 @@ fn planner_upgrades_sources_bank_trap_potion_toolbelt_and_astrology_study() {
     // 1. Item with multiple sources (Shop + Recipe + Gathering) to exercise allowed_item_sources sort (planner/upgrades.rs L621-L633)
     c.toolbelt_slots
         .insert("MelvorBase:Charm".into(), toolbelt_slot("MelvorBase:Charm"));
-    c.toolbelt_slots
-        .insert("MelvorBase:Potion".into(), toolbelt_slot("MelvorBase:Potion"));
+    c.toolbelt_slots.insert(
+        "MelvorBase:Potion".into(),
+        toolbelt_slot("MelvorBase:Potion"),
+    );
     c.items.insert(
         "wc_charm".into(),
         item(
@@ -3762,7 +3824,9 @@ fn planner_upgrades_sources_bank_trap_potion_toolbelt_and_astrology_study() {
         &BTreeSet::new(),
     );
     assert!(
-        wc_upgs.iter().any(|u| u.id.starts_with("astrology:const_wc:")),
+        wc_upgs
+            .iter()
+            .any(|u| u.id.starts_with("astrology:const_wc:")),
         "Astrology Study upgrade must be discovered"
     );
     assert!(
@@ -3824,8 +3888,10 @@ fn planner_mastery_combat_fight_task_with_supply_procurement() {
     add_combat_foundation(&mut c);
     add_sword(&mut c, "m_sword", 35.0, 1200.0);
     add_food(&mut c, "m_bread", 50, None);
-    c.shop_purchases
-        .insert("buy_mbread".into(), shop_selling("buy_mbread", "m_bread", 2));
+    c.shop_purchases.insert(
+        "buy_mbread".into(),
+        shop_selling("buy_mbread", "m_bread", 2),
+    );
     c.enemies
         .insert("m_ogre".into(), enemy("m_ogre", 18, 12, 12, 12.0, 1600.0));
     c.combat_areas.insert(
@@ -3856,10 +3922,7 @@ fn planner_mastery_combat_fight_task_with_supply_procurement() {
     let mut lo = SkillLoadout::default();
     lo.equipment
         .insert("MelvorBase:Weapon".into(), "m_sword".into());
-    lo.food = Some(ConsumableSlotConfig::new(
-        "m_bread",
-        DepletionMode::Deplete,
-    ));
+    lo.food = Some(ConsumableSlotConfig::new("m_bread", DepletionMode::Deplete));
     profile
         .skill_loadouts
         .insert("MelvorBase:Combat".into(), lo);
@@ -3886,4 +3949,3 @@ fn planner_mastery_combat_fight_task_with_supply_procurement() {
     let fastest = report.fastest.expect("Combat mastery route found");
     assert!(fastest.hours > 0.0);
 }
-

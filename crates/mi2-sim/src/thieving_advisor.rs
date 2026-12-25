@@ -103,7 +103,14 @@ fn extract_thieving_mods(
             _ => {}
         }
     }
-    (flat_stealth, pct_stealth, flat_perc, pct_perc, dmg_avoid, stun_avoid)
+    (
+        flat_stealth,
+        pct_stealth,
+        flat_perc,
+        pct_perc,
+        dmg_avoid,
+        stun_avoid,
+    )
 }
 
 fn compute_player_max_hp(
@@ -211,9 +218,9 @@ pub fn evaluate_thieving_advisory(
     let has_usable_food = loadout.food.as_ref().is_some_and(|f| {
         f.enabled
             && (f.depletion_mode != mi2_data::profile::DepletionMode::Deplete
-                || f.quantity_override.unwrap_or_else(|| {
-                    profile.owned_pool.consumable_quantity(&f.item_id)
-                }) > 0)
+                || f.quantity_override
+                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&f.item_id))
+                    > 0)
     });
     let mut effective_loadout = loadout.clone();
     if !has_usable_food {
@@ -306,9 +313,10 @@ pub fn evaluate_thieving_advisory(
                 continue;
             }
 
-            let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
-                .floor()
-                .max(0.0);
+            let new_stealth =
+                combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                    .floor()
+                    .max(0.0);
             let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
                 .floor()
                 .max(0.0);
@@ -392,9 +400,10 @@ pub fn evaluate_thieving_advisory(
                 if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                     continue;
                 }
-                let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
-                    .floor()
-                    .max(0.0);
+                let new_stealth =
+                    combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                        .floor()
+                        .max(0.0);
                 let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
                     .floor()
                     .max(0.0);
@@ -433,9 +442,10 @@ pub fn evaluate_thieving_advisory(
             if fs <= 0.0 && ps <= 0.0 && fp >= 0.0 && pp >= 0.0 && da <= 0.0 && sa <= 0.0 {
                 continue;
             }
-            let new_stealth = combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
-                .floor()
-                .max(0.0);
+            let new_stealth =
+                combine_group_a(f64::from(thieving_lvl), flat_stealth + fs, pct_stealth + ps)
+                    .floor()
+                    .max(0.0);
             let new_perc = combine_group_a(recipe.perception, flat_perc + fp, pct_perc + pp)
                 .floor()
                 .max(0.0);
@@ -615,7 +625,9 @@ mod tests {
                         name: "FlatStealth".into(),
                     },
                     value: 15.0,
-                    local_context: Some(serde_json::json!({ "Category": "Placeholder:Placeholder" })),
+                    local_context: Some(
+                        serde_json::json!({ "Category": "Placeholder:Placeholder" }),
+                    ),
                     from_context: None,
                     condition: None,
                     scaling: None,
@@ -822,14 +834,18 @@ mod tests {
         );
         profile.shop_purchases.insert("sp:AE".into(), 1);
         let mut lo = SkillLoadout::default();
-        lo.equipment.insert("MelvorBase:Ring".into(), "i:HpRing".into());
+        lo.equipment
+            .insert("MelvorBase:Ring".into(), "i:HpRing".into());
         lo.food = Some(mi2_data::profile::ConsumableSlotConfig::new(
             "i:Food",
             mi2_data::profile::DepletionMode::Deplete,
         ));
         let adv = evaluate_thieving_advisory(&catalog, &profile, &lo, &recipe, 1.0);
         assert_eq!(adv.max_hitpoints, 750.0, "Group B on MelvorBase:Character");
-        assert!(!adv.lethal_oneshot_warning, "damage 188 == safe_max_hit 188");
+        assert!(
+            !adv.lethal_oneshot_warning,
+            "damage 188 == safe_max_hit 188"
+        );
         assert_eq!(adv.levels_needed_for_100, 2, "Lv 12 * 1.25 = 15");
         assert!(adv.suggestions.iter().any(|s| s.id == "dist:Town"));
         assert!(!adv.suggestions.iter().any(|s| s.id == "dist:Other"));
@@ -865,7 +881,9 @@ mod tests {
                         name: "PercentPerception".into(),
                     },
                     value: -0.05,
-                    local_context: Some(serde_json::json!({ "Category": "Placeholder:Placeholder" })),
+                    local_context: Some(
+                        serde_json::json!({ "Category": "Placeholder:Placeholder" }),
+                    ),
                     from_context: None,
                     condition: None,
                     scaling: None,
@@ -951,9 +969,21 @@ mod tests {
         assert!((adv.success_chance - 229.0 / 650.0).abs() < 1e-9);
         assert_eq!(adv.stealth_needed_for_threshold, 324);
         assert_eq!(adv.stealth_needed_for_100, 421);
-        let shoes = adv.suggestions.iter().find(|s| s.id == "i:Shoes").expect("Commoner Shoes suggestion");
+        let shoes = adv
+            .suggestions
+            .iter()
+            .find(|s| s.id == "i:Shoes")
+            .expect("Commoner Shoes suggestion");
         assert_eq!(shoes.estimated_stealth_gain, 35.0);
-        let dist = adv.suggestions.iter().find(|s| s.id == "dist:Noise").expect("Distraction suggestion");
-        assert!((dist.estimated_stealth_gain - 28.0).abs() < 1e-9, "floor(550*0.95)=522 -> gain 28, got {}", dist.estimated_stealth_gain);
+        let dist = adv
+            .suggestions
+            .iter()
+            .find(|s| s.id == "dist:Noise")
+            .expect("Distraction suggestion");
+        assert!(
+            (dist.estimated_stealth_gain - 28.0).abs() < 1e-9,
+            "floor(550*0.95)=522 -> gain 28, got {}",
+            dist.estimated_stealth_gain
+        );
     }
 }

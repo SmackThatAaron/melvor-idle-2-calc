@@ -492,9 +492,7 @@ fn test_windows_pe_embedded_pck_section_and_authenticode_signed_exe() {
 fn test_extract_from_local_steam_install() {
     let steam_dir = std::env::var_os("MI2_STEAM_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            dirs::data_local_dir().map(|d| d.join("Steam/steamapps/common/Melvor Idle 2"))
-        })
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("Steam/steamapps/common/Melvor Idle 2")))
         .unwrap_or_default();
     if !steam_dir.exists() {
         eprintln!(
@@ -775,4 +773,111 @@ fn test_windows_steam_root_appmanifest_and_dynamic_exe_detection() {
     let install2 = detect_melvor_install(Some(dir2.path())).expect("detect spaced exe");
     assert_eq!(install2.binary_path, spaced_exe);
     assert_eq!(install2.platform, mi2_pck::steam::SteamPlatform::Windows);
+}
+
+#[test]
+fn test_detect_macos_app_bundle_and_steam_library() {
+    let pck_bytes = make_synthetic_pck_v4(&[("res://test.txt", b"hello-macos", 0)]);
+
+    // 1. Direct `.app` bundle with `Contents/Resources/MelvorIdle2.pck`
+    let direct_root = tempfile::tempdir().expect("direct_root");
+    let app_bundle = direct_root.path().join("Melvor Idle 2.app");
+    let resources_dir = app_bundle.join("Contents").join("Resources");
+    fs::create_dir_all(&resources_dir).unwrap();
+    let pck_path = resources_dir.join("MelvorIdle2.pck");
+    fs::write(&pck_path, &pck_bytes).unwrap();
+
+    let from_app = detect_melvor_install(Some(&app_bundle)).expect("detect direct .app");
+    assert_eq!(from_app.root_dir, app_bundle);
+    assert_eq!(from_app.binary_path, pck_path);
+    assert_eq!(from_app.platform, SteamPlatform::MacOS);
+
+    // 2. Game folder containing `Melvor Idle 2.app`
+    let from_game_dir = detect_melvor_install(Some(direct_root.path())).expect("detect game dir");
+    assert_eq!(from_game_dir.root_dir, app_bundle);
+    assert_eq!(from_game_dir.binary_path, pck_path);
+    assert_eq!(from_game_dir.platform, SteamPlatform::MacOS);
+
+    // 3. Steam root with `libraryfolders.vdf` + `appmanifest_3218350.acf` + `.app` bundle
+    let steam_root = tempfile::tempdir().expect("steam_root");
+    let ext_lib = tempfile::tempdir().expect("ext_lib");
+    let steamapps = ext_lib.path().join("steamapps");
+    let lib_app = steamapps
+        .join("common")
+        .join("Melvor Idle 2")
+        .join("Melvor Idle 2.app");
+    let lib_resources = lib_app.join("Contents").join("Resources");
+    fs::create_dir_all(&lib_resources).unwrap();
+    let lib_pck = lib_resources.join("MelvorIdle2.pck");
+    fs::write(&lib_pck, &pck_bytes).unwrap();
+    fs::write(
+        steamapps.join("appmanifest_3218350.acf"),
+        "\"AppState\"\n{\n\t\"appid\"\t\t\"3218350\"\n\t\"installdir\"\t\t\"Melvor Idle 2\"\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(steam_root.path().join("steamapps")).unwrap();
+    fs::write(
+        steam_root
+            .path()
+            .join("steamapps")
+            .join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+            ext_lib.path().display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let from_vdf = detect_melvor_install(Some(steam_root.path())).expect("detect via macOS VDF");
+    assert_eq!(from_vdf.root_dir, lib_app);
+    assert_eq!(from_vdf.binary_path, lib_pck);
+    assert_eq!(from_vdf.platform, SteamPlatform::MacOS);
+
+    // 4. Embedded PCK fallback inside `Contents/MacOS/MelvorIdle2`
+    let emb_root = tempfile::tempdir().expect("emb_root");
+    let emb_app = emb_root.path().join("MelvorIdle2.app");
+    let emb_macos = emb_app.join("Contents").join("MacOS");
+    fs::create_dir_all(&emb_macos).unwrap();
+    let mut fake_macho = b"\xcf\xfa\xed\xfe".to_vec();
+    fake_macho.resize(512, 0);
+    fake_macho.extend_from_slice(&pck_bytes);
+    fake_macho.extend_from_slice(&(pck_bytes.len() as u64).to_le_bytes());
+    fake_macho.extend_from_slice(b"GDPC");
+    let emb_bin = emb_macos.join("MelvorIdle2");
+    fs::write(&emb_bin, &fake_macho).unwrap();
+
+    let from_emb = detect_melvor_install(Some(&emb_app)).expect("detect embedded macOS binary");
+    assert_eq!(from_emb.root_dir, emb_app);
+    assert_eq!(from_emb.binary_path, emb_bin);
+    assert_eq!(from_emb.platform, SteamPlatform::MacOS);
+
+    let from_bin = detect_melvor_install(Some(&emb_bin)).expect("detect picked macOS binary");
+    assert_eq!(from_bin.root_dir, emb_app);
+    assert_eq!(from_bin.binary_path, emb_bin);
+    assert_eq!(from_bin.platform, SteamPlatform::MacOS);
+
+    // 5. Direct `.pck` file & `Contents/Resources` directory normalize `root_dir` to `.app`
+    let from_pck = detect_melvor_install(Some(&pck_path)).expect("detect direct macOS .pck");
+    assert_eq!(from_pck.root_dir, app_bundle);
+    assert_eq!(from_pck.binary_path, pck_path);
+    assert_eq!(from_pck.platform, SteamPlatform::MacOS);
+
+    let from_resources =
+        detect_melvor_install(Some(&resources_dir)).expect("detect macOS Contents/Resources dir");
+    assert_eq!(from_resources.root_dir, app_bundle);
+    assert_eq!(from_resources.binary_path, pck_path);
+    assert_eq!(from_resources.platform, SteamPlatform::MacOS);
+
+    // 6. Non-macOS Windows install under a `*.app` ancestor folder is not misclassified as macOS
+    let win_root = tempfile::tempdir().expect("win_root");
+    let win_dir = win_root.path().join("wrapper.app").join("game");
+    fs::create_dir_all(&win_dir).unwrap();
+    fs::write(win_dir.join("MelvorIdle2.exe"), b"MZ").unwrap();
+    let win_pck = win_dir.join("MelvorIdle2.pck");
+    fs::write(&win_pck, &pck_bytes).unwrap();
+    let from_win_dir =
+        detect_melvor_install(Some(&win_dir)).expect("detect Windows install under .app ancestor");
+    assert_eq!(from_win_dir.root_dir, win_dir);
+    assert_eq!(from_win_dir.binary_path, win_pck);
+    assert_eq!(from_win_dir.platform, SteamPlatform::Windows);
 }

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use mi2_data::profile::{PlayerProfile, SkillLoadout};
 use mi2_data::raw::RawTypedData;
 use mi2_data::requirements::{
-    MAX_LIVE_SKILL_LEVEL, RequirementKind, evaluate_requirements, evaluate_requirements_with_lookup, parse_requirements,
+    MAX_LIVE_SKILL_LEVEL, RequirementKind, evaluate_requirements,
+    evaluate_requirements_with_lookup, parse_requirements,
 };
 use mi2_data::{GameCatalog, MasteryGuildBonus, MasteryGuildTask};
 use rand_core::SeedableRng;
@@ -15,13 +16,10 @@ use crate::chain::{
     CalcMode, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator, probes::ProbeBook,
     simulate_chain_trial,
 };
-use crate::combat::{
-    CombatSimConfig, CombatTarget, MicroBracketCache, build_encounter_summary,
-};
+use crate::combat::{CombatSimConfig, CombatTarget, MicroBracketCache, build_encounter_summary};
 use crate::passive::{
     PassiveDemand, PassiveSlotRef, PassiveTarget, PassiveTrialOutcome, SlotPartitionPlan,
-    partition_passive_slots, passive_rate_horizon,
-    simulate_passive_trial,
+    partition_passive_slots, passive_rate_horizon, simulate_passive_trial,
 };
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -40,11 +38,11 @@ mod hunts;
 mod matchup;
 mod payout;
 pub(crate) mod projections;
-pub(crate) mod training;
 mod ranching;
 pub(crate) mod supplies;
 #[cfg(test)]
 mod tests;
+pub(crate) mod training;
 
 /// Request for [`plan_mastery_rush`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,8 +347,13 @@ fn add_thieving_table_expected(
         let events = rolls_per_hr * (w / total_w);
         let rate = events * expected_qty;
         if let Some(p) = payouts.as_deref_mut() {
-            p.add_roll(&d.item_id, events, [d.min_quantity, d.max_quantity],
-                [doubling_chance, 0.], |q| (q.max(1) as f64 * (1.+fortune/100.)).floor() as usize);
+            p.add_roll(
+                &d.item_id,
+                events,
+                [d.min_quantity, d.max_quantity],
+                [doubling_chance, 0.],
+                |q| (q.max(1) as f64 * (1. + fortune / 100.)).floor() as usize,
+            );
         }
         if rate > 0.0 {
             *items_per_hr.entry(d.item_id.clone()).or_insert(0.0) += rate;
@@ -529,6 +532,26 @@ pub(crate) fn stable_analytical_probe(
                     >= slot
                         .quantity_override
                         .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&slot.item_id))
+        })
+        || loadout.toolbelt.iter().any(|(slot_id, item_id)| {
+            if loadout
+                .potion
+                .as_ref()
+                .is_some_and(|p| p.item_id == *item_id)
+                || loadout.extra_consumables.contains_key(slot_id)
+                || loadout
+                    .extra_consumables
+                    .values()
+                    .any(|c| c.item_id == *item_id)
+            {
+                return false;
+            }
+            let used = res
+                .consumables_consumed
+                .get(item_id)
+                .copied()
+                .unwrap_or_default();
+            used > 0 && used >= profile.owned_pool.consumable_quantity(item_id)
         });
     let alternate = matches!(
         sa,
@@ -564,6 +587,10 @@ fn analytical_rates(
     (h, time_scale): (f64, f64),
     mut payouts: Option<&mut payout::Payouts>,
 ) -> (HashMap<String, f64>, HashMap<String, f64>, f64, f64) {
+    let loadout_cow = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog, profile, loadout,
+    );
+    let loadout = loadout_cow.as_ref();
     let mut items_per_hr: HashMap<String, f64> = HashMap::new();
     let mut astrology_events_per_hr: HashMap<String, f64> = HashMap::new();
     let mut instant_or_skip_per_hr = 0.0_f64;
@@ -571,7 +598,36 @@ fn analytical_rates(
     let actions_hr = (res.actions_completed as f64 / h) * time_scale;
     let steps_hr = (res.sub_actions_performed as f64 / h) * time_scale;
 
-    if !stable_analytical_probe(profile, loadout, sa, res) {
+    let bare_tb_consumable_depleted = loadout.toolbelt.iter().any(|(slot_id, item_id)| {
+        if loadout
+            .potion
+            .as_ref()
+            .is_some_and(|p| p.item_id == *item_id)
+            || loadout.extra_consumables.contains_key(slot_id)
+            || loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == *item_id)
+        {
+            return false;
+        }
+        let is_consumable = catalog
+            .items
+            .get(item_id)
+            .and_then(|it| it.capabilities.toolbelt.as_ref())
+            .is_some_and(|tb| !tb.consumes_on.is_empty());
+        if !is_consumable {
+            return false;
+        }
+        let used = res
+            .consumables_consumed
+            .get(item_id)
+            .copied()
+            .unwrap_or_default();
+        used > 0 && used >= profile.owned_pool.consumable_quantity(item_id)
+    });
+
+    if bare_tb_consumable_depleted || !stable_analytical_probe(profile, loadout, sa, res) {
         // No per-phase roll counts survive in SkillTrialOutcome.
         for (id, qty) in res.items_produced.iter().chain(&res.byproducts_produced) {
             *items_per_hr.entry(id.clone()).or_default() += *qty as f64 / h * time_scale;
@@ -832,7 +888,8 @@ fn analytical_rates(
                     .component_value("MelvorBase:MiningAction", "BarItemChance")
                     .clamp(0.0, 1.0);
 
-                if add_qty_chance == 0. && shatter_chance == 0.
+                if add_qty_chance == 0.
+                    && shatter_chance == 0.
                     && let Some(p) = payouts.as_deref_mut()
                 {
                     p.add(&recipe.product.item_id, actions_hr, product_qty, doubling);
@@ -982,12 +1039,8 @@ fn analytical_rates(
                         if w <= 0.0 {
                             continue;
                         }
-                        let avg_qty = expected_drop_qty(
-                            prod.min_quantity,
-                            prod.max_quantity,
-                            0.0,
-                            doubling,
-                        );
+                        let avg_qty =
+                            expected_drop_qty(prod.min_quantity, prod.max_quantity, 0.0, doubling);
                         let p_prio_this = if active_priority == Some(prod.item_id.as_str()) {
                             fish_chance * (w / total_w)
                         } else {
@@ -995,8 +1048,13 @@ fn analytical_rates(
                         };
                         let prob = p_prio_this + p_normal_fish * (w / total_w);
                         if let Some(p) = payouts.as_deref_mut() {
-                            p.add_roll(&prod.item_id, actions_hr * prob,
-                                [prod.min_quantity, prod.max_quantity], [doubling, 0.], |q| q.max(1) as usize);
+                            p.add_roll(
+                                &prod.item_id,
+                                actions_hr * prob,
+                                [prod.min_quantity, prod.max_quantity],
+                                [doubling, 0.],
+                                |q| q.max(1) as usize,
+                            );
                         }
                         *items_per_hr.entry(prod.item_id.clone()).or_insert(0.0) +=
                             actions_hr * prob * avg_qty;
@@ -1055,7 +1113,9 @@ fn analytical_rates(
                 let p_any1 = 1.0 - surv;
                 let second_pass_mult = 1.0 + p_any1 * second_special;
                 for (iid, p_hit, qty) in pass1 {
-                    if second_pass_mult == 1. && let Some(p) = payouts.as_deref_mut() {
+                    if second_pass_mult == 1.
+                        && let Some(p) = payouts.as_deref_mut()
+                    {
                         p.add(&iid, actions_hr * p_hit, qty, doubling);
                     }
                     let rate = actions_hr * p_hit * second_pass_mult * qty * (1.0 + doubling);
@@ -1245,7 +1305,12 @@ fn analytical_rates(
                             .trunc()
                             .max(1.0);
                         if let Some(p) = payouts.as_deref_mut() {
-                            p.add(&reward.item_id, actions_hr * ev.chance.clamp(0., 1.), qty, 0.);
+                            p.add(
+                                &reward.item_id,
+                                actions_hr * ev.chance.clamp(0., 1.),
+                                qty,
+                                0.,
+                            );
                         }
                         let rate = actions_hr * ev.chance.clamp(0.0, 1.0) * qty;
                         if rate > 0.0 {
@@ -1285,7 +1350,12 @@ fn analytical_rates(
                         .trunc()
                         .max(1.0);
                     if let Some(p) = payouts.as_deref_mut() {
-                        p.add(&prod.item_id, actions_hr * prod.chance.clamp(0.0, 1.0), qty, doubling);
+                        p.add(
+                            &prod.item_id,
+                            actions_hr * prod.chance.clamp(0.0, 1.0),
+                            qty,
+                            doubling,
+                        );
                     }
                     let rate = actions_hr * prod.chance.clamp(0.0, 1.0) * qty * (1.0 + doubling);
                     if rate > 0.0 {
@@ -1334,7 +1404,12 @@ fn analytical_rates(
                         .trunc()
                         .max(1.0);
                     if let Some(p) = payouts.as_deref_mut() {
-                        p.add(&prod.item_id, actions_hr * success * probability, qty, doubling);
+                        p.add(
+                            &prod.item_id,
+                            actions_hr * success * probability,
+                            qty,
+                            doubling,
+                        );
                     }
                     let rate = actions_hr * success * probability * qty * (1.0 + doubling);
                     if rate > 0.0 {
@@ -1469,10 +1544,9 @@ fn analytical_rates(
                     }
                 }
 
-                let (timed_yields, obs_survival) =
-                    crate::skills::agility::expected_mastery_rewards(
-                        catalog, profile, loadout, course, path,
-                    );
+                let (timed_yields, obs_survival) = crate::skills::agility::expected_mastery_rewards(
+                    catalog, profile, loadout, course, path,
+                );
                 let n_obs = path.obstacles.len();
                 if n_obs > 0 && !path.random_obstacle_products.is_empty() {
                     let obs_weight = 1.0 / (n_obs as f64);
@@ -1570,12 +1644,17 @@ pub(crate) fn compute_analytical_combat_drops(
     area_id: &str,
     kph: f64,
 ) -> HashMap<String, f64> {
-    combat_drop_rates(catalog,profile,loadout,enemy_id,area_id,kph,None)
+    combat_drop_rates(catalog, profile, loadout, enemy_id, area_id, kph, None)
 }
 
 fn combat_drop_rates(
-    catalog:&GameCatalog, profile:&PlayerProfile, loadout:&SkillLoadout,
-    enemy_id:&str, area_id:&str, kph:f64, mut payouts:Option<&mut payout::Payouts>,
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: &str,
+    kph: f64,
+    mut payouts: Option<&mut payout::Payouts>,
 ) -> HashMap<String, f64> {
     let mut items_per_hr: HashMap<String, f64> = HashMap::new();
     if kph <= 0.0 || catalog.dungeons.contains_key(area_id) {
@@ -1586,7 +1665,10 @@ fn combat_drop_rates(
     };
     let mut ctx = analytical_base_ctx(profile, "MelvorBase:Combat").with_combat_area(area_id);
     ctx.enemy_id = Some(enemy.id.clone());
-    let stats = aggregate_stats(catalog, profile, loadout, &ctx);
+    let eff_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog, profile, loadout,
+    );
+    let stats = aggregate_stats(catalog, profile, &eff_loadout, &ctx);
     let item_double = stats
         .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
         .clamp(0.0, 1.0);
@@ -1594,16 +1676,24 @@ fn combat_drop_rates(
         .component_value("MelvorBase:CombatLoot", "BuriableDoublingChance")
         .clamp(0.0, 1.0);
 
-    let mut add = |id:&str, lo:i64, hi:i64, events:f64| {
-        let burial = if catalog.items.get(id).is_some_and(|i|i.capabilities.bury.is_some()) {
+    let mut add = |id: &str, lo: i64, hi: i64, events: f64| {
+        let burial = if catalog
+            .items
+            .get(id)
+            .is_some_and(|i| i.capabilities.bury.is_some())
+        {
             buriable_double
-        } else {0.};
+        } else {
+            0.
+        };
         let avg = 0.5 * (lo.max(0) as f64 + hi.max(0) as f64);
         let rate = events * avg * (1. + item_double) * (1. + burial);
         if rate > 0. {
             *items_per_hr.entry(id.to_string()).or_default() += rate;
             if let Some(p) = payouts.as_deref_mut() {
-                p.add_roll(id, events, [lo, hi], [item_double, burial], |q| q.max(0) as usize);
+                p.add_roll(id, events, [lo, hi], [item_double, burial], |q| {
+                    q.max(0) as usize
+                });
             }
         }
     };
@@ -1624,7 +1714,12 @@ fn combat_drop_rates(
             if w <= 0.0 {
                 continue;
             }
-            add(&row.item_id, row.min_quantity, row.max_quantity, kph * tc * (w/total_w));
+            add(
+                &row.item_id,
+                row.min_quantity,
+                row.max_quantity,
+                kph * tc * (w / total_w),
+            );
         }
     }
     items_per_hr
@@ -1889,10 +1984,17 @@ pub(crate) fn evaluate_condition_goal_progress(
         "MelvorBase:AgilityNumTechniquesLevel" => {
             let target = d_f64("NumTechniques").unwrap_or(1.).max(1.);
             let level = d_f64("Level").unwrap_or(1.) as u32;
-            let current = catalog.agility_techniques.keys()
-                .filter(|id| profile.agility_technique_level(id) >= level).count() as f64;
-            (current.min(target), target, req_met || current >= target,
-                format!("Reach level {level} in {target:.0} techniques"))
+            let current = catalog
+                .agility_techniques
+                .keys()
+                .filter(|id| profile.agility_technique_level(id) >= level)
+                .count() as f64;
+            (
+                current.min(target),
+                target,
+                req_met || current >= target,
+                format!("Reach level {level} in {target:.0} techniques"),
+            )
         }
         "MelvorBase:AgilityTechniqueLevel" => {
             let tech = d_str("Technique").unwrap_or("");
@@ -1941,7 +2043,12 @@ pub(crate) fn evaluate_condition_goal_progress(
             } else {
                 format!("{} ({target:.0} {name})", short_id(stat))
             };
-            (cur.min(target), target, req_met || cur + 1e-9 >= target, title)
+            (
+                cur.min(target),
+                target,
+                req_met || cur + 1e-9 >= target,
+                title,
+            )
         }
         "MelvorBase:HuntingUniqueRareSpeciesFound"
         | "MelvorBase:HuntingUniqueCollectablesFound" => {
@@ -2051,9 +2158,13 @@ pub(crate) fn evaluate_condition_goal_progress(
             let target = d_f64("Value").unwrap_or(1.0).max(1.0);
             let cur = training::node_count(profile, stat);
             let title = match stat {
-                "MelvorBase:AstrologyTotalMajorNodesUnlocked" => format!("Unlock {target:.0} major nodes in total"),
-                "MelvorBase:AstrologyTotalMinorNodesUnlocked" => format!("Unlock {target:.0} minor nodes in total"),
-                _ => format!("{}: {}", short_id(stat),target as u64),
+                "MelvorBase:AstrologyTotalMajorNodesUnlocked" => {
+                    format!("Unlock {target:.0} major nodes in total")
+                }
+                "MelvorBase:AstrologyTotalMinorNodesUnlocked" => {
+                    format!("Unlock {target:.0} minor nodes in total")
+                }
+                _ => format!("{}: {}", short_id(stat), target as u64),
             };
             (cur.min(target), target, req_met || cur >= target, title)
         }
@@ -2503,7 +2614,13 @@ fn precompute_skill_activity_rates(
         }
     } else if skill_id == "MelvorBase:Agility" {
         for c in catalog.agility_courses.values() {
-            if !evaluate_requirements_with_lookup(&catalog.effective_agility_course_requirements(c), profile, lookup).is_unlocked() {
+            if !evaluate_requirements_with_lookup(
+                &catalog.effective_agility_course_requirements(c),
+                profile,
+                lookup,
+            )
+            .is_unlocked()
+            {
                 continue;
             }
             for path_id in &c.paths {
@@ -2515,9 +2632,14 @@ fn precompute_skill_activity_rates(
                     }),
                     target_id: c.id.clone(),
                     display_name: if c.paths.len() > 1 {
-                        let name = catalog.agility_course_paths.get(path_id).map_or(short_id(path_id),|p| p.display_name.as_str());
-                        format!("{} · {name}",c.display_name)
-                    } else { c.display_name.clone() },
+                        let name = catalog
+                            .agility_course_paths
+                            .get(path_id)
+                            .map_or(short_id(path_id), |p| p.display_name.as_str());
+                        format!("{} · {name}", c.display_name)
+                    } else {
+                        c.display_name.clone()
+                    },
                     priority_fish_name: None,
                     icon: c.icon.clone(),
                     category: None,
@@ -2532,7 +2654,8 @@ fn precompute_skill_activity_rates(
         }
     } else if skill_id == "MelvorBase:Thieving" {
         for r in catalog.thieving_recipes.values() {
-            if crate::chain::access::thieving_training_status(catalog, profile, &r.id).is_unlocked() {
+            if crate::chain::access::thieving_training_status(catalog, profile, &r.id).is_unlocked()
+            {
                 specs.push(CandSpec {
                     setup: None,
                     target: ChainTarget::SkillAction(SkillActionTarget::Thieving {
@@ -2554,7 +2677,13 @@ fn precompute_skill_activity_rates(
         }
     } else if skill_id == "MelvorBase:Astrology" {
         for c in catalog.astrology_constellations.values() {
-            if evaluate_requirements_with_lookup(&catalog.effective_astrology_constellation_requirements(c), profile, lookup).is_unlocked() {
+            if evaluate_requirements_with_lookup(
+                &catalog.effective_astrology_constellation_requirements(c),
+                profile,
+                lookup,
+            )
+            .is_unlocked()
+            {
                 specs.push(CandSpec {
                     setup: None,
                     target: ChainTarget::SkillAction(SkillActionTarget::Astrology {
@@ -2645,8 +2774,12 @@ fn precompute_skill_activity_rates(
         }
     } else if is_combat_skill {
         for area in catalog.combat_areas.values() {
-            if !evaluate_requirements_with_lookup(&area.unlock_requirements, profile, lookup)
-                .is_unlocked()
+            if !evaluate_requirements_with_lookup(
+                &catalog.effective_combat_area_requirements(area),
+                profile,
+                lookup,
+            )
+            .is_unlocked()
             {
                 continue;
             }
@@ -2654,8 +2787,12 @@ fn precompute_skill_activity_rates(
                 let Some(enemy) = catalog.enemies.get(eid) else {
                     continue;
                 };
-                if !evaluate_requirements_with_lookup(&enemy.requirements, profile, lookup)
-                    .is_unlocked()
+                if !evaluate_requirements_with_lookup(
+                    &catalog.effective_enemy_requirements(enemy),
+                    profile,
+                    lookup,
+                )
+                .is_unlocked()
                 {
                     continue;
                 }
@@ -2680,8 +2817,12 @@ fn precompute_skill_activity_rates(
             }
         }
         for dungeon in catalog.dungeons.values() {
-            if !evaluate_requirements_with_lookup(&catalog.effective_dungeon_requirements(dungeon), profile, lookup)
-                .is_unlocked()
+            if !evaluate_requirements_with_lookup(
+                &catalog.effective_dungeon_requirements(dungeon),
+                profile,
+                lookup,
+            )
+            .is_unlocked()
             {
                 continue;
             }
@@ -2734,7 +2875,10 @@ fn precompute_skill_activity_rates(
 
     // Compute owned kits once per account state. Use identical target seeds
     // and keep the baseline first. A different stance is a different batch.
-    if specs.iter().any(|s| matches!(s.target, ChainTarget::Combat(_))) {
+    if specs
+        .iter()
+        .any(|s| matches!(s.target, ChainTarget::Combat(_)))
+    {
         let kits = gear::alternatives(catalog, profile, skill_id);
         let baseline_count = specs.len();
         for (label, kit) in kits {
@@ -2742,8 +2886,12 @@ fn precompute_skill_activity_rates(
                 if token.is_cancelled() {
                     return Err(SimError::Cancelled);
                 }
-                if let ChainTarget::Combat(CombatTarget::EnemyInArea { enemy_id, .. }) = &specs[i].target
-                    && profile.slayer_preferences.enemy_loadouts.contains_key(enemy_id)
+                if let ChainTarget::Combat(CombatTarget::EnemyInArea { enemy_id, .. }) =
+                    &specs[i].target
+                    && profile
+                        .slayer_preferences
+                        .enemy_loadouts
+                        .contains_key(enemy_id)
                 {
                     // Preserve explicit per-enemy instructions.
                     continue;
@@ -2773,11 +2921,15 @@ fn precompute_skill_activity_rates(
             match &spec.target {
                 ChainTarget::SkillAction(sa) => {
                     let hunting = spec.setup.is_some();
-                    let mut loadout = spec
+                    let raw_loadout = spec
                         .setup
                         .clone()
                         .unwrap_or_else(|| profile.loadout_for_skill(sa.skill_id()));
-                    let hazardous = matches!(sa, SkillActionTarget::Agility { .. } | SkillActionTarget::Thieving { .. });
+                    let mut loadout = raw_loadout.clone();
+                    let hazardous = matches!(
+                        sa,
+                        SkillActionTarget::Agility { .. } | SkillActionTarget::Thieving { .. }
+                    );
                     if hazardous && let Some(food) = &mut loadout.food {
                         food.depletion_mode = mi2_data::profile::DepletionMode::Infinite;
                         food.quantity_override = None;
@@ -2816,9 +2968,13 @@ fn precompute_skill_activity_rates(
                         supplies::Inputs::from_trial(&res, Some(&loadout), hunting, hazardous, h);
                     if hazardous && let Some(food) = loadout.food.as_ref().filter(|s| s.enabled) {
                         let id = &food.item_id;
-                        *inputs.per_hour.entry(id.clone()).or_default() += res.food_consumed as f64 / h;
+                        *inputs.per_hour.entry(id.clone()).or_default() +=
+                            res.food_consumed as f64 / h;
                         inputs.minimum.insert(id.clone(), 1);
-                        inputs.reserve.insert(id.clone(), res.food_required.saturating_sub(res.food_consumed) as f64);
+                        inputs.reserve.insert(
+                            id.clone(),
+                            res.food_required.saturating_sub(res.food_consumed) as f64,
+                        );
                     }
                     for req in &required_access {
                         let spent = res
@@ -2837,9 +2993,7 @@ fn precompute_skill_activity_rates(
                                 spent as f64 / h;
                             let min_entry = inputs.minimum.entry(req.item_id.clone()).or_default();
                             *min_entry = (*min_entry).max(startup);
-                            let reserve = peak
-                                .saturating_sub(spent)
-                                .max(startup.saturating_sub(1));
+                            let reserve = peak.saturating_sub(spent).max(startup.saturating_sub(1));
                             let res_entry = inputs.reserve.entry(req.item_id.clone()).or_default();
                             *res_entry = (*res_entry).max(reserve as f64);
                         } else if res.sub_actions_performed > 0 || res.actions_completed > 0 {
@@ -2855,10 +3009,18 @@ fn precompute_skill_activity_rates(
                         instant_or_skip_per_hr,
                         woodcutting_damage_per_hr,
                     ) = analytical_rates(
-                        catalog, profile, &loadout, sa, &res, (h, 1.0), Some(&mut payouts),
+                        catalog,
+                        profile,
+                        &loadout,
+                        sa,
+                        &res,
+                        (h, 1.0),
+                        Some(&mut payouts),
                     );
                     if matches!(sa, SkillActionTarget::Cooking { .. }) {
-                        payouts.cooked_per_hour.get_or_insert(res.actions_completed.saturating_sub(res.failures) as f64 / h);
+                        payouts.cooked_per_hour.get_or_insert(
+                            res.actions_completed.saturating_sub(res.failures) as f64 / h,
+                        );
                     }
                     let items_per_hr: BTreeMap<_, _> = items_per_hr.into_iter().collect();
                     let mut value_per_hr = 0.0;
@@ -2904,7 +3066,7 @@ fn precompute_skill_activity_rates(
                                 evaluate_thieving_advisory(
                                     catalog,
                                     profile,
-                                    &loadout,
+                                    &raw_loadout,
                                     r,
                                     min_thieving_success_chance,
                                 )
@@ -2912,6 +3074,28 @@ fn precompute_skill_activity_rates(
                         }
                         _ => None,
                     };
+                    let analytical_safe = match sa {
+                        SkillActionTarget::Thieving { recipe_id } => {
+                            catalog.thieving_recipes.get(recipe_id).is_none_or(|r| {
+                                let resupplied_adv = evaluate_thieving_advisory(
+                                    catalog,
+                                    profile,
+                                    &loadout,
+                                    r,
+                                    min_thieving_success_chance,
+                                );
+                                !resupplied_adv.lethal_oneshot_warning
+                            })
+                        }
+                        SkillActionTarget::Agility { course_id, path_id } => {
+                            agility_course_is_oneshot_safe(
+                                catalog, profile, &loadout, course_id, path_id,
+                            )
+                        }
+                        _ => true,
+                    };
+                    let is_safe_combat =
+                        res.deaths == 0 && !res.lethal_oneshot_warning && analytical_safe;
 
                     Ok(Some(ActivityRate {
                         target: spec.target.clone(),
@@ -2935,14 +3119,18 @@ fn precompute_skill_activity_rates(
                         batch_hours: None,
                         preserved_per_hr,
                         ranching_stats_per_hr: HashMap::new(),
-                        is_safe_combat: res.deaths == 0,
+                        is_safe_combat,
                         actions_per_hr,
                         outputs_per_hr,
                         payouts,
                         steps_per_hr,
                         xp_per_hr,
-                        journal_xp_per_hr: res.hunting_journal_xp_gained
-                            .get(&spec.target_id).copied().unwrap_or_default() / h,
+                        journal_xp_per_hr: res
+                            .hunting_journal_xp_gained
+                            .get(&spec.target_id)
+                            .copied()
+                            .unwrap_or_default()
+                            / h,
                         value_per_hr,
                         preservation_per_hr,
                         woodcutting_damage_per_hr,
@@ -3039,8 +3227,16 @@ fn precompute_skill_activity_rates(
                     }))
                 }
                 ChainTarget::Combat(ct) => {
-                    let Some(mut rate) =
-                        matchup::measure(catalog, profile, skill_id, ct, spec.setup.as_ref(), seed, cache, token)?
+                    let Some(mut rate) = matchup::measure(
+                        catalog,
+                        profile,
+                        skill_id,
+                        ct,
+                        spec.setup.as_ref(),
+                        seed,
+                        cache,
+                        token,
+                    )?
                     else {
                         return Ok(None);
                     };
@@ -3062,6 +3258,85 @@ fn precompute_skill_activity_rates(
 
 // Update only a selected batch. Competing quotes all start from the same
 // enclosures, seed timers and bank. Repartition after each committed harvest.
+fn agility_course_is_oneshot_safe(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    resupplied_loadout: &SkillLoadout,
+    course_id: &str,
+    path_id: &str,
+) -> bool {
+    let (Some(course), Some(path)) = (
+        catalog.agility_courses.get(course_id),
+        catalog.agility_course_paths.get(path_id),
+    ) else {
+        return true;
+    };
+    let eff_lo = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog,
+        profile,
+        resupplied_loadout,
+    );
+    let mut hp_ctx = ModifierContext::for_combat();
+    hp_ctx.time_weather = Some(profile.time_weather.clone());
+    hp_ctx.require_consumable_stock = true;
+    crate::stats::populate_profile_bonus_events(&mut hp_ctx, profile, Some("MelvorBase:Agility"));
+    let max_hp = crate::stats::compute_player_max_hp(catalog, profile, &eff_lo, &hp_ctx);
+
+    let mut path_ctx =
+        analytical_base_ctx(profile, "MelvorBase:Agility").with_location(&course.location);
+    path_ctx.agility_course_id = Some(course.id.clone());
+    path_ctx.agility_path_id = Some(path.id.clone());
+
+    for obs_id in &path.obstacles {
+        let Some(obs) = catalog.agility_obstacles.get(obs_id) else {
+            continue;
+        };
+        if profile.agility_shortcuts.contains(&obs.id) {
+            continue;
+        }
+        let mut obs_ctx = path_ctx.clone().with_agility_obstacle(&obs.id);
+        obs_ctx.agility_technique_id = obs.technique.clone();
+        let obs_stats = aggregate_stats(catalog, profile, &eff_lo, &obs_ctx);
+
+        let success_chance = if obs.is_trap {
+            let flat_trap =
+                obs_stats.component_value("MelvorBase:Agility", "FlatTrapSuccessChance");
+            (0.80 + flat_trap).clamp(0.0, 0.95)
+        } else if let Some(tech_id) = obs.technique.as_deref() {
+            let flat_diff =
+                obs_stats.component_value("MelvorBase:Agility", "FlatObstacleDifficulty");
+            let eff_diff = (obs.difficulty + flat_diff).max(0.0);
+            let tech_lvl = f64::from(profile.agility_technique_level(tech_id).max(1));
+            let deficit = (eff_diff - tech_lvl + 1.0).max(0.0);
+            if deficit > 0.0 {
+                0.95_f64.powf(deficit / 2.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            0.60
+        };
+        if success_chance >= 1.0 {
+            continue;
+        }
+        let avoid_damage_chance =
+            obs_stats.component_value("MelvorBase:Agility", "AvoidDamageChance");
+        if avoid_damage_chance >= 1.0 {
+            continue;
+        }
+        if obs.damage <= 0.0 {
+            continue;
+        }
+        let pct_dmg = obs_stats.component_value("MelvorBase:Agility", "PercentDamageTaken");
+        let max_damage = (obs.damage * (1.0 + pct_dmg)).floor().max(1.0);
+        let ae_cfg = obs_stats.build_auto_eat_config(catalog, &eff_lo, max_hp);
+        if max_damage > ae_cfg.safe_max_hit() {
+            return false;
+        }
+    }
+    true
+}
+
 fn project_passive(
     catalog: &GameCatalog,
     profile: &mut PlayerProfile,
@@ -3082,34 +3357,61 @@ fn project_passive(
             profile.set_item_statistic(counter, id, profile.item_statistic(counter, id) + n as f64);
         }
         let pool = &mut profile.owned_pool;
-        let quantity = pool.bank_quantity(id).saturating_add(n);
-        pool.set_bank_quantity(id, quantity);
+        let bank_qty = pool.bank_quantity(id).saturating_add(n);
         if pool.consumable_quantities.contains_key(id) {
-            pool.set_consumable_quantity(id, quantity);
+            let cons_qty = pool.consumable_quantity(id).saturating_add(n);
+            pool.set_consumable_quantity(id, cons_qty);
         }
+        pool.set_bank_quantity(id, bank_qty);
     }
     for (animal, minutes) in &outcome.ranching_animal_minutes_alive {
-        *profile.ranching_animal_statistics
-            .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".into()).or_default()
-            .entry(animal.clone()).or_default() += *minutes as f64 / 60.;
+        *profile
+            .ranching_animal_statistics
+            .entry("MelvorBase:RanchingAnimalTimeSpentAliveStatistic".into())
+            .or_default()
+            .entry(animal.clone())
+            .or_default() += *minutes as f64 / 60.;
     }
     register_pen_updates(catalog, profile, outcome);
-    profile.farming.plot_assignments.extend(outcome.successor_plots.clone());
+    profile
+        .farming
+        .plot_assignments
+        .extend(outcome.successor_plots.clone());
     ranching.apply(outcome.successor_ranching.clone(), profile);
 }
 
-pub(crate) fn register_pen_updates(catalog:&GameCatalog, profile:&mut PlayerProfile, out:&PassiveTrialOutcome) {
-    if out.ranching_pen_peaks.is_empty() {return;}
-    for (id,g) in &catalog.mastery_guild_triggers {
-        if goal_type(g) != "MelvorBase:RanchingSameAnimalCount" || !goal_bool(g,"SameEnclosure") {continue;}
-        let Some(&peak) = goal_str(g,"Animal").and_then(|animal|out.ranching_pen_peaks.get(animal)) else {continue;};
-        if peak as f64 >= goal_f64(g,"MinimumCount").unwrap_or(f64::INFINITY)
-            && let Some(skill)=catalog.mastery_guild_tasks.get(id).and_then(|task|task.skill_id.as_ref())
+pub(crate) fn register_pen_updates(
+    catalog: &GameCatalog,
+    profile: &mut PlayerProfile,
+    out: &PassiveTrialOutcome,
+) {
+    if out.ranching_pen_peaks.is_empty() {
+        return;
+    }
+    for (id, g) in &catalog.mastery_guild_triggers {
+        if goal_type(g) != "MelvorBase:RanchingSameAnimalCount" || !goal_bool(g, "SameEnclosure") {
+            continue;
+        }
+        let Some(&peak) =
+            goal_str(g, "Animal").and_then(|animal| out.ranching_pen_peaks.get(animal))
+        else {
+            continue;
+        };
+        if peak as f64 >= goal_f64(g, "MinimumCount").unwrap_or(f64::INFINITY)
+            && let Some(skill) = catalog
+                .mastery_guild_tasks
+                .get(id)
+                .and_then(|task| task.skill_id.as_ref())
         {
-            let e=profile.mastery_guild_task_progress.entry(skill.clone()).or_default().entry(id.clone()).or_default();
-            e.trigger_met=true;
-            e.completed=true;
-            e.progress=1.;
+            let e = profile
+                .mastery_guild_task_progress
+                .entry(skill.clone())
+                .or_default()
+                .entry(id.clone())
+                .or_default();
+            e.trigger_met = true;
+            e.completed = true;
+            e.progress = 1.;
         }
     }
 }
@@ -3132,7 +3434,9 @@ fn passive_inputs(res: &PassiveTrialOutcome, hours: f64) -> supplies::Inputs {
 
 fn ranching_treats(a: &ActivityRate) -> Option<&BTreeSet<String>> {
     let demand = &a.passive.as_deref()?.0.allocations.first()?.demand;
-    demand.use_treats.then_some(demand.supplied_treats.as_ref()?)
+    demand
+        .use_treats
+        .then_some(demand.supplied_treats.as_ref()?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3147,16 +3451,30 @@ fn passive_batches(
     elapsed_hours: f64,
 ) -> impl Iterator<Item = ActivityRate> {
     let animal = catalog.ranching_animals.get(&a.target_id).filter(|_| {
-        matches!(a.target, ChainTarget::Passive(PassiveTarget::Ranching { .. }))
-            && !goal.is_some_and(|g| goal_type(g) == "MelvorBase:RanchingSameAnimalCount")
+        matches!(
+            a.target,
+            ChainTarget::Passive(PassiveTarget::Ranching { .. })
+        ) && !goal.is_some_and(|g| goal_type(g) == "MelvorBase:RanchingSameAnimalCount")
     });
-    let enabled = animal.into_iter().flat_map(|animal| &animal.treats)
+    let enabled = animal
+        .into_iter()
+        .flat_map(|animal| &animal.treats)
         .map(|t| &t.item_id)
         .filter(|id| !profile.ranching.blacklisted_treats.contains(*id))
         .collect::<BTreeSet<_>>();
-    let run = move |supplied| passive_batch(
-        catalog, ranching, profile, a, goal, remaining, token, supplied, elapsed_hours,
-    );
+    let run = move |supplied| {
+        passive_batch(
+            catalog,
+            ranching,
+            profile,
+            a,
+            goal,
+            remaining,
+            token,
+            supplied,
+            elapsed_hours,
+        )
+    };
     // The bank-only run identifies shortages, including cooldowns after a
     // partial stack runs out. Compare replenishment on the same seed.
     let baseline = run((!enabled.is_empty()).then(BTreeSet::new));
@@ -3172,7 +3490,12 @@ fn passive_batches(
             subsets.push(next);
         }
     }
-    baseline.into_iter().chain(subsets.into_iter().skip(1).filter_map(move |ids| run(Some(ids))))
+    baseline.into_iter().chain(
+        subsets
+            .into_iter()
+            .skip(1)
+            .filter_map(move |ids| run(Some(ids))),
+    )
 }
 
 fn remaining_level_xp(profile: &PlayerProfile, skill: &str, level: u32) -> f64 {
@@ -3244,7 +3567,17 @@ fn passive_batch(
     let demand = &mut plan.allocations.first_mut()?.demand;
     demand.use_treats = supplied_treats.is_some();
     demand.supplied_treats = supplied_treats;
-    let res = replay_passive_batch(catalog, profile, &mut plan, goal, needed, *seed, token, elapsed_hours, None)?;
+    let res = replay_passive_batch(
+        catalog,
+        profile,
+        &mut plan,
+        goal,
+        needed,
+        *seed,
+        token,
+        elapsed_hours,
+        None,
+    )?;
     let h = res.passive_wall_hours.max(1e-6);
     let mut batch = a.clone();
     if matches!(
@@ -3252,9 +3585,15 @@ fn passive_batch(
         ChainTarget::Passive(PassiveTarget::Ranching { .. })
     ) {
         batch.passive = Some(std::sync::Arc::new((plan, *seed)));
-        let used = catalog.ranching_animals.get(&a.target_id).is_some_and(|animal| {
-            animal.treats.iter().any(|t| res.ingredients_consumed.contains_key(&t.item_id))
-        });
+        let used = catalog
+            .ranching_animals
+            .get(&a.target_id)
+            .is_some_and(|animal| {
+                animal
+                    .treats
+                    .iter()
+                    .any(|t| res.ingredients_consumed.contains_key(&t.item_id))
+            });
         batch.display_name.push_str(if used {
             " (with treats)"
         } else {
@@ -3268,7 +3607,10 @@ fn passive_batch(
         );
     }
     batch.inputs = passive_inputs(&res, h);
-    if matches!(a.target, ChainTarget::Passive(PassiveTarget::Ranching { .. })) {
+    if matches!(
+        a.target,
+        ChainTarget::Passive(PassiveTarget::Ranching { .. })
+    ) {
         batch.inputs.ranch_start = Some(elapsed_hours);
     }
     batch.actions_per_hr = res.harvests_completed.values().sum::<u64>() as f64 / h;
@@ -3288,19 +3630,31 @@ pub(crate) fn passive_goal_increments(
     result: &PassiveTrialOutcome,
 ) -> BTreeMap<String, u64> {
     let mut increments = BTreeMap::new();
-    for task in catalog.mastery_guild_tasks.values().filter(|task| task.skill_id.as_deref() == Some(skill)) {
+    for task in catalog
+        .mastery_guild_tasks
+        .values()
+        .filter(|task| task.skill_id.as_deref() == Some(skill))
+    {
         let Some(goal) = &task.goal else { continue };
         if goal_str(goal, "Category").is_some_and(|category| {
-            !catalog.farming_recipes.get(target).is_some_and(|r| r.category == category)
-        }) || ["Recipe", "Animal"].iter().any(|key| goal_str(goal, key).is_some_and(|id| id != target)) {
+            !catalog
+                .farming_recipes
+                .get(target)
+                .is_some_and(|r| r.category == category)
+        }) || ["Recipe", "Animal"]
+            .iter()
+            .any(|key| goal_str(goal, key).is_some_and(|id| id != target))
+        {
             continue;
         }
         let n = match goal_type(goal) {
             "MelvorBase:FarmingHarvestRecipe" => result.harvests_completed.values().sum(),
-            "MelvorBase:RanchingPetAnimal" if goal_str(goal, "Variant").is_none() => result.ranching_pets,
-            "MelvorBase:ActionGainItemValue" => result.item_value(
-                catalog, goal_str(goal, "Item"), goal_str(goal, "Currency"),
-            ),
+            "MelvorBase:RanchingPetAnimal" if goal_str(goal, "Variant").is_none() => {
+                result.ranching_pets
+            }
+            "MelvorBase:ActionGainItemValue" => {
+                result.item_value(catalog, goal_str(goal, "Item"), goal_str(goal, "Currency"))
+            }
             _ => continue,
         };
         if n > 0 {
@@ -3317,7 +3671,8 @@ fn retain_ranching_displacements(plan: &mut SlotPartitionPlan) {
             matches!(&s.slot, PassiveSlotRef::RanchingEnclosure { land_id, .. } if land_id == id)
         })
     });
-    plan.displaced_global_bonuses.retain(|b| plan.displaced_ranching_lands.contains(&b.slot_id));
+    plan.displaced_global_bonuses
+        .retain(|b| plan.displaced_ranching_lands.contains(&b.slot_id));
 }
 
 // Rush and the pinned planner use the same first qualifying event. A direct
@@ -3345,42 +3700,69 @@ pub(crate) fn replay_passive_batch(
             return None;
         }
         plan.allocations[0].assigned_slots.retain(|slot| {
-            let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &slot.slot else { return false };
+            let PassiveSlotRef::RanchingEnclosure { land_id, .. } = &slot.slot else {
+                return false;
+            };
             plan.ranching.can_stock(profile, land_id, animal_id)
         });
     }
     if plan.allocations[0].assigned_slots.is_empty() {
         return None;
     }
-    if kind=="MelvorBase:RanchingSameAnimalCount" {
-        if !goal_bool(goal?,"SameEnclosure") || goal_str(goal?, "Animal")? != target.target_id() {return None;}
+    if kind == "MelvorBase:RanchingSameAnimalCount" {
+        if !goal_bool(goal?, "SameEnclosure") || goal_str(goal?, "Animal")? != target.target_id() {
+            return None;
+        }
         // Select a single compatible pen. An existing stack by itself is not
         // an event. Buy only the missing animals, leaving other lands alone.
-        let count=goal_f64(goal?,"MinimumCount")? as u32;
-        let alloc=&mut plan.allocations[0];
-        let (_,desired,mut slot)=alloc.assigned_slots.iter().filter_map(|s| {
-            let PassiveSlotRef::RanchingEnclosure {land_id,animal_limit,..}=&s.slot else {return None;};
-            let mut owned=0u32;
-            if let Some(pen)=profile.ranching.enclosures.get(land_id){
-                for animal in &pen.animals {
-                    if animal.animal_id == target.target_id() {
-                        owned = owned.saturating_add(animal.count);
+        let count = goal_f64(goal?, "MinimumCount")? as u32;
+        let alloc = &mut plan.allocations[0];
+        let (_, desired, mut slot) = alloc
+            .assigned_slots
+            .iter()
+            .filter_map(|s| {
+                let PassiveSlotRef::RanchingEnclosure {
+                    land_id,
+                    animal_limit,
+                    ..
+                } = &s.slot
+                else {
+                    return None;
+                };
+                let mut owned = 0u32;
+                if let Some(pen) = profile.ranching.enclosures.get(land_id) {
+                    for animal in &pen.animals {
+                        if animal.animal_id == target.target_id() {
+                            owned = owned.saturating_add(animal.count);
+                        }
                     }
                 }
-            }
-            let desired=count.max(owned.saturating_add(1));
-            (desired<=*animal_limit).then_some((desired-owned,desired,s.clone()))
-        }).min_by_key(|(buy,desired,_)|(*buy,*desired))?;
-        if let PassiveSlotRef::RanchingEnclosure{animal_limit,..}=&mut slot.slot {*animal_limit=desired;}
-        alloc.assigned_slots=vec![slot];
-        alloc.demand.target_quantity=0;
-        alloc.demand.duration_hours_cap=Some(TICK_INTERVAL_MS/3_600_000.);
-        alloc.demand.use_treats=false;
+                let desired = count.max(owned.saturating_add(1));
+                (desired <= *animal_limit).then_some((desired - owned, desired, s.clone()))
+            })
+            .min_by_key(|(buy, desired, _)| (*buy, *desired))?;
+        if let PassiveSlotRef::RanchingEnclosure { animal_limit, .. } = &mut slot.slot {
+            *animal_limit = desired;
+        }
+        alloc.assigned_slots = vec![slot];
+        alloc.demand.target_quantity = 0;
+        alloc.demand.duration_hours_cap = Some(TICK_INTERVAL_MS / 3_600_000.);
+        alloc.demand.use_treats = false;
         retain_ranching_displacements(plan);
         let out = crate::passive::simulate_passive_goal_at(
-            catalog, profile, plan, &mut Xoshiro256PlusPlus::seed_from_u64(seed), token, None, elapsed_hours,
+            catalog,
+            profile,
+            plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+            token,
+            None,
+            elapsed_hours,
         )?;
-        return out.ranching_pen_peaks.get(target.target_id()).is_some_and(|&n|n>=u64::from(count)).then_some(out);
+        return out
+            .ranching_pen_peaks
+            .get(target.target_id())
+            .is_some_and(|&n| n >= u64::from(count))
+            .then_some(out);
     }
     if matches!(target, PassiveTarget::Ranching { .. }) {
         retain_ranching_displacements(plan);
@@ -3405,7 +3787,14 @@ pub(crate) fn replay_passive_batch(
         "MelvorBase:RanchingAnimalStatistic" => {
             PassiveGoal::AnimalMinutes(((needed * 60. - 1e-8).ceil() as u64).max(1))
         }
-        "MelvorBase:RanchingPetAnimal" if catalog.ranching_animals.get(target.target_id())?.requires_pets => PassiveGoal::Pets(count),
+        "MelvorBase:RanchingPetAnimal"
+            if catalog
+                .ranching_animals
+                .get(target.target_id())?
+                .requires_pets =>
+        {
+            PassiveGoal::Pets(count)
+        }
         "MelvorBase:ItemStatistic" => PassiveGoal::Item(goal_str(goal?, "Item")?, count),
         "MelvorBase:ActionGainItemValue" => PassiveGoal::Value {
             item: goal_str(goal?, "Item"),
@@ -3420,7 +3809,13 @@ pub(crate) fn replay_passive_batch(
     demand.duration_hours_cap = None;
     demand.target_quantity = 0;
     crate::passive::simulate_passive_goal_at(
-        catalog, profile, plan, &mut Xoshiro256PlusPlus::seed_from_u64(seed), token, Some(combined.unwrap_or(stop)), elapsed_hours,
+        catalog,
+        profile,
+        plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(seed),
+        token,
+        Some(combined.unwrap_or(stop)),
+        elapsed_hours,
     )
 }
 
@@ -3432,9 +3827,21 @@ fn task_rate(
     activity: &ActivityRate,
     remaining: f64,
 ) -> Option<f64> {
-    if !activity.is_safe_combat && matches!(activity.target, ChainTarget::SkillAction(SkillActionTarget::Agility { .. } | SkillActionTarget::Thieving { .. })) { return None; }
+    if !activity.is_safe_combat
+        && matches!(
+            activity.target,
+            ChainTarget::SkillAction(
+                SkillActionTarget::Agility { .. } | SkillActionTarget::Thieving { .. }
+            )
+        )
+    {
+        return None;
+    }
     if matches!(activity.target, ChainTarget::Combat(_)) {
-        return activity.combat_counters.get(&task.id).copied()
+        return activity
+            .combat_counters
+            .get(&task.id)
+            .copied()
             .filter(|r| activity.is_safe_combat && *r > 0. && r.is_finite());
     }
     active_goal_rate(catalog, task.goal.as_ref()?, activity, remaining)
@@ -3516,14 +3923,17 @@ fn active_goal_rate(
         | "MelvorBase:FiremakingBurnRecipe"
         | "MelvorBase:ThievingPickpocketTargetType"
         | "MelvorBase:FarmingHarvestRecipe" => a.actions_per_hr,
-        "MelvorBase:CookRecipe" if !use_output_qty =>
-            a.payouts.cooked_per_hour.unwrap_or(a.actions_per_hr),
+        "MelvorBase:CookRecipe" if !use_output_qty => {
+            a.payouts.cooked_per_hour.unwrap_or(a.actions_per_hr)
+        }
         "MelvorBase:ArtisanCreateRecipe" if !use_output_qty => a.actions_per_hr,
         "MelvorBase:ArtisanCreateRecipeGoalCategory"
         | "MelvorBase:CookRecipe"
         | "MelvorBase:ArtisanCreateRecipe"
         | "MelvorBase:HerbloreBrewPotionGroup"
-        | "MelvorBase:HerbloreBrewPotionCategory" => a.payouts.output_rate(remaining, a.outputs_per_hr),
+        | "MelvorBase:HerbloreBrewPotionCategory" => {
+            a.payouts.output_rate(remaining, a.outputs_per_hr)
+        }
         "MelvorBase:HuntingTrapAnimal" | "MelvorBase:HuntingTrapAnimalLocation" => {
             a.inputs.catches(goal, a.actions_per_hr)
         }
@@ -3575,16 +3985,31 @@ fn match_task_to_best_activity<'a>(
     String,
 ) {
     if skill_id == "MelvorBase:Ranching"
-        && let Some(goal) = task.goal.as_ref().or(task.condition_goal.as_ref())
+        && let Some(goal) = task
+            .goal
+            .as_ref()
+            .or(task.condition_goal.as_ref())
             .or_else(|| catalog.mastery_guild_triggers.get(&task.id))
-        && let Some(animal) = goal_str(goal, "Animal").and_then(|id| catalog.ranching_animals.get(id))
+        && let Some(animal) =
+            goal_str(goal, "Animal").and_then(|id| catalog.ranching_animals.get(id))
     {
         let reqs = catalog.effective_ranching_animal_requirements(animal);
         let gates = evaluate_requirements(&reqs, profile, catalog);
         if !gates.is_unlocked() {
-            let unmet = gates.unmet().iter().map(|g| g.description.as_str()).collect::<Vec<_>>().join(", ");
+            let unmet = gates
+                .unmet()
+                .iter()
+                .map(|g| g.description.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             let reason = format!("{} requires {unmet}", animal.display_name);
-            return (0., None, MasteryTaskStatus::Locked, Some(reason.clone()), reason);
+            return (
+                0.,
+                None,
+                MasteryTaskStatus::Locked,
+                Some(reason.clone()),
+                reason,
+            );
         }
     }
     let mut pick_fastest =
@@ -3616,7 +4041,11 @@ fn match_task_to_best_activity<'a>(
                         let rel_diff = (rate - cur_rate).abs() / cur_rate.max(rate).max(1e-9);
                         let better = if skill_id == "MelvorBase:Ranching" {
                             rate.total_cmp(&cur_rate)
-                                .then_with(|| ranching_treats(cur).map(BTreeSet::len).cmp(&ranching_treats(cand).map(BTreeSet::len)))
+                                .then_with(|| {
+                                    ranching_treats(cur)
+                                        .map(BTreeSet::len)
+                                        .cmp(&ranching_treats(cand).map(BTreeSet::len))
+                                })
                                 .is_gt()
                         } else if rel_diff <= 0.005 {
                             // Effectively tied on task completion speed (e.g. two Priority Fish at the
@@ -3651,16 +4080,37 @@ fn match_task_to_best_activity<'a>(
     };
 
     if let Some(trigger) = catalog.mastery_guild_triggers.get(&task.id)
-        && goal_type(trigger) == "MelvorBase:RanchingSameAnimalCount" && goal_bool(trigger, "SameEnclosure")
+        && goal_type(trigger) == "MelvorBase:RanchingSameAnimalCount"
+        && goal_bool(trigger, "SameEnclosure")
     {
-        let animal = goal_str(trigger,"Animal").unwrap_or_default();
-        let count=goal_f64(trigger,"MinimumCount").unwrap_or(1.) as u64;
-        if let Some((a,rate))=pick_fastest(rates.iter().filter(|a|a.target_id==animal && a.passive_result.is_some())
-            .map(|a|(a,1.)).collect()) {
-            return (rate,Some(a),MasteryTaskStatus::Ready,None,format!("Bring one {} enclosure to {count} animals",a.display_name));
+        let animal = goal_str(trigger, "Animal").unwrap_or_default();
+        let count = goal_f64(trigger, "MinimumCount").unwrap_or(1.) as u64;
+        if let Some((a, rate)) = pick_fastest(
+            rates
+                .iter()
+                .filter(|a| a.target_id == animal && a.passive_result.is_some())
+                .map(|a| (a, 1.))
+                .collect(),
+        ) {
+            return (
+                rate,
+                Some(a),
+                MasteryTaskStatus::Ready,
+                None,
+                format!("Bring one {} enclosure to {count} animals", a.display_name),
+            );
         }
-        let reason=format!("Need an eligible {} pen with room for {count} and an animal-count change",recipe_or_entity_name(catalog,animal));
-        return (0.,None,MasteryTaskStatus::Locked,Some(reason.clone()),reason);
+        let reason = format!(
+            "Need an eligible {} pen with room for {count} and an animal-count change",
+            recipe_or_entity_name(catalog, animal)
+        );
+        return (
+            0.,
+            None,
+            MasteryTaskStatus::Locked,
+            Some(reason.clone()),
+            reason,
+        );
     }
     if task.has_trigger_goal && task.goal.is_none() && task.condition_goal.is_none() {
         return (
@@ -3697,8 +4147,11 @@ fn match_task_to_best_activity<'a>(
             .collect();
 
         if let Some((best, rate)) = pick_fastest(scored_ok.clone()) {
-            let detail = if gt=="MelvorBase:RanchingPetAnimal" {
-                format!("Pet {} when due at check-ins, including new arrivals",best.display_name)
+            let detail = if gt == "MelvorBase:RanchingPetAnimal" {
+                format!(
+                    "Pet {} when due at check-ins, including new arrivals",
+                    best.display_name
+                )
             } else if best.batch_hours.is_some() {
                 format!("{} ({}/hr)", format_activity_label(best), format_rate(rate))
             } else {
@@ -3944,7 +4397,9 @@ fn match_task_to_best_activity<'a>(
                         .any(|a| a.target_id == cid && a.actions_per_hr > 1e-6);
                     let scored: Vec<(&ActivityRate, f64)> = rates
                         .iter()
-                        .filter(|a| a.target_id == cid && a.actions_per_hr > 1e-6 && a.is_safe_combat)
+                        .filter(|a| {
+                            a.target_id == cid && a.actions_per_hr > 1e-6 && a.is_safe_combat
+                        })
                         .map(|a| (a, a.actions_per_hr))
                         .collect();
                     if let Some((best, laps_hr)) = pick_fastest(scored) {
@@ -4033,7 +4488,10 @@ fn match_task_to_best_activity<'a>(
                         return (rate, Some(best), MasteryTaskStatus::Ready, None, detail);
                     }
                     let reason = if scored.is_empty() {
-                        format!("No available enclosure for {}", recipe_or_entity_name(catalog, aid))
+                        format!(
+                            "No available enclosure for {}",
+                            recipe_or_entity_name(catalog, aid)
+                        )
                     } else {
                         prices.shortfall(&scored, remaining_progress)
                     };
@@ -4174,8 +4632,8 @@ fn credit_incidental_task_progress(
         };
         *progress = (*progress + gain).min(*max_progress);
         if let (Some(steps), Some(rows)) = (group_steps, stage_rows) {
-            replanned |= *progress > previous
-                && !steps.iter().any(|(idx, _)| rows[*idx].task_id == task.id);
+            replanned |=
+                *progress > previous && !steps.iter().any(|(idx, _)| rows[*idx].task_id == task.id);
         }
     }
     replanned
@@ -4494,7 +4952,8 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 (if comp { max_p } else { cur }, max_p, comp),
             );
         } else {
-            let comp = saved.is_some_and(|s| s.completed || (task.has_trigger_goal && s.trigger_met));
+            let comp =
+                saved.is_some_and(|s| s.completed || (task.has_trigger_goal && s.trigger_met));
             goal_prog.insert(task.id.as_str(), (if comp { 1.0 } else { 0.0 }, 1.0, comp));
         }
     }
@@ -4626,11 +5085,20 @@ fn plan_mastery_with_handoff_cost_and_progress(
         // Finite treats are read directly by the passive engine before
         // pricing. Do not turn ignored bank stock into a required order.
         for treat in catalog.ranching_animals.values().flat_map(|a| &a.treats) {
-            working_profile.owned_pool.bank_quantities.remove(&treat.item_id);
+            working_profile
+                .owned_pool
+                .bank_quantities
+                .remove(&treat.item_id);
         }
     }
     let mut ranching = initial_ranch.clone();
-    grant_projected_ranks(catalog, &mut working_profile, skill_id, &all_ranks, earned_points);
+    grant_projected_ranks(
+        catalog,
+        &mut working_profile,
+        skill_id,
+        &all_ranks,
+        earned_points,
+    );
     on_progress(0, tasks.len(), "Computing activity rates…");
     let rates = probes.guild.rates(
         catalog,
@@ -4703,18 +5171,18 @@ fn plan_mastery_with_handoff_cost_and_progress(
         let score_chunk = |chunk: &[(usize, &MasteryGuildTask)]| {
             let mut out_items: Vec<(usize, MasteryRushTaskRow, f64)> = Vec::new();
             let mut hunts = hunts::Batches::with_shared(eval_profile, &stage_hunts);
-            let mut prices = supplies::Estimator::new(
-                catalog,
-                eval_profile,
-                req.use_bank_stock,
-                cache,
-                token,
-            ).with_probes(probes).with_orders(&orders);
+            let mut prices =
+                supplies::Estimator::new(catalog, eval_profile, req.use_bank_stock, cache, token)
+                    .with_probes(probes)
+                    .with_orders(&orders);
             for &(orig_idx, task) in chunk {
-                if token.is_cancelled() { break; }
+                if token.is_cancelled() {
+                    break;
+                }
                 let mut condition_title = None;
                 let (cur_prog, max_prog, is_comp) = if let Some(cond) = &task.condition_goal {
-                    let (c, m, ok, title) = evaluate_condition_goal_progress(catalog, eval_profile, cond);
+                    let (c, m, ok, title) =
+                        evaluate_condition_goal_progress(catalog, eval_profile, cond);
                     condition_title = Some(title);
                     let prev_entry = cur_goal_prog.get(task.id.as_str()).copied();
                     let prev_prog = prev_entry.map_or(0.0, |(p, _, _)| p);
@@ -4735,12 +5203,17 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 // Active time alone is a lower bound for these tasks. A bundle
                 // takes at least as long as its slowest milestone. Never apply
                 // this screen to an event-stopped hunt or passive batch.
-                if ceiling.is_finite() && task.goal.is_some() && task.condition_goal.is_none()
+                if ceiling.is_finite()
+                    && task.goal.is_some()
+                    && task.condition_goal.is_none()
                     && !task.has_trigger_goal
                     && eval_rates.iter().all(|act| {
-                        !matches!(act.target, ChainTarget::Passive(_) | ChainTarget::SkillAction(SkillActionTarget::Hunting {..}))
-                            && task_rate(catalog, task, act, remaining)
-                                .is_none_or(|rate| remaining / rate > ceiling + 1e-8)
+                        !matches!(
+                            act.target,
+                            ChainTarget::Passive(_)
+                                | ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
+                        ) && task_rate(catalog, task, act, remaining)
+                            .is_none_or(|rate| remaining / rate > ceiling + 1e-8)
                     })
                 {
                     continue;
@@ -4748,15 +5221,22 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 // Use the exact XP gap used by the level scorer. A level
                 // difference alone would underestimate higher levels. A
                 // passive batch can stop at a different time than its pilot.
-                if ceiling.is_finite() && !task.has_trigger_goal && task.goal.is_none()
-                    && let Some(level) = task.condition_goal.as_ref()
-                        .filter(|g| goal_type(g) == "MelvorBase:Level"
-                            && g["Data"]["Component"]["Entity"].as_str() == Some(skill_id))
+                if ceiling.is_finite()
+                    && !task.has_trigger_goal
+                    && task.goal.is_none()
+                    && let Some(level) = task
+                        .condition_goal
+                        .as_ref()
+                        .filter(|g| {
+                            goal_type(g) == "MelvorBase:Level"
+                                && g["Data"]["Component"]["Entity"].as_str() == Some(skill_id)
+                        })
                         .and_then(|g| goal_f64(g, "Level"))
                 {
                     let xp = remaining_level_xp(eval_profile, skill_id, level as u32);
                     if eval_rates.iter().all(|a| {
-                        a.passive.is_none() && a.batch_hours.is_none()
+                        a.passive.is_none()
+                            && a.batch_hours.is_none()
                             && (a.xp_per_hr <= 1e-6 || xp / a.xp_per_hr > ceiling + 1e-8)
                     }) {
                         continue;
@@ -4769,20 +5249,25 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 );
                 let points = cat.map_or(1, |c| c.base_points);
 
-                let title = if let Some(item) = catalog.mastery_guild_triggers.get(&task.id)
+                let title = if let Some(item) = catalog
+                    .mastery_guild_triggers
+                    .get(&task.id)
                     .and_then(|g| goal_str(g, "Item"))
                 {
-                    format!("Equip {}",item_name(catalog,item))
-                } else if let Some(g)=catalog.mastery_guild_triggers.get(&task.id)
-                    && goal_type(g)=="MelvorBase:RanchingSameAnimalCount"
+                    format!("Equip {}", item_name(catalog, item))
+                } else if let Some(g) = catalog.mastery_guild_triggers.get(&task.id)
+                    && goal_type(g) == "MelvorBase:RanchingSameAnimalCount"
                 {
                     let scope = if goal_bool(g, "SameEnclosure") {
                         "in one enclosure"
                     } else {
                         "across enclosures"
                     };
-                    format!("Keep {} {} {scope}",goal_f64(g,"MinimumCount").unwrap_or(1.) as u64,
-                        recipe_or_entity_name(catalog,goal_str(g,"Animal").unwrap_or_default()))
+                    format!(
+                        "Keep {} {} {scope}",
+                        goal_f64(g, "MinimumCount").unwrap_or(1.) as u64,
+                        recipe_or_entity_name(catalog, goal_str(g, "Animal").unwrap_or_default())
+                    )
                 } else if let Some(goal) = &task.goal {
                     let title = describe_active_goal(catalog, goal);
                     let filters = matchup::describe(goal);
@@ -4802,29 +5287,61 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 };
 
                 let batches;
-                let eval_rates = if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching") {
-                    let goal = task.goal.as_ref().or(task.condition_goal.as_ref()).or_else(||catalog.mastery_guild_triggers.get(&task.id));
-                    batches = eval_rates.iter().flat_map(|a| {
-                        passive_batches(catalog, ranching, eval_profile, a, goal, remaining, token, elapsed_hours)
-                    }).collect::<Vec<_>>();
+                let eval_rates = if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching")
+                {
+                    let goal = task
+                        .goal
+                        .as_ref()
+                        .or(task.condition_goal.as_ref())
+                        .or_else(|| catalog.mastery_guild_triggers.get(&task.id));
+                    batches = eval_rates
+                        .iter()
+                        .flat_map(|a| {
+                            passive_batches(
+                                catalog,
+                                ranching,
+                                eval_profile,
+                                a,
+                                goal,
+                                remaining,
+                                token,
+                                elapsed_hours,
+                            )
+                        })
+                        .collect::<Vec<_>>();
                     batches.as_slice()
                 } else {
                     eval_rates
                 };
-                let special = training::quote(catalog, eval_profile, task, remaining, eval_rates, &mut prices, token);
-                let (raw_rate, mut best_act, mut status, mut lock_reason, mut detail) = match &special {
-                    Some(Ok(q)) => (0., None, MasteryTaskStatus::Ready, None, q.label.clone()),
-                    Some(Err(reason)) => (0., None, MasteryTaskStatus::Locked, Some(reason.clone()), reason.clone()),
-                    None => match_task_to_best_activity(
-                        catalog,
-                        eval_profile,
-                        skill_id,
-                        task,
-                        remaining,
-                        eval_rates,
-                        &mut prices,
-                    ),
-                };
+                let special = training::quote(
+                    catalog,
+                    eval_profile,
+                    task,
+                    remaining,
+                    eval_rates,
+                    &mut prices,
+                    token,
+                );
+                let (raw_rate, mut best_act, mut status, mut lock_reason, mut detail) =
+                    match &special {
+                        Some(Ok(q)) => (0., None, MasteryTaskStatus::Ready, None, q.label.clone()),
+                        Some(Err(reason)) => (
+                            0.,
+                            None,
+                            MasteryTaskStatus::Locked,
+                            Some(reason.clone()),
+                            reason.clone(),
+                        ),
+                        None => match_task_to_best_activity(
+                            catalog,
+                            eval_profile,
+                            skill_id,
+                            task,
+                            remaining,
+                            eval_rates,
+                            &mut prices,
+                        ),
+                    };
 
                 if status == MasteryTaskStatus::Locked && !include_locked_rows {
                     continue;
@@ -4845,19 +5362,24 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     supply_bill = q.bill;
                 }
                 if let Some(mut act) = best_act.filter(|_| active_hours.is_finite()) {
-                    let mut batch = task.goal.as_ref().and_then(|goal| {
-                        hunts.measure(catalog, act, goal, remaining, token)
-                    });
+                    let mut batch = task
+                        .goal
+                        .as_ref()
+                        .and_then(|goal| hunts.measure(catalog, act, goal, remaining, token));
                     let mut quote = match &batch {
                         Some(b) => prices.quote(&b.inputs, b.hours),
                         None => prices.quote(&act.inputs, active_hours),
                     };
-                    if quote.is_none() && batch.is_some()
+                    if quote.is_none()
+                        && batch.is_some()
                         && let Some(goal) = task.goal.as_ref()
                         && let Some((alternative, measured, bill)) = hunts.fallback(
                             catalog,
                             eval_rates.iter().filter(|other| !std::ptr::eq(*other, act)),
-                            goal, remaining, &mut prices, token,
+                            goal,
+                            remaining,
+                            &mut prices,
+                            token,
                         )
                     {
                         act = alternative;
@@ -4875,7 +5397,9 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         );
                     }
                     if let Some(mut bill) = quote {
-                        let journal = batch.as_ref().map_or(act.journal_xp_per_hr * active_hours, |b| b.journal);
+                        let journal = batch
+                            .as_ref()
+                            .map_or(act.journal_xp_per_hr * active_hours, |b| b.journal);
                         if journal > 0. {
                             bill.journal = Some((act.target_id.clone(), journal));
                         }
@@ -4883,7 +5407,9 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         bill.supplied_treats = ranching_treats(act).cloned();
                         bill.active_hours = active_hours;
                         bill.setup = act.action_setup.clone();
-                        bill.actions = batch.as_ref().map_or(act.actions_per_hr * active_hours, |b| b.catches);
+                        bill.actions = batch
+                            .as_ref()
+                            .map_or(act.actions_per_hr * active_hours, |b| b.catches);
                         supply_bill = bill;
                     } else {
                         if !include_locked_rows {
@@ -4913,66 +5439,75 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     f64::INFINITY
                 };
 
-                let chain_root = if task.linked_task.is_some()
-                    || linked_targets.contains(task.id.as_str())
-                {
-                    Some(resolve_chain_root(&task.id))
-                } else {
-                    None
-                };
+                let chain_root =
+                    if task.linked_task.is_some() || linked_targets.contains(task.id.as_str()) {
+                        Some(resolve_chain_root(&task.id))
+                    } else {
+                        None
+                    };
 
-                out_items.push((orig_idx, MasteryRushTaskRow {
-                    task_id: task.id.clone(),
-                    category_id: task.category.clone(),
-                    category_name: cat_name,
-                    points,
-                    title,
-                    detail,
-                    current_progress: cur_prog,
-                    target_progress: max_prog,
-                    remaining_progress: remaining,
-                    status,
-                    lock_reason,
-                    linked_chain_root_id: chain_root,
-                    best_activity_name: training_label.or_else(|| best_act.map(|a| a.display_name.clone())),
-                    best_activity_icon: best_act.map(|a| a.icon.clone()),
-                    best_activity_target: best_act.map(|a| a.target.clone()).or_else(||{
-                        let w = supply_bill.training.as_ref()?;
-                        (w.legs.len()==1).then(||ChainTarget::SkillAction(w.legs[0].target.clone()))
-                    }),
-                    priority_fish_name: best_act.and_then(|a| a.priority_fish_name.clone()),
-                    progress_per_hour: rate_hr,
-                    estimated_hours: if estimated_hours.is_finite() {
-                        estimated_hours
-                    } else {
-                        -1.0
+                out_items.push((
+                    orig_idx,
+                    MasteryRushTaskRow {
+                        task_id: task.id.clone(),
+                        category_id: task.category.clone(),
+                        category_name: cat_name,
+                        points,
+                        title,
+                        detail,
+                        current_progress: cur_prog,
+                        target_progress: max_prog,
+                        remaining_progress: remaining,
+                        status,
+                        lock_reason,
+                        linked_chain_root_id: chain_root,
+                        best_activity_name: training_label
+                            .or_else(|| best_act.map(|a| a.display_name.clone())),
+                        best_activity_icon: best_act.map(|a| a.icon.clone()),
+                        best_activity_target: best_act.map(|a| a.target.clone()).or_else(|| {
+                            let w = supply_bill.training.as_ref()?;
+                            (w.legs.len() == 1)
+                                .then(|| ChainTarget::SkillAction(w.legs[0].target.clone()))
+                        }),
+                        priority_fish_name: best_act.and_then(|a| a.priority_fish_name.clone()),
+                        progress_per_hour: rate_hr,
+                        estimated_hours: if estimated_hours.is_finite() {
+                            estimated_hours
+                        } else {
+                            -1.0
+                        },
+                        incremental_hours: if estimated_hours.is_finite() {
+                            estimated_hours
+                        } else {
+                            -1.0
+                        },
+                        points_per_hour,
+                        hours_per_point: if hours_per_point.is_finite() {
+                            hours_per_point
+                        } else {
+                            -1.0
+                        },
+                        includes_upstream_crafting: supply_bill.hours > 0.0,
+                        upstream_time_share: supply_bill.hours / estimated_hours.max(1e-12),
+                        active_hours: if active_hours.is_finite() {
+                            active_hours
+                        } else {
+                            0.0
+                        },
+                        prep_hours: supply_bill.hours,
+                        bank_inputs: supply_bill.bank_inputs.clone(),
+                        prep_steps: supply_bill.prep_steps.clone(),
+                        supply_bill,
+                        in_recommended_plan: false,
+                        cumulative_hours: 0.0,
+                        cumulative_points: 0,
+                        unlocked_at_level: None,
+                        level_after_step: None,
+                        xp_gained_during_step: 0.0,
+                        thieving_advisory: best_act.and_then(|a| a.thieving_advisory.clone()),
                     },
-                    incremental_hours: if estimated_hours.is_finite() {
-                        estimated_hours
-                    } else {
-                        -1.0
-                    },
-                    points_per_hour,
-                    hours_per_point: if hours_per_point.is_finite() {
-                        hours_per_point
-                    } else {
-                        -1.0
-                    },
-                    includes_upstream_crafting: supply_bill.hours > 0.0,
-                    upstream_time_share: supply_bill.hours / estimated_hours.max(1e-12),
-                    active_hours: if active_hours.is_finite() { active_hours } else { 0.0 },
-                    prep_hours: supply_bill.hours,
-                    bank_inputs: supply_bill.bank_inputs.clone(),
-                    prep_steps: supply_bill.prep_steps.clone(),
-                    supply_bill,
-                    in_recommended_plan: false,
-                    cumulative_hours: 0.0,
-                    cumulative_points: 0,
-                    unlocked_at_level: None,
-                    level_after_step: None,
-                    xp_gained_during_step: 0.0,
-                    thieving_advisory: best_act.and_then(|a| a.thieving_advisory.clone()),
-                }, xp_rate));
+                    xp_rate,
+                ));
             }
             if emit_chunk_progress {
                 let done = scored_count
@@ -4986,7 +5521,10 @@ fn plan_mastery_with_handoff_cost_and_progress(
         let mut collected: Vec<(usize, MasteryRushTaskRow, f64)> =
             Vec::with_capacity(active_tasks.len());
         let chunk_size = if active_tasks.len() > 24 { 2 } else { 1 };
-        let chunks: Vec<_> = active_tasks.par_chunks(chunk_size).map(score_chunk).collect();
+        let chunks: Vec<_> = active_tasks
+            .par_chunks(chunk_size)
+            .map(score_chunk)
+            .collect();
         for (mut items, mut blocked) in chunks {
             collected.append(&mut items);
             blocked_inputs.append(&mut blocked);
@@ -5103,11 +5641,15 @@ fn plan_mastery_with_handoff_cost_and_progress(
         let first_task = |group: &SpotGroupSteps| {
             group.1.first().map_or((false, ""), |(i, _)| {
                 let row = &stage_rows[*i];
-                (skill_id == "MelvorBase:Hunting" && row.supply_bill.training.is_some(), row.task_id.as_str())
+                (
+                    skill_id == "MelvorBase:Hunting" && row.supply_bill.training.is_some(),
+                    row.task_id.as_str(),
+                )
             })
         };
         chosen_groups.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| first_task(a).cmp(&first_task(b)))
+            a.0.total_cmp(&b.0)
+                .then_with(|| first_task(a).cmp(&first_task(b)))
         });
 
         (reachable, chosen_groups)
@@ -5184,19 +5726,34 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         continue;
                     }
                     {
-                        let (_,max_p,ok,title)=if let Some(cond)=&task.condition_goal {
-                            evaluate_condition_goal_progress(catalog,&working_profile,cond)
-                        } else if let Some(goal)=&task.goal {
-                            (0.,goal_max_progress(goal).unwrap_or(1.),false,describe_active_goal(catalog,goal))
+                        let (_, max_p, ok, title) = if let Some(cond) = &task.condition_goal {
+                            evaluate_condition_goal_progress(catalog, &working_profile, cond)
+                        } else if let Some(goal) = &task.goal {
+                            (
+                                0.,
+                                goal_max_progress(goal).unwrap_or(1.),
+                                false,
+                                describe_active_goal(catalog, goal),
+                            )
                         } else {
-                            let triggered=working_profile.mastery_guild_task_progress.get(skill_id)
-                                .and_then(|m|m.get(&task.id)).is_some_and(|p|p.trigger_met);
-                            if !triggered {continue;}
-                            let title=rows.iter().find(|r|r.task_id==task.id).map_or_else(||task.id.clone(),|r|r.title.clone());
-                            (0.,1.,true,title)
+                            let triggered = working_profile
+                                .mastery_guild_task_progress
+                                .get(skill_id)
+                                .and_then(|m| m.get(&task.id))
+                                .is_some_and(|p| p.trigger_met);
+                            if !triggered {
+                                continue;
+                            }
+                            let title = rows
+                                .iter()
+                                .find(|r| r.task_id == task.id)
+                                .map_or_else(|| task.id.clone(), |r| r.title.clone());
+                            (0., 1., true, title)
                         };
-                        if ok || working_goal_prog.get(task.id.as_str())
-                            .is_some_and(|(cur, max, _)| cur >= max)
+                        if ok
+                            || working_goal_prog
+                                .get(task.id.as_str())
+                                .is_some_and(|(cur, max, _)| cur >= max)
                         {
                             let cat = catalog.mastery_guild_categories.get(&task.category);
                             let cat_name = cat.map_or_else(
@@ -5260,12 +5817,21 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     &format!("Optimizing route (pass {})…", stage + 1),
                 );
                 refresh_rates |= grant_projected_ranks(
-                    catalog, &mut working_profile, skill_id, &all_ranks, earned_points + cum_pts,
+                    catalog,
+                    &mut working_profile,
+                    skill_id,
+                    &all_ranks,
+                    earned_points + cum_pts,
                 );
             }
             if refresh_rates {
                 working_rates = probes.guild.rates(
-                    catalog, &working_profile, skill_id, min_thieving_success, cache, token,
+                    catalog,
+                    &working_profile,
+                    skill_id,
+                    min_thieving_success,
+                    cache,
+                    token,
                 )?;
                 refresh_rates = false;
             }
@@ -5280,8 +5846,15 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 let mut limit = screen_hours;
                 loop {
                     let scored = score_tasks_at_state(
-                        &working_profile, &ranching, &working_rates, &working_goal_prog,
-                        &completed_in_plan, true, limit, initial_hours + cum_h, false,
+                        &working_profile,
+                        &ranching,
+                        &working_rates,
+                        &working_goal_prog,
+                        &completed_in_plan,
+                        true,
+                        limit,
+                        initial_hours + cum_h,
+                        false,
                     );
                     if token.is_cancelled() {
                         return Err(SimError::Cancelled);
@@ -5296,7 +5869,10 @@ fn plan_mastery_with_handoff_cost_and_progress(
                 }
             };
             screen_hours = if stage_reachable && handoff_cost >= 0. {
-                chosen_groups.iter().map(|(h, _)| h + handoff_cost).sum::<f64>()
+                chosen_groups
+                    .iter()
+                    .map(|(h, _)| h + handoff_cost)
+                    .sum::<f64>()
             } else {
                 f64::INFINITY
             };
@@ -5322,27 +5898,42 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     let ridx = *ridx;
                     let inc_h = *inc_h;
                     let current = &stage_rows[ridx];
-                    let journal_level = |p: &PlayerProfile| current.supply_bill.journal.as_ref()
-                        .and_then(|(id, _)| p.hunting_journal.get(id))
-                        .map_or(1, |j| j.journal_level);
+                    let journal_level = |p: &PlayerProfile| {
+                        current
+                            .supply_bill
+                            .journal
+                            .as_ref()
+                            .and_then(|(id, _)| p.hunting_journal.get(id))
+                            .map_or(1, |j| j.journal_level)
+                    };
                     let prev_journal_level = journal_level(&working_profile);
                     current
                         .supply_bill
                         .commit(catalog, &mut working_profile, &previous_bill);
                     if let Some(work) = &current.supply_bill.training {
-                        work.project(catalog, &mut working_profile).map_err(SimError::InvalidTarget)?;
+                        work.project(catalog, &mut working_profile)
+                            .map_err(SimError::InvalidTarget)?;
                     }
-                    if let (Some(outcome), Some(ChainTarget::Passive(target))) =
-                        (&current.supply_bill.passive_result, &current.best_activity_target)
-                    {
+                    if let (Some(outcome), Some(ChainTarget::Passive(target))) = (
+                        &current.supply_bill.passive_result,
+                        &current.best_activity_target,
+                    ) {
                         project_passive(
-                            catalog, &mut working_profile, &mut ranching, skill_id,
-                            target.target_id(), outcome, &mut working_goal_prog,
+                            catalog,
+                            &mut working_profile,
+                            &mut ranching,
+                            skill_id,
+                            target.target_id(),
+                            outcome,
+                            &mut working_goal_prog,
                         );
                     }
                     let mut incremental_bill = current.supply_bill.clone();
-                    incremental_bill.pens = incremental_bill.passive_result.take()
-                        .as_deref().and_then(ranching::Pens::from_result);
+                    incremental_bill.pens = incremental_bill
+                        .passive_result
+                        .take()
+                        .as_deref()
+                        .and_then(ranching::Pens::from_result);
                     incremental_bill.needs.retain(|id, n| {
                         *n = n.saturating_sub(previous_bill.needs.get(id).copied().unwrap_or(0));
                         *n > 0
@@ -5363,20 +5954,22 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     previous_active = active_hours;
                     let spot_xp_per_hr = stage_xp_rates[ridx];
                     let prev_step_lvl = working_level;
-                    let step_xp_gain = if matches!(current.best_activity_target, Some(ChainTarget::Passive(_))) {
-                        // Parallel harvests can advance a linked milestone at the same wall time.
-                        let total = active_hours * spot_xp_per_hr;
-                        let gain = (total - previous_passive_xp).max(0.);
-                        previous_passive_xp = total;
-                        gain
-                    } else if skill_id != "MelvorBase:Combat" && spot_xp_per_hr > 0.0 {
-                        active_inc * spot_xp_per_hr
-                    } else {
-                        0.0
-                    };
+                    let step_xp_gain =
+                        if matches!(current.best_activity_target, Some(ChainTarget::Passive(_))) {
+                            // Parallel harvests can advance a linked milestone at the same wall time.
+                            let total = active_hours * spot_xp_per_hr;
+                            let gain = (total - previous_passive_xp).max(0.);
+                            previous_passive_xp = total;
+                            gain
+                        } else if skill_id != "MelvorBase:Combat" && spot_xp_per_hr > 0.0 {
+                            active_inc * spot_xp_per_hr
+                        } else {
+                            0.0
+                        };
                     if step_xp_gain > 0.0 {
                         working_xp += step_xp_gain;
-                        working_level = standard_level_from_xp(working_xp, MAX_LIVE_SKILL_LEVEL).max(working_level);
+                        working_level = standard_level_from_xp(working_xp, MAX_LIVE_SKILL_LEVEL)
+                            .max(working_level);
                         working_profile.set_skill_progress(skill_id, working_level, working_xp);
                     }
 
@@ -5397,11 +5990,14 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         // A journal leg can also make catches on several animals.
                         // Use the measured task counters once, across the whole leg.
                         for (id, amount) in &work.hunting_increments {
-                            if let Some((progress, max, false)) = working_goal_prog.get_mut(id.as_str()) {
+                            if let Some((progress, max, false)) =
+                                working_goal_prog.get_mut(id.as_str())
+                            {
                                 *progress = (*progress + *amount as f64).min(*max);
                             }
                         }
-                    } else if current.supply_bill.passive_result.is_none() && active_inc > 0.0
+                    } else if current.supply_bill.passive_result.is_none()
+                        && active_inc > 0.0
                         && let Some(activity) = working_rates.iter().find(|activity| {
                             Some(&activity.target) == current.best_activity_target.as_ref()
                                 && activity.action_setup == current.supply_bill.setup
@@ -5461,7 +6057,11 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     // A supply purchase can unlock a method or change its bonuses
                     // before the next milestone in this same group.
                     refresh_rates = current.supply_bill.passive_result.is_some()
-                        || current.supply_bill.training.as_ref().is_some_and(|w|!w.legs.is_empty())
+                        || current
+                            .supply_bill
+                            .training
+                            .as_ref()
+                            .is_some_and(|w| !w.legs.is_empty())
                         || !current.supply_bill.purchases.is_empty()
                         || working_level != prev_step_lvl
                         || journal_level(&working_profile) != prev_journal_level
@@ -5500,19 +6100,33 @@ fn plan_mastery_with_handoff_cost_and_progress(
                     req.use_bank_stock,
                     cache,
                     token,
-                ).with_probes(probes);
+                )
+                .with_probes(probes);
                 let xp_needed = next_unlock_lvl.map_or(0.0, |lvl| {
                     (standard_xp_for_level(lvl) - working_xp).max(0.0)
                 });
                 let bridge_batches;
-                let bridge_rates: &[ActivityRate] = if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching") {
-                    bridge_batches = working_rates.iter().flat_map(|a| {
-                        passive_batches(catalog, &ranching, &working_profile, a, None, xp_needed, token, initial_hours + cum_h)
-                    }).collect::<Vec<_>>();
-                    &bridge_batches
-                } else {
-                    &working_rates
-                };
+                let bridge_rates: &[ActivityRate] =
+                    if matches!(skill_id, "MelvorBase:Farming" | "MelvorBase:Ranching") {
+                        bridge_batches = working_rates
+                            .iter()
+                            .flat_map(|a| {
+                                passive_batches(
+                                    catalog,
+                                    &ranching,
+                                    &working_profile,
+                                    a,
+                                    None,
+                                    xp_needed,
+                                    token,
+                                    initial_hours + cum_h,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        &bridge_batches
+                    } else {
+                        &working_rates
+                    };
                 let best_xp_act = bridge_rates
                     .iter()
                     .filter(|a| {
@@ -5541,15 +6155,21 @@ fn plan_mastery_with_handoff_cost_and_progress(
                         supply_bill.setup = xp_act.action_setup.clone();
                         if xp_act.journal_xp_per_hr > 0. {
                             supply_bill.journal = Some((
-                                xp_act.target_id.clone(), xp_act.journal_xp_per_hr * supply_bill.active_hours,
+                                xp_act.target_id.clone(),
+                                xp_act.journal_xp_per_hr * supply_bill.active_hours,
                             ));
                         }
                         supply_bill.commit(catalog, &mut working_profile, &Default::default());
                         supply_bill.supplied_treats = ranching_treats(xp_act).cloned();
                         if let Some(outcome) = &xp_act.passive_result {
                             project_passive(
-                                catalog, &mut working_profile, &mut ranching, skill_id,
-                                &xp_act.target_id, outcome, &mut working_goal_prog,
+                                catalog,
+                                &mut working_profile,
+                                &mut ranching,
+                                skill_id,
+                                &xp_act.target_id,
+                                outcome,
+                                &mut working_goal_prog,
                             );
                         } else if supply_bill.active_hours > 0.0 {
                             credit_incidental_task_progress(
@@ -5569,9 +6189,12 @@ fn plan_mastery_with_handoff_cost_and_progress(
                             format!("{} ({:.0} XP/hr)", xp_act.display_name, xp_act.xp_per_hr);
                         supply_bill.annotate(&mut detail);
                         cum_h += bridge_h;
-                        let xp_gain = xp_act.batch_hours.map_or(xp_needed, |h| h * xp_act.xp_per_hr);
+                        let xp_gain = xp_act
+                            .batch_hours
+                            .map_or(xp_needed, |h| h * xp_act.xp_per_hr);
                         working_xp = target_xp + (xp_gain - xp_needed).max(0.);
-                        working_level = standard_level_from_xp(working_xp, MAX_LIVE_SKILL_LEVEL).max(target_lvl);
+                        working_level = standard_level_from_xp(working_xp, MAX_LIVE_SKILL_LEVEL)
+                            .max(target_lvl);
                         working_profile.set_skill_progress(skill_id, working_level, working_xp);
                         recommended_steps.push(MasteryRushTaskRow {
                             task_id: format!("level_bridge:{skill_id}:{target_lvl}"),
@@ -5803,9 +6426,21 @@ mod audit_phase2_tests {
                 category: None,
             },
         );
-        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Slayer", 1), Some(10));
-        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Prayer", 1), Some(7));
-        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Magic", 1), Some(5));
-        assert_eq!(find_next_skill_unlock_level(&catalog, "MelvorBase:Ranching", 1), Some(8));
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Slayer", 1),
+            Some(10)
+        );
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Prayer", 1),
+            Some(7)
+        );
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Magic", 1),
+            Some(5)
+        );
+        assert_eq!(
+            find_next_skill_unlock_level(&catalog, "MelvorBase:Ranching", 1),
+            Some(8)
+        );
     }
 }

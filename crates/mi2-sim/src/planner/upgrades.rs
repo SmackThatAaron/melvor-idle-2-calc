@@ -19,7 +19,7 @@ use crate::optimizer::{equip_item_safely, equip_toolbelt_safely, strip_toolbelt_
 use crate::runner::SimJobToken;
 use crate::skills::{
     ProgressionMode, SkillActionTarget, SkillTrialOutcome, available_minor_nodes,
-    simulate_astrology_to_knowledge,
+    simulate_astrology_to_knowledge_with_token,
 };
 
 mod account;
@@ -750,7 +750,36 @@ pub fn simulate_study_to_knowledge(
     max_duration_hours: f64,
     rng: &mut Xoshiro256PlusPlus,
 ) -> SkillTrialOutcome {
+    simulate_study_to_knowledge_with_token(
+        catalog,
+        profile,
+        constellation_id,
+        target_knowledge,
+        max_duration_hours,
+        rng,
+        None,
+    )
+}
+
+/// Exact Knowledge boundary using normal Astrology actions with cooperative cancellation.
+pub fn simulate_study_to_knowledge_with_token(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    constellation_id: &str,
+    target_knowledge: f64,
+    max_duration_hours: f64,
+    rng: &mut Xoshiro256PlusPlus,
+    cancel_token: Option<&SimJobToken>,
+) -> SkillTrialOutcome {
     use crate::skills::StopReason;
+    if cancel_token.is_some_and(SimJobToken::is_cancelled) {
+        return SkillTrialOutcome {
+            skill_id: ASTROLOGY.into(),
+            target_id: constellation_id.into(),
+            stop_reason: StopReason::Cancelled,
+            ..SkillTrialOutcome::default()
+        };
+    }
     if !target_knowledge.is_finite()
         || target_knowledge < 0.0
         || !max_duration_hours.is_finite()
@@ -781,13 +810,14 @@ pub fn simulate_study_to_knowledge(
             ..SkillTrialOutcome::default()
         };
     }
-    simulate_astrology_to_knowledge(
+    simulate_astrology_to_knowledge_with_token(
         catalog,
         profile,
         constellation_id,
         target_knowledge,
         max_duration_hours,
         rng,
+        cancel_token,
     )
 }
 
@@ -861,10 +891,7 @@ fn hunting_setups(
                         }
                         if !training.contains_key(&skill_id) {
                             let computed = combat_training_options_with_token(
-                                catalog,
-                                profile,
-                                &skill_id,
-                                token,
+                                catalog, profile, &skill_id, token,
                             );
                             if token.is_some_and(SimJobToken::is_cancelled) {
                                 return candidates;
@@ -2037,8 +2064,12 @@ mod weight_tests {
         let cancelled = SimJobToken::new();
         cancelled.cancel();
 
-        let opts =
-            combat_training_options_with_token(&catalog, &profile, "MelvorBase:Attack", Some(&cancelled));
+        let opts = combat_training_options_with_token(
+            &catalog,
+            &profile,
+            "MelvorBase:Attack",
+            Some(&cancelled),
+        );
         assert!(opts.is_empty());
 
         let mut memo = UpgradeMemo::default();
@@ -2115,7 +2146,9 @@ mod weight_tests {
             requirements: vec![],
             display_requirements: vec![],
         };
-        catalog.hunting_animals.insert(animal.id.clone(), animal.clone());
+        catalog
+            .hunting_animals
+            .insert(animal.id.clone(), animal.clone());
 
         let mut profile = PlayerProfile::default();
         profile.set_skill_level("MelvorBase:Attack", 1);

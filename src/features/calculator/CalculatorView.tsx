@@ -112,6 +112,7 @@ import {
   isTier1DisabledEntity,
 } from "./TargetPicker";
 import { UpgradeRoiWidget } from "./UpgradeRoiWidget";
+import { syncLegacyEquippedMirrors } from "../profile/legacyEquipped";
 
 export interface CalculatorViewProps {
   searchRequest?: number;
@@ -993,13 +994,34 @@ export function CalculatorView({
     (_node: NodeReport, byproductItemIds: string[], keep: boolean) => {
       setOverrideBundle((prev) => {
         const baseOverrides =
-          prev.targetKey === currentTargetKey ? prev.nodeOverrides : {};
+          prev.targetKey === currentTargetKey ? { ...prev.nodeOverrides } : {};
         const baseKeep = new Set(
           prev.targetKey === currentTargetKey ? prev.keepByproducts : [],
         );
+        const globalKeep = profile.keep_items ?? [];
         for (const bid of byproductItemIds) {
-          if (keep) baseKeep.add(bid);
-          else baseKeep.delete(bid);
+          if (keep) {
+            baseKeep.add(bid);
+            baseOverrides[bid] = {
+              ...(baseOverrides[bid] ?? {}),
+              keep_byproduct: true,
+            };
+          } else {
+            baseKeep.delete(bid);
+            if (globalKeep.includes(bid)) {
+              baseOverrides[bid] = {
+                ...(baseOverrides[bid] ?? {}),
+                keep_byproduct: false,
+              };
+            } else if (baseOverrides[bid]) {
+              const { keep_byproduct: _removed, ...rest } = baseOverrides[bid];
+              if (Object.keys(rest).length === 0) {
+                delete baseOverrides[bid];
+              } else {
+                baseOverrides[bid] = rest;
+              }
+            }
+          }
         }
         return {
           targetKey: currentTargetKey,
@@ -1008,7 +1030,7 @@ export function CalculatorView({
         };
       });
     },
-    [currentTargetKey],
+    [currentTargetKey, profile.keep_items],
   );
 
   const handleToggleDropKeep = useCallback(
@@ -1285,13 +1307,13 @@ export function CalculatorView({
               },
             },
           }
-        : {
+        : syncLegacyEquippedMirrors({
             ...profile,
             skill_loadouts: {
               ...profile.skill_loadouts,
               [skill_id]: recommended_loadout,
             },
-          };
+          });
     const seq = autoEquipSeqRef.current;
     setSavingAutoEquip(true);
     onChangeProfile(next);
@@ -1410,10 +1432,35 @@ export function CalculatorView({
       }
 
       if (skillDto?.is_combat || activeModeSkillId === "MelvorBase:Combat") {
+        const combatAreaMap = new Map((catalog.combat_areas ?? []).map((a) => [a.id, a]));
         const picks: QuickPick[] = [];
         for (const e of catalog.enemies) {
           if (isTier1DisabledEntity(e.id, e.display_name)) continue;
-          const evalReq = evaluateRequirementsLocal(e.requirements, profile, catalog);
+          const areas = (e.area_ids ?? [])
+            .map((aid) => combatAreaMap.get(aid))
+            .filter((a): a is NonNullable<typeof a> => Boolean(a));
+          let chosenArea = areas[0] ?? null;
+          let evalReq = chosenArea
+            ? evaluateRequirementsLocal(
+                [...chosenArea.unlock_requirements, ...e.requirements],
+                profile,
+                catalog,
+              )
+            : evaluateRequirementsLocal(e.requirements, profile, catalog);
+          if (chosenArea && !evalReq.unlocked) {
+            for (const candidate of areas.slice(1)) {
+              const candEval = evaluateRequirementsLocal(
+                [...candidate.unlock_requirements, ...e.requirements],
+                profile,
+                catalog,
+              );
+              if (candEval.unlocked) {
+                chosenArea = candidate;
+                evalReq = candEval;
+                break;
+              }
+            }
+          }
           if (!previewLocked && !evalReq.unlocked) continue;
           const maxLv = Math.max(1, ...Object.values(e.levels));
           picks.push({
@@ -1421,7 +1468,9 @@ export function CalculatorView({
             label: e.display_name,
             subtitle: `Lv ${maxLv} Enemy`,
             iconUrl: e.icon_url,
-            target: { Combat: { Enemy: e.id } },
+            target: chosenArea
+              ? { Combat: { EnemyInArea: { enemy_id: e.id, area_id: chosenArea.id } } }
+              : { Combat: { Enemy: e.id } },
             reqLevel: maxLv,
             skillId: activeModeSkillId,
           });
@@ -1731,7 +1780,7 @@ export function CalculatorView({
                   chainRequest={chainRequest}
                   catalog={catalog}
                   profile={profile}
-                  previewLocked={previewLocked}
+                  previewLocked={previewLocked || isLocalPreview}
                   reportMatchesRequest={reportMatchesRequest}
                   nodeOverrides={nodeOverrides}
                   keepByproducts={keepByproducts}
@@ -1758,7 +1807,7 @@ export function CalculatorView({
                   chainRequest={chainRequest}
                   catalog={catalog}
                   profile={profile}
-                  previewLocked={previewLocked}
+                  previewLocked={previewLocked || isLocalPreview}
                   onSwapSource={(node,id)=>{ if (companion && !pinnedBaseline) pin(); handleSwapSource(node,id); }}
                   onResetSourceOverride={handleResetSourceOverride}
                   onSavePreferredSource={handleSavePreferredSource}
@@ -1865,7 +1914,7 @@ export function CalculatorView({
               chainRequest={chainRequest}
               catalog={catalog}
               profile={profile}
-              previewLocked={previewLocked}
+              previewLocked={previewLocked || isLocalPreview}
               onSwapSource={(node,id)=>{ if (companion && !pinnedBaseline) pin(); handleSwapSource(node,id); }}
               onResetSourceOverride={handleResetSourceOverride}
               onSavePreferredSource={handleSavePreferredSource}
@@ -1910,8 +1959,8 @@ export function CalculatorView({
           {report ? (
             <div className="grid grid-cols-3 gap-2 text-xs">
               <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
-                <div className="text-[10px] text-[var(--mi2-text-dim)]">P10 (Lucky)</div>
-                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-emerald)]">
+                <div className="text-[10px] text-[var(--mi2-text-dim)]">P10 (Unlucky)</div>
+                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text-muted)]">
                   {formatCompact(report.target_xp_per_hr_dist.p10)} XP/hr
                 </div>
                 <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
@@ -1928,8 +1977,8 @@ export function CalculatorView({
                 </div>
               </div>
               <div className="rounded-lg border border-[var(--mi2-border)] bg-[var(--mi2-bg)]/70 p-2.5">
-                <div className="text-[10px] text-[var(--mi2-text-dim)]">P90 (Unlucky)</div>
-                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-text-muted)]">
+                <div className="text-[10px] text-[var(--mi2-text-dim)]">P90 (Lucky)</div>
+                <div className="mi2-mono mt-0.5 font-semibold text-[var(--mi2-emerald)]">
                   {formatCompact(report.target_xp_per_hr_dist.p90)} XP/hr
                 </div>
                 <div className="mi2-mono text-[10.5px] text-[var(--mi2-gold)]">
@@ -2489,7 +2538,7 @@ export function CalculatorView({
           {renderWidget("chain")}
         </section>}
         <div className="plan-tools">
-          <span>{formatNumber(reportMatchesRequest && report ? report.trials_completed : trialDepth)} trials · {denominator==="ActiveTime"?"Active time":"Wall-clock"} · {progressionMode==="Dynamic"?"Dynamic levels":"Frozen snapshot"}{previewLocked?" · What-if":""}{cachedFromAtMs && reportMatchesRequest ? " · Cached " + formatCacheAge(cachedFromAtMs) : ""}</span>
+          <span>{formatNumber(reportMatchesRequest && report ? report.trials_completed : trialDepth)} trials · {denominator==="ActiveTime"?"Active time":"Wall-clock"} · {progressionMode==="Dynamic"?"Dynamic levels":"Frozen snapshot"}{previewLocked || isLocalPreview ? " · What-if" : ""}{cachedFromAtMs && reportMatchesRequest ? " · Cached " + formatCacheAge(cachedFromAtMs) : ""}</span>
 
           {selectedTarget && <button aria-expanded={showDetails} onClick={()=>{ setShowDetails(v=>!v); setSubTab("tree"); }}>Step details{warningCount ? " ("+warningCount+")":""}</button>}
           {selectedTarget && !showOptions && <button disabled={isRunning} onClick={()=>{if (chainRequest && listenersReady) void launchChainSim(chainRequest,{forceRefresh:true})}}>

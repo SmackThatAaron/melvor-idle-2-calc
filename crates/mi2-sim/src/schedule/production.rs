@@ -21,7 +21,7 @@ impl Production {
         }
         self.net_gp -= result.direct_gp_cost as f64;
         for (id, q) in result.products.iter().chain(&result.byproducts) {
-            self.net_gp += *q as f64 * item_sell_price_gp(catalog, id);
+            self.net_gp += *q as f64 * item_drop_value_gp(catalog, id).0;
         }
         for (id, q) in result
             .ingredients_consumed
@@ -153,6 +153,8 @@ impl ProductionRun<'_> {
             let group = ledgers.states.iter().position(|s| {
                 s.inventory == other.inventory
                     && s.profile.owned_pool.currencies == other.profile.owned_pool.currencies
+                    && s.profile.farming.plot_assignments == other.profile.farming.plot_assignments
+                    && s.profile.ranching.enclosures == other.profile.ranching.enclosures
                     && s.passive == other.passive
                     && s.orders == other.orders
             });
@@ -224,7 +226,10 @@ impl ProductionRun<'_> {
                 self.run(s, start..horizon, seed);
             }
         }
-        ledgers.states.iter().any(|s| !s.passive.deliveries.is_empty())
+        ledgers
+            .states
+            .iter()
+            .any(|s| !s.passive.deliveries.is_empty())
     }
 
     fn run(&self, state: &mut CycleState, window: std::ops::Range<f64>, trial: usize) {
@@ -272,6 +277,14 @@ impl ProductionRun<'_> {
             return;
         }
 
+        // Resolve effective per-skill displacement flags from `req` (NOT `active_working_profile`,
+        // which intentionally clears them to `false` so active work only loses actually-displaced slots).
+        state.profile.farming.displace_global_buffs = req
+            .displace_global_buffs
+            .unwrap_or(req.profile.farming.displace_global_buffs);
+        state.profile.ranching.displace_global_buffs = req
+            .displace_global_buffs
+            .unwrap_or(req.profile.ranching.displace_global_buffs);
         // The passive and active assignments draw from the same finite wallet.
         let pplan = partition_supply_slots(
             catalog,
@@ -281,6 +294,8 @@ impl ProductionRun<'_> {
             req.displace_global_buffs,
             true,
         );
+        state.profile.farming.displace_global_buffs = false;
+        state.profile.ranching.displace_global_buffs = false;
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(
             req.seed ^ 0xFA12_9901 ^ (trial as u64).wrapping_mul(0xAFE5_72D1_25D8_C453),
         );
@@ -324,6 +339,20 @@ impl ProductionRun<'_> {
             &mut state.inventory,
             &mut timeline,
         );
+        for plot_id in &pplan.displaced_farming_plots {
+            if let Some(plot) = state.profile.farming.plot_assignments.get_mut(plot_id) {
+                plot.recipe_id = None;
+                plot.providing_bonuses = false;
+            }
+        }
+        for land_id in &pplan.displaced_ranching_lands {
+            if let Some(pen) = state.profile.ranching.enclosures.get_mut(land_id) {
+                pen.animals.clear();
+            }
+            if let Some(snap) = state.profile.ranching.snapshot.as_mut() {
+                snap.lands.remove(land_id);
+            }
+        }
         state.spend(&result.currencies_consumed);
         timeline.arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
         state.passive.record(catalog, result);

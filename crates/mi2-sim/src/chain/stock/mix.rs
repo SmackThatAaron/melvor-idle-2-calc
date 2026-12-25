@@ -49,6 +49,7 @@ pub(crate) fn with_stock_supplements(
         &mut choices,
         None,
     );
+    let scope = probes.scope(catalog, req);
     let mut count = 0;
     for node in &base.nodes {
         let Some(parent) = node.parent_idx else {
@@ -76,6 +77,7 @@ pub(crate) fn with_stock_supplements(
         let mut stock = Search {
             catalog,
             req,
+            probes: Some(&scope),
             consumable_path: None,
             remaining: 0,
             trace_costs: false,
@@ -87,7 +89,7 @@ pub(crate) fn with_stock_supplements(
             if alt.source_id == node.source_id
                 || !alt.status.is_unlocked()
                 || alt.expected_quantity_per_action.is_some_and(|q| q <= 0.)
-                || probes.avoided_sources.contains(&alt.source_id)
+                || scope.avoids(&alt.source_id)
                 || !active_recipe(catalog, &alt.kind)
                 || !is_repeatable_source(catalog, &alt)
                 || source_would_cycle(catalog, req, &node.item_id, &alt, &items, &sources)

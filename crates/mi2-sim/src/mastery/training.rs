@@ -221,7 +221,9 @@ pub(super) fn quote(
     let cond = task.condition_goal.as_ref()?;
     let single = match goal_type(cond) {
         discoveries::RARE | discoveries::COLLECTABLE => {
-            return Some(discoveries::quote(catalog, profile, cond, rates, prices, token));
+            return Some(discoveries::quote(
+                catalog, profile, cond, rates, prices, token,
+            ));
         }
         "MelvorBase:HuntingMaxLevelAnimals" | "MelvorBase:HuntingAnimalSpecies" => {
             return Some(hunting(catalog, profile, cond, rates, prices, token));
@@ -825,7 +827,9 @@ fn hunting(
         };
         let setup = rate.action_setup.as_ref().unwrap();
         let (stop_is_species, stop_species_id, stop_count_or_level) = match &stop {
-            StopCondition::HuntingSpecies { species_id, count } => (true, species_id.clone(), *count),
+            StopCondition::HuntingSpecies { species_id, count } => {
+                (true, species_id.clone(), *count)
+            }
             StopCondition::HuntingJournalLevel(lvl) => (false, String::new(), *lvl as u64),
             _ => unreachable!(),
         };

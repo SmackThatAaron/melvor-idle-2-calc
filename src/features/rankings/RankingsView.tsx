@@ -539,6 +539,8 @@ export function RankingsView({
   const activeJobIdRef = useRef<number | null>(null);
   const maxRetiredJobIdRef = useRef(0);
   const pendingLaunchRef = useRef(false);
+  const inFlightLaunchRef = useRef(false);
+  const queuedReqRef = useRef<{ req: RankingRequest; forceRefresh?: boolean } | null>(null);
   const isScanningRef = useRef(false);
   const launchSeqRef = useRef(0);
   const cancelOrUnmountSeqRef = useRef(0);
@@ -678,10 +680,12 @@ export function RankingsView({
 
     return () => {
       active = false;
-      const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+      const wasScanning =
+        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
       isMountedRef.current = false;
       isScanningRef.current = false;
       pendingLaunchRef.current = false;
+      queuedReqRef.current = null;
       cancelOrUnmountSeqRef.current += 1;
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
@@ -756,11 +760,13 @@ export function RankingsView({
           ? requestKeyRef.current
           : buildRankingsCacheKey(req, catalogRef.current);
       const lookup = getCachedOrPriorRankings(cacheKey, req.profile.id);
-      setRowsKey(lookup?.isPrior ? lookup.entry.key : cacheKey);
+      const wasScanningBefore =
+        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
       if (!opts?.forceRefresh && lookup && !lookup.isPrior) {
         const hit = lookup.entry;
-        const wasScanning = isScanningRef.current || pendingLaunchRef.current;
         launchSeqRef.current += 1;
+        cancelOrUnmountSeqRef.current += 1;
+        queuedReqRef.current = null;
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
         if (activeJobIdRef.current !== null) {
@@ -775,6 +781,9 @@ export function RankingsView({
         showingPriorRowsRef.current = false;
         attachedToBackgroundKeyRef.current = null;
         isScanningRef.current = false;
+        if (wasScanningBefore) {
+          void cancelSim("rankings").catch(() => {});
+        }
         releaseForegroundSlot();
         const nextMap = new Map<string, SkillRankingRow>();
         for (const r of hit.value) {
@@ -782,6 +791,7 @@ export function RankingsView({
           nextMap.set(rankingRowKey(r), r);
         }
         rowMapRef.current = nextMap;
+        setRowsKey(cacheKey);
         setRows(Array.from(nextMap.values()));
         setIsScanning(false);
         setWasCancelled(false);
@@ -789,14 +799,9 @@ export function RankingsView({
         setRankError(null);
         setCachedFromAtMs(hit.savedAtMs);
         onSimProgressChangeRef.current?.(null);
-        if (wasScanning) {
-          void cancelSim("rankings").catch(() => {});
-        }
         return;
       }
 
-      const seq = ++launchSeqRef.current;
-      const cancelSnapshot = cancelOrUnmountSeqRef.current;
       if (activeJobIdRef.current !== null) {
         maxRetiredJobIdRef.current = Math.max(
           maxRetiredJobIdRef.current,
@@ -819,11 +824,14 @@ export function RankingsView({
         for (const r of lookup.entry.value) {
           if (!isTier1ForbiddenRow(r)) priorRows.push(r);
         }
-        showingPriorRowsRef.current = priorRows.length > 0;
+        const hasPriorRows = priorRows.length > 0;
+        showingPriorRowsRef.current = hasPriorRows;
+        setRowsKey(hasPriorRows ? lookup.entry.key : cacheKey);
         setRows(priorRows);
-        setCachedFromAtMs(lookup.entry.savedAtMs);
+        setCachedFromAtMs(hasPriorRows ? lookup.entry.savedAtMs : null);
       } else {
         showingPriorRowsRef.current = false;
+        setRowsKey(cacheKey);
         setCachedFromAtMs(null);
         setRows([]);
       }
@@ -832,29 +840,77 @@ export function RankingsView({
       // Single-stream deduplication: if background prewarm is ALREADY computing this exact key,
       // attach to it instead of launching a duplicate competing backend job!
       if (!opts?.forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        launchSeqRef.current += 1;
+        cancelOrUnmountSeqRef.current += 1;
+        queuedReqRef.current = null;
         pendingLaunchRef.current = false;
         attachedToBackgroundKeyRef.current = cacheKey;
+        if (wasScanningBefore) {
+          void cancelSim("rankings").catch(() => {});
+        }
         releaseForegroundSlot();
         return;
       }
 
+      // Serialize overlapping startSkillRankings IPC invokes through a single-slot queue
+      // so rapid edits never acquire backend begin_next_token() out-of-order.
+      if (inFlightLaunchRef.current) {
+        launchSeqRef.current += 1;
+        queuedReqRef.current = { req, forceRefresh: opts?.forceRefresh };
+        attachedToBackgroundKeyRef.current = null;
+        if (!foregroundReleaseRef.current) {
+          foregroundReleaseRef.current = acquireForegroundSim();
+        }
+        return;
+      }
+
+      const seq = ++launchSeqRef.current;
+      const cancelSnapshot = cancelOrUnmountSeqRef.current;
+      inFlightLaunchRef.current = true;
+
       // Acquire foreground priority so any lower-priority background prewarm yields immediately
       // and only ONE simulation runs on the CPU at a time.
       attachedToBackgroundKeyRef.current = null;
-      releaseForegroundSlot();
-      foregroundReleaseRef.current = acquireForegroundSim();
+      if (!foregroundReleaseRef.current) {
+        foregroundReleaseRef.current = acquireForegroundSim();
+      }
       pendingLaunchRef.current = true;
 
       try {
         const started = await startSkillRankings(req);
-        if (!isMountedRef.current || seq !== launchSeqRef.current) {
+        inFlightLaunchRef.current = false;
+
+        if (isMountedRef.current && queuedReqRef.current !== null) {
           maxRetiredJobIdRef.current = Math.max(
             maxRetiredJobIdRef.current,
             started.job_id,
           );
-          if (!isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot) {
-            void cancelSim("rankings").catch(() => {});
-          }
+          eventBufferRef.current.clear();
+          const queued = queuedReqRef.current;
+          queuedReqRef.current = null;
+          void launchRankings(queued.req, { forceRefresh: queued.forceRefresh });
+          return;
+        }
+
+        const cancelledOrUnmounted =
+          !isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot;
+        if (cancelledOrUnmounted) {
+          maxRetiredJobIdRef.current = Math.max(
+            maxRetiredJobIdRef.current,
+            started.job_id,
+          );
+          eventBufferRef.current.clear();
+          queuedReqRef.current = null;
+          void cancelSim("rankings").catch(() => {});
+          return;
+        }
+
+        if (seq !== launchSeqRef.current) {
+          maxRetiredJobIdRef.current = Math.max(
+            maxRetiredJobIdRef.current,
+            started.job_id,
+          );
+          eventBufferRef.current.clear();
           return;
         }
         pendingLaunchRef.current = false;
@@ -882,9 +938,27 @@ export function RankingsView({
           });
         }
       } catch (err) {
-        if (!isMountedRef.current || seq !== launchSeqRef.current) return;
+        inFlightLaunchRef.current = false;
+        if (isMountedRef.current && queuedReqRef.current !== null) {
+          const queued = queuedReqRef.current;
+          queuedReqRef.current = null;
+          void launchRankings(queued.req, { forceRefresh: queued.forceRefresh });
+          return;
+        }
+        const cancelledOrUnmounted =
+          !isMountedRef.current || cancelOrUnmountSeqRef.current !== cancelSnapshot;
+        if (cancelledOrUnmounted || seq !== launchSeqRef.current) {
+          queuedReqRef.current = null;
+          return;
+        }
         pendingLaunchRef.current = false;
         eventBufferRef.current.clear();
+        if (showingPriorRowsRef.current) {
+          showingPriorRowsRef.current = false;
+          rowMapRef.current.clear();
+          setRows([]);
+          setCachedFromAtMs(null);
+        }
         isScanningRef.current = false;
         releaseForegroundSlot();
         setIsScanning(false);
@@ -909,8 +983,11 @@ export function RankingsView({
       if (!isScanningRef.current) return;
       const hit = getCachedRankings(expectedKey);
       if (!hit) return;
-      const wasScanning = isScanningRef.current || pendingLaunchRef.current;
+      const wasScanning =
+        isScanningRef.current || pendingLaunchRef.current || inFlightLaunchRef.current;
       launchSeqRef.current += 1;
+      cancelOrUnmountSeqRef.current += 1;
+      queuedReqRef.current = null;
       pendingLaunchRef.current = false;
       eventBufferRef.current.clear();
       if (activeJobIdRef.current !== null) {
@@ -923,6 +1000,9 @@ export function RankingsView({
       showingPriorRowsRef.current = false;
       attachedToBackgroundKeyRef.current = null;
       isScanningRef.current = false;
+      if (wasScanning) {
+        void cancelSim("rankings").catch(() => {});
+      }
       releaseForegroundSlot();
       const nextMap = new Map<string, SkillRankingRow>();
       for (const r of hit.value) {
@@ -938,9 +1018,6 @@ export function RankingsView({
       setRankError(null);
       setCachedFromAtMs(hit.savedAtMs);
       onSimProgressChangeRef.current?.(null);
-      if (wasScanning) {
-        void cancelSim("rankings").catch(() => {});
-      }
     });
   }, [catalog, requestKey, releaseForegroundSlot]);
 
@@ -972,6 +1049,7 @@ export function RankingsView({
   const stopLocalScanState = useCallback(() => {
     launchSeqRef.current += 1;
     cancelOrUnmountSeqRef.current += 1;
+    queuedReqRef.current = null;
     pendingLaunchRef.current = false;
     attachedToBackgroundKeyRef.current = null;
     eventBufferRef.current.clear();
@@ -1672,7 +1750,7 @@ export function RankingsView({
             <select
               id={skillSelectId}
               aria-label="Filter by skill"
-              value={selectedSkillFilter}
+              value={normalizedSkillId ?? ""}
               onChange={(e) => setSelectedSkillFilter(e.target.value)}
               className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
             >
@@ -2230,11 +2308,12 @@ export function RankingsView({
                         ) : (
                           <span className="mt-1 inline-block h-5 w-5 shrink-0" />
                         )}
+                      <div className="min-w-0 flex-1">
                       <button
                         type="button"
                         disabled={priorRowsVisible}
                         onClick={() => handlePickRow(row)}
-                        className="group flex min-w-0 flex-1 items-start gap-2.5 text-left"
+                        className="group flex w-full min-w-0 items-start gap-2.5 text-left"
                       >
                         <GameIcon
                           iconUrl={iconUrl}
@@ -2290,15 +2369,6 @@ export function RankingsView({
                                 <AlertTriangle className="h-2.5 w-2.5" aria-hidden="true" />
                                 AFK Stall
                               </span>
-                            )}
-                            {row.thieving_advisory && (
-                              <div
-                                className="w-full pt-1"
-                                onClick={(e) => e.stopPropagation()}
-                                onKeyDown={(e) => e.stopPropagation()}
-                              >
-                                <ThievingAdvisoryBadge advisory={row.thieving_advisory} />
-                              </div>
                             )}
                             {row.is_best_stop && (rowCraftUps.length > 0 || rowSteps.length > 1) && (
                               <span
@@ -2483,6 +2553,16 @@ export function RankingsView({
                           )}
                         </div>
                       </button>
+                      {row.thieving_advisory && (
+                        <div
+                          className="pl-[34px] pt-1"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <ThievingAdvisoryBadge advisory={row.thieving_advisory} />
+                        </div>
+                      )}
+                      </div>
                       {isCombat && (
                         <button
                           type="button"

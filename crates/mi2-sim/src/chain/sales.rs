@@ -7,8 +7,10 @@ pub(super) fn currency_sources(
     req: &ChainRequest,
     currency_id: &str,
     path: Option<&str>,
+    probes: Option<&probes::Scope<'_>>,
 ) -> Vec<CandidateSource> {
-    let mut candidates = access::currency_sources_for_chain(catalog, req, currency_id, path, None);
+    let mut candidates =
+        access::currency_sources_for_chain(catalog, req, currency_id, path, probes);
     if !req.funds_gold() || !is_gp_currency(currency_id) {
         return candidates;
     }

@@ -173,10 +173,16 @@ fn showing_locked_xp_methods_keeps_real_ingredient_routes_for_unlocked_methods()
         )
         .unwrap();
     assert_eq!(rows.len(), 2);
-    let preview = rows.iter().find(|r| !r.requirement_status.is_unlocked()).unwrap();
+    let preview = rows
+        .iter()
+        .find(|r| !r.requirement_status.is_unlocked())
+        .unwrap();
     assert!(preview.effective_target_xp_per_hr > 0.);
     let real = rows.iter().find(|r| r.target_id == BAR).unwrap();
-    assert_eq!(real.effective_target_xp_per_hr, regular.effective_target_xp_per_hr);
+    assert_eq!(
+        real.effective_target_xp_per_hr,
+        regular.effective_target_xp_per_hr
+    );
     assert_eq!(real, &regular);
 }
 
@@ -485,20 +491,49 @@ fn money_guide_uses_partial_stock_and_reopens_the_mixed_batch() {
     second.id = SECOND.into();
     second.product = item_qty(SECOND);
     catalog.mining_recipes.insert(SECOND.into(), second);
-    catalog.artisan_recipes.get_mut(BAR).unwrap().ingredients.items.push(item_qty(SECOND));
+    catalog
+        .artisan_recipes
+        .get_mut(BAR)
+        .unwrap()
+        .ingredients
+        .items
+        .push(item_qty(SECOND));
     catalog.acquisition_index = AcquisitionIndex::build(&catalog);
     let mut p = PlayerProfile::default();
     p.owned_pool.set_bank_quantity(ORE, 2);
     let runner = SimRunner::new(Arc::new(catalog), p.clone());
-    let row = runner.rank_skill_methods_with_config(&p, Some(SMITHING), ObjectiveMetric::TrueNetGpPerHr,
-        RankingSimOptions { trials: 8, optimize_owned_gear: false, include_craft_ups: false, ..Default::default() },
-        &SimJobToken::new(), |_| {}).unwrap().pop().unwrap();
+    let row = runner
+        .rank_skill_methods_with_config(
+            &p,
+            Some(SMITHING),
+            ObjectiveMetric::TrueNetGpPerHr,
+            RankingSimOptions {
+                trials: 8,
+                optimize_owned_gear: false,
+                include_craft_ups: false,
+                ..Default::default()
+            },
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
     let settings = row.calculator_settings.unwrap();
     assert!(row.uses_bank_stock);
-    assert_eq!(row.bank_limited_actions, Some(2), "qty={:?} rate={:?} window={:?}",
-        settings.mode, row.actions_per_hr, row.sustainable_hours);
+    assert_eq!(
+        row.bank_limited_actions,
+        Some(2),
+        "qty={:?} rate={:?} window={:?}",
+        settings.mode,
+        row.actions_per_hr,
+        row.sustainable_hours
+    );
     assert_eq!(settings.mode, CalcMode::TargetQuantity(2));
-    assert_eq!(settings.denominator, mi2_sim::chain::RateDenominator::WallClockMax);
+    assert_eq!(
+        settings.denominator,
+        mi2_sim::chain::RateDenominator::WallClockMax
+    );
     let mut req = ChainRequest::new(p, row.target);
     req.mode = settings.mode;
     req.objective = settings.objective;
@@ -508,7 +543,9 @@ fn money_guide_uses_partial_stock_and_reopens_the_mixed_batch() {
     req.afk_schedule = Some(settings.afk_schedule);
     req.stage1_trials = 8;
     req.stage2_trials = 8;
-    let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+    let report = runner
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .unwrap();
     assert_eq!(report.output_quantity, 2.);
     assert!((report.wall_clock_hours * 60. - 14.).abs() < 1e-7);
     assert_eq!(row.true_net_gp_per_hr, report.true_net_gp_per_hr);

@@ -13,6 +13,7 @@ import {
   type ItemSummaryDto,
   type PlayerProfile,
 } from "../../lib/types";
+import { unequipRemovedOwnedItem } from "./legacyEquipped";
 
 export interface OwnedItemsPanelProps {
   catalog: CatalogIndexDto;
@@ -219,13 +220,24 @@ export function OwnedItemsPanel({
     const nextConsumables = { ...profile.owned_pool.consumable_quantities };
     if (owned) {
       set.add(itemId);
-    } else {
-      set.delete(itemId);
-      delete nextBank[itemId];
-      delete nextConsumables[itemId];
+      onChangeProfile({
+        ...profile,
+        owned_pool: {
+          ...profile.owned_pool,
+          owned_items: Array.from(set).sort(),
+          bank_quantities: nextBank,
+          consumable_quantities: nextConsumables,
+        },
+      });
+      return;
     }
+    set.delete(itemId);
+    delete nextBank[itemId];
+    delete nextConsumables[itemId];
+    const unequipped = unequipRemovedOwnedItem(profile, itemId);
     onChangeProfile({
       ...profile,
+      ...unequipped,
       owned_pool: {
         ...profile.owned_pool,
         owned_items: Array.from(set).sort(),

@@ -187,13 +187,20 @@ export function AfkTimelineTab({
     };
   }, [releaseForegroundSlot]);
 
-  const fundedRequest = useMemo(() => chainRequest && ({
-    ...chainRequest,
-    profile,
-    afk_schedule: profile.afk_schedule,
-    fund_gp: true,
-    use_bank_for_submaterials: true,
-  }), [chainRequest, profile]);
+  const effectiveSchedule = chainRequest?.afk_schedule ?? profile.afk_schedule;
+
+  const fundedRequest = useMemo(
+    () =>
+      chainRequest && {
+        ...chainRequest,
+        afk_schedule: effectiveSchedule,
+        fund_gp: true,
+        use_bank_for_submaterials: chainRequest.no_bank_consumables
+          ? false
+          : (chainRequest.use_bank_for_submaterials ?? true),
+      },
+    [chainRequest, effectiveSchedule],
+  );
 
   const matchedFetchedReport =
     fetchedBundle &&
@@ -208,7 +215,7 @@ export function AfkTimelineTab({
     async (forceRefresh = false) => {
       if (!fundedRequest) return;
       const reqSnapshot = fundedRequest;
-      const schedSnapshot = profile.afk_schedule;
+      const schedSnapshot = effectiveSchedule;
       const cacheKey = buildAfkScheduleCacheKey(reqSnapshot, schedSnapshot, catalog);
       const lookup = forceRefresh ? null : getCachedAfkSchedule(cacheKey);
 
@@ -271,7 +278,7 @@ export function AfkTimelineTab({
         release();
       }
     },
-    [fundedRequest, profile.afk_schedule, catalog, releaseForegroundSlot],
+    [fundedRequest, effectiveSchedule, catalog, releaseForegroundSlot],
   );
 
   // Auto-optimize on tab mount / request update if ChainSimulationReport did not already include it

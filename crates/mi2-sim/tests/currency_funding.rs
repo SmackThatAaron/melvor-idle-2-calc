@@ -8,8 +8,8 @@ use mi2_data::{
 use mi2_sim::chain::{
     CalcMode, ChainNodeOverride, ChainRequest, ChainSimulationReport, ChainTarget,
 };
-use mi2_sim::runner::{SimJobToken, SimRunner};
 use mi2_sim::planner::{Goal, PlannerRequest, plan_route};
+use mi2_sim::runner::{SimJobToken, SimRunner};
 use mi2_sim::skills::ProgressionMode;
 use std::sync::Arc;
 const GP: &str = "MelvorBase:GoldPieces";
@@ -254,7 +254,11 @@ fn gift_catalog() -> GameCatalog {
 fn item_goal(id: &str, quantity: u64) -> PlannerRequest {
     PlannerRequest {
         profile: PlayerProfile::default(),
-        goal: Goal::Item { item_id: id.into(), quantity, final_bank: false },
+        goal: Goal::Item {
+            item_id: id.into(),
+            quantity,
+            final_bank: false,
+        },
         max_upgrades: 0,
         setup_hours: 0.,
         excluded_skills: Default::default(),
@@ -264,7 +268,9 @@ fn item_goal(id: &str, quantity: u64) -> PlannerRequest {
 
 fn gift_requirement() -> Requirement {
     Requirement {
-        kind: RequirementKind::QuestComplete { quest_id: "Gift".into() },
+        kind: RequirementKind::QuestComplete {
+            quest_id: "Gift".into(),
+        },
         is_or: false,
     }
 }
@@ -273,7 +279,12 @@ fn gift_requirement() -> Requirement {
 fn planner_claims_earned_reward_before_pricing_a_gated_recipe() {
     let mut c = gift_catalog();
     c.shop_purchases.clear();
-    c.quests.get_mut("Gift").unwrap().rewards.items.push(item_qty(ORE));
+    c.quests
+        .get_mut("Gift")
+        .unwrap()
+        .rewards
+        .items
+        .push(item_qty(ORE));
     let forge = c.artisan_recipes.get_mut("Forge").unwrap();
     forge.requirements.push(gift_requirement());
     forge.ingredients.currencies.push(price(TOKEN));
@@ -283,7 +294,9 @@ fn planner_claims_earned_reward_before_pricing_a_gated_recipe() {
     assert!(plan(&req).fastest.is_none());
     req.profile.claimable_quests.insert("Gift".into());
     let report = plan(&req);
-    let best = report.fastest.unwrap_or_else(|| panic!("{:?}", report.rejected));
+    let best = report
+        .fastest
+        .unwrap_or_else(|| panic!("{:?}", report.rejected));
     assert!(best.upgrades.is_empty());
     assert_eq!(best.steps.len(), 2, "{best:?}");
     assert_eq!(best.steps[0].step.activity_id, "quest:Gift");
@@ -301,22 +314,34 @@ fn quest_gate_unlocks_and_funds_a_required_shop_tier_without_spending_an_upgrade
     pending.is_or = true;
     c.shop_purchases.get_mut("Buy").unwrap().requirements = vec![
         Requirement {
-            kind: RequirementKind::Level { skill_id: SMITHING.into(), level: 99 },
+            kind: RequirementKind::Level {
+                skill_id: SMITHING.into(),
+                level: 99,
+            },
             is_or: false,
         },
         pending,
     ];
-    c.artisan_recipes.get_mut("Forge").unwrap().requirements.push(Requirement {
-        kind: RequirementKind::ShopPurchase { purchase_id: "Buy".into(), amount: 1 },
-        is_or: false,
-    });
+    c.artisan_recipes
+        .get_mut("Forge")
+        .unwrap()
+        .requirements
+        .push(Requirement {
+            kind: RequirementKind::ShopPurchase {
+                purchase_id: "Buy".into(),
+                amount: 1,
+            },
+            is_or: false,
+        });
     let sim = runner(c);
     let mut req = item_goal(FINISHED, 1);
     let plan = |r: &PlannerRequest| plan_route(&sim, r, &SimJobToken::new()).unwrap();
     assert!(plan(&req).fastest.is_none());
     req.profile.claimable_quests.insert("Gift".into());
     let report = plan(&req);
-    let best = report.fastest.unwrap_or_else(|| panic!("{:?}", report.rejected));
+    let best = report
+        .fastest
+        .unwrap_or_else(|| panic!("{:?}", report.rejected));
     assert!(best.upgrades.is_empty());
     assert_eq!(best.steps.len(), 3, "{best:?}");
     assert_eq!(best.steps[0].step.activity_id, "quest:Gift");
@@ -328,14 +353,21 @@ fn quest_gate_unlocks_and_funds_a_required_shop_tier_without_spending_an_upgrade
 fn planner_cannot_repeat_a_pending_reward_for_a_larger_item_goal() {
     let mut c = gift_catalog();
     c.shop_purchases.clear();
-    c.quests.get_mut("Gift").unwrap().rewards.items.push(item_qty(ORE));
+    c.quests
+        .get_mut("Gift")
+        .unwrap()
+        .rewards
+        .items
+        .push(item_qty(ORE));
     let sim = runner(c);
     for quantity in [1, 2] {
         let mut req = item_goal(ORE, quantity);
         req.profile.claimable_quests.insert("Gift".into());
         let report = plan_route(&sim, &req, &SimJobToken::new()).unwrap();
         if quantity == 1 {
-            let best = report.fastest.unwrap_or_else(|| panic!("{:?}", report.rejected));
+            let best = report
+                .fastest
+                .unwrap_or_else(|| panic!("{:?}", report.rejected));
             assert_eq!(best.steps.len(), 1);
             assert_eq!(best.steps[0].step.activity_id, "quest:Gift");
             assert_eq!(best.steps[0].step.outputs[ORE], 1);
@@ -373,8 +405,18 @@ fn pending_quest_bundle_funds_siblings_once_and_unlocks_the_next_step_at_claim()
 
     let mut c = gift_catalog();
     c.shop_purchases.clear();
-    c.quests.get_mut("Gift").unwrap().rewards.items.push(item_qty(ORE));
-    c.artisan_recipes.get_mut("Forge").unwrap().ingredients.currencies.push(price(TOKEN));
+    c.quests
+        .get_mut("Gift")
+        .unwrap()
+        .rewards
+        .items
+        .push(item_qty(ORE));
+    c.artisan_recipes
+        .get_mut("Forge")
+        .unwrap()
+        .ingredients
+        .currencies
+        .push(price(TOKEN));
     c.acquisition_index = AcquisitionIndex::build(&c);
     let mut req = request(FINISHED, 1);
     let sim = runner(c.clone());
@@ -388,12 +430,21 @@ fn pending_quest_bundle_funds_siblings_once_and_unlocks_the_next_step_at_claim()
     assert!(r.warnings.iter().any(|w| w.contains("Claim ")));
 
     let mut bank = Ledger::new(req.profile.clone(), Default::default());
-    let apply = |bank: &mut Ledger| bank.apply_chain(&c, &req, None, 42, &SimJobToken::new()).unwrap();
+    let apply = |bank: &mut Ledger| {
+        bank.apply_chain(&c, &req, None, 42, &SimJobToken::new())
+            .unwrap()
+    };
     let result = apply(&mut bank);
     assert!(result.complete, "{:?}", result.warnings);
     assert!(bank.profile.has_completed_quest("Gift"));
     assert!(bank.profile.claimable_quests.is_empty());
-    assert_eq!(bank.steps.iter().filter(|step| step.step.activity_id == "quest:Gift").count(), 1);
+    assert_eq!(
+        bank.steps
+            .iter()
+            .filter(|step| step.step.activity_id == "quest:Gift")
+            .count(),
+        1
+    );
     assert_eq!(bank.profile.owned_pool.bank_quantity(ORE), 0);
     assert_eq!(bank.profile.owned_pool.currency(TOKEN), 0);
     assert_eq!(bank.profile.owned_pool.bank_quantity(FINISHED), 1);
@@ -406,13 +457,24 @@ fn pending_quest_bundle_funds_siblings_once_and_unlocks_the_next_step_at_claim()
 fn one_time_item_requires_a_pending_claim_and_does_not_set_a_recurring_rate() {
     let mut c = gift_catalog();
     c.shop_purchases.clear();
-    c.quests.get_mut("Gift").unwrap().rewards.items.push(ItemQty { item_id: ORE.into(), quantity: 150 });
+    c.quests
+        .get_mut("Gift")
+        .unwrap()
+        .rewards
+        .items
+        .push(ItemQty {
+            item_id: ORE.into(),
+            quantity: 150,
+        });
     let sim = runner(c);
     let mut req = request(ORE, 1);
-    req.node_overrides.insert(ORE.into(), ChainNodeOverride {
-        source_id: Some("quest:Gift".into()),
-        ..Default::default()
-    });
+    req.node_overrides.insert(
+        ORE.into(),
+        ChainNodeOverride {
+            source_id: Some("quest:Gift".into()),
+            ..Default::default()
+        },
+    );
     assert_eq!(run(&sim, &req).output_quantity, 0.);
     req.preview_locked = true;
     let preview = run(&sim, &req);
@@ -626,8 +688,11 @@ fn finite_gold_sells_only_new_units_after_harvest_with_full_change() {
         assert_eq!(report.direct_gp, 10.);
         assert_eq!(report.byproduct_gp, (sold * 3) as f64);
         assert_eq!(report.root.earned_gp, 0.);
-        let sale = report.root.children[0].children.iter()
-            .find(|n| n.item_id == GP).map_or(0., |n| n.earned_gp);
+        let sale = report.root.children[0]
+            .children
+            .iter()
+            .find(|n| n.item_id == GP)
+            .map_or(0., |n| n.earned_gp);
         assert_eq!(sale, (sold * 3) as f64);
         let net = report.true_net_gp_per_hr * report.denominator_hours;
         assert!((net - (report.output_gp + change as f64 - starting as f64)).abs() < 1e-8);
@@ -658,7 +723,9 @@ fn finite_gold_sells_only_new_units_after_harvest_with_full_change() {
 fn selling_to_a_gold_goal_credits_the_output_once() {
     let sim = runner(harvest_catalog());
     let mut req = request(FINISHED, 10);
-    req.target = ChainTarget::Currency { currency_id: GP.into() };
+    req.target = ChainTarget::Currency {
+        currency_id: GP.into(),
+    };
     let out = run(&sim, &req);
     assert_eq!(out.output_gp, 12.);
     assert_eq!(out.root.earned_gp, 0.);
@@ -680,7 +747,11 @@ fn money_compares_new_sale_proceeds_with_a_free_recipe() {
     // Two seconds to cut the logs and one to forge. The five-GP
     // payment leaves one GP change in addition to the ten-GP item.
     assert_eq!(r.goal_completed_trials, Some(2));
-    assert!((r.true_net_gp_per_hr - 13_200.).abs() < 1e-6, "{}", r.true_net_gp_per_hr);
+    assert!(
+        (r.true_net_gp_per_hr - 13_200.).abs() < 1e-6,
+        "{}",
+        r.true_net_gp_per_hr
+    );
     req.profile.locked_bank_items.insert(LOG.into());
     let other = run(&sim, &req);
     assert!((other.true_net_gp_per_hr - 9_000.).abs() < 1e-6);

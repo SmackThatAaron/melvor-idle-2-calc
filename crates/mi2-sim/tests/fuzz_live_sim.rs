@@ -181,11 +181,8 @@ fn build_pools(catalog: &GameCatalog) -> LivePools {
         }
     }
 
-    ranged_weapons.retain(|(_, req_ammo)| {
-        ammo_by_type
-            .get(req_ammo)
-            .is_some_and(|v| !v.is_empty())
-    });
+    ranged_weapons
+        .retain(|(_, req_ammo)| ammo_by_type.get(req_ammo).is_some_and(|v| !v.is_empty()));
 
     let prayers: Vec<(String, String)> = catalog
         .prayers
@@ -295,11 +292,15 @@ fn build_pools(catalog: &GameCatalog) -> LivePools {
         skills_by_kind.iter().flatten().cloned().collect();
 
     let all_items: Vec<String> = catalog.items.keys().cloned().collect();
-    let all_currencies: Vec<String> = ["MelvorBase:GoldPieces", "MelvorBase:SlayerCoins", "MelvorBase:PrayerPoints"]
-        .into_iter()
-        .filter(|c| catalog.currencies.contains_key(*c))
-        .map(str::to_owned)
-        .collect();
+    let all_currencies: Vec<String> = [
+        "MelvorBase:GoldPieces",
+        "MelvorBase:SlayerCoins",
+        "MelvorBase:PrayerPoints",
+    ]
+    .into_iter()
+    .filter(|c| catalog.currencies.contains_key(*c))
+    .map(str::to_owned)
+    .collect();
 
     let mut chain_targets = Vec::new();
     for id in all_items.iter().step_by((all_items.len() / 60).max(1)) {
@@ -402,7 +403,11 @@ fn set_levels(catalog: &GameCatalog, profile: &mut PlayerProfile, level: u32) {
     for sid in catalog.skills.keys() {
         profile.set_skill_progress(sid, level, xp);
     }
-    profile.set_skill_progress("MelvorBase:Hitpoints", level.max(10), standard_xp_for_level(level.max(10)));
+    profile.set_skill_progress(
+        "MelvorBase:Hitpoints",
+        level.max(10),
+        standard_xp_for_level(level.max(10)),
+    );
 }
 
 fn populate_bank_tier(catalog: &GameCatalog, profile: &mut PlayerProfile, tier: u8) {
@@ -412,8 +417,12 @@ fn populate_bank_tier(catalog: &GameCatalog, profile: &mut PlayerProfile, tier: 
         }
         1 => {
             // Partial bank
-            profile.owned_pool.set_currency("MelvorBase:GoldPieces", 25_000);
-            profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 500);
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:GoldPieces", 25_000);
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:PrayerPoints", 500);
             for (i, id) in catalog.items.keys().enumerate() {
                 if i % 3 == 0 {
                     profile.owned_pool.set_bank_quantity(id, 25);
@@ -427,8 +436,12 @@ fn populate_bank_tier(catalog: &GameCatalog, profile: &mut PlayerProfile, tier: 
             profile.completed_quests = catalog.quests.keys().cloned().collect();
             profile.unlocked_farming_plots = catalog.farming_plots.keys().cloned().collect();
             profile.unlocked_ranching_lands = catalog.ranching_lands.keys().cloned().collect();
-            profile.owned_pool.set_currency("MelvorBase:GoldPieces", 10_000_000);
-            profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 100_000);
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:GoldPieces", 10_000_000);
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:PrayerPoints", 100_000);
             for id in catalog.items.keys() {
                 profile.owned_pool.set_bank_quantity(id, 1_000);
                 profile.owned_pool.set_consumable_quantity(id, 1_000);
@@ -447,12 +460,7 @@ fn first_valid_stance(catalog: &GameCatalog, weapon_id: &str) -> Option<String> 
         .as_ref()?
         .weapon_type
         .as_str();
-    catalog
-        .weapon_types
-        .get(wt_id)?
-        .stances
-        .first()
-        .cloned()
+    catalog.weapon_types.get(wt_id)?.stances.first().cloned()
 }
 
 fn resolve_ammo_for_test(catalog: &GameCatalog, loadout: &SkillLoadout) -> Option<String> {
@@ -529,8 +537,7 @@ fn check_mastery_row(skill_id: &str, row: &MasteryRushTaskRow, use_bank_stock: b
     assert!(
         est_ok,
         "{skill_id} {}: bad estimated_hours={}",
-        row.task_id,
-        row.estimated_hours
+        row.task_id, row.estimated_hours
     );
     let inc_ok = if is_rec {
         row.incremental_hours.is_finite() && row.incremental_hours >= 0.0
@@ -541,8 +548,7 @@ fn check_mastery_row(skill_id: &str, row: &MasteryRushTaskRow, use_bank_stock: b
     assert!(
         inc_ok,
         "{skill_id} {}: bad incremental_hours={}",
-        row.task_id,
-        row.incremental_hours
+        row.task_id, row.incremental_hours
     );
     assert!(
         row.active_hours.is_finite() && row.active_hours >= 0.0,
@@ -630,9 +636,7 @@ fn check_mastery_row(skill_id: &str, row: &MasteryRushTaskRow, use_bank_stock: b
 }
 
 fn available_bank(catalog: &GameCatalog, profile: &PlayerProfile, id: &str) -> u64 {
-    if catalog.currencies.contains_key(id)
-        || id == "MelvorBase:GoldPieces"
-        || id == "MelvorBase:GP"
+    if catalog.currencies.contains_key(id) || id == "MelvorBase:GoldPieces" || id == "MelvorBase:GP"
     {
         profile.owned_pool.currency(id).max(0) as u64
     } else {
@@ -754,17 +758,23 @@ fn build_random_combat_loadout(
     match style_pick % 5 {
         0 if !pools.melee_weapons.is_empty() => {
             let wid = &pools.melee_weapons[weapon_idx % pools.melee_weapons.len()];
-            loadout.equipment.insert("MelvorBase:Weapon".into(), wid.clone());
+            loadout
+                .equipment
+                .insert("MelvorBase:Weapon".into(), wid.clone());
             loadout.attack_stance = first_valid_stance(catalog, wid);
             weapon_id = Some(wid.clone());
         }
         1 if !pools.ranged_weapons.is_empty() => {
             let (wid, req_ammo) = &pools.ranged_weapons[weapon_idx % pools.ranged_weapons.len()];
-            loadout.equipment.insert("MelvorBase:Weapon".into(), wid.clone());
+            loadout
+                .equipment
+                .insert("MelvorBase:Weapon".into(), wid.clone());
             loadout.attack_stance = first_valid_stance(catalog, wid);
             if let Some(ammos) = pools.ammo_by_type.get(req_ammo) {
                 let aid = &ammos[ammo_idx % ammos.len()];
-                loadout.equipment.insert("MelvorBase:Ammo".into(), aid.clone());
+                loadout
+                    .equipment
+                    .insert("MelvorBase:Ammo".into(), aid.clone());
                 loadout.ammo = Some(ConsumableSlotConfig::new(aid, ammo_mode));
                 profile.owned_pool.set_bank_quantity(aid, ammo_stock);
                 profile.owned_pool.set_consumable_quantity(aid, ammo_stock);
@@ -774,7 +784,9 @@ fn build_random_combat_loadout(
         2 if !pools.thrown_weapons.is_empty() => {
             // Thrown weapon in Weapon slot only (no separate Ammo slot).
             let wid = &pools.thrown_weapons[weapon_idx % pools.thrown_weapons.len()];
-            loadout.equipment.insert("MelvorBase:Weapon".into(), wid.clone());
+            loadout
+                .equipment
+                .insert("MelvorBase:Weapon".into(), wid.clone());
             loadout.attack_stance = first_valid_stance(catalog, wid);
             profile.owned_pool.set_bank_quantity(wid, ammo_stock);
             profile.owned_pool.set_consumable_quantity(wid, ammo_stock);
@@ -782,10 +794,13 @@ fn build_random_combat_loadout(
         }
         3 if !pools.magic_weapons.is_empty() => {
             let wid = &pools.magic_weapons[weapon_idx % pools.magic_weapons.len()];
-            loadout.equipment.insert("MelvorBase:Weapon".into(), wid.clone());
+            loadout
+                .equipment
+                .insert("MelvorBase:Weapon".into(), wid.clone());
             loadout.attack_stance = first_valid_stance(catalog, wid);
             if use_spell && !pools.magic_spells.is_empty() {
-                loadout.magic_spell = Some(pools.magic_spells[spell_idx % pools.magic_spells.len()].clone());
+                loadout.magic_spell =
+                    Some(pools.magic_spells[spell_idx % pools.magic_spells.len()].clone());
             } else {
                 loadout.magic_spell = None;
             }
@@ -832,15 +847,13 @@ fn build_random_combat_loadout(
             loadout.food = Some(ConsumableSlotConfig::new(&fid, food_mode));
             fid
         });
-    let potion_id = potion_idx
-        .filter(|_| !pools.potions.is_empty())
-        .map(|idx| {
-            let pid = pools.potions[idx % pools.potions.len()].clone();
-            profile.owned_pool.set_bank_quantity(&pid, stock);
-            profile.owned_pool.set_consumable_quantity(&pid, stock);
-            loadout.potion = Some(ConsumableSlotConfig::new(&pid, potion_mode));
-            pid
-        });
+    let potion_id = potion_idx.filter(|_| !pools.potions.is_empty()).map(|idx| {
+        let pid = pools.potions[idx % pools.potions.len()].clone();
+        profile.owned_pool.set_bank_quantity(&pid, stock);
+        profile.owned_pool.set_consumable_quantity(&pid, stock);
+        loadout.potion = Some(ConsumableSlotConfig::new(&pid, potion_mode));
+        pid
+    });
 
     for (id, item) in &catalog.items {
         if item.bank_tags.iter().any(|t| t.bank_tag.contains("Rune")) || id.contains("Rune") {
@@ -1658,9 +1671,15 @@ proptest! {
 }
 
 fn check_route(route: &Route, label: &str) {
-    assert!(route.hours.is_finite() && route.hours >= 0.0, "{label}: bad hours={}", route.hours);
     assert!(
-        route.wait_hours.is_finite() && route.wait_hours >= 0.0 && route.wait_hours <= route.hours + 1e-5,
+        route.hours.is_finite() && route.hours >= 0.0,
+        "{label}: bad hours={}",
+        route.hours
+    );
+    assert!(
+        route.wait_hours.is_finite()
+            && route.wait_hours >= 0.0
+            && route.wait_hours <= route.hours + 1e-5,
         "{label}: bad wait_hours={} vs hours={}",
         route.wait_hours,
         route.hours
@@ -2140,7 +2159,9 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
         eprintln!("Skipping exhaustive live catalog sweep (Melvor Idle 2 install not detected)");
         return;
     };
-    let Some(pools) = live_pools() else { return; };
+    let Some(pools) = live_pools() else {
+        return;
+    };
 
     let mut profile = PlayerProfile::default();
     set_levels(catalog, &mut profile, 99);
@@ -2195,7 +2216,10 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
         for eid in &pools.enemies {
             if let Some(sum) = build_encounter_summary(catalog, &profile, lo, eid, None, true) {
                 let est = analytical_encounter_estimate(&sum);
-                assert!(est.avg_hit.is_finite() && est.enemy_ehp.is_finite(), "{kit_name} {eid}");
+                assert!(
+                    est.avg_hit.is_finite() && est.enemy_ehp.is_finite(),
+                    "{kit_name} {eid}"
+                );
             }
             let out = simulate_combat_trial_with_config(
                 catalog,
@@ -2207,7 +2231,10 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
                 &cfg,
                 &mut Xoshiro256PlusPlus::seed_from_u64(101),
             );
-            assert!(out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability), "{kit_name} {eid}");
+            assert!(
+                out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability),
+                "{kit_name} {eid}"
+            );
         }
         for did in &pools.dungeons {
             let out = simulate_combat_trial_with_config(
@@ -2220,7 +2247,10 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
                 &cfg,
                 &mut Xoshiro256PlusPlus::seed_from_u64(102),
             );
-            assert!(out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability), "{kit_name} {did}");
+            assert!(
+                out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability),
+                "{kit_name} {did}"
+            );
         }
         for mid in &pools.slayer_masters {
             let out = simulate_combat_trial_with_config(
@@ -2233,7 +2263,10 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
                 &cfg,
                 &mut Xoshiro256PlusPlus::seed_from_u64(103),
             );
-            assert!(out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability), "{kit_name} {mid}");
+            assert!(
+                out.elapsed_hours.is_finite() && (0.0..=1.0).contains(&out.death_probability),
+                "{kit_name} {mid}"
+            );
         }
     }
     eprintln!(
@@ -2267,7 +2300,10 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
             &scfg,
             &mut Xoshiro256PlusPlus::seed_from_u64(202),
         );
-        assert!(out.elapsed_hours.is_finite() && out.elapsed_hours >= 0.0, "{target:?}");
+        assert!(
+            out.elapsed_hours.is_finite() && out.elapsed_hours >= 0.0,
+            "{target:?}"
+        );
         for xp in out.xp_gained.values() {
             assert!(xp.is_finite() && *xp >= 0.0, "{target:?}");
         }
@@ -2299,7 +2335,9 @@ fn exhaustive_live_catalog_combat_and_skills_sweep() {
                 None,
                 &token,
             )
-            .unwrap_or_else(|e| panic!("Mastery sweep failed for {skill_id} (use_bank={use_bank_stock}): {e}"));
+            .unwrap_or_else(|e| {
+                panic!("Mastery sweep failed for {skill_id} (use_bank={use_bank_stock}): {e}")
+            });
             check_mastery_report(catalog, &mid_profile, skill_id, use_bank_stock, &rep);
             eprintln!(
                 "[mastery] {skill_id} use_bank={use_bank_stock}: {:.2}s ({} rec, {} all, {:.2}h total)",

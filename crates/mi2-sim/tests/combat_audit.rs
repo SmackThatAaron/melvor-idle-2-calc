@@ -1308,7 +1308,12 @@ fn defensive_combat_food_depletion_attributes_shortage_and_preserves_p95_budget(
     assert_eq!(full_lab.food_exhaustion_death_rate, 0.0);
     assert_eq!(full_lab.window.hit_death_trials, 0);
     assert_eq!(full_lab.window.food_depleted_trials, 0);
-    assert!(full_lab.window.food_stock_p95.is_some_and(|q| q > 2 && q <= 250));
+    assert!(
+        full_lab
+            .window
+            .food_stock_p95
+            .is_some_and(|q| q > 2 && q <= 250)
+    );
 
     let full_sched = eval_schedule(250);
     let full_block = &full_sched.blocks[0];
@@ -1348,7 +1353,14 @@ fn defensive_combat_food_depletion_attributes_shortage_and_preserves_p95_budget(
     assert!(!zero_trial.inherent_lethal_oneshot_warning);
 
     let zero_lab = run_lab(0);
-    assert_eq!(zero_lab.encounter_summary.as_ref().unwrap().enemy_worst_case_hit, 210);
+    assert_eq!(
+        zero_lab
+            .encounter_summary
+            .as_ref()
+            .unwrap()
+            .enemy_worst_case_hit,
+        210
+    );
     assert!(zero_lab.lethal_oneshot_warning);
     assert_eq!(zero_lab.death_probability, 1.0);
     assert_eq!(zero_lab.food_exhaustion_death_rate, 1.0);
@@ -1376,7 +1388,8 @@ fn defensive_combat_food_depletion_attributes_shortage_and_preserves_p95_budget(
         zero_block
             .warnings
             .iter()
-            .any(|w| w.contains("defensive bonuses are inactive") && w.contains("Bring sufficient food")),
+            .any(|w| w.contains("defensive bonuses are inactive")
+                && w.contains("Bring sufficient food")),
         "expected zero-stock food prompt, got {:?}",
         zero_block.warnings
     );
@@ -1391,7 +1404,10 @@ fn defensive_combat_food_depletion_attributes_shortage_and_preserves_p95_budget(
 
     // 4. Bank-owned stock (no quantity_override) at low (2) and zero (0) stock behaves identically.
     let bank_loadout = SkillLoadout {
-        food: Some(ConsumableSlotConfig::new("test:Food", DepletionMode::Deplete)),
+        food: Some(ConsumableSlotConfig::new(
+            "test:Food",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
     for bank_qty in [2u64, 0] {
@@ -1432,89 +1448,108 @@ fn bare_danger_and_unrelated_hazards_are_not_attributed_to_food() {
     let target = CombatTarget::Enemy("test:Attacker".into());
     let cfg = CombatSimConfig::default();
 
-    let assert_inherent_danger = |label: &str,
-                                  catalog: &GameCatalog,
-                                  prof: &PlayerProfile,
-                                  loadout: &SkillLoadout| {
-        let trial = simulate_combat_trial_with_config(
-            catalog,
-            prof,
-            loadout,
-            &target,
-            CombatStopCondition::DurationHours(0.05),
-            None,
-            &cfg,
-            &mut Xoshiro256PlusPlus::seed_from_u64(42),
-        );
-        assert_eq!(trial.deaths, 1, "{label}: expected death");
-        assert_eq!(trial.lethal_oneshot_deaths, 1, "{label}: expected lethal oneshot death");
-        assert_eq!(trial.food_exhaustion_deaths, 0, "{label}: must not attribute to food exhaustion");
-        assert!(trial.lethal_oneshot_warning, "{label}: expected lethal warning");
-        assert!(trial.inherent_lethal_oneshot_warning, "{label}: expected inherent lethal warning");
+    let assert_inherent_danger =
+        |label: &str, catalog: &GameCatalog, prof: &PlayerProfile, loadout: &SkillLoadout| {
+            let trial = simulate_combat_trial_with_config(
+                catalog,
+                prof,
+                loadout,
+                &target,
+                CombatStopCondition::DurationHours(0.05),
+                None,
+                &cfg,
+                &mut Xoshiro256PlusPlus::seed_from_u64(42),
+            );
+            assert_eq!(trial.deaths, 1, "{label}: expected death");
+            assert_eq!(
+                trial.lethal_oneshot_deaths, 1,
+                "{label}: expected lethal oneshot death"
+            );
+            assert_eq!(
+                trial.food_exhaustion_deaths, 0,
+                "{label}: must not attribute to food exhaustion"
+            );
+            assert!(
+                trial.lethal_oneshot_warning,
+                "{label}: expected lethal warning"
+            );
+            assert!(
+                trial.inherent_lethal_oneshot_warning,
+                "{label}: expected inherent lethal warning"
+            );
 
-        let runner = SimRunner::new(Arc::new(catalog.clone()), prof.clone());
-        let lab = runner
-            .run_combat_lab(
-                &CombatLabRequest {
-                    profile: prof.clone(),
-                    target: target.clone(),
-                    loadout_override: Some(loadout.clone()),
-                    duration_hours: 0.05,
-                    trials: 32,
-                    ..Default::default()
-                },
+            let runner = SimRunner::new(Arc::new(catalog.clone()), prof.clone());
+            let lab = runner
+                .run_combat_lab(
+                    &CombatLabRequest {
+                        profile: prof.clone(),
+                        target: target.clone(),
+                        loadout_override: Some(loadout.clone()),
+                        duration_hours: 0.05,
+                        trials: 32,
+                        ..Default::default()
+                    },
+                    &SimJobToken::new(),
+                )
+                .unwrap();
+            assert!(lab.lethal_oneshot_warning, "{label}: lab must warn lethal");
+            assert_eq!(
+                lab.window.hit_death_trials, 32,
+                "{label}: all trials are hit deaths"
+            );
+            assert_eq!(
+                lab.food_exhaustion_death_rate, 0.0,
+                "{label}: no food exhaustion deaths"
+            );
+            assert_eq!(
+                lab.window.food_stock_p95, None,
+                "{label}: must hide food_stock_p95"
+            );
+
+            let step = ScheduleStepCandidate {
+                node_path_key: "combat".into(),
+                item_id: "test:Attacker".into(),
+                activity_label: "Attacker".into(),
+                target: ChainTarget::Combat(target.clone()),
+                loadout: loadout.clone(),
+                is_input_bounded: true,
+            };
+            let sched = evaluate_afk_schedule_plan(
+                catalog,
+                prof,
+                &AfkSchedule::Repeating(vec![0.05]),
+                &[step],
+                None,
+                8,
+                42,
+                None,
                 &SimJobToken::new(),
             )
             .unwrap();
-        assert!(lab.lethal_oneshot_warning, "{label}: lab must warn lethal");
-        assert_eq!(lab.window.hit_death_trials, 32, "{label}: all trials are hit deaths");
-        assert_eq!(lab.food_exhaustion_death_rate, 0.0, "{label}: no food exhaustion deaths");
-        assert_eq!(lab.window.food_stock_p95, None, "{label}: must hide food_stock_p95");
-
-        let step = ScheduleStepCandidate {
-            node_path_key: "combat".into(),
-            item_id: "test:Attacker".into(),
-            activity_label: "Attacker".into(),
-            target: ChainTarget::Combat(target.clone()),
-            loadout: loadout.clone(),
-            is_input_bounded: true,
+            let block = &sched.blocks[0];
+            assert!(block.lethal_hit, "{label}: schedule must flag lethal_hit");
+            assert_eq!(
+                block.stall_reason.as_deref(),
+                Some("Player died mid-block"),
+                "{label}: schedule must not blame food exhaustion"
+            );
+            assert!(
+                block
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("Check damage reduction, style and Auto-Eat coverage.")),
+                "{label}: expected inherent setup warning, got {:?}",
+                block.warnings
+            );
+            assert!(
+                !block
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("Bring sufficient food")),
+                "{label}: must not tell player to bring food for inherent danger: {:?}",
+                block.warnings
+            );
         };
-        let sched = evaluate_afk_schedule_plan(
-            catalog,
-            prof,
-            &AfkSchedule::Repeating(vec![0.05]),
-            &[step],
-            None,
-            8,
-            42,
-            None,
-            &SimJobToken::new(),
-        )
-        .unwrap();
-        let block = &sched.blocks[0];
-        assert!(block.lethal_hit, "{label}: schedule must flag lethal_hit");
-        assert_eq!(
-            block.stall_reason.as_deref(),
-            Some("Player died mid-block"),
-            "{label}: schedule must not blame food exhaustion"
-        );
-        assert!(
-            block
-                .warnings
-                .iter()
-                .any(|w| w.contains("Check damage reduction, style and Auto-Eat coverage.")),
-            "{label}: expected inherent setup warning, got {:?}",
-            block.warnings
-        );
-        assert!(
-            !block
-                .warnings
-                .iter()
-                .any(|w| w.contains("Bring sufficient food")),
-            "{label}: must not tell player to bring food for inherent danger: {:?}",
-            block.warnings
-        );
-    };
 
     // 1. Bare danger with no food equipped.
     let bare_cat = fixed_hit_catalog(210);
@@ -1528,7 +1563,12 @@ fn bare_danger_and_unrelated_hazards_are_not_attributed_to_food() {
             food: Some(food),
             ..Default::default()
         };
-        assert_inherent_danger(&format!("plain-food-stock-{stock}"), &bare_cat, &profile, &loadout);
+        assert_inherent_danger(
+            &format!("plain-food-stock-{stock}"),
+            &bare_cat,
+            &profile,
+            &loadout,
+        );
     }
 
     // 3. Insufficient defensive food (-50% against 500 hit -> 250 >= 200) at zero and low stock.
@@ -1540,7 +1580,12 @@ fn bare_danger_and_unrelated_hazards_are_not_attributed_to_food() {
             food: Some(food),
             ..Default::default()
         };
-        assert_inherent_danger(&format!("weak-food-stock-{stock}"), &weak_cat, &profile, &loadout);
+        assert_inherent_danger(
+            &format!("weak-food-stock-{stock}"),
+            &weak_cat,
+            &profile,
+            &loadout,
+        );
     }
 
     // 4. Non-combat food bonus (Woodcutting:Food does not apply in Combat) at zero and low stock.
@@ -1552,7 +1597,12 @@ fn bare_danger_and_unrelated_hazards_are_not_attributed_to_food() {
             food: Some(food),
             ..Default::default()
         };
-        assert_inherent_danger(&format!("non-combat-food-stock-{stock}"), &wc_cat, &profile, &loadout);
+        assert_inherent_danger(
+            &format!("non-combat-food-stock-{stock}"),
+            &wc_cat,
+            &profile,
+            &loadout,
+        );
     }
 
     // 5. Unrelated hazard: finite defensive Prayer depletes (0 prayer points) while weak

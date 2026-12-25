@@ -141,7 +141,9 @@ fn claim_precedes_new_work_and_unlocks_followup_only_after_collection() {
     second.id = "Second".into();
     second.requirements = vec![Requirement {
         is_or: false,
-        kind: RequirementKind::QuestComplete { quest_id: "Quest".into() },
+        kind: RequirementKind::QuestComplete {
+            quest_id: "Quest".into(),
+        },
     }];
     c.quests.insert(second.id.clone(), second);
     let mut req = QuestProgressionRequest {

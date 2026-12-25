@@ -1,6 +1,6 @@
 import { PlannerNavigation } from "./features/planner/PlannerLink";
 import { PlannerView } from "./features/planner/PlannerView";
-import type { PlannerGoal } from "./lib/planner";
+import { clearProfilePlannerStorage, type PlannerGoal } from "./lib/planner";
 import "./features/planner/planner.css";
 import { version as bundledVersion } from "../package.json";
 import { UpdateCenter } from "./components/UpdateCenter";
@@ -357,7 +357,7 @@ export function App() {
             ? saves.find((s) => s.path === baseProfile.source_save_path)
             : undefined) ??
           saves.find((s) => s.header?.uuid && `save_${s.header.uuid}` === baseProfile.id) ??
-          saves[0];
+          (baseProfile.id === "default" ? saves[0] : undefined);
         if (!preferred) return null;
 
         const imported = await importLocalSave(preferred.path, true);
@@ -589,11 +589,10 @@ export function App() {
     if (startupAutoReimportInFlightRef.current) {
       return;
     }
-    let active = true;
     startupAutoReimportInFlightRef.current = true;
     void reimportLatestLocalSave(activeProfileRef.current, catalog)
       .then((refreshed) => {
-        if (!active || !isMountedRef.current) return;
+        if (!isMountedRef.current) return;
         startupAutoReimportedRef.current = true;
         if (refreshed) {
           setStatusNotice({
@@ -604,13 +603,10 @@ export function App() {
       })
       .finally(() => {
         startupAutoReimportInFlightRef.current = false;
-        if (active && isMountedRef.current) {
+        if (isMountedRef.current) {
           setStartupSaveCheckDone(true);
         }
       });
-    return () => {
-      active = false;
-    };
   }, [catalog, initialProfileReady, reimportLatestLocalSave]);
 
   const [restoredProfile, setRestoredProfile] = useState<string | null>(null);
@@ -723,23 +719,29 @@ export function App() {
           setCacheHydrated(true);
 
           const syncProfileSeq = profileLoadSeqRef.current;
-          const refreshedSave = await reimportLatestLocalSave(
-            activeProfileRef.current,
-            freshCatalog ?? catalogRef.current,
-            { deferProfileCommit: true },
-          );
+          const skippedDirtyReimport = isProfileDirtyRef.current;
+          const refreshedSave = skippedDirtyReimport
+            ? null
+            : await reimportLatestLocalSave(
+                activeProfileRef.current,
+                freshCatalog ?? catalogRef.current,
+                { deferProfileCommit: true },
+              );
           if (!isMountedRef.current) return;
 
-          const profileUnchangedDuringSync = syncProfileSeq === profileLoadSeqRef.current;
+          const profileUnchangedDuringSync =
+            syncProfileSeq === profileLoadSeqRef.current && !isProfileDirtyRef.current;
+          const committedSave =
+            refreshedSave && profileUnchangedDuringSync ? refreshedSave : null;
           if (freshCatalog && catalogSeq === catalogReqSeqRef.current) {
             catalogRef.current = freshCatalog;
             setCatalog(freshCatalog);
           }
-          if (refreshedSave && profileUnchangedDuringSync) {
+          if (committedSave) {
             profileLoadSeqRef.current += 1;
             profileRevisionRef.current += 1;
-            activeProfileRef.current = refreshedSave.profile;
-            setActiveProfile(refreshedSave.profile);
+            activeProfileRef.current = committedSave.profile;
+            setActiveProfile(committedSave.profile);
             setDirtyState(false);
           } else if (freshCatalog && catalogSeq === catalogReqSeqRef.current) {
             const merged = mergeMissingCatalogSkills(activeProfileRef.current, freshCatalog);
@@ -750,7 +752,7 @@ export function App() {
           setStartupSaveCheckDone(true);
 
           const nextCatalog = freshCatalog ?? catalogRef.current;
-          const nextProfile = refreshedSave?.profile ?? activeProfileRef.current;
+          const nextProfile = committedSave?.profile ?? activeProfileRef.current;
           const nextFp = buildProfileCatalogFingerprint(nextProfile, nextCatalog);
           const dataChanged = status.patch_updated || nextFp !== prevFp;
 
@@ -768,13 +770,15 @@ export function App() {
 
           setStatusNotice({
             kind: "info",
-            text: refreshedSave
+            text: committedSave
               ? dataChanged
-                ? `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav.`
-                : `Synced Steam data & refreshed "${refreshedSave.profile.name}" from latest .sav (no data changes — using cached calculations).`
-              : dataChanged
-                ? status.message
-                : `${status.message} (no changes — using cached calculations).`,
+                ? `Synced Steam data & refreshed "${committedSave.profile.name}" from latest .sav.`
+                : `Synced Steam data & refreshed "${committedSave.profile.name}" from latest .sav (no data changes — using cached calculations).`
+              : skippedDirtyReimport
+                ? `${status.message} Preserved unsaved profile edits (skipped .sav auto-reimport).`
+                : dataChanged
+                  ? status.message
+                  : `${status.message} (no changes — using cached calculations).`,
           });
         }
       } catch (err) {
@@ -856,6 +860,13 @@ export function App() {
     async (profileId: string) => {
       await deleteProfile(profileId);
       invalidateSimCacheForProfile(profileId);
+      clearProfilePlannerStorage(profileId);
+      try {
+        localStorage.removeItem(`mi2.plan.v1.${profileId}`);
+        localStorage.removeItem(`mi2.training.skill.${profileId}`);
+      } catch {
+        /* Storage is optional. */
+      }
       if (!isMountedRef.current) return;
       const loadSeq = ++profileLoadSeqRef.current;
 
@@ -959,6 +970,8 @@ export function App() {
           ...current,
           id: trimmedId,
           name: trimmedName,
+          source_save_path: null,
+          source_save_version: null,
           updated_at_epoch_ms: Date.now(),
         };
         await saveProfile(created);
@@ -999,29 +1012,45 @@ export function App() {
         const saveRev = profileRevisionRef.current;
         await saveProfile(next);
         if (!isMountedRef.current) return;
-        profileLoadSeqRef.current += 1;
         if (profileRevisionRef.current === saveRev) {
-          profileRevisionRef.current += 1;
-          setActiveProfile(next);
-          setDirtyState(false);
+          if (activeProfileRef.current.id === next.id) {
+            profileLoadSeqRef.current += 1;
+            profileRevisionRef.current += 1;
+            setActiveProfile(next);
+            setDirtyState(false);
+          }
         } else {
+          if (activeProfileRef.current.id !== next.id) {
+            await refreshProfileList();
+            return;
+          }
+          profileLoadSeqRef.current += 1;
           profileRevisionRef.current += 1;
-          setActiveProfile((prev) => ({
-            ...prev,
-            afk_schedule: schedule,
-            offline_cap_hours: offlineCapHours,
-          }));
+          setActiveProfile((prev) =>
+            prev.id === next.id
+              ? {
+                  ...prev,
+                  afk_schedule: schedule,
+                  offline_cap_hours: offlineCapHours,
+                }
+              : prev,
+          );
           setDirtyState(true);
         }
         await refreshProfileList();
       } else {
+        if (activeProfileRef.current.id !== next.id) return;
         profileLoadSeqRef.current += 1;
         profileRevisionRef.current += 1;
-        setActiveProfile((prev) => ({
-          ...prev,
-          afk_schedule: schedule,
-          offline_cap_hours: offlineCapHours,
-        }));
+        setActiveProfile((prev) =>
+          prev.id === next.id
+            ? {
+                ...prev,
+                afk_schedule: schedule,
+                offline_cap_hours: offlineCapHours,
+              }
+            : prev,
+        );
         setDirtyState(true);
       }
     },

@@ -535,4 +535,46 @@ describe("SeedFinderView", () => {
     expect(screen.queryByText("Market Seed Stall")).not.toBeInTheDocument();
     expect(screen.queryByText("1h 30m")).not.toBeInTheDocument();
   });
+
+  it("AUD-UI-19 & AUD-UI-20: cancels in-flight solve on clear and ignores Space/Enter inside quantity input", async () => {
+    resetSimScheduler();
+    const user = userEvent.setup();
+    const catalog = makeCatalog();
+    const profile = makeProfile();
+
+    let solvingStarted = false;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_farming_seeds") return Promise.resolve(MOCK_SEEDS);
+      if (cmd === "plan_seed_finder") {
+        solvingStarted = true;
+        return new Promise<SeedFinderReport>(() => {});
+      }
+      return Promise.resolve(null);
+    });
+
+    render(
+      <SeedFinderView
+        catalog={catalog}
+        profile={profile}
+        onOpenTargetInCalculator={vi.fn()}
+        onOpenCombatTarget={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("Potato Seed")).toBeInTheDocument());
+    const potatoCheckbox = screen.getByRole("checkbox", { name: /Potato Seed/i });
+    await user.click(potatoCheckbox);
+
+    // Pressing Enter or Space inside the quantity input MUST NOT uncheck Potato Seed!
+    const qtyInput = await screen.findByLabelText("Quantity for Potato Seed");
+    qtyInput.focus();
+    await user.keyboard("{Enter} ");
+    expect(potatoCheckbox).toHaveAttribute("aria-checked", "true");
+
+    // Wait for debounced solve to begin, then deselect -> MUST call cancel_sim("seed_finder")
+    await waitFor(() => expect(solvingStarted).toBe(true));
+    await user.click(potatoCheckbox);
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "seed_finder" });
+    expect(hasActiveForegroundSim()).toBe(false);
+  });
 });

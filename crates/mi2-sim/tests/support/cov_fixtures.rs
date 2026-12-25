@@ -280,8 +280,12 @@ pub fn enemy(id: &str, hp: u32, atk: u32, str_lvl: u32, str_bonus: f64, atk_int_
     levels.insert("MelvorBase:Attack".into(), atk);
     levels.insert("MelvorBase:Strength".into(), str_lvl);
     let mut stats = CombatStatsBlock::default();
-    stats.stats.insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
-    stats.stats.insert("MelvorBase:AttackInterval".into(), atk_int_ms);
+    stats
+        .stats
+        .insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
+    stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), atk_int_ms);
     Enemy {
         id: id.into(),
         display_name: id.into(),
@@ -343,7 +347,11 @@ pub fn dungeon(id: &str, enemy_ids: Vec<&str>, darkness: i64, rewards: DropPool)
     }
 }
 
-pub fn slayer_master(id: &str, areas: Vec<&str>, unlock_requirements: Vec<Requirement>) -> SlayerMaster {
+pub fn slayer_master(
+    id: &str,
+    areas: Vec<&str>,
+    unlock_requirements: Vec<Requirement>,
+) -> SlayerMaster {
     SlayerMaster {
         id: id.into(),
         display_name: id.into(),

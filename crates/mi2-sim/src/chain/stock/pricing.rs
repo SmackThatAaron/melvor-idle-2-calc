@@ -295,6 +295,7 @@ pub(crate) fn estimate_bank_craft_limit(
     let mut search = Search {
         catalog,
         req,
+        probes: None,
         consumable_path: None,
         remaining: MAX_FINITE_EVAL_BUDGET,
         trace_costs: true,

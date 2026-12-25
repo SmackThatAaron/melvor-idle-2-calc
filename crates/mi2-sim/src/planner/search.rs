@@ -469,11 +469,17 @@ impl Context<'_> {
         }
         if open {
             // A nominal starter can depend on an unavailable ingredient.
-            // Only retry a plan that never started. A death, unsafe fight,
+            // Probe on a private clone so failed attempts never mutate `p`, and
+            // only retry a plan that never started. A death, unsafe fight,
             // cancellation or even a partially run batch remains a failure.
-            let start = p.ledger.steps.len();
-            match self.chain(p, target, &mode, None, None, seed) {
-                Err(SimError::InvalidTarget(_)) if p.ledger.steps.len() == start => (),
+            let mut trial = p.clone();
+            let start = trial.ledger.steps.len();
+            match self.chain(&mut trial, target, &mode, None, None, seed) {
+                Ok(()) => {
+                    *p = trial;
+                    return Ok(());
+                }
+                Err(SimError::InvalidTarget(_)) if trial.ledger.steps.len() == start => (),
                 outcome => return outcome,
             }
         }
@@ -1206,9 +1212,12 @@ impl Search {
                     .collect();
                 if catalog.skills[skill].is_combat && skill != "MelvorBase:Slayer" && pin.is_none()
                 {
-                    for option in
-                        upgrades::combat_training_options_with_token(catalog, profile, skill, Some(ctx.token))
-                    {
+                    for option in upgrades::combat_training_options_with_token(
+                        catalog,
+                        profile,
+                        skill,
+                        Some(ctx.token),
+                    ) {
                         raw.push((
                             ChainTarget::Combat(option.target),
                             Some(option.loadout),
@@ -2011,9 +2020,13 @@ fn calibrate(ctx: &Context<'_>, path: &Path) -> Result<Path> {
     Ok(calibrated)
 }
 
-fn is_safe_leaf_gathering_step(step: &TimedStep) -> bool {
+pub(super) fn is_safe_leaf_gathering_step(step: &TimedStep) -> bool {
     step.passive_hours == 0.0
         && step.inputs.is_empty()
+        && step.currencies_spent.is_empty()
+        && step.active_hours > 0.0
+        && !step.skill_id.is_empty()
+        && step.skill_id != "MelvorBase:Shop"
         && !matches!(
             step.skill_id.as_str(),
             "MelvorBase:Combat"
@@ -2084,6 +2097,9 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
 
     // Generalized consolidation for Continuous / quick-mode / mixed spans
     // (Skill, Chain, required Skill Gate, non-combat/non-passive Task).
+    if !ctx.req.profile.afk_schedule.is_continuous() {
+        return Ok(None);
+    }
     let n_ops = path.ops.len();
     if path.op_step_starts.len() != n_ops || n_ops == 0 {
         return Ok(None);
@@ -2102,7 +2118,7 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
             .iter()
             .any(|ph| ph.kind == "Prepare" && step_idx >= ph.start && step_idx < ph.end)
     };
-    let mut insertions: Vec<(usize, Op)> = Vec::new();
+    let mut segment_specs: Vec<(usize, usize, Vec<String>)> = Vec::new();
     let mut seg_start = 0;
     while seg_start < n_ops {
         if !is_bulk_raw_segment_op(&path.ops[seg_start]) {
@@ -2120,13 +2136,19 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
             let (step_lo, _) = op_range(seg_start);
             let (_, step_hi) = op_range(seg_end - 1);
             let mut executed_outputs = BTreeSet::new();
+            let mut consumed_inputs = BTreeSet::new();
             for step_idx in step_lo..step_hi {
-                if !is_prepare_step(step_idx)
-                    && let Some(ps) = path.ledger.steps.get(step_idx)
-                {
-                    for (id, &qty) in &ps.step.outputs {
+                if let Some(ps) = path.ledger.steps.get(step_idx) {
+                    for (id, &qty) in &ps.step.inputs {
                         if qty > 0 {
-                            executed_outputs.insert(id.clone());
+                            consumed_inputs.insert(id.clone());
+                        }
+                    }
+                    if !is_prepare_step(step_idx) {
+                        for (id, &qty) in &ps.step.outputs {
+                            if qty > 0 {
+                                executed_outputs.insert(id.clone());
+                            }
                         }
                     }
                 }
@@ -2158,7 +2180,8 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
                     }
                     let mut added_for_step = false;
                     for (id, &qty) in &step.outputs {
-                        if qty > 0 && !executed_outputs.contains(id) {
+                        if qty > 0 && consumed_inputs.contains(id) && !executed_outputs.contains(id)
+                        {
                             if !items.contains(id) {
                                 items.push(id.clone());
                             }
@@ -2171,23 +2194,66 @@ fn bulk_variant(ctx: &Context<'_>, path: &Path) -> Result<Option<Path>> {
                 }
             }
             if !items.is_empty() && (has_split_activity || ops_with_prep.len() >= 2) {
-                insertions.push((
-                    seg_start,
-                    Op::BulkRaw {
-                        items,
-                        span_ops: path.ops[seg_start..seg_end].to_vec(),
-                    },
-                ));
+                segment_specs.push((seg_start, seg_end, items));
             }
         }
         seg_start = seg_end;
     }
-    if insertions.is_empty() {
+    if segment_specs.is_empty() {
         return Ok(None);
     }
-    let mut ops = path.ops.clone();
-    for (idx, bulk_op) in insertions.into_iter().rev() {
-        ops.insert(idx, bulk_op);
+    // Calibrate fixed procurement targets for each segment using fixed calibration seeds
+    // (never peeking at Monte Carlo validation seeds during replay).
+    let cal_trials: u64 = if ctx.req.deep { 5 } else { 3 };
+    let mut ops: Vec<Op> = Vec::with_capacity(path.ops.len() + segment_specs.len());
+    let mut cursor = 0usize;
+    for (seg_idx, (seg_start, seg_end, items)) in segment_specs.into_iter().enumerate() {
+        ops.extend(path.ops[cursor..seg_start].iter().cloned());
+        let prefix = run_ops(ctx, &Path::new(ctx.req), &ops, SEED)?;
+        let span_ops = &path.ops[seg_start..seg_end];
+        let step_start = prefix.ledger.steps.len();
+        let mut needed_gathered = Stock::new();
+        for k in 0..cal_trials {
+            let cal_seed = SEED.wrapping_add(0x4255_4c4b + (seg_idx as u64) * 997 + k * 97);
+            let probe = run_ops(ctx, &prefix, span_ops, cal_seed)?;
+            let mut trial_gathered = Stock::new();
+            for s in &probe.ledger.steps[step_start..] {
+                if !is_safe_leaf_gathering_step(&s.step) {
+                    continue;
+                }
+                for id in &items {
+                    if let Some(&qty) = s.step.outputs.get(id)
+                        && qty > 0
+                    {
+                        *trial_gathered.entry(id.clone()).or_default() += qty;
+                    }
+                }
+            }
+            for (id, qty) in trial_gathered {
+                let entry = needed_gathered.entry(id).or_default();
+                *entry = (*entry).max(qty);
+            }
+        }
+        let mut target = Stock::new();
+        for id in &items {
+            if let Some(&qty) = needed_gathered.get(id)
+                && qty > 0
+            {
+                target.insert(
+                    id.clone(),
+                    ctx.balance(&prefix.ledger.profile, id).saturating_add(qty),
+                );
+            }
+        }
+        if !target.is_empty() {
+            ops.push(Op::BulkRaw { items, target });
+        }
+        ops.extend(span_ops.iter().cloned());
+        cursor = seg_end;
+    }
+    ops.extend(path.ops[cursor..].iter().cloned());
+    if ops.len() == path.ops.len() {
+        return Ok(None);
     }
     run_ops(ctx, &Path::new(ctx.req), &ops, SEED).map(Some)
 }

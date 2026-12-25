@@ -214,12 +214,24 @@ mod tests {
         let id = plan.allocations[0].demand.demand_id.clone();
         let start = 0.25 / 3600.;
         let direct = simulate_passive_order_at(
-            &catalog, &profile, &plan, &mut Xoshiro256PlusPlus::seed_from_u64(1),
-            false, None, start, None,
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(1),
+            false,
+            None,
+            start,
+            None,
         );
         let after_prep = simulate_passive_order_at(
-            &catalog, &profile, &plan, &mut Xoshiro256PlusPlus::seed_from_u64(1),
-            false, None, 0., Some(&BTreeMap::from([(id, start)])),
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(1),
+            false,
+            None,
+            0.,
+            Some(&BTreeMap::from([(id, start)])),
         );
         assert_eq!(direct.products["Meat"], 5);
         assert_eq!(after_prep.products, direct.products);

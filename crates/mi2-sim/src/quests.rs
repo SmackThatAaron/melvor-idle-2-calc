@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainTarget;
 use crate::combat::tick::find_enemy_area;
-use crate::combat::{CombatTarget, build_encounter_summary};
+use crate::combat::{CombatSimConfig, CombatTarget, build_encounter_summary};
 use crate::passive::PassiveTarget;
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -122,14 +122,6 @@ pub struct QuestObjectivePlan {
     pub combat_advisory: Option<QuestCombatAdvisory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thieving_advisory: Option<ThievingSafetyAdvisory>,
-}
-
-impl QuestObjectivePlan {
-    fn unpriced_target(&self) -> bool {
-        !self.is_satisfied
-            && self.estimated_hours == 0.0
-            && (self.calculator_target.is_some() || self.kind == "Agility")
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,7 +434,8 @@ fn find_best_skill_xp_method(
         }
     } else if skill_id == "MelvorBase:Agility" {
         for c in catalog.agility_courses.values() {
-            if evaluate_requirements_with_lookup(&c.requirements, profile, lookup).is_unlocked()
+            let reqs = catalog.effective_agility_course_requirements(c);
+            if evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked()
                 && let Some(pid) = c.paths.first()
             {
                 candidates.push((
@@ -457,7 +450,8 @@ fn find_best_skill_xp_method(
         }
     } else if skill_id == "MelvorBase:Astrology" {
         for c in catalog.astrology_constellations.values() {
-            if evaluate_requirements_with_lookup(&c.requirements, profile, lookup).is_unlocked() {
+            let reqs = catalog.effective_astrology_constellation_requirements(c);
+            if evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked() {
                 candidates.push((
                     ChainTarget::SkillAction(SkillActionTarget::Astrology {
                         constellation_id: c.id.clone(),
@@ -469,25 +463,30 @@ fn find_best_skill_xp_method(
         }
     } else if skill_id == "MelvorBase:Farming" {
         // Multi-plot parallel Farming XP/hr (sum across all unlocked plots matching crop category)
+        let has_plot_unlocks = !profile.farming.unlocked_plots.is_empty()
+            || !profile.unlocked_farming_plots.is_empty();
         let mut best: Option<BestSkillXpMethod> = None;
         for r in catalog.farming_recipes.values() {
             if token.is_cancelled() {
                 return None;
             }
-            if evaluate_requirements_with_lookup(&r.requirements, profile, lookup).is_unlocked() {
+            if r.category == "MelvorBase:CompostBins" {
+                continue;
+            }
+            let reqs = catalog.effective_farming_recipe_requirements(r);
+            if evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked() {
                 let hrs = (r.base_interval / 3_600_000.0).max(0.05);
                 let matching_plots = catalog
                     .farming_plots
                     .values()
                     .filter(|p| {
                         p.category == r.category
-                            && (profile.farming.unlocked_plots.contains(&p.id)
-                                || evaluate_requirements_with_lookup(
-                                    &p.requirements,
-                                    profile,
-                                    lookup,
-                                )
-                                .is_unlocked())
+                            && if has_plot_unlocks {
+                                profile.is_farming_plot_unlocked(&p.id)
+                            } else {
+                                evaluate_requirements_with_lookup(&p.requirements, profile, lookup)
+                                    .is_unlocked()
+                            }
                     })
                     .count()
                     .max(1) as f64;
@@ -506,23 +505,99 @@ fn find_best_skill_xp_method(
         }
         return best;
     } else if skill_id == "MelvorBase:Ranching" {
+        // Precompute Ranching enclosure upgrade chains so we never sum multiple tiers in one chain.
+        let upgraded_targets: BTreeSet<&str> = catalog
+            .ranching_enclosures
+            .values()
+            .filter_map(|e| e.upgrades_to.as_deref())
+            .collect();
+        let mut chains: Vec<Vec<&mi2_data::RanchingEnclosure>> = Vec::new();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        for enc in catalog.ranching_enclosures.values() {
+            if upgraded_targets.contains(enc.id.as_str()) || !visited.insert(enc.id.as_str()) {
+                continue;
+            }
+            let mut chain = vec![enc];
+            let mut cur = enc;
+            while let Some(next_id) = cur.upgrades_to.as_deref() {
+                if !visited.insert(next_id) {
+                    break;
+                }
+                let Some(next_enc) = catalog.ranching_enclosures.get(next_id) else {
+                    break;
+                };
+                chain.push(next_enc);
+                cur = next_enc;
+            }
+            chains.push(chain);
+        }
+        for enc in catalog.ranching_enclosures.values() {
+            if visited.insert(enc.id.as_str()) {
+                chains.push(vec![enc]);
+            }
+        }
+        let built_pens: Vec<&mi2_data::RanchingEnclosure> =
+            crate::passive::built_enclosures(catalog, profile)
+                .map(|(_, pen, _)| pen)
+                .collect();
+        let has_explicit_lands = !profile.ranching.unlocked_lands.is_empty()
+            || !profile.unlocked_ranching_lands.is_empty();
+        let unlocked_lands: u32 = catalog
+            .ranching_lands
+            .values()
+            .filter(|land| {
+                if has_explicit_lands {
+                    profile.is_ranching_land_unlocked(&land.id)
+                } else {
+                    evaluate_requirements_with_lookup(&land.requirements, profile, lookup)
+                        .is_unlocked()
+                }
+            })
+            .count() as u32;
+
         let mut best: Option<BestSkillXpMethod> = None;
         for a in catalog.ranching_animals.values() {
             if token.is_cancelled() {
                 return None;
             }
-            if evaluate_requirements_with_lookup(&a.requirements, profile, lookup).is_unlocked() {
+            let reqs = catalog.effective_ranching_animal_requirements(a);
+            if evaluate_requirements_with_lookup(&reqs, profile, lookup).is_unlocked() {
                 let hrs = (a.product_interval / 3_600_000.0).max(0.05);
-                let cap: u32 = catalog
-                    .ranching_enclosures
-                    .values()
-                    .filter(|e| {
-                        e.animals.contains(&a.id)
-                            && evaluate_requirements_with_lookup(&e.requirements, profile, lookup)
-                                .is_unlocked()
-                    })
-                    .map(|e| e.animal_limit.max(1))
+                let built_cap: u32 = built_pens
+                    .iter()
+                    .filter(|pen| pen.animals.contains(&a.id))
+                    .map(|pen| pen.animal_limit.max(1))
                     .sum();
+                let cap: u32 = if built_cap > 0 {
+                    built_cap
+                } else {
+                    let best_per_chain: Vec<u32> = chains
+                        .iter()
+                        .filter_map(|chain| {
+                            chain
+                                .iter()
+                                .filter(|e| {
+                                    e.animals.contains(&a.id)
+                                        && evaluate_requirements_with_lookup(
+                                            &e.requirements,
+                                            profile,
+                                            lookup,
+                                        )
+                                        .is_unlocked()
+                                })
+                                .map(|e| e.animal_limit.max(1))
+                                .max()
+                        })
+                        .collect();
+                    if !catalog.ranching_lands.is_empty() {
+                        unlocked_lands.saturating_mul(best_per_chain.into_iter().max().unwrap_or(0))
+                    } else {
+                        best_per_chain.into_iter().sum()
+                    }
+                };
+                if cap == 0 && !catalog.ranching_enclosures.is_empty() {
+                    continue;
+                }
                 let mult = f64::from(cap.max(1));
                 let xp_hr = (a.base_experience / hrs) * mult;
                 if best.as_ref().is_none_or(|b| xp_hr > b.xp_per_hr) {
@@ -608,11 +683,105 @@ fn find_best_skill_xp_method(
     best
 }
 
-type EtaCacheMap = rustc_hash::FxHashMap<(SkillActionTarget, Option<String>), Option<(f64, u64)>>;
+type EtaCacheKey = (SkillActionTarget, Option<String>, Option<(String, u32)>);
+type EtaCacheMap = rustc_hash::FxHashMap<EtaCacheKey, Option<(f64, u64)>>;
+
+fn has_quest_step_requirement(reqs: &[mi2_data::requirements::Requirement]) -> bool {
+    reqs.iter().any(|r| {
+        matches!(
+            r.kind,
+            RequirementKind::QuestStepActive { .. } | RequirementKind::QuestTaskGoalActive { .. }
+        )
+    })
+}
+
+fn collect_quest_step_gates(reqs: &[mi2_data::requirements::Requirement]) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for r in reqs {
+        let pair = match &r.kind {
+            RequirementKind::QuestStepActive { quest_id, step, .. }
+            | RequirementKind::QuestTaskGoalActive { quest_id, step, .. } => {
+                Some((quest_id.clone(), *step))
+            }
+            _ => None,
+        };
+        if let Some(p) = pair
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn skill_action_has_quest_step_req(catalog: &GameCatalog, sa: &SkillActionTarget) -> bool {
+    match sa {
+        SkillActionTarget::Woodcutting { recipe_id } => {
+            catalog.woodcutting_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_woodcutting_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Mining { recipe_id } => {
+            catalog.mining_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_mining_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Fishing { recipe_id, .. } => {
+            catalog.fishing_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_fishing_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Firemaking { recipe_id } => {
+            catalog.firemaking_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_firemaking_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Cooking { recipe_id } => {
+            catalog.cooking_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_cooking_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Herblore { recipe_id } => {
+            catalog.herblore_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_herblore_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Artisan { recipe_id, .. } => {
+            catalog.artisan_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_artisan_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Thieving { recipe_id } => {
+            catalog.thieving_recipes.get(recipe_id).is_some_and(|r| {
+                has_quest_step_requirement(&catalog.effective_thieving_recipe_requirements(r))
+            })
+        }
+        SkillActionTarget::Hunting { animal_id } => {
+            catalog.hunting_animals.get(animal_id).is_some_and(|a| {
+                has_quest_step_requirement(&catalog.effective_hunting_animal_requirements(a))
+            })
+        }
+        SkillActionTarget::Agility { course_id, .. } => {
+            catalog.agility_courses.get(course_id).is_some_and(|c| {
+                has_quest_step_requirement(&catalog.effective_agility_course_requirements(c))
+            })
+        }
+        SkillActionTarget::Astrology { constellation_id } => catalog
+            .astrology_constellations
+            .get(constellation_id)
+            .is_some_and(|c| {
+                has_quest_step_requirement(
+                    &catalog.effective_astrology_constellation_requirements(c),
+                )
+            }),
+    }
+}
 
 struct QuestPlanCache<'a> {
     best_weapon_by_style: rustc_hash::FxHashMap<&'static str, &'a str>,
     item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget>,
+    step_scoped_targets:
+        rustc_hash::FxHashMap<(String, u32), rustc_hash::FxHashMap<&'a str, ChainTarget>>,
     eta_cache: std::sync::Mutex<EtaCacheMap>,
 }
 
@@ -648,91 +817,303 @@ impl<'a> QuestPlanCache<'a> {
 
         let mut item_best_target: rustc_hash::FxHashMap<&'a str, ChainTarget> =
             rustc_hash::FxHashMap::default();
-        for r in catalog.artisan_recipes.values() {
-            if evaluate_requirements(
-                &catalog.effective_artisan_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-            {
-                for p in &r.products {
-                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
-                        ChainTarget::SkillAction(SkillActionTarget::Artisan {
-                            skill_id: r.skill_id.clone(),
-                            recipe_id: r.id.clone(),
-                            alternative_reward_mode_id: None,
-                        })
-                    });
+        let mut step_scoped_targets: rustc_hash::FxHashMap<
+            (String, u32),
+            rustc_hash::FxHashMap<&'a str, ChainTarget>,
+        > = rustc_hash::FxHashMap::default();
+
+        let mut register_source = |reqs: &[mi2_data::requirements::Requirement],
+                                   items: &[&'a str],
+                                   target: &ChainTarget| {
+            if items.is_empty() {
+                return;
+            }
+            if evaluate_requirements(reqs, profile, catalog).is_unlocked() {
+                for &iid in items {
+                    item_best_target
+                        .entry(iid)
+                        .or_insert_with(|| target.clone());
+                }
+                return;
+            }
+            let gates = collect_quest_step_gates(reqs);
+            for (qid, step) in gates {
+                let mut step_profile = profile.clone();
+                step_profile.active_quest_steps.insert(qid.clone(), step);
+                if evaluate_requirements(reqs, &step_profile, catalog).is_unlocked() {
+                    let map = step_scoped_targets.entry((qid, step)).or_default();
+                    for &iid in items {
+                        map.entry(iid).or_insert_with(|| target.clone());
+                    }
                 }
             }
+        };
+
+        // Pass 1: Primary/direct crafting, gathering, farming, and fixed combat drop sources.
+        for r in catalog.artisan_recipes.values() {
+            let reqs = catalog.effective_artisan_recipe_requirements(r);
+            let items: Vec<&'a str> = r.products.iter().map(|p| p.item_id.as_str()).collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Artisan {
+                skill_id: r.skill_id.clone(),
+                recipe_id: r.id.clone(),
+                alternative_reward_mode_id: None,
+            });
+            register_source(&reqs, &items, &target);
         }
         for r in catalog.herblore_recipes.values() {
-            if evaluate_requirements(
-                &catalog.effective_herblore_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-            {
-                for p in &r.products {
-                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
-                        ChainTarget::SkillAction(SkillActionTarget::Herblore {
-                            recipe_id: r.id.clone(),
-                        })
-                    });
-                }
-            }
+            let reqs = catalog.effective_herblore_recipe_requirements(r);
+            let items: Vec<&'a str> = r.products.iter().map(|p| p.item_id.as_str()).collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Herblore {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
         }
         for r in catalog.cooking_recipes.values() {
-            if evaluate_requirements(
-                &catalog.effective_cooking_recipe_requirements(r),
-                profile,
-                catalog,
-            )
-            .is_unlocked()
-            {
-                for p in &r.products {
-                    item_best_target.entry(p.item_id.as_str()).or_insert_with(|| {
-                        ChainTarget::SkillAction(SkillActionTarget::Cooking {
-                            recipe_id: r.id.clone(),
-                        })
-                    });
+            let reqs = catalog.effective_cooking_recipe_requirements(r);
+            let items: Vec<&'a str> = r.products.iter().map(|p| p.item_id.as_str()).collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Cooking {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.woodcutting_recipes.values() {
+            let reqs = catalog.effective_woodcutting_recipe_requirements(r);
+            let target = ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+        }
+        for r in catalog.mining_recipes.values() {
+            let reqs = catalog.effective_mining_recipe_requirements(r);
+            let target = ChainTarget::SkillAction(SkillActionTarget::Mining {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+        }
+        for r in catalog.farming_recipes.values() {
+            let reqs = catalog.effective_farming_recipe_requirements(r);
+            let target = ChainTarget::Passive(PassiveTarget::Farming {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &[r.product.item_id.as_str()], &target);
+        }
+        for r in catalog.fishing_recipes.values() {
+            let reqs = catalog.effective_fishing_recipe_requirements(r);
+            for p in &r.random_products {
+                let target = ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                    recipe_id: r.id.clone(),
+                    priority_product_id: Some(p.item_id.clone()),
+                });
+                register_source(&reqs, &[p.item_id.as_str()], &target);
+            }
+        }
+        for a in catalog.hunting_animals.values() {
+            let reqs = catalog.effective_hunting_animal_requirements(a);
+            let items: Vec<&'a str> = a.products.iter().map(|p| p.item_id.as_str()).collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: a.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.firemaking_recipes.values() {
+            let reqs = catalog.effective_firemaking_recipe_requirements(r);
+            let items: Vec<&'a str> = r.products.iter().map(|p| p.item_id.as_str()).collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Firemaking {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.thieving_recipes.values() {
+            let reqs = catalog.effective_thieving_recipe_requirements(r);
+            let items: Vec<&'a str> = r
+                .completion_drop_table
+                .iter()
+                .chain(&r.common_drop_table)
+                .map(|d| d.item_id.as_str())
+                .collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Thieving {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for area in catalog.combat_areas.values() {
+            let area_reqs = catalog.effective_combat_area_requirements(area);
+            for eid in &area.enemies {
+                let Some(enemy) = catalog.enemies.get(eid) else {
+                    continue;
+                };
+                let items: Vec<&'a str> = enemy
+                    .drops
+                    .fixed_items
+                    .iter()
+                    .map(|d| d.item_id.as_str())
+                    .collect();
+                if items.is_empty() {
+                    continue;
                 }
+                let mut combined = area_reqs.clone();
+                combined.extend(catalog.effective_enemy_requirements(enemy));
+                let target = ChainTarget::Combat(CombatTarget::EnemyInArea {
+                    enemy_id: enemy.id.clone(),
+                    area_id: area.id.clone(),
+                });
+                register_source(&combined, &items, &target);
+            }
+        }
+
+        // Pass 2: Secondary/random drop sources (fallback when no primary source is unlocked).
+        for r in catalog.woodcutting_recipes.values() {
+            let reqs = catalog.effective_woodcutting_recipe_requirements(r);
+            let items: Vec<&'a str> = r
+                .random_products_per_cut
+                .iter()
+                .chain(&r.random_products_per_hit)
+                .map(|p| p.item_id.as_str())
+                .collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.mining_recipes.values() {
+            let reqs = catalog.effective_mining_recipe_requirements(r);
+            let mut items: Vec<&'a str> = r
+                .random_products_per_hit
+                .iter()
+                .map(|p| p.item_id.as_str())
+                .collect();
+            if let Some(id) = r.bar_item.as_deref() {
+                items.push(id);
+            }
+            if let Some(id) = r.stone_item.as_deref() {
+                items.push(id);
+            }
+            if let Some(id) = r.essence_item.as_deref() {
+                items.push(id);
+            }
+            let target = ChainTarget::SkillAction(SkillActionTarget::Mining {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.fishing_recipes.values() {
+            let reqs = catalog.effective_fishing_recipe_requirements(r);
+            let mut items: Vec<&'a str> = r
+                .special_products
+                .iter()
+                .map(|p| p.item_id.as_str())
+                .collect();
+            if let Some(id) = r.junk_item.as_deref() {
+                items.push(id);
+            }
+            let target = ChainTarget::SkillAction(SkillActionTarget::Fishing {
+                recipe_id: r.id.clone(),
+                priority_product_id: None,
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for a in catalog.hunting_animals.values() {
+            let reqs = catalog.effective_hunting_animal_requirements(a);
+            let items: Vec<&'a str> = a
+                .surveying_products
+                .iter()
+                .map(|p| p.item_id.as_str())
+                .collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Hunting {
+                animal_id: a.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for r in catalog.thieving_recipes.values() {
+            let reqs = catalog.effective_thieving_recipe_requirements(r);
+            let items: Vec<&'a str> = r
+                .rare_drop_table
+                .iter()
+                .map(|d| d.item_id.as_str())
+                .collect();
+            let target = ChainTarget::SkillAction(SkillActionTarget::Thieving {
+                recipe_id: r.id.clone(),
+            });
+            register_source(&reqs, &items, &target);
+        }
+        for area in catalog.combat_areas.values() {
+            let area_reqs = catalog.effective_combat_area_requirements(area);
+            for eid in &area.enemies {
+                let Some(enemy) = catalog.enemies.get(eid) else {
+                    continue;
+                };
+                let items: Vec<&'a str> = enemy
+                    .drops
+                    .item_tables
+                    .iter()
+                    .filter(|dt| dt.chance > 0.0)
+                    .flat_map(|dt| dt.table.iter())
+                    .filter(|row| row.weight > 0.0)
+                    .map(|row| row.item_id.as_str())
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let mut combined = area_reqs.clone();
+                combined.extend(catalog.effective_enemy_requirements(enemy));
+                let target = ChainTarget::Combat(CombatTarget::EnemyInArea {
+                    enemy_id: enemy.id.clone(),
+                    area_id: area.id.clone(),
+                });
+                register_source(&combined, &items, &target);
             }
         }
 
         Self {
             best_weapon_by_style,
             item_best_target,
+            step_scoped_targets,
             eta_cache: std::sync::Mutex::new(rustc_hash::FxHashMap::default()),
         }
     }
 
-    fn resolve_item_target(&self, item_id: &str) -> ChainTarget {
-        self.item_best_target
-            .get(item_id)
-            .cloned()
-            .unwrap_or_else(|| ChainTarget::Item {
-                item_id: item_id.to_string(),
-            })
+    fn resolve_item_target_for_step(
+        &self,
+        item_id: &str,
+        quest_id: &str,
+        step_idx: u32,
+    ) -> ChainTarget {
+        if let Some(t) = self.item_best_target.get(item_id) {
+            return t.clone();
+        }
+        if let Some(t) = self
+            .step_scoped_targets
+            .get(&(quest_id.to_string(), step_idx))
+            .and_then(|m| m.get(item_id))
+        {
+            return t.clone();
+        }
+        ChainTarget::Item {
+            item_id: item_id.to_string(),
+        }
     }
 
-    fn eta_hours(
+    fn eta_hours_opt(
         &self,
         catalog: &GameCatalog,
         profile: &PlayerProfile,
         target: &ChainTarget,
         qty: u64,
         item_filter: Option<&str>,
-    ) -> f64 {
+        step_scope: Option<(&str, u32)>,
+    ) -> Option<f64> {
         if qty == 0 {
-            return 0.0;
+            return Some(0.0);
         }
         let ChainTarget::SkillAction(sa) = target else {
-            return quick_target_eta_hours(catalog, profile, target, qty, item_filter);
+            return quick_target_eta_hours_opt(catalog, profile, target, qty, item_filter);
         };
-        let key = (sa.clone(), item_filter.map(str::to_owned));
+        let cache_scope = if skill_action_has_quest_step_req(catalog, sa) {
+            step_scope.map(|(qid, s)| (qid.to_string(), s))
+        } else {
+            None
+        };
+        let key = (sa.clone(), item_filter.map(str::to_owned), cache_scope);
         let cached = self.eta_cache.lock().unwrap().get(&key).copied();
         let entry = match cached {
             Some(v) => v,
@@ -757,10 +1138,7 @@ impl<'a> QuestPlanCache<'a> {
                 val
             }
         };
-        match entry {
-            Some((elapsed_hours, completed)) => qty as f64 * elapsed_hours / completed as f64,
-            None => 0.0,
-        }
+        entry.map(|(elapsed_hours, completed)| qty as f64 * elapsed_hours / completed as f64)
     }
 }
 
@@ -804,7 +1182,7 @@ fn evaluate_quest_combat_advisory_cached(
             .map(|a| a.display_name.clone())
             .or_else(|| catalog.dungeons.get(aid).map(|d| d.display_name.clone()))
     });
-    let combat_loadout = profile.loadout_for_skill("MelvorBase:Combat");
+    let combat_loadout = profile.loadout_for_enemy(enemy_id);
     let enemy_style = infer_enemy_style(catalog, enemy);
     let recommended_style = required_player_style
         .map(short_id)
@@ -928,15 +1306,78 @@ fn evaluate_quest_combat_advisory_cached(
     })
 }
 
-fn quick_target_eta_hours(
+fn hunting_rare_species_prob(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    animal_id: &str,
+    species_id: &str,
+) -> Option<f64> {
+    let animal = catalog.hunting_animals.get(animal_id)?;
+    let loadout = profile.loadout_for_skill("MelvorBase:Hunting");
+    let eff_lo = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog, profile, &loadout,
+    );
+    let mut ctx = crate::stats::ModifierContext::for_skill("MelvorBase:Hunting")
+        .with_hunting_animal(&animal.id)
+        .with_location(&animal.location);
+    ctx.time_weather = Some(profile.time_weather.clone());
+    ctx.require_consumable_stock = true;
+    ctx.hunting_tool_id = animal.tool.clone();
+    ctx.hunting_trap_type = animal.trap_type.clone();
+    ctx.hunting_bait_active = eff_lo.bait.as_ref().is_some_and(|b| {
+        b.enabled
+            && animal.preferred_bait.as_deref() == Some(b.item_id.as_str())
+            && (b.depletion_mode != mi2_data::profile::DepletionMode::Deplete
+                || b.quantity_override
+                    .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&b.item_id))
+                    > 0)
+    });
+    crate::stats::populate_profile_bonus_events(&mut ctx, profile, Some("MelvorBase:Hunting"));
+    let stats = crate::stats::aggregate_stats(catalog, profile, &eff_lo, &ctx);
+    let rare_species_chance = crate::stats::combine_group_c(
+        animal.base_rare_species_chance,
+        stats.component_value("MelvorBase:HuntingAction", "FlatRareSpeciesChance"),
+        stats.component_value("MelvorBase:HuntingAction", "IncreasedRareSpeciesChance"),
+    )
+    .clamp(0.0, 1.0);
+
+    let mut total_eligible_weight = 0.0_f64;
+    let mut species_weight = 0.0_f64;
+    for r in &animal.rare_species {
+        let w = r.weight.max(0.0);
+        if w <= 0.0 {
+            continue;
+        }
+        let unlocked = catalog
+            .hunting_animal_species
+            .get(&r.species_id)
+            .is_some_and(|sp| {
+                sp.requirements.is_empty()
+                    || evaluate_requirements(&sp.requirements, profile, catalog).is_unlocked()
+            });
+        if !unlocked {
+            continue;
+        }
+        total_eligible_weight += w;
+        if r.species_id == species_id {
+            species_weight += w;
+        }
+    }
+    if rare_species_chance <= 0.0 || total_eligible_weight <= 0.0 || species_weight <= 0.0 {
+        return None;
+    }
+    Some(rare_species_chance * (species_weight / total_eligible_weight))
+}
+
+fn quick_target_eta_hours_opt(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     target: &ChainTarget,
     qty: u64,
     item_filter: Option<&str>,
-) -> f64 {
+) -> Option<f64> {
     if qty == 0 {
-        return 0.0;
+        return Some(0.0);
     }
     match target {
         ChainTarget::SkillAction(sa) => {
@@ -954,9 +1395,9 @@ fn quick_target_eta_hours(
             let res = simulate_skill_trial(catalog, profile, &loadout, sa, &cfg, &mut rng);
             let completed = item_filter.map_or(res.actions_completed, |id| res.total_produced(id));
             if completed == 0 || res.deaths > 0 || res.elapsed_hours <= 0.0 {
-                return 0.0;
+                return None;
             }
-            qty as f64 * res.elapsed_hours / completed as f64
+            Some(qty as f64 * res.elapsed_hours / completed as f64)
         }
         ChainTarget::Passive(PassiveTarget::Farming { recipe_id }) => catalog
             .farming_recipes
@@ -969,7 +1410,7 @@ fn quick_target_eta_hours(
                 )
                 .is_unlocked()
             })
-            .map_or(0.0, |r| {
+            .map(|r| {
                 let has_plot_unlocks = !profile.farming.unlocked_plots.is_empty()
                     || !profile.unlocked_farming_plots.is_empty();
                 let plots = catalog
@@ -986,12 +1427,154 @@ fn quick_target_eta_hours(
                     })
                     .count()
                     .max(1) as u64;
-                let yield_per_batch = plots * (r.product.quantity.max(1) as u64);
-                let batches = qty.max(1).div_ceil(yield_per_batch);
-                batches as f64 * (r.base_interval / 3_600_000.0)
+                if item_filter.is_none() {
+                    // Planting count (`FarmingPlantRecipe`): planting up to `plots` seeds is
+                    // immediate (`0.0` growth time); each extra wave beyond the first requires
+                    // one growth cycle to free the plots.
+                    let grow_cycles = qty.div_ceil(plots).saturating_sub(1);
+                    grow_cycles as f64 * (r.base_interval / 3_600_000.0)
+                } else {
+                    let yield_per_batch = plots * (r.product.quantity.max(1) as u64);
+                    let batches = qty.max(1).div_ceil(yield_per_batch);
+                    batches as f64 * (r.base_interval / 3_600_000.0)
+                }
             }),
-        _ => 0.0,
+        ChainTarget::Combat(ct) => {
+            let (enemy_id, area_id) = match ct {
+                CombatTarget::EnemyInArea { enemy_id, area_id } => {
+                    (enemy_id.as_str(), Some(area_id.as_str()))
+                }
+                CombatTarget::Enemy(enemy_id) => {
+                    (enemy_id.as_str(), find_enemy_area(catalog, enemy_id))
+                }
+                _ => return None,
+            };
+            let enemy = catalog.enemies.get(enemy_id)?;
+            if let Some(aid) = area_id
+                && let Some(area) = catalog.combat_areas.get(aid)
+                && !evaluate_requirements(
+                    &catalog.effective_combat_area_requirements(area),
+                    profile,
+                    catalog,
+                )
+                .is_unlocked()
+            {
+                return None;
+            }
+            if !evaluate_requirements(
+                &catalog.effective_enemy_requirements(enemy),
+                profile,
+                catalog,
+            )
+            .is_unlocked()
+            {
+                return None;
+            }
+            let combat_loadout = profile.loadout_for_enemy(enemy_id);
+            let stance_id = enemy
+                .stances
+                .first()
+                .map(|s| s.stance_id.as_str())
+                .unwrap_or("MelvorBase:Stab");
+            let cfg = CombatSimConfig {
+                time_weather: Some(profile.time_weather.clone()),
+                ..CombatSimConfig::default()
+            };
+            let mask = crate::combat::tick::ActiveConsumableMask::initial(
+                catalog,
+                profile,
+                &combat_loadout,
+                &cfg,
+            );
+            let snap = crate::combat::tick::build_fight_snapshot(
+                catalog,
+                profile,
+                &combat_loadout,
+                &mask,
+                enemy,
+                stance_id,
+                area_id,
+                false,
+                &cfg,
+            );
+            let shared = &snap.shared;
+            if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
+                || (shared.player_uses_spells
+                    && (shared.player_spell_id.is_none()
+                        || (combat_loadout.rune_depletion_mode
+                            == mi2_data::profile::DepletionMode::Deplete
+                            && shared.player_spell_rune_costs.iter().any(|rc| {
+                                profile.owned_pool.consumable_quantity(&rc.item_id)
+                                    < rc.quantity.max(1) as u64
+                            }))))
+            {
+                return None;
+            }
+            let sum = crate::combat::tick::summarize_snapshot(catalog, &snap);
+            let est = crate::combat::analytical_encounter_estimate(&sum);
+            if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
+                return None;
+            }
+            let kph = 3600.0 / est.kill_seconds.max(0.2);
+            if let Some(iid) = item_filter {
+                let rate = if let Some(aid) = area_id {
+                    crate::mastery::compute_analytical_combat_drops(
+                        catalog,
+                        profile,
+                        &combat_loadout,
+                        enemy_id,
+                        aid,
+                        kph,
+                    )
+                    .get(iid)
+                    .copied()
+                    .unwrap_or(0.0)
+                } else {
+                    let mut per_kill = 0.0_f64;
+                    for fi in &enemy.drops.fixed_items {
+                        if fi.item_id == iid {
+                            per_kill +=
+                                0.5 * (fi.min_quantity.max(0) + fi.max_quantity.max(0)) as f64;
+                        }
+                    }
+                    for dt in &enemy.drops.item_tables {
+                        let tc = dt.chance.clamp(0.0, 1.0);
+                        let tw: f64 = dt.table.iter().map(|r| r.weight.max(0.0)).sum();
+                        if tc <= 0.0 || tw <= 0.0 {
+                            continue;
+                        }
+                        for row in &dt.table {
+                            if row.item_id == iid && row.weight > 0.0 {
+                                per_kill += tc
+                                    * (row.weight / tw)
+                                    * 0.5
+                                    * (row.min_quantity.max(0) + row.max_quantity.max(0)) as f64;
+                            }
+                        }
+                    }
+                    per_kill * kph
+                };
+                if rate <= 1e-9 {
+                    return None;
+                }
+                Some(qty as f64 / rate)
+            } else {
+                Some(qty as f64 / kph)
+            }
+        }
+        _ => None,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn quick_target_eta_hours(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    target: &ChainTarget,
+    qty: u64,
+    item_filter: Option<&str>,
+) -> f64 {
+    quick_target_eta_hours_opt(catalog, profile, target, qty, item_filter).unwrap_or(0.0)
 }
 
 fn item_name_and_icon(catalog: &GameCatalog, item_id: &str) -> (String, Option<String>) {
@@ -1216,14 +1799,90 @@ pub fn plan_quest_progression(
             let mut seen_thiev: BTreeSet<String> = BTreeSet::new();
             let mut remaining_bank: BTreeMap<String, u64> = BTreeMap::new();
             let mut execution_hours = 0.0_f64;
+            let mut incomplete_timing = false;
 
             for (sidx, st) in q.steps.iter().enumerate() {
                 let step_done = is_completed || sidx < current_step_index;
                 let is_current = status == QuestStatus::InProgress && sidx == current_step_index;
+                let step_u32 = sidx as u32;
+                let step_scope = Some((q.id.as_str(), step_u32));
+                // Simulate objectives for `(quest.id, sidx)` with that quest step marked active so
+                // `QuestStepActive`/`QuestTaskGoalActive` gates on THIS quest's step pass while
+                // real skill/shop/other-quest gates continue to enforce lockouts.
+                let step_profile_cow: std::borrow::Cow<'_, PlayerProfile> =
+                    if profile.active_quest_steps.get(&q.id) == Some(&step_u32) {
+                        std::borrow::Cow::Borrowed(profile)
+                    } else {
+                        let mut p = profile.clone();
+                        p.active_quest_steps.insert(q.id.clone(), step_u32);
+                        std::borrow::Cow::Owned(p)
+                    };
+                let step_profile = step_profile_cow.as_ref();
                 let mut objectives: Vec<QuestObjectivePlan> = Vec::new();
+                let mut objective_unpriced: Vec<bool> = Vec::new();
                 let mut step_h = 0.0_f64;
 
                 for task in &st.tasks {
+                    // Collect item quantities already produced by `ArtisanCreateRecipe` /
+                    // `ActionGainItem` goals in this same task so `cost_items` ETAs aren't
+                    // double-counted.
+                    let mut task_covered_items: HashMap<&str, u64> = HashMap::new();
+                    for g in &task.goals {
+                        let gt = g
+                            .get("Type")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let data = g.get("Data");
+                        let max_p = data
+                            .and_then(|d| d.get("MaxProgress"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(1)
+                            .max(1);
+                        match gt {
+                            "MelvorBase:ActionGainItem" => {
+                                if let Some(iid) = data
+                                    .and_then(|d| d.get("Item"))
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    *task_covered_items.entry(iid).or_default() += max_p;
+                                }
+                            }
+                            "MelvorBase:ArtisanCreateRecipe" => {
+                                if let Some(rid) = data
+                                    .and_then(|d| d.get("Recipe"))
+                                    .and_then(serde_json::Value::as_str)
+                                    && let Some(r) = catalog.artisan_recipes.get(rid)
+                                {
+                                    let use_output_qty = data
+                                        .and_then(|d| d.get("UseOutputQuantity"))
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false);
+                                    for p in &r.products {
+                                        if p.chance <= 0.0 {
+                                            continue;
+                                        }
+                                        let qty_covered = if use_output_qty {
+                                            max_p
+                                        } else {
+                                            let per = ((p.quantity.max(1) as f64)
+                                                * p.chance.clamp(0.0, 1.0))
+                                            .floor()
+                                            .max(0.0)
+                                                as u64;
+                                            max_p.saturating_mul(per)
+                                        };
+                                        if qty_covered > 0 {
+                                            *task_covered_items
+                                                .entry(p.item_id.as_str())
+                                                .or_default() += qty_covered;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
                     // 1. Item Costs (Turn-ins)
                     for ci in &task.cost_items {
                         let need = ci.quantity.max(1) as u64;
@@ -1239,12 +1898,30 @@ pub fn plan_quest_progression(
                             need
                         };
                         let (iname, icon) = item_name_and_icon(catalog, &ci.item_id);
-                        let target = plan_cache.resolve_item_target(&ci.item_id);
-                        let eta = if step_done || rem == 0 {
-                            0.0
+                        let target = plan_cache.resolve_item_target_for_step(
+                            &ci.item_id,
+                            &q.id,
+                            step_u32,
+                        );
+                        let covered_entry = task_covered_items
+                            .entry(ci.item_id.as_str())
+                            .or_default();
+                        let used_covered = rem.min(*covered_entry);
+                        *covered_entry = covered_entry.saturating_sub(used_covered);
+                        let uncharged_rem = rem.saturating_sub(used_covered);
+                        let eta_opt = if step_done || rem == 0 || uncharged_rem == 0 {
+                            Some(0.0)
                         } else {
-                            plan_cache.eta_hours(catalog, profile, &target, rem, Some(&ci.item_id))
+                            plan_cache.eta_hours_opt(
+                                catalog,
+                                step_profile,
+                                &target,
+                                uncharged_rem,
+                                Some(&ci.item_id),
+                                step_scope,
+                            )
                         };
+                        let eta = eta_opt.unwrap_or(0.0);
                         step_h += eta;
                         let detail = if rem == 0 {
                             format!("In Bank: {bank} / {need} (Ready to turn in)")
@@ -1267,6 +1944,7 @@ pub fn plan_quest_progression(
                             combat_advisory: None,
                             thieving_advisory: None,
                         });
+                        objective_unpriced.push(!step_done && rem > 0 && eta_opt.is_none());
                     }
 
                     // 2. Active Goals
@@ -1292,7 +1970,7 @@ pub fn plan_quest_progression(
                                     let req_style = d_str("PlayerCombatStyle");
                                     let adv = evaluate_quest_combat_advisory_cached(
                                         catalog,
-                                        profile,
+                                        step_profile,
                                         eid,
                                         max_p,
                                         req_style,
@@ -1350,6 +2028,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: adv,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(false);
                                 }
                             }
                             "MelvorBase:CompleteDungeon" => {
@@ -1367,7 +2046,7 @@ pub fn plan_quest_progression(
                                         .and_then(|we| {
                                             evaluate_quest_combat_advisory_cached(
                                                 catalog,
-                                                profile,
+                                                step_profile,
                                                 &we.enemy_id,
                                                 max_p,
                                                 None,
@@ -1421,6 +2100,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: boss_adv,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(false);
                                 }
                             }
                             "MelvorBase:ThievingPickpocketTarget" => {
@@ -1432,7 +2112,7 @@ pub fn plan_quest_progression(
                                     let adv = recipe.map(|r| {
                                         evaluate_thieving_advisory(
                                             catalog,
-                                            profile,
+                                            step_profile,
                                             &thiev_loadout,
                                             r,
                                             min_thiev,
@@ -1441,11 +2121,19 @@ pub fn plan_quest_progression(
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Thieving {
                                         recipe_id: tid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     if let Some(a) = &adv
                                         && seen_thiev.insert(tid.to_string())
@@ -1469,18 +2157,28 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: adv,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:ActionGainItem" => {
                                 if let Some(iid) = d_str("Item") {
                                     let (iname, icon) = item_name_and_icon(catalog, iid);
                                     let bank = profile.owned_pool.consumable_quantity(iid);
-                                    let target = plan_cache.resolve_item_target(iid);
-                                    let eta = if step_done {
-                                        0.0
+                                    let target = plan_cache
+                                        .resolve_item_target_for_step(iid, &q.id, step_u32);
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, Some(iid))
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            Some(iid),
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     let comp_entity = data
                                         .and_then(|d| d.get("Component"))
@@ -1506,6 +2204,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:ArtisanCreateRecipe" => {
@@ -1516,16 +2215,34 @@ pub fn plan_quest_progression(
                                     let skill_id = r
                                         .map(|x| x.skill_id.clone())
                                         .unwrap_or_else(|| "MelvorBase:Crafting".to_string());
+                                    let use_output_qty = data
+                                        .and_then(|d| d.get("UseOutputQuantity"))
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false);
+                                    let item_filter = if use_output_qty {
+                                        r.and_then(|x| x.products.first())
+                                            .map(|p| p.item_id.as_str())
+                                    } else {
+                                        None
+                                    };
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Artisan {
                                         skill_id: skill_id.clone(),
                                         recipe_id: rid.to_string(),
                                         alternative_reward_mode_id: None,
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            item_filter,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: short_id(&skill_id).to_string(),
@@ -1541,6 +2258,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:WoodcuttingCutTree" => {
@@ -1551,11 +2269,19 @@ pub fn plan_quest_progression(
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
                                         recipe_id: rid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Woodcutting".to_string(),
@@ -1571,6 +2297,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:MiningMineRock" => {
@@ -1581,11 +2308,19 @@ pub fn plan_quest_progression(
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Mining {
                                         recipe_id: rid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Mining".to_string(),
@@ -1601,6 +2336,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:FiremakingBurnRecipe" => {
@@ -1611,11 +2347,19 @@ pub fn plan_quest_progression(
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Firemaking {
                                         recipe_id: rid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Firemaking".to_string(),
@@ -1631,30 +2375,69 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:HuntingTrapAnimal" => {
                                 if let Some(aid) = d_str("Animal") {
                                     let a = catalog.hunting_animals.get(aid);
                                     let aname = a.map_or_else(|| short_id(aid).to_string(), |x| x.display_name.clone());
-                                    let icon = a.map(|x| x.icon.clone());
+                                    let species_id = d_str("Species");
+                                    let species = species_id
+                                        .and_then(|sid| catalog.hunting_animal_species.get(sid));
+                                    let icon = species
+                                        .and_then(|s| (!s.icon.is_empty()).then(|| s.icon.clone()))
+                                        .or_else(|| a.map(|x| x.icon.clone()));
                                     let target = ChainTarget::SkillAction(SkillActionTarget::Hunting {
                                         animal_id: aid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        let base = plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        );
+                                        if let Some(sid) = species_id {
+                                            base.and_then(|h| {
+                                                let prob = hunting_rare_species_prob(
+                                                    catalog,
+                                                    step_profile,
+                                                    aid,
+                                                    sid,
+                                                )?;
+                                                (prob > 1e-9).then_some(h / prob)
+                                            })
+                                        } else {
+                                            base
+                                        }
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     let trap_hint = a
                                         .and_then(|x| x.trap_type.as_deref())
                                         .map(|tt| format!("Requires {} (or Trapless)", short_id(tt)))
                                         .unwrap_or_else(|| "Hunting".to_string());
+                                    let (title, detail) = if let Some(sid) = species_id {
+                                        let sname = species.map_or_else(
+                                            || short_id(sid).to_string(),
+                                            |s| s.display_name.clone(),
+                                        );
+                                        (
+                                            format!("Trap {max_p}× {sname} ({aname})"),
+                                            format!("Rare species of {aname} · {trap_hint}"),
+                                        )
+                                    } else {
+                                        (format!("Trap {max_p}× {aname}"), trap_hint)
+                                    };
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Hunting".to_string(),
-                                        title: format!("Trap {max_p}× {aname}"),
-                                        detail: trap_hint,
+                                        title,
+                                        detail,
                                         icon,
                                         target_quantity: max_p,
                                         owned_in_bank: 0,
@@ -1665,6 +2448,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:AgilityCompleteCourse" => {
@@ -1678,13 +2462,21 @@ pub fn plan_quest_progression(
                                             path_id: pid.clone(),
                                         })
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else if let Some(ref t) = target {
-                                        plan_cache.eta_hours(catalog, profile, t, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            t,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     } else {
-                                        0.0
+                                        None
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Agility".to_string(),
@@ -1700,6 +2492,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:FarmingPlantRecipe" => {
@@ -1710,11 +2503,19 @@ pub fn plan_quest_progression(
                                     let target = ChainTarget::Passive(PassiveTarget::Farming {
                                         recipe_id: rid.to_string(),
                                     });
-                                    let eta = if step_done {
-                                        0.0
+                                    let eta_opt = if step_done {
+                                        Some(0.0)
                                     } else {
-                                        plan_cache.eta_hours(catalog, profile, &target, max_p, None)
+                                        plan_cache.eta_hours_opt(
+                                            catalog,
+                                            step_profile,
+                                            &target,
+                                            max_p,
+                                            None,
+                                            step_scope,
+                                        )
                                     };
+                                    let eta = eta_opt.unwrap_or(0.0);
                                     step_h += eta;
                                     objectives.push(QuestObjectivePlan {
                                         kind: "Farming".to_string(),
@@ -1730,6 +2531,7 @@ pub fn plan_quest_progression(
                                         combat_advisory: None,
                                         thieving_advisory: None,
                                     });
+                                    objective_unpriced.push(!step_done && eta_opt.is_none());
                                 }
                             }
                             "MelvorBase:AstrologyObserveEvent" => {
@@ -1766,6 +2568,7 @@ pub fn plan_quest_progression(
                                     combat_advisory: None,
                                     thieving_advisory: None,
                                 });
+                                objective_unpriced.push(false);
                             }
                             _ => {
                                 objectives.push(QuestObjectivePlan {
@@ -1782,6 +2585,7 @@ pub fn plan_quest_progression(
                                     combat_advisory: None,
                                     thieving_advisory: None,
                                 });
+                                objective_unpriced.push(false);
                             }
                         }
                     }
@@ -1829,6 +2633,7 @@ pub fn plan_quest_progression(
                                     combat_advisory: None,
                                     thieving_advisory: None,
                                 });
+                                objective_unpriced.push(false);
                             }
                             "MelvorBase:AstrologyMajorNodeUnlockCount" => {
                                 let cid = d_str("Constellation").unwrap_or("");
@@ -1873,6 +2678,7 @@ pub fn plan_quest_progression(
                                     combat_advisory: None,
                                     thieving_advisory: None,
                                 });
+                                objective_unpriced.push(false);
                             }
                             _ => {}
                         }
@@ -1880,9 +2686,15 @@ pub fn plan_quest_progression(
                 }
 
                 // The numeric report uses zero for unpriced work. Keep this distinct
-                // from satisfied goals and expose partial totals to the player.
-                for objective in objectives.iter_mut().filter(|o| o.unpriced_target()) {
-                    objective.detail.push_str(" · ETA unavailable for current profile");
+                // from satisfied goals and genuinely 0.0h priced goals (e.g. instant
+                // planting when qty <= plots or deduplicated turn-ins).
+                for (objective, &unpriced) in objectives.iter_mut().zip(&objective_unpriced) {
+                    if unpriced {
+                        objective
+                            .detail
+                            .push_str(" · ETA unavailable for current profile");
+                        incomplete_timing = true;
+                    }
                 }
                 if step_done {
                     step_h = 0.;
@@ -1939,10 +2751,6 @@ pub fn plan_quest_progression(
                 .iter()
                 .filter(|r| r.is_required)
                 .all(|r| r.is_met);
-            let incomplete_timing = steps_out
-                .iter()
-                .flat_map(|s| &s.objectives)
-                .any(QuestObjectivePlan::unpriced_target);
             let ready_to_start = matches!(status, QuestStatus::InProgress | QuestStatus::Available)
                 && all_req_skills_met
                 && !incomplete_timing;
@@ -2081,14 +2889,14 @@ pub fn plan_quest_progression(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mi2_data::requirements::{Requirement, RequirementKind};
     use mi2_data::{
         Attack, AttackChance, AttackStance, CombatStatsBlock, ComponentModifier, CurrencyQty,
         Dungeon, DungeonWave, DungeonWaveEnemy, Enemy, EnemyStanceWeight, EquipmentCapability,
-        FarmingPlot, FarmingRecipe, Item, ItemCapabilities, ItemQty, ModifierBundle,
-        Quest, QuestStep, QuestStepTask, QuestVisualRequirements, Skill, StatKey, WeaponCapability,
+        FarmingPlot, FarmingRecipe, Item, ItemCapabilities, ItemQty, ModifierBundle, Quest,
+        QuestStep, QuestStepTask, QuestVisualRequirements, Skill, StatKey, WeaponCapability,
         WeaponType,
     };
-    use mi2_data::requirements::{Requirement, RequirementKind};
     use serde_json::json;
 
     #[test]
@@ -2208,7 +3016,10 @@ mod tests {
         };
         assert_eq!(estimate_enemy_combat_level(&catalog, &enemy), 29);
         assert_eq!(infer_enemy_style(&catalog, &enemy), "Ranged");
-        assert_eq!(weapon_combat_style(&catalog, &catalog.items["test:Sword"]), Some("Melee"));
+        assert_eq!(
+            weapon_combat_style(&catalog, &catalog.items["test:Sword"]),
+            Some("Melee")
+        );
         catalog.enemies.insert(enemy.id.clone(), enemy);
 
         // Immune dungeon effect (FlatResistance 1.0 on Enemy)
@@ -2272,10 +3083,18 @@ mod tests {
             Some("test:ImmDungeon"),
         )
         .expect("advisory");
-        assert!(!adv.safe_in_current_gear, "immune dungeon boss must not be marked safe");
-        assert_eq!(adv.combat_target, Some(CombatTarget::Dungeon("test:ImmDungeon".into())));
         assert!(
-            adv.gear_tips.iter().any(|t| t.contains("Owned weapon ready: equip Sword")),
+            !adv.safe_in_current_gear,
+            "immune dungeon boss must not be marked safe"
+        );
+        assert_eq!(
+            adv.combat_target,
+            Some(CombatTarget::Dungeon("test:ImmDungeon".into()))
+        );
+        assert!(
+            adv.gear_tips
+                .iter()
+                .any(|t| t.contains("Owned weapon ready: equip Sword")),
             "expected owned Melee weapon tip, got {:?}",
             adv.gear_tips
         );
@@ -2334,7 +3153,10 @@ mod tests {
             10,
             Some("i:Herb"),
         );
-        assert!((eta - 5.0).abs() < 1e-9, "expected 5h for 10 herbs across 2 plots, got {eta}");
+        assert!(
+            (eta - 5.0).abs() < 1e-9,
+            "expected 5h for 10 herbs across 2 plots, got {eta}"
+        );
 
         // Repeated cost_items decrement remaining bank stock + required vs recommended level split
         catalog.skills.insert(
@@ -2442,11 +3264,22 @@ mod tests {
         .expect("quest plan");
         let qp = &qrep.quests[0];
         assert!(
-            qp.skill_requirements.iter().filter(|r| r.is_required).all(|r| r.is_met),
+            qp.skill_requirements
+                .iter()
+                .filter(|r| r.is_required)
+                .all(|r| r.is_met),
             "level 30 must meet required 20 despite recommended 40"
         );
-        assert!(qp.skill_requirements.iter().any(|r| r.required_level == 20 && r.is_required));
-        assert!(qp.skill_requirements.iter().any(|r| r.required_level == 40 && !r.is_required));
+        assert!(
+            qp.skill_requirements
+                .iter()
+                .any(|r| r.required_level == 20 && r.is_required)
+        );
+        assert!(
+            qp.skill_requirements
+                .iter()
+                .any(|r| r.required_level == 40 && !r.is_required)
+        );
         assert_eq!(qp.steps[0].objectives[0].remaining_quantity, 0);
         assert_eq!(qp.steps[1].objectives[0].remaining_quantity, 1);
     }

@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.16",
+    date: "2026-12-24",
+    title: "Full macOS support, automatic UI & game-graphics updates on upgrade, and comprehensive codebase audit fixes",
+    highlights: [
+      "Automatic UI & game-graphics updates across upgrades: migrated saved layout storage to v3 so upgraders automatically switch to the Companion UI (preserving any custom layouts under Settings), added bundle schema versioning with content-addressed icon filenames and orphan pruning in mi2-pck so updated game textures bypass immutable WebView caches, and bumped simCache to v41.",
+      "Full macOS support: added Universal Apple Silicon + Intel .dmg and signed OTA updater builds, Steam .app bundle and /Volumes auto-discovery, macOS save auto-discovery, and native WKWebView custom icon support.",
+      "Comprehensive simulator & planner accuracy fixes across Combat and Slayer (per-enemy override profile syncing, worst-case one-shot bounds, overlapping stuns, no-food horizon death risk, multi-wave dungeon screening), Skills and Consumables (duplicate-slot depletion without buff resurrection, toolbelt isolation), Supply Chains and Schedules, Auto-Equip and Rankings, Mastery Rush, Seed Finder, Quest Book, Route Planner, and Tailored Leveling Guide.",
+      "Frontend & desktop hardening: added AlternativePreview net GP display, save-clone metadata cleanup, stale-job cancellation guards, and synchronized tri-platform OTA publishing.",
+    ],
+  },
+  {
     version: "0.1.15",
     date: "2026-12-24",
     title: "Tailored Leveling Guide (All-99 + Masteries), cross-skill synergy optimization & built-in supply buffers",

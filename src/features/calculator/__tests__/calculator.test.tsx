@@ -34,6 +34,8 @@ import { AfkTimelineTab } from "../AfkTimelineTab";
 import { CalculatorView } from "../CalculatorView";
 import { SourceDropdown } from "../SourceDropdown";
 import { PlanTable } from "../PlanTable";
+import { PlanComparison } from "../PlanComparison";
+import { GearBuffsWidget } from "../GearBuffsWidget";
 import { HistogramDrawer } from "../HistogramDrawer";
 import { SkillMethodsWidget } from "../SkillMethodsWidget";
 import { estimateTrainingGoal } from "../trainingRates";
@@ -3498,7 +3500,7 @@ describe("Task 11: Supply-Chain Calculator Workspace", () => {
     rerender(methods({ ...profile, owned_pool: { ...profile.owned_pool, owned_items: ["Pick"] } }));
     expect(screen.queryByLabelText("Scheduled rank plan")).toBeNull();
     expect(await screen.findByText(/refresh failed/)).toBeInTheDocument();
-    expect(screen.getByText(/Outdated plan/)).toBeInTheDocument();
+    expect(screen.queryByText(/Outdated plan/)).toBeNull();
     expect(screen.queryByTestId("mastery-rush-cache-badge")).toBeNull();
     rerender(methods({ ...profile, shop_purchases: { Upgrade: 1 } }));
     expect(await screen.findByText(/refresh failed/)).toBeInTheDocument();
@@ -4033,5 +4035,353 @@ describe("Ranching product and stock presentation", () => {
       expect(visibleSupplyChildren(flower)).toEqual([seed]);
       Object.assign(seed.children[0], { qty_demanded: 0, active_hours: 0, cycle_detected: false, earned_gp: 0, surplus_gp: 0 });
     }
+  });
+
+  it("AUD-UI-10 & NEW-UI-03: PlanComparison & CompanionGoal compute exact zero-hour GP/XP and SourceDropdown avoids 0 GP total & cancels on close", async () => {
+    const user = userEvent.setup();
+    const { catalog, profile, report, target } = beePlan();
+    const baseReport: ChainSimulationReport = {
+      ...report,
+      mode: { TargetQuantity: 10 },
+      denominator_hours: 0,
+      true_net_gp_per_hr: 0,
+      output_gp: 1000,
+      byproduct_gp: 0,
+      direct_gp: 200,
+      banked_gp: 0,
+      gp_non_self_farmed_consumables: 0,
+      target_skill_id: "MelvorBase:Combat",
+      effective_target_xp_per_hr: 0,
+      xp_by_skill: {
+        "MelvorBase:Attack": 300,
+        "MelvorBase:Strength": 200,
+        "MelvorBase:Smithing": 999,
+      },
+    };
+    const nextReport: ChainSimulationReport = {
+      ...baseReport,
+      direct_gp: 50,
+    };
+    const combatCatalog: CatalogIndexDto = {
+      ...catalog,
+      skills: [
+        ...catalog.skills,
+        {
+          id: "MelvorBase:Attack",
+          display_name: "Attack",
+          icon_url: "",
+          category: "Combat",
+          is_combat: true,
+          requirements: [],
+        },
+        {
+          id: "MelvorBase:Strength",
+          display_name: "Strength",
+          icon_url: "",
+          category: "Combat",
+          is_combat: true,
+          requirements: [],
+        },
+      ],
+    };
+
+    render(
+      <>
+        <PlanComparison
+          baseline={{ label: "Base", report: baseReport }}
+          report={nextReport}
+          onRestore={vi.fn()}
+          onClear={vi.fn()}
+        />
+        <CompanionGoal
+          catalog={combatCatalog}
+          profile={profile}
+          target={target}
+          report={baseReport}
+          mode={baseReport.mode}
+          onMode={vi.fn()}
+          selfSupply={false}
+          onSupply={vi.fn()}
+          onOptions={vi.fn()}
+          steps={1}
+          stale={false}
+        />
+      </>,
+    );
+
+    // Exact GP delta: (1000 - 50) - (1000 - 200) = +150 GP total even when denominator_hours === 0
+    expect(screen.getByText(/\+150 GP total/i)).toBeInTheDocument();
+    // Aggregate Combat XP earned: Attack (300) + Strength (200) = 500 XP earned (excludes Smithing 999)
+    expect(screen.getByText(/500 XP earned/i)).toBeInTheDocument();
+
+    // SourceDropdown: instant alternative (denominator_hours = 0) shows "Instant" rather than "0 GP total",
+    // and closing while loading invokes cancel_sim("alternatives")
+    let resolveAlts!: (alts: AlternativePreview[]) => void;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "preview_alternatives") {
+        return new Promise<AlternativePreview[]>((resolve) => {
+          resolveAlts = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const node = report.root.children[0];
+    const req: ChainRequest = { profile, target, mode: "SteadyState" };
+    render(
+      <SourceDropdown
+        compactLabel="Shop"
+        node={node}
+        chainRequest={req}
+        catalog={catalog}
+        previewLocked={false}
+        onSelectSource={vi.fn()}
+        onSavePreferredSource={vi.fn()}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Shop/i });
+    await user.click(trigger);
+    await waitFor(() => expect(resolveAlts).toBeDefined());
+    // Close while in-flight -> cancels alternatives
+    await user.click(trigger);
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "alternatives" });
+
+    // Reopen and resolve with zero-hour instant alternatives (with and without net_gp_total)
+    await user.click(trigger);
+    await act(async () => {
+      resolveAlts([
+        {
+          source_id: "shop:buy",
+          source_kind: { ShopPurchase: { purchase_id: "p1" } },
+          label: "Buy From Shop",
+          requirement_status: "Unlocked",
+          is_current_selection: true,
+          cycle_detected: false,
+          active_hours: 0,
+          passive_wall_hours: 0,
+          denominator_hours: 0,
+          effective_target_xp_per_hr: 0,
+          total_combined_xp_per_hr: 0,
+          true_net_gp_per_hr: 0,
+          net_gp_total: -500,
+          death_probability: 0,
+          delta: {
+            delta_time_hours: 0,
+            delta_active_hours: 0,
+            delta_passive_hours: 0,
+            delta_target_xp_per_hr: 0,
+            delta_total_xp_per_hr: 0,
+            delta_net_gp_per_hr: 0,
+            delta_death_probability: 0,
+            delta_death_pct: 0,
+          },
+        },
+        {
+          source_id: "shop:free",
+          source_kind: { ShopPurchase: { purchase_id: "p2" } },
+          label: "Claim Instant",
+          requirement_status: "Unlocked",
+          is_current_selection: false,
+          cycle_detected: false,
+          active_hours: 0,
+          passive_wall_hours: 0,
+          denominator_hours: 0,
+          effective_target_xp_per_hr: 0,
+          total_combined_xp_per_hr: 0,
+          true_net_gp_per_hr: 0,
+          death_probability: 0,
+          delta: {
+            delta_time_hours: 0,
+            delta_active_hours: 0,
+            delta_passive_hours: 0,
+            delta_target_xp_per_hr: 0,
+            delta_total_xp_per_hr: 0,
+            delta_net_gp_per_hr: 0,
+            delta_death_probability: 0,
+            delta_death_pct: 0,
+          },
+        },
+      ]);
+    });
+    expect(await screen.findByText("-500.0 GP total · Instant")).toBeInTheDocument();
+    expect(screen.getByText("Instant")).toBeInTheDocument();
+    expect(screen.queryByText(/(?<![\d.])0 GP total/i)).not.toBeInTheDocument();
+  });
+
+  it("AUD-UI-08: SupplyTreeTable byproduct kept state matches profile.keep_items and nodeOverrides precedence", async () => {
+    const user = userEvent.setup();
+    const { catalog, profile, report, target } = beePlan();
+    report.root.byproducts_produced = { "MelvorBase:SideGem": 5 };
+    const profileWithKeep: PlayerProfile = {
+      ...profile,
+      keep_items: ["MelvorBase:SideGem"],
+    };
+    const onToggleKeepByproduct = vi.fn();
+    const { rerender } = render(
+      <SupplyTreeTable
+        report={report}
+        chainRequest={{ profile: profileWithKeep, target, mode: "SteadyState" }}
+        catalog={catalog}
+        profile={profileWithKeep}
+        previewLocked={false}
+        nodeOverrides={{}}
+        keepByproducts={[]}
+        autoEquippingPathKey={null}
+        onSwapSource={vi.fn()}
+        onSavePreferredSource={vi.fn()}
+        onToggleBankFirst={vi.fn()}
+        onChangeConsumableMode={vi.fn()}
+        onToggleKeepByproduct={onToggleKeepByproduct}
+        onAutoEquipNode={vi.fn()}
+        onInspectNodeStats={vi.fn()}
+        onOpenCombatLab={vi.fn()}
+      />,
+    );
+
+    const btn = screen.getByRole("button", { name: /Byproducts: Keep \(1\)/i });
+    expect(btn).toHaveAttribute("aria-pressed", "true");
+    await user.click(btn);
+    expect(onToggleKeepByproduct).toHaveBeenCalledWith(report.root, ["MelvorBase:SideGem"], false);
+
+    // Explicit nodeOverrides[bid].keep_byproduct = false overrides profile.keep_items
+    rerender(
+      <SupplyTreeTable
+        report={report}
+        chainRequest={{ profile: profileWithKeep, target, mode: "SteadyState" }}
+        catalog={catalog}
+        profile={profileWithKeep}
+        previewLocked={false}
+        nodeOverrides={{ "MelvorBase:SideGem": { keep_byproduct: false } }}
+        keepByproducts={[]}
+        autoEquippingPathKey={null}
+        onSwapSource={vi.fn()}
+        onSavePreferredSource={vi.fn()}
+        onToggleBankFirst={vi.fn()}
+        onChangeConsumableMode={vi.fn()}
+        onToggleKeepByproduct={onToggleKeepByproduct}
+        onAutoEquipNode={vi.fn()}
+        onInspectNodeStats={vi.fn()}
+        onOpenCombatLab={vi.fn()}
+      />,
+    );
+    const rootRow = screen.getByRole("row", { name: /Bronze Bar/i });
+    expect(within(rootRow).getByRole("button", { name: /Byproducts: Sell \(1\)/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("AUD-UI-11 & GearBuffsWidget: SkillMethodsWidget merges combat area requirements and GearBuffsWidget hides disabled consumables", () => {
+    const { catalog, profile } = beePlan();
+    const combatCatalog: CatalogIndexDto = {
+      ...catalog,
+      items: [
+        ...catalog.items,
+        {
+          ...catalog.items[0],
+          id: "MelvorBase:Shark",
+          display_name: "Shark",
+          is_food: true,
+        },
+        {
+          ...catalog.items[0],
+          id: "MelvorBase:MiningPotion",
+          display_name: "Mining Potion",
+          is_consumable: true,
+        },
+      ],
+      combat_areas: [
+        {
+          id: "MelvorBase:LockedArea",
+          display_name: "Locked Area",
+          category: "CombatAreas",
+          icon_url: null,
+          difficulty: null,
+          darkness: 0,
+          enemies: ["MelvorBase:AreaBoss"],
+          unlock_requirements: [
+            { is_or: false, kind: { Level: { skill_id: "MelvorBase:Slayer", level: 90 } } },
+          ],
+        },
+        {
+          id: "MelvorBase:OpenArea",
+          display_name: "Open Area",
+          category: "CombatAreas",
+          icon_url: null,
+          difficulty: null,
+          darkness: 0,
+          enemies: ["MelvorBase:DualEnemy"],
+          unlock_requirements: [],
+        },
+      ],
+      enemies: [
+        {
+          id: "MelvorBase:AreaBoss",
+          display_name: "Area Locked Boss",
+          icon_url: null,
+          levels: { "MelvorBase:Attack": 10 },
+          damage_type: null,
+          element: null,
+          area_ids: ["MelvorBase:LockedArea"],
+          requirements: [],
+          drop_item_ids: [],
+        },
+        {
+          id: "MelvorBase:DualEnemy",
+          display_name: "Dual Area Goblin",
+          icon_url: null,
+          levels: { "MelvorBase:Attack": 5 },
+          damage_type: null,
+          element: null,
+          area_ids: ["MelvorBase:LockedArea", "MelvorBase:OpenArea"],
+          requirements: [],
+          drop_item_ids: [],
+        },
+      ],
+    };
+
+    const onSelectTarget = vi.fn();
+    render(
+      <SkillMethodsWidget
+        catalog={combatCatalog}
+        profile={profile}
+        activeSkillId="MelvorBase:Combat"
+        previewLocked={false}
+        selectedTarget={null}
+        mode="SteadyState"
+        onChangeMode={vi.fn()}
+        objective="TrueNetGpPerHr"
+        report={null}
+        onSelectTarget={onSelectTarget}
+        onOpenRankingsForSkill={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText("Area Locked Boss")).not.toBeInTheDocument();
+    expect(screen.getByText("Dual Area Goblin")).toBeInTheDocument();
+
+    // GearBuffsWidget must only render food/potion when enabled === true
+    const gearProfile: PlayerProfile = {
+      ...profile,
+      skill_loadouts: {
+        ...profile.skill_loadouts,
+        "MelvorBase:Combat": {
+          ...createEmptySkillLoadout(),
+          food: { item_id: "MelvorBase:Shark", depletion_mode: "Deplete", enabled: false },
+          potion: { item_id: "MelvorBase:MiningPotion", depletion_mode: "Deplete", enabled: true },
+        },
+      },
+    };
+    render(
+      <GearBuffsWidget
+        catalog={combatCatalog}
+        profile={gearProfile}
+        activeSkillId="MelvorBase:Combat"
+        report={null}
+        autoEquippingPathKey={null}
+        onAutoEquipNode={vi.fn()}
+        onInspectNodeStats={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("Shark")).not.toBeInTheDocument();
+    expect(screen.getByText("Mining Potion")).toBeInTheDocument();
   });
 });

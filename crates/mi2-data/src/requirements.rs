@@ -674,7 +674,9 @@ pub fn append_condition_group(dst: &mut Vec<Requirement>, group: &[Requirement])
 
 /// Partitions a requirement list into AND entries and contiguous OR groups matching
 /// `GamesByMalcs.Melvor2.Conditions.ConditionGroup` constructor verbatim.
-pub fn partition_condition_group(reqs: &[Requirement]) -> (Vec<&Requirement>, Vec<Vec<&Requirement>>) {
+pub fn partition_condition_group(
+    reqs: &[Requirement],
+) -> (Vec<&Requirement>, Vec<Vec<&Requirement>>) {
     let mut and_entries: Vec<&Requirement> = Vec::new();
     let mut or_groups: Vec<Vec<&Requirement>> = Vec::new();
     let mut current_or: Option<Vec<&Requirement>> = None;

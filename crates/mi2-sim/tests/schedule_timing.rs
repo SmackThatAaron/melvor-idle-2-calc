@@ -265,7 +265,14 @@ fn upstream_work_supplies_the_mill_then_the_craft() {
 
         // With 1 GP wheat/flour/product, crafting adds 0 net GP while idling 80% of its window,
         // so SteadyState TrueNetGpPerHr maximizes GP via 24h Prep (12 wheat/hr * 24 = 288 GP/day).
-        let flat_gp = milling_with(true, 1., 1, ObjectiveMetric::TrueNetGpPerHr, None, &schedule);
+        let flat_gp = milling_with(
+            true,
+            1.,
+            1,
+            ObjectiveMetric::TrueNetGpPerHr,
+            None,
+            &schedule,
+        );
         assert_eq!(flat_gp.true_net_gp_per_day, 288., "{schedule:?}");
         assert_eq!(flat_gp.true_xp_per_day, 0., "{schedule:?}");
         assert_eq!(flat_gp.total_idle_waste_hours, 0., "{schedule:?}");
@@ -276,16 +283,35 @@ fn upstream_work_supplies_the_mill_then_the_craft() {
             ObjectiveMetric::BestAfkSchedule,
         ] {
             let report = milling_with(true, 1., 1, objective, None, &schedule);
-            assert_eq!(report.true_xp_per_day, expected_xp, "{schedule:?} {objective:?}");
-            assert_eq!(report.true_net_gp_per_day, expected_flat_gp, "{schedule:?} {objective:?}");
+            assert_eq!(
+                report.true_xp_per_day, expected_xp,
+                "{schedule:?} {objective:?}"
+            );
+            assert_eq!(
+                report.true_net_gp_per_day, expected_flat_gp,
+                "{schedule:?} {objective:?}"
+            );
         }
 
         // When the crafted product adds net GP (+2 GP/craft at 3 GP sell price), TrueNetGpPerHr
         // also selects the handoff: 144 + 143*2 = 430 GP/day (Continuous), (24 + 12*2)*8 = 384 (Repeating).
-        let gp_positive = milling_with(true, 1., 3, ObjectiveMetric::TrueNetGpPerHr, None, &schedule);
+        let gp_positive = milling_with(
+            true,
+            1.,
+            3,
+            ObjectiveMetric::TrueNetGpPerHr,
+            None,
+            &schedule,
+        );
         let expected_profit_gp = expected_flat_gp + daily_crafts * 2.;
-        assert_eq!(gp_positive.true_xp_per_day, expected_xp, "profitable {schedule:?}");
-        assert_eq!(gp_positive.true_net_gp_per_day, expected_profit_gp, "profitable {schedule:?}");
+        assert_eq!(
+            gp_positive.true_xp_per_day, expected_xp,
+            "profitable {schedule:?}"
+        );
+        assert_eq!(
+            gp_positive.true_net_gp_per_day, expected_profit_gp,
+            "profitable {schedule:?}"
+        );
     }
 }
 
@@ -799,8 +825,15 @@ fn slow_first_activity_does_not_displace_faster_funded_batches() {
         .iter()
         .map(|b| b.items_produced.get("Test:Bar").copied().unwrap_or(0.))
         .sum();
-    assert!(cont_bars >= 1_220., "expected funded batch + tail, got {cont_bars}");
-    assert!(cont_rep.idle_waste_fraction < 0.01, "idle={}", cont_rep.idle_waste_fraction);
+    assert!(
+        cont_bars >= 1_220.,
+        "expected funded batch + tail, got {cont_bars}"
+    );
+    assert!(
+        cont_rep.idle_waste_fraction < 0.01,
+        "idle={}",
+        cont_rep.idle_waste_fraction
+    );
 
     // 4. Slow upstream > 1h (2h/ore) still gets profiled and funds crafting on [2.0, 1.0].
     let very_slow = Arc::new(ore_bar_catalog(7_200_000., 60_000., 1, 3, false));
@@ -873,7 +906,9 @@ fn missing_supplies_do_not_displace_funded_work_or_stall_continuous() {
     // 3. Scarce unproducible catalyst (120 = 2h) in Continuous mode crafts all 120 funded bars
     // and fills the remaining 22h with MineOre (0% waste).
     let mut scarce_prof = PlayerProfile::default();
-    scarce_prof.owned_pool.set_bank_quantity("Test:Catalyst", 120);
+    scarce_prof
+        .owned_pool
+        .set_bank_quantity("Test:Catalyst", 120);
     let scarce_runner = SimRunner::new(cat_missing, scarce_prof.clone());
     let mut scarce_req = zero_req;
     scarce_req.profile = scarce_prof;
@@ -886,7 +921,11 @@ fn missing_supplies_do_not_displace_funded_work_or_stall_continuous() {
         .map(|b| b.items_produced.get("Test:Bar").copied().unwrap_or(0.))
         .sum();
     assert_eq!(bars, 120.);
-    assert!(scarce_rep.idle_waste_fraction < 1e-6, "idle={}", scarce_rep.idle_waste_fraction);
+    assert!(
+        scarce_rep.idle_waste_fraction < 1e-6,
+        "idle={}",
+        scarce_rep.idle_waste_fraction
+    );
 
     // 4. SingleWindow with offline_cap and full stock for effective_cap must stay 1 block.
     let cap_cat = Arc::new(ore_bar_catalog(60_000., 60_000., 1, 3, false));

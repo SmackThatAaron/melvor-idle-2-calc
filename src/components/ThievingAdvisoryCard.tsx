@@ -91,7 +91,10 @@ export function ThievingAdvisoryBadge({
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          onClick={() => hasDetails && setExpanded((prev) => !prev)}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (hasDetails) setExpanded((prev) => !prev);
+          }}
           disabled={!hasDetails}
           className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${badgeTone} ${
             hasDetails ? "cursor-pointer hover:brightness-110" : "cursor-default"

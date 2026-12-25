@@ -224,10 +224,10 @@ fn paid_shop_packs_carry_change_and_never_refill_a_spent_wallet() {
     }
 }
 
-#[path = "afk/receipts.rs"]
-mod receipts;
 #[path = "afk/fishing.rs"]
 mod fishing;
+#[path = "afk/receipts.rs"]
+mod receipts;
 
 #[test]
 fn prep_quote_uses_the_bank_before_this_order_and_prices_only_available_paths() {
@@ -505,10 +505,15 @@ fn checked_full_stock_beats_an_unnecessary_mining_window() {
         ObjectiveMetric::BestAfkSchedule,
     ] {
         req.objective = objective;
-        let report = runner.optimize_afk_schedule(&req, &schedule, &SimJobToken::new()).unwrap();
+        let report = runner
+            .optimize_afk_schedule(&req, &schedule, &SimJobToken::new())
+            .unwrap();
         let baseline = report.baseline_evaluation.as_ref().unwrap();
         assert_eq!(baseline.true_target_xp_per_day, 2400.);
-        assert_eq!(report.true_xp_per_day, baseline.true_target_xp_per_day, "{objective:?}");
+        assert_eq!(
+            report.true_xp_per_day, baseline.true_target_xp_per_day,
+            "{objective:?}"
+        );
         assert_eq!(report.true_net_gp_per_day, baseline.true_net_gp_per_day);
         assert_eq!(report.total_idle_waste_hours, 0.);
         assert_eq!(report.blocks[0].items_produced[BAR], 50.);
@@ -516,10 +521,19 @@ fn checked_full_stock_beats_an_unnecessary_mining_window() {
         // The three-window baseline mines in the middle, so the search
         // must also find and score the fully stocked assignment itself.
         let split = AfkSchedule::Repeating(vec![0.25, 0.25, 3.5]);
-        let checked = runner.optimize_afk_schedule(&req, &split, &SimJobToken::new()).unwrap();
+        let checked = runner
+            .optimize_afk_schedule(&req, &split, &SimJobToken::new())
+            .unwrap();
         assert_eq!(checked.true_xp_per_day, 2400., "split {objective:?}");
         assert_eq!(checked.true_net_gp_per_day, baseline.true_net_gp_per_day);
-        assert_eq!(checked.blocks.iter().map(|b| b.completed_actions).sum::<f64>(),400.);
+        assert_eq!(
+            checked
+                .blocks
+                .iter()
+                .map(|b| b.completed_actions)
+                .sum::<f64>(),
+            400.
+        );
         assert!(checked.blocks.iter().all(|b| b.item_id == BAR));
     }
 }

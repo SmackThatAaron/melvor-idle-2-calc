@@ -1,0 +1,133 @@
+import type { PlayerProfile, SkillLoadout } from "../../lib/types";
+
+/**
+ * Rebuilds legacy `equipped_items` (from `skill_loadouts["MelvorBase:Combat"].equipment`)
+ * and `equipped_toolbelt_items` (from all `skill_loadouts[*].toolbelt`) to match
+ * `crates/mi2-data/src/profile.rs` mirror semantics.
+ */
+export function syncLegacyEquippedMirrors(profile: PlayerProfile): PlayerProfile {
+  const combatLoadout = profile.skill_loadouts["MelvorBase:Combat"];
+  const equippedItems: Record<string, number> = combatLoadout
+    ? {}
+    : { ...profile.equipped_items };
+  if (combatLoadout) {
+    for (const itemId of Object.values(combatLoadout.equipment)) {
+      if (!itemId) continue;
+      equippedItems[itemId] = (equippedItems[itemId] ?? 0) + 1;
+    }
+  }
+
+  const equippedToolbeltItems: Record<string, number> = {};
+  for (const loadout of Object.values(profile.skill_loadouts)) {
+    if (!loadout?.toolbelt) continue;
+    for (const itemId of Object.values(loadout.toolbelt)) {
+      if (!itemId) continue;
+      equippedToolbeltItems[itemId] = (equippedToolbeltItems[itemId] ?? 0) + 1;
+    }
+  }
+
+  return {
+    ...profile,
+    equipped_items: equippedItems,
+    equipped_toolbelt_items: equippedToolbeltItems,
+  };
+}
+
+function stripItemFromLoadout(loadout: SkillLoadout, itemId: string): SkillLoadout {
+  let changed = false;
+
+  const nextEquipment: Record<string, string> = {};
+  for (const [slot, id] of Object.entries(loadout.equipment)) {
+    if (id === itemId) {
+      changed = true;
+    } else {
+      nextEquipment[slot] = id;
+    }
+  }
+
+  const nextToolbelt: Record<string, string> = {};
+  for (const [slot, id] of Object.entries(loadout.toolbelt)) {
+    if (id === itemId) {
+      changed = true;
+    } else {
+      nextToolbelt[slot] = id;
+    }
+  }
+
+  const nextExtra: SkillLoadout["extra_consumables"] = {};
+  for (const [slot, cfg] of Object.entries(loadout.extra_consumables)) {
+    if (cfg.item_id === itemId) {
+      changed = true;
+    } else {
+      nextExtra[slot] = cfg;
+    }
+  }
+
+  const nextFood = loadout.food?.item_id === itemId ? ((changed = true), null) : loadout.food;
+  const nextPotion =
+    loadout.potion?.item_id === itemId ? ((changed = true), null) : loadout.potion;
+  const nextBait = loadout.bait?.item_id === itemId ? ((changed = true), null) : loadout.bait;
+  const nextTrap = loadout.trap?.item_id === itemId ? ((changed = true), null) : loadout.trap;
+  const nextAmmo = loadout.ammo?.item_id === itemId ? ((changed = true), null) : loadout.ammo;
+
+  if (!changed) return loadout;
+  return {
+    ...loadout,
+    equipment: nextEquipment,
+    toolbelt: nextToolbelt,
+    food: nextFood,
+    potion: nextPotion,
+    bait: nextBait,
+    trap: nextTrap,
+    ammo: nextAmmo,
+    extra_consumables: nextExtra,
+  };
+}
+
+/**
+ * Unequips `itemId` from legacy equipped mirrors, all `skill_loadouts`, and
+ * `slayer_preferences.enemy_loadouts` when an item is marked unowned.
+ */
+export function unequipRemovedOwnedItem(
+  profile: PlayerProfile,
+  itemId: string,
+): Pick<
+  PlayerProfile,
+  "equipped_items" | "equipped_toolbelt_items" | "skill_loadouts" | "slayer_preferences"
+> {
+  const nextEquippedItems = { ...profile.equipped_items };
+  delete nextEquippedItems[itemId];
+
+  const nextEquippedToolbeltItems = { ...profile.equipped_toolbelt_items };
+  delete nextEquippedToolbeltItems[itemId];
+
+  let skillLoadoutsChanged = false;
+  const nextSkillLoadouts: Record<string, SkillLoadout> = {};
+  for (const [skillId, loadout] of Object.entries(profile.skill_loadouts)) {
+    const stripped = stripItemFromLoadout(loadout, itemId);
+    if (stripped !== loadout) skillLoadoutsChanged = true;
+    nextSkillLoadouts[skillId] = stripped;
+  }
+
+  let enemyLoadoutsChanged = false;
+  const nextEnemyLoadouts: Record<string, SkillLoadout> = {};
+  for (const [enemyId, loadout] of Object.entries(
+    profile.slayer_preferences.enemy_loadouts,
+  )) {
+    const stripped = stripItemFromLoadout(loadout, itemId);
+    if (stripped !== loadout) enemyLoadoutsChanged = true;
+    nextEnemyLoadouts[enemyId] = stripped;
+  }
+
+  return {
+    equipped_items: nextEquippedItems,
+    equipped_toolbelt_items: nextEquippedToolbeltItems,
+    skill_loadouts: skillLoadoutsChanged ? nextSkillLoadouts : profile.skill_loadouts,
+    slayer_preferences: enemyLoadoutsChanged
+      ? {
+          ...profile.slayer_preferences,
+          enemy_loadouts: nextEnemyLoadouts,
+        }
+      : profile.slayer_preferences,
+  };
+}

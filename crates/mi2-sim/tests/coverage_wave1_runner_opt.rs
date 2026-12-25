@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cov_fixtures::{
-    GP, SC, add_combat_foundation, combat_area, comp_mod, currency, dungeon, enemy,
-    item, req_level, set_all_levels, simple_agility_course, skill, slayer_master,
+    GP, SC, add_combat_foundation, combat_area, comp_mod, currency, dungeon, enemy, item,
+    req_level, set_all_levels, simple_agility_course, skill, slayer_master,
 };
 use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::profile::{
@@ -29,11 +29,10 @@ use mi2_data::{
     CombatStatsBlock, CostBundle, CurrencyQty, CurrencyRange, DropPool, DropTable, Dungeon,
     DungeonWave, DungeonWaveEnemy, EquipmentCapability, FarmingCategory, FarmingPlot,
     FarmingRecipe, FishingBaitCapability, FishingLocation, FishingRecipe, FoodCapability,
-    GameCatalog, Imbuement, ItemCapabilities, ItemQty, ItemRange, MagicSpell,
-    MiningRecipe, ModifierBundle, OpenableCapability, Prayer, PrayerSlot,
-    SacrificialAnvilRewardMode, ShopProvides, ShopPurchase, SlayerBlockSlot, SpellBook,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeightedItemDrop,
-    WoodcuttingRecipe,
+    GameCatalog, Imbuement, ItemCapabilities, ItemQty, ItemRange, MagicSpell, MiningRecipe,
+    ModifierBundle, OpenableCapability, Prayer, PrayerSlot, SacrificialAnvilRewardMode,
+    ShopProvides, ShopPurchase, SlayerBlockSlot, SpellBook, ToolbeltCapability, ToolbeltSlot,
+    TypedData, WeaponCapability, WeightedItemDrop, WoodcuttingRecipe,
 };
 use mi2_sim::chain::{CalcMode, ChainNodeOverride, ChainRequest, ChainTarget, ObjectiveMetric};
 use mi2_sim::combat::CombatTarget;
@@ -225,9 +224,7 @@ fn add_magic_spell_and_rune(c: &mut GameCatalog) {
         },
     );
     let mut stats = CombatStatsBlock::default();
-    stats
-        .stats
-        .insert("MelvorBase:SpellMaxHit".into(), 120.0);
+    stats.stats.insert("MelvorBase:SpellMaxHit".into(), 120.0);
     stats
         .stats
         .insert("MelvorBase:MagicDamageBonus".into(), 60.0);
@@ -1619,9 +1616,7 @@ fn optimizer_combat_targets_slayer_2h_vs_1h_and_coupled_moves() {
 
     // 3b. def_seed 2H weapon beats 1H+Offhand (L1554-1562) when owning maul_2h_fortress (Armour 500)
     let mut prof_2h = base_profile.clone();
-    prof_2h
-        .owned_pool
-        .set_bank_quantity("maul_2h_fortress", 1);
+    prof_2h.owned_pool.set_bank_quantity("maul_2h_fortress", 1);
     let res_2h = auto_equip_best_owned(
         &catalog,
         &prof_2h,
@@ -1643,12 +1638,8 @@ fn optimizer_combat_targets_slayer_2h_vs_1h_and_coupled_moves() {
     // 3c. Coupled move 2 (L1827-1851): Ranged weapon paired with best owned compatible ammo
     let mut prof_ranged = base_profile.clone();
     prof_ranged.owned_pool.set_bank_quantity("bow_2h", 1);
-    prof_ranged
-        .owned_pool
-        .set_bank_quantity("arrow_best", 1000);
-    prof_ranged
-        .owned_pool
-        .set_bank_quantity("arrow_weak", 1000);
+    prof_ranged.owned_pool.set_bank_quantity("arrow_best", 1000);
+    prof_ranged.owned_pool.set_bank_quantity("arrow_weak", 1000);
     let res_ranged = auto_equip_best_owned(
         &catalog,
         &prof_ranged,
@@ -1818,8 +1809,11 @@ fn seeds_catalog_planner_drop_edges_shop_openables_and_lethal_fallback() {
         c.skills.insert(sid.into(), skill(sid, name, false));
     }
 
-    for iid in ["seed_a", "seed_b", "seed_c", "crop_a", "crop_b", "crop_c", "ore_x"] {
-        c.items.insert(iid.into(), item(iid, 10, Default::default()));
+    for iid in [
+        "seed_a", "seed_b", "seed_c", "crop_a", "crop_b", "crop_c", "ore_x",
+    ] {
+        c.items
+            .insert(iid.into(), item(iid, 10, Default::default()));
     }
     // Openable pack with 0-qty always_drop, valid always_drop, 0-weight drop_table row,
     // valid drop_table row, and self-referential cycle to exercise expand_openable_items_rec (L186-187)
@@ -2283,10 +2277,14 @@ fn schedule_validation_imbuement_prayer_shop_buy_and_halting_consumables() {
         .insert("log_a".into(), item("log_a", 10, Default::default()));
     c.items
         .insert("bar_a".into(), item("bar_a", 50, Default::default()));
-    c.items
-        .insert("seed_farm".into(), item("seed_farm", 10, Default::default()));
-    c.items
-        .insert("crop_farm".into(), item("crop_farm", 80, Default::default()));
+    c.items.insert(
+        "seed_farm".into(),
+        item("seed_farm", 10, Default::default()),
+    );
+    c.items.insert(
+        "crop_farm".into(),
+        item("crop_farm", 80, Default::default()),
+    );
     c.items.insert(
         "pot_opt".into(),
         item(
@@ -2598,9 +2596,7 @@ fn schedule_validation_imbuement_prayer_shop_buy_and_halting_consumables() {
     magic_lo.magic_spell = Some("spell_bolt".into());
     magic_lo.magic_imbuement = Some("imbue_fire".into());
     magic_lo.rune_depletion_mode = DepletionMode::Deplete;
-    magic_lo
-        .prayers
-        .insert("ps_1".into(), "prayer_str".into());
+    magic_lo.prayers.insert("ps_1".into(), "prayer_str".into());
     magic_lo.prayer_depletion_mode = DepletionMode::Deplete;
     magic_lo.food = Some(ConsumableSlotConfig::new(
         "food_shop",
@@ -2859,8 +2855,10 @@ fn runner_upgrade_roi_bow_swap_reconciles_stance() {
     // With runner.rs `reconcile_attack_stance`: stance clears to None -> tick.rs falls back to Melee "Stab"
     // (Attack/Strength lv 50 + 200 Melee bonuses), massively out-DPSing the Ranged lv 1 Bow.
     // Without it: stale "MelvorBase:Accurate" survives -> tick.rs keeps Ranged lv 1 with 0 Ranged bonuses!
-    c.equipment_slots.get_mut("MelvorBase:Weapon").unwrap().fits_type =
-        "MelvorBase:Weapon".into();
+    c.equipment_slots
+        .get_mut("MelvorBase:Weapon")
+        .unwrap()
+        .fits_type = "MelvorBase:Weapon".into();
     let mut bow_base = weapon_item(
         "test:bow_base",
         10,
@@ -2874,8 +2872,12 @@ fn runner_upgrade_roi_bow_swap_reconciles_stance() {
         Some("MelvorBase:Arrow"),
         None,
     );
-    bow_base.capabilities.equipment.as_mut().unwrap().equipment_type =
-        "MelvorBase:Weapon".into();
+    bow_base
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Weapon".into();
     c.items.insert("test:bow_base".into(), bow_base);
     let mut club_custom = weapon_item(
         "test:club_custom",
@@ -2890,8 +2892,12 @@ fn runner_upgrade_roi_bow_swap_reconciles_stance() {
         None,
         None,
     );
-    club_custom.capabilities.equipment.as_mut().unwrap().equipment_type =
-        "MelvorBase:Weapon".into();
+    club_custom
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Weapon".into();
     c.items.insert("test:club_custom".into(), club_custom);
     c.items.insert(
         "test:arrow_up".into(),
@@ -2930,7 +2936,8 @@ fn runner_upgrade_roi_bow_swap_reconciles_stance() {
     prof.owned_pool.set_currency(GP, 10_000);
     prof.owned_pool.mark_owned("test:bow_base");
     prof.owned_pool.set_bank_quantity("test:arrow_up", 10_000);
-    prof.owned_pool.set_consumable_quantity("test:arrow_up", 10_000);
+    prof.owned_pool
+        .set_consumable_quantity("test:arrow_up", 10_000);
     let mut lo = SkillLoadout::default();
     lo.equipment
         .insert("MelvorBase:Weapon".into(), "test:bow_base".into());

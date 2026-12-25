@@ -200,6 +200,23 @@ export function CompanionGoal({
   const shortfall = report && goalShortfall(report);
   const objectiveSummary = report && !stale && (preparationXpSummary(report) ?? orderGpSummary(report));
   const xp = report && Object.values(report.xp_by_skill).reduce((n, v) => n + v, 0);
+  const targetXp = report
+    ? (() => {
+        const tid = report.target_skill_id;
+        if (!tid) return xp ?? 0;
+        if (tid === "MelvorBase:Combat") {
+          const combatIds = new Set(
+            catalog.skills.filter((s) => s.is_combat).map((s) => s.id),
+          );
+          combatIds.add("MelvorBase:Combat");
+          return Object.entries(report.xp_by_skill).reduce(
+            (sum, [sid, val]) => (combatIds.has(sid) ? sum + val : sum),
+            0,
+          );
+        }
+        return report.xp_by_skill[tid] ?? 0;
+      })()
+    : 0;
   const skillIcon = getSkillIconUrl(catalog, skillId);
   return (
     <section className="goal-panel stone" aria-label="Current plan">
@@ -317,7 +334,7 @@ export function CompanionGoal({
             </span>
             <strong>{report.blocked_reason ? "—" : formatNumber(report.effective_target_xp_per_hr)}</strong>
             <small>
-              {formatNumber(report.effective_target_xp_per_hr * report.denominator_hours)} XP earned
+              {formatNumber(targetXp)} XP earned
             </small>
           </div>
           <div>

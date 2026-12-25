@@ -238,6 +238,7 @@ pub(super) fn prepare<'a>(
             .map_or(&[][..], |tb| tb.consumes_on.as_slice())
     };
     let mut consumers = vec![];
+    let mut seen_items: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (slot, cfg) in loadout.potion.iter_mut().map(|p| (Slot::Potion, p)).chain(
         loadout
             .extra_consumables
@@ -246,9 +247,7 @@ pub(super) fn prepare<'a>(
     ) {
         let unlocked = match &slot {
             Slot::Potion => potion_slot_unlocked(&cfg.item_id),
-            Slot::Extra(id) => {
-                !catalog.toolbelt_slots.contains_key(id) || slot_unlocked(id)
-            }
+            Slot::Extra(id) => !catalog.toolbelt_slots.contains_key(id) || slot_unlocked(id),
             Slot::Toolbelt(id) => slot_unlocked(id),
         };
         if !unlocked {
@@ -259,11 +258,37 @@ pub(super) fn prepare<'a>(
         if remaining == Some(0) {
             cfg.enabled = false;
             cfg.quantity_override = Some(0);
+        } else if seen_items.contains(&cfg.item_id) {
+            // Shadowed duplicate (e.g., item in both `potion` and `extra_consumables`, or two
+            // `extra_consumables` keys): disable so stats never resurrect a depleted buff.
+            cfg.enabled = false;
+            cfg.quantity_override = Some(0);
         } else {
+            // For items present in `catalog.items` placed in `extra_consumables`, only create a
+            // skill-action `Consumer` when they have a `toolbelt` capability with non-empty
+            // `consumes_on` rules (mirroring the `loadout.toolbelt` pass below). Keep
+            // `Dispatch::MainAction` fallback for explicit `Slot::Potion` entries and for
+            // catalog-absent synthetic test fixtures.
+            let item_rules = match &slot {
+                Slot::Potion => rules(&cfg.item_id),
+                Slot::Extra(_) | Slot::Toolbelt(_) => match catalog.items.get(&cfg.item_id) {
+                    Some(item) => {
+                        let Some(tb) = item.capabilities.toolbelt.as_ref() else {
+                            continue;
+                        };
+                        if tb.consumes_on.is_empty() {
+                            continue;
+                        }
+                        tb.consumes_on.as_slice()
+                    }
+                    None => &[][..],
+                },
+            };
+            seen_items.insert(cfg.item_id.clone());
             consumers.push(Consumer {
                 slot,
                 item: cfg.item_id.clone(),
-                dispatch: Dispatch::new(rules(&cfg.item_id)),
+                dispatch: Dispatch::new(item_rules),
                 remaining,
                 min_required: 1,
                 last_payment: None,
@@ -404,21 +429,33 @@ impl SimRuntime<'_> {
                         let crossed = *n == 0 || *n < consumer.min_required;
                         if crossed || consumer.min_required > 1 {
                             let loadout = &mut self.working_loadout;
-                            let config = match &consumer.slot {
-                                Slot::Potion => loadout.potion.as_mut(),
-                                Slot::Extra(id) => loadout.extra_consumables.get_mut(id),
-                                Slot::Toolbelt(id) => {
-                                    if *n == 0 {
-                                        loadout.toolbelt.remove(id);
-                                    }
-                                    None
+                            if let Some(p) = loadout
+                                .potion
+                                .as_mut()
+                                .filter(|p| p.item_id == consumer.item)
+                            {
+                                p.quantity_override = Some(*n);
+                                if *n == 0 {
+                                    p.enabled = false;
                                 }
-                            };
-                            if let Some(c) = config {
+                            }
+                            for c in loadout
+                                .extra_consumables
+                                .values_mut()
+                                .filter(|c| c.item_id == consumer.item)
+                            {
                                 c.quantity_override = Some(*n);
                                 if *n == 0 {
                                     c.enabled = false;
                                 }
+                            }
+                            if *n == 0 {
+                                loadout.toolbelt.retain(|_, id| id != &consumer.item);
+                            }
+                            if let Slot::Toolbelt(id) = &consumer.slot
+                                && *n == 0
+                            {
+                                loadout.toolbelt.remove(id);
                             }
                             if crossed {
                                 self.mark_stats_dirty();

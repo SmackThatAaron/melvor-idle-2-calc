@@ -195,7 +195,11 @@ pub(crate) fn simulate_woodcutting(
     while !rt.should_stop_now() {
         if rt.is_stats_dirty() {
             if buffered_primary > 0 {
-                super::accumulate(&mut rt.items_produced, &recipe.product.item_id, buffered_primary);
+                super::accumulate(
+                    &mut rt.items_produced,
+                    &recipe.product.item_id,
+                    buffered_primary,
+                );
                 buffered_primary = 0;
             }
             if !access.is_empty() && !rt.entry_unlocked_slice(&effective_reqs) {
@@ -356,7 +360,11 @@ pub(crate) fn simulate_woodcutting(
     }
 
     if buffered_primary > 0 {
-        super::accumulate(&mut rt.items_produced, &recipe.product.item_id, buffered_primary);
+        super::accumulate(
+            &mut rt.items_produced,
+            &recipe.product.item_id,
+            buffered_primary,
+        );
     }
     if rt.is_stats_dirty() {
         cache = std::sync::Arc::new(build_woodcutting_cache(&rt, recipe, &active_overgrowth));
@@ -711,9 +719,8 @@ fn build_fishing_cache(rt: &SimRuntime<'_>, recipe: &mi2_data::FishingRecipe) ->
     let pct_max = stats.component_value("MelvorBase:FishingAction", "PercentMaxInterval");
 
     let min_interval_ms = compute_fishing_interval_ms(recipe.base_min_interval, flat_min, pct_min);
-    let max_interval_ms =
-        compute_fishing_interval_ms(recipe.base_max_interval, flat_max, pct_max)
-            .max(min_interval_ms);
+    let max_interval_ms = compute_fishing_interval_ms(recipe.base_max_interval, flat_max, pct_max)
+        .max(min_interval_ms);
 
     let flat_fish = stats.component_value("MelvorBase:FishingAction", "FlatFishChance");
     let inc_fish = stats.component_value("MelvorBase:FishingAction", "IncreasedFishChance");

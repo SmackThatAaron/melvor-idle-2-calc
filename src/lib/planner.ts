@@ -486,30 +486,55 @@ export function savePinnedGuide(
   settings: PlannerSettings,
   report: PlannerReport,
   profile: PlayerProfile,
-): void {
-  if (!report.guide || report.guide.is_preview) return;
+): PinnedGuideRecord | null {
+  if (!report.guide || report.guide.is_preview) return null;
+  const baselineLevels: Record<string, number> = {};
+  for (const [sid, prog] of Object.entries(profile.skills)) {
+    baselineLevels[sid] = prog.level;
+  }
+  // Strip redundant top-level route copies from the persisted record while preserving
+  // report.guide.fastest / report.guide.fewer_switches (and leaving in-memory `report` untouched).
+  const persistedReport: PlannerReport = {
+    ...report,
+    fastest: null,
+    fewer_switches: null,
+  };
+  const record: PinnedGuideRecord = {
+    version: 1,
+    savedAtMs: Date.now(),
+    settings: canonicalSettings(settings),
+    report: persistedReport,
+    baselineLevels,
+    baselineBank: {
+      ...profile.owned_pool.bank_quantities,
+      ...profile.owned_pool.consumable_quantities,
+    },
+  };
   try {
-    const baselineLevels: Record<string, number> = {};
-    for (const [sid, prog] of Object.entries(profile.skills)) {
-      baselineLevels[sid] = prog.level;
-    }
-    const record: PinnedGuideRecord = {
-      version: 1,
-      savedAtMs: Date.now(),
-      settings: canonicalSettings(settings),
-      report,
-      baselineLevels,
-      baselineBank: { ...profile.owned_pool.bank_quantities },
-    };
     localStorage.setItem(pinnedGuideKey(profileId), JSON.stringify(record));
   } catch {
-    /* Ignore storage quota errors gracefully. */
+    // Remove any stale persisted guide so an older record is never reloaded after QuotaExceededError.
+    try {
+      localStorage.removeItem(pinnedGuideKey(profileId));
+    } catch {
+      /* Ignore storage cleanup errors. */
+    }
   }
+  return record;
 }
 
 export function clearPinnedGuide(profileId: string): void {
   try {
     localStorage.removeItem(pinnedGuideKey(profileId));
+  } catch {
+    /* Ignore storage errors. */
+  }
+}
+
+export function clearProfilePlannerStorage(profileId: string): void {
+  clearPinnedGuide(profileId);
+  try {
+    localStorage.removeItem(historyKey(profileId));
   } catch {
     /* Ignore storage errors. */
   }

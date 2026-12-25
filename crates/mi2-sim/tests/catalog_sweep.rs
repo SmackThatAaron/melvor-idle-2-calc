@@ -129,7 +129,9 @@ fn empty_bank_catalog_quantity_sweep() {
             .filter(|source| source.status.is_unlocked())
             .count();
         *counts.entry("indexed_nonbank_sources").or_default() += indexed_count;
-        *counts.entry("nonbank_sources_meeting_requirements").or_default() += requirements_met;
+        *counts
+            .entry("nonbank_sources_meeting_requirements")
+            .or_default() += requirements_met;
         let source_class = if indexed_count == 0 {
             "absent_nonbank_source"
         } else if requirements_met == 0 {
@@ -216,13 +218,14 @@ fn empty_bank_catalog_quantity_sweep() {
                             source.status.is_unlocked()
                                 && source.source_id != report.root.source_id
                                 && !matches!(source.kind, SourceKind::UseBankStock)
-                                && (exhaustive || matches!(
-                                    source.kind,
-                                    SourceKind::Recipe { .. }
-                                        | SourceKind::Gathering { .. }
-                                        | SourceKind::Passive { .. }
-                                        | SourceKind::Openable { .. }
-                                ))
+                                && (exhaustive
+                                    || matches!(
+                                        source.kind,
+                                        SourceKind::Recipe { .. }
+                                            | SourceKind::Gathering { .. }
+                                            | SourceKind::Passive { .. }
+                                            | SourceKind::Openable { .. }
+                                    ))
                         })
                         .take(if exhaustive { usize::MAX } else { 8 })
                     {
@@ -381,10 +384,12 @@ fn pinned_quantity_respects_finite_catalog_grants() {
             checked += 1;
             assert_eq!(report.root.source_id, source.source_id, "pin for {item_id}");
             if matches!(source.kind, SourceKind::QuestReward { .. }) {
-                assert_eq!(report.output_quantity, upper_bound as f64, "claim for {item_id}");
+                assert_eq!(
+                    report.output_quantity, upper_bound as f64,
+                    "claim for {item_id}"
+                );
             }
-            if report.output_quantity > upper_bound as f64
-            {
+            if report.output_quantity > upper_bound as f64 {
                 violations.push(format!(
                     "{item_id} via {}: {} units, catalog maximum {upper_bound}",
                     source.source_id, report.output_quantity
@@ -407,7 +412,10 @@ fn pinned_quantity_respects_finite_catalog_grants() {
             let exhausted = runner
                 .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
                 .unwrap();
-            assert_eq!(exhausted.root.source_id, source.source_id, "exhausted pin for {item_id}");
+            assert_eq!(
+                exhausted.root.source_id, source.source_id,
+                "exhausted pin for {item_id}"
+            );
             if exhausted.output_quantity != 0.0 {
                 violations.push(format!(
                     "{item_id} via {}: an exhausted grant still produced items",
@@ -529,7 +537,9 @@ fn finite_shop_limit_is_shared_across_bundle_items_and_prior_purchases() {
     profile.shop_purchases.insert(SHOP.into(), 1);
     // Isolate the purchase cap from affordability. Even two packs would
     // be affordable, but only one is left after the previous purchase.
-    profile.owned_pool.set_currency("MelvorBase:GoldPieces", 100);
+    profile
+        .owned_pool
+        .set_currency("MelvorBase:GoldPieces", 100);
     let runner = SimRunner::new(Arc::new(catalog), profile.clone());
     let pin = |req: &mut ChainRequest, id: &str| {
         req.node_overrides.insert(
@@ -549,7 +559,10 @@ fn finite_shop_limit_is_shared_across_bundle_items_and_prior_purchases() {
     let mut direct = request(&profile, A, 2);
     pin(&mut direct, A);
     let mut underfunded = direct.clone();
-    underfunded.profile.owned_pool.set_currency("MelvorBase:GoldPieces", 4);
+    underfunded
+        .profile
+        .owned_pool
+        .set_currency("MelvorBase:GoldPieces", 4);
     assert_eq!(run(&underfunded).output_quantity, 0.0);
     let limit = run(&direct);
     assert_eq!(limit.output_quantity, 1.0);

@@ -251,7 +251,12 @@ export function SeedFinderView({
   const runSolver = useCallback(
     async (forceRefresh = false) => {
       if (!catalog || !seedFinderRequest || !cacheKey) {
+        const wasSolving = solvingRef.current;
         solveReqSeqRef.current += 1;
+        solvingRef.current = false;
+        if (wasSolving) {
+          void cancelSim("seed_finder").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle(null);
         setSolving(false);
@@ -261,7 +266,12 @@ export function SeedFinderView({
 
       const lookup = getCachedOrPriorSeedFinder(cacheKey, profile.id);
       if (!forceRefresh && lookup && !lookup.isPrior) {
+        const wasSolving = solvingRef.current;
         solveReqSeqRef.current += 1;
+        solvingRef.current = false;
+        if (wasSolving) {
+          void cancelSim("seed_finder").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle({
           cacheKey,
@@ -299,6 +309,7 @@ export function SeedFinderView({
         if (!isMountedRef.current || seq !== solveReqSeqRef.current) return;
         const fresh = await planSeedFinder(seedFinderRequest);
         if (!isMountedRef.current || seq !== solveReqSeqRef.current) return;
+        solvingRef.current = false;
         const saved = setCachedSeedFinder(cacheKey, profile.id, fresh);
         setReportBundle({
           cacheKey,
@@ -307,6 +318,7 @@ export function SeedFinderView({
           cachedAtMs: saved.savedAtMs,
           isPrior: false,
         });
+        setSolving(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== solveReqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -331,7 +343,12 @@ export function SeedFinderView({
   // Auto-solve with a light debounce whenever the selected seeds or filters change
   useEffect(() => {
     if (!catalog || !seedFinderRequest || !cacheKey) {
+      const wasSolving = solvingRef.current;
       solveReqSeqRef.current += 1;
+      solvingRef.current = false;
+      if (wasSolving) {
+        void cancelSim("seed_finder").catch(() => {});
+      }
       releaseForegroundSlot();
       setReportBundle(null);
       setSolveError(null);
@@ -341,7 +358,12 @@ export function SeedFinderView({
 
     const lookup = getCachedOrPriorSeedFinder(cacheKey, profile.id);
     if (lookup && !lookup.isPrior) {
+      const wasSolving = solvingRef.current;
       solveReqSeqRef.current += 1;
+      solvingRef.current = false;
+      if (wasSolving) {
+        void cancelSim("seed_finder").catch(() => {});
+      }
       releaseForegroundSlot();
       setReportBundle({
         cacheKey,
@@ -355,7 +377,12 @@ export function SeedFinderView({
       return;
     }
 
+    const wasSolving = solvingRef.current;
     solveReqSeqRef.current += 1;
+    solvingRef.current = false;
+    if (wasSolving) {
+      void cancelSim("seed_finder").catch(() => {});
+    }
     releaseForegroundSlot();
     setSolveError(null);
     if (lookup) {
@@ -841,6 +868,7 @@ export function SeedFinderView({
                     tabIndex={0}
                     onClick={() => toggleSeed(seed.item_id)}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === " " || e.key === "Enter") {
                         e.preventDefault();
                         toggleSeed(seed.item_id);
@@ -889,6 +917,7 @@ export function SeedFinderView({
                       <div
                         className="flex shrink-0 items-center gap-1"
                         onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         <span className="text-[10px] text-slate-400">×</span>
                         <input

@@ -1326,10 +1326,14 @@ export function GlobalHeader({
             Select your Melvor Idle 2 Steam installation directory containing{" "}
             <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
               MelvorIdle2.x86_64
-            </code>{" "}
-            or{" "}
+            </code>
+            ,{" "}
             <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
               MelvorIdle2.exe
+            </code>
+            , or{" "}
+            <code className="rounded bg-[var(--mi2-bg)] px-1 py-0.5 text-[var(--mi2-text)]">
+              Melvor Idle 2.app
             </code>
             . Leave blank and click Reset to use automatic Steam library detection.
           </p>

@@ -3,9 +3,14 @@ import type {
   GuideStrategy,
   NextActionCard,
   PinnedGuideRecord,
+  PlanStep,
   UnlockMilestone,
 } from "./planner";
-import type { PlayerProfile } from "./types";
+import {
+  getEffectiveConsumableQty,
+  standardXpForLevel,
+  type PlayerProfile,
+} from "./types";
 
 export type PhaseSyncStatus = "done" | "active" | "upcoming";
 
@@ -185,6 +190,119 @@ function isPhaseDone(phase: GuidePhase, profile: PlayerProfile): boolean {
   return false;
 }
 
+interface ActivePhaseProgress {
+  stepIndex: number | null;
+  step: PlanStep | null;
+  stepProgress: number;
+  remainingHours: number;
+}
+
+function evaluateActivePhaseProgress(
+  phase: GuidePhase,
+  steps: PlanStep[],
+  profile: PlayerProfile,
+): ActivePhaseProgress {
+  const start = Math.max(0, phase.active_step_start);
+  const end = Math.min(phase.active_step_end, steps.length);
+  if (end <= start) {
+    return {
+      stepIndex: null,
+      step: null,
+      stepProgress: 0,
+      remainingHours: phase.duration_hours,
+    };
+  }
+
+  const count = end - start;
+  const cumXp: Record<string, number> = {};
+  for (const [sid, [fromLvl]] of Object.entries(phase.skills_advanced)) {
+    cumXp[sid] = standardXpForLevel(fromLvl);
+  }
+
+  const rawFracs: (number | null)[] = new Array(count).fill(null);
+  const stepHours: number[] = new Array(count).fill(0);
+
+  for (let k = 0; k < count; k++) {
+    const s = steps[start + k];
+    const span = Math.max(0, s.finish_hours - s.start_hours);
+    stepHours[k] = span > 0 ? span : Math.max(0, s.active_hours);
+
+    const trackedGains = Object.entries(s.xp_by_skill).filter(
+      ([sid, xp]) => xp > 0 && Object.prototype.hasOwnProperty.call(cumXp, sid),
+    );
+    if (trackedGains.length > 0) {
+      let minFrac = 1;
+      for (const [sid, xpGain] of trackedGains) {
+        const before = cumXp[sid];
+        const live = Math.max(
+          profile.skills[sid]?.xp ?? 0,
+          standardXpForLevel(profile.skills[sid]?.level ?? 1),
+        );
+        const frac = Math.max(0, Math.min(1, (live - before) / xpGain));
+        if (frac < minFrac) minFrac = frac;
+        cumXp[sid] = before + xpGain;
+      }
+      rawFracs[k] = minFrac;
+    }
+  }
+
+  // Back-propagate completion for untimed/0-XP prep steps preceding a step with live XP progress.
+  const effectiveFracs: number[] = new Array(count).fill(0);
+  let seenLaterProgress = false;
+  for (let k = count - 1; k >= 0; k--) {
+    const rf = rawFracs[k];
+    if (rf !== null) {
+      effectiveFracs[k] = rf;
+      if (rf > 1e-6) seenLaterProgress = true;
+    } else {
+      effectiveFracs[k] = seenLaterProgress ? 1 : 0;
+    }
+  }
+
+  const incompleteIndices: number[] = [];
+  for (let k = 0; k < count; k++) {
+    if (effectiveFracs[k] < 1 - 1e-6) {
+      incompleteIndices.push(k);
+    }
+  }
+
+  let selectedOffset: number;
+  if (incompleteIndices.length > 0) {
+    const timedOffset = incompleteIndices.find(
+      (k) => steps[start + k].active_hours > 0,
+    );
+    selectedOffset = timedOffset ?? incompleteIndices[0];
+  } else {
+    let lastTimed = count - 1;
+    for (let k = count - 1; k >= 0; k--) {
+      if (steps[start + k].active_hours > 0) {
+        lastTimed = k;
+        break;
+      }
+    }
+    selectedOffset = lastTimed;
+  }
+
+  let totalStepHours = 0;
+  let completedStepHours = 0;
+  for (let k = 0; k < count; k++) {
+    totalStepHours += stepHours[k];
+    completedStepHours += stepHours[k] * effectiveFracs[k];
+  }
+
+  const remainingRatio =
+    totalStepHours > 0
+      ? Math.max(0, Math.min(1, 1 - completedStepHours / totalStepHours))
+      : 1;
+
+  return {
+    stepIndex: start + selectedOffset,
+    step: steps[start + selectedOffset],
+    stepProgress: effectiveFracs[selectedOffset],
+    remainingHours: phase.duration_hours * remainingRatio,
+  };
+}
+
 /**
  * Reconcile a saved/computed `GuideStrategy` against the live character `.sav` profile.
  * Automatically checks off completed phases, advances the top "What to do next" banner,
@@ -218,16 +336,17 @@ export function syncGuideWithProfile(
   const effectiveDone = new Array<boolean>(rawDone.length).fill(false);
   for (let i = rawDone.length - 1; i >= 0; i--) {
     const ph = strategy.macro_phases[i];
-    const isCheckpointFreeSupport =
-      ph.kind === "PassiveSupport" &&
+    const isCheckpointFree =
       Object.keys(ph.target_checkpoints).length === 0 &&
       Object.keys(ph.skills_advanced).length === 0 &&
       ph.unlocks_gained.length === 0;
-    const done = rawDone[i] || (isCheckpointFreeSupport && seenLaterDone);
+    const done =
+      allTargetsReached || rawDone[i] || (isCheckpointFree && seenLaterDone);
     effectiveDone[i] = done;
-    if (rawDone[i]) seenLaterDone = true;
+    if (done) seenLaterDone = true;
   }
 
+  let activeProgress: ActivePhaseProgress | null = null;
   for (let i = 0; i < strategy.macro_phases.length; i++) {
     const phase = strategy.macro_phases[i];
     if (effectiveDone[i]) {
@@ -236,35 +355,99 @@ export function syncGuideWithProfile(
     } else if (!activePhase) {
       phaseStatus[phase.id] = "active";
       activePhase = phase;
-      remainingHours += phase.duration_hours;
+      activeProgress = evaluateActivePhaseProgress(
+        phase,
+        strategy.route.steps,
+        profile,
+      );
+      remainingHours += activeProgress.remainingHours;
     } else {
       phaseStatus[phase.id] = "upcoming";
       remainingHours += phase.duration_hours;
     }
   }
 
-  // Build live "What to do next" anchored to the active phase's first step (or instant
-  // unlock/mastery claim when the active phase has 0 timed steps).
-  let liveNextAction: NextActionCard | null = strategy.what_to_do_next ?? null;
-  if (activePhase) {
-    const firstStep =
-      activePhase.active_step_end > activePhase.active_step_start
-        ? strategy.route.steps[activePhase.active_step_start]
-        : undefined;
-    if (firstStep) {
+  // Build live "What to do next" anchored to the active phase's current step (or instant
+  // unlock/mastery claim / passive growth directive when the active phase has 0 timed steps).
+  let liveNextAction: NextActionCard | null = null;
+  if (allTargetsReached) {
+    completedPhases = strategy.macro_phases.length;
+    remainingHours = 0;
+    activePhase = null;
+    liveNextAction = null;
+  } else if (activePhase) {
+    const activeStep = activeProgress?.step ?? null;
+    const activeStepIndex = activeProgress?.stepIndex ?? activePhase.active_step_start;
+    const baseNext = strategy.what_to_do_next ?? null;
+
+    if (
+      completedPhases === 0 &&
+      baseNext &&
+      baseNext.phase_id === activePhase.id &&
+      (activeProgress?.stepIndex == null ||
+        activeProgress.stepIndex === baseNext.step_index)
+    ) {
+      const cardStep = strategy.route.steps[baseNext.step_index];
+      liveNextAction = {
+        ...baseNext,
+        next_interaction_hours: cardStep
+          ? Math.max(0, cardStep.next_interaction_hours - cardStep.start_hours)
+          : baseNext.next_interaction_hours,
+        passive_directives:
+          baseNext.passive_directives.length > 0
+            ? baseNext.passive_directives
+            : activePhase.passive_directives.length > 0
+              ? activePhase.passive_directives
+              : strategy.passive_summary.slice(0, 4),
+      };
+    } else if (activeStep) {
+      const laterConsumed = new Set<string>();
+      for (let si = activeStepIndex + 1; si < strategy.route.steps.length; si++) {
+        for (const [itemId, qty] of Object.entries(
+          strategy.route.steps[si].inputs,
+        )) {
+          if (qty > 0) laterConsumed.add(itemId);
+        }
+      }
+      for (const p of strategy.macro_phases) {
+        if (phaseStatus[p.id] === "done") continue;
+        for (const d of p.passive_directives) {
+          for (const [itemId, qty] of Object.entries(d.supplies_needed)) {
+            if (qty > 0) laterConsumed.add(itemId);
+          }
+        }
+      }
+      const collectTargets: Record<string, number> = {};
+      for (const [itemId, qty] of Object.entries(activeStep.outputs)) {
+        if (qty > 0 && laterConsumed.has(itemId)) {
+          collectTargets[itemId] = qty;
+        }
+      }
+      const collectRequired: Record<string, number> = {};
+      for (const [itemId, qty] of Object.entries(
+        activeStep.required_outputs ?? {},
+      )) {
+        if (qty > 0 && Object.prototype.hasOwnProperty.call(collectTargets, itemId)) {
+          collectRequired[itemId] = qty;
+        }
+      }
+
       const nextUnlockPhase = strategy.macro_phases.find(
         (p) => phaseStatus[p.id] !== "done" && p.unlocks_gained.length > 0,
       );
       liveNextAction = {
         phase_id: activePhase.id,
-        step_index: activePhase.active_step_start,
-        active_label: firstStep.label,
-        active_skill_id: firstStep.skill_id,
-        active_actions: firstStep.actions,
-        active_hours: firstStep.active_hours,
-        next_interaction_hours: firstStep.next_interaction_hours,
-        collect_targets: firstStep.outputs,
-        collect_required: firstStep.required_outputs,
+        step_index: activeStepIndex,
+        active_label: activeStep.label,
+        active_skill_id: activeStep.skill_id,
+        active_actions: activeStep.actions,
+        active_hours: activeStep.active_hours,
+        next_interaction_hours: Math.max(
+          0,
+          activeStep.next_interaction_hours - activeStep.start_hours,
+        ),
+        collect_targets: collectTargets,
+        collect_required: collectRequired,
         passive_directives:
           activePhase.passive_directives.length > 0
             ? activePhase.passive_directives
@@ -282,7 +465,7 @@ export function syncGuideWithProfile(
     } else if (activePhase.unlocks_gained.length > 0) {
       liveNextAction = {
         phase_id: activePhase.id,
-        step_index: activePhase.active_step_start,
+        step_index: -1,
         active_label: `Claim ${activePhase.title}`,
         active_skill_id: activePhase.unlocks_gained[0]?.affected_skills[0] ?? "",
         active_actions: 0,
@@ -297,21 +480,73 @@ export function syncGuideWithProfile(
         upcoming_unlock: activePhase.unlocks_gained[0]?.label ?? null,
         reason: `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete) — claim ready milestone.`,
       };
+    } else if (activePhase.passive_directives.length > 0) {
+      const firstDir = activePhase.passive_directives[0];
+      const passiveSkillId =
+        Object.keys(activePhase.target_checkpoints)[0] ??
+        Object.keys(activePhase.skills_advanced)[0] ??
+        (firstDir.lane === "Farming"
+          ? "MelvorBase:Farming"
+          : firstDir.lane === "Ranching"
+            ? "MelvorBase:Ranching"
+            : "");
+      const passiveHours = Math.max(
+        activePhase.duration_hours,
+        ...activePhase.passive_directives.map((d) => d.duration_hours),
+      );
+      const nextUnlockPhase = strategy.macro_phases.find(
+        (p) => phaseStatus[p.id] !== "done" && p.unlocks_gained.length > 0,
+      );
+      liveNextAction = {
+        phase_id: activePhase.id,
+        step_index: -1,
+        active_label:
+          activePhase.title || `Maintain ${firstDir.lane}: ${firstDir.label}`,
+        active_skill_id: passiveSkillId,
+        active_actions: 0,
+        active_hours: 0,
+        next_interaction_hours: passiveHours,
+        collect_targets: {},
+        collect_required: {},
+        passive_directives: activePhase.passive_directives,
+        upcoming_unlock: nextUnlockPhase?.unlocks_gained[0]?.label ?? null,
+        reason:
+          completedPhases > 0
+            ? `Synced with your save (${completedPhases}/${strategy.macro_phases.length} phases complete) — maintain passive lanes while they grow.`
+            : "Maintain concurrent passive lanes while they grow.",
+      };
     }
-  } else if (allTargetsReached) {
-    liveNextAction = null;
+  } else if (strategy.macro_phases.length === 0) {
+    liveNextAction = strategy.what_to_do_next ?? null;
   }
 
   // Detect meaningful drift relative to the baseline snapshot when the guide was pinned.
   const driftReasons: string[] = [];
   if (pinnedRecord && !allTargetsReached) {
+    const plannedFinalLevels: Record<string, number> = {};
+    for (const [sid, lvl] of Object.entries(strategy.route.final_levels)) {
+      plannedFinalLevels[sid] = Math.max(plannedFinalLevels[sid] ?? 0, lvl);
+    }
+    for (const ph of strategy.macro_phases) {
+      for (const [sid, [, toLvl]] of Object.entries(ph.skills_advanced)) {
+        plannedFinalLevels[sid] = Math.max(plannedFinalLevels[sid] ?? 0, toLvl);
+      }
+      for (const [sid, lvl] of Object.entries(ph.target_checkpoints)) {
+        plannedFinalLevels[sid] = Math.max(plannedFinalLevels[sid] ?? 0, lvl);
+      }
+    }
+
     let offRouteLevels = 0;
     for (const [sid, prog] of Object.entries(profile.skills)) {
+      if (sid in targets || sid in masteryTargets) continue;
       const baseLvl = pinnedRecord.baselineLevels[sid] ?? 1;
       const delta = prog.level - baseLvl;
-      if (delta >= 5 && !(sid in targets) && !(sid in masteryTargets)) {
-        offRouteLevels += 1;
+      if (delta < 5) continue;
+      const plannedFinal = plannedFinalLevels[sid];
+      if (plannedFinal != null && prog.level <= plannedFinal + 4) {
+        continue;
       }
+      offRouteLevels += 1;
     }
     if (offRouteLevels > 0) {
       driftReasons.push(
@@ -319,24 +554,31 @@ export function syncGuideWithProfile(
       );
     }
 
-    // Check if key supplies needed by the active phase dropped below baseline stock.
-    if (activePhase && activePhase.active_step_end > activePhase.active_step_start) {
-      const activeStep = strategy.route.steps[activePhase.active_step_start];
-      if (activeStep) {
-        let depletedSupplies = 0;
-        for (const [itemId, needed] of Object.entries(activeStep.inputs)) {
-          if (needed <= 0) continue;
-          const baseQty = pinnedRecord.baselineBank[itemId] ?? 0;
-          const curQty = profile.owned_pool.bank_quantities[itemId] ?? 0;
-          if (baseQty >= needed * 0.5 && curQty < baseQty * 0.5 && curQty < needed) {
-            depletedSupplies += 1;
-          }
+    // Check if key supplies needed for the remaining portion of the active step dropped
+    // below what is needed (accounting for partial step progress and consumable stock).
+    const activeStep = activeProgress?.step ?? null;
+    if (activeStep) {
+      const progress = activeProgress?.stepProgress ?? 0;
+      let depletedSupplies = 0;
+      for (const [itemId, needed] of Object.entries(activeStep.inputs)) {
+        if (needed <= 0) continue;
+        const remainingNeeded = needed * (1 - progress);
+        if (remainingNeeded <= 1e-6) continue;
+        const baseQty = pinnedRecord.baselineBank[itemId] ?? 0;
+        const curQty = getEffectiveConsumableQty(profile.owned_pool, itemId);
+        const expectedRemainingStock = Math.max(0, baseQty - needed * progress);
+        if (
+          baseQty >= needed * 0.5 &&
+          curQty < remainingNeeded - 1e-6 &&
+          curQty < expectedRemainingStock * 0.5
+        ) {
+          depletedSupplies += 1;
         }
-        if (depletedSupplies > 0) {
-          driftReasons.push(
-            `Bank stock for ${depletedSupplies} planned ${depletedSupplies === 1 ? "supply" : "supplies"} dropped noticeably.`,
-          );
-        }
+      }
+      if (depletedSupplies > 0) {
+        driftReasons.push(
+          `Bank stock for ${depletedSupplies} planned ${depletedSupplies === 1 ? "supply" : "supplies"} dropped noticeably.`,
+        );
       }
     }
   }

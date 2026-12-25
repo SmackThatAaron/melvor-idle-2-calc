@@ -769,7 +769,8 @@ fn decode_bank_inventory(
                 out.locked_bank_items.insert(item_id.clone());
             }
             if !is_placeholder && quantity > 0 {
-                *out.bank_quantities.entry(item_id).or_insert(0) += quantity as u64;
+                let entry = out.bank_quantities.entry(item_id).or_insert(0);
+                *entry = entry.saturating_add(quantity as u64);
             }
         }
 
@@ -1398,6 +1399,14 @@ fn decode_farming_passive(
     Ok(())
 }
 
+fn sanitize_finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_non_negative_f64(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 fn decode_ranching_animal(
     cursor: &mut BinCursor<'_>,
     animal_id: String,
@@ -1405,9 +1414,9 @@ fn decode_ranching_animal(
     let mut animal = DecodedRanchingAnimal {
         animal_id,
         is_sick: cursor.read_bool("ActiveRanchingAnimal.IsSick")?,
-        hunger: cursor.read_f64("ActiveRanchingAnimal.Hunger")?.max(0.0),
-        safety: cursor.read_f64("ActiveRanchingAnimal.Safety")?.max(0.0),
-        satisfaction: cursor.read_f64("ActiveRanchingAnimal.Satisfaction")?,
+        hunger: sanitize_non_negative_f64(cursor.read_f64("ActiveRanchingAnimal.Hunger")?),
+        safety: sanitize_non_negative_f64(cursor.read_f64("ActiveRanchingAnimal.Safety")?),
+        satisfaction: sanitize_finite_f64(cursor.read_f64("ActiveRanchingAnimal.Satisfaction")?),
         wants_pets: cursor.read_bool("ActiveRanchingAnimal.WantsPets")?,
         pet_count: cursor.read_i32("ActiveRanchingAnimal.PetCount")?,
         ..Default::default()
@@ -1434,9 +1443,11 @@ fn decode_ranching_animal(
         }
     }
     if cursor.version >= save_version::ALPHA_0_8_2 {
-        animal.lifespan_ticks = cursor.read_f64("ActiveRanchingAnimal.LifespanTicks")?;
-        animal.variant_ticks = cursor.read_f64("ActiveRanchingAnimal.VariantTicks")?;
-        animal.pet_ticks = cursor.read_f64("ActiveRanchingAnimal.PetTicks")?;
+        animal.lifespan_ticks =
+            sanitize_finite_f64(cursor.read_f64("ActiveRanchingAnimal.LifespanTicks")?);
+        animal.variant_ticks =
+            sanitize_finite_f64(cursor.read_f64("ActiveRanchingAnimal.VariantTicks")?);
+        animal.pet_ticks = sanitize_finite_f64(cursor.read_f64("ActiveRanchingAnimal.PetTicks")?);
     }
     Ok(animal)
 }
@@ -1477,7 +1488,9 @@ fn decode_ranching_passive(
             decoded_land.enclosure_id = Some(enclosure_id);
             let mut e_cursor = l_cursor.read_region("ActiveRanchingEnclosure")?;
             e_cursor.skip_queued_timer("ActiveRanchingEnclosure.BreedTimer")?;
-            decoded_land.maintenance = e_cursor.read_f64("ActiveRanchingEnclosure.Maintenance")?;
+            decoded_land.maintenance = sanitize_non_negative_f64(
+                e_cursor.read_f64("ActiveRanchingEnclosure.Maintenance")?,
+            );
             let animal_count = e_cursor.read_count("ActiveRanchingEnclosure.AnimalCount")?;
             for _ in 0..animal_count {
                 let animal_id = e_cursor.read_string("ActiveRanchingEnclosure.AnimalId")?;

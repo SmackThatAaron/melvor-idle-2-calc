@@ -157,8 +157,13 @@ export function QuestsView({
   const loadQuests = useCallback(
     async (forceRefresh = false) => {
       if (!catalog || !cacheKey) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("quest_progression").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle(null);
         setError(null);
@@ -167,9 +172,13 @@ export function QuestsView({
       }
       const exact = getCachedQuestProgression(cacheKey);
       if (!forceRefresh && exact && exact.profileId === profile.id) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
         loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("quest_progression").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle({
           cacheKey,
@@ -192,9 +201,13 @@ export function QuestsView({
         setReportBundle(null);
       }
       if (!forceRefresh && isKeyComputingInBackground(cacheKey)) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = cacheKey;
         loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("quest_progression").catch(() => {});
+        }
         releaseForegroundSlot();
         setLoading(true);
         setError(null);
@@ -216,6 +229,7 @@ export function QuestsView({
           min_thieving_success_chance: minThievingSuccess,
         });
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
         const stored = setCachedQuestProgression(cacheKey, profile.id, res);
         setReportBundle({
           cacheKey,
@@ -223,6 +237,7 @@ export function QuestsView({
           report: res,
           cachedAtMs: stored.savedAtMs,
         });
+        setLoading(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -252,8 +267,13 @@ export function QuestsView({
       if (bucket !== "quests" || key !== cacheKey) return;
       const cached = getCachedQuestProgression(cacheKey);
       if (cached && cached.profileId === profile.id && isMountedRef.current) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("quest_progression").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle({
           cacheKey,

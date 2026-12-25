@@ -985,6 +985,7 @@ impl Ledger {
         let mut result = ReplayResult::default();
         let mut pending: BTreeSet<_> = (0..queued.len()).collect();
         let mut active_until = working.elapsed_hours;
+        let mut committed_elapsed = working.elapsed_hours;
         let mut time = active_until;
         let mut running = Vec::<(usize, usize)>::new();
         let mut failed = BTreeSet::new();
@@ -1026,6 +1027,7 @@ impl Ledger {
                     }
                     step.leftovers = balances(&working.profile, &step.step);
                     completed_at[node] = step.finish_hours;
+                    committed_elapsed = committed_elapsed.max(step.finish_hours);
                     result.completed.insert(node);
                     running.remove(index);
                 }
@@ -1261,8 +1263,8 @@ impl Ledger {
             time = next_event;
         }
 
-        working.elapsed_hours = time;
-        working.next_interaction_hours = clock.interaction(time).0;
+        working.elapsed_hours = committed_elapsed;
+        working.next_interaction_hours = clock.interaction(committed_elapsed).0;
         working.check_ins = working.check_in_indices.count();
         check_cancel(token)?;
         Ok((working, result))
@@ -1450,7 +1452,18 @@ fn credit_outputs(
         );
         // BankItemFound falls back to the discovery flag for older profiles.
         // Read its previous value before marking this item discovered.
-        crate::skills::hunting::credit_collectable(catalog, profile, id, amount);
+        let is_collectable = catalog.hunting_animal_species.values().any(|species| {
+            species
+                .extra_products
+                .iter()
+                .any(|p| p.is_collectable && p.item_id == *id)
+        });
+        let before = profile.item_statistic("MelvorBase:BankItemFound", id);
+        if is_collectable && before < 1.0 {
+            profile.hunting_unique_collectables_found =
+                profile.hunting_unique_collectables_found.saturating_add(1);
+        }
+        profile.set_item_statistic("MelvorBase:BankItemFound", id, before + amount as f64);
         profile.discovered_items.insert(id.clone());
     }
     for (id, &amount) in &step.currencies_gained {

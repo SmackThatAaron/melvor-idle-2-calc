@@ -522,10 +522,20 @@ fn oracle_healthy_two_reports_five_percent_band_limits_and_exclusions() {
         add_skill(&mut catalog, CRAFTING);
         req.profile.set_skill_progress(CRAFTING, 1, 0.0);
         req.profile.owned_pool.set_currency(GP, 20);
-        catalog.items.insert("test:Part".into(), make_item("test:Part", 1));
+        catalog
+            .items
+            .insert("test:Part".into(), make_item("test:Part", 1));
         catalog.artisan_recipes.insert(
             "test:Direct".into(),
-            make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+            make_artisan(
+                "test:Direct",
+                SMITHING,
+                100.0,
+                10_000.0,
+                vec![],
+                vec![],
+                vec![],
+            ),
         );
         catalog.artisan_recipes.insert(
             "test:MakePart".into(),
@@ -575,7 +585,11 @@ fn oracle_healthy_two_reports_five_percent_band_limits_and_exclusions() {
             oracle_choose(&strategies, max_upgrades, setup_hours, &req.excluded_skills);
         let report = solve(catalog, &req);
         let tag = format!("max={max_upgrades} setup={setup_hours} excl={exclude_crafting}");
-        assert_route_matches(report.fastest.as_ref().unwrap(), exp_fast.as_ref().unwrap(), &tag);
+        assert_route_matches(
+            report.fastest.as_ref().unwrap(),
+            exp_fast.as_ref().unwrap(),
+            &tag,
+        );
         match (report.fewer_switches.as_ref(), exp_fewer.as_ref()) {
             (Some(act), Some(exp)) => assert_route_matches(act, exp, &format!("{tag} fewer")),
             (None, None) => {}
@@ -597,10 +611,20 @@ fn oracle_healthy_afk_and_passive_waits_charged_to_setup_and_total_hours() {
             hours: 1.0,
             offline_cap_hours: None,
         };
-        catalog.items.insert("test:Part".into(), make_item("test:Part", 1));
+        catalog
+            .items
+            .insert("test:Part".into(), make_item("test:Part", 1));
         catalog.artisan_recipes.insert(
             "test:Direct".into(),
-            make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+            make_artisan(
+                "test:Direct",
+                SMITHING,
+                100.0,
+                10_000.0,
+                vec![],
+                vec![],
+                vec![],
+            ),
         );
         catalog.artisan_recipes.insert(
             "test:MakePart".into(),
@@ -634,8 +658,16 @@ fn oracle_healthy_afk_and_passive_waits_charged_to_setup_and_total_hours() {
         let fast = report.fastest.as_ref().unwrap();
         if expect_shop {
             assert!((fast.hours - 2.5).abs() < EPS, "got {}", fast.hours);
-            assert!((fast.setup_hours - 1.0).abs() < EPS, "got {}", fast.setup_hours);
-            assert!((fast.wait_hours - 0.9).abs() < EPS, "got {}", fast.wait_hours);
+            assert!(
+                (fast.setup_hours - 1.0).abs() < EPS,
+                "got {}",
+                fast.setup_hours
+            );
+            assert!(
+                (fast.wait_hours - 0.9).abs() < EPS,
+                "got {}",
+                fast.wait_hours
+            );
             assert_eq!(fast.upgrades.len(), 1);
         } else {
             assert!((fast.hours - 3.0).abs() < EPS, "got {}", fast.hours);
@@ -649,7 +681,9 @@ fn oracle_healthy_afk_and_passive_waits_charged_to_setup_and_total_hours() {
     for (setup_budget, expect_shop) in [(0.39, false), (0.40, true)] {
         let (mut catalog, mut req) = base_smithing_fixture(36_000.0);
         add_farming_base(&mut catalog, &mut req.profile, true);
-        catalog.items.insert("test:Herb".into(), make_item("test:Herb", 1));
+        catalog
+            .items
+            .insert("test:Herb".into(), make_item("test:Herb", 1));
         add_farming_crop(
             &mut catalog,
             "test:GrowHerb",
@@ -663,7 +697,15 @@ fn oracle_healthy_afk_and_passive_waits_charged_to_setup_and_total_hours() {
         );
         catalog.artisan_recipes.insert(
             "test:Direct".into(),
-            make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+            make_artisan(
+                "test:Direct",
+                SMITHING,
+                100.0,
+                10_000.0,
+                vec![],
+                vec![],
+                vec![],
+            ),
         );
         catalog.shop_purchases.insert(
             "test:HerbScope".into(),
@@ -685,8 +727,16 @@ fn oracle_healthy_afk_and_passive_waits_charged_to_setup_and_total_hours() {
         let fast = report.fastest.as_ref().unwrap();
         if expect_shop {
             assert!((fast.hours - 0.90).abs() < EPS, "got {}", fast.hours);
-            assert!((fast.setup_hours - 0.40).abs() < EPS, "got {}", fast.setup_hours);
-            assert!((fast.wait_hours - 0.40).abs() < EPS, "got {}", fast.wait_hours);
+            assert!(
+                (fast.setup_hours - 0.40).abs() < EPS,
+                "got {}",
+                fast.setup_hours
+            );
+            assert!(
+                (fast.wait_hours - 0.40).abs() < EPS,
+                "got {}",
+                fast.wait_hours
+            );
         } else {
             assert!((fast.hours - 1.00).abs() < EPS, "got {}", fast.hours);
             assert!(fast.upgrades.is_empty());
@@ -705,7 +755,12 @@ fn access_only_shop_unlock_combines_with_owned_gear() {
     // Exhaustive reachable times (36,000 XP gap):
     //   Slow = 1.00h | Hammer+Slow = 0.50h | Permit+Fast = 0.25h | Hammer+Permit+Fast = 0.125h.
     let (mut catalog, mut req) = base_smithing_fixture(36_000.0);
-    add_toolbelt_tool(&mut catalog, "test:Tool", "test:Hammer", xp_bonus(SMITHING, 1.0));
+    add_toolbelt_tool(
+        &mut catalog,
+        "test:Tool",
+        "test:Hammer",
+        xp_bonus(SMITHING, 1.0),
+    );
     req.profile.owned_pool.mark_owned("test:Hammer");
     req.profile.owned_pool.set_currency(GP, 20);
     catalog.shop_purchases.insert(
@@ -714,7 +769,15 @@ fn access_only_shop_unlock_combines_with_owned_gear() {
     );
     catalog.artisan_recipes.insert(
         "test:Slow".into(),
-        make_artisan("test:Slow", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Slow",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.artisan_recipes.insert(
         "test:Fast".into(),
@@ -768,7 +831,15 @@ fn access_only_shop_unlock_combines_with_bonus_shop_upgrade() {
     );
     catalog.artisan_recipes.insert(
         "test:Slow".into(),
-        make_artisan("test:Slow", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Slow",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.artisan_recipes.insert(
         "test:Fast".into(),
@@ -800,7 +871,12 @@ fn access_only_shop_unlock_combines_with_bonus_shop_upgrade() {
 fn zero_setup_hours_allows_instant_shop_bought_gear() {
     // Shop sells toolbelt item Hammer (+100% XP) for 20 GP already in bank => 0.0h setup.
     let (mut catalog, mut req) = base_smithing_fixture(36_000.0);
-    add_toolbelt_tool(&mut catalog, "test:Tool", "test:Hammer", xp_bonus(SMITHING, 1.0));
+    add_toolbelt_tool(
+        &mut catalog,
+        "test:Tool",
+        "test:Hammer",
+        xp_bonus(SMITHING, 1.0),
+    );
     req.profile.owned_pool.set_currency(GP, 20);
     catalog.shop_purchases.insert(
         "test:BuyHammer".into(),
@@ -820,7 +896,15 @@ fn zero_setup_hours_allows_instant_shop_bought_gear() {
     );
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     req.max_upgrades = 1;
     req.setup_hours = 0.0;
@@ -840,7 +924,9 @@ fn zero_setup_hours_allows_instant_shop_bought_gear() {
 fn zero_setup_hours_allows_instant_shop_pack_funded_shop_upgrade() {
     // Bonus shop Scope costs 1 Token; TokenPack sells 1 Token for 20 GP in bank => 0.0h setup.
     let (mut catalog, mut req) = base_smithing_fixture(36_000.0);
-    catalog.items.insert("test:Token".into(), make_item("test:Token", 1));
+    catalog
+        .items
+        .insert("test:Token".into(), make_item("test:Token", 1));
     req.profile.owned_pool.set_currency(GP, 20);
     catalog.shop_purchases.insert(
         "test:TokenPack".into(),
@@ -873,7 +959,15 @@ fn zero_setup_hours_allows_instant_shop_pack_funded_shop_upgrade() {
     );
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     req.max_upgrades = 2;
     req.setup_hours = 0.0;
@@ -900,12 +994,25 @@ fn phantom_locked_recipes_do_not_starve_real_level_unlocks() {
     add_gp(&mut catalog);
     profile.set_skill_progress(SMITHING, 1, 0.0);
     profile.set_skill_progress(CRAFTING, 1, 0.0);
-    add_toolbelt_tool(&mut catalog, "test:Tool", "test:Hammer", xp_bonus(SMITHING, 1.0));
+    add_toolbelt_tool(
+        &mut catalog,
+        "test:Tool",
+        "test:Hammer",
+        xp_bonus(SMITHING, 1.0),
+    );
     profile.owned_pool.mark_owned("test:Hammer");
 
     catalog.artisan_recipes.insert(
         "test:Slow".into(),
-        make_artisan("test:Slow", SMITHING, 10.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Slow",
+            SMITHING,
+            10.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     for lvl in [2u32, 3] {
         catalog.artisan_recipes.insert(
@@ -917,7 +1024,10 @@ fn phantom_locked_recipes_do_not_starve_real_level_unlocks() {
                 10_000.0,
                 vec![],
                 vec![],
-                vec![level_req(SMITHING, lvl, false), level_req(CRAFTING, 99, false)],
+                vec![
+                    level_req(SMITHING, lvl, false),
+                    level_req(CRAFTING, 99, false),
+                ],
             ),
         );
     }
@@ -958,7 +1068,10 @@ fn phantom_locked_recipes_do_not_starve_real_level_unlocks() {
         "Hammer + Slow(1->4) + Fast(4->6) should take {expected_hours}h, got {}h (label={:?}, steps={:?})",
         fast.hours,
         fast.label,
-        fast.steps.iter().map(|s| &s.step.activity_id).collect::<Vec<_>>()
+        fast.steps
+            .iter()
+            .map(|s| &s.step.activity_id)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -980,7 +1093,9 @@ fn intermediate_level_unlock_does_not_split_ingredient_prep_or_inflate_switches(
     add_gp(&mut catalog);
     profile.set_skill_progress(SMITHING, 1, 0.0);
     profile.set_skill_progress(MINING, 1, 0.0);
-    catalog.items.insert("test:Ore".into(), make_item("test:Ore", 1));
+    catalog
+        .items
+        .insert("test:Ore".into(), make_item("test:Ore", 1));
     catalog.mining_recipes.insert(
         "test:MineOre".into(),
         make_mining("test:MineOre", 1.0, 1_000.0, "test:Ore"),
@@ -1042,7 +1157,10 @@ fn intermediate_level_unlock_does_not_split_ingredient_prep_or_inflate_switches(
         2,
         "R1(1->3) -> Fast3(3->4) should have 2 switches (MineOre -> R1 -> Fast3), got {} switches (steps={:?})",
         fast.manual_switches,
-        fast.steps.iter().map(|s| &s.step.activity_id).collect::<Vec<_>>()
+        fast.steps
+            .iter()
+            .map(|s| &s.step.activity_id)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -1063,8 +1181,12 @@ fn passive_repeating_afk_schedule_uses_actual_start_phase_after_prior_work() {
     req.profile.afk_schedule = AfkSchedule::Repeating(vec![10.0, 2.0]);
     req.max_upgrades = 0;
 
-    catalog.items.insert("test:Seed".into(), make_item("test:Seed", 1));
-    catalog.items.insert("test:Herb".into(), make_item("test:Herb", 1));
+    catalog
+        .items
+        .insert("test:Seed".into(), make_item("test:Seed", 1));
+    catalog
+        .items
+        .insert("test:Herb".into(), make_item("test:Herb", 1));
     catalog.mining_recipes.insert(
         "test:MineSeed".into(),
         make_mining("test:MineSeed", 1.0, 1_800_000.0, "test:Seed"),
@@ -1127,7 +1249,9 @@ fn excluded_skill_falls_back_to_allowed_funding_source_for_optional_upgrade() {
     add_skill(&mut catalog, CRAFTING);
     req.profile.set_skill_progress(MINING, 1, 0.0);
     req.profile.set_skill_progress(CRAFTING, 1, 0.0);
-    catalog.items.insert("test:Gem".into(), make_item("test:Gem", 1));
+    catalog
+        .items
+        .insert("test:Gem".into(), make_item("test:Gem", 1));
     catalog.mining_recipes.insert(
         "test:MineGem".into(),
         make_mining("test:MineGem", 1.0, 10_000.0, "test:Gem"),
@@ -1146,7 +1270,15 @@ fn excluded_skill_falls_back_to_allowed_funding_source_for_optional_upgrade() {
     );
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.shop_purchases.insert(
         "test:Scope".into(),
@@ -1220,7 +1352,15 @@ fn excluded_skill_falls_back_to_allowed_gp_sale_source_for_optional_upgrade() {
     );
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.shop_purchases.insert(
         "test:Scope".into(),
@@ -1263,11 +1403,27 @@ fn shop_or_requirement_respects_excluded_skill() {
     req.profile.owned_pool.set_currency(GP, 20);
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.artisan_recipes.insert(
         "test:CraftFast".into(),
-        make_artisan("test:CraftFast", CRAFTING, 200.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:CraftFast",
+            CRAFTING,
+            200.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.shop_purchases.insert(
         "test:Scope".into(),
@@ -1312,7 +1468,15 @@ fn shop_or_requirement_uses_free_goal_checkpoint_within_budget() {
     profile.owned_pool.set_currency(GP, 20);
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 10.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            10.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.shop_purchases.insert(
         "test:Scope".into(),
@@ -1372,7 +1536,9 @@ fn auto_harvest_passive_gap_between_same_activity_waits_for_next_checkin() {
         hours: 4.0,
         offline_cap_hours: None,
     };
-    catalog.items.insert("test:Herb".into(), make_item("test:Herb", 1));
+    catalog
+        .items
+        .insert("test:Herb".into(), make_item("test:Herb", 1));
     add_farming_crop(
         &mut catalog,
         "test:GrowHerb",
@@ -1452,8 +1618,16 @@ fn auto_harvest_passive_gap_between_same_activity_waits_for_next_checkin() {
             );
         }
     }
-    assert!((fast.hours - (8. + 10. / 3600.)).abs() < EPS, "{:?}", fast.steps);
-    let steps: Vec<_> = fast.steps.iter().map(|s| s.step.activity_id.as_str()).collect();
+    assert!(
+        (fast.hours - (8. + 10. / 3600.)).abs() < EPS,
+        "{:?}",
+        fast.steps
+    );
+    let steps: Vec<_> = fast
+        .steps
+        .iter()
+        .map(|s| s.step.activity_id.as_str())
+        .collect();
     assert_eq!(steps, ["test:GrowHerb", "test:HerbBar", "test:FastLvl3"]);
     assert!((fast.steps[0].start_hours).abs() < EPS);
     assert!((fast.steps[1].start_hours - 4.).abs() < EPS);
@@ -1470,7 +1644,9 @@ fn passive_level_goal_probe_deep_upgraded_does_not_drop_fastest_crop() {
     add_farming_base(&mut catalog, &mut profile, true);
     for letter in ['A', 'B', 'C', 'D', 'E'] {
         let item_id = format!("test:Crop{letter}");
-        catalog.items.insert(item_id.clone(), make_item(&item_id, 1));
+        catalog
+            .items
+            .insert(item_id.clone(), make_item(&item_id, 1));
         add_farming_crop(
             &mut catalog,
             &format!("test:{letter}_Slow"),
@@ -1483,7 +1659,9 @@ fn passive_level_goal_probe_deep_upgraded_does_not_drop_fastest_crop() {
             vec![],
         );
     }
-    catalog.items.insert("test:CropZ".into(), make_item("test:CropZ", 1));
+    catalog
+        .items
+        .insert("test:CropZ".into(), make_item("test:CropZ", 1));
     add_farming_crop(
         &mut catalog,
         "test:Z_Fast",
@@ -1544,7 +1722,9 @@ fn passive_level_goal_probe_does_not_drop_fastest_crop_alphabetically() {
     add_farming_base(&mut catalog, &mut profile, true);
     for letter in ['A', 'B', 'C', 'D', 'E'] {
         let item_id = format!("test:Crop{letter}");
-        catalog.items.insert(item_id.clone(), make_item(&item_id, 1));
+        catalog
+            .items
+            .insert(item_id.clone(), make_item(&item_id, 1));
         add_farming_crop(
             &mut catalog,
             &format!("test:{letter}_Slow"),
@@ -1557,7 +1737,9 @@ fn passive_level_goal_probe_does_not_drop_fastest_crop_alphabetically() {
             vec![],
         );
     }
-    catalog.items.insert("test:CropZ".into(), make_item("test:CropZ", 1));
+    catalog
+        .items
+        .insert("test:CropZ".into(), make_item("test:CropZ", 1));
     add_farming_crop(
         &mut catalog,
         "test:Z_Fast",
@@ -1605,10 +1787,20 @@ fn exact_wall_clock_tie_prefers_zero_switches_over_float_ulp_drift() {
         hours: 1.0,
         offline_cap_hours: None,
     };
-    catalog.items.insert("test:Part".into(), make_item("test:Part", 1));
+    catalog
+        .items
+        .insert("test:Part".into(), make_item("test:Part", 1));
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     catalog.artisan_recipes.insert(
         "test:MakePart".into(),
@@ -1672,7 +1864,15 @@ fn zero_upgrade_budget_equips_multiple_owned_gear_slots() {
     req.profile.owned_pool.mark_owned("test:OwnedHat");
     catalog.artisan_recipes.insert(
         "test:Direct".into(),
-        make_artisan("test:Direct", SMITHING, 100.0, 10_000.0, vec![], vec![], vec![]),
+        make_artisan(
+            "test:Direct",
+            SMITHING,
+            100.0,
+            10_000.0,
+            vec![],
+            vec![],
+            vec![],
+        ),
     );
     req.max_upgrades = 0;
     req.setup_hours = 0.0;
@@ -1763,7 +1963,8 @@ fn shared_ore_across_consecutive_level_methods_mines_once_in_quick_and_deep() {
     );
     assert_eq!(mine_iron_steps[0].step.outputs["test:IronOre"], 3);
     assert_eq!(
-        fast.manual_switches, 3,
+        fast.manual_switches,
+        3,
         "deep=true: expected MineIron -> MineCoal -> IronBar -> SteelBar (3 switches), got {} ({:?})",
         fast.manual_switches,
         fast.steps
@@ -1878,11 +2079,13 @@ fn intermediate_bar_to_dagger_mines_copper_and_tin_once_without_presmelting() {
     assert_eq!(copper_steps[0].step.outputs["test:CopperOre"], 3);
     assert_eq!(tin_steps[0].step.outputs["test:TinOre"], 3);
     assert!(
-        !fast.phases.first().is_some_and(|ph| ph.label
-            == "Prepare supplies in bulk"
-            && fast.steps[ph.start..ph.end]
-                .iter()
-                .any(|s| s.step.activity_id.ends_with("BronzeBar"))),
+        !fast
+            .phases
+            .first()
+            .is_some_and(|ph| ph.label == "Prepare supplies in bulk"
+                && fast.steps[ph.start..ph.end]
+                    .iter()
+                    .any(|s| s.step.activity_id.ends_with("BronzeBar"))),
         "BronzeBar should not be pre-smelted inside initial bulk prep"
     );
 }

@@ -20,15 +20,14 @@ use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     AgilityCourse, AgilityCoursePath, AgilityObstacle, AgilityTechnique, ArtisanRecipe,
     AttackStance, ChanceItemQty, CombatArea, CombatStatsBlock, ComponentModifier, CostBundle,
-    Currency, CurrencyQty, DamageExperienceGain, DropPool, Dungeon, DungeonWave,
-    DungeonWaveEnemy, Enemy, EquipmentCapability, EquipmentSlot, FarmingCategory, FarmingPlot,
-    FarmingRecipe, FoodCapability, GameCatalog, HerbloreRecipe, HuntingAnimal,
-    HuntingTrapCapability, Imbuement, Item, ItemCapabilities, ItemQty, ItemRange, MagicSpell,
-    MasteryGuildBonus, MasteryGuildBonusRewards, MasteryGuildCategory, MasteryGuildRank,
-    MasteryGuildTask, ModifierBundle, RanchingAnimal, RanchingEnclosure,
-    RanchingEnclosureUpgrade, RanchingLand, ShopProvides, ShopPurchase, Skill, SlayerMaster,
-    StatKey, ToolbeltCapability, ToolbeltSlot, WeaponCapability, WeaponType,
-    WoodcuttingRecipe,
+    Currency, CurrencyQty, DamageExperienceGain, DropPool, Dungeon, DungeonWave, DungeonWaveEnemy,
+    Enemy, EquipmentCapability, EquipmentSlot, FarmingCategory, FarmingPlot, FarmingRecipe,
+    FoodCapability, GameCatalog, HerbloreRecipe, HuntingAnimal, HuntingTrapCapability, Imbuement,
+    Item, ItemCapabilities, ItemQty, ItemRange, MagicSpell, MasteryGuildBonus,
+    MasteryGuildBonusRewards, MasteryGuildCategory, MasteryGuildRank, MasteryGuildTask,
+    ModifierBundle, RanchingAnimal, RanchingEnclosure, RanchingEnclosureUpgrade, RanchingLand,
+    ShopProvides, ShopPurchase, Skill, SlayerMaster, StatKey, ToolbeltCapability, ToolbeltSlot,
+    WeaponCapability, WeaponType, WoodcuttingRecipe,
 };
 use mi2_sim::chain::ChainTarget;
 use mi2_sim::combat::CombatTarget;
@@ -260,8 +259,12 @@ fn enemy(id: &str, hp: u32, atk: u32, str_lvl: u32, str_bonus: f64, atk_int_ms: 
     levels.insert("MelvorBase:Attack".into(), atk);
     levels.insert("MelvorBase:Strength".into(), str_lvl);
     let mut stats = CombatStatsBlock::default();
-    stats.stats.insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
-    stats.stats.insert("MelvorBase:AttackInterval".into(), atk_int_ms);
+    stats
+        .stats
+        .insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
+    stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), atk_int_ms);
     Enemy {
         id: id.into(),
         display_name: id.into(),
@@ -648,8 +651,12 @@ fn planner_combat_owned_ammo_mismatch_and_dark_area_non_base_style_light() {
         food: Some(ConsumableSlotConfig::new("food", DepletionMode::Deplete)),
         ..Default::default()
     };
-    combat.equipment.insert("MelvorBase:Weapon".into(), "sword".into());
-    combat.equipment.insert("MelvorBase:Ammo".into(), "bolt".into());
+    combat
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "sword".into());
+    combat
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "bolt".into());
     p.skill_loadouts.insert("MelvorBase:Combat".into(), combat);
 
     let req = CombatBlockRequest {
@@ -839,7 +846,10 @@ fn agility_guild_technique_and_course_stat_goals_plan_and_replay() {
     };
     let report = plan_route(&runner, &req, &SimJobToken::new()).unwrap();
     let fastest = report.fastest.as_ref().unwrap_or_else(|| {
-        panic!("expected solvable Agility mastery route, rejected: {:?}", report.rejected)
+        panic!(
+            "expected solvable Agility mastery route, rejected: {:?}",
+            report.rejected
+        )
     });
     assert!(
         fastest.hours > 0.0 && fastest.hours.is_finite(),
@@ -852,7 +862,11 @@ fn agility_guild_technique_and_course_stat_goals_plan_and_replay() {
             .iter()
             .any(|s| s.step.activity_id.contains("course1") || s.step.label.contains("Course 1")),
         "expected Agility course1 step, got {:?}",
-        fastest.steps.iter().map(|s| (&s.step.activity_id, &s.step.label)).collect::<Vec<_>>()
+        fastest
+            .steps
+            .iter()
+            .map(|s| (&s.step.activity_id, &s.step.label))
+            .collect::<Vec<_>>()
     );
     assert!(
         fastest.steps.iter().all(|s| s.step.complete),
@@ -880,9 +894,12 @@ fn ranching_mastery_opens_locked_pen_and_reserves_dedicated_enclosure() {
     );
     c.currencies.insert(GP.into(), currency(GP));
     c.mastery_guild_categories.insert("easy".into(), easy_cat());
-    c.items.insert("log".into(), item("log", 10, ItemCapabilities::default()));
-    c.items.insert("egg".into(), item("egg", 2, ItemCapabilities::default()));
-    c.items.insert("wool".into(), item("wool", 3, ItemCapabilities::default()));
+    c.items
+        .insert("log".into(), item("log", 10, ItemCapabilities::default()));
+    c.items
+        .insert("egg".into(), item("egg", 2, ItemCapabilities::default()));
+    c.items
+        .insert("wool".into(), item("wool", 3, ItemCapabilities::default()));
     c.woodcutting_recipes.insert(
         "cut_log".into(),
         WoodcuttingRecipe {
@@ -1134,7 +1151,13 @@ fn make_ranch_animal(id: &str, product_id: &str, requires_pets: bool) -> Ranchin
     }
 }
 
-fn make_wc_recipe(id: &str, product_id: &str, xp: f64, interval_ms: f64, reqs: Vec<Requirement>) -> WoodcuttingRecipe {
+fn make_wc_recipe(
+    id: &str,
+    product_id: &str,
+    xp: f64,
+    interval_ms: f64,
+    reqs: Vec<Requirement>,
+) -> WoodcuttingRecipe {
     WoodcuttingRecipe {
         id: id.into(),
         display_name: id.into(),
@@ -1228,7 +1251,9 @@ fn fight_condition_errors_slayer_enemy_loadout_and_combat_setup_replan() {
     base_profile.set_skill_level("MelvorBase:Defence", 99);
     base_profile.set_skill_level("MelvorBase:Slayer", 10);
     base_profile.owned_pool.set_bank_quantity("sl_food", 200);
-    base_profile.owned_pool.set_consumable_quantity("sl_food", 200);
+    base_profile
+        .owned_pool
+        .set_consumable_quantity("sl_food", 200);
     let combat_lo = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
         food: Some(ConsumableSlotConfig::new("sl_food", DepletionMode::Deplete)),
@@ -1337,7 +1362,10 @@ fn fight_condition_errors_slayer_enemy_loadout_and_combat_setup_replan() {
         &SimJobToken::new(),
     )
     .unwrap();
-    let sl_route = rep_valid.fastest.as_ref().expect("slayer mastery route should succeed");
+    let sl_route = rep_valid
+        .fastest
+        .as_ref()
+        .expect("slayer mastery route should succeed");
     assert!(
         sl_route
             .warnings
@@ -1353,8 +1381,10 @@ fn fight_condition_errors_slayer_enemy_loadout_and_combat_setup_replan() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
     c.mastery_guild_categories.insert("easy".into(), easy_cat());
-    c.items
-        .insert("medal".into(), item("medal", 5, ItemCapabilities::default()));
+    c.items.insert(
+        "medal".into(),
+        item("medal", 5, ItemCapabilities::default()),
+    );
     // risky_mob: faster kill (HP lvl 8 = 80 raw HP) than safe_mob (HP lvl 12 = 120 raw HP),
     // worst-case hit ~23 << 990 HP so player survives the 0.05h (180s) probe in
     // matchup::measure with no food (~576 net dmg < 990 HP),
@@ -1646,7 +1676,10 @@ fn fight_multi_block_calibration_pilot_paid_demand_and_checkin_requote() {
     p.owned_pool.set_currency(GP, 500);
     let mut combat = SkillLoadout {
         attack_stance: Some("MelvorBase:Accurate".into()),
-        ammo: Some(ConsumableSlotConfig::new("hunt_arrow", DepletionMode::Deplete)),
+        ammo: Some(ConsumableSlotConfig::new(
+            "hunt_arrow",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
     combat
@@ -1674,10 +1707,12 @@ fn fight_multi_block_calibration_pilot_paid_demand_and_checkin_requote() {
         &SimJobToken::new(),
     )
     .unwrap();
-    let route = report
-        .fastest
-        .as_ref()
-        .unwrap_or_else(|| panic!("two-block ranged mastery route should succeed; rejected={:?} warnings={:?}", report.rejected, report.warnings));
+    let route = report.fastest.as_ref().unwrap_or_else(|| {
+        panic!(
+            "two-block ranged mastery route should succeed; rejected={:?} warnings={:?}",
+            report.rejected, report.warnings
+        )
+    });
     assert!(route.steps.iter().any(|s| s.step.activity_id == "mob_a"));
     assert!(route.steps.iter().any(|s| s.step.activity_id == "mob_b"));
     assert!(
@@ -1699,8 +1734,16 @@ fn fight_multi_block_calibration_pilot_paid_demand_and_checkin_requote() {
             .any(|w| w.contains("check remaining progress")),
         "expected check-in re-quote warning (fight.rs L470-483), got warnings={:?}, steps={:?}, mob_a_outputs={:?}, trials={}",
         route.warnings,
-        route.steps.iter().map(|s| &s.step.activity_id).collect::<Vec<_>>(),
-        route.steps.iter().find(|s| s.step.activity_id == "mob_a").map(|s| &s.step.outputs),
+        route
+            .steps
+            .iter()
+            .map(|s| &s.step.activity_id)
+            .collect::<Vec<_>>(),
+        route
+            .steps
+            .iter()
+            .find(|s| s.step.activity_id == "mob_a")
+            .map(|s| &s.step.outputs),
         route.trials
     );
 }
@@ -1754,7 +1797,8 @@ fn planner_mod_unsafe_supply_replan_error_guards_and_guild_upgrade_limits() {
     // Safe slower gathering source for "herb" (2 herbs / 4s = 0.5 herb/s).
     let mut gather_herb = make_wc_recipe("gather_herb", "herb", 10.0, 4000.0, vec![]);
     gather_herb.product.quantity = 2;
-    c.woodcutting_recipes.insert("gather_herb".into(), gather_herb);
+    c.woodcutting_recipes
+        .insert("gather_herb".into(), gather_herb);
     c.artisan_recipes.insert(
         "cook_stew".into(),
         ArtisanRecipe {
@@ -1912,9 +1956,18 @@ fn planner_mod_unsafe_supply_replan_error_guards_and_guild_upgrade_limits() {
         "expected unsafe supply source replan warning, got warnings={:?}, rejected={:?}, steps={:?}",
         rep.warnings,
         rep.rejected,
-        route.steps.iter().map(|s| &s.step.activity_id).collect::<Vec<_>>()
+        route
+            .steps
+            .iter()
+            .map(|s| &s.step.activity_id)
+            .collect::<Vec<_>>()
     );
-    assert!(route.steps.iter().any(|s| s.step.activity_id == "gather_herb"));
+    assert!(
+        route
+            .steps
+            .iter()
+            .any(|s| s.step.activity_id == "gather_herb")
+    );
 
     // 2b. Short output_quantity / incomplete funding error guards on Goal::Item.
     let short_rep = plan_route(
@@ -1962,8 +2015,10 @@ fn planner_mod_unsafe_supply_replan_error_guards_and_guild_upgrade_limits() {
             },
         ),
     );
-    hc.enemies
-        .insert("dummy_slime".into(), enemy("dummy_slime", 4, 1, 1, 0.0, 5000.0));
+    hc.enemies.insert(
+        "dummy_slime".into(),
+        enemy("dummy_slime", 4, 1, 1, 0.0, 5000.0),
+    );
     hc.combat_areas.insert(
         "slime_field".into(),
         make_area("slime_field", vec!["dummy_slime"], 0, vec![]),
@@ -2029,7 +2084,8 @@ fn planner_mod_unsafe_supply_replan_error_guards_and_guild_upgrade_limits() {
     );
     let mut hunt_lo = SkillLoadout::default();
     hunt_lo.trap = Some(ConsumableSlotConfig::new("snare", DepletionMode::Deplete));
-    hp.skill_loadouts.insert("MelvorBase:Hunting".into(), hunt_lo);
+    hp.skill_loadouts
+        .insert("MelvorBase:Hunting".into(), hunt_lo);
     let h_runner = SimRunner::new(Arc::new(hc), PlayerProfile::default());
     let h_rep = plan_route(
         &h_runner,
@@ -2077,11 +2133,16 @@ fn planner_mod_unsafe_supply_replan_error_guards_and_guild_upgrade_limits() {
         skill("MelvorBase:Woodcutting", "Woodcutting", false),
     );
     gc.currencies.insert(GP.into(), currency(GP));
-    gc.mastery_guild_categories.insert("easy".into(), easy_cat());
-    gc.items
-        .insert("pine_log".into(), item("pine_log", 5, ItemCapabilities::default()));
-    gc.items
-        .insert("guild_gift".into(), item("guild_gift", 1, ItemCapabilities::default()));
+    gc.mastery_guild_categories
+        .insert("easy".into(), easy_cat());
+    gc.items.insert(
+        "pine_log".into(),
+        item("pine_log", 5, ItemCapabilities::default()),
+    );
+    gc.items.insert(
+        "guild_gift".into(),
+        item("guild_gift", 1, ItemCapabilities::default()),
+    );
     gc.woodcutting_recipes.insert(
         "cut_pine".into(),
         make_wc_recipe("cut_pine", "pine_log", 15.0, 2000.0, vec![]),
@@ -2203,8 +2264,10 @@ fn pens_and_ranch_matrix_open_guild_pen_legacy_tiers_replacement_and_dedicated_r
         .insert("egg".into(), item("egg", 2, ItemCapabilities::default()));
     c.items
         .insert("wool".into(), item("wool", 3, ItemCapabilities::default()));
-    c.woodcutting_recipes
-        .insert("cut_log".into(), make_wc_recipe("cut_log", "log", 40.0, 500.0, vec![]));
+    c.woodcutting_recipes.insert(
+        "cut_log".into(),
+        make_wc_recipe("cut_log", "log", 40.0, 500.0, vec![]),
+    );
     c.ranching_lands.insert(
         "land_locked".into(),
         RanchingLand {
@@ -2332,7 +2395,10 @@ fn pens_and_ranch_matrix_open_guild_pen_legacy_tiers_replacement_and_dedicated_r
         .as_ref()
         .unwrap_or_else(|| panic!("open_guild_pen + open_locked_pen should train WC, build pen, and finish rank; rejected={:?} warnings={:?}", rep_open.rejected, rep_open.warnings));
     assert!(
-        open_route.steps.iter().any(|s| s.step.activity_id == "cut_log"),
+        open_route
+            .steps
+            .iter()
+            .any(|s| s.step.activity_id == "cut_log"),
         "expected Woodcutting prerequisite training step"
     );
 
@@ -2344,7 +2410,8 @@ fn pens_and_ranch_matrix_open_guild_pen_legacy_tiers_replacement_and_dedicated_r
         skill("MelvorBase:Ranching", "Ranching", false),
     );
     c2.currencies.insert(GP.into(), currency(GP));
-    c2.mastery_guild_categories.insert("easy".into(), easy_cat());
+    c2.mastery_guild_categories
+        .insert("easy".into(), easy_cat());
     c2.items
         .insert("egg".into(), item("egg", 2, ItemCapabilities::default()));
     c2.items
@@ -2465,8 +2532,10 @@ fn pens_and_ranch_matrix_open_guild_pen_legacy_tiers_replacement_and_dedicated_r
         c3.items
             .insert(id.into(), item(id, price, ItemCapabilities::default()));
     }
-    c3.woodcutting_recipes
-        .insert("cut_log".into(), make_wc_recipe("cut_log", "log", 5.0, 500.0, vec![]));
+    c3.woodcutting_recipes.insert(
+        "cut_log".into(),
+        make_wc_recipe("cut_log", "log", 5.0, 500.0, vec![]),
+    );
     c3.shop_purchases.insert(
         "buy_bar".into(),
         ShopPurchase {
@@ -2714,8 +2783,10 @@ fn shop_method_gates_dedup_dungeon_unlock_farming_shortlist_and_herblore_guild()
     );
     c.items
         .insert("log".into(), item("log", 5, ItemCapabilities::default()));
-    c.items
-        .insert("crop_out".into(), item("crop_out", 5, ItemCapabilities::default()));
+    c.items.insert(
+        "crop_out".into(),
+        item("crop_out", 5, ItemCapabilities::default()),
+    );
     c.shop_purchases
         .insert("axe_pass".into(), shop_unlock("axe_pass", 10));
     c.shop_purchases
@@ -2738,8 +2809,10 @@ fn shop_method_gates_dedup_dungeon_unlock_farming_shortlist_and_herblore_guild()
 
     // Base tree (lv1) + two shop-gated trees with SAME shop requirement:
     // "a_tree_hi" (lv5, higher XP/hr so ordered before "b_tree_lo" in methods) and "b_tree_lo" (lv2)!
-    c.woodcutting_recipes
-        .insert("base_tree".into(), make_wc_recipe("base_tree", "log", 20.0, 2000.0, vec![]));
+    c.woodcutting_recipes.insert(
+        "base_tree".into(),
+        make_wc_recipe("base_tree", "log", 20.0, 2000.0, vec![]),
+    );
     c.woodcutting_recipes.insert(
         "a_tree_hi".into(),
         make_wc_recipe(
@@ -2943,9 +3016,12 @@ fn shop_method_gates_dedup_dungeon_unlock_farming_shortlist_and_herblore_guild()
         skill("MelvorBase:Herblore", "Herblore", false),
     );
     hc.currencies.insert(GP.into(), currency(GP));
-    hc.mastery_guild_categories.insert("easy".into(), easy_cat());
-    hc.items
-        .insert("pot_out".into(), item("pot_out", 5, ItemCapabilities::default()));
+    hc.mastery_guild_categories
+        .insert("easy".into(), easy_cat());
+    hc.items.insert(
+        "pot_out".into(),
+        item("pot_out", 5, ItemCapabilities::default()),
+    );
     hc.shop_purchases
         .insert("herb_scroll".into(), shop_unlock("herb_scroll", 10));
     hc.herblore_recipes.insert(
@@ -3062,8 +3138,10 @@ fn mastery_edge_paths_invalid_ranks_manual_hints_linked_tasks_and_triggers() {
         "wc_hat".into(),
         equip_item("wc_hat", 10, "MelvorBase:Head", None, None, None),
     );
-    c.woodcutting_recipes
-        .insert("cut_log".into(), make_wc_recipe("cut_log", "log", 40.0, 500.0, vec![]));
+    c.woodcutting_recipes.insert(
+        "cut_log".into(),
+        make_wc_recipe("cut_log", "log", 40.0, 500.0, vec![]),
+    );
     add_rank(&mut c, "MelvorBase:Woodcutting", "wc_r1", 1.0);
     add_rank(&mut c, "MelvorBase:Mining", "mn_r1", 1.0);
     // Linked task chain (task0 completed -> task1 inherits progress 5, needs 8 total -> 3 cuts!)
@@ -3211,10 +3289,7 @@ fn mastery_edge_paths_invalid_ranks_manual_hints_linked_tasks_and_triggers() {
     .unwrap();
     assert!(no_rank.fastest.is_none());
     assert!(
-        no_rank
-            .rejected
-            .iter()
-            .any(|r| r.contains("No guild rank")),
+        no_rank.rejected.iter().any(|r| r.contains("No guild rank")),
         "expected No guild rank rejection, got {:?}",
         no_rank.rejected
     );
@@ -3480,8 +3555,10 @@ fn upgrades_direct_api_hunting_gear_stances_astrology_and_combat_training() {
     ] {
         c.items.insert(it.id.clone(), it);
     }
-    c.woodcutting_recipes
-        .insert("cut_log".into(), make_wc_recipe("cut_log", "log", 10.0, 1000.0, vec![]));
+    c.woodcutting_recipes.insert(
+        "cut_log".into(),
+        make_wc_recipe("cut_log", "log", 10.0, 1000.0, vec![]),
+    );
     let mut bug = enemy("bug", 4, 1, 1, -100.0, 20000.0);
     bug.drops.fixed_currencies.push(mi2_data::CurrencyRange {
         currency_id: GP.into(),
@@ -3615,7 +3692,10 @@ fn upgrades_direct_api_hunting_gear_stances_astrology_and_combat_training() {
     .apply(&c, &mut p_stance)
     .unwrap();
     assert_eq!(
-        p_stance.loadout_for_skill("MelvorBase:Combat").attack_stance.as_deref(),
+        p_stance
+            .loadout_for_skill("MelvorBase:Combat")
+            .attack_stance
+            .as_deref(),
         Some("MelvorBase:Crush")
     );
 
@@ -3758,7 +3838,9 @@ fn upgrades_direct_api_hunting_gear_stances_astrology_and_combat_training() {
         &BTreeSet::new(),
     );
     assert!(
-        combat_upgs.iter().any(|u| u.id == "stance:MelvorBase:Crush"),
+        combat_upgs
+            .iter()
+            .any(|u| u.id == "stance:MelvorBase:Crush"),
         "expected Crush stance upgrade, got {:?}",
         combat_upgs.iter().map(|u| &u.id).collect::<Vec<_>>()
     );
@@ -3851,7 +3933,12 @@ fn combat_block_ammo_mismatch_imbuement_dark_dungeon_and_target_errors() {
         None,
         None,
     );
-    sword.capabilities.equipment.as_mut().unwrap().equipment_type = "MelvorBase:Weapon".into();
+    sword
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Weapon".into();
     let mut bow = equip_item(
         "bow",
         20,
@@ -3879,15 +3966,30 @@ fn combat_block_ammo_mismatch_imbuement_dark_dungeon_and_target_errors() {
         None,
         None,
     );
-    staff.capabilities.equipment.as_mut().unwrap().equipment_type = "MelvorBase:Weapon".into();
+    staff
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Weapon".into();
     let mut arrow = equip_item("arrow", 2, "MelvorBase:Ammo", None, None, None);
-    arrow.capabilities.equipment.as_mut().unwrap().equipment_type = "MelvorBase:Ammo".into();
+    arrow
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Ammo".into();
     arrow.capabilities.equipment.as_mut().unwrap().ammo_type = Some("MelvorBase:Arrows".into());
     let mut bolt = equip_item("bolt", 3, "MelvorBase:Ammo", None, None, None);
     bolt.capabilities.equipment.as_mut().unwrap().equipment_type = "MelvorBase:Ammo".into();
     bolt.capabilities.equipment.as_mut().unwrap().ammo_type = Some("MelvorBase:Bolts".into());
     let mut lantern = equip_item("lantern", 50, "MelvorBase:Offhand", None, None, Some(30));
-    lantern.capabilities.equipment.as_mut().unwrap().equipment_type = "MelvorBase:Offhand".into();
+    lantern
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .equipment_type = "MelvorBase:Offhand".into();
     let air_rune = item("air_rune", 1, ItemCapabilities::default());
     let imb_rune = item("imb_rune", 1, ItemCapabilities::default());
     for it in [sword, bow, staff, arrow, bolt, lantern, air_rune, imb_rune] {
@@ -3932,8 +4034,10 @@ fn combat_block_ammo_mismatch_imbuement_dark_dungeon_and_target_errors() {
 
     c.enemies
         .insert("mob".into(), enemy("mob", 6, 1, 1, 0.0, 5000.0));
-    c.combat_areas
-        .insert("dark_area".into(), make_area("dark_area", vec!["mob"], 20, vec![]));
+    c.combat_areas.insert(
+        "dark_area".into(),
+        make_area("dark_area", vec!["mob"], 20, vec![]),
+    );
     c.combat_areas.insert(
         "locked_area".into(),
         make_area(
@@ -4090,7 +4194,13 @@ fn combat_block_ammo_mismatch_imbuement_dark_dungeon_and_target_errors() {
     .unwrap();
     let imb_cand = &imb_block.candidates[0];
     assert!(
-        imb_cand.recommended_stock.items.get("imb_rune").copied().unwrap_or(0) >= 2,
+        imb_cand
+            .recommended_stock
+            .items
+            .get("imb_rune")
+            .copied()
+            .unwrap_or(0)
+            >= 2,
         "expected imbuement rune reserve >= 2, got {:?}",
         imb_cand.recommended_stock.items
     );

@@ -6,7 +6,8 @@ fn main() {
         .map(PathBuf::from)
         .expect("usage: dump_catalog <output-dir>");
     std::fs::create_dir_all(&out_dir).expect("create output directory");
-    let install = mi2_pck::steam::detect_melvor_install(None).expect("detect Melvor Idle 2 install");
+    let install =
+        mi2_pck::steam::detect_melvor_install(None).expect("detect Melvor Idle 2 install");
     let archive = mi2_pck::pck::PckArchive::open(&install.binary_path).expect("open game PCK");
     let base = archive
         .read_entry(mi2_pck::pck::MELVOR_BASE_ENTRY_PATH)

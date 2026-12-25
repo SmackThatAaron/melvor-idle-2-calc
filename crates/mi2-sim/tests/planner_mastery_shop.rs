@@ -264,11 +264,17 @@ fn incomplete_route_keeps_points_from_earlier_funded_batches() {
     let mut locked = catalog.mastery_guild_tasks["task"].clone();
     locked.id = "other".into();
     locked.goal.as_mut().unwrap()["Data"]["Recipe"] = json!("test:Unavailable");
-    catalog.mastery_guild_tasks.insert(locked.id.clone(), locked);
+    catalog
+        .mastery_guild_tasks
+        .insert(locked.id.clone(), locked);
     let result = solve(catalog, &req);
     assert!(result.fastest.is_none());
     assert!(
-        result.rejected.iter().any(|reason| reason.contains("earned 1 of 2 additional points toward Apprentice")),
-        "{:?}", result.rejected
+        result
+            .rejected
+            .iter()
+            .any(|reason| reason.contains("earned 1 of 2 additional points toward Apprentice")),
+        "{:?}",
+        result.rejected
     );
 }

@@ -107,8 +107,9 @@ export interface PersistedWidgetLayout {
   widgets: WidgetSlotConfig[];
 }
 
-const LEGACY_KEY = "mi2.calc.widgetLayout.v1";
-const STORAGE_KEY = "mi2.calc.widgetLayout.v2";
+const LEGACY_V1_KEY = "mi2.calc.widgetLayout.v1";
+const LEGACY_V2_KEY = "mi2.calc.widgetLayout.v2";
+const STORAGE_KEY = "mi2.calc.widgetLayout.v3";
 const CUSTOM_KEY = "mi2.calc.customWidgetLayout.v1";
 
 const VALID_IDS = new Set<CalcWidgetId>(ALL_CALC_WIDGETS.map((w) => w.id));
@@ -130,19 +131,8 @@ export function loadWidgetLayout(
   const current = readStoredLayout(STORAGE_KEY);
   if (current) return current;
 
-  // Older installs saved the original default grid even when the player hadn't
-  // customized it. Only that exact layout follows the new app default. Choices
-  // made after upgrading (including a switch back to Table + Chain) use v2.
-  const legacy = readStoredLayout(LEGACY_KEY);
-  const original = WIDGET_PRESETS.osrsSplit;
-  const wasDefault =
-    legacy?.preset === "osrsSplit" &&
-    legacy.widgets.length === original.length &&
-    legacy.widgets.every(
-      (slot, i) =>
-        slot.id === original[i].id && slot.span === original[i].span && slot.heightPx === undefined,
-    );
-  if (legacy && !wasDefault) return legacy;
+  // Migrate all pre-v3 layouts (v1/v2) to the new default (Companion from App.tsx)
+  // while keeping legacy custom layouts accessible via loadCustomWidgetLayout().
   return {
     preset: defaultPreset,
     widgets: WIDGET_PRESETS[defaultPreset].map((w) => ({ ...w })),
@@ -151,7 +141,12 @@ export function loadWidgetLayout(
 
 export function loadCustomWidgetLayout(): PersistedWidgetLayout | null {
   const saved = readStoredLayout(CUSTOM_KEY);
-  return saved?.preset === "custom" ? saved : null;
+  if (saved?.preset === "custom") return saved;
+  const legacyV2 = readStoredLayout(LEGACY_V2_KEY);
+  if (legacyV2?.preset === "custom") return legacyV2;
+  const legacyV1 = readStoredLayout(LEGACY_V1_KEY);
+  if (legacyV1?.preset === "custom") return legacyV1;
+  return null;
 }
 
 function readStoredLayout(key: string): PersistedWidgetLayout | null {
@@ -199,7 +194,10 @@ export function saveWidgetLayout(layout: PersistedWidgetLayout): void {
   try {
     // Preserve an existing customized layout when a player tries a preset for the first time.
     if (layout.preset !== "custom") {
-      const previous = readStoredLayout(STORAGE_KEY) ?? readStoredLayout(LEGACY_KEY);
+      const previous =
+        readStoredLayout(STORAGE_KEY) ??
+        readStoredLayout(LEGACY_V2_KEY) ??
+        readStoredLayout(LEGACY_V1_KEY);
       if (previous?.preset === "custom")
         window.localStorage.setItem(CUSTOM_KEY, JSON.stringify(previous));
     }

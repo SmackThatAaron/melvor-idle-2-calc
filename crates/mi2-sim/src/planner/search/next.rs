@@ -421,8 +421,8 @@ fn fights(
             stance_skill,
             Some(ctx.token),
         )
-            .into_iter()
-            .next()
+        .into_iter()
+        .next()
         {
             candidates.push((option.target, Some(option.loadout), option.label));
             break;

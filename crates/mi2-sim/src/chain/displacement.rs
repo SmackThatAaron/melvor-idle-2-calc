@@ -47,6 +47,9 @@ impl Displacement {
             if let Some(pen) = profile.ranching.enclosures.get_mut(id) {
                 pen.animals.clear();
             }
+            if let Some(snap) = profile.ranching.snapshot.as_mut() {
+                snap.lands.remove(id);
+            }
         }
     }
 }
@@ -73,6 +76,7 @@ pub(super) fn replay(
     let mut reserved = std::mem::take(&mut sample.displaced);
     loop {
         reserved.apply(&mut working.active_working_profile);
+        working.displaced = reserved.clone();
         let previous = sample;
         sample = run(&working);
         // A later change in RNG consumption must not erase an observed

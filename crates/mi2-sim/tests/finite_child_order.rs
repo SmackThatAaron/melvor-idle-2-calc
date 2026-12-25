@@ -393,7 +393,9 @@ fn nested_limited_shop_purchase_respects_remaining_limit_and_pins() {
             .source_id
             .ends_with("CraftPart"),
         "got {}",
-        find_node(&exceeds.root, "MelvorBase:Part").unwrap().source_id
+        find_node(&exceeds.root, "MelvorBase:Part")
+            .unwrap()
+            .source_id
     );
 
     // Rate objective (`TrueNetGpPerHr`) in TargetQuantity must also reject over-limit shop.
@@ -409,7 +411,9 @@ fn nested_limited_shop_purchase_respects_remaining_limit_and_pins() {
     );
 
     // With 1 banked Part, shortfall is 4 <= 4 -> LimitedPart fits again unless self-supplying.
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Part", 1);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Part", 1);
     let banked_fits = run(&sim, &req);
     assert_eq!(banked_fits.goal_completed_trials, Some(2));
     assert!(
@@ -430,7 +434,9 @@ fn nested_limited_shop_purchase_respects_remaining_limit_and_pins() {
 
     // Explicit source pin to LimitedPart still honors pin semantics (fails cleanly when over limit).
     req.self_supply_quantity = false;
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Part", 0);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Part", 0);
     req.node_overrides.insert(
         "MelvorBase:Part".into(),
         ChainNodeOverride {
@@ -448,7 +454,11 @@ fn nested_limited_shop_purchase_respects_remaining_limit_and_pins() {
     assert_eq!(pinned.goal_completed_trials, Some(0));
 }
 
-fn hunting_catalog(enable_trapless: bool, alt_craft: bool, trap_recipes: &[(&str, i64, f64)]) -> GameCatalog {
+fn hunting_catalog(
+    enable_trapless: bool,
+    alt_craft: bool,
+    trap_recipes: &[(&str, i64, f64)],
+) -> GameCatalog {
     let mut catalog = GameCatalog::default();
     for id in ["MelvorBase:Final", "MelvorBase:Hide", "MelvorBase:Trap"] {
         catalog.items.insert(id.into(), make_item(id));
@@ -546,7 +556,9 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
     // 1. Unobtainable trap, Trapless available: 1 trap in bank cannot cover 10 hides.
     let sim = make_runner(hunting_catalog(true, false, &[]));
     let mut req = finite_req("MelvorBase:Final", 10);
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 1);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 1);
     let short_trap = run(&sim, &req);
     assert_eq!(short_trap.goal_completed_trials, Some(2));
     assert_eq!(short_trap.output_quantity, 10.0);
@@ -561,7 +573,9 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
     );
 
     // 10 traps in bank covers 10 hides -> selects trapped Boar (10*1s + 10*5s = 60s).
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 10);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 10);
     let enough_trap = run(&sim, &req);
     assert_eq!(enough_trap.goal_completed_trials, Some(2));
     assert!(find_node(&enough_trap.root, "MelvorBase:Trap").is_some());
@@ -572,13 +586,19 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
     );
 
     // 5 hides + 5 traps covers 10 Final; 5 hides + 4 traps falls back to Trapless.
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Hide", 5);
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 5);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Hide", 5);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 5);
     let half_enough = run(&sim, &req);
     assert_eq!(half_enough.goal_completed_trials, Some(2));
     assert!(find_node(&half_enough.root, "MelvorBase:Trap").is_some());
 
-    req.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 4);
+    req.profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 4);
     let half_short = run(&sim, &req);
     assert_eq!(half_short.goal_completed_trials, Some(2));
     assert!(find_node(&half_short.root, "MelvorBase:Trap").is_none());
@@ -586,7 +606,10 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
     // 2. Competing craft_hide when trapless is disabled and only 1 trap is banked.
     let sim_alt = make_runner(hunting_catalog(false, true, &[]));
     let mut req_alt = finite_req("MelvorBase:Final", 10);
-    req_alt.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 1);
+    req_alt
+        .profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 1);
     let alt_rep = run(&sim_alt, &req_alt);
     assert_eq!(alt_rep.goal_completed_trials, Some(2));
     assert!(
@@ -595,7 +618,9 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
             .source_id
             .ends_with("CraftHide"),
         "got {}",
-        find_node(&alt_rep.root, "MelvorBase:Hide").unwrap().source_id
+        find_node(&alt_rep.root, "MelvorBase:Hide")
+            .unwrap()
+            .source_id
     );
 
     // 3. Obtainable expensive trap (10s each): 1 banked -> 90+50=140s vs 130s Trapless;
@@ -606,11 +631,17 @@ fn nested_hunting_insufficient_banked_traps_not_priced_as_one_unit() {
         &[("MelvorBase:MakeTrap", 1, 10_000.0)],
     ));
     let mut req_ct = finite_req("MelvorBase:Final", 10);
-    req_ct.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 1);
+    req_ct
+        .profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 1);
     let ct_short = run(&sim_craft_trap, &req_ct);
     assert!(find_node(&ct_short.root, "MelvorBase:Trap").is_none());
 
-    req_ct.profile.owned_pool.set_bank_quantity("MelvorBase:Trap", 5);
+    req_ct
+        .profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Trap", 5);
     let ct_partial = run(&sim_craft_trap, &req_ct);
     assert!(find_node(&ct_partial.root, "MelvorBase:Trap").is_some());
     assert!(
@@ -705,7 +736,11 @@ fn affordable_vs_short_child_stock_and_pack_currency() {
     //    14,999 coins cannot buy 1 pack even for 1 Salmon (steady-state = 750 coins).
     let mut cat_pack = GameCatalog::default();
     add_currency(&mut cat_pack, SLAYER_COINS);
-    for id in ["MelvorBase:Final", "MelvorBase:Salmon", "MelvorBase:Lobster"] {
+    for id in [
+        "MelvorBase:Final",
+        "MelvorBase:Salmon",
+        "MelvorBase:Lobster",
+    ] {
         cat_pack.items.insert(id.into(), make_item(id));
     }
     for r in [
@@ -767,7 +802,10 @@ fn affordable_vs_short_child_stock_and_pack_currency() {
         (21, 30_000, "FoodPack"),
     ] {
         let mut req_pack = finite_req("MelvorBase:Final", qty);
-        req_pack.profile.owned_pool.set_currency(SLAYER_COINS, coins);
+        req_pack
+            .profile
+            .owned_pool
+            .set_currency(SLAYER_COINS, coins);
         let rep = run(&sim_pack, &req_pack);
         assert_eq!(
             rep.goal_completed_trials,
@@ -1252,11 +1290,21 @@ fn diamond_dag_finite_memo_stays_fast_and_exact() {
         let next = format!("MelvorBase:L{}", i + 1);
         catalog.artisan_recipes.insert(
             format!("MelvorBase:One_{i}"),
-            make_recipe(&format!("MelvorBase:One_{i}"), &[(&next, 1)], &[(&cur, 1)], 1_000.0),
+            make_recipe(
+                &format!("MelvorBase:One_{i}"),
+                &[(&next, 1)],
+                &[(&cur, 1)],
+                1_000.0,
+            ),
         );
         catalog.artisan_recipes.insert(
             format!("MelvorBase:Two_{i}"),
-            make_recipe(&format!("MelvorBase:Two_{i}"), &[(&next, 2)], &[(&cur, 1)], 900.0),
+            make_recipe(
+                &format!("MelvorBase:Two_{i}"),
+                &[(&next, 2)],
+                &[(&cur, 1)],
+                900.0,
+            ),
         );
     }
     let leaf = format!("MelvorBase:L{depth}");

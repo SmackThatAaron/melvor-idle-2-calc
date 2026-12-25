@@ -961,6 +961,7 @@ pub fn apply_tier1_availability_gate(
                 && (stats.raw_prayer_slots == 0 || live_prayer_slot_types.contains(&p.fits_in_slot))
         },
     );
+    let had_spell_books = !catalog.spell_books.is_empty();
     let spell_books_ec = ec_set("MelvorBase:Combat", "SpellBooks");
     retain_by_ec(
         &mut catalog.spell_books,
@@ -968,12 +969,16 @@ pub fn apply_tier1_availability_gate(
         combat_present && !spell_books_ec.is_empty(),
         |_, b| !has_impossible_level(&b.requirements),
     );
+    let live_spell_books: HashSet<String> = catalog.spell_books.keys().cloned().collect();
     let spells_ec = ec_set("MelvorBase:Combat", "Spells");
     retain_by_ec(
         &mut catalog.magic_spells,
         &spells_ec,
         combat_present && !spells_ec.is_empty(),
-        |_, s| !has_impossible_level(&s.unlock_requirements),
+        |_, s| {
+            !has_impossible_level(&s.unlock_requirements)
+                && (!had_spell_books || live_spell_books.contains(&s.book))
+        },
     );
     let imbuements_ec = ec_set("MelvorBase:Combat", "Imbuements");
     retain_by_ec(
@@ -1340,9 +1345,10 @@ pub fn apply_tier1_availability_gate(
         })
     });
     catalog.magic_spells.retain(|_, s| {
-        s.rune_costs
-            .iter()
-            .all(|i| catalog.items.contains_key(&i.item_id))
+        (!had_spell_books || catalog.spell_books.contains_key(&s.book))
+            && s.rune_costs
+                .iter()
+                .all(|i| catalog.items.contains_key(&i.item_id))
     });
     catalog.imbuements.retain(|_, i| {
         i.rune_costs

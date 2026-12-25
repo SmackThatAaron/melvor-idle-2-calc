@@ -65,7 +65,7 @@ export function calculatorGoal(
   const level =
     typeof mode === "object" && "TargetLevel" in mode ? mode.TargetLevel : null;
   const sid = level?.skill_id ?? skill;
-  if (!sid) return null;
+  if (!sid || sid === "MelvorBase:Combat" || !(sid in profile.skills)) return null;
   const current = profile.skills[sid]?.level ?? 1;
   const targetLevel = level?.target_level ?? current + 1;
   if (current >= MAX_LIVE_SKILL_LEVEL || targetLevel > MAX_LIVE_SKILL_LEVEL) return null;

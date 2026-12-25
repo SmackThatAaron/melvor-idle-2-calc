@@ -709,12 +709,15 @@ fn test_recursive_chain_true_net_gp_and_effective_xp() {
         .expect("wall-clock chain simulation succeeds");
 
     let expected_wall_t = report_wall.passive_wall_hours + report_wall.root.active_hours;
-    assert!(approx_eq(
+    assert!(
+        approx_eq(report_wall.denominator_hours, expected_wall_t, 1e-9),
+        "elapsed {} expected {} active {} grow {} crafting {}",
         report_wall.denominator_hours,
         expected_wall_t,
-        1e-9
-    ), "elapsed {} expected {} active {} grow {} crafting {}", report_wall.denominator_hours,
-        expected_wall_t, report_wall.active_hours, report_wall.passive_wall_hours, report_wall.root.active_hours);
+        report_wall.active_hours,
+        report_wall.passive_wall_hours,
+        report_wall.root.active_hours
+    );
     assert!(report_wall.denominator_hours > report_active.denominator_hours * 10.0);
     let ratio = report_active.denominator_hours / report_wall.denominator_hours;
     assert!(approx_eq(
@@ -4357,14 +4360,28 @@ fn test_review5_passive_displacement_preserves_automation_and_honors_false_overr
 
     // Allowing supply replants must never grant permission to empty a
     // Ranching pen, and vice versa. Each remaining +50% buff adds 10 XP.
-    for (farm,ranch) in [(true,false),(false,true)] {
+    for (farm, ranch) in [(true, false), (false, true)] {
         let mut req = req_disp.clone();
         req.profile.farming.displace_global_buffs = farm;
         req.profile.ranching.displace_global_buffs = ranch;
         let partial = runner.run_chain_two_stage(&req, &token, |_| {}).unwrap();
-        assert_eq!(partial.displaced_farming_plots.contains("MelvorBase:HerbPlot1"), farm);
-        assert_eq!(partial.displaced_ranching_lands.contains("MelvorBase:Land1"), ranch);
-        assert!(approx_eq(partial.xp_by_skill["MelvorBase:Mining"], 30., 1e-6));
+        assert_eq!(
+            partial
+                .displaced_farming_plots
+                .contains("MelvorBase:HerbPlot1"),
+            farm
+        );
+        assert_eq!(
+            partial
+                .displaced_ranching_lands
+                .contains("MelvorBase:Land1"),
+            ranch
+        );
+        assert!(approx_eq(
+            partial.xp_by_skill["MelvorBase:Mining"],
+            30.,
+            1e-6
+        ));
     }
 
     // Run 2: Explicitly override `req.displace_global_buffs = Some(false)` even while
@@ -7001,7 +7018,8 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
     // Case A: SelfSustain RanchPotion + Corn treat child (skipping BadTreat!) + enclosure repair logs billed
     let mut p_ss = make_rprof(DepletionMode::SelfSustain, 0);
     p_ss.owned_pool.set_bank_quantity("MelvorBase:Corn", 200);
-    p_ss.owned_pool.set_bank_quantity("MelvorBase:BadTreat", 200);
+    p_ss.owned_pool
+        .set_bank_quantity("MelvorBase:BadTreat", 200);
     let runner_ss = SimRunner::new(Arc::clone(&arc_cat), p_ss.clone());
     let mut req_ss = ChainRequest::new(
         p_ss,
@@ -7017,7 +7035,8 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         .expect("Ranching SelfSustain chain succeeds");
 
     assert!(
-        find_node(&rep_ss.root, "MelvorBase:Corn").is_some_and(|n| n.qty_from_bank > 0. && n.qty_farmed == 0.),
+        find_node(&rep_ss.root, "MelvorBase:Corn")
+            .is_some_and(|n| n.qty_from_bank > 0. && n.qty_farmed == 0.),
         "C4: enabled Ranching treat Corn must be expanded as a DAG child"
     );
     assert!(
@@ -7047,27 +7066,42 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
     // A refill can be worth buying when it saves more time than it takes
     // to acquire. Include a partly stocked case so a bank row cannot block
     // the comparison, and compare against the same order with treats off.
-    let quote = |catalog: &Arc<GameCatalog>, corn: u64, enabled: bool, objective: ObjectiveMetric| {
-        let mut profile = make_rprof(DepletionMode::Deplete, 0);
-        profile.owned_pool.set_currency("MelvorBase:GoldPieces", 100_000);
-        profile.owned_pool.set_bank_quantity("MelvorBase:Grain", 10_000);
-        profile.owned_pool.set_bank_quantity("MelvorBase:RepairLog", 10_000);
-        profile.owned_pool.set_bank_quantity("MelvorBase:Corn", corn);
-        if !enabled {
-            profile.ranching.blacklisted_treats.insert("MelvorBase:Corn".into());
-        }
-        let runner = SimRunner::new(Arc::clone(catalog), profile.clone());
-        let mut req = ChainRequest::new(profile, ChainTarget::Item {
-            item_id: "MelvorBase:Egg".into(),
-        });
-        req.mode = CalcMode::TargetQuantity(600);
-        req.objective = objective;
-        req.denominator = RateDenominator::WallClockMax;
-        req.fund_gp = true;
-        req.stage1_trials = 16;
-        req.stage2_trials = 48;
-        runner.run_chain_two_stage(&req, &token, |_| {}).unwrap()
-    };
+    let quote =
+        |catalog: &Arc<GameCatalog>, corn: u64, enabled: bool, objective: ObjectiveMetric| {
+            let mut profile = make_rprof(DepletionMode::Deplete, 0);
+            profile
+                .owned_pool
+                .set_currency("MelvorBase:GoldPieces", 100_000);
+            profile
+                .owned_pool
+                .set_bank_quantity("MelvorBase:Grain", 10_000);
+            profile
+                .owned_pool
+                .set_bank_quantity("MelvorBase:RepairLog", 10_000);
+            profile
+                .owned_pool
+                .set_bank_quantity("MelvorBase:Corn", corn);
+            if !enabled {
+                profile
+                    .ranching
+                    .blacklisted_treats
+                    .insert("MelvorBase:Corn".into());
+            }
+            let runner = SimRunner::new(Arc::clone(catalog), profile.clone());
+            let mut req = ChainRequest::new(
+                profile,
+                ChainTarget::Item {
+                    item_id: "MelvorBase:Egg".into(),
+                },
+            );
+            req.mode = CalcMode::TargetQuantity(600);
+            req.objective = objective;
+            req.denominator = RateDenominator::WallClockMax;
+            req.fund_gp = true;
+            req.stage1_trials = 16;
+            req.stage2_trials = 48;
+            runner.run_chain_two_stage(&req, &token, |_| {}).unwrap()
+        };
     let order = |catalog: &Arc<GameCatalog>, corn: u64, enabled: bool| {
         quote(catalog, corn, enabled, ObjectiveMetric::FastestTime)
     };
@@ -7080,13 +7114,22 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         assert!((refill.qty_from_bank - amount as f64).abs() < 1e-9);
         assert!(refill.qty_farmed > 0., "{amount}: {:?}", paid.warnings);
         assert!(paid.wall_clock_hours < disabled.wall_clock_hours);
-        assert!(paid.warnings.iter().any(|s| s.contains("extra treats saved")));
+        assert!(
+            paid.warnings
+                .iter()
+                .any(|s| s.contains("extra treats saved"))
+        );
         assert!(find_node(&paid.root, "MelvorBase:BadTreat").is_none());
     }
     // Faster growth is insufficient for a money order if the purchase
     // destroys the profit. A time order may still choose that purchase.
     let mut costly = (*arc_cat).clone();
-    costly.shop_purchases.get_mut("MelvorBase:BuyCorn").unwrap().costs.currencies = vec![gp(4_000)];
+    costly
+        .shop_purchases
+        .get_mut("MelvorBase:BuyCorn")
+        .unwrap()
+        .costs
+        .currencies = vec![gp(4_000)];
     costly.acquisition_index = AcquisitionIndex::build(&costly);
     let costly = Arc::new(costly);
     let fast = order(&costly, 0, true);
@@ -7100,8 +7143,12 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
     // Later trials need replacements and a second payment. Price-only
     // orders must check that payment too, even with GP procurement off.
     let mut varied = (*arc_cat).clone();
-    varied.ranching_animal_variants.get_mut("MelvorBase:StdHen").unwrap()
-        .self_bonuses.push(ComponentModifier {
+    varied
+        .ranching_animal_variants
+        .get_mut("MelvorBase:StdHen")
+        .unwrap()
+        .self_bonuses
+        .push(ComponentModifier {
             stat: StatKey {
                 stats_type: "MelvorBase:RanchingAction".into(),
                 name: "DoublingChance".into(),
@@ -7114,13 +7161,19 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         });
     let mut p = make_rprof(DepletionMode::Deplete, 0);
     p.owned_pool.set_bank_quantity("MelvorBase:Grain", 10_000);
-    p.owned_pool.set_bank_quantity("MelvorBase:RepairLog", 10_000);
+    p.owned_pool
+        .set_bank_quantity("MelvorBase:RepairLog", 10_000);
     let varied_runner = SimRunner::new(Arc::new(varied), p.clone());
     let price_only = |wallet| {
-        let mut req = ChainRequest::new(p.clone(), ChainTarget::Item {
-            item_id: "MelvorBase:Egg".into(),
-        });
-        req.profile.owned_pool.set_currency("MelvorBase:GoldPieces", wallet);
+        let mut req = ChainRequest::new(
+            p.clone(),
+            ChainTarget::Item {
+                item_id: "MelvorBase:Egg".into(),
+            },
+        );
+        req.profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", wallet);
         req.mode = CalcMode::TargetQuantity(600);
         req.objective = ObjectiveMetric::FastestTime;
         req.denominator = RateDenominator::WallClockMax;
@@ -7128,12 +7181,14 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
         req.stage1_trials = 1;
         req.stage2_trials = 48;
         let preview = AtomicBool::new(false);
-        let report = varied_runner.run_chain_two_stage(&req, &token, |ev| {
-            if let SimProgressEvent::Stage1Complete { report, .. } = ev {
-                assert_eq!(report.direct_gp, 20.);
-                preview.store(true, Ordering::Relaxed);
-            }
-        }).unwrap();
+        let report = varied_runner
+            .run_chain_two_stage(&req, &token, |ev| {
+                if let SimProgressEvent::Stage1Complete { report, .. } = ev {
+                    assert_eq!(report.direct_gp, 20.);
+                    preview.store(true, Ordering::Relaxed);
+                }
+            })
+            .unwrap();
         assert!(preview.load(Ordering::Relaxed));
         report
     };
@@ -7161,7 +7216,12 @@ fn test_wave_c1_ranching_treats_repairs_passive_self_sustain_and_deplete() {
     let corn = find_node(&partial.root, "MelvorBase:Corn").unwrap();
     assert!((corn.qty_from_bank - 1.).abs() < 1e-9);
     assert_eq!(corn.qty_farmed, 0.);
-    assert!(partial.warnings.iter().any(|w| w.contains("available treats only")));
+    assert!(
+        partial
+            .warnings
+            .iter()
+            .any(|w| w.contains("available treats only"))
+    );
 
     // Case B: Deplete RanchPotion with finite bank stock = 2 -> draws from ledger & marks depleted_mid_run!
     let p_dep = make_rprof(DepletionMode::Deplete, 2);
@@ -9653,8 +9713,11 @@ fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
     let mut catalog = build_supply_chain_catalog();
     // The finite order also has to fund the Flux. Give the real ore source
     // its live category so freshly mined ore can be sold for those 500 GP.
-    catalog.mining_recipes.get_mut("MelvorBase:MineCopper").unwrap().category =
-        Some("MelvorBase:Ore".into());
+    catalog
+        .mining_recipes
+        .get_mut("MelvorBase:MineCopper")
+        .unwrap()
+        .category = Some("MelvorBase:Ore".into());
     // Add an unobtainable 1-GP openable container that drops a 5,000-GP gem AND CopperOre.
     // Previously, DagOptimizer picked Open(Geode) -> phantom UseBankStock at 1 GP and reported
     // millions of GP/hr in byproducts!
@@ -9752,7 +9815,9 @@ fn test_openable_opportunity_value_and_bank_limited_vs_endless_rankings() {
         .find(|r| r.target_id == "MelvorBase:SmeltCopperBar")
         .expect("SmeltCopperBar present in no-bank rankings");
     assert!(
-        !smelt_nobank.uses_bank_stock && !smelt_nobank.is_endless && smelt_nobank.blocked_reason.is_none(),
+        !smelt_nobank.uses_bank_stock
+            && !smelt_nobank.is_endless
+            && smelt_nobank.blocked_reason.is_none(),
         "SmeltCopperBar in No Bank mode requires CopperOre so it is not core-producer Endless, got {:?}",
         smelt_nobank
     );
@@ -9774,7 +9839,9 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
         std::env::var_os("MI2_TEST_CATALOG").map(std::path::PathBuf::from),
         std::env::var_os("MI2_TEST_PROFILE").map(std::path::PathBuf::from),
     ) else {
-        eprintln!("Skipping live-save whole-activity test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)");
+        eprintln!(
+            "Skipping live-save whole-activity test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)"
+        );
         return;
     };
     if !cache_path.exists() || !save_path.exists() {
@@ -9788,7 +9855,8 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
             .expect("load live catalog from cache"),
     );
     let save_json = std::fs::read_to_string(&save_path).expect("read real player profile");
-    let mut profile: PlayerProfile = serde_json::from_str(&save_json).expect("parse player profile");
+    let mut profile: PlayerProfile =
+        serde_json::from_str(&save_json).expect("parse player profile");
 
     // The local character may already have progressed beyond the unlock under test.
     profile
@@ -9796,7 +9864,9 @@ fn test_whole_activity_drop_pool_fishing_hunting_combat_ev_and_keep_list() {
         .entry("MelvorBase:Fishing".to_string())
         .or_default()
         .remove("MelvorBase:SkilledAngler");
-    profile.mastery_guild_bonuses.remove("MelvorBase:FishingRank4");
+    profile
+        .mastery_guild_bonuses
+        .remove("MelvorBase:FishingRank4");
 
     let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
     let token = SimJobToken::new();
@@ -10284,7 +10354,9 @@ fn test_live_save_two_stage_combat_rankings_speed_and_accuracy() {
         std::env::var_os("MI2_TEST_CATALOG").map(std::path::PathBuf::from),
         std::env::var_os("MI2_TEST_PROFILE").map(std::path::PathBuf::from),
     ) else {
-        eprintln!("Skipping live-save two-stage combat test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)");
+        eprintln!(
+            "Skipping live-save two-stage combat test (MI2_TEST_CATALOG/MI2_TEST_PROFILE not set)"
+        );
         return;
     };
     if !cache_path.exists() || !save_path.exists() {

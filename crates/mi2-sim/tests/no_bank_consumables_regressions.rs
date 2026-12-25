@@ -7,11 +7,10 @@ use mi2_data::profile::{ConsumableSlotConfig, DepletionMode, PlayerProfile, Skil
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     AgilityCourse, AgilityCoursePath, AgilityObstacle, ArtisanRecipe, AstrologyConstellation,
-    AstrologyItemEvent, ChanceItemQty, CombatArea, CombatStatsBlock, ComponentModifier,
-    CostBundle, Currency, CurrencyQty, DropPool, Enemy, EquipmentCapability, EquipmentSlot,
-    FoodCapability, GameCatalog, Item, ItemCapabilities, ItemQty, MiningRecipe, ModifierBundle,
-    Skill, StatKey, ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType,
-    WoodcuttingRecipe,
+    AstrologyItemEvent, ChanceItemQty, CombatArea, CombatStatsBlock, ComponentModifier, CostBundle,
+    Currency, CurrencyQty, DropPool, Enemy, EquipmentCapability, EquipmentSlot, FoodCapability,
+    GameCatalog, Item, ItemCapabilities, ItemQty, MiningRecipe, ModifierBundle, Skill, StatKey,
+    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeaponType, WoodcuttingRecipe,
 };
 use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric};
 use mi2_sim::runner::{RankingSimOptions, SimJobToken, SimRunner};
@@ -163,12 +162,19 @@ fn mining_meteorite_fixture(include_astro_source: bool) -> (GameCatalog, PlayerP
         },
     );
 
-    catalog.items.insert(METEORITE_ORE.into(), plain_item(METEORITE_ORE, 100));
-    catalog.items.insert(COPPER_ORE.into(), plain_item(COPPER_ORE, 10));
-    catalog.items.insert(METEORITE_BAR.into(), plain_item(METEORITE_BAR, 500));
     catalog
         .items
-        .insert("MelvorBase:WarpedCactiWater".into(), plain_item("MelvorBase:WarpedCactiWater", 50));
+        .insert(METEORITE_ORE.into(), plain_item(METEORITE_ORE, 100));
+    catalog
+        .items
+        .insert(COPPER_ORE.into(), plain_item(COPPER_ORE, 10));
+    catalog
+        .items
+        .insert(METEORITE_BAR.into(), plain_item(METEORITE_BAR, 500));
+    catalog.items.insert(
+        "MelvorBase:WarpedCactiWater".into(),
+        plain_item("MelvorBase:WarpedCactiWater", 50),
+    );
 
     catalog.items.insert(
         METEORITE_LOG.into(),
@@ -436,7 +442,9 @@ fn mining_meteorite_fixture(include_astro_source: bool) -> (GameCatalog, PlayerP
     let mut profile = PlayerProfile::default();
     profile.set_skill_progress(MINING, 75, standard_xp_for_level(75));
     profile.set_skill_progress(ASTROLOGY, 1, 0.0);
-    profile.owned_pool.set_consumable_quantity(METEORITE_LOG, 30);
+    profile
+        .owned_pool
+        .set_consumable_quantity(METEORITE_LOG, 30);
     profile.owned_pool.set_consumable_quantity(FILTERED_VIAL, 5);
     profile.owned_pool.set_consumable_quantity(MINING_POT, 50);
     profile
@@ -480,7 +488,9 @@ fn mining_meteorite_fixture(include_astro_source: bool) -> (GameCatalog, PlayerP
 #[test]
 fn mining_and_woodcutting_stop_when_required_toolbelt_consumable_depletes() {
     let (catalog, mut profile) = mining_meteorite_fixture(true);
-    profile.owned_pool.set_consumable_quantity(METEORITE_LOG, 10);
+    profile
+        .owned_pool
+        .set_consumable_quantity(METEORITE_LOG, 10);
     profile.skill_loadouts.get_mut(MINING).unwrap().potion = None;
     profile
         .skill_loadouts
@@ -593,7 +603,9 @@ fn money_guide_no_bank_self_sustains_meteorite_sightings_log_and_rejects_unfarma
         "Use Bank MeteoriteOre must be bank-limited: {met_bank:?}"
     );
     assert!(
-        met_bank.sustainable_hours.is_some_and(|h| h > 0.0 && h < 0.1),
+        met_bank
+            .sustainable_hours
+            .is_some_and(|h| h > 0.0 && h < 0.1),
         "Use Bank MeteoriteOre should last ~30 hits (<0.1h), got {:?}",
         met_bank.sustainable_hours
     );
@@ -634,7 +646,10 @@ fn money_guide_no_bank_self_sustains_meteorite_sightings_log_and_rejects_unfarma
         .find(|r| r.target_id == METEORITE_ORE)
         .unwrap();
     assert!(
-        !met_nb.uses_bank_stock && !met_nb.is_endless && met_nb.sustainable_hours.is_none() && met_nb.blocked_reason.is_none(),
+        !met_nb.uses_bank_stock
+            && !met_nb.is_endless
+            && met_nb.sustainable_hours.is_none()
+            && met_nb.blocked_reason.is_none(),
         "No Bank MeteoriteOre requires self-sustained Astrology logs so it is not a core-producer Endless method: uses_bank={}, endless={}, sustainable={:?}, blocked={:?}",
         met_nb.uses_bank_stock,
         met_nb.is_endless,
@@ -733,7 +748,10 @@ fn money_guide_no_bank_self_sustains_meteorite_sightings_log_and_rejects_unfarma
         "No Bank CopperOre must be endless without bank stock: {copper_nb:?}"
     );
     assert!(
-        !copper_nb.chain_steps.iter().any(|s| s.skill_id == ASTROLOGY),
+        !copper_nb
+            .chain_steps
+            .iter()
+            .any(|s| s.skill_id == ASTROLOGY),
         "No Bank CopperOre must NOT inherit MeteoriteSightingsLog/Astrology: {:?}",
         copper_nb.chain_steps
     );
@@ -768,7 +786,10 @@ fn money_guide_no_bank_self_sustains_meteorite_sightings_log_and_rejects_unfarma
         .find(|r| r.target_id == METEORITE_BAR)
         .unwrap();
     assert!(
-        !bar_nb.uses_bank_stock && !bar_nb.is_endless && bar_nb.sustainable_hours.is_none() && bar_nb.blocked_reason.is_none(),
+        !bar_nb.uses_bank_stock
+            && !bar_nb.is_endless
+            && bar_nb.sustainable_hours.is_none()
+            && bar_nb.blocked_reason.is_none(),
         "No Bank MeteoriteBar requires MeteoriteOre + logs so it is not a core-producer Endless method: {bar_nb:?}"
     );
     assert!(
@@ -829,18 +850,21 @@ fn money_guide_no_bank_strips_optional_combat_potions_and_self_sustains_food() {
         },
     );
     catalog.skills.insert(COMBAT.into(), skill(COMBAT, true));
-    catalog
-        .skills
-        .insert("MelvorBase:Hitpoints".into(), skill("MelvorBase:Hitpoints", true));
+    catalog.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        skill("MelvorBase:Hitpoints", true),
+    );
     catalog
         .skills
         .insert("MelvorBase:Attack".into(), skill("MelvorBase:Attack", true));
-    catalog
-        .skills
-        .insert("MelvorBase:Strength".into(), skill("MelvorBase:Strength", true));
-    catalog
-        .skills
-        .insert("MelvorBase:Defence".into(), skill("MelvorBase:Defence", true));
+    catalog.skills.insert(
+        "MelvorBase:Strength".into(),
+        skill("MelvorBase:Strength", true),
+    );
+    catalog.skills.insert(
+        "MelvorBase:Defence".into(),
+        skill("MelvorBase:Defence", true),
+    );
     catalog.equipment_slots.insert(
         "MelvorBase:Weapon".into(),
         EquipmentSlot {
@@ -923,7 +947,9 @@ fn money_guide_no_bank_strips_optional_combat_potions_and_self_sustains_food() {
         bonuses: None,
         bonuses_component: None,
     });
-    catalog.items.insert("MelvorBase:TestFish".into(), food_item);
+    catalog
+        .items
+        .insert("MelvorBase:TestFish".into(), food_item);
     catalog.items.insert(
         "MelvorBase:CombatPot".into(),
         consumable_tool(
@@ -999,14 +1025,28 @@ fn money_guide_no_bank_strips_optional_combat_potions_and_self_sustains_food() {
     profile.set_skill_progress("MelvorBase:Attack", 30, standard_xp_for_level(30));
     profile.set_skill_progress("MelvorBase:Strength", 30, standard_xp_for_level(30));
     profile.owned_pool.mark_owned("MelvorBase:BronzeSword");
-    profile.owned_pool.set_consumable_quantity("MelvorBase:TestFish", 100);
-    profile.owned_pool.set_consumable_quantity("MelvorBase:CombatPot", 100);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:TestFish", 100);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:CombatPot", 100);
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "MelvorBase:BronzeSword".into());
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "MelvorBase:BronzeSword".into());
     lo.attack_stance = Some("MelvorBase:Stab".into());
-    lo.food = Some(ConsumableSlotConfig::new("MelvorBase:TestFish", DepletionMode::Deplete));
-    lo.potion = Some(ConsumableSlotConfig::new("MelvorBase:CombatPot", DepletionMode::Deplete));
-    lo.toolbelt.insert("MelvorBase:CombatPotion".into(), "MelvorBase:CombatPot".into());
+    lo.food = Some(ConsumableSlotConfig::new(
+        "MelvorBase:TestFish",
+        DepletionMode::Deplete,
+    ));
+    lo.potion = Some(ConsumableSlotConfig::new(
+        "MelvorBase:CombatPot",
+        DepletionMode::Deplete,
+    ));
+    lo.toolbelt.insert(
+        "MelvorBase:CombatPotion".into(),
+        "MelvorBase:CombatPot".into(),
+    );
     profile.skill_loadouts.insert(COMBAT.into(), lo);
 
     let runner = SimRunner::new(Arc::new(catalog), profile.clone());
@@ -1028,7 +1068,10 @@ fn money_guide_no_bank_strips_optional_combat_potions_and_self_sustains_food() {
             |_| {},
         )
         .unwrap();
-    let dummy = rows.iter().find(|r| r.target_id == "MelvorBase:Dummy").unwrap();
+    let dummy = rows
+        .iter()
+        .find(|r| r.target_id == "MelvorBase:Dummy")
+        .unwrap();
     assert!(
         !dummy.uses_bank_stock
             && !dummy.is_endless
@@ -1049,7 +1092,11 @@ fn money_guide_no_bank_strips_optional_combat_potions_and_self_sustains_food() {
     let c_rep = runner
         .run_chain_two_stage(&c_req, &SimJobToken::new(), |_| {})
         .expect("No Bank combat chain");
-    let c_lo = c_rep.root.loadout_used.as_ref().expect("combat loadout_used");
+    let c_lo = c_rep
+        .root
+        .loadout_used
+        .as_ref()
+        .expect("combat loadout_used");
     assert!(
         c_lo.potion.is_none() && !c_lo.toolbelt.contains_key("MelvorBase:CombatPotion"),
         "No Bank combat must strip optional Deplete CombatPot: {c_lo:?}"
@@ -1077,11 +1124,21 @@ fn live_catalog_meteorite_ore_no_bank_regression() {
     profile.set_skill_progress(MINING, 75, standard_xp_for_level(75));
     profile.set_skill_progress(WOODCUTTING, 90, standard_xp_for_level(90));
     profile.set_skill_progress(ASTROLOGY, 1, 0.0);
-    profile.active_quest_steps.insert("MelvorBase:MQ10".into(), 0);
-    profile.owned_pool.set_consumable_quantity(METEORITE_LOG, 30);
-    profile.owned_pool.set_consumable_quantity("MelvorBase:StarfallSightingsLog", 30);
-    profile.owned_pool.set_consumable_quantity("MelvorBase:GoldenStarfallSightingsLog", 30);
-    profile.owned_pool.set_consumable_quantity(FILTERED_VIAL, 10);
+    profile
+        .active_quest_steps
+        .insert("MelvorBase:MQ10".into(), 0);
+    profile
+        .owned_pool
+        .set_consumable_quantity(METEORITE_LOG, 30);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:StarfallSightingsLog", 30);
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:GoldenStarfallSightingsLog", 30);
+    profile
+        .owned_pool
+        .set_consumable_quantity(FILTERED_VIAL, 10);
 
     let mut mining_lo = SkillLoadout::default();
     mining_lo
@@ -1169,11 +1226,23 @@ fn live_catalog_meteorite_ore_no_bank_regression() {
             |_| {},
         )
         .unwrap();
-    let bank_met = bank_rows.iter().find(|r| r.target_id == METEORITE_ORE).unwrap();
-    let nb_met = nb_rows.iter().find(|r| r.target_id == METEORITE_ORE).unwrap();
-    assert!(bank_met.uses_bank_stock && !bank_met.is_endless, "live bank_met={bank_met:?}");
+    let bank_met = bank_rows
+        .iter()
+        .find(|r| r.target_id == METEORITE_ORE)
+        .unwrap();
+    let nb_met = nb_rows
+        .iter()
+        .find(|r| r.target_id == METEORITE_ORE)
+        .unwrap();
     assert!(
-        !nb_met.uses_bank_stock && !nb_met.is_endless && nb_met.sustainable_hours.is_none() && nb_met.blocked_reason.is_none(),
+        bank_met.uses_bank_stock && !bank_met.is_endless,
+        "live bank_met={bank_met:?}"
+    );
+    assert!(
+        !nb_met.uses_bank_stock
+            && !nb_met.is_endless
+            && nb_met.sustainable_hours.is_none()
+            && nb_met.blocked_reason.is_none(),
         "live nb_met must self-sustain logs via Astrology (Deedree) and not be tagged Endless: {nb_met:?}"
     );
     assert!(
@@ -1194,7 +1263,11 @@ fn live_catalog_meteorite_ore_no_bank_regression() {
 
     // 3. Live siblings: FallenStar, GoldenFallenStar, Woodcutting: WarpedCacti
     for (rock_id, log_id, qty) in [
-        ("MelvorBase:FallenStar", "MelvorBase:StarfallSightingsLog", 30u64),
+        (
+            "MelvorBase:FallenStar",
+            "MelvorBase:StarfallSightingsLog",
+            30u64,
+        ),
         (
             "MelvorBase:GoldenFallenStar",
             "MelvorBase:GoldenStarfallSightingsLog",
@@ -1255,7 +1328,10 @@ fn live_catalog_meteorite_ore_no_bank_regression() {
             .unwrap();
         let sib_nb = sib_rows.iter().find(|r| r.target_id == rock_id).unwrap();
         assert!(
-            !sib_nb.uses_bank_stock && !sib_nb.is_endless && sib_nb.sustainable_hours.is_none() && sib_nb.blocked_reason.is_none(),
+            !sib_nb.uses_bank_stock
+                && !sib_nb.is_endless
+                && sib_nb.sustainable_hours.is_none()
+                && sib_nb.blocked_reason.is_none(),
             "live No Bank {rock_id} must self-sustain via Astrology and not be tagged Endless: {sib_nb:?}"
         );
         let expected_ev = if rock_id == "MelvorBase:FallenStar" {
@@ -1264,12 +1340,9 @@ fn live_catalog_meteorite_ore_no_bank_regression() {
             "MelvorBase:GoldenStarfall"
         };
         assert!(
-            sib_nb
-                .chain_steps
-                .iter()
-                .any(|s| s.skill_id == ASTROLOGY
-                    && s.target_id == expected_ev
-                    && s.display_name == "Deedree"),
+            sib_nb.chain_steps.iter().any(|s| s.skill_id == ASTROLOGY
+                && s.target_id == expected_ev
+                && s.display_name == "Deedree"),
             "live No Bank {rock_id} must route logs through Deedree Astrology: {:?}",
             sib_nb.chain_steps
         );
@@ -1409,7 +1482,11 @@ fn no_bank_preserves_explicit_self_sustain_potion_and_permanent_tool() {
     let rep = runner
         .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
         .expect("explicit SelfSustain potion + permanent tool chain");
-    assert!(rep.blocked_reason.is_none(), "blocked={:?}", rep.blocked_reason);
+    assert!(
+        rep.blocked_reason.is_none(),
+        "blocked={:?}",
+        rep.blocked_reason
+    );
     let root_lo = rep.root.loadout_used.as_ref().expect("root loadout_used");
     assert_eq!(
         root_lo.toolbelt.get(PERM_SLOT).map(String::as_str),
@@ -1417,7 +1494,10 @@ fn no_bank_preserves_explicit_self_sustain_potion_and_permanent_tool() {
         "permanent non-consumable tool must stay equipped in No Bank mode"
     );
     assert_eq!(
-        root_lo.potion.as_ref().map(|p| (&p.item_id[..], p.depletion_mode)),
+        root_lo
+            .potion
+            .as_ref()
+            .map(|p| (&p.item_id[..], p.depletion_mode)),
         Some((MINING_POT, DepletionMode::SelfSustain)),
         "user-explicit SelfSustain potion must stay enabled in No Bank mode"
     );
@@ -1427,10 +1507,7 @@ fn no_bank_preserves_explicit_self_sustain_potion_and_permanent_tool() {
         rep.root.children
     );
     assert!(
-        !rep.root
-            .children
-            .iter()
-            .any(|c| c.item_id == METEORITE_LOG),
+        !rep.root.children.iter().any(|c| c.item_id == METEORITE_LOG),
         "CopperOre must still strip unrelated MeteoriteSightingsLog: {:?}",
         rep.root.children
     );
@@ -1667,10 +1744,7 @@ fn no_bank_preserves_explicit_infinite_access_item_and_normal_deplete_potion_unb
         "No Bank ranking row with Infinite access item must be endless and unblocked: {met_nb:?}"
     );
     assert!(
-        !met_nb
-            .chain_steps
-            .iter()
-            .any(|s| s.skill_id == ASTROLOGY),
+        !met_nb.chain_steps.iter().any(|s| s.skill_id == ASTROLOGY),
         "No Bank ranking row with Infinite access item must not include Astrology: {:?}",
         met_nb.chain_steps
     );
@@ -1734,7 +1808,9 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
         },
     );
     catalog.skills.insert(COMBAT.into(), skill(COMBAT, true));
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, false));
     for sid in [
         "MelvorBase:Hitpoints",
         "MelvorBase:Attack",
@@ -1790,8 +1866,12 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
         },
     );
     let mut bow_stats = CombatStatsBlock::default();
-    bow_stats.power_ratings.insert("MelvorBase:Normal".into(), 20.0);
-    bow_stats.stats.insert("MelvorBase:AttackInterval".into(), 2_000.0);
+    bow_stats
+        .power_ratings
+        .insert("MelvorBase:Normal".into(), 20.0);
+    bow_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 2_000.0);
     catalog.items.insert(
         BOW.into(),
         Item {
@@ -1800,7 +1880,10 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
             display_name_plural: None,
             description: None,
             icon: String::new(),
-            sells_for: CurrencyQty { currency_id: GP.into(), quantity: 10 },
+            sells_for: CurrencyQty {
+                currency_id: GP.into(),
+                quantity: 10,
+            },
             capabilities: ItemCapabilities {
                 equipment: Some(EquipmentCapability {
                     equipment_type: "MelvorBase:Weapon".into(),
@@ -1833,7 +1916,10 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
             display_name_plural: None,
             description: None,
             icon: String::new(),
-            sells_for: CurrencyQty { currency_id: GP.into(), quantity: 1 },
+            sells_for: CurrencyQty {
+                currency_id: GP.into(),
+                quantity: 1,
+            },
             capabilities: ItemCapabilities {
                 equipment: Some(EquipmentCapability {
                     equipment_type: "MelvorBase:Ammo".into(),
@@ -1874,7 +1960,10 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
             base_experience: 10.0,
             base_interval: 1_000.0,
             base_max_health: 1,
-            product: ItemQty { item_id: WATER.into(), quantity: 1 },
+            product: ItemQty {
+                item_id: WATER.into(),
+                quantity: 1,
+            },
             random_products_per_cut: vec![],
             random_products_per_hit: vec![],
             requirements: vec![],
@@ -1884,7 +1973,9 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
     let make_enemy = |id: &str| {
         let mut stats = CombatStatsBlock::default();
         stats.power_ratings.insert("MelvorBase:Normal".into(), 1.0);
-        stats.stats.insert("MelvorBase:AttackInterval".into(), 4_000.0);
+        stats
+            .stats
+            .insert("MelvorBase:AttackInterval".into(), 4_000.0);
         Enemy {
             id: id.into(),
             display_name: id.into(),
@@ -1972,7 +2063,8 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
     lo.equipment.insert("MelvorBase:Ammo".into(), ARROW.into());
     lo.attack_stance = Some("MelvorBase:Accurate".into());
     lo.potion = Some(ConsumableSlotConfig::new(WATER, DepletionMode::Deplete));
-    lo.toolbelt.insert("MelvorBase:CombatPotion".into(), WATER.into());
+    lo.toolbelt
+        .insert("MelvorBase:CombatPotion".into(), WATER.into());
     profile.skill_loadouts.insert(COMBAT.into(), lo);
 
     let token = SimJobToken::new();
@@ -2039,7 +2131,10 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
             base_experience: 10.0,
             base_interval: 1_000.0,
             base_max_health: 1,
-            product: ItemQty { item_id: ARROW.into(), quantity: 5 },
+            product: ItemQty {
+                item_id: ARROW.into(),
+                quantity: 5,
+            },
             random_products_per_cut: vec![],
             random_products_per_hit: vec![],
             requirements: vec![],
@@ -2062,15 +2157,29 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
     let cactus_rep = runner
         .run_chain_two_stage(&cactus_req, &token, |_| {})
         .expect("DancingCactus No Bank");
-    assert!(cactus_rep.blocked_reason.is_none(), "blocked={:?}", cactus_rep.blocked_reason);
-    let cactus_lo = cactus_rep.root.loadout_used.as_ref().expect("cactus loadout");
+    assert!(
+        cactus_rep.blocked_reason.is_none(),
+        "blocked={:?}",
+        cactus_rep.blocked_reason
+    );
+    let cactus_lo = cactus_rep
+        .root
+        .loadout_used
+        .as_ref()
+        .expect("cactus loadout");
     assert_eq!(
-        cactus_lo.potion.as_ref().map(|p| (p.item_id.as_str(), p.depletion_mode)),
+        cactus_lo
+            .potion
+            .as_ref()
+            .map(|p| (p.item_id.as_str(), p.depletion_mode)),
         Some((WATER, DepletionMode::SelfSustain)),
         "DancingCactus must keep WarpedCactiWater as SelfSustain: {cactus_lo:?}"
     );
     assert_eq!(
-        cactus_lo.ammo.as_ref().map(|a| (a.item_id.as_str(), a.depletion_mode)),
+        cactus_lo
+            .ammo
+            .as_ref()
+            .map(|a| (a.item_id.as_str(), a.depletion_mode)),
         Some((ARROW, DepletionMode::SelfSustain)),
         "bare ammo must promote to SelfSustain in No Bank: {cactus_lo:?}"
     );
@@ -2098,8 +2207,16 @@ fn combat_area_access_consumable_and_bare_ammo_no_bank_rules() {
     let goblin_rep = runner
         .run_chain_two_stage(&goblin_req, &token, |_| {})
         .expect("Goblin No Bank");
-    assert!(goblin_rep.blocked_reason.is_none(), "blocked={:?}", goblin_rep.blocked_reason);
-    let goblin_lo = goblin_rep.root.loadout_used.as_ref().expect("goblin loadout");
+    assert!(
+        goblin_rep.blocked_reason.is_none(),
+        "blocked={:?}",
+        goblin_rep.blocked_reason
+    );
+    let goblin_lo = goblin_rep
+        .root
+        .loadout_used
+        .as_ref()
+        .expect("goblin loadout");
     assert!(
         goblin_lo.potion.is_none() && !goblin_lo.toolbelt.contains_key("MelvorBase:CombatPotion"),
         "Goblin must strip unrelated WarpedCactiWater: {goblin_lo:?}"

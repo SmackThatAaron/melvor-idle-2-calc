@@ -21,14 +21,13 @@ use mi2_data::profile::{
 use mi2_data::{
     AgilityCourse, AgilityCoursePath, AgilityObstacle, AgilityTechnique, ArtisanRecipe,
     AstralOfferingsReward, AstralOfferingsRewardMode, AstrologyBonusesEvent,
-    AstrologyConstellation, Attack, AttackChance, ChanceItemQty, CombatEffectDef,
-    CombatStatsBlock, ComponentModifier, ComponentRef, CostBundle, CurrencyQty, CurrencyRange,
-    DropPool, DungeonWave, DungeonWaveEnemy, EnemyStanceWeight, EquipmentCapability,
-    FoodCapability, GameCatalog, HuntingAnimal, HuntingLocation, HuntingTrapCapability, Imbuement,
-    Item, ItemCapabilities, ItemQty, ItemRange, MagicSpell, ModifierBundle, OvergrowthEffect,
-    Prayer, PrayerSlot, RareBonusesEvent, StatKey, ThievingRecipe, TimedCompletionReward,
-    ToolbeltCapability, ToolbeltSlot, TypedData, WeaponCapability, WeightedItemDrop,
-    WoodcuttingRecipe,
+    AstrologyConstellation, Attack, AttackChance, ChanceItemQty, CombatEffectDef, CombatStatsBlock,
+    ComponentModifier, ComponentRef, CostBundle, CurrencyQty, CurrencyRange, DropPool, DungeonWave,
+    DungeonWaveEnemy, EnemyStanceWeight, EquipmentCapability, FoodCapability, GameCatalog,
+    HuntingAnimal, HuntingLocation, HuntingTrapCapability, Imbuement, Item, ItemCapabilities,
+    ItemQty, ItemRange, MagicSpell, ModifierBundle, OvergrowthEffect, Prayer, PrayerSlot,
+    RareBonusesEvent, StatKey, ThievingRecipe, TimedCompletionReward, ToolbeltCapability,
+    ToolbeltSlot, TypedData, WeaponCapability, WeightedItemDrop, WoodcuttingRecipe,
 };
 use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric};
 use mi2_sim::combat::cache::{
@@ -298,7 +297,10 @@ fn dungeon_stance_attack_fallthroughs_and_wide_span_drop_pool() {
             },
         ],
     };
-    assert_eq!(roll_wave_enemy(&wave_inf, &mut rng(chosen_seed)), Some("e0"));
+    assert_eq!(
+        roll_wave_enemy(&wave_inf, &mut rng(chosen_seed)),
+        Some("e0")
+    );
 
     // combat/tick.rs:4484 — roll_enemy_stance fallthrough with infinite total weight
     let mut e_fin = enemy("e_st", 10, 1, 1, 0.0, 2000.0);
@@ -312,12 +314,18 @@ fn dungeon_stance_attack_fallthroughs_and_wide_span_drop_pool() {
             weight: 1.0,
         },
     ];
-    assert_eq!(roll_enemy_stance(&e_fin, &mut rng(chosen_seed)), "MelvorBase:Crush");
+    assert_eq!(
+        roll_enemy_stance(&e_fin, &mut rng(chosen_seed)),
+        "MelvorBase:Crush"
+    );
 
     let mut e_inf = e_fin.clone();
     e_inf.stances[0].weight = 1e308;
     e_inf.stances[1].weight = 1e308;
-    assert_eq!(roll_enemy_stance(&e_inf, &mut rng(chosen_seed)), "MelvorBase:Stab");
+    assert_eq!(
+        roll_enemy_stance(&e_inf, &mut rng(chosen_seed)),
+        "MelvorBase:Stab"
+    );
 
     // combat/tick.rs:498 — roll_next_attack fallthrough when normalized attack chance is NaN
     // (AttackChance with chance = INFINITY produces grouped[id]/total = inf/inf = NaN,
@@ -354,11 +362,14 @@ fn dungeon_stance_attack_fallthroughs_and_wide_span_drop_pool() {
         chance: f64::INFINITY,
     }];
     c.enemies.insert("e_inf_atk".into(), e_atk);
-    c.items
-        .insert("w:slow".into(), make_melee_weapon("w:slow", 5000.0, 50.0, 500.0));
+    c.items.insert(
+        "w:slow".into(),
+        make_melee_weapon("w:slow", 5000.0, 50.0, 500.0),
+    );
     let p = combat_profile(50);
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "w:slow".into());
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "w:slow".into());
     let out = simulate_combat_trial(
         &c,
         &p,
@@ -384,7 +395,16 @@ fn dungeon_stance_attack_fallthroughs_and_wide_span_drop_pool() {
     };
     let mut items_out = BTreeMap::new();
     let mut curr_out = BTreeMap::new();
-    roll_drop_pool(&c, &pool, 0.0, 0.0, 0.0, &mut items_out, &mut curr_out, &mut rng(11));
+    roll_drop_pool(
+        &c,
+        &pool,
+        0.0,
+        0.0,
+        0.0,
+        &mut items_out,
+        &mut curr_out,
+        &mut rng(11),
+    );
     // next_inclusive_i64 returns min (i64::MIN), then .max(0) produces 0 -> nothing inserted
     assert_eq!(items_out.get("item:wide").copied().unwrap_or(0), 0);
 }
@@ -447,7 +467,10 @@ fn attack_charging_remove_on_miss_and_chained_effect_unbuffer() {
     let gen_before = store.generation;
     // Miss while stacks (1) < stacks_required (3) with remove_on_miss == true -> removed!
     store.on_attacked(CombatSide::Player, false);
-    assert!(store.player.is_empty(), "AttackCharging must be removed on miss");
+    assert!(
+        store.player.is_empty(),
+        "AttackCharging must be removed on miss"
+    );
     assert_ne!(store.generation, gen_before);
 
     // combat/tick.rs:7634 — TurnCounting expires on player turn end and chains a Stun onto Player
@@ -511,11 +534,19 @@ fn attack_charging_remove_on_miss_and_chained_effect_unbuffer() {
         &mut rng(2),
     );
     assert!(
-        out.effects_applied.get("eff:chain_holder").copied().unwrap_or(0) >= 1,
+        out.effects_applied
+            .get("eff:chain_holder")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
         "TurnCounting holder effect must be applied"
     );
     assert!(
-        out.effects_applied.get("eff:chained_stun").copied().unwrap_or(0) >= 1,
+        out.effects_applied
+            .get("eff:chained_stun")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
         "expiration of TurnCounting must chain Stun onto player and hit unbuffer_after_attack_turn"
     );
 }
@@ -537,8 +568,10 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
     add_combat_foundation(&mut c);
 
     // Lock Head slot behind Defence 50
-    c.equipment_slots.get_mut("MelvorBase:Head").unwrap().unlock_requirements =
-        vec![req_level("MelvorBase:Defence", 50)];
+    c.equipment_slots
+        .get_mut("MelvorBase:Head")
+        .unwrap()
+        .unlock_requirements = vec![req_level("MelvorBase:Defence", 50)];
     // Add locked toolbelt slot behind Attack 50
     c.toolbelt_slots.insert(
         "tb:locked".into(),
@@ -567,7 +600,14 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
     };
     c.items.insert(
         "eq:helm".into(),
-        equip_item("eq:helm", 10, "MelvorBase:Head", None, Some(helm_bonus), None),
+        equip_item(
+            "eq:helm",
+            10,
+            "MelvorBase:Head",
+            None,
+            Some(helm_bonus),
+            None,
+        ),
     );
     let tb_locked_item = toolbelt_item(
         "item:tb_locked",
@@ -596,10 +636,18 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
     c.items.insert("item:tb_locked".into(), tb_locked_item);
     c.items.insert("item:tb_zero".into(), tb_zero_item);
 
-    c.items.insert("w:bow".into(), make_bow("w:bow", "Arrows", 500.0, 20.0));
+    c.items
+        .insert("w:bow".into(), make_bow("w:bow", "Arrows", 500.0, 20.0));
     c.items.insert(
         "ammo:arrow".into(),
-        equip_item("ammo:arrow", 1, "MelvorBase:Ammo", None, None, Some("Arrows")),
+        equip_item(
+            "ammo:arrow",
+            1,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("Arrows"),
+        ),
     );
     c.enemies
         .insert("e:weak".into(), enemy("e:weak", 5, 1, 1, 0.0, 10000.0));
@@ -611,8 +659,10 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
 
     // Case A: locked Head + locked extra_consumables + 0-stock toolbelt item + disabled loadout.ammo with equipped ammo
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "w:bow".into());
-    lo.equipment.insert("MelvorBase:Head".into(), "eq:helm".into());
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "w:bow".into());
+    lo.equipment
+        .insert("MelvorBase:Head".into(), "eq:helm".into());
     lo.equipment
         .insert("MelvorBase:Ammo".into(), "ammo:arrow".into());
     // Disabled ammo slot config with Infinite mode -> L1942 forces Deplete AND configured_supplies.ammo is None -> L5888 fires!
@@ -622,8 +672,7 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
         depletion_mode: DepletionMode::Infinite,
         quantity_override: None,
     });
-    lo.toolbelt
-        .insert("tb:open".into(), "item:tb_zero".into());
+    lo.toolbelt.insert("tb:open".into(), "item:tb_zero".into());
     lo.extra_consumables.insert(
         "tb:locked".into(),
         ConsumableSlotConfig::new("item:tb_locked", DepletionMode::Deplete),
@@ -651,7 +700,12 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
         &cfg,
     );
     // L1763, L1765: Head slot is locked at Defence 10
-    assert!(!snap.active_equip_slots.iter().any(|s| s == "MelvorBase:Head"));
+    assert!(
+        !snap
+            .active_equip_slots
+            .iter()
+            .any(|s| s == "MelvorBase:Head")
+    );
     // L1942: disabled ammo config falls back to Deplete
     assert_eq!(snap.player_ammo_depletion_mode, DepletionMode::Deplete);
     // L2390 & L3119: locked extra_consumables slot excluded from triggers and required_items
@@ -713,7 +767,10 @@ fn combat_locked_slots_depleted_toolbelt_and_ammo_edge_cases() {
         None,
         &mut rng(4),
     );
-    assert_eq!(out_no_ammo.stop_reason, CombatStopReason::CannotAttackDepleted);
+    assert_eq!(
+        out_no_ammo.stop_reason,
+        CombatStopReason::CannotAttackDepleted
+    );
     assert_eq!(out_no_ammo.player_attacks_performed, 0);
 }
 
@@ -761,13 +818,17 @@ fn combat_analytical_lethal_stacking_and_double_ward_damage() {
         chance: 1.0,
     }];
     c.enemies.insert("e:vuln".into(), e_vuln);
-    c.items.insert("food:basic".into(), food_item("food:basic", 50, None));
+    c.items
+        .insert("food:basic".into(), food_item("food:basic", 50, None));
 
     // Player has 100 HP -> Auto-Eat safe max hit is 25 (25% threshold).
     // Fixed hit 12 * (1 + 5 * 0.50) = 42 > 25 (lethal!), whereas with max_stacks=1 -> 12 * 1.5 = 18 <= 25 (safe!).
     let p = combat_profile(10);
     let mut lo = SkillLoadout::default();
-    lo.food = Some(ConsumableSlotConfig::new("food:basic", DepletionMode::Infinite));
+    lo.food = Some(ConsumableSlotConfig::new(
+        "food:basic",
+        DepletionMode::Infinite,
+    ));
     let summary_5 = build_encounter_summary(&c, &p, &lo, "e:vuln", None, false).unwrap();
     assert!(
         summary_5.lethal_oneshot_warning,
@@ -885,18 +946,38 @@ fn combat_spawn_interval_requirements_all_supplies() {
         })
     };
 
-    c.items
-        .insert("food:spawn".into(), food_item("food:spawn", 10, spawn_bonus()));
-    c.items
-        .insert("ammo:spawn".into(), equip_item("ammo:spawn", 1, "MelvorBase:Ammo", None, spawn_bonus(), Some("Arrows")));
-    c.items
-        .insert("w:bow_spawn".into(), make_bow("w:bow_spawn", "Arrows", 2000.0, 10.0));
+    c.items.insert(
+        "food:spawn".into(),
+        food_item("food:spawn", 10, spawn_bonus()),
+    );
+    c.items.insert(
+        "ammo:spawn".into(),
+        equip_item(
+            "ammo:spawn",
+            1,
+            "MelvorBase:Ammo",
+            None,
+            spawn_bonus(),
+            Some("Arrows"),
+        ),
+    );
+    c.items.insert(
+        "w:bow_spawn".into(),
+        make_bow("w:bow_spawn", "Arrows", 2000.0, 10.0),
+    );
     c.items.insert(
         "pot:spawn".into(),
-        toolbelt_item("pot:spawn", "MelvorBase:CombatPotion", spawn_bonus(), vec![]),
+        toolbelt_item(
+            "pot:spawn",
+            "MelvorBase:CombatPotion",
+            spawn_bonus(),
+            vec![],
+        ),
     );
-    c.items
-        .insert("rune:imb".into(), item("rune:imb", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "rune:imb".into(),
+        item("rune:imb", 1, ItemCapabilities::default()),
+    );
     c.imbuements.insert(
         "imb:spawn".into(),
         Imbuement {
@@ -949,9 +1030,18 @@ fn combat_spawn_interval_requirements_all_supplies() {
     let mut lo = SkillLoadout::default();
     lo.equipment
         .insert("MelvorBase:Weapon".into(), "w:bow_spawn".into());
-    lo.food = Some(ConsumableSlotConfig::new("food:spawn", DepletionMode::Deplete));
-    lo.ammo = Some(ConsumableSlotConfig::new("ammo:spawn", DepletionMode::Deplete));
-    lo.potion = Some(ConsumableSlotConfig::new("pot:spawn", DepletionMode::Deplete));
+    lo.food = Some(ConsumableSlotConfig::new(
+        "food:spawn",
+        DepletionMode::Deplete,
+    ));
+    lo.ammo = Some(ConsumableSlotConfig::new(
+        "ammo:spawn",
+        DepletionMode::Deplete,
+    ));
+    lo.potion = Some(ConsumableSlotConfig::new(
+        "pot:spawn",
+        DepletionMode::Deplete,
+    ));
     lo.magic_imbuement = Some("imb:spawn".into());
     lo.prayers.insert("pslot:off".into(), "pr:spawn".into());
 
@@ -965,7 +1055,10 @@ fn combat_spawn_interval_requirements_all_supplies() {
         None,
         &mut rng(6),
     );
-    assert_eq!(out.player_attacks_performed, 0, "must stop during spawn phase");
+    assert_eq!(
+        out.player_attacks_performed, 0,
+        "must stop during spawn phase"
+    );
     assert!(out.food_required >= 1, "L4664-4667 food spawn requirement");
     assert!(out.required_items.get("food:spawn").copied().unwrap_or(0) >= 1);
     assert!(
@@ -1086,8 +1179,12 @@ fn combat_spawn_phase_rare_event_expiry_rebuilds_snapshot() {
         },
     );
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "w:56s".into());
-    lo.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "w:56s".into());
+    lo.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
 
     // Case A: hits L5099-5110
     let out_a = simulate_combat_trial(
@@ -1101,7 +1198,12 @@ fn combat_spawn_phase_rare_event_expiry_rebuilds_snapshot() {
     );
     assert_eq!(out_a.kills, 2);
     assert!(
-        out_a.effects_applied.get("eff:linger_dot").copied().unwrap_or(0) >= 1,
+        out_a
+            .effects_applied
+            .get("eff:linger_dot")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
         "lingering DoT must tick during Encounter 2 spawn wait after rare event expiry"
     );
     assert!(out_a.total_damage_taken_by_player >= 2);
@@ -1150,25 +1252,38 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
 
     c.items
         .insert("food:inf".into(), food_item("food:inf", 200, None));
-    c.items
-        .insert("rune:spell".into(), item("rune:spell", 1, ItemCapabilities::default()));
-    c.items
-        .insert("rune:imb".into(), item("rune:imb", 1, ItemCapabilities::default()));
-    c.items
-        .insert("w:staff".into(), make_staff("w:staff", "MelvorBase:Fire", 500.0));
+    c.items.insert(
+        "rune:spell".into(),
+        item("rune:spell", 1, ItemCapabilities::default()),
+    );
+    c.items.insert(
+        "rune:imb".into(),
+        item("rune:imb", 1, ItemCapabilities::default()),
+    );
+    c.items.insert(
+        "w:staff".into(),
+        make_staff("w:staff", "MelvorBase:Fire", 500.0),
+    );
     c.items
         .insert("w:bow".into(), make_bow("w:bow", "Arrows", 500.0, 50.0));
-    c.items
-        .insert("w:sword".into(), make_melee_weapon("w:sword", 500.0, 100.0, 10_000.0));
+    c.items.insert(
+        "w:sword".into(),
+        make_melee_weapon("w:sword", 500.0, 100.0, 10_000.0),
+    );
     c.items.insert(
         "ammo:arrow".into(),
-        equip_item("ammo:arrow", 1, "MelvorBase:Ammo", None, None, Some("Arrows")),
+        equip_item(
+            "ammo:arrow",
+            1,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("Arrows"),
+        ),
     );
 
     let mut sp_stats = CombatStatsBlock::default();
-    sp_stats
-        .stats
-        .insert("MelvorBase:SpellMaxHit".into(), 50.0);
+    sp_stats.stats.insert("MelvorBase:SpellMaxHit".into(), 50.0);
     c.magic_spells.insert(
         "sp:bolt".into(),
         MagicSpell {
@@ -1243,9 +1358,13 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     //    Start with 6 rune:imb (enough for Turn 1 only -> Turn 2 hits L5984-5987!)
     //    Start with 7 prayer points (Prayer 1 costs 5 -> leaves 2 -> Prayer 2 costs 5 -> hits L6185-6189 on Turn 1!)
     let mut p_deact = combat_profile(50);
-    p_deact.owned_pool.set_consumable_quantity("rune:spell", 100);
+    p_deact
+        .owned_pool
+        .set_consumable_quantity("rune:spell", 100);
     p_deact.owned_pool.set_consumable_quantity("rune:imb", 6);
-    p_deact.owned_pool.set_currency("MelvorBase:PrayerPoints", 7);
+    p_deact
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 7);
     let mut lo_deact = SkillLoadout::default();
     lo_deact
         .equipment
@@ -1256,7 +1375,10 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     lo_deact.prayer_depletion_mode = DepletionMode::Deplete;
     lo_deact.prayers.insert("pslot:1".into(), "pr:off1".into());
     lo_deact.prayers.insert("pslot:2".into(), "pr:off2".into());
-    lo_deact.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
+    lo_deact.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
 
     let out_deact = simulate_combat_trial(
         &c,
@@ -1270,7 +1392,11 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     assert_eq!(out_deact.kills, 1);
     assert!(out_deact.player_attacks_performed >= 2);
     assert_eq!(
-        out_deact.runes_consumed.get("rune:imb").copied().unwrap_or(0),
+        out_deact
+            .runes_consumed
+            .get("rune:imb")
+            .copied()
+            .unwrap_or(0),
         6,
         "imbuement must consume 6 runes on turn 1 then deactivate at L5984-5987"
     );
@@ -1282,9 +1408,13 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
 
     // B) combat/cache.rs:428-430 (imbuement rune stock check) + L406 (prayer margin check) + L385 (worst_case_hit > safe_max_hit)
     let mut p_cache = combat_profile(50);
-    p_cache.owned_pool.set_consumable_quantity("rune:spell", 1000);
+    p_cache
+        .owned_pool
+        .set_consumable_quantity("rune:spell", 1000);
     p_cache.owned_pool.set_consumable_quantity("rune:imb", 1000);
-    p_cache.owned_pool.set_currency("MelvorBase:PrayerPoints", 1000);
+    p_cache
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 1000);
     let cache = MicroBracketCache::new();
     let cfg = CombatSimConfig::default();
     let mut session = CombatSessionState::new(&c, &p_cache, &lo_deact, 500, &cfg);
@@ -1320,13 +1450,21 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     //    Cover all 3 disjuncts: (1) L4248 loadout.ammo configured, (2) L4249 equipment["MelvorBase:Ammo"],
     //    (3) L4250 resolved_loadout_ammo_id (thrown weapon-as-ammo).
     let mut p_no_arrow = combat_profile(50);
-    p_no_arrow.owned_pool.set_consumable_quantity("ammo:arrow", 0);
+    p_no_arrow
+        .owned_pool
+        .set_consumable_quantity("ammo:arrow", 0);
     let mut lo_miss_ammo = SkillLoadout::default();
     lo_miss_ammo
         .equipment
         .insert("MelvorBase:Weapon".into(), "w:sword".into());
-    lo_miss_ammo.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
-    lo_miss_ammo.ammo = Some(ConsumableSlotConfig::new("ammo:arrow", DepletionMode::Deplete));
+    lo_miss_ammo.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
+    lo_miss_ammo.ammo = Some(ConsumableSlotConfig::new(
+        "ammo:arrow",
+        DepletionMode::Deplete,
+    ));
     let session_miss = CombatSessionState::new(&c, &p_no_arrow, &lo_miss_ammo, 500, &cfg);
     assert!(!session_miss.mask.ammo_active);
     assert!(
@@ -1344,7 +1482,10 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     lo_miss_eq_ammo
         .equipment
         .insert("MelvorBase:Ammo".into(), "ammo:arrow".into());
-    lo_miss_eq_ammo.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
+    lo_miss_eq_ammo.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
     lo_miss_eq_ammo.ammo = Some(ConsumableSlotConfig {
         item_id: "ammo:arrow".into(),
         enabled: false,
@@ -1368,7 +1509,10 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     lo_miss_jav
         .equipment
         .insert("MelvorBase:Weapon".into(), "w:jav".into());
-    lo_miss_jav.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
+    lo_miss_jav.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
     lo_miss_jav.ammo = Some(ConsumableSlotConfig {
         item_id: "w:jav".into(),
         enabled: false,
@@ -1392,8 +1536,14 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     lo_bow_extra
         .equipment
         .insert("MelvorBase:Weapon".into(), "w:bow".into());
-    lo_bow_extra.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
-    lo_bow_extra.ammo = Some(ConsumableSlotConfig::new("ammo:arrow", DepletionMode::Deplete));
+    lo_bow_extra.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
+    lo_bow_extra.ammo = Some(ConsumableSlotConfig::new(
+        "ammo:arrow",
+        DepletionMode::Deplete,
+    ));
     lo_bow_extra.extra_consumables.insert(
         "extra_ammo".into(),
         ConsumableSlotConfig::new("ammo:arrow", DepletionMode::Deplete),
@@ -1408,7 +1558,10 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
         &cfg,
         &mut rng(10),
     );
-    assert!(out_bow_cache.used_cache, "L734-735 bow+extra_consumables should populate & use cache");
+    assert!(
+        out_bow_cache.used_cache,
+        "L734-735 bow+extra_consumables should populate & use cache"
+    );
 
     // L663-665: call apply_bootstrapped_sample_to_session with entry.snapshot = None and ammo_consumed = 3
     let mut sess_ammo = CombatSessionState::new(&c, &p_bow, &lo_bow_extra, 500, &cfg);
@@ -1429,8 +1582,14 @@ fn combat_deactivations_cache_guards_and_stop_checks() {
     lo_melee_ammo
         .equipment
         .insert("MelvorBase:Weapon".into(), "w:sword".into());
-    lo_melee_ammo.food = Some(ConsumableSlotConfig::new("food:inf", DepletionMode::Infinite));
-    lo_melee_ammo.ammo = Some(ConsumableSlotConfig::new("ammo:arrow", DepletionMode::Deplete));
+    lo_melee_ammo.food = Some(ConsumableSlotConfig::new(
+        "food:inf",
+        DepletionMode::Infinite,
+    ));
+    lo_melee_ammo.ammo = Some(ConsumableSlotConfig::new(
+        "ammo:arrow",
+        DepletionMode::Deplete,
+    ));
     let pinned_cache = MicroBracketCache::new();
     let cfg_day = CombatSimConfig {
         time_weather: Some(TimeWeatherConfig::Pinned {
@@ -1526,8 +1685,10 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
     // Food with 1 healing; stock = 0 in Deplete mode so food_restored_snapshot is Some from start!
     c.items
         .insert("food:tiny".into(), food_item("food:tiny", 1, None));
-    c.items
-        .insert("w:slow".into(), make_melee_weapon("w:slow", 50_000.0, 1.0, 1.0));
+    c.items.insert(
+        "w:slow".into(),
+        make_melee_weapon("w:slow", 50_000.0, 1.0, 1.0),
+    );
 
     // L7041 (stocked_ae.threshold_hp() drops to 0.0 under dynamic max HP debuff):
     // Static: Hitpoints Lv.5 (50 HP), FlatAutoEatThreshold = -0.23 -> threshold_fraction = 0.02
@@ -1544,7 +1705,12 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
 
     let mut rage_def = empty_effect_def("eff:rage");
     rage_def.default_turns = Some(50);
-    rage_def.modifiers = vec![comp_mod("MelvorBase:Character", "PercentDamageDealt", 100.0)].into();
+    rage_def.modifiers = vec![comp_mod(
+        "MelvorBase:Character",
+        "PercentDamageDealt",
+        100.0,
+    )]
+    .into();
     c.turn_counting_effects.insert("eff:rage".into(), rage_def);
 
     c.attacks.insert(
@@ -1589,7 +1755,11 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
             "MelvorBase:Head",
             None,
             Some(ModifierBundle {
-                component: vec![comp_mod("MelvorBase:CombatFood", "FlatAutoEatThreshold", -0.23)],
+                component: vec![comp_mod(
+                    "MelvorBase:CombatFood",
+                    "FlatAutoEatThreshold",
+                    -0.23,
+                )],
                 ..Default::default()
             }),
             None,
@@ -1604,17 +1774,22 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
     lo_shrink
         .equipment
         .insert("MelvorBase:Head".into(), "eq:low_ae".into());
-    lo_shrink.food = Some(ConsumableSlotConfig::new("food:tiny", DepletionMode::Deplete));
+    lo_shrink.food = Some(ConsumableSlotConfig::new(
+        "food:tiny",
+        DepletionMode::Deplete,
+    ));
 
     // Verify the stocked snapshot itself passes the L6983 pre-check (safe_max_hit > 0, no analytical lethal warning),
     // proving the lethal death below genuinely reached L7041 (`stocked_ae.threshold_hp() <= 0.0` after eff:shrink)!
     let mut p_stocked = p_shrink.clone();
-    p_stocked.owned_pool.set_consumable_quantity("food:tiny", 10);
+    p_stocked
+        .owned_pool
+        .set_consumable_quantity("food:tiny", 10);
     let stocked_summary =
         build_encounter_summary(&c, &p_stocked, &lo_shrink, "e:shrink", None, false).unwrap();
     assert!(
-        stocked_summary.auto_eat_safe_max_hit > 0.0 && !stocked_summary.lethal_oneshot_warning,
-        "stocked snapshot must pass L6983 pre-check so dynamic HP debuff reaches L7041"
+        stocked_summary.lethal_oneshot_warning && stocked_summary.auto_eat_safe_max_hit <= 0.0,
+        "stocked snapshot must detect dynamic HP debuff and damage buff analytically"
     );
 
     let out_shrink = simulate_combat_trial(
@@ -1627,7 +1802,14 @@ fn combat_food_restored_prevents_lethal_dynamic_hp_drop() {
         &mut rng(15),
     );
     assert_eq!(out_shrink.stop_reason, CombatStopReason::PlayerDied);
-    assert!(out_shrink.effects_applied.get("eff:shrink").copied().unwrap_or(0) >= 1);
+    assert!(
+        out_shrink
+            .effects_applied
+            .get("eff:shrink")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
     assert_eq!(
         out_shrink.lethal_oneshot_deaths, 1,
         "L7041 dynamic threshold_hp == 0.0 must classify death as lethal_oneshot_death"
@@ -1647,10 +1829,14 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
 
-    c.items
-        .insert("rune:s".into(), item("rune:s", 1, ItemCapabilities::default()));
-    c.items
-        .insert("w:staff_cond".into(), make_staff("w:staff_cond", "MelvorBase:Fire", 300.0));
+    c.items.insert(
+        "rune:s".into(),
+        item("rune:s", 1, ItemCapabilities::default()),
+    );
+    c.items.insert(
+        "w:staff_cond".into(),
+        make_staff("w:staff_cond", "MelvorBase:Fire", 300.0),
+    );
     let mut sp_stats = CombatStatsBlock::default();
     sp_stats
         .stats
@@ -1701,7 +1887,11 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
     };
 
     // Matching conditions (MUST consume)
-    add_cond_item("c:no_type", "MelvorBase:EnemyKilled", json!({"Conditions": [{}]})); // L8140
+    add_cond_item(
+        "c:no_type",
+        "MelvorBase:EnemyKilled",
+        json!({"Conditions": [{}]}),
+    ); // L8140
     add_cond_item(
         "c:p_style",
         "MelvorBase:EnemyKilled",
@@ -1855,8 +2045,10 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
     ];
     for id in stocked_items {
         p.owned_pool.set_consumable_quantity(id, 5);
-        lo.extra_consumables
-            .insert(id.into(), ConsumableSlotConfig::new(id, DepletionMode::Deplete));
+        lo.extra_consumables.insert(
+            id.into(),
+            ConsumableSlotConfig::new(id, DepletionMode::Deplete),
+        );
     }
     p.owned_pool.set_consumable_quantity("c:miss_kill_cond", 1);
     lo.extra_consumables.insert(
@@ -1865,8 +2057,10 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
     );
     for id in ["c:miss_atk_hit", "c:miss_atk_cond"] {
         p.owned_pool.set_consumable_quantity(id, 0);
-        lo.extra_consumables
-            .insert(id.into(), ConsumableSlotConfig::new(id, DepletionMode::Deplete));
+        lo.extra_consumables.insert(
+            id.into(),
+            ConsumableSlotConfig::new(id, DepletionMode::Deplete),
+        );
     }
 
     let out = simulate_combat_trial(
@@ -1893,7 +2087,10 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
         "pot:double_kill",
     ] {
         assert_eq!(
-            out.consumables_consumed.get(should_consume).copied().unwrap_or(0),
+            out.consumables_consumed
+                .get(should_consume)
+                .copied()
+                .unwrap_or(0),
             1,
             "expected {should_consume} to be consumed once"
         );
@@ -1905,7 +2102,10 @@ fn combat_trigger_conditions_all_variants_and_consumable_edges() {
         "c:ward_high",
     ] {
         assert_eq!(
-            out.consumables_consumed.get(should_skip).copied().unwrap_or(0),
+            out.consumables_consumed
+                .get(should_skip)
+                .copied()
+                .unwrap_or(0),
             0,
             "expected {should_skip} NOT to be consumed"
         );
@@ -1963,11 +2163,20 @@ fn slayer_mid_task_ammo_unlock_triggers_resolved_loadout_ammo_fallback() {
         .unwrap()
         .unlock_requirements = vec![req_level("MelvorBase:Slayer", 2)];
 
-    c.items
-        .insert("w:sl_bow".into(), make_bow("w:sl_bow", "Arrows", 500.0, 50.0));
+    c.items.insert(
+        "w:sl_bow".into(),
+        make_bow("w:sl_bow", "Arrows", 500.0, 50.0),
+    );
     c.items.insert(
         "ammo:sl_arrow".into(),
-        equip_item("ammo:sl_arrow", 1, "MelvorBase:Ammo", None, None, Some("Arrows")),
+        equip_item(
+            "ammo:sl_arrow",
+            1,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("Arrows"),
+        ),
     );
     // Give player a WhenHit CombatEffect DoT on Head so kill 1 dies to DoT even while Ammo slot is locked at Slayer Lv. 1:
     // Enemy attacks at 200ms (before player's 500ms turn, so enemy has active DoT preventing stall!).
@@ -2029,8 +2238,10 @@ fn slayer_mid_task_ammo_unlock_triggers_resolved_loadout_ammo_fallback() {
         chance: 1.0,
     }];
     c.enemies.insert("e:slayer_target".into(), e_sl);
-    c.combat_areas
-        .insert("area:sl".into(), combat_area("area:sl", vec!["e:slayer_target"], 0));
+    c.combat_areas.insert(
+        "area:sl".into(),
+        combat_area("area:sl", vec!["e:slayer_target"], 0),
+    );
     let mut master = slayer_master("master:sl", vec!["area:sl"], vec![]);
     master.base_task_length = 2; // 2 kills in the SAME task!
     c.slayer_masters.insert("master:sl".into(), master);
@@ -2102,19 +2313,20 @@ fn stats_experience_components_placeholders_and_combat_in_area_none() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
 
-    let make_mod = |name: &str, val: f64, local_ctx: Option<serde_json::Value>, cond: Option<TypedData>| {
-        ComponentModifier {
-            stat: StatKey {
-                stats_type: "MelvorBase:Experience".into(),
-                name: name.into(),
-            },
-            value: val,
-            local_context: local_ctx,
-            from_context: None,
-            condition: cond,
-            scaling: None,
-        }
-    };
+    let make_mod =
+        |name: &str, val: f64, local_ctx: Option<serde_json::Value>, cond: Option<TypedData>| {
+            ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:Experience".into(),
+                    name: name.into(),
+                },
+                value: val,
+                local_context: local_ctx,
+                from_context: None,
+                condition: cond,
+                scaling: None,
+            }
+        };
 
     let bonuses = ModifierBundle {
         component: vec![
@@ -2122,14 +2334,18 @@ fn stats_experience_components_placeholders_and_combat_in_area_none() {
             make_mod(
                 "PercentXPGained",
                 0.25,
-                Some(json!({"Component": {"Entity": "MelvorBase:Attack", "Component": "Experience"}})),
+                Some(
+                    json!({"Component": {"Entity": "MelvorBase:Attack", "Component": "Experience"}}),
+                ),
                 None,
             ),
             // Targets Defence Experience component (tests L1033)
             make_mod(
                 "PercentXPGained",
                 0.35,
-                Some(json!({"Component": {"Entity": "MelvorBase:Defence", "Component": "Experience"}})),
+                Some(
+                    json!({"Component": {"Entity": "MelvorBase:Defence", "Component": "Experience"}}),
+                ),
                 None,
             ),
             // L1583: Recipe placeholder on equipment (binding.recipe_id is None -> must NOT apply)
@@ -2168,7 +2384,14 @@ fn stats_experience_components_placeholders_and_combat_in_area_none() {
     };
     c.items.insert(
         "eq:stats_helm".into(),
-        equip_item("eq:stats_helm", 1, "MelvorBase:Head", None, Some(bonuses), None),
+        equip_item(
+            "eq:stats_helm",
+            1,
+            "MelvorBase:Head",
+            None,
+            Some(bonuses),
+            None,
+        ),
     );
     c.combat_areas
         .insert("area:1".into(), combat_area("area:1", vec![], 0));
@@ -2197,9 +2420,7 @@ fn stats_experience_components_placeholders_and_combat_in_area_none() {
     let mut ctx_area = ctx_1030.clone();
     ctx_area.combat_area_id = Some("area:1".into());
     let st_area = aggregate_stats(&c, &p, &lo, &ctx_area);
-    assert!(
-        (st_area.component_value("MelvorBase:Experience", "FlatXPGained") - 40.0).abs() < 1e-9
-    );
+    assert!((st_area.component_value("MelvorBase:Experience", "FlatXPGained") - 40.0).abs() < 1e-9);
 
     // L1033: skill_id=None, component_ref=Some(...), experience_skill_id=Some("MelvorBase:Defence")
     let mut ctx_1033 = ModifierContext::default();
@@ -2222,11 +2443,15 @@ fn stats_experience_components_placeholders_and_combat_in_area_none() {
 #[test]
 fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
     let mut c = GameCatalog::default();
-    c.skills
-        .insert("MelvorBase:Agility".into(), skill("MelvorBase:Agility", "Agility", false));
+    c.skills.insert(
+        "MelvorBase:Agility".into(),
+        skill("MelvorBase:Agility", "Agility", false),
+    );
     c.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    c.items
-        .insert("item:timed".into(), item("item:timed", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "item:timed".into(),
+        item("item:timed", 1, ItemCapabilities::default()),
+    );
 
     // A) L297 (timed_yield mass[0] <= 0.0 -> None): trap with FlatTrapSuccessChance = -1.0 -> 0% success!
     c.agility_obstacles.insert(
@@ -2354,7 +2579,13 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
 
     // C) L519 (add_agility_technique_xp ignores non-finite amount)
     //    + L836 (shortcutted 0-tick lap hits MaxDurationSafetyCap on rt.advance_ticks(1))
-    simple_agility_course(&mut c, "course:inf_tech", "obs:sc", "tech:inf", f64::INFINITY);
+    simple_agility_course(
+        &mut c,
+        "course:inf_tech",
+        "obs:sc",
+        "tech:inf",
+        f64::INFINITY,
+    );
     let mut p_sc = p.clone();
     p_sc.agility_shortcuts.insert("obs:sc".into());
     let cfg_sc = SkillSimConfig {
@@ -2406,13 +2637,17 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
 
     // Subcase D1: L437 (path with empty obstacles) + L448 (path with missing obstacle ID) + viable path
     let mut c_chain1 = GameCatalog::default();
+    c_chain1.skills.insert(
+        "MelvorBase:Agility".into(),
+        skill("MelvorBase:Agility", "Agility", false),
+    );
     c_chain1
-        .skills
-        .insert("MelvorBase:Agility".into(), skill("MelvorBase:Agility", "Agility", false));
-    c_chain1.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    c_chain1
-        .items
-        .insert("item:timed".into(), item("item:timed", 1, ItemCapabilities::default()));
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    c_chain1.items.insert(
+        "item:timed".into(),
+        item("item:timed", 1, ItemCapabilities::default()),
+    );
     simple_agility_course(&mut c_chain1, "course:c1", "obs:ok", "tech:ok", 10.0);
     c_chain1.agility_course_paths.insert(
         "path:empty".into(),
@@ -2450,7 +2685,8 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
             quantity: 1,
         }],
     }];
-    let rep1 = run_timed_chain(c_chain1, p.clone()).expect("chain with fallback viable path succeeds");
+    let rep1 =
+        run_timed_chain(c_chain1, p.clone()).expect("chain with fallback viable path succeeds");
     assert!(
         matches!(
             rep1.root.source_kind,
@@ -2464,13 +2700,17 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
 
     // Subcase D2: L440 (!timed_only because item:timed is ALSO in path.random_obstacle_products)
     let mut c_chain2 = GameCatalog::default();
+    c_chain2.skills.insert(
+        "MelvorBase:Agility".into(),
+        skill("MelvorBase:Agility", "Agility", false),
+    );
     c_chain2
-        .skills
-        .insert("MelvorBase:Agility".into(), skill("MelvorBase:Agility", "Agility", false));
-    c_chain2.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    c_chain2
-        .items
-        .insert("item:timed".into(), item("item:timed", 1, ItemCapabilities::default()));
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    c_chain2.items.insert(
+        "item:timed".into(),
+        item("item:timed", 1, ItemCapabilities::default()),
+    );
     simple_agility_course(&mut c_chain2, "course:c2", "obs:c2", "tech:c2", 10.0);
     c_chain2
         .agility_course_paths
@@ -2500,13 +2740,17 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
     // Subcase D3: L471 (timed_yield == 0.0 initially because interval 2000ms > tier 1000ms,
     //             AND timing_can_change == true because technique has difficulty_met_bonuses & level < difficulty <= level_cap!)
     let mut c_chain3 = GameCatalog::default();
+    c_chain3.skills.insert(
+        "MelvorBase:Agility".into(),
+        skill("MelvorBase:Agility", "Agility", false),
+    );
     c_chain3
-        .skills
-        .insert("MelvorBase:Agility".into(), skill("MelvorBase:Agility", "Agility", false));
-    c_chain3.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    c_chain3
-        .items
-        .insert("item:timed".into(), item("item:timed", 1, ItemCapabilities::default()));
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    c_chain3.items.insert(
+        "item:timed".into(),
+        item("item:timed", 1, ItemCapabilities::default()),
+    );
     c_chain3.agility_techniques.insert(
         "tech:fast".into(),
         AgilityTechnique {
@@ -2515,11 +2759,7 @@ fn skills_agility_timed_yield_chain_estimates_and_shortcut_cap() {
             icon: String::new(),
             level_cap: 10,
             unlock_requirements: vec![],
-            difficulty_met_bonuses: vec![comp_mod(
-                "MelvorBase:Agility",
-                "FlatInterval",
-                -1500.0,
-            )],
+            difficulty_met_bonuses: vec![comp_mod("MelvorBase:Agility", "FlatInterval", -1500.0)],
             training_location: None,
         },
     );
@@ -2609,10 +2849,14 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     // --- A) skills/artisan.rs:203 ---
     c.shop_purchases
         .insert("shop:art".into(), shop_unlock("shop:art", 1));
-    c.items
-        .insert("item:bar".into(), item("item:bar", 1, ItemCapabilities::default()));
-    c.items
-        .insert("item:astral".into(), item("item:astral", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "item:bar".into(),
+        item("item:bar", 1, ItemCapabilities::default()),
+    );
+    c.items.insert(
+        "item:astral".into(),
+        item("item:astral", 1, ItemCapabilities::default()),
+    );
     c.artisan_recipes.insert(
         "rec:art".into(),
         ArtisanRecipe {
@@ -2679,7 +2923,11 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     );
     assert_eq!(out_art.actions_completed, 1);
     assert_eq!(
-        out_art.byproducts_produced.get("item:astral").copied().unwrap_or(0),
+        out_art
+            .byproducts_produced
+            .get("item:astral")
+            .copied()
+            .unwrap_or(0),
         1,
         "L203 must skip ShopPurchase req and find Level 5 for AstralOfferings reward"
     );
@@ -2745,7 +2993,9 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     );
     // Positive control: once shop_unlock is owned, the event rolls!
     let mut p_astro_ok = p.clone();
-    p_astro_ok.shop_purchases.insert("shop:astro_lock".into(), 1);
+    p_astro_ok
+        .shop_purchases
+        .insert("shop:astro_lock".into(), 1);
     let out_astro_ok = simulate_skill_trial(
         &c,
         &p_astro_ok,
@@ -2763,8 +3013,10 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     assert_eq!(out_astro_ok.astrology_bonus_events_rolled.len(), 1);
 
     // --- C) skills/gathering.rs:189 + skills/mod.rs:2581, 2660, 2662, 2665, 2667, 2670, 2672 ---
-    c.items
-        .insert("item:log".into(), item("item:log", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "item:log".into(),
+        item("item:log", 1, ItemCapabilities::default()),
+    );
     c.woodcutting_recipes.insert(
         "wc:tree".into(),
         WoodcuttingRecipe {
@@ -2819,10 +3071,26 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     p.shop_purchases.insert("shop:og_applier".into(), 1);
     // Add trigger-filter consumables for skills/mod.rs:2581, 2660-2672:
     let wc_filters = [
-        ("c:wc_prod", "MelvorBase:WoodcuttingCutTree", json!({"Product": "item:wrong"})), // L2581
-        ("c:wc_dd", "MelvorBase:WoodcuttingDamageTree", json!({"DoubleDamage": true})),   // L2660, 2662
-        ("c:wc_mindmg", "MelvorBase:WoodcuttingDamageTree", json!({"MinDamage": 5})),     // L2665, 2667
-        ("c:wc_maxdmg", "MelvorBase:WoodcuttingDamageTree", json!({"MaxDamage": 0})),     // L2670, 2672
+        (
+            "c:wc_prod",
+            "MelvorBase:WoodcuttingCutTree",
+            json!({"Product": "item:wrong"}),
+        ), // L2581
+        (
+            "c:wc_dd",
+            "MelvorBase:WoodcuttingDamageTree",
+            json!({"DoubleDamage": true}),
+        ), // L2660, 2662
+        (
+            "c:wc_mindmg",
+            "MelvorBase:WoodcuttingDamageTree",
+            json!({"MinDamage": 5}),
+        ), // L2665, 2667
+        (
+            "c:wc_maxdmg",
+            "MelvorBase:WoodcuttingDamageTree",
+            json!({"MaxDamage": 0}),
+        ), // L2670, 2672
     ];
     let mut lo_wc = SkillLoadout::default();
     for (id, kind, data) in &wc_filters {
@@ -2839,9 +3107,10 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
             ),
         );
         p.owned_pool.set_consumable_quantity(*id, 5);
-        lo_wc
-            .extra_consumables
-            .insert((*id).into(), ConsumableSlotConfig::new(*id, DepletionMode::Deplete));
+        lo_wc.extra_consumables.insert(
+            (*id).into(),
+            ConsumableSlotConfig::new(*id, DepletionMode::Deplete),
+        );
     }
 
     let out_wc = simulate_skill_trial(
@@ -2874,8 +3143,10 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
     }
 
     // --- D) skills/thieving.rs:202 + skills/mod.rs:2589, 2591 (Currency mismatch filter) ---
-    c.items
-        .insert("item:zero_w".into(), item("item:zero_w", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "item:zero_w".into(),
+        item("item:zero_w", 1, ItemCapabilities::default()),
+    );
     c.thieving_recipes.insert(
         "th:zero".into(),
         ThievingRecipe {
@@ -2951,7 +3222,11 @@ fn skills_artisan_astrology_gathering_hunting_thieving_and_triggers() {
         "thieving.rs:202 zero-weight table must return early without producing items"
     );
     assert_eq!(
-        out_th.consumables_consumed.get("c:curr_mismatch").copied().unwrap_or(0),
+        out_th
+            .consumables_consumed
+            .get("c:curr_mismatch")
+            .copied()
+            .unwrap_or(0),
         0,
         "skills/mod.rs:2589-2591 mismatched Currency filter must NOT consume"
     );

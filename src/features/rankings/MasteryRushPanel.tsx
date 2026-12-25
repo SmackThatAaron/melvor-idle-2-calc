@@ -625,20 +625,32 @@ export function MasteryRushPanel({
   const runPlanner = useCallback(
     async (forceRefresh = false) => {
       if (!catalog || !currentRequest || !currentCacheKey) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("mastery_rush").catch(() => {});
+        }
         releaseForegroundSlot();
         setPlan(null);
         setError(null);
         setLoading(false);
+        setLiveProgress(null);
+        setIsAttachedBg(false);
         return;
       }
       const lookup = getCachedOrPriorMasteryRush(currentCacheKey, profile.id);
       setPlan(lookup && { ...lookup, requestKey: currentCacheKey });
       if (!forceRefresh && lookup && !lookup.isPrior) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
         setIsAttachedBg(false);
+        if (wasLoading) {
+          void cancelSim("mastery_rush").catch(() => {});
+        }
         releaseForegroundSlot();
         setError(null);
         setLoading(false);
@@ -647,10 +659,15 @@ export function MasteryRushPanel({
       }
 
       if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = currentCacheKey;
+        loadingRef.current = false;
         setIsAttachedBg(true);
         setLiveProgress(null);
+        if (wasLoading) {
+          void cancelSim("mastery_rush").catch(() => {});
+        }
         releaseForegroundSlot();
         setLoading(true);
         setError(null);
@@ -671,14 +688,17 @@ export function MasteryRushPanel({
       try {
         const res = await planMasteryRush(currentRequest);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
         const stored = setCachedMasteryRush(currentCacheKey, profile.id, res);
         setPlan({ entry: stored, requestKey: currentCacheKey, isPrior: false });
+        setLoading(false);
+        setLiveProgress(null);
+        setIsAttachedBg(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes("cancel")) {
-          setPlan((prev) => (prev?.isPrior ? null : prev));
-        } else {
+        setPlan((prev) => (prev?.isPrior ? null : prev));
+        if (!msg.toLowerCase().includes("cancel")) {
           setError(msg);
         }
       } finally {
@@ -704,11 +724,18 @@ export function MasteryRushPanel({
       if (bucket !== "mastery" || key !== currentCacheKey) return;
       const hit = getCachedMasteryRush(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("mastery_rush").catch(() => {});
+        }
         releaseForegroundSlot();
         setPlan({ entry: hit, requestKey: currentCacheKey, isPrior: false });
         setLoading(false);
+        setLiveProgress(null);
+        setIsAttachedBg(false);
         setError(null);
       }
     });
@@ -1595,7 +1622,8 @@ export function MasteryRushPanel({
                   {filteredTasks.slice(0, 120).map((row) => (
                     <tr
                       key={row.task_id}
-                      onClick={() => {
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement).closest("button")) return;
                         if (row.best_activity_target && onOpenTargetInCalculator) {
                           onOpenTargetInCalculator(row.best_activity_target);
                         }

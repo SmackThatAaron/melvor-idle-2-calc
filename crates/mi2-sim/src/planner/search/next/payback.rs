@@ -816,7 +816,7 @@ pub(super) fn compare(
     {
         skills.insert(ASTROLOGY.into());
     }
-    let offers = discover(ctx, &skills);
+    let mut offers = discover(ctx, &skills);
     ctx.check()?;
     if offers.is_empty() {
         return Ok(None);
@@ -851,9 +851,12 @@ pub(super) fn compare(
     let study = offers
         .iter()
         .filter(|o| o.levels.is_empty())
-        .find_map(Offer::study);
-    let current = study.map_or(0., |id| knowledge_rate(ctx, &ctx.req.profile, id));
-    let screened = offers
+        .find_map(Offer::study)
+        .cloned();
+    let current = study
+        .as_deref()
+        .map_or(0., |id| knowledge_rate(ctx, &ctx.req.profile, id));
+    let screened_raw = offers
         .par_iter()
         .enumerate()
         .filter_map(|(i, offer)| {
@@ -868,7 +871,7 @@ pub(super) fn compare(
                 offer.kind == Kind::Consumable,
                 false,
             );
-            let faster = if let Some(id) = study
+            let faster = if let Some(id) = study.as_deref()
                 && current > 0.
                 && offer.skills.contains(ASTROLOGY)
                 && matches!(offer.kind, Kind::Shop | Kind::Owned | Kind::Gear)
@@ -877,10 +880,71 @@ pub(super) fn compare(
             } else {
                 0.
             };
-            Some((i, projected.values().sum::<f64>(), faster))
+            // For multi-op gear offers, prune any Op::Equip with non-positive per-skill
+            // savings before preparing/comparing, transferring prep from ops[0] onto the
+            // first retained Op::Equip when ops[0] is pruned.
+            let pruned_offer =
+                if matches!(offer.kind, Kind::Owned | Kind::Gear) && offer.ops.len() > 1 {
+                    let orig_prep = match offer.ops.first() {
+                        Some(Op::Equip(c)) => c.prep.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mut kept_ops = Vec::with_capacity(offer.ops.len());
+                    let mut kept_skills = BTreeSet::new();
+                    let mut kept_first = false;
+                    for (op_idx, op) in offer.ops.iter().enumerate() {
+                        if let Op::Equip(c) = op
+                            && let UpgradeSetup::Gear { skill_id, .. } = &c.setup
+                        {
+                            let skill_saved = projected.get(skill_id).copied().unwrap_or(0.0);
+                            let helps_study = skill_id == ASTROLOGY && faster > 1e-9;
+                            if skill_saved > 1e-9 || helps_study {
+                                if op_idx == 0 {
+                                    kept_first = true;
+                                }
+                                kept_skills.insert(skill_id.clone());
+                                kept_ops.push(op.clone());
+                            }
+                        } else {
+                            if op_idx == 0 {
+                                kept_first = true;
+                            }
+                            kept_ops.push(op.clone());
+                        }
+                    }
+                    if kept_ops.is_empty() {
+                        return None;
+                    }
+                    if !kept_first
+                        && !orig_prep.is_empty()
+                        && let Some(Op::Equip(first_c)) = kept_ops.first_mut()
+                    {
+                        first_c.prep = orig_prep;
+                    }
+                    let positive_gain: f64 = kept_skills
+                        .iter()
+                        .filter_map(|sid| projected.get(sid).copied())
+                        .filter(|&v| v > 1e-9)
+                        .sum();
+                    Some((kept_ops, kept_skills, positive_gain))
+                } else {
+                    None
+                };
+            let total_gain = pruned_offer
+                .as_ref()
+                .map_or_else(|| projected.values().sum::<f64>(), |(_, _, g)| *g);
+            Some((i, total_gain, faster, pruned_offer))
         })
         .collect::<Vec<_>>();
     ctx.check()?;
+    let mut screened = Vec::with_capacity(screened_raw.len());
+    for (i, gain, faster, pruned_offer) in screened_raw {
+        if let Some((kept_ops, kept_skills, _)) = pruned_offer {
+            offers[i].ops = kept_ops;
+            offers[i].skills = kept_skills;
+        }
+        screened.push((i, gain, faster));
+    }
     advice.upgrades_checked = screened.len();
     let mut helpers: Vec<_> = screened.iter().copied().filter(|x| x.2 > 1e-9).collect();
     helpers.sort_by(|a, b| b.2.total_cmp(&a.2));

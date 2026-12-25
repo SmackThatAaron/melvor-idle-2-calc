@@ -125,14 +125,18 @@ fn a_faster_finished_item_shop_does_not_derail_a_supplier_retry() {
     let runner = SimRunner::new(Arc::new(c), PlayerProfile::default());
     let mut req = ChainRequest::new(
         PlayerProfile::default(),
-        ChainTarget::Item { item_id: PLATE.into() },
+        ChainTarget::Item {
+            item_id: PLATE.into(),
+        },
     );
     req.stage1_trials = 8;
     req.stage2_trials = 8;
     req.steady_state_hours = 24.;
     req.mode = CalcMode::TargetQuantity(500);
     let run = |q: &ChainRequest| {
-        runner.run_chain_two_stage(q, &SimJobToken::new(), |_| {}).unwrap()
+        runner
+            .run_chain_two_stage(q, &SimJobToken::new(), |_| {})
+            .unwrap()
     };
     req.objective = ObjectiveMetric::FastestTime;
     assert_eq!(run(&req).root.source_id, "shop:Shop");
@@ -143,10 +147,20 @@ fn a_faster_finished_item_shop_does_not_derail_a_supplier_retry() {
             req.preview_locked = preview;
             let report = run(&req);
             assert_eq!(report.root.source_id, format!("recipe:{SMITHING}:{PLATE}"));
-            assert_eq!(report.root.selection_reason, mi2_sim::chain::SourceSelectionReason::AutoOptimized);
-            assert_eq!(report.death_probability, 0., "{:?}, preview {preview}", req.mode);
+            assert_eq!(
+                report.root.selection_reason,
+                mi2_sim::chain::SourceSelectionReason::AutoOptimized
+            );
+            assert_eq!(
+                report.death_probability, 0.,
+                "{:?}, preview {preview}",
+                req.mode
+            );
             assert!(report.true_net_gp_per_hr > 0.);
-            assert_eq!(report.root.children[0].source_id, format!("recipe:{SMITHING}:{BAR}"));
+            assert_eq!(
+                report.root.children[0].source_id,
+                format!("recipe:{SMITHING}:{BAR}")
+            );
         }
     }
     req.node_overrides.entry(BAR.into()).or_default().source_id =

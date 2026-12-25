@@ -365,4 +365,62 @@ describe("QuestsView", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /Recalculate/i })).toBeDisabled();
   });
+
+  it("AUD-UI-09 & AUD-UI-19: avoids spurious cancel on unmount after completion and cancels when preempted while loading", async () => {
+    const catalog = makeCatalog();
+    const profile = createDefaultProfile("hero-q-audit", "Quest Audit", catalog);
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_quest_progression") {
+        return makeQuestReport("Done Quest", "MelvorBase:QDone");
+      }
+      return null;
+    });
+
+    const view1 = render(
+      <QuestsView
+        catalog={catalog}
+        profile={profile}
+        onOpenTargetInCalculator={vi.fn()}
+        onOpenCombatTarget={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findAllByText("Done Quest")).not.toHaveLength(0);
+    view1.unmount();
+    expect(mockInvoke).not.toHaveBeenCalledWith("cancel_sim", { channel: "quest_progression" });
+
+    // Preempt while in-flight by passing catalog={null} -> MUST call cancel_sim("quest_progression")
+    clearSimCache();
+    mockInvoke.mockReset();
+    let started = false;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "plan_quest_progression") {
+        started = true;
+        return new Promise<QuestProgressionReport>(() => {});
+      }
+      return Promise.resolve(null);
+    });
+
+    const view2 = render(
+      <QuestsView
+        catalog={catalog}
+        profile={profile}
+        onOpenTargetInCalculator={vi.fn()}
+        onOpenCombatTarget={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(started).toBe(true));
+
+    view2.rerender(
+      <QuestsView
+        catalog={null}
+        profile={profile}
+        onOpenTargetInCalculator={vi.fn()}
+        onOpenCombatTarget={vi.fn()}
+      />,
+    );
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "quest_progression" });
+    view2.unmount();
+  });
 });

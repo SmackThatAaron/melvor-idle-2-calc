@@ -883,16 +883,41 @@ fn test_sync_and_catalog_command_roundtrip() {
         .get_catalog_index_core()
         .expect("get_catalog_index should succeed after sync");
     assert!(!dto.items.is_empty());
-    let names = dto.skills.iter()
+    let names = dto
+        .skills
+        .iter()
         .map(|s| s.id.strip_prefix("MelvorBase:").unwrap_or(&s.id))
         .collect::<Vec<_>>();
-    assert_eq!(names, [
-        "Attack", "Strength", "Defence", "Hitpoints", "Ranged", "Magic", "Prayer", "Slayer",
-        "Farming", "Ranching",
-        "Woodcutting", "Firemaking", "Fishing", "Cooking", "Mining", "Smithing", "Fletching",
-        "Crafting", "Runecrafting", "Hunting", "Beastcrafting", "Astrology", "Herblore",
-        "Thieving", "Agility",
-    ]);
+    assert_eq!(
+        names,
+        [
+            "Attack",
+            "Strength",
+            "Defence",
+            "Hitpoints",
+            "Ranged",
+            "Magic",
+            "Prayer",
+            "Slayer",
+            "Farming",
+            "Ranching",
+            "Woodcutting",
+            "Firemaking",
+            "Fishing",
+            "Cooking",
+            "Mining",
+            "Smithing",
+            "Fletching",
+            "Crafting",
+            "Runecrafting",
+            "Hunting",
+            "Beastcrafting",
+            "Astrology",
+            "Herblore",
+            "Thieving",
+            "Agility",
+        ]
+    );
     assert!(!dto.recipes.is_empty());
     assert!(!dto.enemies.is_empty());
     assert!(!dto.dungeons.is_empty());

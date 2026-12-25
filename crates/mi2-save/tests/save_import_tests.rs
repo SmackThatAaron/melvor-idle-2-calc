@@ -1796,7 +1796,10 @@ fn test_wave_a_save_import_lit_lantern_farming_stance_gp_and_mastery_guild_linke
     // Hunting & Ranching ConditionGoal tasks unlocked their 100% ranks!
     let cut = &profile.mastery_guild_task_progress["MelvorBase:Woodcutting"]["MelvorBase:T1"];
     assert!(cut.completed);
-    assert!(!cut.trigger_met, "a non-trigger task never reports a trigger");
+    assert!(
+        !cut.trigger_met,
+        "a non-trigger task never reports a trigger"
+    );
     assert!(profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank75"));
     assert!(!profile.has_mastery_guild_rank("MelvorBase:Woodcutting", "MelvorBase:WcRank100"));
     assert!(profile.has_mastery_guild_rank("MelvorBase:Hunting", "MelvorBase:HuntRank100"));
@@ -1938,4 +1941,26 @@ fn synthetic_ranching_snapshot_preserves_individuals_and_timer_units() {
         let json = serde_json::to_string(&ranch).unwrap();
         assert_eq!(ranch, serde_json::from_str(&json).unwrap());
     }
+}
+
+#[test]
+fn discovers_saves_under_macos_application_support_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app_support = tmp.path().join("Library").join("Application Support");
+    let saves_dir = app_support
+        .join("Games By Malcs")
+        .join("Melvor Idle 2")
+        .join("steam")
+        .join("76561198000000001")
+        .join("saves");
+    fs::create_dir_all(&saves_dir).unwrap();
+    let sav_path = saves_dir.join("slot1.sav");
+    fs::write(&sav_path, b"not-a-real-save").unwrap();
+
+    let found = mi2_save::discover_local_saves_in_roots(&[app_support]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].steam_id, "76561198000000001");
+    assert_eq!(found[0].file_name, "slot1.sav");
+    assert_eq!(found[0].path, sav_path);
+    assert!(!found[0].is_backup);
 }

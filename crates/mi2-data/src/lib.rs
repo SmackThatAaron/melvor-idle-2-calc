@@ -2239,6 +2239,15 @@ impl GameCatalog {
         reqs
     }
 
+    pub fn effective_magic_spell_requirements(&self, s: &MagicSpell) -> Vec<Requirement> {
+        let mut reqs = Vec::new();
+        append_condition_group(&mut reqs, &s.unlock_requirements);
+        if let Some(book) = self.spell_books.get(&s.book) {
+            append_condition_group(&mut reqs, &book.requirements);
+        }
+        reqs
+    }
+
     pub fn selectable_shop_purchases(
         &self,
         profile: &PlayerProfile,
@@ -5127,7 +5136,9 @@ pub fn load_catalog_from_str(
         let id = qualify(&ns, &t.id);
         record_extra_fields(&t.extra, &format!("MasteryGuildTask.{id}"), &mut warnings);
         if let Some(trigger) = &t.trigger_goal {
-            catalog.mastery_guild_triggers.insert(id.clone(), trigger.clone());
+            catalog
+                .mastery_guild_triggers
+                .insert(id.clone(), trigger.clone());
         } else {
             catalog.mastery_guild_triggers.remove(&id);
         }
@@ -5866,17 +5877,26 @@ pub fn load_catalog_from_str(
 fn sidebar_skill_order(raw: &RawMelvorPackage, skills: &BTreeMap<String, Skill>) -> Vec<String> {
     // Layout references navigation IDs, not skill IDs. The full (legacy)
     // sidebar includes combat skills, whereas SidebarOptions omits them.
-    let nav = raw.objects.legacy_skill_navigation_option.iter()
+    let nav = raw
+        .objects
+        .legacy_skill_navigation_option
+        .iter()
         .filter_map(|option| Some((qualify(&raw.namespace, &option.id), option.entity.as_ref()?)))
         .collect::<HashMap<_, _>>();
-    let layout = raw.entity_config.get(&qualify(&raw.namespace, "Layout"))
+    let layout = raw
+        .entity_config
+        .get(&qualify(&raw.namespace, "Layout"))
         .and_then(|section| section.get("LegacySidebarOptions"))
         .and_then(|v| v.as_array());
-    let mut entries: Vec<_> = layout.into_iter().flatten().filter_map(|entry| {
-        let id = nav.get(&qualify(&raw.namespace, entry.get("Id")?.as_str()?))?;
-        let priority = entry.get("Priority").and_then(|p| p.as_i64()).unwrap_or(0);
-        Some((priority, *id))
-    }).collect();
+    let mut entries: Vec<_> = layout
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = nav.get(&qualify(&raw.namespace, entry.get("Id")?.as_str()?))?;
+            let priority = entry.get("Priority").and_then(|p| p.as_i64()).unwrap_or(0);
+            Some((priority, *id))
+        })
+        .collect();
     // Equal priorities preserve the registered order, including all 25 base skills.
     entries.sort_by_key(|(priority, _)| *priority);
     let mut ids = skills.keys().cloned().collect::<Vec<_>>();
@@ -5890,7 +5910,13 @@ fn sidebar_skill_order(raw: &RawMelvorPackage, skills: &BTreeMap<String, Skill>)
             2
         };
         // New skills missing from Layout follow the registered skills of their group.
-        (group, entries.iter().position(|(_, key)| *key == id).unwrap_or(usize::MAX))
+        (
+            group,
+            entries
+                .iter()
+                .position(|(_, key)| *key == id)
+                .unwrap_or(usize::MAX),
+        )
     });
     ids
 }

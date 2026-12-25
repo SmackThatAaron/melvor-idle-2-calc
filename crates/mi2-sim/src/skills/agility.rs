@@ -403,7 +403,10 @@ pub(crate) fn expected_mastery_rewards(
             }
         }
         for id in item_ids {
-            timed.insert(id.clone(), timed_yield(&rt, &cache, &tiers, &id).map(|(y, _)| y));
+            timed.insert(
+                id.clone(),
+                timed_yield(&rt, &cache, &tiers, &id).map(|(y, _)| y),
+            );
         }
     }
     let mut survive = Vec::with_capacity(cache.obstacles.len());
@@ -827,7 +830,9 @@ pub(crate) fn simulate_agility(
                                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                                 break 'course;
                             }
-                            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
+                            cache = std::sync::Arc::new(build_agility_cache(
+                                &rt, course, path, &obstacles,
+                            ));
                             check_timing = true;
                             rt.clear_stats_dirty();
                         }
@@ -932,7 +937,9 @@ pub(crate) fn simulate_agility(
                                 rt.stop_reason = Some(StopReason::RequiredConsumableDepleted);
                                 break 'course;
                             }
-                            cache = std::sync::Arc::new(build_agility_cache(&rt, course, path, &obstacles));
+                            cache = std::sync::Arc::new(build_agility_cache(
+                                &rt, course, path, &obstacles,
+                            ));
                             check_timing = true;
                             rt.clear_stats_dirty();
                         }

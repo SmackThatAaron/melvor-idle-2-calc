@@ -1224,10 +1224,7 @@ fn min_gt_1_finite_stack_stops_on_crossing_min_minus_one() {
     assert_eq!(out_2.actions_completed, 0);
 
     // Real chain MaxFromStock with stock = 5, min = 3 -> caps at 3 actions, never 5.
-    let mut chain_req = ChainRequest::new(
-        profile_5,
-        ChainTarget::SkillAction(target),
-    );
+    let mut chain_req = ChainRequest::new(profile_5, ChainTarget::SkillAction(target));
     chain_req.mode = CalcMode::MaxFromStock;
     let rep = run_chain(&catalog, chain_req);
     assert!(

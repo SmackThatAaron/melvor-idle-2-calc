@@ -8,9 +8,9 @@ use mi2_sim::combat::{
     compute_attack_interval_ms, compute_crit_chance, compute_crit_multiplier,
     compute_darkness_penalty, compute_final_max_hit, compute_min_hit,
     compute_modified_combat_level, compute_prayer_base_xp, compute_resistance,
-    compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill,
-    compute_slayer_max_task_length, compute_slayer_min_task_length, modify_accuracy_rating,
-    modify_evasion_rating, modify_power_rating, modify_protection_rating, modify_spawn_interval_ms,
+    compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill, compute_slayer_max_task_length,
+    compute_slayer_min_task_length, modify_accuracy_rating, modify_evasion_rating,
+    modify_power_rating, modify_protection_rating, modify_spawn_interval_ms,
 };
 use mi2_sim::passive::{compute_farming_qty_adjustment, compute_farming_regrows};
 use mi2_sim::skills::{

@@ -1689,6 +1689,74 @@ fn ensure_combat_style_supplies(
     }
 }
 
+/// Decrement `newly_produced` whenever items are consumed so starting bank stock
+/// is never miscounted as newly produced surplus.
+fn debit_newly_produced(
+    newly_produced: &mut BTreeMap<String, u64>,
+    consumed: &BTreeMap<String, u64>,
+) {
+    for (iid, &qty) in consumed {
+        if qty > 0
+            && let Some(np) = newly_produced.get_mut(iid)
+        {
+            *np = np.saturating_sub(qty);
+        }
+    }
+}
+
+/// Apply consumed/produced deltas from all newly committed `Ledger` steps in `from_idx..`.
+fn sync_newly_produced_steps(
+    steps: &[PlanStep],
+    from_idx: usize,
+    newly_produced: &mut BTreeMap<String, u64>,
+) {
+    for ps in &steps[from_idx..] {
+        debit_newly_produced(newly_produced, &ps.step.inputs);
+        for (iid, &qty) in &ps.step.outputs {
+            if qty > 0 {
+                *newly_produced.entry(iid.clone()).or_default() += qty;
+            }
+        }
+    }
+}
+
+/// Emit a standalone `"PassiveSupport"` phase whenever prep/instant/skipped-chunk steps
+/// were appended to `ledger.steps` since `start_step` so `macro_phases` never orphans steps.
+fn emit_support_phase_if_needed(
+    macro_phases: &mut Vec<GuidePhase>,
+    ledger: &Ledger,
+    start_step: usize,
+    start_h: f64,
+    title: impl Into<String>,
+) {
+    let end_step = ledger.steps.len();
+    if end_step <= start_step {
+        return;
+    }
+    let count = end_step - start_step;
+    let finish_h = ledger.elapsed_hours;
+    let dur_h = (finish_h - start_h).max(0.0);
+    macro_phases.push(GuidePhase {
+        id: format!("phase-{}", macro_phases.len()),
+        title: title.into(),
+        summary: format!(
+            "{dur_h:.1}h · {count} step{}",
+            if count == 1 { "" } else { "s" }
+        ),
+        kind: "PassiveSupport".into(),
+        start_hours: start_h,
+        finish_hours: finish_h,
+        duration_hours: dur_h,
+        active_step_start: start_step,
+        active_step_end: end_step,
+        skills_advanced: BTreeMap::new(),
+        target_checkpoints: BTreeMap::new(),
+        synergies: vec![],
+        unlocks_gained: vec![],
+        passive_directives: vec![],
+    });
+}
+
 /// Honestly grow a Farming-produced item (e.g., Herblore herbs like `PenrilHerb`, `SourweedHerb`,
 /// `MantalymeHerb`) using the real `simulate_passive_goal_at` simulator when `apply_cached_chain`
 /// cannot source it directly, debiting real seeds/compost/GP and advancing `ledger.elapsed_hours`!
@@ -1699,6 +1767,7 @@ fn grow_farming_item_honestly(
     excluded_skills: &BTreeSet<String>,
     use_bank_stock: bool,
     ledger: &mut Ledger,
+    ranching: &mut crate::passive::RanchContinuation,
     newly_produced: &mut BTreeMap<String, u64>,
     passive_summary: &mut Vec<PassiveDirective>,
     item_id: &str,
@@ -1707,6 +1776,7 @@ fn grow_farming_item_honestly(
     rng: &mut Xoshiro256PlusPlus,
     token: &SimJobToken,
 ) -> bool {
+    const ALIVE: &str = "MelvorBase:RanchingAnimalTimeSpentAliveStatistic";
     let catalog = runner.catalog();
     if upgrades::excludes_training(catalog, excluded_skills, "MelvorBase:Farming") {
         return false;
@@ -1764,6 +1834,7 @@ fn grow_farming_item_honestly(
                         continue;
                     }
                     seed_req.mode = CalcMode::TargetQuantity(seed_qty);
+                    let before_steps = ledger.steps.len();
                     if let Some(exec) = try_apply_cached_chain_tx(
                         ledger,
                         opt_plans,
@@ -1774,8 +1845,7 @@ fn grow_farming_item_honestly(
                         token,
                     ) && exec.output_quantity > 0
                     {
-                        *newly_produced.entry(ing.item_id.clone()).or_default() +=
-                            exec.output_quantity;
+                        sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
                         break;
                     }
                 }
@@ -1787,7 +1857,8 @@ fn grow_farming_item_honestly(
             assume_infinite_inputs: false,
             ..crate::passive::PassiveDemand::farming("", 0)
         };
-        let plan = crate::passive::training_slots(catalog, &ledger.profile, demand);
+        let mut plan = crate::passive::training_slots(catalog, &ledger.profile, demand);
+        plan.ranching = ranching.clone();
         let Some(al) = plan.allocations.first() else {
             break;
         };
@@ -1810,6 +1881,23 @@ fn grow_farming_item_honestly(
             + t.byproducts.get(item_id).copied().unwrap_or(0);
         if got == 0 {
             break;
+        }
+        let increments = crate::mastery::passive_goal_increments(
+            catalog,
+            target.skill_id(),
+            target.target_id(),
+            &t,
+        );
+        crate::mastery::register_pen_updates(catalog, &mut ledger.profile, &t);
+        crate::planner::ledger::credit_tasks(catalog, &mut ledger.profile, &increments);
+        for (animal, minutes) in &t.ranching_animal_minutes_alive {
+            *ledger
+                .profile
+                .ranching_animal_statistics
+                .entry(ALIVE.into())
+                .or_default()
+                .entry(animal.clone())
+                .or_default() += *minutes as f64 / 60.0;
         }
         // Debit consumed seeds/compost/GP honestly.
         let mut consumed = BTreeMap::new();
@@ -1837,6 +1925,7 @@ fn grow_farming_item_honestly(
                 }
             }
         }
+        debit_newly_produced(newly_produced, &consumed);
         for (cid, &q) in &t.currencies_consumed {
             if q > 0 {
                 let h = ledger.profile.owned_pool.currency(cid).max(0) as u64;
@@ -1853,7 +1942,8 @@ fn grow_farming_item_honestly(
                 .owned_pool
                 .set_currency(GOLD, h.saturating_sub(t.direct_gp_cost) as i64);
         }
-        // Credit real harvested products & Farming XP.
+        // Credit real harvested products, item statistics & Farming XP.
+        let gained_stat = format!("{}ItemGained", target.skill_id());
         let mut produced = BTreeMap::new();
         for (iid, &q) in t.products.iter().chain(&t.byproducts) {
             if q > 0 {
@@ -1872,6 +1962,19 @@ fn grow_farming_item_honestly(
                         .owned_pool
                         .set_consumable_quantity(iid, cc.saturating_add(q).max(next_b));
                 }
+                let prev_gained = ledger.profile.item_statistic(&gained_stat, iid);
+                ledger
+                    .profile
+                    .set_item_statistic(&gained_stat, iid, prev_gained + q as f64);
+                let prev_found = ledger
+                    .profile
+                    .item_statistic("MelvorBase:BankItemFound", iid);
+                ledger.profile.set_item_statistic(
+                    "MelvorBase:BankItemFound",
+                    iid,
+                    prev_found + q as f64,
+                );
+                ledger.profile.discovered_items.insert(iid.clone());
                 *newly_produced.entry(iid.clone()).or_default() += q;
                 *produced.entry(iid.clone()).or_default() += q;
             }
@@ -1891,6 +1994,12 @@ fn grow_farming_item_honestly(
                 total_xp += gain;
             }
         }
+        ledger
+            .profile
+            .farming
+            .plot_assignments
+            .extend(t.successor_plots);
+        ranching.apply(t.successor_ranching, &mut ledger.profile);
         let wall_h = t.passive_wall_hours.max(0.0);
         ledger.elapsed_hours += wall_h;
         passive_summary.push(PassiveDirective {
@@ -1995,7 +2104,7 @@ fn execute_ready_instants(
                     skill_id: "MelvorBase:Shop".into(),
                     label: col.label.clone(),
                     actions: affordable,
-                    inputs,
+                    inputs: inputs.clone(),
                     outputs: outputs.clone(),
                     currencies_spent,
                     currencies_gained,
@@ -2003,6 +2112,7 @@ fn execute_ready_instants(
                     ..Default::default()
                 };
                 if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                    debit_newly_produced(newly_produced, &inputs);
                     for (iid, qty) in outputs {
                         *newly_produced.entry(iid).or_default() += qty;
                     }
@@ -2018,6 +2128,11 @@ fn execute_ready_instants(
                     remaining_instants.insert(col_idx, 0);
                     continue;
                 };
+                if !evaluate_requirements(&openable.requirements, &ledger.profile, catalog)
+                    .is_unlocked()
+                {
+                    continue;
+                }
                 let avail = ledger.profile.owned_pool.bank_quantity(item_id);
                 let count = rem.min(avail);
                 if count == 0 {
@@ -2054,17 +2169,19 @@ fn execute_ready_instants(
                         }
                     }
                 }
+                let inputs = BTreeMap::from([(item_id.clone(), count)]);
                 let step = TimedStep {
                     activity_id: format!("open:{item_id}"),
                     skill_id: String::new(),
                     label: col.label.clone(),
                     actions: count,
-                    inputs: BTreeMap::from([(item_id.clone(), count)]),
+                    inputs: inputs.clone(),
                     outputs: outputs.clone(),
                     complete: true,
                     ..Default::default()
                 };
                 if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                    debit_newly_produced(newly_produced, &inputs);
                     for (iid, qty) in outputs {
                         *newly_produced.entry(iid).or_default() += qty;
                     }
@@ -2090,12 +2207,13 @@ fn execute_ready_instants(
                     continue;
                 }
                 let gained = (bury.currency_gain.quantity as u64) * count;
+                let inputs = BTreeMap::from([(item_id.clone(), count)]);
                 let step = TimedStep {
                     activity_id: format!("bury:{item_id}"),
                     skill_id: "MelvorBase:Prayer".into(),
                     label: col.label.clone(),
                     actions: count,
-                    inputs: BTreeMap::from([(item_id.clone(), count)]),
+                    inputs: inputs.clone(),
                     currencies_gained: BTreeMap::from([(
                         bury.currency_gain.currency_id.clone(),
                         gained,
@@ -2104,6 +2222,7 @@ fn execute_ready_instants(
                     ..Default::default()
                 };
                 if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                    debit_newly_produced(newly_produced, &inputs);
                     remaining_instants.insert(col_idx, rem.saturating_sub(count));
                 }
             }
@@ -2112,7 +2231,12 @@ fn execute_ready_instants(
                     remaining_instants.insert(col_idx, 0);
                     continue;
                 };
-                if !evaluate_requirements(&upg.requirements, &ledger.profile, catalog).is_unlocked()
+                if !evaluate_requirements(
+                    &catalog.effective_item_upgrade_requirements(upg),
+                    &ledger.profile,
+                    catalog,
+                )
+                .is_unlocked()
                 {
                     continue;
                 }
@@ -2154,13 +2278,14 @@ fn execute_ready_instants(
                     skill_id: String::new(),
                     label: col.label.clone(),
                     actions: affordable,
-                    inputs,
+                    inputs: inputs.clone(),
                     outputs: outputs.clone(),
                     currencies_spent,
                     complete: true,
                     ..Default::default()
                 };
                 if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                    debit_newly_produced(newly_produced, &inputs);
                     *newly_produced.entry(upg.upgraded_item.clone()).or_default() += out_qty;
                     remaining_instants.insert(col_idx, rem.saturating_sub(affordable));
                 }
@@ -2171,10 +2296,12 @@ fn execute_ready_instants(
 }
 
 /// Replay real unlock preparation steps on `Ledger` (Astrology Knowledge study,
-/// item chain acquisition) without ever minting phantom stock (F2).
+/// item chain acquisition, Mastery Guild completion, verified quest kills) without
+/// ever minting phantom stock or synthetic ranks (F2).
 #[allow(clippy::too_many_arguments)]
 fn replay_unlock_prep(
     runner: &SimRunner,
+    step0_profile: &PlayerProfile,
     plans: &Plans,
     excluded_skills: &BTreeSet<String>,
     use_bank_stock: bool,
@@ -2211,6 +2338,7 @@ fn replay_unlock_prep(
         req.fund_gp = true;
         req.mode = CalcMode::TargetQuantity(1);
         req.progression_mode = Some(ProgressionMode::Dynamic);
+        let before_steps = ledger.steps.len();
         match try_apply_cached_chain_tx(
             ledger,
             opt_plans,
@@ -2221,7 +2349,7 @@ fn replay_unlock_prep(
             token,
         ) {
             Some(exec) if exec.output_quantity >= 1 => {
-                *newly_produced.entry(item_id.to_string()).or_default() += exec.output_quantity;
+                sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
                 true
             }
             _ => false,
@@ -2229,6 +2357,30 @@ fn replay_unlock_prep(
     };
 
     match &unlock.effect {
+        UnlockEffect::MasteryGuild {
+            skill_id, rank_id, ..
+        } => {
+            if ledger.profile.has_mastery_guild_rank(skill_id, rank_id) {
+                return true;
+            }
+            let before_steps = ledger.steps.len();
+            match crate::planner::run_mastery_on_ledger(
+                runner,
+                step0_profile,
+                ledger,
+                skill_id,
+                rank_id,
+                excluded_skills,
+                token,
+            ) {
+                Ok(updated) if updated.profile.has_mastery_guild_rank(skill_id, rank_id) => {
+                    sync_newly_produced_steps(&updated.steps, before_steps, newly_produced);
+                    *ledger = updated;
+                    true
+                }
+                _ => false,
+            }
+        }
         UnlockEffect::Upgrade(cand) => {
             for (i, prep) in cand.prep.iter().enumerate() {
                 match prep {
@@ -2236,14 +2388,20 @@ fn replay_unlock_prep(
                         constellation_id,
                         target_knowledge,
                     } => {
-                        let out = upgrades::simulate_study_to_knowledge(
+                        let out = upgrades::simulate_study_to_knowledge_with_token(
                             catalog,
                             &ledger.profile,
                             constellation_id,
                             *target_knowledge,
                             (unlock.direct_setup_hours * 2.0).max(2.0),
                             rng,
+                            Some(token),
                         );
+                        if out.stop_reason == crate::skills::StopReason::Cancelled
+                            || token.is_cancelled()
+                        {
+                            return false;
+                        }
                         let Ok(step) = crate::planner::supplies::from_skill(
                             out.clone(),
                             &unlock.label,
@@ -2251,9 +2409,11 @@ fn replay_unlock_prep(
                         ) else {
                             return false;
                         };
+                        let before_steps = ledger.steps.len();
                         if !ledger.apply_timed(catalog, step).unwrap_or(false) {
                             return false;
                         }
+                        sync_newly_produced_steps(&ledger.steps, before_steps, newly_produced);
                         crate::planner::supplies::carry_progress(&mut ledger.profile, &out);
                         crate::planner::ledger::credit_tasks(
                             catalog,
@@ -2290,6 +2450,7 @@ fn replay_unlock_prep(
             quest_id,
             required_kills,
             claimable_only,
+            ..
         } => {
             if *claimable_only
                 || ledger.profile.claimable_quests.contains(quest_id)
@@ -2297,7 +2458,39 @@ fn replay_unlock_prep(
             {
                 return true;
             }
-            // Replay every required combat kill safely (0% death, zero lethal risk!).
+            // Only complete non-claimable quests whose remaining tasks are strictly cost+kill-only
+            // and genuinely verifiable on `Ledger`!
+            let Some(raw_q) = catalog.quests.get(quest_id) else {
+                return false;
+            };
+            let start_step_idx = ledger
+                .profile
+                .active_quest_steps
+                .get(quest_id)
+                .copied()
+                .unwrap_or(0) as usize;
+            for qstep in raw_q.steps.iter().skip(start_step_idx) {
+                for task in &qstep.tasks {
+                    if !task.condition_goals.is_empty() {
+                        return false;
+                    }
+                    for g in &task.goals {
+                        let gt = g.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+                        let data = g.get("Data");
+                        let enemy = data.and_then(|d| d.get("Enemy")).and_then(|v| v.as_str());
+                        let req_style = data
+                            .and_then(|d| d.get("PlayerCombatStyle"))
+                            .and_then(|v| v.as_str());
+                        if gt != "MelvorBase:CombatKillEnemy"
+                            || enemy.is_none()
+                            || req_style.is_some()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Replay every required combat kill safely (unlocked target, stocked food, 0% death).
             let general_style =
                 super::matrix::allowed_general_combat_styles(catalog, excluded_skills)
                     .into_iter()
@@ -2307,12 +2500,42 @@ fn replay_unlock_prep(
                 if *kills == 0 {
                     continue;
                 }
+                let ctarget = CombatTarget::Enemy(enemy_id.clone());
+                if !combat_target_unlocked(catalog, &ledger.profile, &ctarget) {
+                    return false;
+                }
                 let mut loadout = sanitize_loadout_for_ledger(
                     catalog,
                     &ledger.profile,
                     COMBAT,
                     excluded_skills,
                     None,
+                );
+                let food_before_steps = ledger.steps.len();
+                ensure_stocked_food(
+                    runner,
+                    plans,
+                    excluded_skills,
+                    use_bank_stock,
+                    ledger,
+                    newly_produced,
+                    COMBAT,
+                    &mut loadout,
+                    200,
+                    seed.wrapping_add(i as u64 * 17 + 7),
+                    token,
+                );
+                if ledger.steps.len() > food_before_steps {
+                    for ps in &ledger.steps[food_before_steps..] {
+                        debit_newly_produced(newly_produced, &ps.step.inputs);
+                    }
+                }
+                loadout = sanitize_loadout_for_ledger(
+                    catalog,
+                    &ledger.profile,
+                    COMBAT,
+                    excluded_skills,
+                    Some(&loadout),
                 );
                 if !super::matrix::ensure_legal_combat_stance(
                     catalog,
@@ -2322,7 +2545,6 @@ fn replay_unlock_prep(
                 ) {
                     return false;
                 }
-                let ctarget = CombatTarget::Enemy(enemy_id.clone());
                 let cfg = CombatSimConfig {
                     progression_mode: ProgressionMode::Dynamic,
                     stop_on_death: true,
@@ -2370,7 +2592,7 @@ fn replay_unlock_prep(
                     label: format!("{} · Defeat {enemy_id} ×{kills}", unlock.label),
                     active_hours: out.elapsed_hours,
                     actions: out.kills,
-                    inputs,
+                    inputs: inputs.clone(),
                     outputs: out.items_looted.clone(),
                     currencies_spent,
                     currencies_gained: out.currency_looted.clone(),
@@ -2384,6 +2606,7 @@ fn replay_unlock_prep(
                 {
                     return false;
                 }
+                debit_newly_produced(newly_produced, &inputs);
                 for (k, v) in out.items_looted {
                     *newly_produced.entry(k).or_default() += v;
                 }
@@ -2419,8 +2642,25 @@ fn run_campaign_trial(
         start_snapshot.clone(),
         starting_profile.afk_schedule.clone(),
     );
-    let plans = Plans::for_job(&crate::planner::Goal::Next {}, token);
-    let mut passive_lane = PassiveLaneEngine::from_lp(&campaign.matrix, &campaign.lp);
+    let guide_goal = crate::planner::Goal::Guide {
+        targets: campaign.matrix.target_levels.clone(),
+        mastery_targets: mastery_targets.clone(),
+        max_all_masteries: false,
+        allow_sell_surplus: campaign.matrix.allow_sell_surplus,
+        use_bank_stock: campaign.matrix.use_bank_stock,
+    };
+    let plans = Plans::for_job(&guide_goal, token);
+    let mut passive_lane = PassiveLaneEngine::from_lp(catalog, &campaign.matrix, &campaign.lp);
+
+    // Protect starting bank quantities from ever being liquidated by surplus sales.
+    let starting_bank_protected: BTreeMap<String, u64> = ledger
+        .profile
+        .owned_pool
+        .bank_quantities
+        .iter()
+        .filter(|&(_, &q)| q > 0)
+        .map(|(k, &q)| (k.clone(), q))
+        .collect();
 
     // Track LP-allocated `Instant` conversions (`ShopBuy`, `Openable`, `Bury`, `ItemUpgrade`) (F4).
     let mut remaining_instants: BTreeMap<usize, u64> = campaign
@@ -2506,7 +2746,8 @@ fn run_campaign_trial(
             }
             let price = item_sell_price_gp(catalog, &iid).max(1.0);
             let max_bank = ledger.profile.owned_pool.bank_quantity(&iid);
-            let sellable = avail.min(max_bank);
+            let protected = starting_bank_protected.get(&iid).copied().unwrap_or(0);
+            let sellable = avail.min(max_bank.saturating_sub(protected));
             if sellable == 0 {
                 continue;
             }
@@ -2566,29 +2807,52 @@ fn run_campaign_trial(
 
     // Legally apply any unlocks whose prerequisites, costs, and prep succeed on `Ledger` (F2: zero force_all!).
     let mut applied_unlock_indices = BTreeSet::new();
-    let apply_ready_unlocks =
-        |ledger: &mut Ledger,
-         newly_produced: &mut BTreeMap<String, u64>,
-         surplus_allowance: &mut BTreeMap<String, u64>,
-         macro_phases: &mut Vec<GuidePhase>,
-         applied: &mut BTreeSet<usize>,
-         rng: &mut Xoshiro256PlusPlus| {
-            let start_step = ledger.steps.len();
-            let start_h = ledger.elapsed_hours;
-            let mut gained_milestones = Vec::new();
-            for &u_idx in &pending_unlocks {
-                if applied.contains(&u_idx) {
+    let apply_ready_unlocks = |ledger: &mut Ledger,
+                               newly_produced: &mut BTreeMap<String, u64>,
+                               surplus_allowance: &mut BTreeMap<String, u64>,
+                               macro_phases: &mut Vec<GuidePhase>,
+                               applied: &mut BTreeSet<usize>,
+                               rng: &mut Xoshiro256PlusPlus| {
+        let start_step = ledger.steps.len();
+        let start_h = ledger.elapsed_hours;
+        let mut gained_milestones = Vec::new();
+        for &u_idx in &pending_unlocks {
+            if applied.contains(&u_idx) {
+                continue;
+            }
+            let au = &campaign.unlocks[u_idx];
+            let prereqs_met = au
+                .unlock
+                .prereq_levels
+                .iter()
+                .all(|(sid, &lvl)| ledger.profile.skill_level(sid) >= lvl);
+            if !prereqs_met {
+                continue;
+            }
+            let has_direct_costs = matches!(
+                au.unlock.effect,
+                UnlockEffect::ShopPurchase { .. }
+                    | UnlockEffect::FarmingPlot { .. }
+                    | UnlockEffect::Ranching(_)
+                    | UnlockEffect::Quest { .. }
+            );
+            if has_direct_costs {
+                let items_ok = au.unlock.item_costs.iter().all(|(iid, &q)| {
+                    ledger.profile.owned_pool.bank_quantity(iid) as f64 + 1e-6 >= q
+                });
+                let non_gp_curr_ok = au.unlock.currency_costs.iter().all(|(cid, &q)| {
+                    cid == GOLD || ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
+                });
+                if !items_ok || !non_gp_curr_ok {
                     continue;
                 }
-                let au = &campaign.unlocks[u_idx];
-                let prereqs_met = au
-                    .unlock
-                    .prereq_levels
-                    .iter()
-                    .all(|(sid, &lvl)| ledger.profile.skill_level(sid) >= lvl);
-                if !prereqs_met {
-                    continue;
-                }
+            }
+
+            // Work on a private copy so a failed prep/sale/apply never mutates the live ledger!
+            let mut trial_ledger = ledger.clone();
+            let mut trial_np = newly_produced.clone();
+            let mut trial_sa = surplus_allowance.clone();
+            if has_direct_costs {
                 let need_gp = au
                     .unlock
                     .currency_costs
@@ -2597,143 +2861,166 @@ fn run_campaign_trial(
                     .unwrap_or(0.0)
                     .ceil() as u64;
                 if need_gp > 0 {
-                    sell_surplus_for_gp(ledger, newly_produced, surplus_allowance, need_gp);
+                    sell_surplus_for_gp(&mut trial_ledger, &mut trial_np, &mut trial_sa, need_gp);
                 }
                 let curr_ok = au.unlock.currency_costs.iter().all(|(cid, &q)| {
-                    ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
+                    trial_ledger.profile.owned_pool.currency(cid).max(0) as f64 + 1e-6 >= q
                 });
                 let items_ok = au.unlock.item_costs.iter().all(|(iid, &q)| {
-                    ledger.profile.owned_pool.bank_quantity(iid) as f64 + 1e-6 >= q
+                    trial_ledger.profile.owned_pool.bank_quantity(iid) as f64 + 1e-6 >= q
                 });
                 if !curr_ok || !items_ok {
                     continue;
                 }
+            }
 
-                // Work on a private copy so a failed prep/apply never mutates the live ledger!
-                let mut trial_ledger = ledger.clone();
-                let mut trial_np = newly_produced.clone();
-                let prep_ok = replay_unlock_prep(
-                    runner,
-                    &plans,
-                    excluded_skills,
-                    campaign.matrix.use_bank_stock,
-                    &au.unlock,
-                    &mut trial_ledger,
-                    &mut trial_np,
-                    seed.wrapping_add(u_idx as u64 * 31),
-                    rng,
-                    token,
-                );
-                if !prep_ok {
-                    continue;
-                }
-                let spent_items: BTreeMap<String, u64> = au
-                    .unlock
+            let prep_ok = replay_unlock_prep(
+                runner,
+                &start_snapshot,
+                &plans,
+                excluded_skills,
+                campaign.matrix.use_bank_stock,
+                &au.unlock,
+                &mut trial_ledger,
+                &mut trial_np,
+                seed.wrapping_add(u_idx as u64 * 31),
+                rng,
+                token,
+            );
+            if !prep_ok {
+                continue;
+            }
+            let spent_items: BTreeMap<String, u64> = if has_direct_costs {
+                au.unlock
                     .item_costs
                     .iter()
                     .filter_map(|(iid, &q)| {
                         let need = q.ceil() as u64;
                         (need > 0).then(|| (iid.clone(), need))
                     })
-                    .collect();
-                let spent_curr: BTreeMap<String, u64> = au
-                    .unlock
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let spent_curr: BTreeMap<String, u64> = if has_direct_costs {
+                au.unlock
                     .currency_costs
                     .iter()
                     .filter_map(|(cid, &q)| {
                         let need = q.ceil() as u64;
                         (need > 0).then(|| (cid.clone(), need))
                     })
-                    .collect();
-                // Only charge direct_setup_hours if prep didn't already replay active time!
-                let extra_hours = if trial_ledger.steps.len() > ledger.steps.len() {
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            // Only charge direct_setup_hours if prep didn't already replay active time,
+            // while preserving non-kill quest hours when quest kill steps ran.
+            let extra_hours = if trial_ledger.steps.len() > ledger.steps.len() {
+                if let UnlockEffect::Quest { non_kill_hours, .. } = &au.unlock.effect {
+                    *non_kill_hours
+                } else {
                     0.0
-                } else {
-                    au.unlock.direct_setup_hours
-                };
-                let step = TimedStep {
-                    activity_id: au.unlock.id.clone(),
-                    skill_id: au
-                        .unlock
-                        .affected_skills
-                        .iter()
-                        .next()
-                        .cloned()
-                        .unwrap_or_else(|| "MelvorBase:Shop".into()),
-                    label: au.unlock.label.clone(),
-                    active_hours: extra_hours,
-                    actions: 1,
-                    inputs: spent_items,
-                    currencies_spent: spent_curr,
-                    complete: true,
-                    ..Default::default()
-                };
-                if !trial_ledger.apply_timed(catalog, step).unwrap_or(false) {
-                    continue;
                 }
-                if !au
+            } else {
+                au.unlock.direct_setup_hours
+            };
+            let step = TimedStep {
+                activity_id: au.unlock.id.clone(),
+                skill_id: au
                     .unlock
-                    .apply_verified_to_profile(catalog, &mut trial_ledger.profile)
-                {
-                    continue;
-                }
-                *ledger = trial_ledger;
-                *newly_produced = trial_np;
-                applied.insert(u_idx);
-                gained_milestones.push(au.to_milestone());
-            }
-            if !gained_milestones.is_empty() {
-                let end_step = ledger.steps.len();
-                let finish_h = ledger.elapsed_hours;
-                let titles: Vec<&str> = gained_milestones
+                    .affected_skills
                     .iter()
-                    .take(3)
-                    .map(|m| m.label.as_str())
-                    .collect();
-                let more = gained_milestones.len().saturating_sub(3);
-                let title = if more > 0 {
-                    format!("Unlocks: {} (+{more} more)", titles.join(" · "))
-                } else {
-                    format!("Unlocks: {}", titles.join(" · "))
-                };
-                macro_phases.push(GuidePhase {
-                    id: format!("phase-{}", macro_phases.len()),
-                    title,
-                    summary: format!(
-                        "{} unlock{} ({:.1}h setup)",
-                        gained_milestones.len(),
-                        if gained_milestones.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        },
-                        (finish_h - start_h).max(0.0)
-                    ),
-                    kind: "Unlock".into(),
-                    start_hours: start_h,
-                    finish_hours: finish_h,
-                    duration_hours: (finish_h - start_h).max(0.0),
-                    active_step_start: start_step,
-                    active_step_end: end_step,
-                    skills_advanced: BTreeMap::new(),
-                    target_checkpoints: BTreeMap::new(),
-                    synergies: vec![],
-                    unlocks_gained: gained_milestones,
-                    passive_directives: vec![],
-                });
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "MelvorBase:Shop".into()),
+                label: au.unlock.label.clone(),
+                active_hours: extra_hours,
+                actions: 1,
+                inputs: spent_items.clone(),
+                currencies_spent: spent_curr,
+                complete: true,
+                ..Default::default()
+            };
+            if !trial_ledger.apply_timed(catalog, step).unwrap_or(false) {
+                continue;
             }
-        };
+            debit_newly_produced(&mut trial_np, &spent_items);
+            if !au
+                .unlock
+                .apply_verified_to_profile(catalog, &mut trial_ledger.profile)
+            {
+                continue;
+            }
+            *ledger = trial_ledger;
+            *newly_produced = trial_np;
+            *surplus_allowance = trial_sa;
+            applied.insert(u_idx);
+            gained_milestones.push(au.to_milestone());
+        }
+        if !gained_milestones.is_empty() {
+            let end_step = ledger.steps.len();
+            let finish_h = ledger.elapsed_hours;
+            let titles: Vec<&str> = gained_milestones
+                .iter()
+                .take(3)
+                .map(|m| m.label.as_str())
+                .collect();
+            let more = gained_milestones.len().saturating_sub(3);
+            let title = if more > 0 {
+                format!("Unlocks: {} (+{more} more)", titles.join(" · "))
+            } else {
+                format!("Unlocks: {}", titles.join(" · "))
+            };
+            macro_phases.push(GuidePhase {
+                id: format!("phase-{}", macro_phases.len()),
+                title,
+                summary: format!(
+                    "{} unlock{} ({:.1}h setup)",
+                    gained_milestones.len(),
+                    if gained_milestones.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    (finish_h - start_h).max(0.0)
+                ),
+                kind: "Unlock".into(),
+                start_hours: start_h,
+                finish_hours: finish_h,
+                duration_hours: (finish_h - start_h).max(0.0),
+                active_step_start: start_step,
+                active_step_end: end_step,
+                skills_advanced: BTreeMap::new(),
+                target_checkpoints: BTreeMap::new(),
+                synergies: vec![],
+                unlocks_gained: gained_milestones,
+                passive_directives: vec![],
+            });
+        }
+    };
 
     // 1. Apply immediately eligible unlocks & instant conversions.
-    execute_ready_instants(
-        catalog,
-        campaign,
-        excluded_skills,
-        &mut ledger,
-        &mut remaining_instants,
-        &mut newly_produced,
-        &mut rng,
-    );
+    {
+        let inst_start = ledger.steps.len();
+        let inst_h = ledger.elapsed_hours;
+        execute_ready_instants(
+            catalog,
+            campaign,
+            excluded_skills,
+            &mut ledger,
+            &mut remaining_instants,
+            &mut newly_produced,
+            &mut rng,
+        );
+        emit_support_phase_if_needed(
+            &mut macro_phases,
+            &ledger,
+            inst_start,
+            inst_h,
+            "Instant Conversions & Purchases",
+        );
+    }
     apply_ready_unlocks(
         &mut ledger,
         &mut newly_produced,
@@ -2780,15 +3067,26 @@ fn run_campaign_trial(
             return Err(SimError::Cancelled);
         }
 
-        execute_ready_instants(
-            catalog,
-            campaign,
-            excluded_skills,
-            &mut ledger,
-            &mut remaining_instants,
-            &mut newly_produced,
-            &mut rng,
-        );
+        {
+            let inst_start = ledger.steps.len();
+            let inst_h = ledger.elapsed_hours;
+            execute_ready_instants(
+                catalog,
+                campaign,
+                excluded_skills,
+                &mut ledger,
+                &mut remaining_instants,
+                &mut newly_produced,
+                &mut rng,
+            );
+            emit_support_phase_if_needed(
+                &mut macro_phases,
+                &ledger,
+                inst_start,
+                inst_h,
+                "Instant Conversions & Purchases",
+            );
+        }
         apply_ready_unlocks(
             &mut ledger,
             &mut newly_produced,
@@ -2852,6 +3150,13 @@ fn run_campaign_trial(
             } => {
                 let skill_id = target.skill_id();
                 if !skill_target_unlocked(catalog, &ledger.profile, target) {
+                    emit_support_phase_if_needed(
+                        &mut macro_phases,
+                        &ledger,
+                        phase_start_step,
+                        phase_start_h,
+                        format!("Prepare Supplies ({})", col.label),
+                    );
                     continue;
                 }
                 // Only equip items ACTUALLY owned AND legally meet requirements on `ledger.profile` (F2)!
@@ -2896,6 +3201,13 @@ fn run_campaign_trial(
                         false
                     };
                 if thieving_lethal {
+                    emit_support_phase_if_needed(
+                        &mut macro_phases,
+                        &ledger,
+                        phase_start_step,
+                        phase_start_h,
+                        format!("Prepare Supplies ({})", col.label),
+                    );
                     continue;
                 }
 
@@ -3150,6 +3462,7 @@ fn run_campaign_trial(
                     };
                     if ledger.apply_timed(catalog, step).unwrap_or(false) {
                         if let Some(last) = ledger.steps.last_mut() {
+                            debit_newly_produced(&mut newly_produced, &last.step.inputs);
                             last.required_outputs = step_required_outputs;
                         }
                         for (k, &v) in &outputs {
@@ -3235,6 +3548,12 @@ fn run_campaign_trial(
                                         ..Default::default()
                                     };
                                     if ledger.apply_timed(catalog, t_step).unwrap_or(false) {
+                                        if let Some(last) = ledger.steps.last_mut() {
+                                            debit_newly_produced(
+                                                &mut newly_produced,
+                                                &last.step.inputs,
+                                            );
+                                        }
                                         for (k, &v) in &t_out {
                                             *newly_produced.entry(k.clone()).or_default() += v;
                                             *step_outputs.entry(k.clone()).or_default() += v;
@@ -3267,6 +3586,13 @@ fn run_campaign_trial(
                 stance_skill,
             } => {
                 if !combat_target_unlocked(catalog, &ledger.profile, target) {
+                    emit_support_phase_if_needed(
+                        &mut macro_phases,
+                        &ledger,
+                        phase_start_step,
+                        phase_start_h,
+                        format!("Prepare Supplies ({})", col.label),
+                    );
                     continue;
                 }
                 // Sanitize Stage 2 combat loadout against live `ledger.profile` ownership &
@@ -3285,6 +3611,13 @@ fn run_campaign_trial(
                         super::matrix::stance_trains_excluded_skill(catalog, excluded_skills, st)
                     })
                 {
+                    emit_support_phase_if_needed(
+                        &mut macro_phases,
+                        &ledger,
+                        phase_start_step,
+                        phase_start_h,
+                        format!("Prepare Supplies ({})", col.label),
+                    );
                     continue;
                 }
                 // Ensure real food, Ranged ammo / Magic spell runes, and Prayer Points are stocked!
@@ -3365,6 +3698,13 @@ fn run_campaign_trial(
                     main_supply_style,
                     &mut effective_combat_lo,
                 ) {
+                    emit_support_phase_if_needed(
+                        &mut macro_phases,
+                        &ledger,
+                        phase_start_step,
+                        phase_start_h,
+                        format!("Prepare Supplies ({})", col.label),
+                    );
                     continue;
                 }
                 // Sync sanitized combat loadout & per-enemy Slayer overrides onto `ledger.profile`
@@ -3460,6 +3800,9 @@ fn run_campaign_trial(
                                 .apply_verified_combat(catalog, target, step)
                                 .unwrap_or(false)
                             {
+                                if let Some(last) = ledger.steps.last() {
+                                    debit_newly_produced(&mut newly_produced, &last.step.inputs);
+                                }
                                 for (iid, &qty) in &loot {
                                     *newly_produced.entry(iid.clone()).or_default() += qty;
                                     *step_outputs.entry(iid.clone()).or_default() += qty;
@@ -3559,6 +3902,9 @@ fn run_campaign_trial(
                                 .apply_verified_combat(catalog, target, step)
                                 .unwrap_or(false)
                             {
+                                if let Some(last) = ledger.steps.last() {
+                                    debit_newly_produced(&mut newly_produced, &last.step.inputs);
+                                }
                                 for (iid, &qty) in &loot {
                                     *newly_produced.entry(iid.clone()).or_default() += qty;
                                     *step_outputs.entry(iid.clone()).or_default() += qty;
@@ -3572,8 +3918,16 @@ fn run_campaign_trial(
             _ => {}
         }
 
-        // Zero synthetic fallback fabrication (F1): if `step_ok` is false, do NOT mint XP/items!
+        // Zero synthetic fallback fabrication (F1): if `step_ok` is false, do NOT mint XP/items,
+        // but wrap any prep steps already appended to `ledger` so `macro_phases` stays contiguous.
         if !step_ok {
+            emit_support_phase_if_needed(
+                &mut macro_phases,
+                &ledger,
+                phase_start_step,
+                phase_start_h,
+                format!("Prepare Supplies ({})", col.label),
+            );
             continue;
         }
 
@@ -3589,6 +3943,7 @@ fn run_campaign_trial(
             token,
         );
         for d in &phase_passives {
+            debit_newly_produced(&mut newly_produced, &d.supplies_needed);
             for (iid, &qty) in &d.expected_outputs {
                 if qty > 0 {
                     *newly_produced.entry(iid.clone()).or_default() += qty;
@@ -3674,15 +4029,26 @@ fn run_campaign_trial(
     }
 
     // Final legal pass for any ready instant conversions or newly affordable unlocks (no force_all!).
-    execute_ready_instants(
-        catalog,
-        campaign,
-        excluded_skills,
-        &mut ledger,
-        &mut remaining_instants,
-        &mut newly_produced,
-        &mut rng,
-    );
+    {
+        let inst_start = ledger.steps.len();
+        let inst_h = ledger.elapsed_hours;
+        execute_ready_instants(
+            catalog,
+            campaign,
+            excluded_skills,
+            &mut ledger,
+            &mut remaining_instants,
+            &mut newly_produced,
+            &mut rng,
+        );
+        emit_support_phase_if_needed(
+            &mut macro_phases,
+            &ledger,
+            inst_start,
+            inst_h,
+            "Instant Conversions & Purchases",
+        );
+    }
     apply_ready_unlocks(
         &mut ledger,
         &mut newly_produced,
@@ -3717,15 +4083,26 @@ fn run_campaign_trial(
     )?;
 
     // Re-apply any unlocks unlocked during completion.
-    execute_ready_instants(
-        catalog,
-        campaign,
-        excluded_skills,
-        &mut ledger,
-        &mut remaining_instants,
-        &mut newly_produced,
-        &mut rng,
-    );
+    {
+        let inst_start = ledger.steps.len();
+        let inst_h = ledger.elapsed_hours;
+        execute_ready_instants(
+            catalog,
+            campaign,
+            excluded_skills,
+            &mut ledger,
+            &mut remaining_instants,
+            &mut newly_produced,
+            &mut rng,
+        );
+        emit_support_phase_if_needed(
+            &mut macro_phases,
+            &ledger,
+            inst_start,
+            inst_h,
+            "Instant Conversions & Purchases",
+        );
+    }
     apply_ready_unlocks(
         &mut ledger,
         &mut newly_produced,
@@ -3735,7 +4112,8 @@ fn run_campaign_trial(
         &mut rng,
     );
 
-    let compacted_phases = compact_macro_phases(catalog, macro_phases);
+    let normalized_phases = normalize_contiguous_phases(&ledger.steps, macro_phases);
+    let compacted_phases = compact_macro_phases(catalog, normalized_phases);
     let merged_passive_summary = aggregate_passive_summary(passive_summary);
 
     let active_hours: f64 = ledger.steps.iter().map(|s| s.step.active_hours).sum();
@@ -4022,6 +4400,8 @@ fn complete_unfinished_targets(
                     (crate::skills::standard_xp_for_level(next_milestone) - cur_xp).max(1.0);
 
                 let mut made_progress = false;
+                let iter_start_step = ledger.steps.len();
+                let iter_start_h = ledger.elapsed_hours;
                 let cand_cap = if sid == "MelvorBase:Herblore" { 80 } else { 40 };
                 for (c_pos, col_idx) in cands.into_iter().take(cand_cap).enumerate() {
                     if token.is_cancelled() {
@@ -4200,6 +4580,7 @@ fn complete_unfinished_targets(
                                             excluded_skills,
                                             use_bank,
                                             ledger,
+                                            &mut passive_lane.ranching,
                                             newly_produced,
                                             passive_summary,
                                             iid,
@@ -4645,8 +5026,9 @@ fn complete_unfinished_targets(
                         }
                     }
 
-                    let phase_start_step = ledger.steps.len();
-                    let phase_start_h = ledger.elapsed_hours;
+                    let phase_start_step = iter_start_step;
+                    let phase_start_h = iter_start_h;
+                    let active_step_start_h = ledger.elapsed_hours;
                     let lvl_before = ledger.profile.skill_level(&sid);
 
                     let cfg = SkillSimConfig {
@@ -4702,6 +5084,9 @@ fn complete_unfinished_targets(
                         ..Default::default()
                     };
                     if ledger.apply_timed(catalog, step).unwrap_or(false) {
+                        if let Some(last) = ledger.steps.last() {
+                            debit_newly_produced(newly_produced, &last.step.inputs);
+                        }
                         for (k, v) in outputs {
                             *newly_produced.entry(k).or_default() += v;
                         }
@@ -4714,12 +5099,13 @@ fn complete_unfinished_targets(
                         let phase_passives = passive_lane.advance_window(
                             catalog,
                             ledger,
-                            phase_start_h,
+                            active_step_start_h,
                             ledger.elapsed_hours,
                             rng,
                             token,
                         );
                         for d in &phase_passives {
+                            debit_newly_produced(newly_produced, &d.supplies_needed);
                             for (iid, &qty) in &d.expected_outputs {
                                 if qty > 0 {
                                     *newly_produced.entry(iid.clone()).or_default() += qty;
@@ -4757,6 +5143,13 @@ fn complete_unfinished_targets(
                     }
                 }
                 if !made_progress {
+                    emit_support_phase_if_needed(
+                        macro_phases,
+                        ledger,
+                        iter_start_step,
+                        iter_start_h,
+                        format!("Prepare Supplies ({sid})"),
+                    );
                     break;
                 }
             }
@@ -4822,6 +5215,10 @@ fn complete_unfinished_targets(
             let want_prayer = !prayer_excluded
                 && (sid == PRAYER
                     || (prayer_target > 0 && ledger.profile.skill_level(PRAYER) < prayer_target));
+
+            let phase_start_step = ledger.steps.len();
+            let phase_start_h = ledger.elapsed_hours;
+            let lvl_before = ledger.profile.skill_level(&sid);
 
             let mut base_lo = sanitize_loadout_for_ledger(
                 catalog,
@@ -4917,10 +5314,6 @@ fn complete_unfinished_targets(
                     supply_style,
                 );
             }
-
-            let phase_start_step = ledger.steps.len();
-            let phase_start_h = ledger.elapsed_hours;
-            let lvl_before = ledger.profile.skill_level(&sid);
 
             let mut made_progress = false;
             if sid == SLAYER && base_stance_ok {
@@ -5050,6 +5443,9 @@ fn complete_unfinished_targets(
                                 .apply_verified_combat(catalog, &target, step)
                                 .unwrap_or(false)
                             {
+                                if let Some(last) = ledger.steps.last() {
+                                    debit_newly_produced(newly_produced, &last.step.inputs);
+                                }
                                 for (iid, qty) in loot {
                                     *newly_produced.entry(iid).or_default() += qty;
                                 }
@@ -5232,6 +5628,9 @@ fn complete_unfinished_targets(
                                 .apply_verified_combat(catalog, &target, step)
                                 .unwrap_or(false)
                             {
+                                if let Some(last) = ledger.steps.last() {
+                                    debit_newly_produced(newly_produced, &last.step.inputs);
+                                }
                                 for (iid, qty) in loot {
                                     *newly_produced.entry(iid).or_default() += qty;
                                 }
@@ -5253,6 +5652,7 @@ fn complete_unfinished_targets(
                     token,
                 );
                 for d in &phase_passives {
+                    debit_newly_produced(newly_produced, &d.supplies_needed);
                     for (iid, &qty) in &d.expected_outputs {
                         if qty > 0 {
                             *newly_produced.entry(iid.clone()).or_default() += qty;
@@ -5290,6 +5690,13 @@ fn complete_unfinished_targets(
                     passive_directives: phase_passives,
                 });
             } else {
+                emit_support_phase_if_needed(
+                    macro_phases,
+                    ledger,
+                    phase_start_step,
+                    phase_start_h,
+                    format!("Prepare Combat Supplies ({sid})"),
+                );
                 break;
             }
         }
@@ -5316,6 +5723,8 @@ fn complete_unfinished_targets(
             if max_rem_xp <= 1e-6 {
                 break;
             }
+            let chunk_start_step = ledger.steps.len();
+            let chunk_start_h = ledger.elapsed_hours;
             let chunk_h = if max_rem_xp > 1_000_000.0 {
                 240.0
             } else if max_rem_xp > 250_000.0 {
@@ -5379,6 +5788,7 @@ fn complete_unfinished_targets(
                                 excluded_skills,
                                 use_bank,
                                 ledger,
+                                &mut passive_lane.ranching,
                                 newly_produced,
                                 passive_summary,
                                 &supply_id,
@@ -5437,6 +5847,13 @@ fn complete_unfinished_targets(
                 .map(|d| d.duration_hours)
                 .fold(0.0_f64, f64::max);
             if gained_xp <= 0.0 && max_wall <= 1e-6 {
+                emit_support_phase_if_needed(
+                    macro_phases,
+                    ledger,
+                    chunk_start_step,
+                    chunk_start_h,
+                    "Prepare Passive Supplies",
+                );
                 stale_chunks += 1;
                 if stale_chunks >= 2 {
                     break;
@@ -5445,6 +5862,7 @@ fn complete_unfinished_targets(
             }
             stale_chunks = 0;
             for d in &dirs {
+                debit_newly_produced(newly_produced, &d.supplies_needed);
                 for (iid, &qty) in &d.expected_outputs {
                     if qty > 0 {
                         *newly_produced.entry(iid.clone()).or_default() += qty;
@@ -5467,16 +5885,16 @@ fn complete_unfinished_targets(
                 failed_passive_supplies.clear();
                 gp_fund_failed = false;
             }
-            if !skills_advanced.is_empty() || chunk == 0 {
+            if ledger.steps.len() > chunk_start_step || !skills_advanced.is_empty() || chunk == 0 {
                 macro_phases.push(GuidePhase {
                     id: format!("phase-{}", macro_phases.len()),
                     title: "Passive Growth (Farming & Ranching)".into(),
                     summary: format!("{adv_h:.1}h passive growth"),
                     kind: "PassiveSupport".into(),
-                    start_hours: start_h,
+                    start_hours: chunk_start_h,
                     finish_hours: ledger.elapsed_hours,
-                    duration_hours: adv_h,
-                    active_step_start: ledger.steps.len(),
+                    duration_hours: (ledger.elapsed_hours - chunk_start_h).max(0.0),
+                    active_step_start: chunk_start_step,
                     active_step_end: ledger.steps.len(),
                     skills_advanced,
                     target_checkpoints,
@@ -5490,6 +5908,8 @@ fn complete_unfinished_targets(
 
     // ---- Phase D: Post-Passive Herblore (now with Lv 99 Farming herbs + Combat seeds/bones!) ----
     if !post_passive_skills.is_empty() {
+        let prep_start_step = ledger.steps.len();
+        let prep_start_h = ledger.elapsed_hours;
         // Ensure Thieving/Combat have stocked food & GP persisted onto `skill_loadouts` so
         // nested `apply_cached_chain` calls (Craftsman -> EmptyVial, Herbalist -> Seeds, Combat
         // drops) always equip fresh stocked food and never die!
@@ -5541,6 +5961,13 @@ fn complete_unfinished_targets(
                 token,
             );
         }
+        emit_support_phase_if_needed(
+            macro_phases,
+            ledger,
+            prep_start_step,
+            prep_start_h,
+            "Prepare Supplies for Herblore",
+        );
         finish_active_list(
             post_passive_skills,
             ledger,
@@ -5761,14 +6188,8 @@ fn complete_unfinished_targets(
             let newly_unlocked: Vec<String> =
                 ranks_after.difference(&ranks_before).cloned().collect();
             if ledger.steps.len() > phase_start_step || !newly_unlocked.is_empty() {
-                // Record newly produced items from Mastery steps so downstream phases see them.
-                for ps in &ledger.steps[phase_start_step..] {
-                    for (iid, &q) in &ps.step.outputs {
-                        if q > 0 {
-                            *newly_produced.entry(iid.clone()).or_default() += q;
-                        }
-                    }
-                }
+                // Record consumed & newly produced items from Mastery steps so downstream phases see them.
+                sync_newly_produced_steps(&ledger.steps, phase_start_step, newly_produced);
                 let phase_passives = passive_lane.advance_window(
                     catalog,
                     ledger,
@@ -5778,6 +6199,7 @@ fn complete_unfinished_targets(
                     token,
                 );
                 for d in &phase_passives {
+                    debit_newly_produced(newly_produced, &d.supplies_needed);
                     for (iid, &qty) in &d.expected_outputs {
                         if qty > 0 {
                             *newly_produced.entry(iid.clone()).or_default() += qty;
@@ -5849,6 +6271,59 @@ fn complete_unfinished_targets(
     }
 
     Ok(())
+}
+
+/// Ensure `macro_phases` partitions `0..steps.len()` contiguously with zero orphaned
+/// or overlapping step indices.
+fn normalize_contiguous_phases(steps: &[PlanStep], phases: Vec<GuidePhase>) -> Vec<GuidePhase> {
+    let total = steps.len();
+    let mut out: Vec<GuidePhase> = Vec::with_capacity(phases.len() + 2);
+    let mut cursor = 0usize;
+    let make_gap = |lo: usize, hi: usize, idx: usize| -> GuidePhase {
+        let start_h = steps.get(lo).map_or(0.0, |s| s.start_hours);
+        let finish_h = steps
+            .get(hi.saturating_sub(1))
+            .map_or(start_h, |s| s.finish_hours);
+        let dur_h = (finish_h - start_h).max(0.0);
+        let count = hi - lo;
+        GuidePhase {
+            id: format!("phase-{idx}"),
+            title: "Preparation & Support".into(),
+            summary: format!(
+                "{dur_h:.1}h · {count} step{}",
+                if count == 1 { "" } else { "s" }
+            ),
+            kind: "PassiveSupport".into(),
+            start_hours: start_h,
+            finish_hours: finish_h,
+            duration_hours: dur_h,
+            active_step_start: lo,
+            active_step_end: hi,
+            skills_advanced: BTreeMap::new(),
+            target_checkpoints: BTreeMap::new(),
+            synergies: vec![],
+            unlocks_gained: vec![],
+            passive_directives: vec![],
+        }
+    };
+    for mut ph in phases {
+        let start = ph.active_step_start.min(total);
+        let end = ph.active_step_end.clamp(start, total);
+        if start > cursor {
+            out.push(make_gap(cursor, start, out.len()));
+            cursor = start;
+        }
+        let clamped_start = start.max(cursor);
+        let clamped_end = end.max(clamped_start);
+        ph.active_step_start = clamped_start;
+        ph.active_step_end = clamped_end;
+        cursor = clamped_end;
+        out.push(ph);
+    }
+    if cursor < total {
+        out.push(make_gap(cursor, total, out.len()));
+    }
+    out
 }
 
 fn compact_macro_phases(catalog: &GameCatalog, phases: Vec<GuidePhase>) -> Vec<GuidePhase> {
@@ -6005,9 +6480,6 @@ where
     trials.sort_by(|a, b| a.total_hours.total_cmp(&b.total_hours));
     let completed = trials.iter().filter(|t| t.completed).count();
     let n = trials.len();
-    let mean_hours = trials.iter().map(|t| t.total_hours).sum::<f64>() / n as f64;
-    let p10 = trials[(n as f64 * 0.10).floor() as usize].total_hours;
-    let p90 = trials[((n as f64 * 0.90).floor() as usize).min(n - 1)].total_hours;
 
     let mut combat_setups = Vec::new();
     for t in &mut trials {
@@ -6017,17 +6489,35 @@ where
         }
     }
 
-    // Prefer a completed median trial as the representative timeline when any completed!
+    // Prefer completed trials for summary statistics (`mean_hours`, `p10`, `p90`) and
+    // representative median timeline whenever any trial completed!
     let completed_indices: Vec<usize> = trials
         .iter()
         .enumerate()
         .filter(|(_, t)| t.completed)
         .map(|(i, _)| i)
         .collect();
-    let pick_idx = if !completed_indices.is_empty() {
-        completed_indices[completed_indices.len() / 2]
+    let (mean_hours, p10, p90, pick_idx) = if !completed_indices.is_empty() {
+        let c = completed_indices.len();
+        let mean = completed_indices
+            .iter()
+            .map(|&i| trials[i].total_hours)
+            .sum::<f64>()
+            / c as f64;
+        let p10_idx = completed_indices[(c as f64 * 0.10).floor() as usize];
+        let p90_idx = completed_indices[((c as f64 * 0.90).floor() as usize).min(c - 1)];
+        let med_idx = completed_indices[c / 2];
+        (
+            mean,
+            trials[p10_idx].total_hours,
+            trials[p90_idx].total_hours,
+            med_idx,
+        )
     } else {
-        n / 2
+        let mean = trials.iter().map(|t| t.total_hours).sum::<f64>() / n as f64;
+        let p10_val = trials[(n as f64 * 0.10).floor() as usize].total_hours;
+        let p90_val = trials[((n as f64 * 0.90).floor() as usize).min(n - 1)].total_hours;
+        (mean, p10_val, p90_val, n / 2)
     };
     let median = trials.swap_remove(pick_idx);
 

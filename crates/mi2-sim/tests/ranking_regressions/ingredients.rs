@@ -30,7 +30,12 @@ fn a_banked_slow_ingredient_changes_the_most_profitable_mine() {
     fuel.product = item_qty("Fuel");
     fuel.base_interval = 6_000_000.;
     c.mining_recipes.insert(fuel.id.clone(), fuel);
-    c.artisan_recipes.get_mut(BAR).unwrap().ingredients.items.push(item_qty("Fuel"));
+    c.artisan_recipes
+        .get_mut(BAR)
+        .unwrap()
+        .ingredients
+        .items
+        .push(item_qty("Fuel"));
     c.acquisition_index = AcquisitionIndex::build(&c);
     let p = PlayerProfile::default();
     let runner = SimRunner::new(Arc::new(c), p.clone());
@@ -48,11 +53,24 @@ fn a_banked_slow_ingredient_changes_the_most_profitable_mine() {
     req.stage2_trials = 16;
     req.objective = ObjectiveMetric::TrueNetGpPerHr;
     for (bank, winner, rate) in [(0, "Slow", 101. * 60. / 111.), (10, "Balanced", 1000.)] {
-        req.profile.owned_pool.bank_quantities.insert("Fuel".into(), bank);
-        let r = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+        req.profile
+            .owned_pool
+            .bank_quantities
+            .insert("Fuel".into(), bank);
+        let r = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap();
         let ore = r.root.children.iter().find(|n| n.item_id == ORE).unwrap();
-        assert_eq!(ore.source_id, format!("gather:MelvorBase:Mining:{winner}"), "fuel {bank}");
-        assert!((r.true_net_gp_per_hr - rate).abs() < 1e-6, "{} vs {rate}", r.true_net_gp_per_hr);
+        assert_eq!(
+            ore.source_id,
+            format!("gather:MelvorBase:Mining:{winner}"),
+            "fuel {bank}"
+        );
+        assert!(
+            (r.true_net_gp_per_hr - rate).abs() < 1e-6,
+            "{} vs {rate}",
+            r.true_net_gp_per_hr
+        );
     }
 }
 
@@ -93,9 +111,18 @@ fn money_values_the_other_mining_output_only_when_selling_it() {
     req.stage2_trials = 4;
     req.objective = ObjectiveMetric::TrueNetGpPerHr;
     let check = |q: &ChainRequest, mine: &str, rate: f64| {
-        let r = runner.run_chain_two_stage(q, &SimJobToken::new(), |_| {}).unwrap();
-        assert_eq!(r.root.children[0].source_id, format!("gather:MelvorBase:Mining:{mine}"));
-        assert!((r.true_net_gp_per_hr - rate).abs() < 1e-6, "{}", r.true_net_gp_per_hr);
+        let r = runner
+            .run_chain_two_stage(q, &SimJobToken::new(), |_| {})
+            .unwrap();
+        assert_eq!(
+            r.root.children[0].source_id,
+            format!("gather:MelvorBase:Mining:{mine}")
+        );
+        assert!(
+            (r.true_net_gp_per_hr - rate).abs() < 1e-6,
+            "{}",
+            r.true_net_gp_per_hr
+        );
     };
     check(&req, "GemMine", 1020.);
     req.keep_byproducts.insert("Gem".into());
@@ -103,7 +130,10 @@ fn money_values_the_other_mining_output_only_when_selling_it() {
     req.keep_byproducts.clear();
     req.profile.keep_items.insert("Gem".into());
     check(&req, ORE, 30.);
-    req.node_overrides.entry("Gem".into()).or_default().keep_byproduct = Some(false);
+    req.node_overrides
+        .entry("Gem".into())
+        .or_default()
+        .keep_byproduct = Some(false);
     check(&req, "GemMine", 1020.);
 
     // An expensive bar favors the faster mine when sold. Keeping the
@@ -111,11 +141,18 @@ fn money_values_the_other_mining_output_only_when_selling_it() {
     let mut c = runner.catalog().as_ref().clone();
     c.items.get_mut(BAR).unwrap().sells_for.quantity = 1_000;
     let richer = SimRunner::new(Arc::new(c), req.profile.clone());
-    let sell = richer.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+    let sell = richer
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .unwrap();
     assert!((sell.true_net_gp_per_hr - 30_000.).abs() < 1e-6);
     req.keep_byproducts.insert(BAR.into());
-    let keep = richer.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
-    assert_eq!(keep.root.children[0].source_id, "gather:MelvorBase:Mining:GemMine");
+    let keep = richer
+        .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+        .unwrap();
+    assert_eq!(
+        keep.root.children[0].source_id,
+        "gather:MelvorBase:Mining:GemMine"
+    );
     assert!((keep.true_net_gp_per_hr - 1000.).abs() < 1e-6);
 }
 
@@ -158,10 +195,18 @@ fn marginal_prices_settle_before_committing_to_a_supplier() {
     req.mode = CalcMode::TargetQuantity(1);
     req.stage1_trials = 4;
     req.stage2_trials = 4;
-    for objective in [ObjectiveMetric::TrueNetGpPerHr, ObjectiveMetric::TotalXpPerHr] {
+    for objective in [
+        ObjectiveMetric::TrueNetGpPerHr,
+        ObjectiveMetric::TotalXpPerHr,
+    ] {
         req.objective = objective;
-        let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
-        assert_eq!(report.root.children[0].source_id, "gather:MelvorBase:Mining:Mine4", "{objective:?}");
+        let report = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap();
+        assert_eq!(
+            report.root.children[0].source_id, "gather:MelvorBase:Mining:Mine4",
+            "{objective:?}"
+        );
         assert!((report.true_net_gp_per_hr - 90_000.).abs() < 1e-6);
         assert!((report.total_combined_xp_per_hr - 90_000.).abs() < 1e-6);
     }
@@ -200,9 +245,14 @@ fn combined_xp_prices_ingredient_time_at_the_combined_rate() {
             (ObjectiveMetric::TotalXpPerHr, expected),
         ] {
             req.objective = objective;
-            let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+            let report = runner
+                .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+                .unwrap();
             let rate = report.total_combined_xp_per_hr;
-            assert!((rate - combined).abs() < 1e-6, "{objective:?} {mining_xp} gave {rate}");
+            assert!(
+                (rate - combined).abs() < 1e-6,
+                "{objective:?} {mining_xp} gave {rate}"
+            );
         }
     }
 }
@@ -389,7 +439,10 @@ fn xp_order_prices_only_missing_ore_for_the_selected_batch() {
     // A finished bar takes 2 minutes to gather. Smelting it gives 10
     // extra Smithing XP in one minute, plus six minutes per missing ore.
     let mut c = plate_with_fast_bars();
-    c.mining_recipes.get_mut("GatherBars").unwrap().base_interval = 120_000.;
+    c.mining_recipes
+        .get_mut("GatherBars")
+        .unwrap()
+        .base_interval = 120_000.;
     c.acquisition_index = AcquisitionIndex::build(&c);
     let runner = SimRunner::new(Arc::new(c), PlayerProfile::default());
     for ore in [0, 5, 4] {
@@ -407,11 +460,20 @@ fn xp_order_prices_only_missing_ore_for_the_selected_batch() {
         req.stage1_trials = 4;
         req.stage2_trials = 4;
         req.use_bank_for_submaterials = true;
-        for objective in [ObjectiveMetric::EffectiveTargetXpPerHr, ObjectiveMetric::TotalXpPerHr] {
+        for objective in [
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+            ObjectiveMetric::TotalXpPerHr,
+        ] {
             req.objective = objective;
-            let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+            let report = runner
+                .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+                .unwrap();
             let rate = report.effective_target_xp_per_hr;
-            let floor = match ore { 5 => 600., 4 => 375., _ => 200. };
+            let floor = match ore {
+                5 => 600.,
+                4 => 375.,
+                _ => 200.,
+            };
             assert!(rate + 1e-6 >= floor, "{objective:?} {ore} ore gave {rate}");
             assert_eq!(report.goal_completed_trials, Some(4));
         }

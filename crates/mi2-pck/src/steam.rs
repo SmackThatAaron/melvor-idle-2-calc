@@ -14,12 +14,19 @@ const WINDOWS_BINARY_NAMES: &[&str] = &[
     "Melvor Idle 2.exe",
     "MelvorIdle2.windows.x86_64.exe",
 ];
+const MACOS_APP_BUNDLE_NAMES: &[&str] = &[
+    "Melvor Idle 2.app",
+    "MelvorIdle2.app",
+    "Melvor Idle 2 Playtest.app",
+];
+const MACOS_BINARY_NAMES: &[&str] = &["MelvorIdle2", "Melvor Idle 2"];
 const SIBLING_PCK_NAMES: &[&str] = &["MelvorIdle2.pck", "Melvor Idle 2.pck"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SteamPlatform {
     Linux,
     Windows,
+    MacOS,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,17 +245,17 @@ fn find_install_in_library(lib: &Path) -> Option<MelvorInstall> {
 fn find_sibling_pck(dir: &Path, stem: Option<&str>) -> Option<PathBuf> {
     if let Some(s) = stem {
         let exact = dir.join(format!("{s}.pck"));
-        if exact.is_file() {
+        if exact.is_file() && PckArchive::open(&exact).is_ok() {
             return Some(exact);
         }
     }
     for name in SIBLING_PCK_NAMES {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if candidate.is_file() && PckArchive::open(&candidate).is_ok() {
             return Some(candidate);
         }
     }
-    // Fallback: any `.pck` file in the directory (largest first)
+    // Fallback: any valid `.pck` file in the directory (largest first)
     let mut pcks: Vec<(u64, PathBuf)> = fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -269,7 +276,7 @@ fn find_sibling_pck(dir: &Path, stem: Option<&str>) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    pcks.into_iter().next().map(|(_, p)| p)
+    None
 }
 
 fn is_ignored_helper_exe(file_name: &str) -> bool {
@@ -281,6 +288,85 @@ fn is_ignored_helper_exe(file_name: &str) -> bool {
         || lower.contains("vcredist")
         || lower.contains("dotnet")
         || lower.contains("console")
+}
+
+fn resolve_macos_app_bundle(app_dir: &Path) -> Option<MelvorInstall> {
+    if !app_dir.is_dir() {
+        return None;
+    }
+    let contents = app_dir.join("Contents");
+    let resources_dir = contents.join("Resources");
+    if resources_dir.is_dir()
+        && let Some(pck) = find_sibling_pck(&resources_dir, None)
+    {
+        return Some(MelvorInstall {
+            root_dir: app_dir.to_path_buf(),
+            binary_path: pck,
+            platform: SteamPlatform::MacOS,
+        });
+    }
+    let macos_dir = contents.join("MacOS");
+    if macos_dir.is_dir() {
+        for name in MACOS_BINARY_NAMES {
+            let candidate = macos_dir.join(name);
+            if candidate.is_file() && PckArchive::open(&candidate).is_ok() {
+                return Some(MelvorInstall {
+                    root_dir: app_dir.to_path_buf(),
+                    binary_path: candidate,
+                    platform: SteamPlatform::MacOS,
+                });
+            }
+        }
+        let mut bins: Vec<(u64, PathBuf)> = fs::read_dir(&macos_dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .map(|p| {
+                let len = fs::metadata(&p).map_or(0, |m| m.len());
+                (len, p)
+            })
+            .collect();
+        bins.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, candidate) in &bins {
+            if PckArchive::open(candidate).is_ok() {
+                return Some(MelvorInstall {
+                    root_dir: app_dir.to_path_buf(),
+                    binary_path: candidate.clone(),
+                    platform: SteamPlatform::MacOS,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_macos_app_bundle_in_dir(dir: &Path) -> Option<MelvorInstall> {
+    for name in MACOS_APP_BUNDLE_NAMES {
+        let candidate = dir.join(name);
+        if candidate.is_dir()
+            && let Some(install) = resolve_macos_app_bundle(&candidate)
+        {
+            return Some(install);
+        }
+    }
+    let mut apps: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .collect();
+    apps.sort();
+    for app in &apps {
+        if let Some(install) = resolve_macos_app_bundle(app) {
+            return Some(install);
+        }
+    }
+    None
 }
 
 fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
@@ -299,7 +385,35 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
                 .iter()
                 .any(|n| name.eq_ignore_ascii_case(n));
 
+        // Handle macOS Mach-O executable picked inside `*.app/Contents/MacOS/<bin>`.
         if !is_pck && !is_exe && !is_linux_bin {
+            let is_macos_bundle_bin = root_dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("MacOS"))
+                && root_dir
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Contents"));
+            if is_macos_bundle_bin {
+                let contents_dir = root_dir.parent()?;
+                let app_dir = contents_dir.parent().unwrap_or(contents_dir);
+                let resources_dir = contents_dir.join("Resources");
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                let binary_path = if resources_dir.is_dir()
+                    && let Some(pck) = find_sibling_pck(&resources_dir, stem)
+                {
+                    pck
+                } else if PckArchive::open(path).is_ok() {
+                    path.to_path_buf()
+                } else {
+                    return None;
+                };
+                return Some(MelvorInstall {
+                    root_dir: app_dir.to_path_buf(),
+                    binary_path,
+                    platform: SteamPlatform::MacOS,
+                });
+            }
             return None;
         }
 
@@ -324,6 +438,14 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
             path.to_path_buf()
         };
 
+        let root_dir = if platform == SteamPlatform::MacOS
+            && let Some(app_dir) = enclosing_macos_app_bundle(&root_dir)
+        {
+            app_dir
+        } else {
+            root_dir
+        };
+
         return Some(MelvorInstall {
             root_dir,
             binary_path,
@@ -335,13 +457,36 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
         return None;
     }
 
+    // 0. If user selected a macOS `.app` bundle directly, resolve inside it.
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return resolve_macos_app_bundle(path);
+    }
+
     // 1. Prefer a sibling `.pck` when present (non-embedded Godot export).
     if let Some(pck) = find_sibling_pck(path, None) {
+        let platform = infer_platform_in_dir(path);
+        let root_dir = if platform == SteamPlatform::MacOS
+            && let Some(app_dir) = enclosing_macos_app_bundle(path)
+        {
+            app_dir
+        } else {
+            path.to_path_buf()
+        };
         return Some(MelvorInstall {
-            root_dir: path.to_path_buf(),
+            root_dir,
             binary_path: pck,
-            platform: infer_platform_in_dir(path),
+            platform,
         });
+    }
+
+    // 1b. On macOS, prioritize `.app` bundles inside the game directory.
+    if cfg!(target_os = "macos")
+        && let Some(install) = find_macos_app_bundle_in_dir(path)
+    {
+        return Some(install);
     }
 
     // 2. Check known executable names on the current platform first, then cross-platform.
@@ -371,6 +516,13 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
                 platform,
             });
         }
+    }
+
+    // 2b. On non-macOS hosts, also check `.app` bundles for cross-platform installs/tests.
+    if !cfg!(target_os = "macos")
+        && let Some(install) = find_macos_app_bundle_in_dir(path)
+    {
+        return Some(install);
     }
 
     // 3. Dynamic scan: find any `.exe` or `.x86_64` in `path` containing a valid Godot PCK
@@ -411,7 +563,36 @@ fn resolve_install_from_path(path: &Path) -> Option<MelvorInstall> {
     None
 }
 
+fn enclosing_macos_app_bundle(dir: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = dir.components().collect();
+    let mut built = PathBuf::new();
+    for (idx, comp) in comps.iter().enumerate() {
+        built.push(comp.as_os_str());
+        let is_app = Path::new(comp.as_os_str())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+        if is_app
+            && comps
+                .get(idx + 1)
+                .is_some_and(|next| next.as_os_str().eq_ignore_ascii_case("Contents"))
+        {
+            return Some(built);
+        }
+    }
+    None
+}
+
 fn infer_platform_in_dir(dir: &Path) -> SteamPlatform {
+    let has_any_app = || {
+        fs::read_dir(dir).ok().is_some_and(|rd| {
+            rd.flatten().any(|e| {
+                e.path().is_dir()
+                    && e.path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            })
+        })
+    };
     let has_any_exe = || {
         fs::read_dir(dir).ok().is_some_and(|rd| {
             rd.flatten().any(|e| {
@@ -426,8 +607,12 @@ fn infer_platform_in_dir(dir: &Path) -> SteamPlatform {
         SteamPlatform::Windows
     } else if LINUX_BINARY_NAMES.iter().any(|n| dir.join(n).is_file()) {
         SteamPlatform::Linux
+    } else if enclosing_macos_app_bundle(dir).is_some() || has_any_app() {
+        SteamPlatform::MacOS
     } else if cfg!(windows) || has_any_exe() {
         SteamPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        SteamPlatform::MacOS
     } else {
         SteamPlatform::Linux
     }
@@ -498,7 +683,37 @@ fn platform_steam_roots() -> Vec<PathBuf> {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Library/Application Support/Steam"));
+        }
+        if let Ok(volumes) = fs::read_dir("/Volumes") {
+            let mut vol_paths: Vec<PathBuf> = volumes
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with('.') {
+                        return None;
+                    }
+                    let p = e.path();
+                    p.is_dir().then_some(p)
+                })
+                .collect();
+            vol_paths.sort();
+            for vol in vol_paths {
+                for sub in ["SteamLibrary", "Steam"] {
+                    let cand = vol.join(sub);
+                    if cand.is_dir() {
+                        roots.push(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         if let Some(home) = dirs::home_dir() {
             roots.push(home.join("Library/Application Support/Steam"));

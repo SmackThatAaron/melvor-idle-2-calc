@@ -566,8 +566,33 @@ impl AppState {
             imported.profile.preferred_sources = existing.preferred_sources;
             imported.profile.time_weather = existing.time_weather;
             imported.profile.farming.displace_global_buffs = existing.farming.displace_global_buffs;
+            imported.profile.farming.manual_checkin_lag_hours =
+                existing.farming.manual_checkin_lag_hours;
+            imported.profile.farming.default_compost_item = existing.farming.default_compost_item;
+            imported.profile.farming.default_water_plots = existing.farming.default_water_plots;
             imported.profile.ranching.displace_global_buffs =
                 existing.ranching.displace_global_buffs;
+            imported.profile.ranching.manual_checkin_lag_hours =
+                existing.ranching.manual_checkin_lag_hours;
+            imported.profile.slayer_preferences.global_skip_enemies =
+                existing.slayer_preferences.global_skip_enemies;
+            imported.profile.slayer_preferences.enemy_loadouts =
+                existing.slayer_preferences.enemy_loadouts;
+            for (master_id, existing_master) in existing.slayer_preferences.masters {
+                if existing_master.skipped_enemies.is_empty()
+                    && existing_master.extended_enemies.is_empty()
+                {
+                    continue;
+                }
+                let entry = imported
+                    .profile
+                    .slayer_preferences
+                    .masters
+                    .entry(master_id)
+                    .or_default();
+                entry.skipped_enemies = existing_master.skipped_enemies;
+                entry.extended_enemies = existing_master.extended_enemies;
+            }
         }
         if save_to_profiles {
             save_profile_atomic(&self.paths.profiles_dir, &imported.profile)
@@ -1283,22 +1308,27 @@ pub async fn prewarm_skill_rankings(
     req: RankingRequest,
 ) -> Result<Vec<SkillRankingRow>, String> {
     use tauri::Emitter;
-    let token = state.jobs().bump_next_token(SimChannel::Prewarm);
+    let channel = SimChannel::Prewarm;
+    let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
     let throttle = ProgressThrottle::new(100);
     run_blocking(move || {
         st.bg_pool.install(|| {
+            st.jobs().wait_emit_barrier(channel);
+            let st_emit = Arc::clone(&st);
             st.prewarm_skill_rankings_with_token(req, token, move |done, total, name| {
                 if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
-                    let _ = app.emit(
-                        crate::jobs::EVENT_PREWARM_PROGRESS,
-                        crate::jobs::PrewarmProgressPayload {
-                            done,
-                            total,
-                            current_name: name.to_string(),
-                        },
-                    );
+                    st_emit.jobs().emit_with_barrier(channel, &emit_token, || {
+                        let _ = app.emit(
+                            crate::jobs::EVENT_PREWARM_PROGRESS,
+                            crate::jobs::PrewarmProgressPayload {
+                                done,
+                                total,
+                                current_name: name.to_string(),
+                            },
+                        );
+                    });
                 }
             })
         })
@@ -1313,7 +1343,11 @@ pub async fn prewarm_upgrade_roi(
 ) -> Result<UpgradeRoiReport, String> {
     let token = state.jobs().bump_next_token(SimChannel::Prewarm);
     let st = Arc::clone(state.inner());
-    run_blocking(move || st.bg_pool.install(|| st.evaluate_upgrade_roi_with_token(req, token))).await
+    run_blocking(move || {
+        st.bg_pool
+            .install(|| st.evaluate_upgrade_roi_with_token(req, token))
+    })
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1395,23 +1429,28 @@ pub async fn plan_mastery_rush(
     req: MasteryRushRequest,
 ) -> Result<MasteryRushReport, String> {
     use tauri::Emitter;
-    let token = state.jobs().bump_next_token(CHANNEL_MASTERY_RUSH);
+    let channel = CHANNEL_MASTERY_RUSH;
+    let token = state.jobs().bump_next_token(channel);
     let st = Arc::clone(state.inner());
     let emit_token = token.clone();
     let skill_id = req.skill_id.clone();
     let throttle = ProgressThrottle::new(100);
     run_blocking(move || {
+        st.jobs().wait_emit_barrier(channel);
+        let st_emit = Arc::clone(&st);
         st.plan_mastery_rush_with_token(req, token, move |done, total, phase| {
             if !emit_token.is_cancelled() && throttle.should_emit(done, total) {
-                let _ = app.emit(
-                    crate::jobs::EVENT_MASTERY_PROGRESS,
-                    crate::jobs::MasteryProgressPayload {
-                        skill_id: skill_id.clone(),
-                        done,
-                        total,
-                        phase: phase.to_string(),
-                    },
-                );
+                st_emit.jobs().emit_with_barrier(channel, &emit_token, || {
+                    let _ = app.emit(
+                        crate::jobs::EVENT_MASTERY_PROGRESS,
+                        crate::jobs::MasteryProgressPayload {
+                            skill_id: skill_id.clone(),
+                            done,
+                            total,
+                            phase: phase.to_string(),
+                        },
+                    );
+                });
             }
         })
     })
@@ -1566,13 +1605,25 @@ mod tests {
     fn progress_throttle_allows_endpoints_and_rate_limits_middle() {
         let throttle = ProgressThrottle::new(120);
         assert!(throttle.should_emit(0, 100), "initial progress must emit");
-        assert!(!throttle.should_emit(1, 100), "immediate follow-up must throttle");
-        assert!(!throttle.should_emit(50, 100), "burst middle update must throttle");
+        assert!(
+            !throttle.should_emit(1, 100),
+            "immediate follow-up must throttle"
+        );
+        assert!(
+            !throttle.should_emit(50, 100),
+            "burst middle update must throttle"
+        );
         assert!(throttle.should_emit(100, 100), "final completion must emit");
 
         let short = ProgressThrottle::new(20);
-        assert!(short.should_emit(1, 10), "first non-zero update must emit when unset");
-        assert!(!short.should_emit(2, 10), "update inside window must throttle");
+        assert!(
+            short.should_emit(1, 10),
+            "first non-zero update must emit when unset"
+        );
+        assert!(
+            !short.should_emit(2, 10),
+            "update inside window must throttle"
+        );
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert!(short.should_emit(3, 10), "update after window must emit");
     }
@@ -1597,7 +1648,13 @@ mod tests {
             "expected background pool thread prefix, got {thread_name}"
         );
         let expected_max = std::thread::available_parallelism()
-            .map(|n| if n.get() >= 4 { (n.get() / 2).max(1) } else { 1 })
+            .map(|n| {
+                if n.get() >= 4 {
+                    (n.get() / 2).max(1)
+                } else {
+                    1
+                }
+            })
             .unwrap_or(1);
         assert_eq!(state.bg_pool().current_num_threads(), expected_max);
     }

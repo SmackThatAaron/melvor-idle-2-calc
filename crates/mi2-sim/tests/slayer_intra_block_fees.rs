@@ -103,11 +103,17 @@ fn synthetic_slayer_fixture(starting_food: u64) -> (GameCatalog, PlayerProfile) 
         },
     );
 
-    catalog.attacks.insert("test:PlayerHit".into(), fixed_attack("test:PlayerHit", 35));
-    catalog.attacks.insert("test:EnemyPoke".into(), fixed_attack("test:EnemyPoke", 15));
+    catalog
+        .attacks
+        .insert("test:PlayerHit".into(), fixed_attack("test:PlayerHit", 35));
+    catalog
+        .attacks
+        .insert("test:EnemyPoke".into(), fixed_attack("test:EnemyPoke", 15));
 
     let mut sword_stats = CombatStatsBlock::default();
-    sword_stats.stats.insert("MelvorBase:AttackInterval".into(), 1000.0);
+    sword_stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 1000.0);
     catalog.items.insert(
         SWORD.into(),
         Item {
@@ -313,7 +319,9 @@ fn synthetic_slayer_fixture(starting_food: u64) -> (GameCatalog, PlayerProfile) 
     profile.owned_pool.owned_items.insert(SWORD.into());
     if starting_food > 0 {
         profile.owned_pool.set_bank_quantity(FOOD, starting_food);
-        profile.owned_pool.set_consumable_quantity(FOOD, starting_food);
+        profile
+            .owned_pool
+            .set_consumable_quantity(FOOD, starting_food);
     }
 
     let loadout = SkillLoadout {
@@ -343,13 +351,22 @@ fn earlier_food_drops_reduce_the_bank_order_and_the_surplus_together() {
     let (catalog, profile) = synthetic_slayer_fixture(10);
     let mut with_food = catalog.clone();
     for id in [ATTACKER, SKIPPED] {
-        with_food.enemies.get_mut(id).unwrap().drops.fixed_items.push(ItemRange {
-            item_id: FOOD.into(),
-            min_quantity: 10,
-            max_quantity: 10,
-        });
+        with_food
+            .enemies
+            .get_mut(id)
+            .unwrap()
+            .drops
+            .fixed_items
+            .push(ItemRange {
+                item_id: FOOD.into(),
+                min_quantity: 10,
+                max_quantity: 10,
+            });
     }
-    for target in [CombatTarget::Enemy(ATTACKER.into()), CombatTarget::SlayerMaster(MASTER.into())] {
+    for target in [
+        CombatTarget::Enemy(ATTACKER.into()),
+        CombatTarget::SlayerMaster(MASTER.into()),
+    ] {
         let block = |c: &GameCatalog| {
             let req = CombatBlockRequest {
                 target: target.clone(),
@@ -359,17 +376,34 @@ fn earlier_food_drops_reduce_the_bank_order_and_the_surplus_together() {
                 ..Default::default()
             };
             plan_combat_block(c, &profile, &req, &SimJobToken::new())
-                .unwrap().candidates.remove(0)
+                .unwrap()
+                .candidates
+                .remove(0)
         };
         let plain = block(&catalog);
         let drops = block(&with_food);
         assert!(drops.feasible, "{target:?} {:?}", drops.actionable_reasons);
         assert!(plain.recommended_stock.items[FOOD] > 10);
-        assert!(drops.recommended_stock.items.get(FOOD).copied().unwrap_or(0) <= 10);
+        assert!(
+            drops
+                .recommended_stock
+                .items
+                .get(FOOD)
+                .copied()
+                .unwrap_or(0)
+                <= 10
+        );
         let input = |c: &mi2_sim::planner::combat::CombatBlockCandidate| {
-            c.validation.average_items_consumed.get(FOOD).copied().unwrap_or(0.)
+            c.validation
+                .average_items_consumed
+                .get(FOOD)
+                .copied()
+                .unwrap_or(0.)
         };
-        assert_eq!(drops.validation.average_kills, plain.validation.average_kills);
+        assert_eq!(
+            drops.validation.average_kills,
+            plain.validation.average_kills
+        );
         let total = drops.validation.average_kills * 10.;
         let available = drops.validation.average_items_looted[FOOD];
         assert!(available < total);
@@ -391,7 +425,11 @@ fn slayer_master_plan_route_succeeds_when_intra_block_coins_fund_fees() {
     };
     let block = plan_combat_block(&catalog, &profile, &block_req, &SimJobToken::new()).unwrap();
     let cand = block.candidates.first().expect("slayer block candidate");
-    assert!(cand.feasible, "block should be feasible: {:?}", cand.actionable_reasons);
+    assert!(
+        cand.feasible,
+        "block should be feasible: {:?}",
+        cand.actionable_reasons
+    );
     assert_eq!(cand.validation.coverage, 1.0);
     let avg_gained = cand
         .validation
@@ -449,7 +487,10 @@ fn slayer_master_plan_route_succeeds_when_intra_block_coins_fund_fees() {
     };
     assert!(step.step.complete);
     let food_spent = step.step.inputs.get(FOOD).copied().unwrap_or(0);
-    assert!(food_spent > 0, "expected real food consumption during block");
+    assert!(
+        food_spent > 0,
+        "expected real food consumption during block"
+    );
     let gained = step.step.currencies_gained.get(SC).copied().unwrap_or(0);
     let spent = step.step.currencies_spent.get(SC).copied().unwrap_or(0);
     assert!(
@@ -521,8 +562,18 @@ fn slayer_master_mastery_plan_route_funds_fees_intra_block_and_preserves_gross_r
         .iter()
         .find(|s| s.step.activity_id == MASTER)
         .unwrap_or_else(|| panic!("missing slayer combat step: {:?}", route.steps));
-    let gained = combat_step.step.currencies_gained.get(SC).copied().unwrap_or(0);
-    let spent = combat_step.step.currencies_spent.get(SC).copied().unwrap_or(0);
+    let gained = combat_step
+        .step
+        .currencies_gained
+        .get(SC)
+        .copied()
+        .unwrap_or(0);
+    let spent = combat_step
+        .step
+        .currencies_spent
+        .get(SC)
+        .copied()
+        .unwrap_or(0);
     assert!(
         gained > spent && spent > 0,
         "expected mastery slayer replay to preserve gross coins ({gained}) and fees ({spent})"
@@ -726,11 +777,17 @@ fn food_purchase_changes_the_starting_wallet_for_slayer_task_selection() {
                 display_requirements: vec![],
                 costs: mi2_data::CostBundle {
                     items: vec![],
-                    currencies: vec![CurrencyQty { currency_id: SC.into(), quantity: 5 }],
+                    currencies: vec![CurrencyQty {
+                        currency_id: SC.into(),
+                        quantity: 5,
+                    }],
                 },
                 provides: Default::default(),
             };
-            pack.provides.items.push(mi2_data::ItemQty { item_id: FOOD.into(), quantity: 500 });
+            pack.provides.items.push(mi2_data::ItemQty {
+                item_id: FOOD.into(),
+                quantity: 500,
+            });
             catalog.shop_purchases.insert(pack.id.clone(), pack);
             catalog.acquisition_index = AcquisitionIndex::build(&catalog);
         }
@@ -752,15 +809,37 @@ fn food_purchase_changes_the_starting_wallet_for_slayer_task_selection() {
     };
     let stocked = run(false);
     let bought = run(true);
-    let paid = bought.fastest.as_ref().unwrap_or_else(|| panic!("{:?}", bought.rejected));
-    assert!(paid.steps.iter().any(|s| s.step.outputs.get(FOOD) == Some(&500)
-        && s.step.currencies_spent.get(SC) == Some(&5)));
+    let paid = bought
+        .fastest
+        .as_ref()
+        .unwrap_or_else(|| panic!("{:?}", bought.rejected));
+    assert!(
+        paid.steps
+            .iter()
+            .any(|s| s.step.outputs.get(FOOD) == Some(&500)
+                && s.step.currencies_spent.get(SC) == Some(&5))
+    );
     let expected = &stocked.combat[0];
     let actual = &bought.combat[0];
-    assert_eq!(actual.validation.average_currency_consumed, expected.validation.average_currency_consumed);
+    assert_eq!(
+        actual.validation.average_currency_consumed,
+        expected.validation.average_currency_consumed
+    );
     assert_eq!(actual.validation, expected.validation);
     assert_eq!(actual.recommended_stock, expected.recommended_stock);
-    assert_eq!(actual.additional_stock.items[FOOD], actual.recommended_stock.items[FOOD]);
-    assert_eq!(paid.steps.last().unwrap().step.currencies_spent,
-        stocked.fastest.unwrap().steps.last().unwrap().step.currencies_spent);
+    assert_eq!(
+        actual.additional_stock.items[FOOD],
+        actual.recommended_stock.items[FOOD]
+    );
+    assert_eq!(
+        paid.steps.last().unwrap().step.currencies_spent,
+        stocked
+            .fastest
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .step
+            .currencies_spent
+    );
 }

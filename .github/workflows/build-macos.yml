@@ -1,0 +1,62 @@
+name: Build Signed macOS Universal Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref/branch/tag to build (defaults to current branch)"
+        required: false
+        default: ""
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build signed macOS universal bundles (.dmg + .app.tar.gz + .sig)
+        env:
+          CI: "true"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+
+      - name: Stage signed macOS artifacts
+        run: |
+          mkdir -p dist-macos
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg dist-macos/
+          cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz* dist-macos/
+          ls -lh dist-macos/
+          test -n "$(find dist-macos -maxdepth 1 -type f -name '*.dmg' -print -quit)"
+          test -n "$(find dist-macos -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)"
+          test -n "$(find dist-macos -maxdepth 1 -type f -name '*.app.tar.gz.sig' -print -quit)"
+
+      - name: Upload macOS universal installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal-installer
+          path: dist-macos/*
+          if-no-files-found: error
+          retention-days: 14

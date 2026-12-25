@@ -425,7 +425,8 @@ fn hit_risk_accounts_for_an_attacks_active_damage_buff() {
     };
     let starting =
         build_encounter_summary(&catalog, &profile, &loadout, enemy_id, None, false).unwrap();
-    assert!(!starting.lethal_oneshot_warning);
+    assert!(starting.lethal_oneshot_warning);
+    assert!(starting.enemy_worst_case_hit as f64 > starting.auto_eat_safe_max_hit);
     let out = simulate_combat_trial(
         &catalog,
         &profile,

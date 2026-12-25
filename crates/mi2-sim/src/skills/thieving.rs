@@ -7,7 +7,10 @@ use mi2_data::requirements::{
 };
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::chain::{ActiveBuffSummary, ActivityDropSummary, is_gp_currency, item_drop_value_gp, summarize_active_buffs};
+use crate::chain::{
+    ActiveBuffSummary, ActivityDropSummary, is_gp_currency, item_drop_value_gp,
+    summarize_active_buffs,
+};
 use crate::skills::{
     SimRuntime, SkillActionTarget, SkillSimConfig, SkillTrialOutcome, StopReason, TriggerEvent,
     next_inclusive_i64, roll_chance, roll_weighted,
@@ -357,8 +360,7 @@ fn accumulate_pickpocket_ev(
         && st.currency_loot_chance > 0.0
         && is_gp_currency(curr_id)
     {
-        *per_success_gp +=
-            scale * st.currency_loot_chance * 0.5 * (*min_q as f64 + *max_q as f64);
+        *per_success_gp += scale * st.currency_loot_chance * 0.5 * (*min_q as f64 + *max_q as f64);
     }
     accumulate_table_ev(
         &recipe.common_drop_table,
@@ -996,9 +998,15 @@ mod tests {
             ignore_completion: false,
         };
         catalog.items.insert("i:ComA".into(), mk_item("i:ComA", 20));
-        catalog.items.insert("i:RareA".into(), mk_item("i:RareA", 100));
-        catalog.items.insert("i:CompA".into(), mk_item("i:CompA", 500));
-        catalog.items.insert("i:PeerCom".into(), mk_item("i:PeerCom", 80));
+        catalog
+            .items
+            .insert("i:RareA".into(), mk_item("i:RareA", 100));
+        catalog
+            .items
+            .insert("i:CompA".into(), mk_item("i:CompA", 500));
+        catalog
+            .items
+            .insert("i:PeerCom".into(), mk_item("i:PeerCom", 80));
         catalog.items.insert("i:Gem".into(), mk_item("i:Gem", 400));
         catalog.items.insert(
             "i:Box".into(),
@@ -1084,7 +1092,7 @@ mod tests {
                                     stat: StatKey {
                                         stats_type: "MelvorBase:ThievingAction".into(),
                                         name: "SameAreaPickpocketChance".into(),
-                                        },
+                                    },
                                     value: 0.50,
                                     local_context: None,
                                     from_context: None,
@@ -1185,7 +1193,9 @@ mod tests {
             access_requirements: vec![],
             display_requirements: vec![],
         };
-        catalog.thieving_recipes.insert(main.id.clone(), main.clone());
+        catalog
+            .thieving_recipes
+            .insert(main.id.clone(), main.clone());
         catalog.thieving_recipes.insert(peer.id.clone(), peer);
 
         let mut profile = PlayerProfile::default();
@@ -1197,12 +1207,20 @@ mod tests {
             .insert("MelvorBase:ThievingTool".into(), "i:Charm".into());
 
         let an = evaluate_thieving_analytical(&catalog, &profile, &loadout, &main);
-        assert!(an.drops.iter().any(|d| d.item_id == "i:Box" && d.is_openable_ev && (d.unit_gp - 400.0).abs() < 1e-6));
+        assert!(
+            an.drops.iter().any(|d| d.item_id == "i:Box"
+                && d.is_openable_ev
+                && (d.unit_gp - 400.0).abs() < 1e-6)
+        );
         assert!(an.drops.iter().any(|d| d.item_id == "i:PeerCom"));
         assert!(an.drops.iter().any(|d| d.item_id == "i:CompA"));
         assert!(an.drops.iter().any(|d| d.item_id == "i:RareA"));
         assert!(an.drops.iter().any(|d| d.item_id == "i:ComA"));
-        assert!(an.drops.iter().any(|d| d.item_id == "MelvorBase:GoldPieces"));
+        assert!(
+            an.drops
+                .iter()
+                .any(|d| d.item_id == "MelvorBase:GoldPieces")
+        );
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1234_5678);
         let cfg = SkillSimConfig {
@@ -1216,9 +1234,15 @@ mod tests {
         let target = SkillActionTarget::Thieving {
             recipe_id: main.id.clone(),
         };
-        let res = simulate_thieving(&catalog, &profile, &loadout, &target, &main.id, &cfg, &mut rng, None);
+        let res = simulate_thieving(
+            &catalog, &profile, &loadout, &target, &main.id, &cfg, &mut rng, None,
+        );
         let h = res.elapsed_hours;
-        let sim_gp_hr = (res.currency_gained.get("MelvorBase:GoldPieces").copied().unwrap_or(0) as f64
+        let sim_gp_hr = (res
+            .currency_gained
+            .get("MelvorBase:GoldPieces")
+            .copied()
+            .unwrap_or(0) as f64
             + res
                 .items_produced
                 .iter()
@@ -1226,10 +1250,23 @@ mod tests {
                 .map(|(k, &q)| q as f64 * item_drop_value_gp(&catalog, k).0)
                 .sum::<f64>())
             / h;
-        let sim_xp_hr = res.xp_gained.get("MelvorBase:Thieving").copied().unwrap_or(0.0) / h;
+        let sim_xp_hr = res
+            .xp_gained
+            .get("MelvorBase:Thieving")
+            .copied()
+            .unwrap_or(0.0)
+            / h;
         let gp_rel = (sim_gp_hr - an.gross_gp_per_hr).abs() / an.gross_gp_per_hr;
         let xp_rel = (sim_xp_hr - an.xp_per_hr).abs() / an.xp_per_hr;
-        assert!(gp_rel < 0.01, "GP/hr mismatch: sim={sim_gp_hr:.1} vs an={:.1} ({gp_rel:.4})", an.gross_gp_per_hr);
-        assert!(xp_rel < 0.01, "XP/hr mismatch: sim={sim_xp_hr:.1} vs an={:.1} ({xp_rel:.4})", an.xp_per_hr);
+        assert!(
+            gp_rel < 0.01,
+            "GP/hr mismatch: sim={sim_gp_hr:.1} vs an={:.1} ({gp_rel:.4})",
+            an.gross_gp_per_hr
+        );
+        assert!(
+            xp_rel < 0.01,
+            "XP/hr mismatch: sim={sim_xp_hr:.1} vs an={:.1} ({xp_rel:.4})",
+            an.xp_per_hr
+        );
     }
 }

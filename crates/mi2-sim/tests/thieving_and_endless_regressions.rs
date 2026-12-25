@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::profile::{
     ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout, SkillProgress,
 };
-use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ComponentModifier, CookingRecipe, CostBundle, CurrencyQty, CurrencyRange, FoodCapability,
@@ -79,12 +79,18 @@ fn synthetic_meat_bait_is_never_endless_while_core_producers_are_endless() {
     ] {
         c.skills.insert(id.into(), mk_skill(id, name));
     }
-    c.items
-        .insert("MelvorBase:NormalLog".into(), mk_item("MelvorBase:NormalLog", "Normal Log", 2));
-    c.items
-        .insert("MelvorBase:RawMeat".into(), mk_item("MelvorBase:RawMeat", "Raw Meat", 1));
-    c.items
-        .insert("MelvorBase:MeatBait".into(), mk_item("MelvorBase:MeatBait", "Meat Bait", 5));
+    c.items.insert(
+        "MelvorBase:NormalLog".into(),
+        mk_item("MelvorBase:NormalLog", "Normal Log", 2),
+    );
+    c.items.insert(
+        "MelvorBase:RawMeat".into(),
+        mk_item("MelvorBase:RawMeat", "Raw Meat", 1),
+    );
+    c.items.insert(
+        "MelvorBase:MeatBait".into(),
+        mk_item("MelvorBase:MeatBait", "Meat Bait", 5),
+    );
 
     c.woodcutting_recipes.insert(
         "MelvorBase:NormalTree".into(),
@@ -194,8 +200,13 @@ fn synthetic_meat_bait_is_never_endless_while_core_producers_are_endless() {
     profile.set_skill_level("MelvorBase:Woodcutting", 50);
     profile.set_skill_level("MelvorBase:Cooking", 50);
     profile.set_skill_level("MelvorBase:Ranching", 50);
-    profile.owned_pool.set_consumable_quantity("MelvorBase:RawMeat", 300);
-    profile.ranching.unlocked_lands.insert("MelvorBase:Land1".into());
+    profile
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:RawMeat", 300);
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("MelvorBase:Land1".into());
     profile.ranching.enclosures.insert(
         "MelvorBase:Land1".into(),
         mi2_data::profile::RanchingEnclosureAssignment {
@@ -242,7 +253,11 @@ fn synthetic_meat_bait_is_never_endless_while_core_producers_are_endless() {
                 bait.sustainable_hours.is_none(),
                 "Renewable No-Bank MeatBait should have sustainable_hours=None: {bait:?}"
             );
-            assert!(bait.blocked_reason.is_none(), "MeatBait blocked={:?}", bait.blocked_reason);
+            assert!(
+                bait.blocked_reason.is_none(),
+                "MeatBait blocked={:?}",
+                bait.blocked_reason
+            );
         }
 
         let wc_rows = runner
@@ -267,7 +282,10 @@ fn synthetic_meat_bait_is_never_endless_while_core_producers_are_endless() {
             .iter()
             .find(|r| r.target_id == "MelvorBase:NormalTree")
             .expect("NormalTree row");
-        assert!(tree.is_endless, "NormalTree core producer must be Endless: {tree:?}");
+        assert!(
+            tree.is_endless,
+            "NormalTree core producer must be Endless: {tree:?}"
+        );
 
         let ranch_rows = runner
             .rank_skill_methods_with_config(
@@ -291,17 +309,24 @@ fn synthetic_meat_bait_is_never_endless_while_core_producers_are_endless() {
             .iter()
             .find(|r| r.target_id == "MelvorBase:Sheep")
             .expect("Sheep row");
-        assert!(sheep.is_endless, "Zero-feed Sheep core producer must be Endless: {sheep:?}");
+        assert!(
+            sheep.is_endless,
+            "Zero-feed Sheep core producer must be Endless: {sheep:?}"
+        );
     }
 }
 
 #[test]
 fn synthetic_thieving_exact_ev_lethal_gate_fixed_duration_and_per_target_opt() {
     let mut c = GameCatalog::default();
-    c.skills
-        .insert("MelvorBase:Thieving".into(), mk_skill("MelvorBase:Thieving", "Thieving"));
-    c.skills
-        .insert("MelvorBase:Hitpoints".into(), mk_skill("MelvorBase:Hitpoints", "Hitpoints"));
+    c.skills.insert(
+        "MelvorBase:Thieving".into(),
+        mk_skill("MelvorBase:Thieving", "Thieving"),
+    );
+    c.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        mk_skill("MelvorBase:Hitpoints", "Hitpoints"),
+    );
     c.toolbelt_slots.insert(
         "MelvorBase:ThievingTool".into(),
         ToolbeltSlot {
@@ -323,7 +348,8 @@ fn synthetic_thieving_exact_ev_lethal_gate_fixed_duration_and_per_target_opt() {
         },
     );
 
-    c.items.insert("i:RareLoot".into(), mk_item("i:RareLoot", "Rare Loot", 200));
+    c.items
+        .insert("i:RareLoot".into(), mk_item("i:RareLoot", "Rare Loot", 200));
     c.items.insert("i:Gem".into(), mk_item("i:Gem", "Gem", 500));
     c.items.insert(
         "i:Chest".into(),
@@ -580,9 +606,12 @@ fn synthetic_thieving_exact_ev_lethal_gate_fixed_duration_and_per_target_opt() {
         access_requirements: vec![],
         display_requirements: vec![],
     };
-    c.thieving_recipes.insert(safe_npc.id.clone(), safe_npc.clone());
-    c.thieving_recipes.insert(hard_npc.id.clone(), hard_npc.clone());
-    c.thieving_recipes.insert(deadly_npc.id.clone(), deadly_npc.clone());
+    c.thieving_recipes
+        .insert(safe_npc.id.clone(), safe_npc.clone());
+    c.thieving_recipes
+        .insert(hard_npc.id.clone(), hard_npc.clone());
+    c.thieving_recipes
+        .insert(deadly_npc.id.clone(), deadly_npc.clone());
     c.acquisition_index = AcquisitionIndex::build(&c);
 
     let mut profile = PlayerProfile::default();
@@ -595,7 +624,9 @@ fn synthetic_thieving_exact_ev_lethal_gate_fixed_duration_and_per_target_opt() {
         food: Some(ConsumableSlotConfig::new("i:Food", DepletionMode::Deplete)),
         ..Default::default()
     };
-    profile.skill_loadouts.insert("MelvorBase:Thieving".into(), lo);
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Thieving".into(), lo);
 
     let runner = SimRunner::new(Arc::new(c.clone()), profile.clone());
     let token = SimJobToken::new();
@@ -625,25 +656,35 @@ fn synthetic_thieving_exact_ev_lethal_gate_fixed_duration_and_per_target_opt() {
         .clone()
         .unwrap_or_else(|| profile.loadout_for_skill("MelvorBase:Thieving"));
     let an_safe = evaluate_thieving_analytical(&c, &profile, &safe_lo, &safe_npc);
-    assert!(safe_row.is_endless, "100%-safe NPC with zero food consumed must be Endless");
+    assert!(
+        safe_row.is_endless,
+        "100%-safe NPC with zero food consumed must be Endless"
+    );
     assert!(
         (safe_row.active_hours - 24.0).abs() < 0.05,
         "100%-safe NPC must run full 24h in No Bank mode even with food equipped (got {})",
         safe_row.active_hours
     );
     assert!(
-        (safe_row.true_net_gp_per_hr - an_safe.gross_gp_per_hr).abs() / an_safe.gross_gp_per_hr < 0.005,
+        (safe_row.true_net_gp_per_hr - an_safe.gross_gp_per_hr).abs() / an_safe.gross_gp_per_hr
+            < 0.005,
         "SafeNPC GP/hr ({}) must match exact analytical EV ({})",
         safe_row.true_net_gp_per_hr,
         an_safe.gross_gp_per_hr
     );
     assert!(
-        safe_row.drops.iter().any(|d| d.item_id == "i:Chest" && d.is_openable_ev),
+        safe_row
+            .drops
+            .iter()
+            .any(|d| d.item_id == "i:Chest" && d.is_openable_ev),
         "Rare openable Chest must appear in drops with EV flag"
     );
 
     // 2. Per-target Best Owned picks FancyTop on SafeNPC (100% safe anyway) and StealthCloak on HardNPC!
-    let safe_torso = safe_lo.toolbelt.get("MelvorBase:ThievingTorso").map(String::as_str);
+    let safe_torso = safe_lo
+        .toolbelt
+        .get("MelvorBase:ThievingTorso")
+        .map(String::as_str);
     assert_eq!(safe_torso, Some("i:FancyTop"));
     let hard_row = rows.iter().find(|r| r.target_id == hard_npc.id).unwrap();
     let hard_torso = hard_row
@@ -683,18 +724,22 @@ fn live_catalog_meat_bait_and_thieving_money_guide_sanity() {
         "MelvorBase:Thieving",
         "MelvorBase:Hitpoints",
     ] {
-        profile.skills.insert(
-            s.to_string(),
-            SkillProgress {
-                level: 50,
-                xp: 0.0,
-            },
-        );
+        profile
+            .skills
+            .insert(s.to_string(), SkillProgress { level: 50, xp: 0.0 });
     }
-    profile.owned_pool.set_currency("MelvorBase:GoldPieces", 1_000_000);
-    profile.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:RanchingLand1".into(), 1);
+    profile
+        .owned_pool
+        .set_currency("MelvorBase:GoldPieces", 1_000_000);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:RanchingLand1".into(), 1);
 
     let runner = SimRunner::new(Arc::clone(&catalog), profile.clone());
     let token = SimJobToken::new();
@@ -723,7 +768,10 @@ fn live_catalog_meat_bait_and_thieving_money_guide_sanity() {
             .iter()
             .find(|r| r.target_id == "MelvorBase:MeatBait")
             .expect("live MeatBait");
-        assert!(!mb.is_endless, "live MeatBait must not be Endless (use_bank={use_bank}): {mb:?}");
+        assert!(
+            !mb.is_endless,
+            "live MeatBait must not be Endless (use_bank={use_bank}): {mb:?}"
+        );
     }
 
     // Thieving with NO food: Citizen & Thug (100% safe at lv50) are Endless & match exact EV;
@@ -775,10 +823,14 @@ fn live_catalog_meat_bait_and_thieving_money_guide_sanity() {
 #[test]
 fn thieving_optimizer_unequips_harmful_gear_and_accounts_for_potion_burn() {
     let mut c = GameCatalog::default();
-    c.skills
-        .insert("MelvorBase:Thieving".into(), mk_skill("MelvorBase:Thieving", "Thieving"));
-    c.skills
-        .insert("MelvorBase:Hitpoints".into(), mk_skill("MelvorBase:Hitpoints", "Hitpoints"));
+    c.skills.insert(
+        "MelvorBase:Thieving".into(),
+        mk_skill("MelvorBase:Thieving", "Thieving"),
+    );
+    c.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        mk_skill("MelvorBase:Hitpoints", "Hitpoints"),
+    );
     c.toolbelt_slots.insert(
         "MelvorBase:ThievingTorso".into(),
         ToolbeltSlot {
@@ -966,9 +1018,10 @@ fn thieving_optimizer_unequips_harmful_gear_and_accounts_for_potion_burn() {
 
     // ...and unequipped when already equipped!
     let mut lo_pot = SkillLoadout::default();
-    lo_pot
-        .toolbelt
-        .insert("MelvorBase:ThievingPotion".into(), "i:ExpensivePotion".into());
+    lo_pot.toolbelt.insert(
+        "MelvorBase:ThievingPotion".into(),
+        "i:ExpensivePotion".into(),
+    );
     lo_pot.potion = Some(ConsumableSlotConfig::new(
         "i:ExpensivePotion",
         DepletionMode::Deplete,
@@ -985,7 +1038,11 @@ fn thieving_optimizer_unequips_harmful_gear_and_accounts_for_potion_burn() {
     )
     .expect("should unequip unprofitable Deplete potion");
     assert!(pot_swaps >= 1);
-    assert!(!opt_pot_lo.toolbelt.contains_key("MelvorBase:ThievingPotion"));
+    assert!(
+        !opt_pot_lo
+            .toolbelt
+            .contains_key("MelvorBase:ThievingPotion")
+    );
     assert!(opt_pot_lo.potion.is_none());
 }
 
@@ -999,9 +1056,15 @@ fn live_round2_p1_1_no_bank_passive_food_and_infinite_preservation() {
     base_profile.set_skill_level("MelvorBase:Thieving", 50);
     base_profile.set_skill_level("MelvorBase:Hitpoints", 50);
     base_profile.set_skill_level("MelvorBase:Cooking", 10);
-    base_profile.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    base_profile.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    base_profile.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    base_profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    base_profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    base_profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
 
     let runner = SimRunner::new(Arc::clone(&catalog), base_profile.clone());
     let token = SimJobToken::new();
@@ -1128,18 +1191,25 @@ fn live_round2_p1_2_combat_screener_infinite_and_prayer_endless() {
     }
     profile.set_skill_level("MelvorBase:Cooking", 1);
     profile.set_skill_level("MelvorBase:Fishing", 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
     profile.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
 
     // 1. No-Bank + explicit Infinite CombinationPizza: Stage-1 rows must NOT be blocked,
     //    and Use-Bank Stage-1/Stage-2 must agree on is_endless == true.
     let mut inf_prof = profile.clone();
     let mut inf_lo = SkillLoadout::default();
-    inf_lo
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
+    inf_lo.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
     inf_lo.food = Some(ConsumableSlotConfig::new(
         "MelvorBase:CombinationPizza",
         DepletionMode::Infinite,
@@ -1168,7 +1238,10 @@ fn live_round2_p1_2_combat_screener_infinite_and_prayer_endless() {
             |_| {},
         )
         .unwrap();
-    assert!(no_bank_rows.len() > 20, "expected >20 combat rows so Stage-1 unrefined rows exist");
+    assert!(
+        no_bank_rows.len() > 20,
+        "expected >20 combat rows so Stage-1 unrefined rows exist"
+    );
     let blocked_inf: Vec<_> = no_bank_rows
         .iter()
         .filter(|r| r.blocked_reason.is_some())
@@ -1195,9 +1268,10 @@ fn live_round2_p1_2_combat_screener_infinite_and_prayer_endless() {
         .owned_pool
         .set_currency("MelvorBase:PrayerPoints", 10_000);
     let mut pray_lo = SkillLoadout::default();
-    pray_lo
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
+    pray_lo.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
     pray_lo
         .prayers
         .insert("MelvorBase:CombatSlot1".into(), "MelvorBase:Augury".into());
@@ -1247,9 +1321,15 @@ fn live_round2_p1_3_thieving_mid_run_depletion_matches_calculator() {
     profile.set_skill_level("MelvorBase:Thieving", 99);
     profile.set_skill_level("MelvorBase:Hitpoints", 99);
     profile.set_skill_level("MelvorBase:Cooking", 10);
-    profile.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
     profile
         .owned_pool
         .set_consumable_quantity("MelvorBase:Shark", 10_000);
@@ -1312,7 +1392,9 @@ fn live_round2_p1_3_thieving_mid_run_depletion_matches_calculator() {
             panic!(
                 "{tid} missing from {} rows: {:?}",
                 rows.len(),
-                rows.iter().map(|r| r.target_id.as_str()).collect::<Vec<_>>()
+                rows.iter()
+                    .map(|r| r.target_id.as_str())
+                    .collect::<Vec<_>>()
             )
         });
         let mut req = mi2_sim::chain::ChainRequest::new(profile.clone(), row.target.clone());
@@ -1332,8 +1414,8 @@ fn live_round2_p1_3_thieving_mid_run_depletion_matches_calculator() {
             "{tid}: expected both consumables depleted mid-run, got {:?}",
             calc.root.consumables
         );
-        let rel_diff =
-            (row.true_net_gp_per_hr - calc.true_net_gp_per_hr).abs() / calc.true_net_gp_per_hr.max(1.0);
+        let rel_diff = (row.true_net_gp_per_hr - calc.true_net_gp_per_hr).abs()
+            / calc.true_net_gp_per_hr.max(1.0);
         assert!(
             rel_diff < 0.03,
             "{tid}: Ranking ({}) diverged from Calculator ({}) by {:.2}%",
@@ -1347,10 +1429,14 @@ fn live_round2_p1_3_thieving_mid_run_depletion_matches_calculator() {
 #[test]
 fn round2_p2_optimizer_consumable_guards_and_mixed_stealth_suggestion() {
     let mut c = GameCatalog::default();
-    c.skills
-        .insert("MelvorBase:Thieving".into(), mk_skill("MelvorBase:Thieving", "Thieving"));
-    c.skills
-        .insert("MelvorBase:Hitpoints".into(), mk_skill("MelvorBase:Hitpoints", "Hitpoints"));
+    c.skills.insert(
+        "MelvorBase:Thieving".into(),
+        mk_skill("MelvorBase:Thieving", "Thieving"),
+    );
+    c.skills.insert(
+        "MelvorBase:Hitpoints".into(),
+        mk_skill("MelvorBase:Hitpoints", "Hitpoints"),
+    );
     c.toolbelt_slots.insert(
         "MelvorBase:ThievingPotion".into(),
         ToolbeltSlot {
@@ -1593,7 +1679,8 @@ fn round2_p2_optimizer_consumable_guards_and_mixed_stealth_suggestion() {
             ignore_completion: false,
         },
     );
-    c.items.insert("i:Loot".into(), mk_item("i:Loot", "Loot", 100));
+    c.items
+        .insert("i:Loot".into(), mk_item("i:Loot", "Loot", 100));
     let npc = ThievingRecipe {
         id: "MelvorBase:Npc".into(),
         display_name: "NPC".into(),
@@ -1707,7 +1794,11 @@ fn round2_p2_optimizer_consumable_guards_and_mixed_stealth_suggestion() {
         false,
     )
     .expect("should unequip harmful utility");
-    assert!(!unequipped.toolbelt.contains_key("MelvorBase:ThievingUtility"));
+    assert!(
+        !unequipped
+            .toolbelt
+            .contains_key("MelvorBase:ThievingUtility")
+    );
     assert!(unequipped.extra_consumables.is_empty());
 
     // 5. Mixed (+5 Stealth, +50 Perception) item is rejected by evaluate_thieving_advisory.
@@ -1737,9 +1828,15 @@ fn live_round3_p1_self_sustain_passive_food_blocked_in_use_bank_and_calculator()
     profile.set_skill_level("MelvorBase:Thieving", 50);
     profile.set_skill_level("MelvorBase:Hitpoints", 50);
     profile.set_skill_level("MelvorBase:Cooking", 10);
-    profile.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    profile.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
     profile.skill_loadouts.insert(
         "MelvorBase:Thieving".into(),
         SkillLoadout {
@@ -1816,8 +1913,10 @@ fn round3_p1_cookable_deplete_passive_food_keeps_supply_node_and_optimizer_sync(
             unlock_requirements: vec![],
         },
     );
-    c.items.insert("i:Herb".into(), mk_item("i:Herb", "Herb", 1));
-    c.items.insert("i:GoldDrop".into(), mk_item("i:GoldDrop", "Coin", 100));
+    c.items
+        .insert("i:Herb".into(), mk_item("i:Herb", "Herb", 1));
+    c.items
+        .insert("i:GoldDrop".into(), mk_item("i:GoldDrop", "Coin", 100));
     c.items.insert(
         "i:StealthPizza".into(),
         Item {
@@ -2048,15 +2147,27 @@ fn round3_p1_cookable_deplete_passive_food_keeps_supply_node_and_optimizer_sync(
         .unwrap();
     for tid in ["MelvorBase:Safe", "MelvorBase:Craft", "MelvorBase:Chef"] {
         let row = rows.iter().find(|r| r.target_id == tid).unwrap();
-        assert!(row.blocked_reason.is_none(), "{tid}: {:?}", row.blocked_reason);
-        assert!(!row.is_endless, "{tid} uses passive food supply so must not be Endless");
         assert!(
-            row.chain_steps.iter().any(|s| s.target_id == "r:StealthPizza"),
+            row.blocked_reason.is_none(),
+            "{tid}: {:?}",
+            row.blocked_reason
+        );
+        assert!(
+            !row.is_endless,
+            "{tid} uses passive food supply so must not be Endless"
+        );
+        assert!(
+            row.chain_steps
+                .iter()
+                .any(|s| s.target_id == "r:StealthPizza"),
             "{tid} must include Cooking supply step for StealthPizza: {:?}",
             row.chain_steps
         );
     }
-    let chef = rows.iter().find(|r| r.target_id == "MelvorBase:Chef").unwrap();
+    let chef = rows
+        .iter()
+        .find(|r| r.target_id == "MelvorBase:Chef")
+        .unwrap();
     assert_eq!(
         chef.recommended_loadout
             .as_ref()
@@ -2210,13 +2321,17 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
         )),
         ..Default::default()
     };
-    lo_ss
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    lo_ss
-        .equipment
-        .insert("MelvorBase:Torso".into(), "MelvorBase:DragonPlatebody".into());
-    cb_ss.skill_loadouts.insert("MelvorBase:Combat".into(), lo_ss);
+    lo_ss.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    lo_ss.equipment.insert(
+        "MelvorBase:Torso".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
+    cb_ss
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), lo_ss);
 
     let cb_runner = SimRunner::new(Arc::clone(&catalog), cb_ss.clone());
     let cb_opts = RankingSimOptions {
@@ -2260,12 +2375,14 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
         )),
         ..Default::default()
     };
-    lo_dep
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    lo_dep
-        .equipment
-        .insert("MelvorBase:Torso".into(), "MelvorBase:DragonPlatebody".into());
+    lo_dep.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    lo_dep.equipment.insert(
+        "MelvorBase:Torso".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     cb_dep
         .skill_loadouts
         .insert("MelvorBase:Combat".into(), lo_dep);
@@ -2280,12 +2397,14 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
         )
         .unwrap();
     let mut lo_plain = SkillLoadout::default();
-    lo_plain
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    lo_plain
-        .equipment
-        .insert("MelvorBase:Torso".into(), "MelvorBase:DragonPlatebody".into());
+    lo_plain.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    lo_plain.equipment.insert(
+        "MelvorBase:Torso".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     let mut cb_plain = cb_dep.clone();
     cb_plain.owned_pool.consumable_quantities.clear();
     cb_plain
@@ -2315,7 +2434,10 @@ fn live_round3_p1_sibling_passive_bonus_food_agility_and_combat() {
             && (green.true_net_gp_per_hr - green_plain.true_net_gp_per_hr).abs() < 1e-6,
         "Uncookable Deplete CombinationPizza must be stripped cleanly to match no-food baseline: {:?} vs {:?}",
         (green.effective_target_xp_per_hr, green.true_net_gp_per_hr),
-        (green_plain.effective_target_xp_per_hr, green_plain.true_net_gp_per_hr)
+        (
+            green_plain.effective_target_xp_per_hr,
+            green_plain.true_net_gp_per_hr
+        )
     );
 }
 
@@ -2414,9 +2536,10 @@ fn live_round3_p2_combat_screener_enabled_guard_and_slayer_enemy_override() {
     prof_sl.set_skill_level("MelvorBase:Cooking", 10);
     prof_sl.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
     let mut base_cb = SkillLoadout::default();
-    base_cb
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
+    base_cb.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
     prof_sl
         .skill_loadouts
         .insert("MelvorBase:Combat".into(), base_cb.clone());
@@ -2577,7 +2700,10 @@ fn live_round4_p1_1_slayer_override_leak_and_blocked_enemy() {
         )
         .unwrap();
     let leak_s1 = leak_s1.into_inner();
-    assert!(!leak_s1.is_empty(), "expected Stage-1 batch for Slayer leak test");
+    assert!(
+        !leak_s1.is_empty(),
+        "expected Stage-1 batch for Slayer leak test"
+    );
     let kuren_leak_s1 = leak_s1[0]
         .iter()
         .find(|r| r.target_id == "MelvorBase:Kuren")
@@ -2617,9 +2743,10 @@ fn live_round4_p1_1_slayer_override_leak_and_blocked_enemy() {
         .or_default()
         .insert("MelvorBase:Kuren".into(), 5.0);
     let mut base_blk = SkillLoadout::default();
-    base_blk
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
+    base_blk.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
     prof_blk
         .skill_loadouts
         .insert("MelvorBase:Combat".into(), base_blk.clone());
@@ -2699,12 +2826,14 @@ fn live_round4_p1_2_transitive_reachability_combat_inversion_and_deplete_thievin
     prof_cb.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
     prof_cb.owned_pool.mark_owned("MelvorBase:DragonPlatebody");
     let mut cb_lo = SkillLoadout::default();
-    cb_lo
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    cb_lo
-        .equipment
-        .insert("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into());
+    cb_lo.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    cb_lo.equipment.insert(
+        "MelvorBase:Platebody".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     cb_lo.food = Some(ConsumableSlotConfig::new(
         "MelvorBase:CombinationPizza",
         DepletionMode::SelfSustain,
@@ -2841,12 +2970,14 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
     prof.owned_pool.mark_owned("MelvorBase:NormalBow");
 
     let mut base_cb = SkillLoadout::default();
-    base_cb
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    base_cb
-        .equipment
-        .insert("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into());
+    base_cb.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    base_cb.equipment.insert(
+        "MelvorBase:Platebody".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     base_cb.food = Some(ConsumableSlotConfig::new(
         "MelvorBase:Shark",
         DepletionMode::Infinite,
@@ -2855,9 +2986,10 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
         .insert("MelvorBase:Combat".into(), base_cb.clone());
 
     let mut pot_lo = base_cb.clone();
-    pot_lo
-        .toolbelt
-        .insert("MelvorBase:CombatPotion".into(), "MelvorBase:MagicPotionP1A".into());
+    pot_lo.toolbelt.insert(
+        "MelvorBase:CombatPotion".into(),
+        "MelvorBase:MagicPotionP1A".into(),
+    );
     pot_lo.potion = Some(ConsumableSlotConfig::new(
         "MelvorBase:MagicPotionP1A",
         DepletionMode::Infinite,
@@ -2876,9 +3008,10 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
     mage_lo
         .equipment
         .insert("MelvorBase:Weapon".into(), "MelvorBase:AirFuryStaff".into());
-    mage_lo
-        .equipment
-        .insert("MelvorBase:Platebody".into(), "MelvorBase:AirWizardRobes".into());
+    mage_lo.equipment.insert(
+        "MelvorBase:Platebody".into(),
+        "MelvorBase:AirWizardRobes".into(),
+    );
     mage_lo.food = Some(ConsumableSlotConfig::new(
         "MelvorBase:Shark",
         DepletionMode::Infinite,
@@ -2899,9 +3032,10 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
     ranged_lo
         .equipment
         .insert("MelvorBase:Weapon".into(), "MelvorBase:NormalBow".into());
-    ranged_lo
-        .equipment
-        .insert("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into());
+    ranged_lo.equipment.insert(
+        "MelvorBase:Platebody".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     ranged_lo
         .equipment
         .insert("MelvorBase:Ammo".into(), "MelvorBase:IronArrows".into());
@@ -2953,9 +3087,24 @@ fn live_round4_p2_1_stage1_slayer_infinite_potion_and_rune_override() {
         .find(|r| r.target_id == "MelvorBase:Kuren")
         .expect("Stage-1 Kuren");
     assert!(
-        kuren_s1.combat_xp_per_hr.get("MelvorBase:Magic").copied().unwrap_or(0.0) > 100.0
-            && kuren_s1.combat_xp_per_hr.get("MelvorBase:Attack").copied().unwrap_or(0.0) > 100.0
-            && kuren_s1.combat_xp_per_hr.get("MelvorBase:Ranged").copied().unwrap_or(0.0) > 10.0,
+        kuren_s1
+            .combat_xp_per_hr
+            .get("MelvorBase:Magic")
+            .copied()
+            .unwrap_or(0.0)
+            > 100.0
+            && kuren_s1
+                .combat_xp_per_hr
+                .get("MelvorBase:Attack")
+                .copied()
+                .unwrap_or(0.0)
+                > 100.0
+            && kuren_s1
+                .combat_xp_per_hr
+                .get("MelvorBase:Ranged")
+                .copied()
+                .unwrap_or(0.0)
+                > 10.0,
         "Expected mixed Magic + Melee + Ranged kills in Stage-1 Kuren screening (kills M5): {:?}",
         kuren_s1.combat_xp_per_hr
     );
@@ -3061,9 +3210,15 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
     ] {
         prof_nb.set_skill_level(s, 99);
     }
-    prof_nb.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    prof_nb.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    prof_nb.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    prof_nb
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    prof_nb
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    prof_nb
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
     prof_nb.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
     prof_nb.owned_pool.mark_owned("MelvorBase:DragonPlatebody");
     prof_nb
@@ -3071,12 +3226,14 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
         .set_consumable_quantity("MelvorBase:MagicPotionP1A", 50);
 
     let mut base_cb = SkillLoadout::default();
-    base_cb
-        .equipment
-        .insert("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into());
-    base_cb
-        .equipment
-        .insert("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into());
+    base_cb.equipment.insert(
+        "MelvorBase:Weapon".into(),
+        "MelvorBase:BloodReapScythe".into(),
+    );
+    base_cb.equipment.insert(
+        "MelvorBase:Platebody".into(),
+        "MelvorBase:DragonPlatebody".into(),
+    );
     base_cb.food = Some(ConsumableSlotConfig::new(
         "MelvorBase:Shark",
         DepletionMode::Infinite,
@@ -3086,9 +3243,10 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
         .insert("MelvorBase:Combat".into(), base_cb.clone());
 
     let mut dep_pot = base_cb.clone();
-    dep_pot
-        .toolbelt
-        .insert("MelvorBase:CombatPotion".into(), "MelvorBase:MagicPotionP1A".into());
+    dep_pot.toolbelt.insert(
+        "MelvorBase:CombatPotion".into(),
+        "MelvorBase:MagicPotionP1A".into(),
+    );
     dep_pot.potion = Some(ConsumableSlotConfig::new(
         "MelvorBase:MagicPotionP1A",
         DepletionMode::Deplete,
@@ -3099,9 +3257,10 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
         .insert("MelvorBase:Golbin".into(), dep_pot);
 
     let mut inf_pot = base_cb.clone();
-    inf_pot
-        .toolbelt
-        .insert("MelvorBase:CombatPotion".into(), "MelvorBase:MagicPotionP1A".into());
+    inf_pot.toolbelt.insert(
+        "MelvorBase:CombatPotion".into(),
+        "MelvorBase:MagicPotionP1A".into(),
+    );
     inf_pot.potion = Some(ConsumableSlotConfig::new(
         "MelvorBase:MagicPotionP1A",
         DepletionMode::Infinite,
@@ -3132,7 +3291,9 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
     req_nb.stage1_trials = 4;
     req_nb.stage2_trials = 8;
     let runner_nb = SimRunner::new(Arc::clone(&catalog), prof_nb);
-    let rep_nb = runner_nb.run_chain_two_stage(&req_nb, &token, |_| {}).unwrap();
+    let rep_nb = runner_nb
+        .run_chain_two_stage(&req_nb, &token, |_| {})
+        .unwrap();
     assert!(
         rep_nb.blocked_reason.is_none(),
         "P1-1 Calculator No-Bank Kuren must not be blocked: {:?}",
@@ -3166,16 +3327,23 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
     ] {
         prof_ub.set_skill_level(s, 99);
     }
-    prof_ub.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
-    prof_ub.shop_purchases.insert("MelvorBase:AutoEat2".into(), 1);
-    prof_ub.shop_purchases.insert("MelvorBase:AutoEat3".into(), 1);
+    prof_ub
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
+    prof_ub
+        .shop_purchases
+        .insert("MelvorBase:AutoEat2".into(), 1);
+    prof_ub
+        .shop_purchases
+        .insert("MelvorBase:AutoEat3".into(), 1);
     prof_ub.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
     prof_ub.owned_pool.mark_owned("MelvorBase:DragonPlatebody");
 
     let mut def_dep = base_cb;
-    def_dep
-        .toolbelt
-        .insert("MelvorBase:CombatPotion".into(), "MelvorBase:MagicPotionP1A".into());
+    def_dep.toolbelt.insert(
+        "MelvorBase:CombatPotion".into(),
+        "MelvorBase:MagicPotionP1A".into(),
+    );
     def_dep.potion = Some(ConsumableSlotConfig::new(
         "MelvorBase:MagicPotionP1A",
         DepletionMode::Deplete,
@@ -3236,7 +3404,9 @@ fn live_round5_p1_1_and_p1_2_slayer_calculator_no_bank_and_use_bank_infinite_pot
     req_ub.no_bank_consumables = false;
     req_ub.stage1_trials = 4;
     req_ub.stage2_trials = 8;
-    let rep_ub = runner_ub.run_chain_two_stage(&req_ub, &token, |_| {}).unwrap();
+    let rep_ub = runner_ub
+        .run_chain_two_stage(&req_ub, &token, |_| {})
+        .unwrap();
     assert!(
         rep_ub.blocked_reason.is_none(),
         "P1-2 Use-Bank Calculator Kuren must not be blocked: {:?}",
@@ -3357,8 +3527,14 @@ fn live_round5_p1_4_and_p1_5_passive_slots_and_use_bank_zero_stock_self_sustain_
 
     let pizza_cb = || SkillLoadout {
         equipment: [
-            ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-            ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+            (
+                "MelvorBase:Weapon".into(),
+                "MelvorBase:BloodReapScythe".into(),
+            ),
+            (
+                "MelvorBase:Platebody".into(),
+                "MelvorBase:DragonPlatebody".into(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -3549,7 +3725,10 @@ fn live_round5_p1_4_and_p1_5_passive_slots_and_use_bank_zero_stock_self_sustain_
         )
         .unwrap();
     let ub_s1_batches = ub_s1_batches.into_inner();
-    assert!(!ub_s1_batches.is_empty(), "expected streamed Stage-1 batch for rows_ub");
+    assert!(
+        !ub_s1_batches.is_empty(),
+        "expected streamed Stage-1 batch for rows_ub"
+    );
     for weak_id in ["MelvorBase:EvilPlant", "MelvorBase:Golbin"] {
         let weak_s1 = ub_s1_batches[0]
             .iter()
@@ -3592,8 +3771,14 @@ fn live_round5_p1_4_and_p1_5_passive_slots_and_use_bank_zero_stock_self_sustain_
     prof_ub_pot.set_skill_level("MelvorBase:Herblore", 1);
     let mut pot_cb = SkillLoadout {
         equipment: [
-            ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-            ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+            (
+                "MelvorBase:Weapon".into(),
+                "MelvorBase:BloodReapScythe".into(),
+            ),
+            (
+                "MelvorBase:Platebody".into(),
+                "MelvorBase:DragonPlatebody".into(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -3657,12 +3842,8 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
         prof_cb.set_skill_level(sid, 99);
     }
     prof_cb.set_skill_level("MelvorBase:Thieving", 1);
-    prof_cb
-        .owned_pool
-        .mark_owned("MelvorBase:BloodReapScythe");
-    prof_cb
-        .owned_pool
-        .mark_owned("MelvorBase:DragonPlatebody");
+    prof_cb.owned_pool.mark_owned("MelvorBase:BloodReapScythe");
+    prof_cb.owned_pool.mark_owned("MelvorBase:DragonPlatebody");
     prof_cb
         .owned_pool
         .set_consumable_quantity("MelvorBase:ApplePie", 100);
@@ -3700,8 +3881,14 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
         "MelvorBase:Combat".into(),
         SkillLoadout {
             equipment: [
-                ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-                ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+                (
+                    "MelvorBase:Weapon".into(),
+                    "MelvorBase:BloodReapScythe".into(),
+                ),
+                (
+                    "MelvorBase:Platebody".into(),
+                    "MelvorBase:DragonPlatebody".into(),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -3730,7 +3917,10 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
             |_| {},
         )
         .unwrap();
-    let unblocked_cb = rows_cb.iter().filter(|r| r.blocked_reason.is_none()).count();
+    let unblocked_cb = rows_cb
+        .iter()
+        .filter(|r| r.blocked_reason.is_none())
+        .count();
     assert!(
         unblocked_cb > 0,
         "No-Bank Combat with cyclic Deplete ApplePie must strip ApplePie and leave unblocked rows (got 0/{})",
@@ -3809,7 +3999,10 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
             |_| {},
         )
         .unwrap();
-    let unblocked_th = rows_th.iter().filter(|r| r.blocked_reason.is_none()).count();
+    let unblocked_th = rows_th
+        .iter()
+        .filter(|r| r.blocked_reason.is_none())
+        .count();
     assert!(
         unblocked_th > 0,
         "No-Bank Thieving with cyclic Deplete CombinationPizza must strip it and leave unblocked rows (got 0/{})",
@@ -3824,8 +4017,14 @@ fn live_round6_p1_1_no_bank_strips_cyclic_deplete_bonus_food() {
     }
     let ov_lo = SkillLoadout {
         equipment: [
-            ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-            ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+            (
+                "MelvorBase:Weapon".into(),
+                "MelvorBase:BloodReapScythe".into(),
+            ),
+            (
+                "MelvorBase:Platebody".into(),
+                "MelvorBase:DragonPlatebody".into(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -3905,8 +4104,7 @@ fn live_round6_p1_2_two_hop_passive_food_cycle_avoids_cyclic_combat_drop() {
     prof.farming
         .unlocked_plots
         .extend(catalog.farming_plots.keys().cloned());
-    prof.shop_purchases
-        .insert("MelvorBase:GrainMill".into(), 1);
+    prof.shop_purchases.insert("MelvorBase:GrainMill".into(), 1);
     prof.ranching
         .unlocked_lands
         .insert("MelvorBase:Land1".into());
@@ -3921,8 +4119,14 @@ fn live_round6_p1_2_two_hop_passive_food_cycle_avoids_cyclic_combat_drop() {
         "MelvorBase:Combat".into(),
         SkillLoadout {
             equipment: [
-                ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-                ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+                (
+                    "MelvorBase:Weapon".into(),
+                    "MelvorBase:BloodReapScythe".into(),
+                ),
+                (
+                    "MelvorBase:Platebody".into(),
+                    "MelvorBase:DragonPlatebody".into(),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -4085,8 +4289,14 @@ fn live_round6_p2_1_use_bank_deplete_bonus_food_zero_eaten_endless_parity() {
             "MelvorBase:Combat".into(),
             SkillLoadout {
                 equipment: [
-                    ("MelvorBase:Weapon".into(), "MelvorBase:BloodReapScythe".into()),
-                    ("MelvorBase:Platebody".into(), "MelvorBase:DragonPlatebody".into()),
+                    (
+                        "MelvorBase:Weapon".into(),
+                        "MelvorBase:BloodReapScythe".into(),
+                    ),
+                    (
+                        "MelvorBase:Platebody".into(),
+                        "MelvorBase:DragonPlatebody".into(),
+                    ),
                 ]
                 .into_iter()
                 .collect(),

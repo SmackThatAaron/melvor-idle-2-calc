@@ -72,10 +72,22 @@ function CombatComparison({
     change(shortEntityId(key), base.toolbelt[key], lo.toolbelt[key]);
   }
   change("Stance", base.attack_stance, lo.attack_stance);
-  change("Food", base.food?.item_id, lo.food?.item_id);
+  change(
+    "Food",
+    base.food?.enabled ? base.food.item_id : null,
+    lo.food?.enabled ? lo.food.item_id : null,
+  );
   change("Spell", base.magic_spell, lo.magic_spell);
-  change("Potion", base.potion?.item_id, lo.potion?.item_id);
-  change("Ammunition", base.ammo?.item_id, lo.ammo?.item_id);
+  change(
+    "Potion",
+    base.potion?.enabled ? base.potion.item_id : null,
+    lo.potion?.enabled ? lo.potion.item_id : null,
+  );
+  change(
+    "Ammunition",
+    base.ammo?.enabled ? base.ammo.item_id : null,
+    lo.ammo?.enabled ? lo.ammo.item_id : null,
+  );
   const perHour =
     v.average_elapsed_hours > 0 ? v.average_kills / v.average_elapsed_hours : 0;
   return (
@@ -123,21 +135,21 @@ function CombatComparison({
           ))}
         </details>
       )}
-      {lo.food && (
+      {lo.food?.enabled && (
         <div>
           <strong>{name(lo.food.item_id)}</strong>
           <ItemStats item={item(lo.food.item_id)} />
         </div>
       )}
       {(lo.magic_spell ||
-        lo.potion ||
-        lo.ammo ||
+        lo.potion?.enabled ||
+        lo.ammo?.enabled ||
         Object.keys(lo.prayers).length > 0) && (
         <p>
           {[
             lo.magic_spell,
-            lo.potion?.item_id,
-            lo.ammo?.item_id,
+            lo.potion?.enabled ? lo.potion.item_id : null,
+            lo.ammo?.enabled ? lo.ammo.item_id : null,
             ...Object.values(lo.prayers),
           ]
             .filter((id): id is string => !!id)

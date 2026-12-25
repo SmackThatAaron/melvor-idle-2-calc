@@ -157,17 +157,29 @@ pub enum StopCondition {
     HuntingFirstAttemptCatches(u64),
     /// Absolute journal milestones, checked after each tracking or trapping event.
     HuntingJournalLevel(u32),
-    HuntingSpecies { species_id: String, count: u64 },
+    HuntingSpecies {
+        species_id: String,
+        count: u64,
+    },
     /// Absolute boundaries for funded guild training. Check after a complete
     /// study or lap, including its loot, XP and consumable triggers.
     AstrologyKnowledge(f64),
-    AstrologyObservation { event_id: String, count: u64 },
-    AgilityTechnique { technique_id: String, level: u32 },
+    AstrologyObservation {
+        event_id: String,
+        count: u64,
+    },
+    AgilityTechnique {
+        technique_id: String,
+        level: u32,
+    },
     /// Remaining progress for simultaneous, compatible active Mastery tasks.
     MasteryTasks(BTreeMap<String, u64>),
     /// Stop once total produced quantity (`items_produced + byproducts_produced`) of `item_id`
     /// reaches `quantity`.
-    TargetItemQty { item_id: String, quantity: u64 },
+    TargetItemQty {
+        item_id: String,
+        quantity: u64,
+    },
     /// Stop once cumulative XP in `skill_id` (or target skill if `None`) reaches `target_xp`.
     TargetSkillXp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,10 +788,17 @@ pub(crate) fn retain_compatible_bait(
 ) {
     if let Some(bait) = &kit.bait {
         let usable = match skill {
-            "MelvorBase:Fishing" => catalog.items.get(&bait.item_id)
+            "MelvorBase:Fishing" => catalog
+                .items
+                .get(&bait.item_id)
                 .is_some_and(|item| item.capabilities.fishing_bait.is_some()),
-            "MelvorBase:Hunting" => catalog.hunting_animals.get(activity)
-                .and_then(|animal| animal.preferred_bait.as_deref()) == Some(bait.item_id.as_str()),
+            "MelvorBase:Hunting" => {
+                catalog
+                    .hunting_animals
+                    .get(activity)
+                    .and_then(|animal| animal.preferred_bait.as_deref())
+                    == Some(bait.item_id.as_str())
+            }
             _ => false,
         };
         if !usable {
@@ -1192,11 +1211,7 @@ impl<'a> SimRuntime<'a> {
 
     pub fn record_preserved_consumable(&mut self, id: &str) {
         self.preservation_procs += 1;
-        let spent = self
-            .consumables_consumed
-            .get(id)
-            .copied()
-            .unwrap_or(0);
+        let spent = self.consumables_consumed.get(id).copied().unwrap_or(0);
         self.record_required_consumable_peak(id, spent, 1);
     }
 
@@ -1299,7 +1314,10 @@ impl<'a> SimRuntime<'a> {
             return false;
         }
         let requested = step_ticks.max(1);
-        let step = requested.min(self.effective_limit_ticks.saturating_sub(self.elapsed_ticks));
+        let step = requested.min(
+            self.effective_limit_ticks
+                .saturating_sub(self.elapsed_ticks),
+        );
         self.elapsed_ticks += step;
         // `RareEventsComponent.Tick()`: fires `TimedEventTimerFired` every 60,000 ms (3,600 ticks)
         // while `TrackedAction.IsStarted`, decrementing `ActiveRareBonusesEvent.ChargesLeft`.
@@ -1362,7 +1380,11 @@ impl<'a> SimRuntime<'a> {
                                 .working_profile
                                 .hunting_journal
                                 .get(&self.target_id)
-                                .map_or(0.0, |entry| entry.journal_xp.max(hunting_journal_xp_for_level(entry.journal_level)));
+                                .map_or(0.0, |entry| {
+                                    entry
+                                        .journal_xp
+                                        .max(hunting_journal_xp_for_level(entry.journal_level))
+                                });
                             base_xp
                                 + self
                                     .hunting_journal_xp_gained
@@ -1373,23 +1395,52 @@ impl<'a> SimRuntime<'a> {
                         }
                     }
                     StopCondition::HuntingSpecies { species_id, count } => {
-                        self.starting_profile.hunting_species_statistic(hunting::TRAPPED, species_id)
-                            + self.hunting_traps_by_species.get(species_id).copied().unwrap_or(0) as f64 >= *count as f64
+                        self.starting_profile
+                            .hunting_species_statistic(hunting::TRAPPED, species_id)
+                            + self
+                                .hunting_traps_by_species
+                                .get(species_id)
+                                .copied()
+                                .unwrap_or(0) as f64
+                            >= *count as f64
                     }
                     StopCondition::AstrologyKnowledge(target) => {
-                        self.starting_profile.astrology_constellations
-                            .get(&self.target_id).map_or(0., |s| s.knowledge)
-                            + self.astrology_knowledge_gained.get(&self.target_id).copied().unwrap_or(0.) >= *target
+                        self.starting_profile
+                            .astrology_constellations
+                            .get(&self.target_id)
+                            .map_or(0., |s| s.knowledge)
+                            + self
+                                .astrology_knowledge_gained
+                                .get(&self.target_id)
+                                .copied()
+                                .unwrap_or(0.)
+                            >= *target
                     }
                     StopCondition::AstrologyObservation { event_id, count } => {
                         self.starting_profile.astrology_event_statistic(
-                            "MelvorBase:AstrologyTimesEventObserved", event_id,
-                        ) + self.astrology_events_triggered.get(event_id).copied().unwrap_or(0) as f64 >= *count as f64
+                            "MelvorBase:AstrologyTimesEventObserved",
+                            event_id,
+                        ) + self
+                            .astrology_events_triggered
+                            .get(event_id)
+                            .copied()
+                            .unwrap_or(0) as f64
+                            >= *count as f64
                     }
-                    StopCondition::AgilityTechnique { technique_id, level } => {
-                        let base = self.starting_profile.agility_techniques.get(technique_id)
+                    StopCondition::AgilityTechnique {
+                        technique_id,
+                        level,
+                    } => {
+                        let base = self
+                            .starting_profile
+                            .agility_techniques
+                            .get(technique_id)
                             .map_or(0., |p| p.xp.max(agility_technique_xp_for_level(p.level)));
-                        base + self.agility_technique_xp_gained.get(technique_id).copied().unwrap_or(0.)
+                        base + self
+                            .agility_technique_xp_gained
+                            .get(technique_id)
+                            .copied()
+                            .unwrap_or(0.)
                             >= agility_technique_xp_for_level(*level)
                     }
                     _ => unreachable!(),
@@ -1923,7 +1974,10 @@ impl<'a> SimRuntime<'a> {
             auto_eat_triggers,
             food_eaten,
             food_consumed,
-            food_required: self.auto_eat_state.as_ref().map_or(0, |ae| ae.food_required),
+            food_required: self
+                .auto_eat_state
+                .as_ref()
+                .map_or(0, |ae| ae.food_required),
             deaths,
             lethal_oneshot_warning: self.lethal_oneshot_warning,
             total_damage_taken: self.total_damage_taken,
@@ -2414,10 +2468,7 @@ impl<'a> SimRuntime<'a> {
                     self.astrology_events_triggered.values().copied().sum()
                 }
             }
-            "ExperienceGoal" => self
-                .skill_xp_gained(&self.skill_id)
-                .floor()
-                .max(0.0) as u64,
+            "ExperienceGoal" => self.skill_xp_gained(&self.skill_id).floor().max(0.0) as u64,
             _ => 0,
         }
     }
@@ -2916,7 +2967,12 @@ impl SimRuntime<'_> {
             && self.working_loadout.extra_consumables.is_empty()
             && self.working_loadout.equipment.is_empty()
             && self.working_loadout.attack_stance.is_none();
-        if loadout_is_empty && !self.working_profile.skill_loadouts.contains_key(&self.skill_id) {
+        if loadout_is_empty
+            && !self
+                .working_profile
+                .skill_loadouts
+                .contains_key(&self.skill_id)
+        {
             return;
         }
         if self.working_profile.skill_loadouts.get(&self.skill_id) != Some(&self.working_loadout) {
@@ -3241,23 +3297,41 @@ fn dispatch_skill_trial(
     }
 }
 
-/// Run complete Astrology study actions until the requested cumulative Knowledge is reached.
-pub(crate) fn simulate_astrology_to_knowledge(
+/// Run complete Astrology study actions until the requested cumulative Knowledge is reached,
+/// normalizing consumables to `Deplete` with bank stock and honoring `cancel_token`.
+pub fn simulate_astrology_to_knowledge_with_token(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     constellation_id: &str,
     target_knowledge: f64,
     max_duration_hours: f64,
     rng: &mut Xoshiro256PlusPlus,
+    cancel_token: Option<&crate::runner::SimJobToken>,
 ) -> SkillTrialOutcome {
     let target = SkillActionTarget::Astrology {
         constellation_id: constellation_id.to_string(),
     };
-    let loadout = profile.loadout_for_skill(target.skill_id());
+    let mut loadout = profile.loadout_for_skill(target.skill_id());
+    for slot in [
+        loadout.food.as_mut(),
+        loadout.potion.as_mut(),
+        loadout.bait.as_mut(),
+        loadout.trap.as_mut(),
+        loadout.ammo.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(loadout.extra_consumables.values_mut())
+    {
+        slot.depletion_mode = DepletionMode::Deplete;
+        slot.quantity_override = None;
+    }
     let cfg = SkillSimConfig {
+        cancel_token: cancel_token.cloned(),
         stop_condition: StopCondition::DurationHours(max_duration_hours),
         max_duration_hours,
         enforce_ingredient_stock: true,
+        time_weather: Some(profile.time_weather.clone()),
         ..SkillSimConfig::default()
     };
     astrology::simulate_astrology(

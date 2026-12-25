@@ -323,10 +323,8 @@ fn synthetic_herblore_unlock_brews_recursive_history_with_partial_progress() {
 
     // An OR-group ItemStatistic requirement must NOT be forcibly split/brewed.
     let mut or_cat = c.clone();
-    or_cat.herblore_recipes.get_mut("t3").unwrap().requirements = vec![
-        req_gained("p2", 5.0, false),
-        req_gained("p1", 999.0, true),
-    ];
+    or_cat.herblore_recipes.get_mut("t3").unwrap().requirements =
+        vec![req_gained("p2", 5.0, false), req_gained("p1", 999.0, true)];
     let or_route = run(or_cat, p.clone());
     assert!(
         or_route.is_none(),
@@ -335,9 +333,10 @@ fn synthetic_herblore_unlock_brews_recursive_history_with_partial_progress() {
 
     // An already-unlocked recipe in the same potion group bypasses history brewing.
     let mut alt_cat = c;
-    alt_cat
-        .herblore_recipes
-        .insert("t3_alt".into(), make_recipe("t3_alt", "g3", "p3_alt", vec![]));
+    alt_cat.herblore_recipes.insert(
+        "t3_alt".into(),
+        make_recipe("t3_alt", "g3", "p3_alt", vec![]),
+    );
     let alt_route = run(alt_cat, p).expect("unlocked same-group route");
     assert_eq!(alt_route.steps.len(), 1);
 }

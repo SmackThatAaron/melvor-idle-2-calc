@@ -282,14 +282,7 @@ pub(super) fn alternatives(
             .filter_map(|id| c.attack_stances.get(id))
             .filter(|s| style.map_or_else(|| qualifies(skill, s), |id| s.combat_style == id))
             .collect::<Vec<_>>();
-        choices.sort_by_key(|s| {
-            let prio = if skill == "MelvorBase:Strength" {
-                stance_priority(skill, s)
-            } else {
-                0
-            };
-            (prio, Some(&s.id) != current)
-        });
+        choices.sort_by_key(|s| (stance_priority(skill, s), Some(&s.id) != current));
         if choices.is_empty() {
             continue;
         }
@@ -920,8 +913,17 @@ mod tests {
             }),
             "expected Weak Mallet in Crush stance among {kits:?}"
         );
-        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Stab"]), 0);
-        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Slash"]), 1);
-        assert_eq!(stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Crush"]), 2);
+        assert_eq!(
+            stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Stab"]),
+            0
+        );
+        assert_eq!(
+            stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Slash"]),
+            1
+        );
+        assert_eq!(
+            stance_priority("MelvorBase:Attack", &c.attack_stances["MelvorBase:Crush"]),
+            2
+        );
     }
 }

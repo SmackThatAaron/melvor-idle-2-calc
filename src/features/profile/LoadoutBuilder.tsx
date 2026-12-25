@@ -26,6 +26,7 @@ import {
   type PlayerProfile,
   type SkillLoadout,
 } from "../../lib/types";
+import { syncLegacyEquippedMirrors } from "./legacyEquipped";
 
 export interface LoadoutBuilderProps {
   catalog: CatalogIndexDto;
@@ -152,6 +153,10 @@ export function LoadoutBuilder({
     () => new Map(catalog.items.map((it) => [it.id, it])),
     [catalog.items],
   );
+  const combatAreaMap = useMemo(
+    () => new Map((catalog.combat_areas ?? []).map((a) => [a.id, a])),
+    [catalog.combat_areas],
+  );
 
   const isCombatContext =
     selectedSkillId === "MelvorBase:Combat" ||
@@ -201,13 +206,60 @@ export function LoadoutBuilder({
       return;
     }
 
-    onChangeProfile({
-      ...latestProfile,
-      skill_loadouts: {
-        ...latestProfile.skill_loadouts,
-        [loadoutSkillKey]: nextLoadout,
-      },
-    });
+    onChangeProfile(
+      syncLegacyEquippedMirrors({
+        ...latestProfile,
+        skill_loadouts: {
+          ...latestProfile.skill_loadouts,
+          [loadoutSkillKey]: nextLoadout,
+        },
+      }),
+    );
+  };
+
+  const evaluateEnemyWithAreas = (enemy: CatalogIndexDto["enemies"][number]) => {
+    const areas = (enemy.area_ids ?? [])
+      .map((aid) => combatAreaMap.get(aid))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    if (areas.length > 0) {
+      let chosenArea = areas[0];
+      let chosenEval = evaluateRequirementsLocal(
+        [...areas[0].unlock_requirements, ...enemy.requirements],
+        profile,
+        catalog,
+        activeLoadout,
+      );
+      if (!chosenEval.unlocked) {
+        for (const candidate of areas.slice(1)) {
+          const candEval = evaluateRequirementsLocal(
+            [...candidate.unlock_requirements, ...enemy.requirements],
+            profile,
+            catalog,
+            activeLoadout,
+          );
+          if (candEval.unlocked) {
+            chosenArea = candidate;
+            chosenEval = candEval;
+            break;
+          }
+        }
+      }
+      return {
+        evalRes: chosenEval,
+        target: {
+          Combat: { EnemyInArea: { enemy_id: enemy.id, area_id: chosenArea.id } },
+        } as AutoEquipTarget,
+      };
+    }
+    return {
+      evalRes: evaluateRequirementsLocal(
+        enemy.requirements,
+        profile,
+        catalog,
+        activeLoadout,
+      ),
+      target: { Combat: { Enemy: enemy.id } } as AutoEquipTarget,
+    };
   };
 
   // Build available Auto-Equip targets for the currently selected skill (respecting previewLocked).
@@ -215,17 +267,12 @@ export function LoadoutBuilder({
     const out: TargetOption[] = [];
     if (isCombatContext) {
       for (const enemy of catalog.enemies) {
-        const evalRes = evaluateRequirementsLocal(
-          enemy.requirements,
-          profile,
-          catalog,
-          activeLoadout,
-        );
+        const { evalRes, target } = evaluateEnemyWithAreas(enemy);
         if (!evalRes.unlocked && !previewLocked) continue;
         out.push({
           key: `enemy:${enemy.id}`,
           label: evalRes.unlocked ? `Enemy: ${enemy.display_name}` : `Enemy: ${enemy.display_name} [Locked]`,
-          target: { Combat: { Enemy: enemy.id } },
+          target,
           unlocked: evalRes.unlocked,
         });
       }
@@ -287,22 +334,27 @@ export function LoadoutBuilder({
       }
     }
     return out;
-  }, [catalog, isCombatContext, loadoutSkillKey, profile, previewLocked, activeLoadout]);
+  }, [catalog, combatAreaMap, isCombatContext, loadoutSkillKey, profile, previewLocked, activeLoadout]);
 
   const effectiveTarget = useMemo<TargetOption | null>(() => {
     if (isCombatContext && enemyOverrideId) {
       const match = targetOptions.find((t) => t.key === `enemy:${enemyOverrideId}`);
       if (match) return match;
       const enemy = catalog.enemies.find((e) => e.id === enemyOverrideId);
-      const evalRes = enemy
-        ? evaluateRequirementsLocal(enemy.requirements, profile, catalog, activeLoadout)
-        : { unlocked: false, reasons: [] };
+      const evaluated = enemy
+        ? evaluateEnemyWithAreas(enemy)
+        : {
+            evalRes: { unlocked: false, reasons: [] },
+            target: { Combat: { Enemy: enemyOverrideId } } as AutoEquipTarget,
+          };
       const displayName = enemy?.display_name ?? shortEntityId(enemyOverrideId);
       return {
         key: `enemy:${enemyOverrideId}`,
-        label: evalRes.unlocked ? `Enemy: ${displayName}` : `Enemy: ${displayName} [Locked]`,
-        target: { Combat: { Enemy: enemyOverrideId } },
-        unlocked: evalRes.unlocked,
+        label: evaluated.evalRes.unlocked
+          ? `Enemy: ${displayName}`
+          : `Enemy: ${displayName} [Locked]`,
+        target: evaluated.target,
+        unlocked: evaluated.evalRes.unlocked,
       };
     }
     return (
@@ -314,6 +366,7 @@ export function LoadoutBuilder({
     isCombatContext,
     enemyOverrideId,
     catalog,
+    combatAreaMap,
     profile,
     activeLoadout,
   ]);
@@ -615,7 +668,8 @@ export function LoadoutBuilder({
     setAutoEquipping(true);
     setAutoEquipError(null);
     const snapshotBefore = activeLoadout;
-    let reqProfile = profileRef.current;
+    const startedProfile = profileRef.current;
+    let reqProfile = startedProfile;
     if (isCombatContext && !enemyOverrideId && "Combat" in effectiveTarget.target) {
       const combatTarget = effectiveTarget.target.Combat;
       const targetEnemyId =
@@ -644,6 +698,10 @@ export function LoadoutBuilder({
         include_consumables: includeConsumables,
       });
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
+      if (profileRef.current !== startedProfile) {
+        setAutoEquipping(false);
+        return;
+      }
       setAutoEquipping(false);
       setPreviousLoadout(snapshotBefore);
       setAutoEquipResult(res);
@@ -651,6 +709,7 @@ export function LoadoutBuilder({
     } catch (err) {
       if (!isMountedRef.current || seq !== requestSeqRef.current) return;
       setAutoEquipping(false);
+      if (profileRef.current !== startedProfile) return;
       setAutoEquipError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -893,12 +952,7 @@ export function LoadoutBuilder({
                     {catalog.enemies
                       .map((en) => ({
                         en,
-                        unlocked: evaluateRequirementsLocal(
-                          en.requirements,
-                          profile,
-                          catalog,
-                          activeLoadout,
-                        ).unlocked,
+                        unlocked: evaluateEnemyWithAreas(en).evalRes.unlocked,
                       }))
                       .filter(
                         ({ en, unlocked }) =>

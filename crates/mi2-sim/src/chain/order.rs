@@ -126,6 +126,10 @@ impl Scale {
         result.elapsed_hours *= self.total as f64 / self.sampled as f64;
         result.actions_completed = self.count(result.actions_completed);
         result.sub_actions_performed = self.count(result.sub_actions_performed);
+        let food_paid = result.food_consumed;
+        result.food_required = self
+            .count(food_paid)
+            .saturating_add(result.food_required.saturating_sub(food_paid));
         result.food_consumed = self.count(result.food_consumed);
         result.auto_eat_triggers = self.count(result.auto_eat_triggers);
         self.peaks(&mut result.preserved_cost_peaks, |id| {
@@ -265,7 +269,11 @@ impl Projection<'_> {
         for (id, spent) in combat_charges(self.catalog, kit, result) {
             let food_peak = if !result.food_required_by_item.is_empty() {
                 result.food_required_by_item.get(&id).copied().unwrap_or(0)
-            } else if kit.food.as_ref().is_some_and(|f| f.enabled && f.item_id == id) {
+            } else if kit
+                .food
+                .as_ref()
+                .is_some_and(|f| f.enabled && f.item_id == id)
+            {
                 result.food_required
             } else {
                 0
@@ -349,11 +357,18 @@ impl Projection<'_> {
             }
             let available = deplete_qty_override(batch_kit, id)
                 .unwrap_or_else(|| self.ledger.available_item(id));
-            let peak = result
+            let mut peak = result
                 .preserved_consumable_peaks
                 .get(id)
                 .copied()
                 .unwrap_or(0);
+            if batch_kit
+                .food
+                .as_ref()
+                .is_some_and(|f| f.enabled && f.item_id == *id)
+            {
+                peak = peak.max(result.food_required);
+            }
             scale.restrict(available, spent, peak);
         }
         let split = scale.total < needed;
@@ -440,11 +455,18 @@ impl Projection<'_> {
         {
             let mut scale = Scale { total, sampled };
             for (id, spent) in skill_charges(kit, result) {
-                let peak = result
+                let mut peak = result
                     .preserved_consumable_peaks
                     .get(&id)
                     .copied()
                     .unwrap_or(0);
+                if kit
+                    .food
+                    .as_ref()
+                    .is_some_and(|f| f.enabled && f.item_id == id)
+                {
+                    peak = peak.max(result.food_required);
+                }
                 self.limit(&mut scale, kit, &id, spent, peak, false);
             }
             scale.skill(result);
@@ -772,7 +794,10 @@ mod tests {
             &mut res_b,
             &kit_b,
         );
-        assert!(!split_b, "mixed-food Slayer must not restrict Shark by Shrimp peak");
+        assert!(
+            !split_b,
+            "mixed-food Slayer must not restrict Shark by Shrimp peak"
+        );
         assert_eq!(res_b.kills, 5);
 
         // C. Disabled kit.food must not contribute food_required fallback to peak (kills Mut-R6-P2-3b).
@@ -813,7 +838,10 @@ mod tests {
             &mut res_c,
             &kit_c,
         );
-        assert!(!split_c, "disabled kit.food must not over-restrict via food_required fallback");
+        assert!(
+            !split_c,
+            "disabled kit.food must not over-restrict via food_required fallback"
+        );
         assert_eq!(res_c.kills, 5);
 
         // D. Slayer enemy-override finite debits restrict scale even when default kit is Infinite (P3-1).
@@ -850,7 +878,10 @@ mod tests {
             &mut res_d,
             &kit_d,
         );
-        assert!(split_d, "Slayer finite_item_debits must restrict scale despite Infinite default kit");
+        assert!(
+            split_d,
+            "Slayer finite_item_debits must restrict scale despite Infinite default kit"
+        );
         assert_eq!(res_d.kills, 2);
     }
 }

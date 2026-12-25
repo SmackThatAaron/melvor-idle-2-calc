@@ -174,11 +174,7 @@ export function PlannerView({
   });
   const [bulkLevel, setBulkLevel] = useState(MAX_LIVE_SKILL_LEVEL);
   const [showGuide, setShowGuide] = useState(
-    () =>
-      !initialGoal ||
-      "Guide" in initialGoal ||
-      "Next" in initialGoal ||
-      Boolean(pinnedGuide),
+    () => !initialGoal || "Guide" in initialGoal || "Next" in initialGoal,
   );
   const [progressEvent, setProgressEvent] =
     useState<GuideProgressEvent | null>(null);
@@ -239,8 +235,8 @@ export function PlannerView({
       : { targets: {}, allow_sell_surplus: true, use_bank_stock: true };
   const limits = showGuide ? guideSettings : draft;
   const update = (v: Partial<Omit<PlannerSettings, "goal">>) => {
-    setGuideSettings((prev) => ({ ...prev, ...v }));
-    if (!showGuide) setDraft((prev) => ({ ...prev, ...v }));
+    if (showGuide) setGuideSettings((prev) => ({ ...prev, ...v }));
+    else setDraft((prev) => ({ ...prev, ...v }));
   };
   const updateGuideGoal = (patch: Partial<GuideGoal>) => {
     setShowGuide(true);
@@ -384,7 +380,9 @@ export function PlannerView({
     const guideMode = "Guide" in settings.goal || "Next" in settings.goal;
     setShowGuide(guideMode);
     if (guideMode) {
-      setGuideSettings(settings);
+      if ("Guide" in settings.goal) {
+        setGuideSettings(settings);
+      }
     } else {
       setDraft(settings);
       setFilter("");
@@ -430,8 +428,8 @@ export function PlannerView({
       const cached = lookupPlanner(deepKey, profile);
       if (cached && !cached.stale && cached.report.guide && !cached.report.guide.is_preview) {
         setResult({ report: cached.report, stale: false, profile, catalog });
-        savePinnedGuide(profile.id, submitted, cached.report, profile);
-        setPinnedGuide(loadPinnedGuide(profile.id));
+        const pinned = savePinnedGuide(profile.id, submitted, cached.report, profile);
+        if (pinned) setPinnedGuide(pinned);
         setState("");
         setProgressEvent(null);
         return;
@@ -465,8 +463,8 @@ export function PlannerView({
           busy = false;
           if (!live) return;
           storePlanner(deepKey, profile, report);
-          savePinnedGuide(profile.id, submitted, report, profile);
-          setPinnedGuide(loadPinnedGuide(profile.id));
+          const pinned = savePinnedGuide(profile.id, submitted, report, profile);
+          if (pinned) setPinnedGuide(pinned);
           setResult({ report, stale: false, profile, catalog });
         } catch (err) {
           if (live) setError(String(err));
@@ -638,7 +636,7 @@ export function PlannerView({
               customEmpty ||
               (!!state && isGuide && showGuide && !hasEdits)
             }
-            onClick={() => start(guideSettings)}
+            onClick={() => start({ ...guideSettings, goal: { Guide: guideGoal } })}
           >
             Build Leveling Guide
           </button>
@@ -1378,7 +1376,9 @@ export function PlannerView({
                 <p>
                   <CheckCircle2 size={14} />{" "}
                   {view.report.guide?.is_preview
-                    ? "Fast macro preview (deep optimization running)"
+                    ? state
+                      ? "Fast macro preview (deep optimization running)"
+                      : "Fast macro preview (stopped before deep refinement)"
                     : view.report.deep
                       ? "Deep validated guide"
                       : "First estimate"}{" "}
@@ -1424,7 +1424,8 @@ export function PlannerView({
               report={view.report}
               guide={view.report.guide}
               pinnedRecord={pinnedGuide}
-              onReanchor={() => start(guideSettings)}
+              isRefining={Boolean(state)}
+              onReanchor={() => start({ ...guideSettings, goal: { Guide: guideGoal } })}
             />
           ) : !submitted && showGuide && pinnedGuide?.report.guide ? (
             <GuideResults
@@ -1433,6 +1434,7 @@ export function PlannerView({
               report={pinnedGuide.report}
               guide={pinnedGuide.report.guide}
               pinnedRecord={pinnedGuide}
+              isRefining={false}
               onReanchor={() => start(pinnedGuide.settings)}
             />
           ) : view ? (

@@ -474,7 +474,12 @@ fn collection_preserves_regrowth_and_partly_grown_sibling_without_replanting() {
     p.owned_pool.set_bank_quantity("seed", 3);
     // Deliberately grow a second crop alongside the imported regrowth.
     let collect = |p: &PlayerProfile| {
-        batch(&c, p, PassiveDemand::farming("tree", 1).with_slot_override(2), Default::default())
+        batch(
+            &c,
+            p,
+            PassiveDemand::farming("tree", 1).with_slot_override(2),
+            Default::default(),
+        )
     };
     let first = collect(&p);
     assert_eq!(first.passive_wall_hours, 0.25);
@@ -710,11 +715,15 @@ fn ranch_treats_are_optional_and_paid_only_when_they_save_a_product_tick() {
         let mut p = continuous_profile();
         let mut c = ranch(&mut p);
         add_treat(&mut c);
-        c.ranching_animals.get_mut("Pig").unwrap().treats.push(mi2_data::RanchingTreat {
-            item_id: "unavailable".into(),
-            quantity: 1,
-            satisfaction: 0.2,
-        });
+        c.ranching_animals
+            .get_mut("Pig")
+            .unwrap()
+            .treats
+            .push(mi2_data::RanchingTreat {
+                item_id: "unavailable".into(),
+                quantity: 1,
+                satisfaction: 0.2,
+            });
         animal_goal(&mut c, 1.);
         c.mastery_guild_tasks
             .get_mut("raise")
@@ -1002,13 +1011,20 @@ fn replenish_only_the_profitable_treat_and_include_the_next_check_in() {
         let mut c = ranch(&mut p);
         seed_tree(&mut c);
         add_treat(&mut c);
-        c.ranching_animals.get_mut("Pig").unwrap().treats.push(mi2_data::RanchingTreat {
-            item_id: "seed".into(),
-            quantity: 2,
-            satisfaction: 0.2,
-        });
+        c.ranching_animals
+            .get_mut("Pig")
+            .unwrap()
+            .treats
+            .push(mi2_data::RanchingTreat {
+                item_id: "seed".into(),
+                quantity: 2,
+                satisfaction: 0.2,
+            });
         animal_goal(&mut c, 1.);
-        c.mastery_guild_tasks.get_mut("raise").unwrap().condition_goal = Some(json!({
+        c.mastery_guild_tasks
+            .get_mut("raise")
+            .unwrap()
+            .condition_goal = Some(json!({
             "Type":"MelvorBase:ItemStatistic",
             "Data":{"Statistic":"MelvorBase:BankItemFound","Item":"Meat","Value":4}
         }));
@@ -1021,7 +1037,11 @@ fn replenish_only_the_profitable_treat_and_include_the_next_check_in() {
         let r = route(c, p, skill);
         let step = &r.steps.last().unwrap().step;
         assert!(!step.inputs.contains_key("apple"));
-        assert_eq!(step.inputs.get("seed").copied().unwrap_or(0), if wait { 0 } else { 4 }, "{r:?}");
+        assert_eq!(
+            step.inputs.get("seed").copied().unwrap_or(0),
+            if wait { 0 } else { 4 },
+            "{r:?}"
+        );
         assert_eq!(r.steps.len(), if wait { 1 } else { 2 });
         assert!(r.hours <= 2.);
     }

@@ -29,6 +29,7 @@ export function GuideResults({
   report,
   guide,
   pinnedRecord,
+  isRefining = false,
   onReanchor,
 }: {
   catalog: CatalogIndexDto;
@@ -36,6 +37,7 @@ export function GuideResults({
   report: PlannerReport;
   guide: GuideReport;
   pinnedRecord: PinnedGuideRecord | null;
+  isRefining?: boolean;
   onReanchor: () => void;
 }) {
   const [preferFewerSwitches, setPreferFewerSwitches] = useState(false);
@@ -125,7 +127,21 @@ export function GuideResults({
     );
   }
 
-  const nextCard = sync?.liveNextAction ?? strategy.what_to_do_next ?? null;
+  const nextCard = sync ? sync.liveNextAction : (strategy.what_to_do_next ?? null);
+  const nextStep =
+    nextCard && nextCard.step_index >= 0
+      ? strategy.route.steps[nextCard.step_index]
+      : undefined;
+  const showCheckBack = nextCard
+    ? nextStep
+      ? nextStep.next_interaction_hours > nextStep.finish_hours + 1e-6
+      : nextCard.next_interaction_hours > nextCard.active_hours + 1e-6
+    : false;
+  const checkBackHours = nextCard
+    ? nextStep
+      ? Math.max(0, nextStep.next_interaction_hours - nextStep.start_hours)
+      : nextCard.next_interaction_hours
+    : 0;
   const pctComplete =
     sync && sync.totalPhases > 0
       ? Math.round((sync.completedPhases / sync.totalPhases) * 100)
@@ -150,7 +166,10 @@ export function GuideResults({
         <div className="guide-next-header">
           <strong>
             <Target size={15} /> What to do next
-            {guide.is_preview && " · Fast Preview (refining…)"}
+            {guide.is_preview &&
+              (isRefining
+                ? " · Fast Preview (refining…)"
+                : " · Fast Preview")}
           </strong>
           {sync && sync.totalPhases > 0 && (
             <span className="guide-progress-pill">
@@ -172,8 +191,7 @@ export function GuideResults({
               {nextCard.active_actions > 0 &&
                 `${formatNumber(nextCard.active_actions)} actions · `}
               {formatHours(nextCard.active_hours)} active
-              {nextCard.next_interaction_hours > nextCard.active_hours + 1e-6 &&
-                ` · Check back at ${formatHours(nextCard.next_interaction_hours)}`}
+              {showCheckBack && ` · Check back in ${formatHours(checkBackHours)}`}
             </p>
             {Object.keys(nextCard.collect_targets).length > 0 && (
               <p className="route-ok">

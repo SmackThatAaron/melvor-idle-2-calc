@@ -17,11 +17,11 @@ use mi2_data::profile::{
     AfkSchedule, ConsumableSlotConfig, DepletionMode, PlayerProfile, SkillLoadout,
 };
 use mi2_data::{
-    ArtisanRecipe, Attack, AttackChance, AttackStance, ChanceItemQty, CombatArea,
-    CombatStatsBlock, ComponentModifier, CostBundle, Currency, CurrencyQty, DropPool, Enemy,
-    EnemyStanceWeight, EquipmentCapability, EquipmentSlot, FoodCapability, GameCatalog, Item,
-    ItemCapabilities, ItemQty, ModifierBundle, StatKey, ToolbeltCapability, WeaponCapability,
-    WeaponType, WoodcuttingRecipe,
+    ArtisanRecipe, Attack, AttackChance, AttackStance, ChanceItemQty, CombatArea, CombatStatsBlock,
+    ComponentModifier, CostBundle, Currency, CurrencyQty, DropPool, Enemy, EnemyStanceWeight,
+    EquipmentCapability, EquipmentSlot, FoodCapability, GameCatalog, Item, ItemCapabilities,
+    ItemQty, ModifierBundle, StatKey, ToolbeltCapability, WeaponCapability, WeaponType,
+    WoodcuttingRecipe,
 };
 use mi2_sim::chain::{CalcMode, ChainRequest, ChainTarget, ObjectiveMetric, RateDenominator};
 use mi2_sim::combat::{
@@ -61,9 +61,11 @@ fn stocked_profile(catalog: &GameCatalog) -> PlayerProfile {
         p.set_skill_progress(sid, 99, standard_xp_for_level(99));
     }
     p.set_skill_progress("MelvorBase:Hitpoints", 99, standard_xp_for_level(99));
-    p.owned_pool.set_currency("MelvorBase:GoldPieces", 10_000_000);
+    p.owned_pool
+        .set_currency("MelvorBase:GoldPieces", 10_000_000);
     p.owned_pool.set_currency("MelvorBase:GP", 10_000_000);
-    p.owned_pool.set_currency("MelvorBase:PrayerPoints", 100_000);
+    p.owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 100_000);
     for id in catalog.items.keys() {
         p.owned_pool.set_bank_quantity(id, 1_000);
         p.owned_pool.set_consumable_quantity(id, 1_000);
@@ -320,10 +322,9 @@ fn minimal_artisan_chain_catalog(prefix_flip: bool) -> GameCatalog {
         display_requirements: vec![],
         goal_categories: vec![],
     };
-    catalog.artisan_recipes.insert(
-        k("r_raw"),
-        recipe(k("r_raw"), vec![], raw.clone(), 1000.0),
-    );
+    catalog
+        .artisan_recipes
+        .insert(k("r_raw"), recipe(k("r_raw"), vec![], raw.clone(), 1000.0));
     catalog.artisan_recipes.insert(
         k("r_mid"),
         recipe(
@@ -362,7 +363,10 @@ fn analytical_vs_tick_combat_parity_normal_and_ward_and_thrown_ammo() {
         profile.set_skill_progress("MelvorBase:Defence", 60, standard_xp_for_level(60));
         profile.set_skill_progress("MelvorBase:Hitpoints", 60, standard_xp_for_level(60));
         let loadout = SkillLoadout {
-            food: Some(ConsumableSlotConfig::new("test:Fish", DepletionMode::Infinite)),
+            food: Some(ConsumableSlotConfig::new(
+                "test:Fish",
+                DepletionMode::Infinite,
+            )),
             ..Default::default()
         };
         let sum = build_encounter_summary(
@@ -417,13 +421,18 @@ fn analytical_vs_tick_combat_parity_normal_and_ward_and_thrown_ammo() {
     profile.set_skill_progress("MelvorBase:Ranged", 50, standard_xp_for_level(50));
     profile.set_skill_progress("MelvorBase:Hitpoints", 60, standard_xp_for_level(60));
     profile.owned_pool.set_bank_quantity("test:Knife", 500);
-    profile.owned_pool.set_consumable_quantity("test:Knife", 500);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:Knife", 500);
     profile.owned_pool.owned_items.insert("test:Knife".into());
     profile.owned_pool.set_bank_quantity("test:Fish", 500);
     profile.owned_pool.set_consumable_quantity("test:Fish", 500);
     let mut loadout = SkillLoadout {
         attack_stance: Some("MelvorBase:Accurate".into()),
-        food: Some(ConsumableSlotConfig::new("test:Fish", DepletionMode::Infinite)),
+        food: Some(ConsumableSlotConfig::new(
+            "test:Fish",
+            DepletionMode::Infinite,
+        )),
         ..Default::default()
     };
     loadout
@@ -457,7 +466,10 @@ fn analytical_vs_tick_combat_parity_normal_and_ward_and_thrown_ammo() {
             &token,
         )
         .expect("combat lab");
-    assert!(lab.ammo_per_hr > 0.0, "thrown weapon must report ammo_per_hr");
+    assert!(
+        lab.ammo_per_hr > 0.0,
+        "thrown weapon must report ammo_per_hr"
+    );
     assert!(
         lab.consumable_gp_cost_per_hr > 0.0,
         "thrown weapon must charge knife GP cost in Combat Lab"

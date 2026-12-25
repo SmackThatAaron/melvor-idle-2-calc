@@ -128,8 +128,12 @@ fn enemy(id: &str, hp: u32, atk: u32, str_lvl: u32, str_bonus: f64, atk_int_ms: 
     levels.insert("MelvorBase:Attack".into(), atk);
     levels.insert("MelvorBase:Strength".into(), str_lvl);
     let mut stats = CombatStatsBlock::default();
-    stats.stats.insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
-    stats.stats.insert("MelvorBase:AttackInterval".into(), atk_int_ms);
+    stats
+        .stats
+        .insert("MelvorBase:MeleeStrengthBonus".into(), str_bonus);
+    stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), atk_int_ms);
     Enemy {
         id: id.into(),
         display_name: id.into(),
@@ -549,7 +553,9 @@ fn combat_mastery_pilot_paid_replan_and_conditions() {
         min_quantity: 1,
         max_quantity: 1,
     });
-    replan_cat.enemies.insert(safe_replan.id.clone(), safe_replan);
+    replan_cat
+        .enemies
+        .insert(safe_replan.id.clone(), safe_replan);
     let mut risky = enemy("risky_fast", 4, 1, 35, 180.0, 600.0);
     risky.drops.fixed_items.push(ItemRange {
         item_id: "trophy".into(),
@@ -595,7 +601,11 @@ fn combat_mastery_pilot_paid_replan_and_conditions() {
     replan_p.set_skill_level("MelvorBase:Hitpoints", 20);
     replan_p.set_skill_level("MelvorBase:Defence", 40);
     replan_p.set_skill_level("MelvorBase:Strength", 20);
-    replan_p.skill_loadouts.get_mut("MelvorBase:Combat").unwrap().food = None;
+    replan_p
+        .skill_loadouts
+        .get_mut("MelvorBase:Combat")
+        .unwrap()
+        .food = None;
     let replan_req = PlannerRequest {
         profile: replan_p,
         ..req.clone()
@@ -652,14 +662,21 @@ fn shop_shortlist_combat_gates_and_guild_unlock_filters() {
         skill("MelvorBase:Herblore", "Herblore", false),
     );
     c.mastery_guild_categories.insert("easy".into(), easy_cat());
-    c.shop_purchases.insert("pass_area".into(), shop_unlock("pass_area", 10));
-    c.shop_purchases.insert("pass_ranch".into(), shop_unlock("pass_ranch", 10));
-    c.shop_purchases.insert("pass_herb".into(), shop_unlock("pass_herb", 10));
+    c.shop_purchases
+        .insert("pass_area".into(), shop_unlock("pass_area", 10));
+    c.shop_purchases
+        .insert("pass_ranch".into(), shop_unlock("pass_ranch", 10));
+    c.shop_purchases
+        .insert("pass_herb".into(), shop_unlock("pass_herb", 10));
 
-    c.items.insert("log".into(), item("log", 10, ItemCapabilities::default()));
-    c.items.insert("egg".into(), item("egg", 5, ItemCapabilities::default()));
-    c.items.insert("herb".into(), item("herb", 2, ItemCapabilities::default()));
-    c.items.insert("pot".into(), item("pot", 5, ItemCapabilities::default()));
+    c.items
+        .insert("log".into(), item("log", 10, ItemCapabilities::default()));
+    c.items
+        .insert("egg".into(), item("egg", 5, ItemCapabilities::default()));
+    c.items
+        .insert("herb".into(), item("herb", 2, ItemCapabilities::default()));
+    c.items
+        .insert("pot".into(), item("pot", 5, ItemCapabilities::default()));
     c.woodcutting_recipes.insert(
         "cut_log".into(),
         WoodcuttingRecipe {
@@ -901,11 +918,18 @@ fn next_goal_covers_passive_combat_slayer_and_guild_payback() {
     ] {
         c.skills.insert(id.into(), skill(id, name, false));
     }
-    c.items.insert("log".into(), item("log", 1, ItemCapabilities::default()));
-    c.items.insert("seed".into(), item("seed", 1, ItemCapabilities::default()));
-    c.items.insert("crop".into(), item("crop", 1, ItemCapabilities::default()));
-    c.items.insert("flour".into(), item("flour", 1, ItemCapabilities::default()));
-    c.items.insert("milk".into(), item("milk", 1, ItemCapabilities::default()));
+    c.items
+        .insert("log".into(), item("log", 1, ItemCapabilities::default()));
+    c.items
+        .insert("seed".into(), item("seed", 1, ItemCapabilities::default()));
+    c.items
+        .insert("crop".into(), item("crop", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "flour".into(),
+        item("flour", 1, ItemCapabilities::default()),
+    );
+    c.items
+        .insert("milk".into(), item("milk", 1, ItemCapabilities::default()));
     c.woodcutting_recipes.insert(
         "wc1".into(),
         WoodcuttingRecipe {
@@ -1222,8 +1246,12 @@ fn grain_mill_slot_blocker_reports_unlock_advice() {
         "MelvorBase:Farming".into(),
         skill("MelvorBase:Farming", "Farming", false),
     );
-    c.items.insert("crop".into(), item("crop", 1, ItemCapabilities::default()));
-    c.items.insert("flour".into(), item("flour", 1, ItemCapabilities::default()));
+    c.items
+        .insert("crop".into(), item("crop", 1, ItemCapabilities::default()));
+    c.items.insert(
+        "flour".into(),
+        item("flour", 1, ItemCapabilities::default()),
+    );
     c.grain_mills.insert(
         "mill1".into(),
         GrainMill {
@@ -1275,10 +1303,7 @@ fn grain_mill_slot_blocker_reports_unlock_advice() {
     let report = runner
         .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
         .unwrap();
-    let msg = format!(
-        "{:?} {:?}",
-        report.blocked_reason, report.warnings
-    );
+    let msg = format!("{:?} {:?}", report.blocked_reason, report.warnings);
     assert!(
         msg.contains("Unlock the Grain Mill."),
         "expected Grain Mill unlock advice, got: {msg}"
@@ -1428,7 +1453,8 @@ fn schedule_combat_shop_supply_and_local_search_fallback() {
 
     // 4-step chain: log -> plank -> frame -> crate triggers 4^6 = 4096 > 1024 2-opt local search.
     for id in ["log", "plank", "frame", "crate"] {
-        c.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+        c.items
+            .insert(id.into(), item(id, 5, ItemCapabilities::default()));
     }
     c.woodcutting_recipes.insert(
         "cut_log".into(),
@@ -1500,7 +1526,10 @@ fn schedule_combat_shop_supply_and_local_search_fallback() {
         "MelvorBase:Combat".into(),
         SkillLoadout {
             attack_stance: Some("MelvorBase:Stab".into()),
-            food: Some(ConsumableSlotConfig::new("food", DepletionMode::SelfSustain)),
+            food: Some(ConsumableSlotConfig::new(
+                "food",
+                DepletionMode::SelfSustain,
+            )),
             ..Default::default()
         },
     );
@@ -1726,42 +1755,45 @@ fn planner_combat_owned_dark_alternatives_and_food_picks() {
         "old_arrow".into(),
         eq_item("old_arrow", "Ammo", None, Some("Arrow"), 0.0, false),
     );
-    c.items
-        .insert("lantern".into(), eq_item("lantern", "Shield", None, None, 10.0, false));
+    c.items.insert(
+        "lantern".into(),
+        eq_item("lantern", "Shield", None, None, 10.0, false),
+    );
     c.items.insert(
         "charged_helm".into(),
         eq_item("charged_helm", "Helmet", None, None, 15.0, true),
     );
 
-    let food_item = |id: &str, heal: i64, owner: Option<ComponentRef>, stat: Option<(&str, f64)>| {
-        let bonuses = stat.map(|(name, value)| ModifierBundle {
-            global: vec![],
-            component: vec![ComponentModifier {
-                stat: StatKey {
-                    stats_type: "MelvorBase:Character".into(),
-                    name: name.into(),
+    let food_item =
+        |id: &str, heal: i64, owner: Option<ComponentRef>, stat: Option<(&str, f64)>| {
+            let bonuses = stat.map(|(name, value)| ModifierBundle {
+                global: vec![],
+                component: vec![ComponentModifier {
+                    stat: StatKey {
+                        stats_type: "MelvorBase:Character".into(),
+                        name: name.into(),
+                    },
+                    value,
+                    local_context: None,
+                    from_context: None,
+                    condition: None,
+                    scaling: None,
+                }],
+                combat_effect: vec![],
+            });
+            item(
+                id,
+                5,
+                ItemCapabilities {
+                    food: Some(FoodCapability {
+                        base_healing: heal,
+                        bonuses,
+                        bonuses_component: owner,
+                    }),
+                    ..Default::default()
                 },
-                value,
-                local_context: None,
-                from_context: None,
-                condition: None,
-                scaling: None,
-            }],
-            combat_effect: vec![],
-        });
-        item(
-            id,
-            5,
-            ItemCapabilities {
-                food: Some(FoodCapability {
-                    base_healing: heal,
-                    bonuses,
-                    bonuses_component: owner,
-                }),
-                ..Default::default()
-            },
-        )
-    };
+            )
+        };
     let combat_food = Some(ComponentRef {
         entity: "MelvorBase:Combat".into(),
         component: "Food".into(),
@@ -1774,11 +1806,21 @@ fn planner_combat_owned_dark_alternatives_and_food_picks() {
         .insert("heal_food".into(), food_item("heal_food", 100, None, None));
     c.items.insert(
         "def_food".into(),
-        food_item("def_food", 40, combat_food.clone(), Some(("FlatProtectionRating", 20.0))),
+        food_item(
+            "def_food",
+            40,
+            combat_food.clone(),
+            Some(("FlatProtectionRating", 20.0)),
+        ),
     );
     c.items.insert(
         "off_food".into(),
-        food_item("off_food", 40, combat_food.clone(), Some(("FlatPowerRating", 40.0))),
+        food_item(
+            "off_food",
+            40,
+            combat_food.clone(),
+            Some(("FlatPowerRating", 40.0)),
+        ),
     );
     c.items.insert(
         "light_food".into(),
@@ -1786,7 +1828,12 @@ fn planner_combat_owned_dark_alternatives_and_food_picks() {
     );
     c.items.insert(
         "wc_food".into(),
-        food_item("wc_food", 20, non_combat_food, Some(("FlatPowerRating", 999.0))),
+        food_item(
+            "wc_food",
+            20,
+            non_combat_food,
+            Some(("FlatPowerRating", 999.0)),
+        ),
     );
 
     let e = enemy("shade", 4, 1, 1, 0.0, 2400.0);
@@ -1830,11 +1877,19 @@ fn planner_combat_owned_dark_alternatives_and_food_picks() {
     }
     let mut combat = SkillLoadout {
         attack_stance: Some("MelvorBase:Stab".into()),
-        food: Some(ConsumableSlotConfig::new("heal_food", DepletionMode::Deplete)),
-        ammo: Some(ConsumableSlotConfig::new("old_arrow", DepletionMode::Deplete)),
+        food: Some(ConsumableSlotConfig::new(
+            "heal_food",
+            DepletionMode::Deplete,
+        )),
+        ammo: Some(ConsumableSlotConfig::new(
+            "old_arrow",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
-    combat.equipment.insert("MelvorBase:Weapon".into(), "sword".into());
+    combat
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "sword".into());
     p.skill_loadouts.insert("MelvorBase:Combat".into(), combat);
 
     let req = CombatBlockRequest {
@@ -1876,9 +1931,20 @@ fn runner_roi_heist_craft_combat_window_and_slayer_screening() {
             unlock_requirements: vec![],
         },
     );
-    for id in ["log", "bar", "raw_fish", "cooked_fish", "herb", "pot", "seed", "crop", "flour", "egg"]
-    {
-        c.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+    for id in [
+        "log",
+        "bar",
+        "raw_fish",
+        "cooked_fish",
+        "herb",
+        "pot",
+        "seed",
+        "crop",
+        "flour",
+        "egg",
+    ] {
+        c.items
+            .insert(id.into(), item(id, 5, ItemCapabilities::default()));
     }
     c.items.insert(
         "food".into(),
@@ -2397,7 +2463,11 @@ fn runner_roi_heist_craft_combat_window_and_slayer_screening() {
             .iter()
             .any(|e| e.kind == mi2_sim::runner::UpgradeKind::ThievingHeistBonus),
         "expected ThievingHeistBonus ROI entry, got: {:?}",
-        th_roi.entries.iter().map(|e| &e.upgrade_id).collect::<Vec<_>>()
+        th_roi
+            .entries
+            .iter()
+            .map(|e| &e.upgrade_id)
+            .collect::<Vec<_>>()
     );
 
     // 2. Craftable equipment ROI (recursive crafting cost + time)
@@ -2405,11 +2475,9 @@ fn runner_roi_heist_craft_combat_window_and_slayer_screening() {
         .evaluate_upgrade_roi(
             &UpgradeRoiRequest {
                 profile: p.clone(),
-                target: ChainTarget::SkillAction(
-                    mi2_sim::skills::SkillActionTarget::Woodcutting {
-                        recipe_id: "wc1".into(),
-                    },
-                ),
+                target: ChainTarget::SkillAction(mi2_sim::skills::SkillActionTarget::Woodcutting {
+                    recipe_id: "wc1".into(),
+                }),
                 objective: ObjectiveMetric::EffectiveTargetXpPerHr,
                 use_bank_stock: true,
                 include_unaffordable: true,
@@ -2420,9 +2488,16 @@ fn runner_roi_heist_craft_combat_window_and_slayer_screening() {
         )
         .unwrap();
     assert!(
-        wc_roi.entries.iter().any(|e| e.upgrade_id == "equip:fast_helm"),
+        wc_roi
+            .entries
+            .iter()
+            .any(|e| e.upgrade_id == "equip:fast_helm"),
         "expected craftable fast_helm ROI entry, got: {:?}",
-        wc_roi.entries.iter().map(|e| &e.upgrade_id).collect::<Vec<_>>()
+        wc_roi
+            .entries
+            .iter()
+            .map(|e| &e.upgrade_id)
+            .collect::<Vec<_>>()
     );
 
     // 3. Combat Lab stocked-window lethal check on EnemyInArea and Dungeon
@@ -2434,13 +2509,16 @@ fn runner_roi_heist_craft_combat_window_and_slayer_screening() {
         CombatTarget::Dungeon("crypt".into()),
     ] {
         let mut p_zero = p.clone();
-        p_zero.skill_loadouts.get_mut("MelvorBase:Combat").unwrap().food =
-            Some(ConsumableSlotConfig {
-                item_id: "food".into(),
-                depletion_mode: DepletionMode::Deplete,
-                quantity_override: Some(0),
-                enabled: true,
-            });
+        p_zero
+            .skill_loadouts
+            .get_mut("MelvorBase:Combat")
+            .unwrap()
+            .food = Some(ConsumableSlotConfig {
+            item_id: "food".into(),
+            depletion_mode: DepletionMode::Deplete,
+            quantity_override: Some(0),
+            enabled: true,
+        });
         let lab = runner
             .run_combat_lab(
                 &CombatLabRequest {

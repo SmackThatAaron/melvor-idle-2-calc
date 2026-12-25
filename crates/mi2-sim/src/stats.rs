@@ -1175,10 +1175,11 @@ fn build_resolved_context<'a>(
         category_id = Some(plot.category.clone());
     }
 
-    let attack_stance = ctx
-        .attack_stance
-        .clone()
-        .or_else(|| (!ctx.is_enemy).then(|| loadout.attack_stance.clone()).flatten());
+    let attack_stance = ctx.attack_stance.clone().or_else(|| {
+        (!ctx.is_enemy)
+            .then(|| loadout.attack_stance.clone())
+            .flatten()
+    });
     let mut combat_style = ctx.combat_style.clone();
     if combat_style.is_none()
         && let Some(stance_id) = attack_stance.as_deref()
@@ -1187,11 +1188,10 @@ fn build_resolved_context<'a>(
         combat_style = Some(stance.combat_style.clone());
     }
     if !ctx.is_enemy && combat_style.is_none() {
-        let weapon_item_id = loadout
-            .equipment
-            .get("MelvorBase:Weapon")
-            .or_else(|| {
-                active_equipment_items.iter().find_map(|(slot_id, item_id)| {
+        let weapon_item_id = loadout.equipment.get("MelvorBase:Weapon").or_else(|| {
+            active_equipment_items
+                .iter()
+                .find_map(|(slot_id, item_id)| {
                     (!skip_duplicate_equip_slots.contains(slot_id)
                         && catalog
                             .items
@@ -1199,7 +1199,7 @@ fn build_resolved_context<'a>(
                             .is_some_and(|i| i.capabilities.weapon.is_some()))
                     .then_some(item_id)
                 })
-            });
+        });
         if let Some(wcap) = weapon_item_id
             .and_then(|wid| catalog.items.get(wid))
             .and_then(|i| i.capabilities.weapon.as_ref())
@@ -2170,23 +2170,34 @@ mod selection_tests;
 /// order, conditions and caps. Only omit independent contributions.
 #[derive(Clone, Copy)]
 enum StatSelection<'a> {
-    Names { stats_type: &'a str, names: &'a [&'a str] },
+    Names {
+        stats_type: &'a str,
+        names: &'a [&'a str],
+    },
     Types(&'a [&'a str]),
 }
 
 impl StatSelection<'_> {
     fn contains(self, stats_type: &str, name: &str) -> bool {
         match self {
-            Self::Names { stats_type: ty, names } => ty == stats_type && names.contains(&name),
+            Self::Names {
+                stats_type: ty,
+                names,
+            } => ty == stats_type && names.contains(&name),
             Self::Types(types) => types.contains(&stats_type),
         }
     }
 
     fn needs(self, stats_type: &str, name: &str) -> bool {
         // Pass two reads these raw sums before applying the final modifiers.
-        self.contains(stats_type, name) || matches!((stats_type, name),
-            ("MelvorBase:CombatAreas", "DisableAreaEffect" | "FlatAreaEffectMagnitude")
-            | ("MelvorBase:Agility", "FlatObstacleDifficulty"))
+        self.contains(stats_type, name)
+            || matches!(
+                (stats_type, name),
+                (
+                    "MelvorBase:CombatAreas",
+                    "DisableAreaEffect" | "FlatAreaEffectMagnitude"
+                ) | ("MelvorBase:Agility", "FlatObstacleDifficulty")
+            )
     }
 }
 
@@ -2318,7 +2329,9 @@ impl<'a, 'query> Collector<'a, 'query> {
                 .iter()
                 .find(|(group, targets)| {
                     *group == modifier.stat_group
-                        && targets.iter().any(|(ty, name)| selection.contains(ty, name))
+                        && targets
+                            .iter()
+                            .any(|(ty, name)| selection.contains(ty, name))
                 })
                 .map(|(group, _)| *group)
         } else {
@@ -2575,7 +2588,11 @@ pub(crate) fn action_stats(
     #[cfg(feature = "verify-stat-selection")]
     {
         let reference = aggregate_stats(catalog, profile, loadout, ctx);
-        for key in reference.component_stats.keys().chain(stats.component_stats.keys()) {
+        for key in reference
+            .component_stats
+            .keys()
+            .chain(stats.component_stats.keys())
+        {
             if let Some((ty, name)) = key.rsplit_once("::")
                 && selection.contains(ty, name)
             {
@@ -2624,6 +2641,17 @@ fn aggregate_selected(
         if let Some(ammo_cfg) = &loadout.ammo
             && ammo_cfg.item_id == *item_id
             && !is_consumable_active(ammo_cfg, profile, ctx.require_consumable_stock)
+        {
+            continue;
+        }
+        // Respect `extra_consumables` config if this equipment slot or item is governed there
+        // (e.g. Offhand Lit Lanterns that are disabled or out of stock).
+        if let Some(extra_cfg) = loadout.extra_consumables.get(slot_id).or_else(|| {
+            loadout
+                .extra_consumables
+                .values()
+                .find(|c| c.item_id == *item_id)
+        }) && !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock)
         {
             continue;
         }
@@ -2748,6 +2776,7 @@ fn aggregate_selected(
     let potion_item_id = loadout.potion.as_ref().map(|p| p.item_id.as_str());
     let mut toolbelt_items_by_skill: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
     let mut applied_extra_slots: BTreeSet<String> = BTreeSet::new();
+    let mut applied_toolbelt_items: BTreeSet<String> = BTreeSet::new();
 
     for (slot_id, item_id) in &loadout.toolbelt {
         let slot_skill_id = if !catalog.toolbelt_slots.is_empty() {
@@ -2774,17 +2803,24 @@ fn aggregate_selected(
         }
 
         // Respect `extra_consumables` config if this slot or item is governed there.
-        if let Some(extra_cfg) = loadout.extra_consumables.get(slot_id).or_else(|| {
-            loadout
-                .extra_consumables
-                .values()
-                .find(|c| c.item_id == *item_id)
-        }) && !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock)
-        {
-            applied_extra_slots.insert(slot_id.clone());
-            continue;
+        let matched_extra = loadout
+            .extra_consumables
+            .get_key_value(slot_id)
+            .or_else(|| {
+                loadout
+                    .extra_consumables
+                    .iter()
+                    .find(|(_, c)| c.item_id == *item_id)
+            });
+        if let Some((extra_key, extra_cfg)) = matched_extra {
+            applied_extra_slots.insert(extra_key.clone());
+            if !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock) {
+                applied_extra_slots.insert(slot_id.clone());
+                continue;
+            }
         }
         applied_extra_slots.insert(slot_id.clone());
+        applied_toolbelt_items.insert(item_id.clone());
         toolbelt_items_by_skill
             .entry(slot_skill_id)
             .or_default()
@@ -2847,6 +2883,7 @@ fn aggregate_selected(
             let skill_key = unlocked_slot
                 .and_then(|s| s.skill_id.clone())
                 .or_else(|| ctx.skill_id.clone());
+            applied_toolbelt_items.insert(item.id.clone());
             toolbelt_items_by_skill
                 .entry(skill_key)
                 .or_default()
@@ -2866,7 +2903,9 @@ fn aggregate_selected(
 
     // Extra consumables configured outside `loadout.toolbelt`
     for (slot_id, extra_cfg) in &loadout.extra_consumables {
-        if applied_extra_slots.contains(slot_id) {
+        if applied_extra_slots.contains(slot_id)
+            || applied_toolbelt_items.contains(&extra_cfg.item_id)
+        {
             continue;
         }
         if !is_consumable_active(extra_cfg, profile, ctx.require_consumable_stock) {
@@ -2888,6 +2927,7 @@ fn aggregate_selected(
         if let Some(item) = catalog.items.get(&extra_cfg.item_id)
             && let Some(tb) = &item.capabilities.toolbelt
         {
+            applied_toolbelt_items.insert(item.id.clone());
             toolbelt_items_by_skill
                 .entry(slot_skill_id)
                 .or_default()
@@ -3653,10 +3693,12 @@ fn aggregate_selected(
                     .iter()
                     .any(|c| sel.needs(&c.stat.stats_type, &c.stat.name))
                     || bonuses.global.iter().any(|g| {
-                        GLOBAL_STAT_GROUP_ATTACHMENTS.iter().any(|(group, targets)| {
-                            *group == g.stat_group
-                                && targets.iter().any(|(ty, nm)| sel.contains(ty, nm))
-                        })
+                        GLOBAL_STAT_GROUP_ATTACHMENTS
+                            .iter()
+                            .any(|(group, targets)| {
+                                *group == g.stat_group
+                                    && targets.iter().any(|(ty, nm)| sel.contains(ty, nm))
+                            })
                     });
                 if !relevant {
                     continue;
@@ -3710,8 +3752,12 @@ fn aggregate_selected(
                     };
 
                 let [bonus] = component_values(
-                    catalog, profile, plot_loadout, &plot_ctx,
-                    "MelvorBase:FarmingAction", ["PercentBonusesWhileGrowing"],
+                    catalog,
+                    profile,
+                    plot_loadout,
+                    &plot_ctx,
+                    "MelvorBase:FarmingAction",
+                    ["PercentBonusesWhileGrowing"],
                 );
                 bonus.max(0.0)
             };
@@ -3736,7 +3782,18 @@ fn aggregate_selected(
             collector.current_component_sum("MelvorBase:Agility", "FlatObstacleDifficulty");
         let effective_difficulty = (obstacle.difficulty + flat_diff).max(0.0);
         for tech in catalog.agility_techniques.values() {
-            if f64::from(profile.agility_technique_level(&tech.id)) >= effective_difficulty {
+            if !is_slot_unlocked(
+                &tech.unlock_requirements,
+                profile,
+                catalog,
+                ctx.ignore_unlock_requirements,
+            ) {
+                continue;
+            }
+            let effective_level = profile
+                .agility_technique_level(&tech.id)
+                .clamp(1, tech.level_cap.max(1));
+            if f64::from(effective_level) >= effective_difficulty {
                 collector.apply_components(
                     ModifierSourceKind::AgilityDifficultyMet,
                     &tech.id,
@@ -4113,8 +4170,8 @@ impl AutoEatState {
         // Lethal hits reducing HP to 0 bypass Auto-Eat completely!
         if new_hp <= 0.0 {
             self.deaths += 1;
-            let limited = self.limited_heal && old_hp <= threshold_hp
-                && damage <= cfg.safe_max_hit();
+            let limited =
+                self.limited_heal && old_hp <= threshold_hp && damage <= cfg.safe_max_hit();
             self.limited_heal = false;
             let food_exhausted = !cfg.infinite_food && (self.food_remaining == 0 || limited);
             let lethal_oneshot = damage >= max_hp
@@ -4160,7 +4217,9 @@ impl AutoEatState {
         let needed_hp = cfg.limit_hp() - new_hp;
         let desired_qty = (needed_hp / auto_eat_heal).floor().max(1.0) as u64;
         // A short stack caps healing even when the entire batch is preserved.
-        self.food_required = self.food_required.max(self.total_food_consumed.saturating_add(desired_qty));
+        self.food_required = self
+            .food_required
+            .max(self.total_food_consumed.saturating_add(desired_qty));
         let qty = if cfg.infinite_food {
             desired_qty
         } else {

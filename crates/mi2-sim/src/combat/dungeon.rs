@@ -142,11 +142,14 @@ fn merge_wave_sample(dst: &mut EncounterSample, src: &EncounterSample) {
     dst.kills += src.kills;
     dst.auto_eat_triggers += src.auto_eat_triggers;
     dst.food_eaten += src.food_eaten;
-    dst.food_required = dst.food_required.max(dst.food_consumed.saturating_add(src.food_required));
+    dst.food_required = dst
+        .food_required
+        .max(dst.food_consumed.saturating_add(src.food_required));
     dst.food_consumed += src.food_consumed;
-    dst.required_prayer_points = dst
-        .required_prayer_points
-        .max(dst.prayer_points_consumed.saturating_add(src.required_prayer_points));
+    dst.required_prayer_points = dst.required_prayer_points.max(
+        dst.prayer_points_consumed
+            .saturating_add(src.required_prayer_points),
+    );
     dst.prayer_points_consumed += src.prayer_points_consumed;
     for (k, &peak) in &src.required_items {
         let prior = dst.item_consumed(k);

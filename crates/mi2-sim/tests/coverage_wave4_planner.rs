@@ -260,10 +260,8 @@ fn ledger_clock_work_no_cap_overflow_precision_collapse_and_display_item() {
     assert_eq!(ledger.check_ins, 0);
 
     // 2. index.checked_add(windows) overflow -> hits ledger.rs:225
-    let mut overflow_ledger = Ledger::new(
-        capped_profile.clone(),
-        AfkSchedule::Repeating(vec![30.0]),
-    );
+    let mut overflow_ledger =
+        Ledger::new(capped_profile.clone(), AfkSchedule::Repeating(vec![30.0]));
     assert!(
         overflow_ledger
             .apply_timed(
@@ -297,10 +295,7 @@ fn ledger_clock_work_no_cap_overflow_precision_collapse_and_display_item() {
     );
 
     // 3. end <= time precision collapse -> hits ledger.rs:244
-    let mut collapse_ledger = Ledger::new(
-        capped_profile,
-        AfkSchedule::Repeating(vec![30.0]),
-    );
+    let mut collapse_ledger = Ledger::new(capped_profile, AfkSchedule::Repeating(vec![30.0]));
     assert!(
         collapse_ledger
             .apply_timed(
@@ -362,9 +357,15 @@ fn ledger_clock_work_no_cap_overflow_precision_collapse_and_display_item() {
 fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_quest() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-    catalog.skills.insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    catalog
+        .skills
+        .insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
 
     for id in [
         "test:guild_item",
@@ -378,7 +379,9 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
         if id == "test:sword" {
             catalog.items.insert(id.into(), basic_sword(id, 40.0));
         } else {
-            catalog.items.insert(id.into(), item(id, 10, ItemCapabilities::default()));
+            catalog
+                .items
+                .insert(id.into(), item(id, 10, ItemCapabilities::default()));
         }
     }
 
@@ -406,7 +409,12 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
     // 2. Locked woodcutting recipe (level 50)
     catalog.woodcutting_recipes.insert(
         "test:locked_tree".into(),
-        wc_recipe("test:locked_tree", "test:locked_log", 10.0, vec![req_level(WOODCUTTING, 50)]),
+        wc_recipe(
+            "test:locked_tree",
+            "test:locked_log",
+            10.0,
+            vec![req_level(WOODCUTTING, 50)],
+        ),
     );
 
     // 3. Duplicate quest claim: artisan recipe needs q_ing_a + q_ing_b, both only from quest q1
@@ -424,8 +432,14 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
             visual_recommended: Default::default(),
             rewards: QuestRewards {
                 items: vec![
-                    ItemQty { item_id: "test:q_ing_a".into(), quantity: 2 },
-                    ItemQty { item_id: "test:q_ing_b".into(), quantity: 2 },
+                    ItemQty {
+                        item_id: "test:q_ing_a".into(),
+                        quantity: 2,
+                    },
+                    ItemQty {
+                        item_id: "test:q_ing_b".into(),
+                        quantity: 2,
+                    },
                 ],
                 currencies: vec![],
                 custom_rewards: None,
@@ -443,8 +457,14 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
             10.0,
             CostBundle {
                 items: vec![
-                    ItemQty { item_id: "test:q_ing_a".into(), quantity: 1 },
-                    ItemQty { item_id: "test:q_ing_b".into(), quantity: 1 },
+                    ItemQty {
+                        item_id: "test:q_ing_a".into(),
+                        quantity: 1,
+                    },
+                    ItemQty {
+                        item_id: "test:q_ing_b".into(),
+                        quantity: 1,
+                    },
                 ],
                 currencies: vec![],
             },
@@ -478,7 +498,10 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
     );
 
     // 5. Dungeon dropping test:dungeon_drop
-    catalog.enemies.insert("test:dung_mob".into(), enemy("test:dung_mob", 5, 1, 1, 0.0, 3000.0));
+    catalog.enemies.insert(
+        "test:dung_mob".into(),
+        enemy("test:dung_mob", 5, 1, 1, 0.0, 3000.0),
+    );
     catalog.dungeons.insert(
         "test:dung_1".into(),
         dungeon(
@@ -519,10 +542,14 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
                 ..Default::default()
             },
         );
-        let exec = ledger.apply_chain(&catalog, &req, None, 1, &token).expect("guild reward exec");
+        let exec = ledger
+            .apply_chain(&catalog, &req, None, 1, &token)
+            .expect("guild reward exec");
         assert!(!exec.complete);
         assert!(
-            exec.warnings.iter().any(|w| w.contains("requires a one-time claim")),
+            exec.warnings
+                .iter()
+                .any(|w| w.contains("requires a one-time claim")),
             "expected one-time claim warning, got {:?}",
             exec.warnings
         );
@@ -540,7 +567,9 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
             }),
         );
         req.mode = CalcMode::TargetQuantity(1);
-        let exec = ledger.apply_chain(&catalog, &req, None, 2, &token).expect("locked root exec");
+        let exec = ledger
+            .apply_chain(&catalog, &req, None, 2, &token)
+            .expect("locked root exec");
         assert!(
             exec.warnings.iter().any(|w| w.contains("is locked")),
             "expected locked warning, got {:?}",
@@ -583,14 +612,19 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
             skill_id: Some(ASTROLOGY.into()),
             target_level: 2,
         };
-        let exec = ledger.apply_chain(&catalog, &req, None, 4, &token).expect("astrology exec");
+        let exec = ledger
+            .apply_chain(&catalog, &req, None, 4, &token)
+            .expect("astrology exec");
         assert!(exec.complete);
         let knowledge = ledger
             .profile
             .astrology_constellations
             .get("test:const_1")
             .map_or(0.0, |c| c.knowledge);
-        assert!(knowledge > 0.0, "expected positive astrology knowledge, got {knowledge}");
+        assert!(
+            knowledge > 0.0,
+            "expected positive astrology knowledge, got {knowledge}"
+        );
     }
 
     // Case 5: DungeonReward activity_id -> ledger.rs:1445
@@ -599,7 +633,8 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
         set_all_levels(&catalog, &mut profile, 50);
         profile.owned_pool.set_bank_quantity("test:sword", 1);
         let mut lo = SkillLoadout::default();
-        lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+        lo.equipment
+            .insert("MelvorBase:Weapon".into(), "test:sword".into());
         lo.attack_stance = Some("MelvorBase:Stab".into());
         profile.skill_loadouts.insert(COMBAT.into(), lo);
         let mut ledger = Ledger::new(profile.clone(), AfkSchedule::Continuous);
@@ -610,11 +645,16 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
             },
         );
         req.mode = CalcMode::TargetQuantity(1);
-        let exec = ledger.apply_chain(&catalog, &req, None, 5, &token).expect("dungeon drop exec");
+        let exec = ledger
+            .apply_chain(&catalog, &req, None, 5, &token)
+            .expect("dungeon drop exec");
         assert!(exec.complete);
         assert!(exec.output_quantity >= 1);
         assert!(
-            ledger.steps.iter().any(|s| s.step.activity_id == "test:dung_1"),
+            ledger
+                .steps
+                .iter()
+                .any(|s| s.step.activity_id == "test:dung_1"),
             "expected dungeon activity_id test:dung_1 in steps"
         );
     }
@@ -629,10 +669,20 @@ fn ledger_apply_chain_mastery_reward_locked_astrology_dungeon_and_duplicate_ques
 fn ledger_combat_continuous_window_and_slayer_intra_block_fees() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.items.insert("test:sword".into(), basic_sword("test:sword", 60.0));
-    catalog.items.insert("test:fish".into(), food_item("test:fish", 100, None));
-    catalog.enemies.insert("test:goblin".into(), enemy("test:goblin", 10, 1, 1, 0.0, 4000.0));
-    catalog.enemies.insert("test:skip_mob".into(), enemy("test:skip_mob", 10, 1, 1, 0.0, 4000.0));
+    catalog
+        .items
+        .insert("test:sword".into(), basic_sword("test:sword", 60.0));
+    catalog
+        .items
+        .insert("test:fish".into(), food_item("test:fish", 100, None));
+    catalog.enemies.insert(
+        "test:goblin".into(),
+        enemy("test:goblin", 10, 1, 1, 0.0, 4000.0),
+    );
+    catalog.enemies.insert(
+        "test:skip_mob".into(),
+        enemy("test:skip_mob", 10, 1, 1, 0.0, 4000.0),
+    );
     catalog.combat_areas.insert(
         "test:area_1".into(),
         combat_area("test:area_1", vec!["test:goblin", "test:skip_mob"], 0),
@@ -646,7 +696,12 @@ fn ledger_combat_continuous_window_and_slayer_intra_block_fees() {
     catalog.slayer_masters.insert(master.id.clone(), master);
     catalog.dungeons.insert(
         "test:dung_slayer".into(),
-        dungeon("test:dung_slayer", vec!["test:goblin"], 0, DropPool::default()),
+        dungeon(
+            "test:dung_slayer",
+            vec!["test:goblin"],
+            0,
+            DropPool::default(),
+        ),
     );
 
     let mut profile = PlayerProfile::default();
@@ -656,9 +711,13 @@ fn ledger_combat_continuous_window_and_slayer_intra_block_fees() {
     profile.owned_pool.set_bank_quantity("test:fish", 500);
     profile.owned_pool.set_consumable_quantity("test:fish", 500);
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword".into());
     lo.attack_stance = Some("MelvorBase:Stab".into());
-    lo.food = Some(ConsumableSlotConfig::new("test:fish", DepletionMode::Deplete));
+    lo.food = Some(ConsumableSlotConfig::new(
+        "test:fish",
+        DepletionMode::Deplete,
+    ));
     profile.skill_loadouts.insert(COMBAT.into(), lo);
     profile.afk_schedule = AfkSchedule::Continuous;
     finalize(&mut catalog);
@@ -684,7 +743,10 @@ fn ledger_combat_continuous_window_and_slayer_intra_block_fees() {
         },
     )
     .expect("continuous combat plan");
-    assert!(report.fastest.is_some(), "expected fastest route for continuous combat");
+    assert!(
+        report.fastest.is_some(),
+        "expected fastest route for continuous combat"
+    );
 
     // 2. Dungeon with fighting_slayer_task: true -> hits combat.rs:181
     let dung_report = run_plan(
@@ -753,13 +815,24 @@ fn ledger_combat_continuous_window_and_slayer_intra_block_fees() {
 fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.skills.insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.skills.insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
-    catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
+    catalog
+        .skills
+        .insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .skills
+        .insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
+    catalog
+        .skills
+        .insert(MINING.into(), skill(MINING, "Mining", false));
 
     // Hunting meat item produced by an animal with no trap_type (L496-497, L791, L933, L948)
-    catalog.items.insert("test:meat".into(), item("test:meat", 5, ItemCapabilities::default()));
+    catalog.items.insert(
+        "test:meat".into(),
+        item("test:meat", 5, ItemCapabilities::default()),
+    );
     catalog.hunting_animals.insert(
         "test:rabbit".into(),
         HuntingAnimal {
@@ -828,7 +901,9 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
         item_id: "test:box_trap".into(),
         quantity: 1,
     });
-    catalog.shop_purchases.insert(trap_shop.id.clone(), trap_shop);
+    catalog
+        .shop_purchases
+        .insert(trap_shop.id.clone(), trap_shop);
     catalog.hunting_animals.insert(
         "test:fox".into(),
         HuntingAnimal {
@@ -867,7 +942,9 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
     // 5 owned weapons + a bow requiring arrows (hits L1138 MAX_TRAINING_LOADOUTS, L1007-1008 loadout.ammo)
     for i in 1..=5 {
         let id = format!("test:sword_{i}");
-        catalog.items.insert(id.clone(), basic_sword(&id, 10.0 * i as f64));
+        catalog
+            .items
+            .insert(id.clone(), basic_sword(&id, 10.0 * i as f64));
     }
     let mut bow = equip_item(
         "test:bow",
@@ -899,8 +976,13 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
         Some("MelvorBase:Arrow"),
     );
     catalog.items.insert(arrow.id.clone(), arrow);
-    catalog.enemies.insert("test:rat".into(), enemy("test:rat", 10, 1, 1, 0.0, 3000.0));
-    catalog.combat_areas.insert("test:meadow".into(), combat_area("test:meadow", vec!["test:rat"], 0));
+    catalog
+        .enemies
+        .insert("test:rat".into(), enemy("test:rat", 10, 1, 1, 0.0, 3000.0));
+    catalog.combat_areas.insert(
+        "test:meadow".into(),
+        combat_area("test:meadow", vec!["test:rat"], 0),
+    );
 
     // Gear item obtainable from BOTH Gathering (rank 1) and CombatDrop (rank 2) -> hits L625-626
     let multi_helm = equip_item(
@@ -956,7 +1038,9 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
         }),
         None,
     );
-    catalog.items.insert(equipped_only.id.clone(), equipped_only);
+    catalog
+        .items
+        .insert(equipped_only.id.clone(), equipped_only);
 
     // Astrology constellations:
     // (a) per_major == 0 (hits L1528), shortfall == 0.0 (hits L1484)
@@ -1079,7 +1163,10 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
     combat_lo
         .equipment
         .insert("MelvorBase:Weapon".into(), "test:bow".into());
-    combat_lo.ammo = Some(ConsumableSlotConfig::new("test:arrow", DepletionMode::Deplete));
+    combat_lo.ammo = Some(ConsumableSlotConfig::new(
+        "test:arrow",
+        DepletionMode::Deplete,
+    ));
     profile.skill_loadouts.insert(COMBAT.into(), combat_lo);
 
     // 1. Discover upgrades for Hunting item (hits L496-497, L791, L933, L948)
@@ -1092,9 +1179,9 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
         &BTreeSet::new(),
     );
     assert!(
-        meat_upgs
-            .iter()
-            .any(|u| u.id.starts_with("trapless:test:rabbit:/MelvorBase:Hunting:10:no-trap")),
+        meat_upgs.iter().any(|u| u
+            .id
+            .starts_with("trapless:test:rabbit:/MelvorBase:Hunting:10:no-trap")),
         "expected trapless no-trap hunting candidate with level 10, got {:?}",
         meat_upgs.iter().map(|u| &u.id).collect::<Vec<_>>()
     );
@@ -1172,13 +1259,27 @@ fn upgrades_discover_hunting_combat_astrology_and_gear_branches() {
 fn account_upgrades_and_payback_discover_branches_via_next_deep() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-    catalog.skills.insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
-    catalog.skills.insert(AGILITY.into(), skill(AGILITY, "Agility", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .skills
+        .insert(MINING.into(), skill(MINING, "Mining", false));
+    catalog
+        .skills
+        .insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
+    catalog
+        .skills
+        .insert(AGILITY.into(), skill(AGILITY, "Agility", false));
 
-    catalog.items.insert("test:log".into(), item("test:log", 1, ItemCapabilities::default()));
-    catalog.items.insert("test:ore".into(), item("test:ore", 1, ItemCapabilities::default()));
+    catalog.items.insert(
+        "test:log".into(),
+        item("test:log", 1, ItemCapabilities::default()),
+    );
+    catalog.items.insert(
+        "test:ore".into(),
+        item("test:ore", 1, ItemCapabilities::default()),
+    );
     catalog.woodcutting_recipes.insert(
         "test:tree".into(),
         wc_recipe("test:tree", "test:log", 10.0, vec![]),
@@ -1259,8 +1360,12 @@ fn account_upgrades_and_payback_discover_branches_via_next_deep() {
         }),
         None,
     );
-    atk_helm.capabilities.equipment.as_mut().unwrap().requirements =
-        vec![req_level("MelvorBase:Attack", 10)];
+    atk_helm
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .requirements = vec![req_level("MelvorBase:Attack", 10)];
     catalog.items.insert(atk_helm.id.clone(), atk_helm);
 
     let shared_hat = equip_item(
@@ -1399,7 +1504,9 @@ fn account_upgrades_and_payback_discover_branches_via_next_deep() {
         },
     );
 
-    catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+    catalog
+        .mastery_guild_categories
+        .insert("easy".into(), easy_cat());
     add_rank(&mut catalog, WOODCUTTING, "wc_r1", 0.5);
     catalog.mastery_guild_tasks.insert(
         "test:wc_t1".into(),
@@ -1509,7 +1616,13 @@ fn account_upgrades_and_payback_discover_branches_via_next_deep() {
 // Section 2: planner/ranch.rs & planner/search/pens.rs
 // =============================================================================
 
-fn ranch_animal(id: &str, prod: &str, xp: f64, req_pets: bool, reqs: Vec<Requirement>) -> RanchingAnimal {
+fn ranch_animal(
+    id: &str,
+    prod: &str,
+    xp: f64,
+    req_pets: bool,
+    reqs: Vec<Requirement>,
+) -> RanchingAnimal {
     RanchingAnimal {
         id: id.into(),
         display_name: id.into(),
@@ -1598,12 +1711,27 @@ fn ranch_land(id: &str, costs: CostBundle, reqs: Vec<Requirement>) -> RanchingLa
 #[test]
 fn ranch_options_costs_cycles_variants_and_pens_offers() {
     let mut catalog = GameCatalog::default();
-    catalog.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    catalog.items.insert("test:milk".into(), item("test:milk", 5, ItemCapabilities::default()));
-    catalog.items.insert("test:wool".into(), item("test:wool", 5, ItemCapabilities::default()));
-    catalog.items.insert("test:plank".into(), item("test:plank", 5, ItemCapabilities::default()));
+    catalog
+        .skills
+        .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    catalog.items.insert(
+        "test:milk".into(),
+        item("test:milk", 5, ItemCapabilities::default()),
+    );
+    catalog.items.insert(
+        "test:wool".into(),
+        item("test:wool", 5, ItemCapabilities::default()),
+    );
+    catalog.items.insert(
+        "test:plank".into(),
+        item("test:plank", 5, ItemCapabilities::default()),
+    );
     catalog.woodcutting_recipes.insert(
         "test:plank_tree".into(),
         wc_recipe("test:plank_tree", "test:plank", 10.0, vec![]),
@@ -1666,10 +1794,19 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
         ranch_land(
             "test:land_buyable",
             CostBundle {
-                items: vec![ItemQty { item_id: "test:plank".into(), quantity: 0 }], // L1004
+                items: vec![ItemQty {
+                    item_id: "test:plank".into(),
+                    quantity: 0,
+                }], // L1004
                 currencies: vec![
-                    CurrencyQty { currency_id: GP.into(), quantity: 0 }, // L1022
-                    CurrencyQty { currency_id: GP.into(), quantity: 50 },
+                    CurrencyQty {
+                        currency_id: GP.into(),
+                        quantity: 0,
+                    }, // L1022
+                    CurrencyQty {
+                        currency_id: GP.into(),
+                        quantity: 50,
+                    },
                 ],
             },
             vec![],
@@ -1680,7 +1817,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
         ranch_land(
             "test:land_bad_empty_item",
             CostBundle {
-                items: vec![ItemQty { item_id: String::new(), quantity: 1 }], // L995
+                items: vec![ItemQty {
+                    item_id: String::new(),
+                    quantity: 1,
+                }], // L995
                 currencies: vec![],
             },
             vec![],
@@ -1692,8 +1832,14 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             "test:land_bad_item_ovf",
             CostBundle {
                 items: vec![
-                    ItemQty { item_id: "test:plank".into(), quantity: i64::MAX },
-                    ItemQty { item_id: "test:plank".into(), quantity: 1 }, // L1009
+                    ItemQty {
+                        item_id: "test:plank".into(),
+                        quantity: i64::MAX,
+                    },
+                    ItemQty {
+                        item_id: "test:plank".into(),
+                        quantity: 1,
+                    }, // L1009
                 ],
                 currencies: vec![],
             },
@@ -1706,7 +1852,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             "test:land_bad_empty_curr",
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: String::new(), quantity: 1 }], // L1013
+                currencies: vec![CurrencyQty {
+                    currency_id: String::new(),
+                    quantity: 1,
+                }], // L1013
             },
             vec![],
         ),
@@ -1717,7 +1866,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             "test:land_bad_neg_curr",
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: -5 }], // L1016-1019
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: -5,
+                }], // L1016-1019
             },
             vec![],
         ),
@@ -1729,8 +1881,14 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             CostBundle {
                 items: vec![],
                 currencies: vec![
-                    CurrencyQty { currency_id: GP.into(), quantity: i64::MAX },
-                    CurrencyQty { currency_id: GP.into(), quantity: 1 }, // L1026-1027
+                    CurrencyQty {
+                        currency_id: GP.into(),
+                        quantity: i64::MAX,
+                    },
+                    CurrencyQty {
+                        currency_id: GP.into(),
+                        quantity: 1,
+                    }, // L1026-1027
                 ],
             },
             vec![],
@@ -1747,7 +1905,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             2,
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 10,
+                }],
             },
             Some("test:cow_t2"),
             vec![],
@@ -1761,7 +1922,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             2, // same animal_limit=2, same items.len()=0, same total_qty=10 -> breaks on id (L1137-1139)
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 10,
+                }],
             },
             Some("test:cow_t3"),
             vec![],
@@ -1775,7 +1939,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             4,
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 20 }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 20,
+                }],
             },
             Some("test:cow_t4"),
             vec![],
@@ -1788,8 +1955,14 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             vec!["test:cow"],
             8,
             CostBundle {
-                items: vec![ItemQty { item_id: "test:plank".into(), quantity: 500 }],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 50 }],
+                items: vec![ItemQty {
+                    item_id: "test:plank".into(),
+                    quantity: 500,
+                }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 50,
+                }],
             },
             Some("test:cow_t4"), // self-loop -> hits L904, L940, L967
             vec![],
@@ -1799,11 +1972,25 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
     // Pure 2-cycle family (not reachable from any base -> base_enclosure returns None -> L948)
     catalog.ranching_enclosures.insert(
         "test:cyc_a".into(),
-        ranch_enc("test:cyc_a", vec!["test:sheep"], 1, CostBundle::default(), Some("test:cyc_b"), vec![]),
+        ranch_enc(
+            "test:cyc_a",
+            vec!["test:sheep"],
+            1,
+            CostBundle::default(),
+            Some("test:cyc_b"),
+            vec![],
+        ),
     );
     catalog.ranching_enclosures.insert(
         "test:cyc_b".into(),
-        ranch_enc("test:cyc_b", vec!["test:sheep"], 2, CostBundle::default(), Some("test:cyc_a"), vec![]),
+        ranch_enc(
+            "test:cyc_b",
+            vec!["test:sheep"],
+            2,
+            CostBundle::default(),
+            Some("test:cyc_a"),
+            vec![],
+        ),
     );
 
     // Separate family B (sheep)
@@ -1815,7 +2002,10 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
             2,
             CostBundle {
                 items: vec![],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 10,
+                }],
             },
             None,
             vec![],
@@ -1829,8 +2019,12 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
     set_all_levels(&catalog, &mut profile, 1);
     profile.owned_pool.set_currency(GP, 500);
     // Use legacy unlocked_ranching_lands (leaving ranching.unlocked_lands empty) -> hits ranch.rs:855 on Investment::apply
-    profile.unlocked_ranching_lands.insert("test:land_owned_a".into());
-    profile.unlocked_ranching_lands.insert("test:land_owned_b".into());
+    profile
+        .unlocked_ranching_lands
+        .insert("test:land_owned_a".into());
+    profile
+        .unlocked_ranching_lands
+        .insert("test:land_owned_b".into());
     // land_owned_a has empty cow_t1 (replaceable -> hits L584 when building cow vs sheep)
     profile.ranching.enclosures.insert(
         "test:land_owned_a".into(),
@@ -1970,12 +2164,21 @@ fn ranch_options_costs_cycles_variants_and_pens_offers() {
 #[test]
 fn ranch_construction_gates_and_open_guild_pen_branches() {
     let mut catalog = GameCatalog::default();
-    catalog.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
-    catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+    catalog
+        .skills
+        .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+    catalog
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    catalog
+        .mastery_guild_categories
+        .insert("easy".into(), easy_cat());
     add_rank(&mut catalog, RANCHING, "ranch_r1", 0.5);
 
-    catalog.items.insert("test:egg".into(), item("test:egg", 5, ItemCapabilities::default()));
+    catalog.items.insert(
+        "test:egg".into(),
+        item("test:egg", 5, ItemCapabilities::default()),
+    );
     catalog.ranching_animals.insert(
         "test:hen".into(),
         ranch_animal("test:hen", "test:egg", 20.0, true, vec![]),
@@ -1986,19 +2189,38 @@ fn ranch_construction_gates_and_open_guild_pen_branches() {
     );
 
     // Shop permit to unlock tier 2 hen pen (limit 5)
-    catalog.shop_purchases.insert("test:big_coop_permit".into(), shop_unlock("test:big_coop_permit", 10));
+    catalog.shop_purchases.insert(
+        "test:big_coop_permit".into(),
+        shop_unlock("test:big_coop_permit", 10),
+    );
 
     // Land 1: locked in explicit unlocked_lands BUT has an assignment -> hits ranch.rs:675
-    catalog.ranching_lands.insert("test:land_locked_assigned".into(), ranch_land("test:land_locked_assigned", CostBundle::default(), vec![]));
+    catalog.ranching_lands.insert(
+        "test:land_locked_assigned".into(),
+        ranch_land("test:land_locked_assigned", CostBundle::default(), vec![]),
+    );
     // Land 2: unlocked, has housed duck pen -> hits ranch.rs:689, 691 when checking hen family
-    catalog.ranching_lands.insert("test:land_housed".into(), ranch_land("test:land_housed", CostBundle::default(), vec![]));
+    catalog.ranching_lands.insert(
+        "test:land_housed".into(),
+        ranch_land("test:land_housed", CostBundle::default(), vec![]),
+    );
     // Land 3: unlocked, empty, can build hen pens
-    catalog.ranching_lands.insert("test:land_open".into(), ranch_land("test:land_open", CostBundle::default(), vec![]));
+    catalog.ranching_lands.insert(
+        "test:land_open".into(),
+        ranch_land("test:land_open", CostBundle::default(), vec![]),
+    );
 
     // Duck family (housed on land_housed)
     catalog.ranching_enclosures.insert(
         "test:duck_pen".into(),
-        ranch_enc("test:duck_pen", vec!["test:duck"], 2, CostBundle::default(), None, vec![]),
+        ranch_enc(
+            "test:duck_pen",
+            vec!["test:duck"],
+            2,
+            CostBundle::default(),
+            None,
+            vec![],
+        ),
     );
     // Hen family: tier 1 limit 2 (fails animal_limit < 4 -> hits ranch.rs:703),
     // tier 2 limit 5 gated by shop permit + also has missing animal "test:ghost_bird" (hits L706 when missing empty),
@@ -2097,8 +2319,14 @@ fn ranch_construction_gates_and_open_guild_pen_branches() {
     let mut profile = PlayerProfile::default();
     set_all_levels(&catalog, &mut profile, 1);
     profile.owned_pool.set_currency(GP, 500);
-    profile.ranching.unlocked_lands.insert("test:land_housed".into());
-    profile.ranching.unlocked_lands.insert("test:land_open".into());
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("test:land_housed".into());
+    profile
+        .ranching
+        .unlocked_lands
+        .insert("test:land_open".into());
     // Assignment on LOCKED land -> ranch.rs:675
     profile.ranching.enclosures.insert(
         "test:land_locked_assigned".into(),
@@ -2146,7 +2374,10 @@ fn ranch_construction_gates_and_open_guild_pen_branches() {
 
     // Also trigger `ranch.rs:706` (missing animal in construction_gates when `missing` is empty on Level goal)
     let mut no_duck_profile = profile;
-    no_duck_profile.ranching.enclosures.remove("test:land_housed");
+    no_duck_profile
+        .ranching
+        .enclosures
+        .remove("test:land_housed");
     // Remove duck_pen from catalog so no unlocked pen exists at all for Ranching Level goal
     catalog.ranching_enclosures.remove("test:duck_pen");
     finalize(&mut catalog);
@@ -2197,13 +2428,26 @@ fn ranch_construction_gates_and_open_guild_pen_branches() {
 fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.skills.insert(AGILITY.into(), skill(AGILITY, "Agility", false));
-    catalog.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .skills
+        .insert(AGILITY.into(), skill(AGILITY, "Agility", false));
+    catalog
+        .skills
+        .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
 
-    catalog.items.insert("test:log".into(), item("test:log", 1, ItemCapabilities::default()));
-    catalog.items.insert("test:sword".into(), basic_sword("test:sword", 50.0));
-    catalog.items.insert("test:fish".into(), food_item("test:fish", 100, None));
+    catalog.items.insert(
+        "test:log".into(),
+        item("test:log", 1, ItemCapabilities::default()),
+    );
+    catalog
+        .items
+        .insert("test:sword".into(), basic_sword("test:sword", 50.0));
+    catalog
+        .items
+        .insert("test:fish".into(), food_item("test:fish", 100, None));
     catalog.woodcutting_recipes.insert(
         "test:tree".into(),
         wc_recipe("test:tree", "test:log", 10.0, vec![]),
@@ -2220,7 +2464,13 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
     );
 
     // Agility course with shortcut -> hits purchases.rs:35, 42, 50, 332-336, 580-593, 734-744
-    simple_agility_course(&mut catalog, "test:agil_course", "test:agil_obs", "test:agil_tech", 10.0);
+    simple_agility_course(
+        &mut catalog,
+        "test:agil_course",
+        "test:agil_obs",
+        "test:agil_tech",
+        10.0,
+    );
     catalog
         .agility_obstacles
         .get_mut("test:agil_obs")
@@ -2260,7 +2510,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
             display_requirements: vec![],
         },
     );
-    catalog.shop_purchases.insert("test:dist_shop".into(), shop_unlock("test:dist_shop", 10));
+    catalog
+        .shop_purchases
+        .insert("test:dist_shop".into(), shop_unlock("test:dist_shop", 10));
     catalog.thieving_distractions.insert(
         "test:dist_1".into(),
         ThievingDistraction {
@@ -2280,7 +2532,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.1)],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(maxed_shop.id.clone(), maxed_shop);
+    catalog
+        .shop_purchases
+        .insert(maxed_shop.id.clone(), maxed_shop);
 
     // Shop purchase requiring WC level 10 (when goal is WC level 3 -> hits purchases.rs:372)
     let mut high_lvl_shop = shop_unlock("test:high_lvl_shop", 10);
@@ -2290,12 +2544,17 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.5)],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(high_lvl_shop.id.clone(), high_lvl_shop);
+    catalog
+        .shop_purchases
+        .insert(high_lvl_shop.id.clone(), high_lvl_shop);
 
     // Shop purchase costing 5 logs (non-instant source) -> hits purchases.rs:389 when setup_hours=0
     let mut log_cost_shop = shop_unlock("test:log_cost_shop", 0);
     log_cost_shop.costs = CostBundle {
-        items: vec![ItemQty { item_id: "test:log".into(), quantity: 5 }],
+        items: vec![ItemQty {
+            item_id: "test:log".into(),
+            quantity: 5,
+        }],
         currencies: vec![],
     };
     log_cost_shop.provides.bonuses = Some(ModifierBundle {
@@ -2303,7 +2562,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.5)],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(log_cost_shop.id.clone(), log_cost_shop);
+    catalog
+        .shop_purchases
+        .insert(log_cost_shop.id.clone(), log_cost_shop);
 
     // Shop purchase gated by 36-way OR of shop purchases -> hits purchases.rs:111 (MAX_OR_PLANS=32)
     // Plus 1 missing shop purchase in the OR -> hits purchases.rs:163
@@ -2316,7 +2577,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
     }];
     for i in 0..35 {
         let pid = format!("test:or_pre_{i:02}");
-        catalog.shop_purchases.insert(pid.clone(), shop_unlock(&pid, 10));
+        catalog
+            .shop_purchases
+            .insert(pid.clone(), shop_unlock(&pid, 10));
         or_reqs.push(Requirement {
             is_or: true,
             kind: RequirementKind::ShopPurchase {
@@ -2332,7 +2595,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.5)],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(wide_or_shop.id.clone(), wide_or_shop);
+    catalog
+        .shop_purchases
+        .insert(wide_or_shop.id.clone(), wide_or_shop);
 
     // Shop purchase with unrelated CombatAreas bonus (Area = "test:other_area") -> hits purchases.rs:312-316
     let mut area_mod = comp_mod("MelvorBase:CombatAreas", "FlatDamageReduction", 5.0);
@@ -2343,7 +2608,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![area_mod],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(other_area_shop.id.clone(), other_area_shop);
+    catalog
+        .shop_purchases
+        .insert(other_area_shop.id.clone(), other_area_shop);
 
     // Shop purchase gated by claimable quest -> hits purchases.rs:415 (`preview` calls `complete_quest`)
     catalog.quests.insert(
@@ -2370,7 +2637,9 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
         component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.4)],
         combat_effect: vec![],
     });
-    catalog.shop_purchases.insert(quest_shop.id.clone(), quest_shop);
+    catalog
+        .shop_purchases
+        .insert(quest_shop.id.clone(), quest_shop);
 
     // Quest with negative reward quantity -> hits purchases.rs:606 ("Invalid purchase quantity")
     catalog.quests.insert(
@@ -2386,7 +2655,10 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
             visual_required: Default::default(),
             visual_recommended: Default::default(),
             rewards: QuestRewards {
-                items: vec![ItemQty { item_id: "test:log".into(), quantity: -1 }],
+                items: vec![ItemQty {
+                    item_id: "test:log".into(),
+                    quantity: -1,
+                }],
                 currencies: vec![],
                 custom_rewards: None,
             },
@@ -2396,12 +2668,23 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
     );
     catalog.woodcutting_recipes.insert(
         "test:neg_q_tree".into(),
-        wc_recipe("test:neg_q_tree", "test:log", 100.0, vec![req_quest("test:neg_q")]),
+        wc_recipe(
+            "test:neg_q_tree",
+            "test:log",
+            100.0,
+            vec![req_quest("test:neg_q")],
+        ),
     );
 
     // Combat area + enemy for shop.rs:102 and purchases.rs:312-316
-    catalog.enemies.insert("test:slime".into(), enemy("test:slime", 10, 1, 1, 0.0, 3000.0));
-    catalog.combat_areas.insert("test:area_1".into(), combat_area("test:area_1", vec!["test:slime"], 0));
+    catalog.enemies.insert(
+        "test:slime".into(),
+        enemy("test:slime", 10, 1, 1, 0.0, 3000.0),
+    );
+    catalog.combat_areas.insert(
+        "test:area_1".into(),
+        combat_area("test:area_1", vec!["test:slime"], 0),
+    );
 
     finalize(&mut catalog);
 
@@ -2410,16 +2693,25 @@ fn purchases_shortcuts_distractions_pruning_priority_and_shop_shortlist() {
     base_profile.set_skill_level("MelvorBase:Hitpoints", 20);
     enable_auto_eat(&mut catalog, &mut base_profile);
     base_profile.owned_pool.set_currency(GP, 500);
-    base_profile.shop_purchases.insert("test:maxed_shop".into(), u32::MAX);
+    base_profile
+        .shop_purchases
+        .insert("test:maxed_shop".into(), u32::MAX);
     base_profile.claimable_quests.insert("test:claim_q".into());
     base_profile.claimable_quests.insert("test:neg_q".into());
     base_profile.owned_pool.set_bank_quantity("test:sword", 1);
     base_profile.owned_pool.set_bank_quantity("test:fish", 100);
-    base_profile.owned_pool.set_consumable_quantity("test:fish", 100);
+    base_profile
+        .owned_pool
+        .set_consumable_quantity("test:fish", 100);
     let mut combat_lo = SkillLoadout::default();
-    combat_lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+    combat_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword".into());
     combat_lo.attack_stance = Some("MelvorBase:Stab".into());
-    combat_lo.food = Some(ConsumableSlotConfig::new("test:fish", DepletionMode::Deplete));
+    combat_lo.food = Some(ConsumableSlotConfig::new(
+        "test:fish",
+        DepletionMode::Deplete,
+    ));
     base_profile.skill_loadouts.insert(COMBAT.into(), combat_lo);
 
     // 1. WC Level 3 deep with setup_hours=0, max_upgrades=2 -> hits purchases.rs:111, 163, 332-333, 372, 389, 549
@@ -2649,7 +2941,9 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
     );
 
     // Weapons & two arrow tiers (hits combat.rs:1564-1567)
-    catalog.items.insert("test:sword".into(), basic_sword("test:sword", 30.0));
+    catalog
+        .items
+        .insert("test:sword".into(), basic_sword("test:sword", 30.0));
     let mut bow = equip_item(
         "test:bow",
         100,
@@ -2672,7 +2966,14 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
         .insert("MelvorBase:AttackInterval".into(), 2000.0);
     catalog.items.insert(bow.id.clone(), bow);
 
-    let mut weak_arrow = equip_item("test:arrow_1", 5, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow"));
+    let mut weak_arrow = equip_item(
+        "test:arrow_1",
+        5,
+        "MelvorBase:Ammo",
+        None,
+        None,
+        Some("MelvorBase:Arrow"),
+    );
     weak_arrow
         .capabilities
         .equipment
@@ -2683,7 +2984,14 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
         .insert("MelvorBase:RangedStrengthBonus".into(), 10.0);
     catalog.items.insert(weak_arrow.id.clone(), weak_arrow);
 
-    let mut strong_arrow = equip_item("test:arrow_2", 20, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow"));
+    let mut strong_arrow = equip_item(
+        "test:arrow_2",
+        20,
+        "MelvorBase:Ammo",
+        None,
+        None,
+        Some("MelvorBase:Arrow"),
+    );
     strong_arrow
         .capabilities
         .equipment
@@ -2798,18 +3106,41 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
     );
 
     // 2 lethal enemies in one dungeon (second hits harder) with NO Auto-Eat -> hits L883, L886-887, L1463, L248
-    catalog.enemies.insert("test:lethal_1".into(), enemy("test:lethal_1", 50, 90, 90, 200.0, 2000.0));
-    catalog.enemies.insert("test:lethal_2".into(), enemy("test:lethal_2", 50, 90, 90, 500.0, 2000.0));
+    catalog.enemies.insert(
+        "test:lethal_1".into(),
+        enemy("test:lethal_1", 50, 90, 90, 200.0, 2000.0),
+    );
+    catalog.enemies.insert(
+        "test:lethal_2".into(),
+        enemy("test:lethal_2", 50, 90, 90, 500.0, 2000.0),
+    );
     catalog.dungeons.insert(
         "test:lethal_dung".into(),
-        dungeon("test:lethal_dung", vec!["test:lethal_1", "test:lethal_2"], 0, DropPool::default()),
+        dungeon(
+            "test:lethal_dung",
+            vec!["test:lethal_1", "test:lethal_2"],
+            0,
+            DropPool::default(),
+        ),
     );
 
     // SlayerMaster with 2 dark areas (darkness 2 then darkness 6 -> hits L853) + unrelated enemy_loadout (L228)
-    catalog.enemies.insert("test:dark_mob_1".into(), enemy("test:dark_mob_1", 15, 1, 1, 0.0, 3000.0));
-    catalog.enemies.insert("test:dark_mob_2".into(), enemy("test:dark_mob_2", 15, 1, 1, 0.0, 3000.0));
-    catalog.combat_areas.insert("test:dark_area_1".into(), combat_area("test:dark_area_1", vec!["test:dark_mob_1"], 2));
-    catalog.combat_areas.insert("test:dark_area_2".into(), combat_area("test:dark_area_2", vec!["test:dark_mob_2"], 6));
+    catalog.enemies.insert(
+        "test:dark_mob_1".into(),
+        enemy("test:dark_mob_1", 15, 1, 1, 0.0, 3000.0),
+    );
+    catalog.enemies.insert(
+        "test:dark_mob_2".into(),
+        enemy("test:dark_mob_2", 15, 1, 1, 0.0, 3000.0),
+    );
+    catalog.combat_areas.insert(
+        "test:dark_area_1".into(),
+        combat_area("test:dark_area_1", vec!["test:dark_mob_1"], 2),
+    );
+    catalog.combat_areas.insert(
+        "test:dark_area_2".into(),
+        combat_area("test:dark_area_2", vec!["test:dark_mob_2"], 6),
+    );
     catalog.slayer_masters.insert(
         "test:dark_master".into(),
         cov_fixtures::slayer_master(
@@ -2820,8 +3151,14 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
     );
 
     // SlayerMaster where the ONLY enemy is skipped -> unavailable > 0 -> hits L1508
-    catalog.enemies.insert("test:only_mob".into(), enemy("test:only_mob", 10, 1, 1, 0.0, 3000.0));
-    catalog.combat_areas.insert("test:only_area".into(), combat_area("test:only_area", vec!["test:only_mob"], 0));
+    catalog.enemies.insert(
+        "test:only_mob".into(),
+        enemy("test:only_mob", 10, 1, 1, 0.0, 3000.0),
+    );
+    catalog.combat_areas.insert(
+        "test:only_area".into(),
+        combat_area("test:only_area", vec!["test:only_mob"], 0),
+    );
     catalog.slayer_masters.insert(
         "test:blocked_master".into(),
         cov_fixtures::slayer_master("test:blocked_master", vec!["test:only_area"], vec![]),
@@ -2835,22 +3172,45 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
     profile.owned_pool.set_bank_quantity("test:sword", 1);
     profile.owned_pool.set_bank_quantity("test:bow", 1);
     profile.owned_pool.set_bank_quantity("test:arrow_1", 200);
-    profile.owned_pool.set_consumable_quantity("test:arrow_1", 200);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:arrow_1", 200);
     profile.owned_pool.set_bank_quantity("test:arrow_2", 200);
-    profile.owned_pool.set_consumable_quantity("test:arrow_2", 200);
-    profile.owned_pool.set_bank_quantity("test:combat_charm", 200);
-    profile.owned_pool.set_consumable_quantity("test:combat_charm", 200);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:arrow_2", 200);
+    profile
+        .owned_pool
+        .set_bank_quantity("test:combat_charm", 200);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:combat_charm", 200);
     profile.owned_pool.set_bank_quantity("test:food_evade", 200);
-    profile.owned_pool.set_consumable_quantity("test:food_evade", 200);
-    profile.owned_pool.set_bank_quantity("test:food_offense", 200);
-    profile.owned_pool.set_consumable_quantity("test:food_offense", 200);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:food_evade", 200);
+    profile
+        .owned_pool
+        .set_bank_quantity("test:food_offense", 200);
+    profile
+        .owned_pool
+        .set_consumable_quantity("test:food_offense", 200);
 
     let mut base_lo = SkillLoadout::default();
-    base_lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+    base_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword".into());
     base_lo.attack_stance = Some("MelvorBase:Stab".into());
-    base_lo.toolbelt.insert("test:combat_charm_slot".into(), "test:combat_charm".into());
-    base_lo.ammo = Some(ConsumableSlotConfig::new("test:arrow_1", DepletionMode::Deplete));
-    profile.skill_loadouts.insert(COMBAT.into(), base_lo.clone());
+    base_lo
+        .toolbelt
+        .insert("test:combat_charm_slot".into(), "test:combat_charm".into());
+    base_lo.ammo = Some(ConsumableSlotConfig::new(
+        "test:arrow_1",
+        DepletionMode::Deplete,
+    ));
+    profile
+        .skill_loadouts
+        .insert(COMBAT.into(), base_lo.clone());
     // Unrelated enemy loadout in slayer_preferences -> hits combat.rs:228
     profile
         .slayer_preferences
@@ -2906,7 +3266,11 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
             .iter()
             .any(|r| r.contains("full HP") && r.contains("test:lethal_2"))),
         "expected lethal_2 full HP danger reason, got {:?}",
-        lethal_rep.combat.iter().map(|c| &c.actionable_reasons).collect::<Vec<_>>()
+        lethal_rep
+            .combat
+            .iter()
+            .map(|c| &c.actionable_reasons)
+            .collect::<Vec<_>>()
     );
 
     // 3. Dark SlayerMaster with 2 areas (darkness 2 then 6) + unrelated enemy_loadout -> hits combat.rs:228, 853
@@ -2974,14 +3338,27 @@ fn combat_block_inspection_immunity_darkness_danger_ammo_and_food_scoring() {
 fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_timeline() {
     let mut catalog = GameCatalog::default();
     add_combat_foundation(&mut catalog);
-    catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-    catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-    catalog.skills.insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
-    catalog.skills.insert("MelvorBase:Firemaking".into(), skill("MelvorBase:Firemaking", "Firemaking", false));
+    catalog
+        .skills
+        .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+    catalog
+        .skills
+        .insert(MINING.into(), skill(MINING, "Mining", false));
+    catalog
+        .skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    catalog
+        .skills
+        .insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
+    catalog.skills.insert(
+        "MelvorBase:Firemaking".into(),
+        skill("MelvorBase:Firemaking", "Firemaking", false),
+    );
 
     for id in ["test:log", "test:ore", "test:bar", "test:plate", "test:ash"] {
-        catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+        catalog
+            .items
+            .insert(id.into(), item(id, 5, ItemCapabilities::default()));
     }
     catalog.woodcutting_recipes.insert(
         "test:tree".into(),
@@ -3000,7 +3377,10 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
             "test:bar",
             100.0,
             CostBundle {
-                items: vec![ItemQty { item_id: "test:ore".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "test:ore".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
             vec![],
@@ -3016,8 +3396,14 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
             10.0,
             CostBundle {
                 items: vec![
-                    ItemQty { item_id: "test:bar".into(), quantity: 2 },
-                    ItemQty { item_id: "test:log".into(), quantity: 2 },
+                    ItemQty {
+                        item_id: "test:bar".into(),
+                        quantity: 2,
+                    },
+                    ItemQty {
+                        item_id: "test:log".into(),
+                        quantity: 2,
+                    },
                 ],
                 currencies: vec![],
             },
@@ -3037,7 +3423,10 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
             base_experience: 100.0,
             base_interval: 1000.0,
             ingredients: CostBundle {
-                items: vec![ItemQty { item_id: "test:log".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "test:log".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
             products: vec![chance_item("test:ash", 1, 1.0)],
@@ -3167,7 +3556,9 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
     // 3. Firemaking Level 2 -> hits supplies.rs:164-165 (`final_active_rare_bonus_event`)
     let mut fm_profile = profile.clone();
     fm_profile.owned_pool.set_bank_quantity("test:log", 50);
-    fm_profile.owned_pool.set_consumable_quantity("test:log", 50);
+    fm_profile
+        .owned_pool
+        .set_consumable_quantity("test:log", 50);
     let fm_rep = run_plan(
         catalog.clone(),
         PlannerRequest {
@@ -3189,15 +3580,18 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
     // 4. AFK schedule evaluation on a Farming passive chain confirms 0 active schedule blocks
     // (passive nodes run in background and do not enter `timeline::check_block`).
     let mut passive_cat = GameCatalog::default();
-    passive_cat
-        .skills
-        .insert("MelvorBase:Farming".into(), skill("MelvorBase:Farming", "Farming", false));
-    passive_cat
-        .items
-        .insert("test:seed".into(), item("test:seed", 1, ItemCapabilities::default()));
-    passive_cat
-        .items
-        .insert("test:crop".into(), item("test:crop", 5, ItemCapabilities::default()));
+    passive_cat.skills.insert(
+        "MelvorBase:Farming".into(),
+        skill("MelvorBase:Farming", "Farming", false),
+    );
+    passive_cat.items.insert(
+        "test:seed".into(),
+        item("test:seed", 1, ItemCapabilities::default()),
+    );
+    passive_cat.items.insert(
+        "test:crop".into(),
+        item("test:crop", 5, ItemCapabilities::default()),
+    );
     passive_cat.farming_categories.insert(
         "test:cat".into(),
         mi2_data::FarmingCategory {
@@ -3266,9 +3660,14 @@ fn supplies_study_early_stop_rare_event_infinite_modes_post_procure_done_and_tim
     finalize(&mut passive_cat);
     let mut farm_profile = PlayerProfile::default();
     farm_profile.set_skill_level("MelvorBase:Farming", 1);
-    farm_profile.farming.unlocked_plots.insert("test:plot_1".into());
+    farm_profile
+        .farming
+        .unlocked_plots
+        .insert("test:plot_1".into());
     farm_profile.owned_pool.set_bank_quantity("test:seed", 100);
-    farm_profile.owned_pool.set_consumable_quantity("test:seed", 100);
+    farm_profile
+        .owned_pool
+        .set_consumable_quantity("test:seed", 100);
     let runner = SimRunner::new(Arc::new(passive_cat), farm_profile.clone());
     let token = SimJobToken::new();
     let chain_req = ChainRequest::new(
@@ -3347,19 +3746,40 @@ fn herblore_recipe(
 #[test]
 fn herblore_unlock_shop_guild_activity_and_mastery_diagnostics() {
     let mut catalog = GameCatalog::default();
-    catalog.skills.insert(HERBLORE.into(), skill(HERBLORE, "Herblore", false));
-    catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-    catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+    catalog
+        .skills
+        .insert(HERBLORE.into(), skill(HERBLORE, "Herblore", false));
+    catalog
+        .currencies
+        .insert(GP.into(), cov_fixtures::currency(GP));
+    catalog
+        .mastery_guild_categories
+        .insert("easy".into(), easy_cat());
     add_rank(&mut catalog, HERBLORE, "herb_r1", 1.0);
 
-    for id in ["test:pot_open", "test:pot_cyc_a", "test:pot_cyc_b", "test:pot_quest", "test:pot_shop", "test:unobtainable_ing"] {
-        catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+    for id in [
+        "test:pot_open",
+        "test:pot_cyc_a",
+        "test:pot_cyc_b",
+        "test:pot_quest",
+        "test:pot_shop",
+        "test:unobtainable_ing",
+    ] {
+        catalog
+            .items
+            .insert(id.into(), item(id, 5, ItemCapabilities::default()));
     }
 
     // 1. Unlocked recipe in group_open (so task on group_open hits herblore.rs:70)
     catalog.herblore_recipes.insert(
         "test:r_open".into(),
-        herblore_recipe("test:r_open", "cat_open", "grp_open", "test:pot_open", vec![]),
+        herblore_recipe(
+            "test:r_open",
+            "cat_open",
+            "grp_open",
+            "test:pot_open",
+            vec![],
+        ),
     );
     // 2. Cyclic HerbloreItemGained pair: r_cyc_a requires pot_cyc_b, r_cyc_b requires pot_cyc_a -> hits herblore.rs:126
     catalog.herblore_recipes.insert(
@@ -3423,14 +3843,23 @@ fn herblore_unlock_shop_guild_activity_and_mastery_diagnostics() {
         let sid = format!("test:herb_shop_{i}");
         let mut sp = shop_unlock(&sid, 0);
         sp.costs = CostBundle {
-            items: vec![ItemQty { item_id: "test:unobtainable_ing".into(), quantity: 1 }],
+            items: vec![ItemQty {
+                item_id: "test:unobtainable_ing".into(),
+                quantity: 1,
+            }],
             currencies: vec![],
         };
         catalog.shop_purchases.insert(sid.clone(), sp);
         let rid = format!("test:r_shop_{i}");
         catalog.herblore_recipes.insert(
             rid.clone(),
-            herblore_recipe(&rid, "cat_shop", "grp_shop", "test:pot_shop", vec![req_shop(&sid)]),
+            herblore_recipe(
+                &rid,
+                "cat_shop",
+                "grp_shop",
+                "test:pot_shop",
+                vec![req_shop(&sid)],
+            ),
         );
     }
     let mut other_sp = shop_unlock("test:other_herb_shop", 10);
@@ -3438,7 +3867,13 @@ fn herblore_unlock_shop_guild_activity_and_mastery_diagnostics() {
     catalog.shop_purchases.insert(other_sp.id.clone(), other_sp);
     catalog.herblore_recipes.insert(
         "test:r_other".into(),
-        herblore_recipe("test:r_other", "cat_other", "grp_other", "test:pot_shop", vec![req_shop("test:other_herb_shop")]),
+        herblore_recipe(
+            "test:r_other",
+            "cat_other",
+            "grp_other",
+            "test:pot_shop",
+            vec![req_shop("test:other_herb_shop")],
+        ),
     );
 
     // Guild tasks:
@@ -3642,19 +4077,38 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
     // Part 1: Ranching mastery with combined ItemStatistic + RanchingAnimalStatistic + slow-to-procure treats (hits passive.rs:224, 229, 233, 459, 486)
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+        catalog
+            .skills
+            .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog
+            .mastery_guild_categories
+            .insert("easy".into(), easy_cat());
         add_rank(&mut catalog, RANCHING, "r_comb", 1.0);
 
-        catalog.items.insert("test:milk".into(), item("test:milk", 5, ItemCapabilities::default()));
-        catalog.items.insert("test:wool".into(), item("test:wool", 5, ItemCapabilities::default()));
-        catalog.items.insert("test:slow_treat".into(), item("test:slow_treat", 5, ItemCapabilities::default()));
+        catalog.items.insert(
+            "test:milk".into(),
+            item("test:milk", 5, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:wool".into(),
+            item("test:wool", 5, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:slow_treat".into(),
+            item("test:slow_treat", 5, ItemCapabilities::default()),
+        );
         // Very slow woodcutting recipe (60s per treat) so procuring treats is slower than no-treats baseline -> hits passive.rs:459!
         let mut slow_tree = wc_recipe("test:slow_treat_tree", "test:slow_treat", 1.0, vec![]);
         slow_tree.base_interval = 3_600_000.0; // 1 hour per treat!
-        catalog.woodcutting_recipes.insert(slow_tree.id.clone(), slow_tree);
+        catalog
+            .woodcutting_recipes
+            .insert(slow_tree.id.clone(), slow_tree);
 
         let mut cow = ranch_animal("test:cow", "test:milk", 20.0, true, vec![]);
         cow.treats.push(mi2_data::RanchingTreat {
@@ -3668,15 +4122,35 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
             ranch_animal("test:sheep", "test:wool", 20.0, true, vec![]),
         );
 
-        catalog.ranching_lands.insert("test:l1".into(), ranch_land("test:l1", CostBundle::default(), vec![]));
-        catalog.ranching_lands.insert("test:l2".into(), ranch_land("test:l2", CostBundle::default(), vec![]));
+        catalog.ranching_lands.insert(
+            "test:l1".into(),
+            ranch_land("test:l1", CostBundle::default(), vec![]),
+        );
+        catalog.ranching_lands.insert(
+            "test:l2".into(),
+            ranch_land("test:l2", CostBundle::default(), vec![]),
+        );
         catalog.ranching_enclosures.insert(
             "test:cow_pen".into(),
-            ranch_enc("test:cow_pen", vec!["test:cow"], 2, CostBundle::default(), None, vec![]),
+            ranch_enc(
+                "test:cow_pen",
+                vec!["test:cow"],
+                2,
+                CostBundle::default(),
+                None,
+                vec![],
+            ),
         );
         catalog.ranching_enclosures.insert(
             "test:sheep_pen".into(),
-            ranch_enc("test:sheep_pen", vec!["test:sheep"], 2, CostBundle::default(), None, vec![]),
+            ranch_enc(
+                "test:sheep_pen",
+                vec!["test:sheep"],
+                2,
+                CostBundle::default(),
+                None,
+                vec![],
+            ),
         );
 
         // Task 1: ItemStatistic for test:milk
@@ -3795,15 +4269,22 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
     // Part 2: Farming mastery with automation_costs -> hits passive.rs:394
     {
         let mut catalog = GameCatalog::default();
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            skill("MelvorBase:Farming", "Farming", false),
+        );
         catalog
-            .skills
-            .insert("MelvorBase:Farming".into(), skill("MelvorBase:Farming", "Farming", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog
+            .mastery_guild_categories
+            .insert("easy".into(), easy_cat());
         add_rank(&mut catalog, "MelvorBase:Farming", "farm_r1", 1.0);
 
         for id in ["test:f_seed", "test:f_crop", "test:f_water"] {
-            catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+            catalog
+                .items
+                .insert(id.into(), item(id, 5, ItemCapabilities::default()));
         }
         catalog.farming_categories.insert(
             "test:f_cat".into(),
@@ -3842,15 +4323,24 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
                 category: "test:f_cat".into(),
                 base_experience: 20.0,
                 base_interval: 60_000.0,
-                product: ItemQty { item_id: "test:f_crop".into(), quantity: 5 },
+                product: ItemQty {
+                    item_id: "test:f_crop".into(),
+                    quantity: 5,
+                },
                 ingredients: CostBundle {
-                    items: vec![ItemQty { item_id: "test:f_seed".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:f_seed".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 disease_value_adjuster: 0.0,
                 pest_value_adjuster: 0.0,
                 automation_costs: CostBundle {
-                    items: vec![ItemQty { item_id: "test:f_water".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:f_water".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 automation_requirements: vec![],
@@ -3889,9 +4379,13 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
         set_all_levels(&catalog, &mut profile, 1);
         profile.farming.unlocked_plots.insert("test:f_plot".into());
         profile.owned_pool.set_bank_quantity("test:f_seed", 20);
-        profile.owned_pool.set_consumable_quantity("test:f_seed", 20);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:f_seed", 20);
         profile.owned_pool.set_bank_quantity("test:f_water", 20);
-        profile.owned_pool.set_consumable_quantity("test:f_water", 20);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:f_water", 20);
         // Enable auto-watering on plot
         profile.farming.plot_assignments.insert(
             "test:f_plot".into(),
@@ -3929,8 +4423,13 @@ fn mastery_passive_combined_ranching_treats_baseline_farming_automation_and_empt
     // Part 3: Empty guild tasks for a rank bonus in Goal::Next deep -> hits mastery.rs:259 ("No tasks found for this promotion")
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.items.insert("test:log".into(), item("test:log", 1, ItemCapabilities::default()));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog.items.insert(
+            "test:log".into(),
+            item("test:log", 1, ItemCapabilities::default()),
+        );
         catalog.woodcutting_recipes.insert(
             "test:tree".into(),
             wc_recipe("test:tree", "test:log", 10.0, vec![]),
@@ -3990,11 +4489,17 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
         "MelvorBase:PrayerPoints".into(),
         cov_fixtures::currency("MelvorBase:PrayerPoints"),
     );
-    catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+    catalog
+        .mastery_guild_categories
+        .insert("easy".into(), easy_cat());
     add_rank(&mut catalog, "MelvorBase:Attack", "atk_r1", 1.0);
 
-    catalog.items.insert("test:sword".into(), basic_sword("test:sword", 60.0));
-    catalog.items.insert("test:fish".into(), food_item("test:fish", 100, None));
+    catalog
+        .items
+        .insert("test:sword".into(), basic_sword("test:sword", 60.0));
+    catalog
+        .items
+        .insert("test:fish".into(), food_item("test:fish", 100, None));
     // Buryable bone providing PrayerPoints so deep combat pricing can procure missing prayer points -> hits search.rs:1436, 1445
     catalog.items.insert(
         "test:bones".into(),
@@ -4018,7 +4523,9 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
         item_id: "test:bones".into(),
         quantity: 1,
     });
-    catalog.shop_purchases.insert(bone_shop.id.clone(), bone_shop);
+    catalog
+        .shop_purchases
+        .insert(bone_shop.id.clone(), bone_shop);
 
     // Prayer slot + prayer that consumes prayer points per attack
     catalog.prayer_slots.insert(
@@ -4050,10 +4557,22 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
         },
     );
 
-    catalog.enemies.insert("test:mob_a".into(), enemy("test:mob_a", 15, 1, 1, 0.0, 4000.0));
-    catalog.enemies.insert("test:mob_b".into(), enemy("test:mob_b", 15, 1, 1, 0.0, 4000.0));
-    catalog.combat_areas.insert("test:area_a".into(), combat_area("test:area_a", vec!["test:mob_a"], 0));
-    catalog.combat_areas.insert("test:area_b".into(), combat_area("test:area_b", vec!["test:mob_b"], 0));
+    catalog.enemies.insert(
+        "test:mob_a".into(),
+        enemy("test:mob_a", 15, 1, 1, 0.0, 4000.0),
+    );
+    catalog.enemies.insert(
+        "test:mob_b".into(),
+        enemy("test:mob_b", 15, 1, 1, 0.0, 4000.0),
+    );
+    catalog.combat_areas.insert(
+        "test:area_a".into(),
+        combat_area("test:area_a", vec!["test:mob_a"], 0),
+    );
+    catalog.combat_areas.insert(
+        "test:area_b".into(),
+        combat_area("test:area_b", vec!["test:mob_b"], 0),
+    );
 
     // Two distinct CombatKillEnemy tasks -> creates 2 fight ops so `calibrate` runs `prefixes` -> hits fight.rs:218 & 254 + combat.rs:509!
     catalog.mastery_guild_tasks.insert(
@@ -4095,15 +4614,22 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
     set_all_levels(&catalog, &mut profile, 40);
     enable_auto_eat(&mut catalog, &mut profile);
     profile.owned_pool.set_currency(GP, 10_000);
-    profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 5000);
+    profile
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 5000);
     profile.owned_pool.set_bank_quantity("test:sword", 1);
     profile.owned_pool.set_bank_quantity("test:fish", 200);
     profile.owned_pool.set_consumable_quantity("test:fish", 200);
     let mut lo = SkillLoadout::default();
-    lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+    lo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword".into());
     lo.attack_stance = Some("MelvorBase:Stab".into());
-    lo.food = Some(ConsumableSlotConfig::new("test:fish", DepletionMode::Deplete));
-    lo.prayers.insert("MelvorBase:Offensive".into(), "test:pray_str".into());
+    lo.food = Some(ConsumableSlotConfig::new(
+        "test:fish",
+        DepletionMode::Deplete,
+    ));
+    lo.prayers
+        .insert("MelvorBase:Offensive".into(), "test:pray_str".into());
     lo.prayer_depletion_mode = DepletionMode::Deplete;
     profile.skill_loadouts.insert(COMBAT.into(), lo);
 
@@ -4124,9 +4650,7 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
         },
     )
     .expect("two-fight prayer mastery plan");
-    let route = mastery_rep
-        .fastest
-        .expect("expected 2-fight mastery route");
+    let route = mastery_rep.fastest.expect("expected 2-fight mastery route");
     assert!(
         route.steps.iter().any(|s| s
             .step
@@ -4140,7 +4664,9 @@ fn mastery_fight_prayer_points_two_fight_prefixes_and_combat_deep_prayer_pricing
 
     // 2. Goal::Combat deep with 0 PrayerPoints -> hits search.rs:1436, 1445 (pricing missing prayer points)
     let mut low_pp_profile = profile;
-    low_pp_profile.owned_pool.set_currency("MelvorBase:PrayerPoints", 0);
+    low_pp_profile
+        .owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 0);
     let combat_rep = run_plan(
         catalog,
         PlannerRequest {
@@ -4206,16 +4732,32 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
     {
         let mut catalog = GameCatalog::default();
         add_combat_foundation(&mut catalog);
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-        catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-        catalog.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog
+            .skills
+            .insert(MINING.into(), skill(MINING, "Mining", false));
+        catalog
+            .skills
+            .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+        catalog
+            .skills
+            .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
 
-        for id in ["test:log", "test:log2", "test:ore", "test:lethal_drop", "test:sword"] {
+        for id in [
+            "test:log",
+            "test:log2",
+            "test:ore",
+            "test:lethal_drop",
+            "test:sword",
+        ] {
             if id == "test:sword" {
                 catalog.items.insert(id.into(), basic_sword(id, 30.0));
             } else {
-                catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+                catalog
+                    .items
+                    .insert(id.into(), item(id, 5, ItemCapabilities::default()));
             }
         }
         // test:self_item is a consumable potion equipped on Smithing loadout: crafting 1 consumes 1 from bank,
@@ -4252,10 +4794,19 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
         );
 
         // Two identical-speed WC trees -> hits search.rs:2328 (`choose` tie-breaker)
-        catalog.woodcutting_recipes.insert("test:tree_a".into(), wc_recipe("test:tree_a", "test:log", 15.0, vec![]));
-        catalog.woodcutting_recipes.insert("test:tree_b".into(), wc_recipe("test:tree_b", "test:log", 15.0, vec![]));
+        catalog.woodcutting_recipes.insert(
+            "test:tree_a".into(),
+            wc_recipe("test:tree_a", "test:log", 15.0, vec![]),
+        );
+        catalog.woodcutting_recipes.insert(
+            "test:tree_b".into(),
+            wc_recipe("test:tree_b", "test:log", 15.0, vec![]),
+        );
         // 0-XP WC tree -> hits search.rs:1157
-        catalog.woodcutting_recipes.insert("test:zero_tree".into(), wc_recipe("test:zero_tree", "test:log", 0.0, vec![]));
+        catalog.woodcutting_recipes.insert(
+            "test:zero_tree".into(),
+            wc_recipe("test:zero_tree", "test:log", 0.0, vec![]),
+        );
 
         // Shop-gated WC tree where the shop itself requires WC level 3 -> hits search.rs:963 on Goal::Level { WC, 3 }
         let mut wc3_shop = shop_unlock("test:wc3_shop", 10);
@@ -4263,7 +4814,12 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
         catalog.shop_purchases.insert(wc3_shop.id.clone(), wc3_shop);
         catalog.woodcutting_recipes.insert(
             "test:shop_gated_tree".into(),
-            wc_recipe("test:shop_gated_tree", "test:log", 100.0, vec![req_shop("test:wc3_shop")]),
+            wc_recipe(
+                "test:shop_gated_tree",
+                "test:log",
+                100.0,
+                vec![req_shop("test:wc3_shop")],
+            ),
         );
 
         // Crafting self_item consumes 1 self_item potion from Smithing loadout -> final_bank: true qty 3 hits search.rs:753-754!
@@ -4288,7 +4844,12 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
             .push(chance_item("test:log2", 1, 1.0));
         catalog.woodcutting_recipes.insert(
             "test:tree_log2_l2".into(),
-            wc_recipe("test:tree_log2_l2", "test:log2", 20.0, vec![req_level(WOODCUTTING, 2)]),
+            wc_recipe(
+                "test:tree_log2_l2",
+                "test:log2",
+                20.0,
+                vec![req_level(WOODCUTTING, 2)],
+            ),
         );
 
         // Equipment unlocked at WC level 3 (hits search.rs:860-863) + Food with WC XP bonus (hits search.rs:868 & 1621)
@@ -4304,7 +4865,12 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
             }),
             None,
         );
-        wc_helm.capabilities.equipment.as_mut().unwrap().requirements = vec![req_level(WOODCUTTING, 3)];
+        wc_helm
+            .capabilities
+            .equipment
+            .as_mut()
+            .unwrap()
+            .requirements = vec![req_level(WOODCUTTING, 3)];
         catalog.items.insert(wc_helm.id.clone(), wc_helm);
         catalog.items.insert(
             "test:wc_food".into(),
@@ -4390,10 +4956,16 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
             max_quantity: 1,
         });
         catalog.enemies.insert(lethal_mob.id.clone(), lethal_mob);
-        catalog.combat_areas.insert("test:lethal_area".into(), combat_area("test:lethal_area", vec!["test:lethal_mob"], 0));
+        catalog.combat_areas.insert(
+            "test:lethal_area".into(),
+            combat_area("test:lethal_area", vec!["test:lethal_mob"], 0),
+        );
 
         // Thieving unlocked + locked recipe -> hits search.rs:41 (`include_locked = false`)
-        for (id, reqs) in [("test:th_open", vec![]), ("test:th_locked", vec![req_level(THIEVING, 50)])] {
+        for (id, reqs) in [
+            ("test:th_open", vec![]),
+            ("test:th_locked", vec![req_level(THIEVING, 50)]),
+        ] {
             catalog.thieving_recipes.insert(
                 id.into(),
                 ThievingRecipe {
@@ -4429,18 +5001,28 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
         profile.set_skill_level("MelvorBase:Hitpoints", 10);
         profile.owned_pool.set_currency(GP, 500);
         profile.owned_pool.set_bank_quantity("test:self_item", 2);
-        profile.owned_pool.set_consumable_quantity("test:self_item", 2);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:self_item", 2);
         let mut sm_lo = SkillLoadout::default();
-        sm_lo.potion = Some(ConsumableSlotConfig::new("test:self_item", DepletionMode::Deplete));
+        sm_lo.potion = Some(ConsumableSlotConfig::new(
+            "test:self_item",
+            DepletionMode::Deplete,
+        ));
         profile.skill_loadouts.insert(SMITHING.into(), sm_lo);
         profile.owned_pool.set_bank_quantity("test:wc_helm_l3", 1);
         profile.owned_pool.set_bank_quantity("test:wc_food", 100);
-        profile.owned_pool.set_consumable_quantity("test:wc_food", 100);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:wc_food", 100);
         profile.owned_pool.set_bank_quantity("test:wc_pot", 500);
-        profile.owned_pool.set_consumable_quantity("test:wc_pot", 500);
+        profile
+            .owned_pool
+            .set_consumable_quantity("test:wc_pot", 500);
         profile.owned_pool.set_bank_quantity("test:sword", 1);
         let mut lo = SkillLoadout::default();
-        lo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+        lo.equipment
+            .insert("MelvorBase:Weapon".into(), "test:sword".into());
         lo.attack_stance = Some("MelvorBase:Stab".into());
         profile.skill_loadouts.insert(COMBAT.into(), lo);
 
@@ -4589,12 +5171,27 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
     // sorting >=2 locked sources in supply_chain (`search.rs:431-434`), and non-continuous optional gate calibration (`search.rs:667-671`).
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-        catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        for id in ["test:a_item", "test:b_item", "test:multi_locked", "test:target_item"] {
-            catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog
+            .skills
+            .insert(MINING.into(), skill(MINING, "Mining", false));
+        catalog
+            .skills
+            .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        for id in [
+            "test:a_item",
+            "test:b_item",
+            "test:multi_locked",
+            "test:target_item",
+        ] {
+            catalog
+                .items
+                .insert(id.into(), item(id, 5, ItemCapabilities::default()));
         }
 
         // Circular level prerequisite: WC's pinned recipe needs Mining 2; Mining's only recipe needs mine_shop which needs Mining 2!
@@ -4602,14 +5199,26 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
         // invokes `method_gates` -> `train_gates` -> `prepare_unlock(Mining 2)` -> hits search.rs:623-626!
         let mut mine_shop = shop_unlock("test:mine_shop_circ", 10);
         mine_shop.requirements = vec![req_level(MINING, 2)];
-        catalog.shop_purchases.insert(mine_shop.id.clone(), mine_shop);
+        catalog
+            .shop_purchases
+            .insert(mine_shop.id.clone(), mine_shop);
         catalog.woodcutting_recipes.insert(
             "test:wc_needs_mine".into(),
-            wc_recipe("test:wc_needs_mine", "test:a_item", 50.0, vec![req_level(MINING, 2)]),
+            wc_recipe(
+                "test:wc_needs_mine",
+                "test:a_item",
+                50.0,
+                vec![req_level(MINING, 2)],
+            ),
         );
         catalog.mining_recipes.insert(
             "test:mine_needs_wc".into(),
-            mining_recipe("test:mine_needs_wc", "test:b_item", 50.0, vec![req_shop("test:mine_shop_circ")]),
+            mining_recipe(
+                "test:mine_needs_wc",
+                "test:b_item",
+                50.0,
+                vec![req_shop("test:mine_shop_circ")],
+            ),
         );
         finalize(&mut catalog);
         let mut profile = PlayerProfile::default();
@@ -4645,18 +5254,55 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
 
         // Now add an unlocked WC tree + 2 locked sources for test:multi_locked (WC 2 & WC 5) + optional shop needing Mining 2 on Repeating schedule!
         let mut catalog2 = GameCatalog::default();
-        catalog2.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog2.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-        catalog2.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-        catalog2.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        for id in ["test:log", "test:ore", "test:multi_locked", "test:final_craft"] {
-            catalog2.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+        catalog2
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog2
+            .skills
+            .insert(MINING.into(), skill(MINING, "Mining", false));
+        catalog2
+            .skills
+            .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+        catalog2
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        for id in [
+            "test:log",
+            "test:ore",
+            "test:multi_locked",
+            "test:final_craft",
+        ] {
+            catalog2
+                .items
+                .insert(id.into(), item(id, 5, ItemCapabilities::default()));
         }
-        catalog2.woodcutting_recipes.insert("test:base_tree".into(), wc_recipe("test:base_tree", "test:log", 40.0, vec![]));
-        catalog2.mining_recipes.insert("test:base_rock".into(), mining_recipe("test:base_rock", "test:ore", 40.0, vec![]));
+        catalog2.woodcutting_recipes.insert(
+            "test:base_tree".into(),
+            wc_recipe("test:base_tree", "test:log", 40.0, vec![]),
+        );
+        catalog2.mining_recipes.insert(
+            "test:base_rock".into(),
+            mining_recipe("test:base_rock", "test:ore", 40.0, vec![]),
+        );
         // Two locked sources for test:multi_locked (WC 2 and WC 5) -> hits search.rs:431-434
-        catalog2.woodcutting_recipes.insert("test:ml_l2".into(), wc_recipe("test:ml_l2", "test:multi_locked", 20.0, vec![req_level(WOODCUTTING, 2)]));
-        catalog2.woodcutting_recipes.insert("test:ml_l5".into(), wc_recipe("test:ml_l5", "test:multi_locked", 20.0, vec![req_level(WOODCUTTING, 5)]));
+        catalog2.woodcutting_recipes.insert(
+            "test:ml_l2".into(),
+            wc_recipe(
+                "test:ml_l2",
+                "test:multi_locked",
+                20.0,
+                vec![req_level(WOODCUTTING, 2)],
+            ),
+        );
+        catalog2.woodcutting_recipes.insert(
+            "test:ml_l5".into(),
+            wc_recipe(
+                "test:ml_l5",
+                "test:multi_locked",
+                20.0,
+                vec![req_level(WOODCUTTING, 5)],
+            ),
+        );
         // Optional WC XP shop requiring Mining 2 (on Repeating AFK schedule -> hits search.rs:667-671)
         let mut opt_shop = shop_unlock("test:opt_wc_shop", 10);
         opt_shop.requirements = vec![req_level(MINING, 2)];
@@ -4665,7 +5311,9 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
             component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.5)],
             combat_effect: vec![],
         });
-        catalog2.shop_purchases.insert(opt_shop.id.clone(), opt_shop);
+        catalog2
+            .shop_purchases
+            .insert(opt_shop.id.clone(), opt_shop);
         // Smithing recipe using test:multi_locked -> supply_chain sorts the 2 locked sources
         catalog2.artisan_recipes.insert(
             "test:make_final".into(),
@@ -4675,7 +5323,10 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
                 "test:final_craft",
                 50.0,
                 CostBundle {
-                    items: vec![ItemQty { item_id: "test:multi_locked".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:multi_locked".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 vec![],
@@ -4728,12 +5379,28 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
     // Part C: `planner/search/passive.rs` L33 (empty slots), L50 (0 XP crop), L70 (currency cost)
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert("MelvorBase:Farming".into(), skill("MelvorBase:Farming", "Farming", false));
-        catalog.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.items.insert("test:seed".into(), item("test:seed", 1, ItemCapabilities::default()));
-        catalog.items.insert("test:crop".into(), item("test:crop", 5, ItemCapabilities::default()));
-        catalog.items.insert("test:milk".into(), item("test:milk", 5, ItemCapabilities::default()));
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            skill("MelvorBase:Farming", "Farming", false),
+        );
+        catalog
+            .skills
+            .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog.items.insert(
+            "test:seed".into(),
+            item("test:seed", 1, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:crop".into(),
+            item("test:crop", 5, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:milk".into(),
+            item("test:milk", 5, ItemCapabilities::default()),
+        );
         catalog.farming_categories.insert(
             "test:fcat".into(),
             mi2_data::FarmingCategory {
@@ -4771,9 +5438,15 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
                 category: "test:fcat".into(),
                 base_experience: 0.0, // hits passive.rs:50!
                 base_interval: 60_000.0,
-                product: ItemQty { item_id: "test:crop".into(), quantity: 1 },
+                product: ItemQty {
+                    item_id: "test:crop".into(),
+                    quantity: 1,
+                },
                 ingredients: CostBundle {
-                    items: vec![ItemQty { item_id: "test:seed".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:seed".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 disease_value_adjuster: 0.0,
@@ -4793,9 +5466,25 @@ fn search_mod_item_final_bank_circular_gates_gear_unlocks_and_passive_score() {
                 display_requirements: vec![],
             },
         );
-        catalog.ranching_animals.insert("test:cow".into(), ranch_animal("test:cow", "test:milk", 20.0, false, vec![]));
-        catalog.ranching_lands.insert("test:l1".into(), ranch_land("test:l1", CostBundle::default(), vec![]));
-        catalog.ranching_enclosures.insert("test:cow_pen".into(), ranch_enc("test:cow_pen", vec!["test:cow"], 2, CostBundle::default(), None, vec![]));
+        catalog.ranching_animals.insert(
+            "test:cow".into(),
+            ranch_animal("test:cow", "test:milk", 20.0, false, vec![]),
+        );
+        catalog.ranching_lands.insert(
+            "test:l1".into(),
+            ranch_land("test:l1", CostBundle::default(), vec![]),
+        );
+        catalog.ranching_enclosures.insert(
+            "test:cow_pen".into(),
+            ranch_enc(
+                "test:cow_pen",
+                vec!["test:cow"],
+                2,
+                CostBundle::default(),
+                None,
+                vec![],
+            ),
+        );
         finalize(&mut catalog);
 
         // 1. Farming Level 2 with NO unlocked plots -> hits passive.rs:33
@@ -4892,9 +5581,18 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
     // Part 1: Occupied Farming plot in Goal::Next -> hits ledger.rs:677-680 & next.rs:37
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert("MelvorBase:Farming".into(), skill("MelvorBase:Farming", "Farming", false));
-        catalog.items.insert("test:seed".into(), item("test:seed", 1, ItemCapabilities::default()));
-        catalog.items.insert("test:crop".into(), item("test:crop", 5, ItemCapabilities::default()));
+        catalog.skills.insert(
+            "MelvorBase:Farming".into(),
+            skill("MelvorBase:Farming", "Farming", false),
+        );
+        catalog.items.insert(
+            "test:seed".into(),
+            item("test:seed", 1, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:crop".into(),
+            item("test:crop", 5, ItemCapabilities::default()),
+        );
         catalog.farming_categories.insert(
             "test:fcat".into(),
             mi2_data::FarmingCategory {
@@ -4932,9 +5630,15 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
                 category: "test:fcat".into(),
                 base_experience: 50.0,
                 base_interval: 60_000.0,
-                product: ItemQty { item_id: "test:crop".into(), quantity: 1 },
+                product: ItemQty {
+                    item_id: "test:crop".into(),
+                    quantity: 1,
+                },
                 ingredients: CostBundle {
-                    items: vec![ItemQty { item_id: "test:seed".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:seed".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 disease_value_adjuster: 0.0,
@@ -5017,7 +5721,8 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
         assert!(
             rep.rejected
                 .iter()
-                .any(|r| r.contains("No combat method found with the current equipment and supplies")),
+                .any(|r| r
+                    .contains("No combat method found with the current equipment and supplies")),
             "expected no combat method rejection, got {:?}",
             rep.rejected
         );
@@ -5050,18 +5755,48 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
     // and `mod.rs:889-891` (`Guild bonus could not be earned within the setup limits`).
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.skills.insert(MINING.into(), skill(MINING, "Mining", false));
-        catalog.skills.insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
-        catalog.items.insert("test:log".into(), item("test:log", 1, ItemCapabilities::default()));
-        catalog.items.insert("test:ore".into(), item("test:ore", 1, ItemCapabilities::default()));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog
+            .skills
+            .insert(MINING.into(), skill(MINING, "Mining", false));
+        catalog
+            .skills
+            .insert(ASTROLOGY.into(), skill(ASTROLOGY, "Astrology", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog
+            .mastery_guild_categories
+            .insert("easy".into(), easy_cat());
+        catalog.items.insert(
+            "test:log".into(),
+            item("test:log", 1, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:ore".into(),
+            item("test:ore", 1, ItemCapabilities::default()),
+        );
 
-        catalog.woodcutting_recipes.insert("test:tree".into(), wc_recipe("test:tree", "test:log", 50.0, vec![]));
+        catalog.woodcutting_recipes.insert(
+            "test:tree".into(),
+            wc_recipe("test:tree", "test:log", 50.0, vec![]),
+        );
         // Recipe gated at level 99 -> hits payback.rs:158 (`if level >= 99 { return None; }`)
-        catalog.woodcutting_recipes.insert("test:tree_99".into(), wc_recipe("test:tree_99", "test:log", 500.0, vec![req_level(WOODCUTTING, 99)]));
-        catalog.mining_recipes.insert("test:rock".into(), mining_recipe("test:rock", "test:ore", 50.0, vec![]));
+        catalog.woodcutting_recipes.insert(
+            "test:tree_99".into(),
+            wc_recipe(
+                "test:tree_99",
+                "test:log",
+                500.0,
+                vec![req_level(WOODCUTTING, 99)],
+            ),
+        );
+        catalog.mining_recipes.insert(
+            "test:rock".into(),
+            mining_recipe("test:rock", "test:ore", 50.0, vec![]),
+        );
 
         // Shop requiring excluded Mining 10 -> hits payback.rs:609 (`affordable_gates` returns false)
         let mut excl_shop = shop_unlock("test:excl_shop", 10);
@@ -5071,7 +5806,9 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
             component: vec![comp_mod(WOODCUTTING, "PercentExperience", 0.5)],
             combat_effect: vec![],
         });
-        catalog.shop_purchases.insert(excl_shop.id.clone(), excl_shop);
+        catalog
+            .shop_purchases
+            .insert(excl_shop.id.clone(), excl_shop);
 
         // WC Guild rank + bonus with an extra non-MasteryGuildRank requirement (hits payback.rs:537)
         // AND a task that completes in 1 batch -> on Repeating AFK schedule hits payback.rs:671-672!
@@ -5205,7 +5942,10 @@ fn next_and_payback_edge_branches_occupied_plot_combat_empty_and_guild_limits() 
         // Add a shop item costing 5 logs (woodcutting 5 logs gives 250 XP > 10 XP remaining -> reaches 99 during setup!)
         let mut log_shop = shop_unlock("test:log_boost_shop", 0);
         log_shop.costs = CostBundle {
-            items: vec![ItemQty { item_id: "test:log".into(), quantity: 5 }],
+            items: vec![ItemQty {
+                item_id: "test:log".into(),
+                quantity: 5,
+            }],
             currencies: vec![],
         };
         log_shop.provides.bonuses = Some(ModifierBundle {
@@ -5240,9 +5980,16 @@ fn supplies_thieving_food_cohorts_and_ledger_currency_preservation() {
     // Part 1: Ledger currency preservation (`replay_minimum_inputs` contains GP -> hits ledger.rs:1545)
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.items.insert("test:coin_bar".into(), item("test:coin_bar", 20, ItemCapabilities::default()));
+        catalog
+            .skills
+            .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog.items.insert(
+            "test:coin_bar".into(),
+            item("test:coin_bar", 20, ItemCapabilities::default()),
+        );
         catalog.artisan_recipes.insert(
             "test:coin_smelt".into(),
             artisan_recipe(
@@ -5264,10 +6011,16 @@ fn supplies_thieving_food_cohorts_and_ledger_currency_preservation() {
         let mut pres_shop = shop_unlock("test:pres_100", 0);
         pres_shop.provides.bonuses = Some(ModifierBundle {
             global: vec![],
-            component: vec![comp_mod("MelvorBase:ArtisanAction", "PreservationChance", 0.8)],
+            component: vec![comp_mod(
+                "MelvorBase:ArtisanAction",
+                "PreservationChance",
+                0.8,
+            )],
             combat_effect: vec![],
         });
-        catalog.shop_purchases.insert(pres_shop.id.clone(), pres_shop);
+        catalog
+            .shop_purchases
+            .insert(pres_shop.id.clone(), pres_shop);
         finalize(&mut catalog);
 
         let mut profile = PlayerProfile::default();
@@ -5301,12 +6054,21 @@ fn supplies_thieving_food_cohorts_and_ledger_currency_preservation() {
     {
         let mut catalog = GameCatalog::default();
         add_combat_foundation(&mut catalog);
-        catalog.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
-        catalog.items.insert("test:berry".into(), food_item("test:berry", 15, None));
+        catalog
+            .skills
+            .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+        catalog
+            .items
+            .insert("test:berry".into(), food_item("test:berry", 15, None));
         let mut berry_shop = shop_unlock("test:buy_berry", 1);
         berry_shop.default_buy_limit = 0;
-        berry_shop.provides.items.push(ItemQty { item_id: "test:berry".into(), quantity: 1 });
-        catalog.shop_purchases.insert(berry_shop.id.clone(), berry_shop);
+        berry_shop.provides.items.push(ItemQty {
+            item_id: "test:berry".into(),
+            quantity: 1,
+        });
+        catalog
+            .shop_purchases
+            .insert(berry_shop.id.clone(), berry_shop);
 
         // Thieving target with moderate perception (frequent stuns -> variable food consumption)
         catalog.thieving_recipes.insert(
@@ -5345,7 +6107,10 @@ fn supplies_thieving_food_cohorts_and_ledger_currency_preservation() {
         profile.owned_pool.set_bank_quantity("test:berry", 5);
         profile.owned_pool.set_consumable_quantity("test:berry", 5);
         let mut th_lo = SkillLoadout::default();
-        th_lo.food = Some(ConsumableSlotConfig::new("test:berry", DepletionMode::Deplete));
+        th_lo.food = Some(ConsumableSlotConfig::new(
+            "test:berry",
+            DepletionMode::Deplete,
+        ));
         profile.skill_loadouts.insert(THIEVING.into(), th_lo);
         profile.afk_schedule = AfkSchedule::Repeating(vec![2.0]);
 
@@ -5382,31 +6147,55 @@ fn search_supply_chain_cycle_and_parallel_pen_contention_fallback() {
     // -> hits search.rs:392-395 ("Could not resolve the prerequisites for ...")
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-        catalog.skills.insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
+        catalog
+            .skills
+            .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+        catalog
+            .skills
+            .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
         for id in ["test:cyc_x", "test:cyc_y", "test:cyc_out"] {
-            catalog.items.insert(id.into(), item(id, 5, ItemCapabilities::default()));
+            catalog
+                .items
+                .insert(id.into(), item(id, 5, ItemCapabilities::default()));
         }
         let mut shop_x = shop_unlock("test:shop_unlock_x", 0);
         shop_x.costs = CostBundle {
-            items: vec![ItemQty { item_id: "test:cyc_y".into(), quantity: 1 }],
+            items: vec![ItemQty {
+                item_id: "test:cyc_y".into(),
+                quantity: 1,
+            }],
             currencies: vec![],
         };
         let mut shop_y = shop_unlock("test:shop_unlock_y", 0);
         shop_y.costs = CostBundle {
-            items: vec![ItemQty { item_id: "test:cyc_x".into(), quantity: 1 }],
+            items: vec![ItemQty {
+                item_id: "test:cyc_x".into(),
+                quantity: 1,
+            }],
             currencies: vec![],
         };
         catalog.shop_purchases.insert(shop_x.id.clone(), shop_x);
         catalog.shop_purchases.insert(shop_y.id.clone(), shop_y);
         catalog.woodcutting_recipes.insert(
             "test:make_x".into(),
-            wc_recipe("test:make_x", "test:cyc_x", 10.0, vec![req_shop("test:shop_unlock_x")]),
+            wc_recipe(
+                "test:make_x",
+                "test:cyc_x",
+                10.0,
+                vec![req_shop("test:shop_unlock_x")],
+            ),
         );
         catalog.woodcutting_recipes.insert(
             "test:make_y".into(),
-            wc_recipe("test:make_y", "test:cyc_y", 10.0, vec![req_shop("test:shop_unlock_y")]),
+            wc_recipe(
+                "test:make_y",
+                "test:cyc_y",
+                10.0,
+                vec![req_shop("test:shop_unlock_y")],
+            ),
         );
         catalog.artisan_recipes.insert(
             "test:make_out".into(),
@@ -5416,7 +6205,10 @@ fn search_supply_chain_cycle_and_parallel_pen_contention_fallback() {
                 "test:cyc_out",
                 50.0,
                 CostBundle {
-                    items: vec![ItemQty { item_id: "test:cyc_x".into(), quantity: 1 }],
+                    items: vec![ItemQty {
+                        item_id: "test:cyc_x".into(),
+                        quantity: 1,
+                    }],
                     currencies: vec![],
                 },
                 vec![],
@@ -5446,7 +6238,8 @@ fn search_supply_chain_cycle_and_parallel_pen_contention_fallback() {
         assert!(
             rep.rejected
                 .iter()
-                .any(|r| r.contains("Could not resolve the prerequisites for") || r.contains("requires")),
+                .any(|r| r.contains("Could not resolve the prerequisites for")
+                    || r.contains("requires")),
             "expected prerequisite resolution failure, got {:?}",
             rep.rejected
         );
@@ -5456,22 +6249,53 @@ fn search_supply_chain_cycle_and_parallel_pen_contention_fallback() {
     // -> hits ledger.rs:533, passive.rs:407-410 & 530 ("The pens could not be funded or started together...")
     {
         let mut catalog = GameCatalog::default();
-        catalog.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
-        catalog.currencies.insert(GP.into(), cov_fixtures::currency(GP));
-        catalog.mastery_guild_categories.insert("easy".into(), easy_cat());
+        catalog
+            .skills
+            .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+        catalog
+            .currencies
+            .insert(GP.into(), cov_fixtures::currency(GP));
+        catalog
+            .mastery_guild_categories
+            .insert("easy".into(), easy_cat());
         add_rank(&mut catalog, RANCHING, "r_par", 1.0);
 
-        catalog.items.insert("test:p_milk".into(), item("test:p_milk", 5, ItemCapabilities::default()));
-        catalog.items.insert("test:p_wool".into(), item("test:p_wool", 5, ItemCapabilities::default()));
-        catalog.ranching_animals.insert("test:p_cow".into(), ranch_animal("test:p_cow", "test:p_milk", 20.0, false, vec![]));
-        catalog.ranching_animals.insert("test:p_sheep".into(), ranch_animal("test:p_sheep", "test:p_wool", 20.0, false, vec![]));
-        catalog.ranching_lands.insert("test:pl1".into(), ranch_land("test:pl1", CostBundle::default(), vec![]));
-        catalog.ranching_lands.insert("test:pl2".into(), ranch_land("test:pl2", CostBundle::default(), vec![]));
+        catalog.items.insert(
+            "test:p_milk".into(),
+            item("test:p_milk", 5, ItemCapabilities::default()),
+        );
+        catalog.items.insert(
+            "test:p_wool".into(),
+            item("test:p_wool", 5, ItemCapabilities::default()),
+        );
+        catalog.ranching_animals.insert(
+            "test:p_cow".into(),
+            ranch_animal("test:p_cow", "test:p_milk", 20.0, false, vec![]),
+        );
+        catalog.ranching_animals.insert(
+            "test:p_sheep".into(),
+            ranch_animal("test:p_sheep", "test:p_wool", 20.0, false, vec![]),
+        );
+        catalog.ranching_lands.insert(
+            "test:pl1".into(),
+            ranch_land("test:pl1", CostBundle::default(), vec![]),
+        );
+        catalog.ranching_lands.insert(
+            "test:pl2".into(),
+            ranch_land("test:pl2", CostBundle::default(), vec![]),
+        );
         // Both lands have a SHARED pen type that accepts BOTH cow and sheep -> each individual `training_slots` grabs BOTH pl1 & pl2!
         // When `harvest` tries to launch both simultaneously, `used.insert(land)` collides on pl1/pl2 -> hits ledger.rs:533, passive.rs:407-410 & 530!
         catalog.ranching_enclosures.insert(
             "test:shared_pen".into(),
-            ranch_enc("test:shared_pen", vec!["test:p_cow", "test:p_sheep"], 2, CostBundle::default(), None, vec![]),
+            ranch_enc(
+                "test:shared_pen",
+                vec!["test:p_cow", "test:p_sheep"],
+                2,
+                CostBundle::default(),
+                None,
+                vec![],
+            ),
         );
         catalog.mastery_guild_tasks.insert(
             "test:t_milk".into(),
@@ -5547,7 +6371,10 @@ fn search_supply_chain_cycle_and_parallel_pen_contention_fallback() {
             .fastest
             .expect("expected ranching route falling back to separate batches");
         assert!(
-            route.warnings.iter().any(|w| w.contains("could not be funded or started together"))
+            route
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not be funded or started together"))
                 || !route.steps.is_empty(),
             "expected parallel fallback or dedicated pen route, warnings={:?}",
             route.warnings

@@ -55,7 +55,8 @@ impl DagOptimizer<'_> {
         // or override a Thieving access consumable mode on one branch.
         if self.pinned_branch(id, path) {
             return if currency {
-                sales::currency_sources(self.catalog, self.req, id, path).into()
+                sales::currency_sources(self.catalog, self.req, id, path, self.probes.as_ref())
+                    .into()
             } else {
                 access::item_sources_for_chain(
                     self.catalog,
@@ -76,7 +77,7 @@ impl DagOptimizer<'_> {
             return hit.clone();
         }
         let result: Candidates = if currency {
-            sales::currency_sources(self.catalog, self.req, id, path)
+            sales::currency_sources(self.catalog, self.req, id, path, self.probes.as_ref())
         } else {
             access::item_sources_for_chain(self.catalog, self.req, id, path, self.probes.as_ref())
         }

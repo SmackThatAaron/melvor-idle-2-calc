@@ -51,20 +51,33 @@ fn starter_stone_is_unlocked_but_cannot_drop_essence_without_a_bonus() {
     let runner = SimRunner::new(cat, p.clone());
     let id = "MelvorBase:RuneEssence";
     let mut req = request(&p, id, 1);
-    for source in [None, Some("gather:MelvorBase:Mining:MelvorBase:Stone"), Some("bank_stock")] {
+    for source in [
+        None,
+        Some("gather:MelvorBase:Mining:MelvorBase:Stone"),
+        Some("bank_stock"),
+    ] {
         if let Some(source) = source {
-            req.node_overrides.insert(id.into(), ChainNodeOverride {
-                source_id: Some(source.into()),
-                ..Default::default()
-            });
+            req.node_overrides.insert(
+                id.into(),
+                ChainNodeOverride {
+                    source_id: Some(source.into()),
+                    ..Default::default()
+                },
+            );
         }
-        let report = runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap();
+        let report = runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap();
         assert_eq!(report.goal_completed_trials, Some(0));
         assert_eq!(report.output_quantity, 0.);
         assert_eq!(
-            report.warnings.iter().any(|w| w.contains("0%") && w.contains("essence drop chance")),
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("0%") && w.contains("essence drop chance")),
             source != Some("bank_stock"),
-            "{source:?} {:?}", report.warnings
+            "{source:?} {:?}",
+            report.warnings
         );
     }
 }

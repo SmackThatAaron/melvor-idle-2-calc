@@ -133,7 +133,8 @@ impl Draw {
                 rng,
                 (!unlimited).then_some(&mut draw.debits),
                 None,
-            ).into_inventory();
+            )
+            .into_inventory();
             for (item, &peak) in &sl.food_required_by_item {
                 let spent = sl.food_consumed_by_item.get(item).copied().unwrap_or(0);
                 draw.food.insert(item.clone(), (spent, peak));
@@ -158,7 +159,8 @@ impl Draw {
                 cache,
                 cfg,
                 rng,
-            ).into_inventory();
+            )
+            .into_inventory();
             if let Some(f) = &setup.food
                 && (r.food_consumed > 0 || r.food_required > 0)
             {
@@ -300,7 +302,9 @@ mod tests {
             ignore_completion: false,
         };
         for (id, demo_locked) in [("e_keep", false), ("e_skip", false), ("e_demo", true)] {
-            catalog.enemies.insert(id.into(), make_enemy(id, demo_locked));
+            catalog
+                .enemies
+                .insert(id.into(), make_enemy(id, demo_locked));
         }
         catalog.combat_areas.insert(
             "area".into(),
@@ -397,7 +401,10 @@ mod tests {
 
         // is_demo excludes DemoLocked enemies.
         profile.is_demo = true;
-        assert_eq!(weapon_ids(&catalog, &profile), BTreeSet::from(["e_keep".into()]));
+        assert_eq!(
+            weapon_ids(&catalog, &profile),
+            BTreeSet::from(["e_keep".into()])
+        );
 
         // Paid-reroll master keeps skipped enemies in the pool.
         let (paid_catalog, mut paid_profile) = make_slayer_fixture(10);
@@ -438,6 +445,9 @@ mod tests {
             .or_default();
         cfg.blocked_enemies.insert("e_keep".into());
         cfg.blocked_enemies.insert("e_skip".into());
-        assert_eq!(weapon_ids(&blk_cat, &blk_prof), BTreeSet::from(["e_skip".into()]));
+        assert_eq!(
+            weapon_ids(&blk_cat, &blk_prof),
+            BTreeSet::from(["e_skip".into()])
+        );
     }
 }

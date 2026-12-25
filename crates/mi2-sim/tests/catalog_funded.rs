@@ -375,7 +375,8 @@ fn all_funded_acquisitions() {
             assert!(
                 (extra_gp(root) - r.byproduct_gp).abs() <= 1e-7 * r.byproduct_gp.abs().max(1.),
                 "{id} via {key} credited {} GP to suppliers but reported {}",
-                extra_gp(root), r.byproduct_gp,
+                extra_gp(root),
+                r.byproduct_gp,
             );
             assert!(
                 r.output_quantity.is_finite()
@@ -482,9 +483,10 @@ fn all_funded_acquisitions() {
     );
     assert!(unsatisfied.is_empty(), "{unsatisfied:?}");
 }
-#[path = "catalog_funded/mastery.rs"] mod mastery;
 #[path = "catalog_funded/combat.rs"]
 mod combat;
+#[path = "catalog_funded/mastery.rs"]
+mod mastery;
 
 #[path = "catalog_funded/guild.rs"]
 mod guild;

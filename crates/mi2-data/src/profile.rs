@@ -300,7 +300,11 @@ pub fn currency_balance_key<'a, V>(wallet: &BTreeMap<String, V>, id: &'a str) ->
         "MelvorBase:GP" => "MelvorBase:GoldPieces",
         _ => return id,
     };
-    if !wallet.contains_key(id) && wallet.contains_key(alias) { alias } else { id }
+    if !wallet.contains_key(id) && wallet.contains_key(alias) {
+        alias
+    } else {
+        id
+    }
 }
 
 impl OwnedPool {
@@ -328,6 +332,9 @@ impl OwnedPool {
         let key = item_id.into();
         if quantity == 0 {
             self.bank_quantities.remove(&key);
+            if self.consumable_quantities.get(&key) == Some(&0) {
+                self.consumable_quantities.remove(&key);
+            }
         } else {
             self.bank_quantities.insert(key, quantity);
         }
@@ -346,14 +353,21 @@ impl OwnedPool {
     pub fn set_consumable_quantity(&mut self, item_id: impl Into<String>, quantity: u64) {
         let key = item_id.into();
         if quantity == 0 {
-            self.consumable_quantities.remove(&key);
+            if self.bank_quantities.contains_key(&key) {
+                self.consumable_quantities.insert(key, 0);
+            } else {
+                self.consumable_quantities.remove(&key);
+            }
         } else {
             self.consumable_quantities.insert(key, quantity);
         }
     }
 
     pub fn currency(&self, currency_id: &str) -> i64 {
-        self.currencies.get(currency_balance_key(&self.currencies, currency_id)).copied().unwrap_or(0)
+        self.currencies
+            .get(currency_balance_key(&self.currencies, currency_id))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn set_currency(&mut self, currency_id: impl Into<String>, quantity: i64) {
@@ -1114,6 +1128,7 @@ impl PlayerProfile {
                     .iter()
                     .find(|(slot_id, c)| {
                         c.item_id == item_id
+                            && is_equipment_extra_consumable_slot(loadout, slot_id)
                             && (slots_equipped > 0
                                 || !loadout.equipment.contains_key(slot_id.as_str()))
                     })
@@ -1151,7 +1166,11 @@ impl PlayerProfile {
     /// toolbelt loadouts exist.
     pub fn toolbelt_equipped_quantity(&self, skill_id: &str, item_id: &str) -> u32 {
         let has_skill_toolbelts = self.skill_loadouts.values().any(|l| {
-            !l.toolbelt.is_empty() || l.potion.is_some() || !l.extra_consumables.is_empty()
+            !l.toolbelt.is_empty()
+                || l.potion.is_some()
+                || l.extra_consumables
+                    .keys()
+                    .any(|slot_id| is_toolbelt_extra_consumable_slot(l, slot_id))
         });
 
         if !has_skill_toolbelts && !self.skill_loadouts.contains_key(skill_id) {
@@ -1177,15 +1196,28 @@ impl PlayerProfile {
             .filter(|id| id.as_str() == item_id)
             .count() as u32;
 
+        let has_conflicting_potion_slot = loadout
+            .toolbelt
+            .iter()
+            .any(|(slot_id, eq_id)| is_potion_slot_key(slot_id) && eq_id != item_id);
+
         let matching_consumable = loadout
             .potion
             .as_ref()
-            .filter(|p| p.item_id == item_id)
+            .filter(|p| {
+                p.item_id == item_id && (slots_equipped > 0 || !has_conflicting_potion_slot)
+            })
             .or_else(|| {
                 loadout
                     .extra_consumables
-                    .values()
-                    .find(|c| c.item_id == item_id)
+                    .iter()
+                    .find(|(slot_id, c)| {
+                        c.item_id == item_id
+                            && is_toolbelt_extra_consumable_slot(loadout, slot_id)
+                            && (slots_equipped > 0
+                                || !loadout.toolbelt.contains_key(slot_id.as_str()))
+                    })
+                    .map(|(_, c)| c)
             });
 
         if let Some(cfg) = matching_consumable {
@@ -1583,9 +1615,83 @@ pub fn clone_profile(
     let mut cloned = load_profile(dir, source_id)?;
     cloned.id = new_id.to_string();
     cloned.name = new_name.into();
+    cloned.source_save_path = None;
+    cloned.source_save_version = None;
     cloned.updated_at_epoch_ms = now_epoch_ms();
     write_profile_atomic_impl(dir, &cloned, true)?;
     Ok(cloned)
+}
+
+fn is_known_equipment_slot_key(slot_id: &str) -> bool {
+    let local = slot_id.rsplit_once(':').map_or(slot_id, |(_, l)| l);
+    matches!(
+        local,
+        "Head"
+            | "Helmet"
+            | "HelmetSlot"
+            | "Torso"
+            | "Body"
+            | "Platebody"
+            | "Legs"
+            | "Platelegs"
+            | "Feet"
+            | "Boots"
+            | "Hands"
+            | "Gloves"
+            | "Back"
+            | "Cape"
+            | "Neck"
+            | "Amulet"
+            | "Ring"
+            | "Ring1"
+            | "Ring2"
+            | "RingSlot1"
+            | "RingSlot2"
+            | "Weapon"
+            | "WeaponSlot"
+            | "Offhand"
+            | "OffhandSlot"
+            | "Shield"
+            | "Ammo"
+            | "AmmoSlot"
+            | "Quiver"
+    )
+}
+
+fn is_potion_slot_key(slot_id: &str) -> bool {
+    let local = slot_id.rsplit_once(':').map_or(slot_id, |(_, l)| l);
+    local.contains("Potion") || local.contains("potion")
+}
+
+fn is_known_toolbelt_slot_key(slot_id: &str) -> bool {
+    let local = slot_id.rsplit_once(':').map_or(slot_id, |(_, l)| l);
+    local.contains("Utility")
+        || local.contains("utility")
+        || is_potion_slot_key(slot_id)
+        || local.contains("Toolbelt")
+}
+
+fn is_equipment_extra_consumable_slot(loadout: &SkillLoadout, slot_id: &str) -> bool {
+    if loadout.toolbelt.contains_key(slot_id) {
+        return false;
+    }
+    if loadout.equipment.contains_key(slot_id) {
+        return true;
+    }
+    if is_known_toolbelt_slot_key(slot_id) {
+        return false;
+    }
+    is_known_equipment_slot_key(slot_id)
+}
+
+fn is_toolbelt_extra_consumable_slot(loadout: &SkillLoadout, slot_id: &str) -> bool {
+    if loadout.equipment.contains_key(slot_id) {
+        return false;
+    }
+    if loadout.toolbelt.contains_key(slot_id) {
+        return true;
+    }
+    !is_known_equipment_slot_key(slot_id)
 }
 
 /// Deletes a saved profile JSON file from `dir`.

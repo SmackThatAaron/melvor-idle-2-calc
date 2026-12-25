@@ -12,7 +12,9 @@ fn keep_method(request: &mut ChainRequest, root: &ResolvedDagNode) {
     if matches!(request.target, ChainTarget::Item { .. }) {
         let mut cfg = root.override_cfg.clone().unwrap_or_default();
         cfg.source_id = Some(root.source_id.clone());
-        request.node_overrides.insert(root.node_path_key.clone(), cfg);
+        request
+            .node_overrides
+            .insert(root.node_path_key.clone(), cfg);
     }
 }
 
@@ -24,10 +26,14 @@ fn restore_method_selection(candidate: &mut ResolvedDagPlan, root: &ResolvedDagN
 }
 
 fn same_suppliers(a: &ResolvedDagPlan, b: &ResolvedDagPlan) -> bool {
-    a.nodes.len() == b.nodes.len() && a.nodes.iter().zip(&b.nodes).all(|(a, b)| {
-        a.item_id == b.item_id && a.source_id == b.source_id && a.loadout == b.loadout
-            && a.node_path_key == b.node_path_key && a.use_bank_first == b.use_bank_first
-    })
+    a.nodes.len() == b.nodes.len()
+        && a.nodes.iter().zip(&b.nodes).all(|(a, b)| {
+            a.item_id == b.item_id
+                && a.source_id == b.source_id
+                && a.loadout == b.loadout
+                && a.node_path_key == b.node_path_key
+                && a.use_bank_first == b.use_bank_first
+        })
 }
 
 #[derive(Default)]
@@ -68,13 +74,23 @@ impl Score {
         trials: &[ChainTrialSample],
     ) -> Self {
         let mut score = Self::of(trials);
-        if matches!(objective, ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr) {
-            let target = plan.target_skill_id.as_deref()
+        if matches!(
+            objective,
+            ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr
+        ) {
+            let target = plan
+                .target_skill_id
+                .as_deref()
                 .filter(|_| objective == ObjectiveMetric::EffectiveTargetXpPerHr);
-            score.xp = trials.iter().map(|trial| match target {
-                Some(skill) => crate::chain::target_skill_xp_from_map(catalog, &trial.xp_by_skill, skill),
-                None => trial.xp_by_skill.values().sum(),
-            }).sum();
+            score.xp = trials
+                .iter()
+                .map(|trial| match target {
+                    Some(skill) => {
+                        crate::chain::target_skill_xp_from_map(catalog, &trial.xp_by_skill, skill)
+                    }
+                    None => trial.xp_by_skill.values().sum(),
+                })
+                .sum();
         }
         score
     }
@@ -309,8 +325,13 @@ impl MaterialChoice {
         let mut retained = true;
         for (other, mut baseline) in self.baselines.into_iter().rev() {
             runner.run_trial_range_chunked(
-                req, &other, baseline.len()..samples.len(), stage2_chunk_size(),
-                token, &mut baseline, None,
+                req,
+                &other,
+                baseline.len()..samples.len(),
+                stage2_chunk_size(),
+                token,
+                &mut baseline,
+                None,
             )?;
             let original = Score::priced(&runner.catalog, req.objective, &other, &baseline);
             let selected = Score::priced(&runner.catalog, req.objective, plan, samples);
@@ -410,9 +431,17 @@ impl SimRunner {
         // after the first batch. Use the same clean replacement test as
         // the quote. A Hunting projection must first distinguish a stack
         // too small for one trap from a lethal resupply.
-        if matches!(plan.nodes[plan.root_idx].source_kind, SourceKind::Recipe { .. }) {
+        if matches!(
+            plan.nodes[plan.root_idx].source_kind,
+            SourceKind::Recipe { .. }
+        ) {
             self.preview_trials(
-                &full, token, probes, &mut plan, &mut samples, req.stage1_trials,
+                &full,
+                token,
+                probes,
+                &mut plan,
+                &mut samples,
+                req.stage1_trials,
             )?;
         } else {
             self.run_trial_range_chunked(
@@ -499,7 +528,13 @@ impl SimRunner {
         let pilot = if danger { 1 } else { count.min(8) };
         let mut trials = Vec::with_capacity(count);
         self.run_trial_range_chunked(
-            req, candidate, 0..pilot, stage1_chunk_size(), token, &mut trials, None,
+            req,
+            candidate,
+            0..pilot,
+            stage1_chunk_size(),
+            token,
+            &mut trials,
+            None,
         )?;
         if !stock && !Score::of(&trials).clean() {
             return Ok(None);
@@ -512,7 +547,13 @@ impl SimRunner {
             }
         }
         self.run_trial_range_chunked(
-            req, candidate, pilot..count, stage1_chunk_size(), token, &mut trials, None,
+            req,
+            candidate,
+            pilot..count,
+            stage1_chunk_size(),
+            token,
+            &mut trials,
+            None,
         )?;
         Ok(Some(trials))
     }
@@ -533,7 +574,10 @@ impl SimRunner {
             baselines: Vec::new(),
         };
         if req.objective == ObjectiveMetric::TrueNetGpPerHr
-            && matches!(req.mode, CalcMode::TargetQuantity(_) | CalcMode::SteadyState)
+            && matches!(
+                req.mode,
+                CalcMode::TargetQuantity(_) | CalcMode::SteadyState
+            )
             && !samples.is_empty()
         {
             self.compare_bundles(req, token, probes, plan, samples, &mut choice)?;
@@ -547,10 +591,16 @@ impl SimRunner {
             && req.use_bank_for_submaterials
             && matches!(req.mode, CalcMode::TargetQuantity(_))
             && matches!(root.source_kind, SourceKind::Recipe { .. })
-            && samples.iter().any(|t| t.node_samples.iter().any(|n| n.qty_from_bank > 0.))
-            && plan.nodes.iter().any(|n| n.parent_idx.is_some()
-                && n.selection_reason == SourceSelectionReason::AutoOptimized
-                && samples.iter().any(|s| s.node_samples[n.idx].qty_farmed > 0.))
+            && samples
+                .iter()
+                .any(|t| t.node_samples.iter().any(|n| n.qty_from_bank > 0.))
+            && plan.nodes.iter().any(|n| {
+                n.parent_idx.is_some()
+                    && n.selection_reason == SourceSelectionReason::AutoOptimized
+                    && samples
+                        .iter()
+                        .any(|s| s.node_samples[n.idx].qty_farmed > 0.)
+            })
         {
             let mut request = req.clone();
             keep_method(&mut request, root);
@@ -771,7 +821,8 @@ impl SimRunner {
                     node.override_cfg.clone_from(&original.override_cfg);
                 }
             }
-            let Some(candidate) = self.sample_suppliers(req, token, &trial_plan, samples.len())? else {
+            let Some(candidate) = self.sample_suppliers(req, token, &trial_plan, samples.len())?
+            else {
                 continue;
             };
             let score = Score::priced(&self.catalog, req.objective, &trial_plan, &candidate);
@@ -809,9 +860,13 @@ impl SimRunner {
             && (matches!(
                 req.target,
                 ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
-            ) || (matches!(req.target, ChainTarget::SkillAction(_) | ChainTarget::Passive(_))
-                && matches!(plan.nodes[plan.root_idx].source_kind,
-                    SourceKind::Recipe { .. } | SourceKind::Passive { .. })))
+            ) || (matches!(
+                req.target,
+                ChainTarget::SkillAction(_) | ChainTarget::Passive(_)
+            ) && matches!(
+                plan.nodes[plan.root_idx].source_kind,
+                SourceKind::Recipe { .. } | SourceKind::Passive { .. }
+            )))
             && matches!(
                 req.mode,
                 CalcMode::SteadyState | CalcMode::TargetQuantity(_)
@@ -827,7 +882,8 @@ impl SimRunner {
                 let start = samples.len();
                 self.run_trial_range_chunked(req, plan, start..end, end, token, samples, None)?;
                 if samples[start..].iter().any(|s| {
-                    s.died || s.lethal_oneshot_warning
+                    s.died
+                        || s.lethal_oneshot_warning
                         || (matches!(req.mode, CalcMode::TargetQuantity(_))
                             && (s.incomplete || s.output_quantity <= 0.))
                 }) {
@@ -867,17 +923,16 @@ impl SimRunner {
         // A preview relaxes unlock requirements, not safety or the actual
         // ingredient bill. Keep its root and explicit pins while retrying.
         if !matches!(
-                req.mode,
-                CalcMode::TargetQuantity(_)
-                    | CalcMode::SteadyState
-                    | CalcMode::TargetLevel { .. }
-                    | CalcMode::TargetXp { .. }
-            )
-            || !(hunting
-                || matches!(
-                    root.source_kind,
-                    SourceKind::Recipe { .. } | SourceKind::Passive { .. }
-                ))
+            req.mode,
+            CalcMode::TargetQuantity(_)
+                | CalcMode::SteadyState
+                | CalcMode::TargetLevel { .. }
+                | CalcMode::TargetXp { .. }
+        ) || !(hunting
+            || matches!(
+                root.source_kind,
+                SourceKind::Recipe { .. } | SourceKind::Passive { .. }
+            ))
             || root.children.is_empty()
             || samples.is_empty()
         {
@@ -897,13 +952,15 @@ impl SimRunner {
             return Ok(false);
         }
         if base.clean() {
-            if !matches!(req.objective, ObjectiveMetric::TrueNetGpPerHr
-                    | ObjectiveMetric::EffectiveTargetXpPerHr | ObjectiveMetric::TotalXpPerHr)
-                || matches!(
-                    req.mode,
-                    CalcMode::TargetLevel { .. } | CalcMode::TargetXp { .. }
-                )
-            {
+            if !matches!(
+                req.objective,
+                ObjectiveMetric::TrueNetGpPerHr
+                    | ObjectiveMetric::EffectiveTargetXpPerHr
+                    | ObjectiveMetric::TotalXpPerHr
+            ) || matches!(
+                req.mode,
+                CalcMode::TargetLevel { .. } | CalcMode::TargetXp { .. }
+            ) {
                 return Ok(false);
             }
             // A wholly banked bill has no procurement work to improve.
@@ -1005,7 +1062,15 @@ impl SimRunner {
             // candidate. There are no further branches to enqueue until
             // the original full sample establishes which inputs failed.
             if (candidate_trials > samples.len() || base.clean()) && risky(&alternative) {
-                self.run_trial_range_chunked(req, &alternative, 0..1, 1, token, &mut candidate, None)?;
+                self.run_trial_range_chunked(
+                    req,
+                    &alternative,
+                    0..1,
+                    1,
+                    token,
+                    &mut candidate,
+                    None,
+                )?;
                 if !Score::of(&candidate).clean() {
                     return Ok(false);
                 }

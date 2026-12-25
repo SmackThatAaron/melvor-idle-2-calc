@@ -120,6 +120,12 @@ fn evaluate_unlock_step(
     for (&lane, &delta) in &u.extra_passive_slots {
         *next_overlay.extra_passive_slots.entry(lane).or_default() += delta;
     }
+    for (bucket, &delta) in &u.extra_passive_bucket_slots {
+        *next_overlay
+            .extra_passive_bucket_slots
+            .entry(bucket.clone())
+            .or_default() += delta;
+    }
     next_overlay
         .enabled_unlocks
         .extend(u.enables_columns.iter().cloned());
@@ -182,6 +188,7 @@ fn evaluate_unlock_step(
             rebuild_skills.extend(new_detour_skills.iter().cloned());
         }
         let only_skills = (!rebuild_skills.is_empty()).then_some(&rebuild_skills);
+        let rebuild_instants = matches!(u.kind, UnlockKind::Shop | UnlockKind::Quest);
 
         let mut rebuilt = build_activity_matrix_for_skills(
             runner,
@@ -192,6 +199,8 @@ fn evaluate_unlock_step(
             use_bank_stock,
             true,
             only_skills,
+            only_skills.map(|_| base.matrix.columns.as_slice()),
+            rebuild_instants,
             token,
         )
         .ok()?;
@@ -227,11 +236,23 @@ fn evaluate_unlock_step(
             || !u.prereq_levels.is_empty()
             || (!u.unblocks_deficit && !u.affected_skills.is_empty());
         if scope_splice {
+            let base_skills_with_cols: BTreeSet<String> = base
+                .matrix
+                .columns
+                .iter()
+                .filter_map(|c| c.primary_skill_id.clone())
+                .collect();
             let mut spliced = Vec::with_capacity(base.matrix.columns.len() + rebuilt.columns.len());
             let should_replace = |col: &super::matrix::ActivityColumn| -> bool {
                 let Some(sid) = &col.primary_skill_id else {
-                    return only_skills.is_none() && u.unblocks_deficit;
+                    return only_skills.is_none() || rebuild_instants;
                 };
+                if let Some(&req_lvl) = u.prereq_levels.get(sid)
+                    && col.min_level_required < req_lvl
+                    && base_skills_with_cols.contains(sid)
+                {
+                    return false;
+                }
                 if new_detour_skills.contains(sid) {
                     return true;
                 }
@@ -240,15 +261,9 @@ fn evaluate_unlock_step(
                 {
                     return false;
                 }
-                if !u.unblocks_deficit
-                    && !u.affected_skills.is_empty()
-                    && !u.affected_skills.contains(sid)
-                {
-                    return false;
-                }
-                u.prereq_levels
-                    .get(sid)
-                    .is_none_or(|&req_lvl| col.min_level_required >= req_lvl)
+                u.unblocks_deficit
+                    || u.affected_skills.is_empty()
+                    || u.affected_skills.contains(sid)
             };
             for col in &base.matrix.columns {
                 if !should_replace(col) {
@@ -267,31 +282,33 @@ fn evaluate_unlock_step(
         base.matrix.clone()
     };
 
-    // Keep extra_passive_slots zeroed when rebuilt (since rebuilt already counted `next_profile` slots!).
+    // Keep extra passive slots zeroed when rebuilt (since rebuilt already counted `next_profile` slots!).
     if needs_rebuild {
         next_overlay.extra_passive_slots.clear();
+        next_overlay.extra_passive_bucket_slots.clear();
     }
 
     // Reject any unlock whose `item_costs` demand an item that is neither in starting bank
-    // nor producible by any column in `base.matrix` (e.g., an un-modeled boss/dungeon core
+    // nor producible by any enabled column in `next_matrix` (e.g., an un-modeled boss/dungeon core
     // like `CulToragCore`), which would otherwise inject an unsolvable LP supply deficit!
     let unproducible_cost = u.item_costs.iter().any(|(iid, &qty)| {
         if qty <= 1e-6 {
             return false;
         }
-        let bank = if base.matrix.use_bank_stock {
-            base.matrix.starting_bank.get(iid).copied().unwrap_or(0.0)
+        let bank = if next_matrix.use_bank_stock {
+            next_matrix.starting_bank.get(iid).copied().unwrap_or(0.0)
         } else {
             0.0
         };
         if bank + 1e-6 >= qty {
             return false;
         }
-        !base
-            .matrix
-            .columns
-            .iter()
-            .any(|c| c.outputs_per_unit.get(iid).copied().unwrap_or(0.0) > 0.0)
+        !next_matrix.columns.iter().any(|c| {
+            c.requires_unlock_id
+                .as_ref()
+                .is_none_or(|uid| next_overlay.enabled_unlocks.contains(uid))
+                && c.outputs_per_unit.get(iid).copied().unwrap_or(0.0) > 0.0
+        })
     });
     if unproducible_cost {
         return None;
@@ -300,12 +317,10 @@ fn evaluate_unlock_step(
     let next_lp = solve_macro_lp(&next_matrix, &next_overlay, true).ok()?;
 
     // Compare deficit count first, then total wall-clock hours!
-    // Never accept an unlock that introduces or retains deficits unless it strictly reduces
-    // existing deficits without exploding makespan.
+    // Accept any finite deficit-reducing unlock without capping against slack-zeroed `base.lp.total_hours`.
     let base_deficits = base.lp.deficits.len();
     let next_deficits = next_lp.deficits.len();
-    let solved_deficit = next_deficits < base_deficits
-        && next_lp.total_hours <= (base.lp.total_hours * 1.5).max(base.lp.total_hours + 500.0);
+    let solved_deficit = next_deficits < base_deficits && next_lp.total_hours.is_finite();
     let net_saved = base.lp.total_hours - next_lp.total_hours;
     if !solved_deficit
         && (next_deficits > base_deficits || next_lp.had_deficit || net_saved <= 0.05)
@@ -378,9 +393,9 @@ where
         // Still allow mandatory unblocks (deficit fixes) + zero-cost owned gear equips!
         if current.lp.had_deficit { 4 } else { 1 }
     } else if deep {
-        max_upgrades.clamp(4, 10)
+        max_upgrades.min(10)
     } else {
-        3
+        max_upgrades.min(3)
     };
     let time_cap_secs = if deep { 55.0 } else { 8.0 };
     let hard_cap_secs = if deep { 95.0 } else { 15.0 };
@@ -441,7 +456,7 @@ where
         if max_upgrades == 0 {
             candidates.retain(|u| u.unblocks_deficit || u.direct_setup_hours <= 0.0);
         }
-        if setup_hours_budget > 0.0 && setup_hours_budget.is_finite() {
+        if setup_hours_budget.is_finite() {
             let spent = current.overlay.fixed_setup_hours;
             candidates.retain(|u| {
                 u.unblocks_deficit || spent + u.direct_setup_hours <= setup_hours_budget + 1e-6
@@ -538,11 +553,17 @@ where
 
         match best {
             Some(improved) => {
-                // Re-discover only if a Quest or Mastery Guild rank unlocked next-tier content.
+                // Re-discover whenever an unlock can open follow-up tiers, enclosures,
+                // plots, constellations, shop chains, or quests.
                 if let Some(last) = improved.unlocks.last()
                     && matches!(
                         last.unlock.kind,
-                        UnlockKind::Quest | UnlockKind::MasteryGuild
+                        UnlockKind::Quest
+                            | UnlockKind::MasteryGuild
+                            | UnlockKind::Shop
+                            | UnlockKind::Ranching
+                            | UnlockKind::Farming
+                            | UnlockKind::Astrology
                     )
                 {
                     cached_candidates = None;

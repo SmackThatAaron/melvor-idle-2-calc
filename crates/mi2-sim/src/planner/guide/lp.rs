@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use microlp::{ComparisonOp, Constraint, OptimizationDirection, Problem, Variable};
 
-use super::matrix::{ActivityKind, ActivityMatrix, PassiveLane};
+use super::matrix::{ActivityKind, ActivityMatrix, PassiveLane, PassiveSlotBucket};
 
 const GOLD: &str = "MelvorBase:GoldPieces";
 const LP_TIME_LIMIT_SECS: u64 = 15;
@@ -37,6 +37,8 @@ pub struct LpOverlay {
     pub extra_skill_targets: BTreeMap<String, u32>,
     /// Unlocked passive slot deltas (e.g. +1 Farming plot, +1 Ranching enclosure).
     pub extra_passive_slots: BTreeMap<PassiveLane, f64>,
+    /// Unlocked passive slot deltas per concrete Farming category / Ranching family / Grain Mill.
+    pub extra_passive_bucket_slots: BTreeMap<PassiveSlotBucket, f64>,
     /// Column indices enabled by this unlock bundle (columns with `requires_unlock_id.is_some()`
     /// are excluded unless their unlock ID is in `enabled_unlocks`).
     pub enabled_unlocks: BTreeSet<String>,
@@ -69,12 +71,47 @@ pub struct LpSolution {
     pub item_shadow_hours: BTreeMap<String, f64>,
     /// Shadow prices (`hours saved per +1 unit of currency`).
     pub currency_shadow_hours: BTreeMap<String, f64>,
-    /// Shadow prices (`hours saved per +1 XP of skill`).
+    /// Shadow prices (`hours saved per +1 XP of skill`, Epoch-0 suffix sum).
     pub skill_xp_shadow_hours: BTreeMap<String, f64>,
+    /// Per-epoch suffix dual sums (`skill_epoch_xp_shadow_hours[sid][k] = sum_{e >= k} (dual_e / scale_e)`).
+    pub skill_epoch_xp_shadow_hours: BTreeMap<String, Vec<f64>>,
     /// True if artificial slack had to be used (diagnostic fallback).
     pub had_deficit: bool,
     /// Human-readable deficit diagnostics when `had_deficit == true`.
     pub deficits: Vec<String>,
+}
+
+impl LpSolution {
+    /// Marginal value (`hours / XP`) of XP earned in `sid` by a column at `epoch_idx`.
+    /// Primary-skill columns use `[epoch_idx]`; incidental cross-skill XP uses `[0]`.
+    pub fn xp_shadow_for_column(
+        &self,
+        sid: &str,
+        col_primary_skill: Option<&str>,
+        epoch_idx: usize,
+    ) -> f64 {
+        if let Some(epochs) = self.skill_epoch_xp_shadow_hours.get(sid)
+            && !epochs.is_empty()
+        {
+            if col_primary_skill == Some(sid) {
+                return epochs
+                    .get(epoch_idx)
+                    .or_else(|| epochs.last())
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+            return epochs[0];
+        }
+        self.skill_xp_shadow_hours.get(sid).copied().unwrap_or(0.0)
+    }
+
+    /// Marginal cost (`hours / XP`) of extending `target_levels[sid]` above its current target.
+    pub fn xp_shadow_for_target_extension(&self, sid: &str) -> Option<f64> {
+        self.skill_epoch_xp_shadow_hours
+            .get(sid)
+            .and_then(|v| v.last().copied())
+            .or_else(|| self.skill_xp_shadow_hours.get(sid).copied())
+    }
 }
 
 /// Solve the joint multi-commodity flow LP on `matrix` with `overlay`.
@@ -262,23 +299,30 @@ fn solve_internal(
         problem.add_constraint(&expr, ComparisonOp::Le, 0.0);
     }
 
-    // 3. Concurrent passive-lane slot capacity constraints:
-    //    sum_{k in lane} h_k - slots_lane * T_total <= 0
-    for lane in [
-        PassiveLane::Farming,
-        PassiveLane::Ranching,
-        PassiveLane::GrainMill,
-    ] {
-        let base_slots = matrix.passive_lane_slots.get(&lane).copied().unwrap_or(0.0);
+    // 3. Concurrent passive-lane slot capacity constraints partitioned by concrete
+    //    Farming category, compatible Ranching enclosure family, and Grain Mill unlock:
+    //    sum_{k in bucket} h_k - slots_bucket * T_total <= 0
+    let mut passive_buckets: BTreeSet<PassiveSlotBucket> = BTreeSet::new();
+    for &(col_idx, _, _) in &col_vars {
+        if let Some(bucket) = &matrix.columns[col_idx].passive_bucket {
+            passive_buckets.insert(bucket.clone());
+        }
+    }
+    for bucket in passive_buckets {
+        let base_slots = matrix
+            .passive_bucket_slots
+            .get(&bucket)
+            .copied()
+            .unwrap_or(0.0);
         let extra = overlay
-            .extra_passive_slots
-            .get(&lane)
+            .extra_passive_bucket_slots
+            .get(&bucket)
             .copied()
             .unwrap_or(0.0);
         let total_slots = (base_slots + extra).max(0.0);
         let mut expr: Vec<(Variable, f64)> = Vec::new();
         for &(col_idx, var, scale) in &col_vars {
-            if matrix.columns[col_idx].kind == ActivityKind::Passive(lane) {
+            if matrix.columns[col_idx].passive_bucket.as_ref() == Some(&bucket) {
                 expr.push((var, scale));
             }
         }
@@ -287,7 +331,37 @@ fn solve_internal(
                 expr.push((t_total, -total_slots));
                 problem.add_constraint(&expr, ComparisonOp::Le, 0.0);
             } else {
-                // Zero unlocked slots -> forbid passive lane usage unless unlocked.
+                // Zero unlocked slots in this category/family -> forbid usage unless unlocked.
+                problem.add_constraint(&expr, ComparisonOp::Le, 0.0);
+            }
+        }
+    }
+    // Fallback for synthetic passive columns without an explicit `passive_bucket`.
+    for lane in [
+        PassiveLane::Farming,
+        PassiveLane::Ranching,
+        PassiveLane::GrainMill,
+    ] {
+        let mut expr: Vec<(Variable, f64)> = Vec::new();
+        for &(col_idx, var, scale) in &col_vars {
+            if matrix.columns[col_idx].kind == ActivityKind::Passive(lane)
+                && matrix.columns[col_idx].passive_bucket.is_none()
+            {
+                expr.push((var, scale));
+            }
+        }
+        if !expr.is_empty() {
+            let base_slots = matrix.passive_lane_slots.get(&lane).copied().unwrap_or(0.0);
+            let extra = overlay
+                .extra_passive_slots
+                .get(&lane)
+                .copied()
+                .unwrap_or(0.0);
+            let total_slots = (base_slots + extra).max(0.0);
+            if total_slots > 0.0 {
+                expr.push((t_total, -total_slots));
+                problem.add_constraint(&expr, ComparisonOp::Le, 0.0);
+            } else {
                 problem.add_constraint(&expr, ComparisonOp::Le, 0.0);
             }
         }
@@ -300,29 +374,48 @@ fn solve_internal(
         *entry = (*entry).max(lvl);
     }
 
-    let mut xp_constraints: BTreeMap<String, Vec<(Constraint, f64)>> = BTreeMap::new();
+    let mut xp_constraints: BTreeMap<String, Vec<(usize, Constraint, f64)>> = BTreeMap::new();
     for (skill_id, &target_lvl) in &effective_targets {
-        let Some(epochs) = matrix.skill_epochs.get(skill_id) else {
-            continue;
-        };
         let start_xp = matrix.starting_xp.get(skill_id).copied().unwrap_or(0.0);
         let target_xp = crate::skills::standard_xp_for_level(target_lvl);
         if target_xp <= start_xp + 1e-6 {
             continue;
         }
+        let total_needed = target_xp - start_xp;
+        let Some(epochs) = matrix.skill_epochs.get(skill_id).filter(|e| !e.is_empty()) else {
+            let scale = total_needed.max(1.0);
+            if let Some(sv) = add_slack(
+                &mut problem,
+                format!("Missing epoch schedule for {skill_id} (target Lv {target_lvl})"),
+                scale,
+            ) {
+                let c = problem.add_constraint([(sv, 1.0)], ComparisonOp::Ge, 1.0);
+                xp_constraints
+                    .entry(skill_id.clone())
+                    .or_default()
+                    .push((0, c, scale));
+                continue;
+            }
+            return Err(format!(
+                "Missing epoch schedule for targeted skill {skill_id} (target Lv {target_lvl})"
+            ));
+        };
         // Build cumulative thresholds: every intermediate epoch boundary below target_lvl,
-        // plus the exact final target_xp.
+        // plus the exact final target_xp (even if extra_skill_targets exceeds the last epoch).
         let mut thresholds: Vec<(usize, f64)> = Vec::new();
         for (e_idx, ep) in epochs.iter().enumerate() {
             if ep.end_level < target_lvl && ep.end_xp > start_xp + 1e-6 {
                 thresholds.push((e_idx, ep.end_xp - start_xp));
             } else if ep.start_level < target_lvl && ep.end_level >= target_lvl {
-                thresholds.push((e_idx, target_xp - start_xp));
+                thresholds.push((e_idx, total_needed));
                 break;
             }
         }
-        if thresholds.is_empty() && !epochs.is_empty() {
-            thresholds.push((epochs.len() - 1, target_xp - start_xp));
+        if thresholds
+            .last()
+            .is_none_or(|&(_, cum)| cum + 1e-6 < total_needed)
+        {
+            thresholds.push((epochs.len() - 1, total_needed));
         }
 
         for (max_epoch_idx, cum_xp_needed) in thresholds {
@@ -367,7 +460,7 @@ fn solve_internal(
             xp_constraints
                 .entry(skill_id.clone())
                 .or_default()
-                .push((c, scale));
+                .push((max_epoch_idx, c, scale));
         }
     }
 
@@ -525,17 +618,27 @@ fn solve_internal(
         }
     }
     for (sid, cs) in xp_constraints {
-        let mut total_shadow = 0.0;
-        for (c, scale) in cs {
+        let max_idx_seen = cs.iter().map(|&(e, _, _)| e).max().unwrap_or(0);
+        let num_epochs = matrix
+            .skill_epochs
+            .get(&sid)
+            .map_or(1, |v| v.len().max(1))
+            .max(max_idx_seen + 1);
+        let mut suffix = vec![0.0_f64; num_epochs];
+        for (max_epoch_idx, c, scale) in cs {
             if let Some(d) = sol.dual(c) {
                 let s = d.abs() / scale;
-                if s.is_finite() {
-                    total_shadow += s;
+                if s.is_finite() && s > 0.0 {
+                    let hi = max_epoch_idx.min(num_epochs - 1);
+                    for slot in suffix.iter_mut().take(hi + 1) {
+                        *slot += s;
+                    }
                 }
             }
         }
-        if total_shadow > 1e-15 {
-            out.skill_xp_shadow_hours.insert(sid, total_shadow);
+        if suffix[0] > 1e-15 {
+            out.skill_xp_shadow_hours.insert(sid.clone(), suffix[0]);
+            out.skill_epoch_xp_shadow_hours.insert(sid, suffix);
         }
     }
 

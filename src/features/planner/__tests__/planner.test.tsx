@@ -1207,4 +1207,271 @@ describe("Leveling Guide UI regression guards", () => {
       screen.getByRole("button", { name: "Build Leveling Guide" }),
     ).toBeDisabled();
   });
+
+  it("opens specific initialGoal even when a pinned guide exists and isolates specific draft limits from guideSettings", async () => {
+    const { profile, settings } = fixture();
+    const pinnedGuideReport: PlannerReport = {
+      ...report,
+      guide: {
+        targets: { [sid]: 99 },
+        already_complete: {},
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+        is_preview: false,
+        elapsed_ms: 10,
+        fastest: {
+          label: "Fastest Leveling Guide",
+          route: path,
+          macro_phases: [],
+          what_to_do_next: null,
+          unlock_summary: [],
+          synergy_highlights: [],
+          passive_summary: [],
+          total_hours: 4,
+          active_hours: 4,
+          passive_hours: 0,
+          is_preview: false,
+        },
+        fewer_switches: null,
+        synergy_highlights: [],
+        unlock_summary: [],
+        shadow_price_top_items: [],
+      },
+    };
+    localStorage.setItem(
+      "mi2.activeGuide.v1." + profile.id,
+      JSON.stringify({
+        version: 1,
+        savedAtMs: Date.now(),
+        settings: {
+          goal: { Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true } },
+          max_upgrades: 10,
+          setup_hours: 120,
+          excluded_skills: [],
+        },
+        report: pinnedGuideReport,
+        baselineLevels: {},
+        baselineBank: {},
+      }),
+    );
+
+    invoke.mockImplementation(async () => report);
+    const user = userEvent.setup();
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        initialGoal={settings.goal}
+        activeSkill={sid}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+
+    // Must start on specific-goal view (NOT overridden by pinnedGuide!).
+    expect(screen.getByRole("button", { name: "Compare routes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(2);
+
+    // Editing max_upgrades while in specific-goal mode must NOT clobber guideSettings (10).
+    await user.clear(screen.getByLabelText("Maximum upgrades"));
+    await user.type(screen.getByLabelText("Maximum upgrades"), "1");
+    await user.click(screen.getByRole("button", { name: "All 99" }));
+    expect(screen.getByLabelText("Maximum upgrades")).toHaveValue(10);
+  });
+
+  it("keeps Build Leveling Guide as Guide goal after running a legacy Next recent goal and stops preview refining label on Stop", async () => {
+    const { profile } = fixture();
+    const user = userEvent.setup();
+    rememberRoute(profile.id, {
+      goal: { Next: {} },
+      max_upgrades: 6,
+      setup_hours: 24,
+      excluded_skills: [],
+    });
+
+    let capturedRequestId = "";
+    invoke.mockImplementation(async (name, args) => {
+      if (name !== "plan_route") return undefined;
+      if ("Guide" in args.req.goal) {
+        capturedRequestId = String(args.request_id ?? "");
+        return new Promise<PlannerReport>(() => {});
+      }
+      return report;
+    });
+
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        initialGoal={null}
+        activeSkill={sid}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+
+    // Run legacy Next goal from Recent goals.
+    await user.click(screen.getByText("Recent goals"));
+    await user.click(screen.getByRole("button", { name: /Level 99 in every skill/ }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "plan_route",
+        expect.objectContaining({
+          req: expect.objectContaining({ goal: { Next: {} } }),
+        }),
+      ),
+    );
+
+    // Now click Build Leveling Guide: must submit { Guide: ... }, NOT { Next: {} }!
+    await user.click(screen.getByRole("button", { name: "Build Leveling Guide" }));
+    await waitFor(() => expect(capturedRequestId).not.toBe(""));
+    const guideCalls = invoke.mock.calls.filter(
+      ([n, a]) => n === "plan_route" && "Guide" in a.req.goal,
+    );
+    expect(guideCalls.length).toBeGreaterThan(0);
+
+    // Emit preview while running -> shows "deep optimization running" and "refining…".
+    const previewReport: PlannerReport = {
+      ...report,
+      guide: {
+        targets: { [sid]: 99 },
+        already_complete: {},
+        allow_sell_surplus: true,
+        use_bank_stock: true,
+        is_preview: true,
+        elapsed_ms: 40,
+        fastest: {
+          label: "Preview Guide",
+          route: {
+            ...path,
+            steps: [
+              {
+                ...path.steps[0],
+                start_hours: 5,
+                finish_hours: 9,
+                active_hours: 4,
+                next_interaction_hours: 9,
+              },
+            ],
+          },
+          macro_phases: [
+            {
+              id: "phase-0",
+              title: "Crafting",
+              summary: "4h",
+              kind: "Leveling",
+              start_hours: 5,
+              finish_hours: 9,
+              duration_hours: 4,
+              active_step_start: 0,
+              active_step_end: 1,
+              skills_advanced: { [sid]: [5, 99] },
+              target_checkpoints: { [sid]: 99 },
+              synergies: [],
+              unlocks_gained: [],
+              passive_directives: [],
+            },
+          ],
+          what_to_do_next: null,
+          unlock_summary: [],
+          synergy_highlights: [],
+          passive_summary: [],
+          total_hours: 4,
+          active_hours: 4,
+          passive_hours: 0,
+          is_preview: true,
+        },
+        fewer_switches: null,
+        synergy_highlights: [],
+        unlock_summary: [],
+        shadow_price_top_items: [],
+      },
+    };
+    await act(async () => {
+      for (const cb of eventListeners.get("planner:preview") ?? []) {
+        cb({ payload: { request_id: capturedRequestId, report: previewReport } });
+      }
+    });
+    expect(
+      screen.getByText(/Fast macro preview \(deep optimization running\)/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Fast Preview \(refining…\)/)).toBeInTheDocument();
+    // Step has next_interaction_hours === finish_hours (9 === 9), so no false "Check back" banner!
+    expect(screen.queryByText(/Check back/)).not.toBeInTheDocument();
+
+    // Stop the search -> must no longer claim "deep optimization running" or "refining…".
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(
+      screen.getByText(/Fast macro preview \(stopped before deep refinement\)/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/refining…/)).not.toBeInTheDocument();
+  });
+
+  it("gates disabled food/potion/ammo in RouteResults and rejects invalid skills in calculatorGoal", () => {
+    const { profile } = fixture();
+    expect(calculatorGoal(profile, null, null, "SteadyState")).toBeNull();
+    expect(calculatorGoal(profile, null, "MelvorBase:Combat", "SteadyState")).toBeNull();
+    expect(calculatorGoal(profile, null, "game:UnknownSkill", "SteadyState")).toBeNull();
+
+    const base = createEmptySkillLoadout();
+    const disabledCfg = {
+      item_id: "game:Staff",
+      depletion_mode: "Deplete" as const,
+      enabled: false,
+    };
+    const withDisabled = {
+      ...base,
+      food: disabledCfg,
+      potion: disabledCfg,
+      ammo: disabledCfg,
+    };
+    const sample = {
+      trials: 16,
+      covered: 16,
+      deaths: 0,
+      hit_deaths: 0,
+      food_deaths: 0,
+      stalled: 0,
+      depleted: 0,
+      unavailable: 0,
+      coverage: 1,
+      coverage_low: 0.95,
+      coverage_high: 1,
+      average_elapsed_hours: 1,
+      average_kills: 50,
+      average_clears: 0,
+      average_xp_by_skill: {},
+      lethal_hit_warning: false,
+    };
+    const stock = { items: {}, prayer_points: 0 };
+    const combatEntry = {
+      label: "Disabled Consumables",
+      loadout: withDisabled,
+      feasible: true,
+      mean_stock: stock,
+      recommended_stock: stock,
+      additional_stock: stock,
+      calibration: sample,
+      validation: sample,
+      actionable_reasons: [],
+      used_final_holdout: false,
+    };
+    render(
+      <RouteResults
+        catalog={catalog}
+        report={{
+          ...report,
+          fastest: {
+            ...path,
+            steps: [{ ...path.steps[0], skill_id: "MelvorBase:Combat", label: combatEntry.label }],
+          },
+          fewer_switches: null,
+          combat: [{ ...combatEntry, label: "Base", loadout: base }, combatEntry],
+        }}
+      />,
+    );
+    expect(screen.queryByText(/Food · None → Staff/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Potion · None → Staff/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Ammunition · None → Staff/)).not.toBeInTheDocument();
+  });
 });

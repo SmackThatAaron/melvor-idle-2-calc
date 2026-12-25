@@ -1480,11 +1480,15 @@ fn hunting_journal_keeps_partial_xp_and_unlocks_multiple_bonuses_on_one_catch() 
             &mut Xoshiro256PlusPlus::seed_from_u64(27),
         );
         assert_eq!(out.hunting_journal_xp_gained[id], 22_490.5);
-        let levels: Vec<_> = out.milestones.iter()
+        let levels: Vec<_> = out
+            .milestones
+            .iter()
             .filter(|m| m.kind == MilestoneKind::HuntingJournalLevel)
             .map(|m| (m.at_action, m.old_value, m.new_value))
             .collect();
-        let bonuses: Vec<_> = out.milestones.iter()
+        let bonuses: Vec<_> = out
+            .milestones
+            .iter()
             .filter(|m| m.kind == MilestoneKind::HuntingJournalBonusUnlocked)
             .map(|m| (m.at_action, m.new_value))
             .collect();
@@ -5574,11 +5578,11 @@ fn test_wave_b_astrology_can_occur_slot_and_non_meta_counting() {
 
 #[test]
 fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
+    use mi2_data::requirements::{Requirement, RequirementKind};
     use mi2_data::{
         AgilityCourse, AgilityCoursePath, AgilityObstacle, HerbloreRecipe, HuntingAnimal,
         HuntingLocation, ToolbeltSlot,
     };
-    use mi2_data::requirements::{Requirement, RequirementKind};
 
     // 1. HuntingJournalLevel terminates in FrozenSnapshot, rejects > cap, and Surveying awards XP.
     let mut h_cat = GameCatalog::default();
@@ -5644,9 +5648,17 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
         &mut Xoshiro256PlusPlus::seed_from_u64(1),
     );
     assert_eq!(h_out.stop_reason, StopReason::ActionsReached);
-    assert!(h_out.elapsed_hours < 1.0, "FrozenSnapshot HuntingJournalLevel(2) must stop quickly");
     assert!(
-        h_out.xp_gained.get("MelvorBase:Hunting").copied().unwrap_or(0.0) >= 15.0,
+        h_out.elapsed_hours < 1.0,
+        "FrozenSnapshot HuntingJournalLevel(2) must stop quickly"
+    );
+    assert!(
+        h_out
+            .xp_gained
+            .get("MelvorBase:Hunting")
+            .copied()
+            .unwrap_or(0.0)
+            >= 15.0,
         "Surveying must add +5 XP on top of trapping +10 XP, got {:?}",
         h_out.xp_gained
     );
@@ -5731,8 +5743,18 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
             base_experience: 1.0,
             base_technique_experience: 0.0,
             random_obstacle_products: vec![
-                ChanceItemQty { item_id: "i:A".into(), quantity: 1, chance: 0.25, is_collectable: false },
-                ChanceItemQty { item_id: "i:B".into(), quantity: 1, chance: 0.25, is_collectable: false },
+                ChanceItemQty {
+                    item_id: "i:A".into(),
+                    quantity: 1,
+                    chance: 0.25,
+                    is_collectable: false,
+                },
+                ChanceItemQty {
+                    item_id: "i:B".into(),
+                    quantity: 1,
+                    chance: 0.25,
+                    is_collectable: false,
+                },
             ],
         },
     );
@@ -5785,7 +5807,10 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
     a_prof.agility_shortcuts.insert("obs:1".into());
     a_prof.owned_pool.set_bank_quantity("pot:AgSpeed", 1);
     let a_lo = SkillLoadout {
-        potion: Some(ConsumableSlotConfig::new("pot:AgSpeed", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "pot:AgSpeed",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
     let sc_out = simulate_skill_trial(
@@ -5799,7 +5824,14 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
         &default_cfg(StopCondition::Actions(1)),
         &mut Xoshiro256PlusPlus::seed_from_u64(7),
     );
-    assert_eq!(sc_out.consumables_consumed.get("pot:AgSpeed").copied().unwrap_or(0), 1);
+    assert_eq!(
+        sc_out
+            .consumables_consumed
+            .get("pot:AgSpeed")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
     assert!(
         (sc_out.elapsed_hours * 3600.0 - 2.0).abs() < 0.05,
         "obs:2 must run at refreshed unbuffed 2.0s after shortcut obs:1 depleted potion, got {:.3}s",
@@ -5847,7 +5879,10 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
             base_experience: 1.0,
             base_interval: 1000.0,
             base_product_chance: 1.0,
-            product: ItemQty { item_id: "i:Ore".into(), quantity: 1 },
+            product: ItemQty {
+                item_id: "i:Ore".into(),
+                quantity: 1,
+            },
             random_products_per_hit: vec![],
             bar_item: None,
             stone_item: None,
@@ -5856,12 +5891,17 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
             display_requirements: vec![],
         },
     );
-    tb_cat.items.insert("i:Ore".into(), make_item("i:Ore", "Ore", 1));
+    tb_cat
+        .items
+        .insert("i:Ore".into(), make_item("i:Ore", "Ore", 1));
     let mut tb_prof = PlayerProfile::default();
     tb_prof.set_skill_level("MelvorBase:Mining", 1);
     tb_prof.owned_pool.set_bank_quantity("pot:Locked", 10);
     let tb_lo = SkillLoadout {
-        potion: Some(ConsumableSlotConfig::new("pot:Locked", DepletionMode::Deplete)),
+        potion: Some(ConsumableSlotConfig::new(
+            "pot:Locked",
+            DepletionMode::Deplete,
+        )),
         ..Default::default()
     };
     let tb_out = simulate_skill_trial(
@@ -5875,15 +5915,23 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
         &mut Xoshiro256PlusPlus::seed_from_u64(7),
     );
     assert_eq!(
-        tb_out.consumables_consumed.get("pot:Locked").copied().unwrap_or(0),
+        tb_out
+            .consumables_consumed
+            .get("pot:Locked")
+            .copied()
+            .unwrap_or(0),
         0,
         "locked ToolbeltSlot potion must not drain charges"
     );
 
     // 4. Herblore records preserved_cost_peaks during Preparing/Heating/Stirring before Bottling.
     let mut hb_cat = GameCatalog::default();
-    hb_cat.items.insert("i:Herb".into(), make_item("i:Herb", "Herb", 1));
-    hb_cat.items.insert("i:P".into(), make_item("i:P", "Potion", 1));
+    hb_cat
+        .items
+        .insert("i:Herb".into(), make_item("i:Herb", "Herb", 1));
+    hb_cat
+        .items
+        .insert("i:P".into(), make_item("i:P", "Potion", 1));
     hb_cat.herblore_recipes.insert(
         "hb:1".into(),
         HerbloreRecipe {
@@ -5901,10 +5949,18 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
             base_stirring_interval: 3000.0,
             base_bottling_interval: 2100.0,
             ingredients: CostBundle {
-                items: vec![ItemQty { item_id: "i:Herb".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "i:Herb".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
-            products: vec![ChanceItemQty { item_id: "i:P".into(), quantity: 1, chance: 1.0, is_collectable: false }],
+            products: vec![ChanceItemQty {
+                item_id: "i:P".into(),
+                quantity: 1,
+                chance: 1.0,
+                is_collectable: false,
+            }],
             requirements: vec![],
             display_requirements: vec![],
         },
@@ -5922,7 +5978,12 @@ fn step2_skill_fixes_journal_surveying_agility_toolbelt_and_herblore() {
         &mut Xoshiro256PlusPlus::seed_from_u64(9),
     );
     assert!(
-        hb_out.preserved_cost_peaks.get("i:Herb").copied().unwrap_or(0) >= 1,
+        hb_out
+            .preserved_cost_peaks
+            .get("i:Herb")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
         "Herblore Preparing/Heating/Stirring must record cost peaks, got {:?}",
         hb_out.preserved_cost_peaks
     );

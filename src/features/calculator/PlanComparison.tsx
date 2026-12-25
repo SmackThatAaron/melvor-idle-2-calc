@@ -29,9 +29,13 @@ export function PlanComparison({
   const hours = (report?.denominator_hours ?? 0) - base.denominator_hours;
   const gp = (report?.true_net_gp_per_hr ?? 0) - base.true_net_gp_per_hr;
   const xp = (report?.effective_target_xp_per_hr ?? 0) - base.effective_target_xp_per_hr;
-  const net =
-    (report?.true_net_gp_per_hr ?? 0) * (report?.denominator_hours ?? 0) -
-    base.true_net_gp_per_hr * base.denominator_hours;
+  const totalNetGp = (r: ChainSimulationReport) =>
+    r.output_gp +
+    r.byproduct_gp -
+    r.direct_gp -
+    r.banked_gp -
+    r.gp_non_self_farmed_consumables;
+  const net = (report ? totalNetGp(report) : 0) - totalNetGp(base);
   return (
     <div className="plan-comparison" role="region" aria-label="Baseline comparison">
       <Pin size={15} />

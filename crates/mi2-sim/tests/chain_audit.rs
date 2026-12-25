@@ -255,7 +255,10 @@ fn death_of_input_source_preserves_attempt_time_without_crafting() {
     assert!(rate.total_combined_xp_per_hr > 0.);
     assert_eq!(rate.output_quantity, 0.);
     let reason = rate.blocked_reason.unwrap();
-    assert!(reason.contains("Deadly Target") && reason.contains("stealth"), "{reason}");
+    assert!(
+        reason.contains("Deadly Target") && reason.contains("stealth"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -469,9 +472,12 @@ fn astral_offering_source_matches_reward_to_recipe_level_band() {
     assert!(report.root.source_label.contains("C_RewardTier"));
     assert!(!report.output_is_actions);
     assert_eq!(report.output_quantity, 4.0);
-    assert!(report.activity_drops.iter().any(|drop| {
-        drop.is_primary && drop.item_id == FINISHED && drop.total_qty == 4.
-    }));
+    assert!(
+        report
+            .activity_drops
+            .iter()
+            .any(|drop| { drop.is_primary && drop.item_id == FINISHED && drop.total_qty == 4. })
+    );
     assert_eq!(report.root.children.len(), 1);
     assert_eq!(report.root.children[0].item_id, ORE);
     assert_eq!(
@@ -489,7 +495,10 @@ fn a_quicker_intermediate_and_a_more_profitable_drop_are_distinct_orders() {
     extra.sells_for.quantity = 120;
     catalog.items.insert(gem.into(), extra);
     catalog.items.get_mut(FINISHED).unwrap().sells_for.quantity = 50;
-    let mine = catalog.mining_recipes.get_mut("MelvorBase:MineOre").unwrap();
+    let mine = catalog
+        .mining_recipes
+        .get_mut("MelvorBase:MineOre")
+        .unwrap();
     mine.base_interval = 4_000.;
     mine.random_products_per_hit.push(ChanceItemQty {
         item_id: gem.into(),
@@ -520,7 +529,11 @@ fn a_quicker_intermediate_and_a_more_profitable_drop_are_distinct_orders() {
     assert!((money.wall_clock_hours * 3600. - 25.).abs() < 1e-9);
     assert!((money.true_net_gp_per_hr - 122_400.).abs() < 1e-6);
     assert!(money.root.children[0].source_id.ends_with(":MineOre"));
-    pin(&mut req, ORE, "recipe:MelvorBase:Smithing:MelvorBase:MakeOre");
+    pin(
+        &mut req,
+        ORE,
+        "recipe:MelvorBase:Smithing:MelvorBase:MakeOre",
+    );
     let forced = run(&runner, &req);
     assert_eq!(forced.true_net_gp_per_hr, fast.true_net_gp_per_hr);
     assert_eq!(forced.wall_clock_hours, fast.wall_clock_hours);
@@ -547,11 +560,17 @@ fn failed_automatic_batch_retries_a_viable_source_but_respects_pins() {
         mi2_sim::chain::SourceSelectionReason::AutoOptimized
     );
     let fast = "recipe:MelvorBase:Smithing:MelvorBase:Fast";
-    let choices = runner.preview_node_alternatives(&req, &actual.root.node_path, &SimJobToken::new()).unwrap();
+    let choices = runner
+        .preview_node_alternatives(&req, &actual.root.node_path, &SimJobToken::new())
+        .unwrap();
     let active = choices.iter().find(|c| c.is_current_selection).unwrap();
     assert_eq!(active.source_id, actual.root.source_id);
     assert_eq!(active.blocked_reason, None);
-    assert!(choices.iter().any(|c| c.source_id == fast && c.blocked_reason.is_some()));
+    assert!(
+        choices
+            .iter()
+            .any(|c| c.source_id == fast && c.blocked_reason.is_some())
+    );
     pin(&mut req, FINISHED, fast);
     let pinned = run(&runner, &req);
     assert_eq!(pinned.root.source_id, fast);
@@ -586,13 +605,21 @@ fn quest_repairs_count_actions_and_do_not_offer_a_fictitious_craft_up() {
     assert_eq!(report.root.children[0].qty_from_bank, 2.);
     assert_eq!(report.output_gp, 0.);
     assert_eq!(report.xp_by_skill[SMITHING], 40.);
-    let rows = runner.rank_skill_methods_with_config(
-        &req.profile, Some(MINING), ObjectiveMetric::TrueNetGpPerHr,
-        mi2_sim::runner::RankingSimOptions {
-            trials: 4, preview_locked: true, include_craft_ups: true, ..Default::default()
-        },
-        &SimJobToken::new(), |_| {},
-    ).unwrap();
+    let rows = runner
+        .rank_skill_methods_with_config(
+            &req.profile,
+            Some(MINING),
+            ObjectiveMetric::TrueNetGpPerHr,
+            mi2_sim::runner::RankingSimOptions {
+                trials: 4,
+                preview_locked: true,
+                include_craft_ups: true,
+                ..Default::default()
+            },
+            &SimJobToken::new(),
+            |_| {},
+        )
+        .unwrap();
     assert!(rows.iter().any(|r| r.skill_id == MINING));
     assert!(!rows.iter().any(|r| r.target_id == REPAIR));
 }

@@ -6,8 +6,10 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "../../../App";
 import {
   buildMasteryRushCacheKey,
+  buildRankingsCacheKey,
   clearSimCache,
   setCachedMasteryRush,
+  setCachedRankings,
 } from "../../../lib/simCache";
 import {
   acquireForegroundSim,
@@ -2062,5 +2064,220 @@ describe("MasteryRushPanel background prewarm handoff", () => {
     expect(prepBox).toHaveTextContent(/Banana/);
     expect(prepBox).toHaveTextContent(/×226/);
     expect(within(prepBox).getByRole("button", { name: "Open" })).toBeInTheDocument();
+  });
+
+  it("AUD-UI-09, AUD-UI-18, AUD-UI-19: MasteryRushPanel clears prior plan on error, stops row navigation on ThievingAdvisoryBadge click, and avoids spurious cancel after completion", async () => {
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("hero-mastery-audit", "Mastery Audit", catalog);
+    const skillId = "MelvorBase:Mining";
+    const onOpenTarget = vi.fn();
+
+    const reportWithAdvisory: MasteryRushReport = {
+      ...makeMasteryReport(skillId, "Skilled Miner"),
+      all_tasks: [
+        {
+          task_id: "thieve_guard",
+          category_id: "Novice",
+          category_name: "Novice",
+          points: 2,
+          title: "Pickpocket Guard",
+          detail: "Guard (500/hr)",
+          current_progress: 0,
+          target_progress: 100,
+          remaining_progress: 100,
+          status: "Ready",
+          best_activity_name: "Guard",
+          best_activity_target: { SkillAction: { Thieving: { recipe_id: "MelvorBase:Guard" } } },
+          progress_per_hour: 500,
+          estimated_hours: 0.2,
+          incremental_hours: 0.2,
+          points_per_hour: 10,
+          hours_per_point: 0.1,
+          includes_upstream_crafting: false,
+          upstream_time_share: 0,
+          in_recommended_plan: false,
+          cumulative_hours: 0.2,
+          cumulative_points: 2,
+          thieving_advisory: {
+            recipe_id: "MelvorBase:Guard",
+            stealth: 100,
+            perception: 200,
+            success_chance: 0.65,
+            min_success_threshold: 0.85,
+            meets_threshold: false,
+            stealth_needed_for_threshold: 60,
+            stealth_needed_for_100: 100,
+            levels_needed_for_threshold: 10,
+            levels_needed_for_100: 20,
+            max_damage: 15,
+            damage_avoidance_chance: 0,
+            stun_avoidance_chance: 0,
+            max_hitpoints: 100,
+            auto_eat_threshold_hp: 40,
+            needs_food: true,
+            lethal_oneshot_warning: false,
+            estimated_food_per_hr: 10,
+            damage_per_hr: 150,
+            summary_badge: "65% Success · Needs Food",
+            suggestions: [
+              {
+                kind: "Gear",
+                id: "MelvorBase:Gloves",
+                display_name: "Thieving Gloves",
+                flat_stealth: 50,
+                percent_stealth: 0,
+                damage_avoidance: 0,
+                stun_avoidance: 0,
+                estimated_stealth_gain: 50,
+                owned: false,
+                bank_quantity: 0,
+                currently_equipped: false,
+                status_label: "+50 Stealth",
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") return reportWithAdvisory;
+      return null;
+    });
+
+    const view = render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+        onOpenTargetInCalculator={onOpenTarget}
+      />,
+    );
+
+    const badgeBtn = await screen.findByRole("button", { name: /65% Success · Needs Food/i });
+    await user.click(badgeBtn);
+    expect(onOpenTarget).not.toHaveBeenCalled();
+
+    // Unmount after normal completion MUST NOT spuriously cancel_sim("mastery_rush")
+    view.unmount();
+    expect(mockInvoke).not.toHaveBeenCalledWith("cancel_sim", { channel: "mastery_rush" });
+
+    // Non-cancel error clears stale prior plan
+    clearSimCache();
+    mockInvoke.mockReset();
+    const priorKey = buildMasteryRushCacheKey(
+      {
+        profile: { ...profile, skills: { ...profile.skills, "MelvorBase:Mining": { level: 5, xp: 400 } } },
+        skill_id: skillId,
+        target_rank_id: null,
+        use_bank_stock: true,
+        include_locked: true,
+        min_thieving_success_chance: null,
+      },
+      catalog,
+    );
+    setCachedMasteryRush(priorKey, profile.id, makeMasteryReport(skillId, "Stale Prior Rank"));
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "plan_mastery_rush") throw new Error("solver boom");
+      return null;
+    });
+
+    render(
+      <MasteryRushPanel
+        catalog={catalog}
+        profile={profile}
+        lockedSkillId={skillId}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/solver boom/i);
+    expect(screen.queryByText(/Stale Prior Rank/i)).not.toBeInTheDocument();
+  });
+
+  it("AUD-UI-01 & AUD-UI-02 & AUD-UI-03: RankingsView serializes launches, clears prior rows on error, and normalizes Skill select value", async () => {
+    clearSimCache();
+    resetSimScheduler();
+    const user = userEvent.setup();
+    const catalog = buildMockCatalog();
+    const profile = createDefaultProfile("rank-serial", "Rank Serial", catalog);
+
+    let resolveFirst!: (val: { job_id: number }) => void;
+    let startCalls = 0;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "start_skill_rankings") {
+        startCalls += 1;
+        if (startCalls === 1) {
+          return new Promise<{ job_id: number }>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.reject(new Error("rankings backend failed"));
+      }
+      return Promise.resolve(null);
+    });
+
+    const priorKey = buildRankingsCacheKey(
+      {
+        profile: { ...profile, skills: { ...profile.skills, "MelvorBase:Mining": { level: 2, xp: 83 } } },
+        skill_id: null,
+        objective: "TrueNetGpPerHr",
+        schedule_aware: false,
+        preview_locked: false,
+        use_bank_stock: true,
+        optimize_owned_gear: true,
+        include_craft_ups: true,
+      },
+      catalog,
+    );
+    setCachedRankings(priorKey, profile.id, [
+      {
+        target: { SkillAction: { Mining: { recipe_id: "MelvorBase:CopperOre" } } },
+        skill_id: "MelvorBase:Mining",
+        target_id: "MelvorBase:CopperOre",
+        display_name: "Stale Copper Row",
+        icon: "",
+        requirement_status: "Unlocked",
+        true_net_gp_per_hr: 1000,
+        effective_target_xp_per_hr: 500,
+        total_combined_xp_per_hr: 500,
+        step_only_xp_per_hr: 500,
+        step_only_gp_per_hr: 1000,
+        death_probability: 0,
+        lethal_oneshot_warning: false,
+        active_hours: 1,
+        passive_wall_hours: 0,
+        afk_stall_warning: false,
+        is_endless: true,
+        rank_score: 1000,
+      },
+    ]);
+
+    render(
+      <RankingsView
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        initialSkillFilter="MelvorBase:NonExistentSkill"
+        onSelectTarget={vi.fn()}
+        onOpenAfkSchedule={vi.fn()}
+      />,
+    );
+
+    // Normalized unknown skill filter binds select to "" (All Skills)
+    expect(screen.getByLabelText("Filter by skill")).toHaveValue("");
+    await waitFor(() => expect(startCalls).toBe(1));
+
+    // Trigger a second launch while the first IPC is still in-flight -> must queue (not overlap!)
+    await user.click(screen.getByRole("button", { name: /^No Bank$/i }));
+    expect(startCalls).toBe(1);
+
+    // Resolving the first IPC drains the queued second launch, which rejects and MUST clear prior rows
+    await act(async () => {
+      resolveFirst({ job_id: 1 });
+    });
+    await waitFor(() => expect(startCalls).toBe(2));
+    expect(await screen.findByText(/rankings backend failed/i)).toBeInTheDocument();
+    expect(screen.queryByText("Stale Copper Row")).not.toBeInTheDocument();
   });
 });

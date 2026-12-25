@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cov_fixtures::{
-    GP, add_combat_foundation, add_rank, combat_area, comp_mod, currency, dungeon, easy_cat,
-    enemy, equip_item, item, req_level, req_shop, set_all_levels, shop_unlock,
-    simple_agility_course, skill,
+    GP, add_combat_foundation, add_rank, combat_area, comp_mod, currency, dungeon, easy_cat, enemy,
+    equip_item, item, req_level, req_shop, set_all_levels, shop_unlock, simple_agility_course,
+    skill,
 };
 use mi2_data::acquisition::AcquisitionIndex;
 use mi2_data::profile::{
@@ -213,7 +213,11 @@ fn add_autoeat_shop(c: &mut GameCatalog, p: &mut PlayerProfile, thresh: f64) {
     ae.provides.bonuses = Some(ModifierBundle {
         global: vec![],
         component: vec![
-            comp_mod("MelvorBase:CombatFood", "FlatAutoEatThreshold", (thresh - 0.25).max(0.0)),
+            comp_mod(
+                "MelvorBase:CombatFood",
+                "FlatAutoEatThreshold",
+                (thresh - 0.25).max(0.0),
+            ),
             comp_mod("MelvorBase:CombatFood", "FlatAutoEatLimit", 0.0),
         ],
         combat_effect: vec![],
@@ -236,7 +240,9 @@ fn combat_weapon(
 ) -> Item {
     let mut stats = CombatStatsBlock::default();
     stats.stats.insert(str_stat.into(), str_val);
-    stats.stats.insert("MelvorBase:AttackInterval".into(), 2000.0);
+    stats
+        .stats
+        .insert("MelvorBase:AttackInterval".into(), 2000.0);
     if def_val > 0.0 {
         stats.stats.insert("MelvorBase:Protection".into(), def_val);
         stats.stats.insert("MelvorBase:Armour".into(), def_val);
@@ -312,8 +318,12 @@ fn runner_token_serde_defaults_and_cancellation_guards() {
         "afk_stall_warning": false,
         "rank_score": 10.0
     });
-    let row: SkillRankingRow = serde_json::from_value(row_json).expect("deserialize SkillRankingRow");
-    assert!(row.is_endless, "default_true must default is_endless to true");
+    let row: SkillRankingRow =
+        serde_json::from_value(row_json).expect("deserialize SkillRankingRow");
+    assert!(
+        row.is_endless,
+        "default_true must default is_endless to true"
+    );
 
     // runner.rs:530-532 (default_roi_max_results)
     let roi_req: UpgradeRoiRequest = serde_json::from_value(json!({
@@ -345,13 +355,20 @@ fn runner_token_serde_defaults_and_cancellation_guards() {
     add_combat_foundation(&mut c);
     add_skill(&mut c, "MelvorBase:Woodcutting", "Woodcutting");
     c.items.insert("test:log".into(), plain_item("test:log", 5));
-    c.woodcutting_recipes
-        .insert("test:tree".into(), simple_wc_recipe("test:tree", "test:log", 10.0, 1000.0));
+    c.woodcutting_recipes.insert(
+        "test:tree".into(),
+        simple_wc_recipe("test:tree", "test:log", 10.0, 1000.0),
+    );
     c.acquisition_index = AcquisitionIndex::build(&c);
     let mut prof = PlayerProfile::default();
     set_all_levels(&c, &mut prof, 20);
     let runner = SimRunner::new(Arc::new(c), prof.clone());
-    assert_eq!(runner.default_profile().skill_level("MelvorBase:Woodcutting"), 20);
+    assert_eq!(
+        runner
+            .default_profile()
+            .skill_level("MelvorBase:Woodcutting"),
+        20
+    );
 
     let cancelled = SimJobToken::new();
     cancelled.cancel();
@@ -435,7 +452,10 @@ fn runner_token_serde_defaults_and_cancellation_guards() {
         excluded_skills: BTreeSet::new(),
         deep: false,
     };
-    assert!(matches!(plan_route(&runner, &p_req, &cancelled), Err(SimError::Cancelled)));
+    assert!(matches!(
+        plan_route(&runner, &p_req, &cancelled),
+        Err(SimError::Cancelled)
+    ));
 }
 
 #[test]
@@ -450,22 +470,47 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
     ] {
         add_skill(&mut c, id, name);
     }
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:plank".into(), plain_item("test:plank", 40));
-    c.items.insert("test:unobtainable".into(), plain_item("test:unobtainable", 5));
-    c.items.insert("test:plank_bad".into(), plain_item("test:plank_bad", 50));
-    c.items.insert("test:hide".into(), plain_item("test:hide", 20));
-    c.items.insert("test:wool".into(), plain_item("test:wool", 30));
-    c.items.insert("test:treat_useless".into(), plain_item("test:treat_useless", 15));
-    c.items.insert("test:treat_stockonly".into(), plain_item("test:treat_stockonly", 25));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:plank".into(), plain_item("test:plank", 40));
+    c.items.insert(
+        "test:unobtainable".into(),
+        plain_item("test:unobtainable", 5),
+    );
+    c.items
+        .insert("test:plank_bad".into(), plain_item("test:plank_bad", 50));
+    c.items
+        .insert("test:hide".into(), plain_item("test:hide", 20));
+    c.items
+        .insert("test:wool".into(), plain_item("test:wool", 30));
+    c.items.insert(
+        "test:treat_useless".into(),
+        plain_item("test:treat_useless", 15),
+    );
+    c.items.insert(
+        "test:treat_stockonly".into(),
+        plain_item("test:treat_stockonly", 25),
+    );
 
-    c.woodcutting_recipes
-        .insert("test:tree_fast".into(), simple_wc_recipe("test:tree_fast", "test:log", 15.0, 1000.0));
-    c.woodcutting_recipes
-        .insert("test:tree_slow".into(), simple_wc_recipe("test:tree_slow", "test:log", 10.0, 3000.0));
+    c.woodcutting_recipes.insert(
+        "test:tree_fast".into(),
+        simple_wc_recipe("test:tree_fast", "test:log", 15.0, 1000.0),
+    );
+    c.woodcutting_recipes.insert(
+        "test:tree_slow".into(),
+        simple_wc_recipe("test:tree_slow", "test:log", 10.0, 3000.0),
+    );
     c.artisan_recipes.insert(
         "test:craft_plank".into(),
-        simple_artisan_recipe("test:craft_plank", "MelvorBase:Crafting", "test:log", "test:plank", 20.0, 1000.0),
+        simple_artisan_recipe(
+            "test:craft_plank",
+            "MelvorBase:Crafting",
+            "test:log",
+            "test:plank",
+            20.0,
+            1000.0,
+        ),
     );
     c.artisan_recipes.insert(
         "test:craft_plank_bad".into(),
@@ -521,8 +566,10 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
         requirements: vec![],
         display_requirements: vec![],
     };
-    c.hunting_animals
-        .insert("test:hunt_no_trap".into(), base_hunt("test:hunt_no_trap", None, false));
+    c.hunting_animals.insert(
+        "test:hunt_no_trap".into(),
+        base_hunt("test:hunt_no_trap", None, false),
+    );
     c.hunting_animals.insert(
         "test:hunt_trapless".into(),
         base_hunt("test:hunt_trapless", Some("test:Snare"), true),
@@ -620,7 +667,8 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
     set_all_levels(&c, &mut prof, 30);
     prof.owned_pool.set_currency(GP, 100_000);
     prof.owned_pool.set_bank_quantity("test:treat_stockonly", 1);
-    prof.owned_pool.set_consumable_quantity("test:treat_stockonly", 1);
+    prof.owned_pool
+        .set_consumable_quantity("test:treat_stockonly", 1);
     prof.ranching.enclosures.insert(
         "test:meadow".into(),
         RanchingEnclosureAssignment {
@@ -689,7 +737,10 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
     let root_alts = runner
         .preview_node_alternatives(&plank_req, &afk_rep.root.node_path, &tok)
         .expect("root preview_node_alternatives succeeds");
-    assert!(!root_alts.is_empty(), "expected root alternatives for test:plank");
+    assert!(
+        !root_alts.is_empty(),
+        "expected root alternatives for test:plank"
+    );
 
     // 3. MaxFromStock with 0 stock craftable item -> runner.rs:5380-5381
     let mut zero_stock_req = ChainRequest::new(
@@ -721,7 +772,11 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
             |_| {},
         )
         .expect("rank Hunting");
-    assert!(hunt_rows.iter().any(|r| r.target_id == "test:hunt_trapless"));
+    assert!(
+        hunt_rows
+            .iter()
+            .any(|r| r.target_id == "test:hunt_trapless")
+    );
     hunt_opts.preview_locked = true;
     let hunt_rows_prev = runner
         .rank_skill_methods_with_config(
@@ -755,13 +810,23 @@ fn runner_chain_afk_schedule_alternatives_hunting_treats_and_stock_projection() 
 fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
-    c.items.insert("test:food".into(), food_item("test:food", 20, 50));
-    c.items.insert("test:drop".into(), plain_item("test:drop", 100));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 20, 50));
+    c.items
+        .insert("test:drop".into(), plain_item("test:drop", 100));
     c.items.insert(
         "test:arrow".into(),
-        equip_item("test:arrow", 5, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow")),
+        equip_item(
+            "test:arrow",
+            5,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("MelvorBase:Arrow"),
+        ),
     );
-    c.items.insert("test:rune".into(), plain_item("test:rune", 8));
+    c.items
+        .insert("test:rune".into(), plain_item("test:rune", 8));
     c.items.insert(
         "test:charm".into(),
         item(
@@ -815,7 +880,9 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
         ),
     );
     let mut sp_stats = CombatStatsBlock::default();
-    sp_stats.stats.insert("MelvorBase:MagicBaseMaxHit".into(), 50.0);
+    sp_stats
+        .stats
+        .insert("MelvorBase:MagicBaseMaxHit".into(), 50.0);
     c.magic_spells.insert(
         "test:bolt".into(),
         MagicSpell {
@@ -854,14 +921,25 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
     c.enemies.insert(e_med.id.clone(), e_med);
     c.enemies.insert(e_lethal.id.clone(), e_lethal);
 
-    c.combat_areas
-        .insert("test:area1".into(), combat_area("test:area1", vec!["test:e_weak"], 0));
-    c.combat_areas
-        .insert("test:area2".into(), combat_area("test:area2", vec!["test:e_med"], 0));
-    c.combat_areas
-        .insert("test:area_lethal".into(), combat_area("test:area_lethal", vec!["test:e_lethal"], 0));
+    c.combat_areas.insert(
+        "test:area1".into(),
+        combat_area("test:area1", vec!["test:e_weak"], 0),
+    );
+    c.combat_areas.insert(
+        "test:area2".into(),
+        combat_area("test:area2", vec!["test:e_med"], 0),
+    );
+    c.combat_areas.insert(
+        "test:area_lethal".into(),
+        combat_area("test:area_lethal", vec!["test:e_lethal"], 0),
+    );
 
-    let mut dg = dungeon("test:dg", vec!["test:e_weak", "test:e_med"], 0, DropPool::default());
+    let mut dg = dungeon(
+        "test:dg",
+        vec!["test:e_weak", "test:e_med"],
+        0,
+        DropPool::default(),
+    );
     dg.waves[0].enemies.push(mi2_data::DungeonWaveEnemy {
         enemy_id: "test:e_weak".into(),
         weight: 1.0,
@@ -881,7 +959,12 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
     set_all_levels(&c, &mut prof, 50);
     add_autoeat_shop(&mut c, &mut prof, 0.40);
     c.acquisition_index = AcquisitionIndex::build(&c);
-    for (id, qty) in [("test:food", 10_000), ("test:arrow", 10_000), ("test:rune", 10_000), ("test:charm", 10_000)] {
+    for (id, qty) in [
+        ("test:food", 10_000),
+        ("test:arrow", 10_000),
+        ("test:rune", 10_000),
+        ("test:charm", 10_000),
+    ] {
         prof.owned_pool.set_bank_quantity(id, qty);
         prof.owned_pool.set_consumable_quantity(id, qty);
     }
@@ -905,16 +988,31 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
             trials: 2,
             ..Default::default()
         };
-        assert!(matches!(runner.run_combat_lab(&req, &tok), Err(SimError::InvalidTarget(_))));
+        assert!(matches!(
+            runner.run_combat_lab(&req, &tok),
+            Err(SimError::InvalidTarget(_))
+        ));
     }
 
     let mut ranged_lo = SkillLoadout::default();
-    ranged_lo.equipment.insert("MelvorBase:Weapon".into(), "test:bow".into());
-    ranged_lo.equipment.insert("MelvorBase:Ammo".into(), "test:arrow".into());
-    ranged_lo.equipment.insert("MelvorBase:Head".into(), "test:charm".into());
+    ranged_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:bow".into());
+    ranged_lo
+        .equipment
+        .insert("MelvorBase:Ammo".into(), "test:arrow".into());
+    ranged_lo
+        .equipment
+        .insert("MelvorBase:Head".into(), "test:charm".into());
     ranged_lo.attack_stance = Some("MelvorBase:Accurate".into());
-    ranged_lo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::SelfSustain));
-    ranged_lo.ammo = Some(ConsumableSlotConfig::new("test:arrow", DepletionMode::SelfSustain));
+    ranged_lo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::SelfSustain,
+    ));
+    ranged_lo.ammo = Some(ConsumableSlotConfig::new(
+        "test:arrow",
+        DepletionMode::SelfSustain,
+    ));
     ranged_lo.extra_consumables.insert(
         "MelvorBase:Head".into(),
         ConsumableSlotConfig::new("test:charm", DepletionMode::SelfSustain),
@@ -936,11 +1034,18 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
     assert!(dg_rep.consumable_gp_cost_per_hr > 0.0);
 
     let mut magic_lo = SkillLoadout::default();
-    magic_lo.equipment.insert("MelvorBase:Weapon".into(), "test:staff".into());
-    magic_lo.equipment.insert("MelvorBase:Head".into(), "test:charm".into());
+    magic_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:staff".into());
+    magic_lo
+        .equipment
+        .insert("MelvorBase:Head".into(), "test:charm".into());
     magic_lo.attack_stance = Some("MelvorBase:MagicStandard".into());
     magic_lo.magic_spell = Some("test:bolt".into());
-    magic_lo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::SelfSustain));
+    magic_lo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::SelfSustain,
+    ));
     magic_lo.extra_consumables.insert(
         "MelvorBase:Head".into(),
         ConsumableSlotConfig::new("test:charm", DepletionMode::SelfSustain),
@@ -994,9 +1099,14 @@ fn runner_combat_lab_errors_slayer_consumables_deaths_and_dungeon_margins() {
     let mut low_food_prof = prof.clone();
     low_food_prof.set_skill_level("MelvorBase:Hitpoints", 10);
     low_food_prof.owned_pool.set_bank_quantity("test:food", 1);
-    low_food_prof.owned_pool.set_consumable_quantity("test:food", 1);
+    low_food_prof
+        .owned_pool
+        .set_consumable_quantity("test:food", 1);
     let mut deplete_lo = magic_lo.clone();
-    deplete_lo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::Deplete));
+    deplete_lo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::Deplete,
+    ));
     let sm_dead = runner
         .run_combat_lab(
             &CombatLabRequest {
@@ -1051,10 +1161,12 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
     ] {
         c.items.insert(id.into(), plain_item(id, price));
     }
-    c.items.insert("test:food".into(), food_item("test:food", 10, 60));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 10, 60));
 
     let mut wc = simple_wc_recipe("test:wc1", "test:log", 15.0, 1000.0);
-    wc.random_products_per_hit.push(chance_item("test:nest", 1, 0.1));
+    wc.random_products_per_hit
+        .push(chance_item("test:nest", 1, 0.1));
     c.woodcutting_recipes.insert(wc.id.clone(), wc);
 
     c.mining_recipes.insert(
@@ -1135,7 +1247,8 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         },
     );
 
-    c.farming_categories.insert("test:fcat".into(), simple_farming_category("test:fcat"));
+    c.farming_categories
+        .insert("test:fcat".into(), simple_farming_category("test:fcat"));
     c.farming_plots.insert(
         "test:fplot".into(),
         FarmingPlot {
@@ -1154,7 +1267,14 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
 
     c.artisan_recipes.insert(
         "test:craft_plank".into(),
-        simple_artisan_recipe("test:craft_plank", "MelvorBase:Crafting", "test:log", "test:plank", 20.0, 1000.0),
+        simple_artisan_recipe(
+            "test:craft_plank",
+            "MelvorBase:Crafting",
+            "test:log",
+            "test:plank",
+            20.0,
+            1000.0,
+        ),
     );
     let global_mod_bundle = ModifierBundle {
         global: vec![GlobalModifier {
@@ -1163,12 +1283,23 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
             condition: None,
             scaling: None,
         }],
-        component: vec![comp_mod("MelvorBase:SkillAction", "PercentActionInterval", -0.10)],
+        component: vec![comp_mod(
+            "MelvorBase:SkillAction",
+            "PercentActionInterval",
+            -0.10,
+        )],
         combat_effect: vec![],
     };
     c.items.insert(
         "test:craft_hat".into(),
-        equip_item("test:craft_hat", 200, "MelvorBase:Head", None, Some(global_mod_bundle.clone()), None),
+        equip_item(
+            "test:craft_hat",
+            200,
+            "MelvorBase:Head",
+            None,
+            Some(global_mod_bundle.clone()),
+            None,
+        ),
     );
     let mut craft_hat_rec = simple_artisan_recipe(
         "test:craft_hat_rec",
@@ -1179,11 +1310,19 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         120_000.0,
     );
     craft_hat_rec.ingredients.items[0].quantity = 5;
-    c.artisan_recipes.insert(craft_hat_rec.id.clone(), craft_hat_rec);
+    c.artisan_recipes
+        .insert(craft_hat_rec.id.clone(), craft_hat_rec);
 
     c.items.insert(
         "test:agil_hat".into(),
-        equip_item("test:agil_hat", 100, "MelvorBase:Head", None, Some(global_mod_bundle.clone()), None),
+        equip_item(
+            "test:agil_hat",
+            100,
+            "MelvorBase:Head",
+            None,
+            Some(global_mod_bundle.clone()),
+            None,
+        ),
     );
     simple_agility_course(&mut c, "test:agil1", "test:obs1", "test:tech1", 10.0);
     if let Some(obs) = c.agility_obstacles.get_mut("test:obs1") {
@@ -1196,8 +1335,11 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         });
     }
     if let Some(tech) = c.agility_techniques.get_mut("test:tech1") {
-        tech.difficulty_met_bonuses
-            .push(comp_mod("MelvorBase:AgilityAction", "PercentActionInterval", -0.05));
+        tech.difficulty_met_bonuses.push(comp_mod(
+            "MelvorBase:AgilityAction",
+            "PercentActionInterval",
+            -0.05,
+        ));
     }
     if let Some(course) = c.agility_courses.get_mut("test:agil1") {
         course.completion_rewards = Some(CostBundle {
@@ -1340,25 +1482,56 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         max_quantity: 1,
     });
     c.enemies.insert(e1.id.clone(), e1);
-    c.combat_areas
-        .insert("test:c_area".into(), combat_area("test:c_area", vec!["test:e1"], 0));
-    c.dungeons
-        .insert("test:c_dg".into(), dungeon("test:c_dg", vec!["test:e1"], 0, DropPool::default()));
+    c.combat_areas.insert(
+        "test:c_area".into(),
+        combat_area("test:c_area", vec!["test:e1"], 0),
+    );
+    c.dungeons.insert(
+        "test:c_dg".into(),
+        dungeon("test:c_dg", vec!["test:e1"], 0, DropPool::default()),
+    );
     c.slayer_masters.insert(
         "test:c_sm".into(),
         cov_fixtures::slayer_master("test:c_sm", vec!["test:c_area"], vec![]),
     );
     c.items.insert(
         "test:sword_weak".into(),
-        combat_weapon("test:sword_weak", 10, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 5.0, 0.0, None, None),
+        combat_weapon(
+            "test:sword_weak",
+            10,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            5.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:sword_strong".into(),
-        combat_weapon("test:sword_strong", 50, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 80.0, 0.0, None, None),
+        combat_weapon(
+            "test:sword_strong",
+            50,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            80.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:owned_wc_hat".into(),
-        equip_item("test:owned_wc_hat", 10, "MelvorBase:Head", None, Some(global_mod_bundle), None),
+        equip_item(
+            "test:owned_wc_hat",
+            10,
+            "MelvorBase:Head",
+            None,
+            Some(global_mod_bundle),
+            None,
+        ),
     );
 
     let mut prof = PlayerProfile::default();
@@ -1375,22 +1548,34 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
     prof.owned_pool.set_bank_quantity("test:sword_strong", 1);
     prof.owned_pool.set_bank_quantity("test:owned_wc_hat", 1);
     let mut clo = SkillLoadout::default();
-    clo.equipment.insert("MelvorBase:Weapon".into(), "test:sword_weak".into());
-    clo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::SelfSustain));
+    clo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword_weak".into());
+    clo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::SelfSustain,
+    ));
     prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo);
 
     let runner = SimRunner::new(Arc::new(c), prof.clone());
     let tok = SimJobToken::new();
 
     for target in [
-        ChainTarget::SkillAction(SkillActionTarget::Woodcutting { recipe_id: "test:wc1".into() }),
-        ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id: "test:h1".into() }),
-        ChainTarget::SkillAction(SkillActionTarget::Astrology { constellation_id: "test:const1".into() }),
+        ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:wc1".into(),
+        }),
+        ChainTarget::SkillAction(SkillActionTarget::Hunting {
+            animal_id: "test:h1".into(),
+        }),
+        ChainTarget::SkillAction(SkillActionTarget::Astrology {
+            constellation_id: "test:const1".into(),
+        }),
         ChainTarget::SkillAction(SkillActionTarget::Agility {
             course_id: "test:agil1".into(),
             path_id: "test:agil1_path".into(),
         }),
-        ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id: "test:thiev1".into() }),
+        ChainTarget::SkillAction(SkillActionTarget::Thieving {
+            recipe_id: "test:thiev1".into(),
+        }),
         ChainTarget::Combat(CombatTarget::Dungeon("test:c_dg".into())),
         ChainTarget::Combat(CombatTarget::SlayerMaster("test:c_sm".into())),
     ] {
@@ -1403,7 +1588,9 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
             max_results: 12,
             seed: 42,
         };
-        let rep = runner.evaluate_upgrade_roi(&req, &tok).expect("upgrade ROI succeeds");
+        let rep = runner
+            .evaluate_upgrade_roi(&req, &tok)
+            .expect("upgrade ROI succeeds");
         assert!(!rep.target_label.is_empty());
     }
 
@@ -1414,9 +1601,15 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         ("MelvorBase:Woodcutting", ObjectiveMetric::FastestTime),
         ("MelvorBase:Mining", ObjectiveMetric::TrueNetGpPerHr),
         ("MelvorBase:Fishing", ObjectiveMetric::TotalXpPerHr),
-        ("MelvorBase:Herblore", ObjectiveMetric::EffectiveTargetXpPerHr),
+        (
+            "MelvorBase:Herblore",
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+        ),
         ("MelvorBase:Farming", ObjectiveMetric::TrueNetGpPerHr),
-        ("MelvorBase:Astrology", ObjectiveMetric::EffectiveTargetXpPerHr),
+        (
+            "MelvorBase:Astrology",
+            ObjectiveMetric::EffectiveTargetXpPerHr,
+        ),
         ("MelvorBase:Agility", ObjectiveMetric::FastestTime),
         ("MelvorBase:Combat", ObjectiveMetric::TotalXpPerHr),
         ("MelvorBase:Combat", ObjectiveMetric::FastestTime),
@@ -1424,7 +1617,10 @@ fn runner_upgrade_roi_and_ranking_matrix_all_branches() {
         let rows = runner
             .rank_skill_methods_with_config(&prof, Some(sk), obj, opts, &tok, |_| {})
             .expect("rank skill methods succeeds");
-        assert!(!rows.is_empty(), "expected ranking rows for {sk} under {obj:?}");
+        assert!(
+            !rows.is_empty(),
+            "expected ranking rows for {sk} under {obj:?}"
+        );
     }
 }
 
@@ -1489,34 +1685,74 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
         component: vec![],
         combat_effect: vec![],
     };
-    let mk_tb = |id: &str, fits: &str, cons: bool, reqs: Vec<Requirement>, bon: Option<ModifierBundle>| {
-        item(
-            id,
-            10,
-            ItemCapabilities {
-                toolbelt: Some(ToolbeltCapability {
-                    fits_in_slot: fits.into(),
-                    requirements: reqs,
-                    bonuses: bon,
-                    can_equip_quantity: cons,
-                    consumes_on: if cons {
-                        vec![TypedData {
-                            kind: "MelvorBase:SkillAction".into(),
-                            data: json!({}),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                }),
-                ..Default::default()
-            },
-        )
-    };
-    c.items.insert("test:tb_good".into(), mk_tb("test:tb_good", "test:Tool", false, vec![], Some(global_xp.clone())));
-    c.items.insert("test:tb_locked".into(), mk_tb("test:tb_locked", "test:Tool", false, vec![req_level("MelvorBase:Woodcutting", 99)], Some(global_xp.clone())));
-    c.items.insert("test:tb_zero_cons".into(), mk_tb("test:tb_zero_cons", "test:Tool", true, vec![], Some(global_xp.clone())));
-    c.items.insert("test:tb_pot".into(), mk_tb("test:tb_pot", "MelvorBase:Potion", true, vec![], Some(global_xp)));
-    c.items.insert("test:tb_set1".into(), mk_tb("test:tb_set1", "test:Tool", false, vec![], None));
+    let mk_tb =
+        |id: &str, fits: &str, cons: bool, reqs: Vec<Requirement>, bon: Option<ModifierBundle>| {
+            item(
+                id,
+                10,
+                ItemCapabilities {
+                    toolbelt: Some(ToolbeltCapability {
+                        fits_in_slot: fits.into(),
+                        requirements: reqs,
+                        bonuses: bon,
+                        can_equip_quantity: cons,
+                        consumes_on: if cons {
+                            vec![TypedData {
+                                kind: "MelvorBase:SkillAction".into(),
+                                data: json!({}),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+    c.items.insert(
+        "test:tb_good".into(),
+        mk_tb(
+            "test:tb_good",
+            "test:Tool",
+            false,
+            vec![],
+            Some(global_xp.clone()),
+        ),
+    );
+    c.items.insert(
+        "test:tb_locked".into(),
+        mk_tb(
+            "test:tb_locked",
+            "test:Tool",
+            false,
+            vec![req_level("MelvorBase:Woodcutting", 99)],
+            Some(global_xp.clone()),
+        ),
+    );
+    c.items.insert(
+        "test:tb_zero_cons".into(),
+        mk_tb(
+            "test:tb_zero_cons",
+            "test:Tool",
+            true,
+            vec![],
+            Some(global_xp.clone()),
+        ),
+    );
+    c.items.insert(
+        "test:tb_pot".into(),
+        mk_tb(
+            "test:tb_pot",
+            "MelvorBase:Potion",
+            true,
+            vec![],
+            Some(global_xp),
+        ),
+    );
+    c.items.insert(
+        "test:tb_set1".into(),
+        mk_tb("test:tb_set1", "test:Tool", false, vec![], None),
+    );
     c.equipment_set_bonuses.insert(
         "test:set_tb".into(),
         EquipmentSetBonus {
@@ -1542,28 +1778,91 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
 
     c.items.insert(
         "test:w_2h_def".into(),
-        combat_weapon("test:w_2h_def", 50, "MelvorBase:Melee", true, "MelvorBase:MeleeStrengthBonus", 30.0, 200.0, None, None),
+        combat_weapon(
+            "test:w_2h_def",
+            50,
+            "MelvorBase:Melee",
+            true,
+            "MelvorBase:MeleeStrengthBonus",
+            30.0,
+            200.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:w_1h_def".into(),
-        combat_weapon("test:w_1h_def", 50, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 25.0, 120.0, None, None),
+        combat_weapon(
+            "test:w_1h_def",
+            50,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            25.0,
+            120.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:bow".into(),
-        combat_weapon("test:bow", 50, "MelvorBase:Bow", true, "MelvorBase:RangedStrengthBonus", 30.0, 0.0, Some("MelvorBase:Arrow"), None),
+        combat_weapon(
+            "test:bow",
+            50,
+            "MelvorBase:Bow",
+            true,
+            "MelvorBase:RangedStrengthBonus",
+            30.0,
+            0.0,
+            Some("MelvorBase:Arrow"),
+            None,
+        ),
     );
-    let mut a_weak = equip_item("test:arrow_weak", 1, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow"));
-    a_weak.capabilities.equipment.as_mut().unwrap().stats.stats.insert("MelvorBase:RangedStrengthBonus".into(), 5.0);
-    let mut a_strong = equip_item("test:arrow_strong", 2, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow"));
-    a_strong.capabilities.equipment.as_mut().unwrap().stats.stats.insert("MelvorBase:RangedStrengthBonus".into(), 60.0);
+    let mut a_weak = equip_item(
+        "test:arrow_weak",
+        1,
+        "MelvorBase:Ammo",
+        None,
+        None,
+        Some("MelvorBase:Arrow"),
+    );
+    a_weak
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:RangedStrengthBonus".into(), 5.0);
+    let mut a_strong = equip_item(
+        "test:arrow_strong",
+        2,
+        "MelvorBase:Ammo",
+        None,
+        None,
+        Some("MelvorBase:Arrow"),
+    );
+    a_strong
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:RangedStrengthBonus".into(), 60.0);
     c.items.insert(a_weak.id.clone(), a_weak);
     c.items.insert(a_strong.id.clone(), a_strong);
 
-    c.items.insert("test:food_low".into(), food_item("test:food_low", 5, 10));
-    c.items.insert("test:food_high".into(), food_item("test:food_high", 5, 150));
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.woodcutting_recipes
-        .insert("test:wc".into(), simple_wc_recipe("test:wc", "test:log", 20.0, 1000.0));
+    c.items
+        .insert("test:food_low".into(), food_item("test:food_low", 5, 10));
+    c.items
+        .insert("test:food_high".into(), food_item("test:food_high", 5, 150));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.woodcutting_recipes.insert(
+        "test:wc".into(),
+        simple_wc_recipe("test:wc", "test:log", 20.0, 1000.0),
+    );
 
     c.thieving_recipes.insert(
         "test:thiev".into(),
@@ -1611,7 +1910,11 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
             display_name: "Immune".into(),
             modifiers: ModifierBundle {
                 global: vec![],
-                component: vec![comp_mod("MelvorBase:DamageImmunity", "FlatDamageImmunity", 1.0)],
+                component: vec![comp_mod(
+                    "MelvorBase:DamageImmunity",
+                    "FlatDamageImmunity",
+                    1.0,
+                )],
                 combat_effect: vec![],
             },
         },
@@ -1620,21 +1923,43 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
     c.enemies.insert(e_norm.id.clone(), e_norm);
     c.enemies.insert(e_hard.id.clone(), e_hard);
     c.enemies.insert(e_immune.id.clone(), e_immune);
-    c.combat_areas
-        .insert("test:area".into(), combat_area("test:area", vec!["test:e_norm", "test:e_hard", "test:e_immune"], 0));
+    c.combat_areas.insert(
+        "test:area".into(),
+        combat_area(
+            "test:area",
+            vec!["test:e_norm", "test:e_hard", "test:e_immune"],
+            0,
+        ),
+    );
     let mut dg_empty = dungeon("test:dg_empty", vec!["test:e_norm"], 0, DropPool::default());
-    dg_empty.waves.insert(0, mi2_data::DungeonWave { count: 0, enemies: vec![] });
+    dg_empty.waves.insert(
+        0,
+        mi2_data::DungeonWave {
+            count: 0,
+            enemies: vec![],
+        },
+    );
     c.dungeons.insert(dg_empty.id.clone(), dg_empty);
     c.slayer_masters.insert(
         "test:sm_missing".into(),
-        cov_fixtures::slayer_master("test:sm_missing", vec!["test:no_such_area", "test:area"], vec![]),
+        cov_fixtures::slayer_master(
+            "test:sm_missing",
+            vec!["test:no_such_area", "test:area"],
+            vec![],
+        ),
     );
 
     let mut prof = PlayerProfile::default();
     set_all_levels(&c, &mut prof, 30);
     add_autoeat_shop(&mut c, &mut prof, 0.40);
     c.acquisition_index = AcquisitionIndex::build(&c);
-    for id in ["test:tb_good", "test:tb_locked", "test:tb_set1", "test:w_2h_def", "test:bow"] {
+    for id in [
+        "test:tb_good",
+        "test:tb_locked",
+        "test:tb_set1",
+        "test:w_2h_def",
+        "test:bow",
+    ] {
         prof.owned_pool.set_bank_quantity(id, 1);
     }
     for (id, qty) in [
@@ -1648,19 +1973,24 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
         prof.owned_pool.set_consumable_quantity(id, qty);
     }
     let mut wc_lo = SkillLoadout::default();
-    wc_lo.toolbelt.insert("test:tb_pot_slot".into(), "test:tb_pot".into());
+    wc_lo
+        .toolbelt
+        .insert("test:tb_pot_slot".into(), "test:tb_pot".into());
     wc_lo.extra_consumables.insert(
         "test:tb_pot_slot".into(),
         ConsumableSlotConfig::new("test:tb_pot", DepletionMode::SelfSustain),
     );
-    prof.skill_loadouts.insert("MelvorBase:Woodcutting".into(), wc_lo);
+    prof.skill_loadouts
+        .insert("MelvorBase:Woodcutting".into(), wc_lo);
 
     let tok = SimJobToken::new();
 
     let wc_res = auto_equip_best_owned_with_token(
         &c,
         &prof,
-        &AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting { recipe_id: "test:wc".into() }),
+        &AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:wc".into(),
+        }),
         AutoEquipGoal::MaxXpPerHr,
         true,
         None,
@@ -1672,7 +2002,9 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
     let wc_no_cons = auto_equip_best_owned_with_token(
         &c,
         &prof,
-        &AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting { recipe_id: "test:wc".into() }),
+        &AutoEquipTarget::SkillAction(SkillActionTarget::Woodcutting {
+            recipe_id: "test:wc".into(),
+        }),
         AutoEquipGoal::MaxXpPerHr,
         false,
         None,
@@ -1688,7 +2020,9 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
     let th_res = auto_equip_best_owned_with_token(
         &c,
         &th_prof,
-        &AutoEquipTarget::SkillAction(SkillActionTarget::Thieving { recipe_id: "test:thiev".into() }),
+        &AutoEquipTarget::SkillAction(SkillActionTarget::Thieving {
+            recipe_id: "test:thiev".into(),
+        }),
         AutoEquipGoal::MaxNetGpPerHr,
         true,
         None,
@@ -1699,10 +2033,17 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
 
     let mut c_prof = prof.clone();
     let mut c_lo = SkillLoadout::default();
-    c_lo.equipment.insert("MelvorBase:Weapon".into(), "test:bow".into());
-    c_lo.equipment.insert("MelvorBase:Ammo".into(), "test:arrow_weak".into());
-    c_lo.ammo = Some(ConsumableSlotConfig::new("test:arrow_weak", DepletionMode::SelfSustain));
-    c_prof.skill_loadouts.insert("MelvorBase:Combat".into(), c_lo);
+    c_lo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:bow".into());
+    c_lo.equipment
+        .insert("MelvorBase:Ammo".into(), "test:arrow_weak".into());
+    c_lo.ammo = Some(ConsumableSlotConfig::new(
+        "test:arrow_weak",
+        DepletionMode::SelfSustain,
+    ));
+    c_prof
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), c_lo);
     let c_res = auto_equip_best_owned_with_token(
         &c,
         &c_prof,
@@ -1723,7 +2064,8 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
     p_1h.shop_purchases.insert("test:shop_ae".into(), 1);
     p_1h.owned_pool.set_bank_quantity("test:w_1h_def", 1);
     p_1h.owned_pool.set_bank_quantity("test:food_high", 500);
-    p_1h.owned_pool.set_consumable_quantity("test:food_high", 500);
+    p_1h.owned_pool
+        .set_consumable_quantity("test:food_high", 500);
     let res_1h = auto_equip_best_owned_with_token(
         &c,
         &p_1h,
@@ -1825,7 +2167,10 @@ fn optimizer_matrix_2h_def_toolbelt_consumables_chain_and_analytical() {
         Some(&tok),
     )
     .expect("Chain unresolvable falls back cleanly");
-    assert_eq!(ch_bad_res.recommended_xp_per_hr, ch_bad_res.baseline_xp_per_hr);
+    assert_eq!(
+        ch_bad_res.recommended_xp_per_hr,
+        ch_bad_res.baseline_xp_per_hr
+    );
     assert!(ch_bad_res.slot_diffs.is_empty());
 }
 
@@ -1835,7 +2180,8 @@ fn thieving_advisor_all_remaining_lines() {
     add_skill(&mut c, "MelvorBase:Thieving", "Thieving");
     add_skill(&mut c, "MelvorBase:Hitpoints", "Hitpoints");
     c.currencies.insert(GP.into(), currency(GP));
-    c.items.insert("test:th_pot".into(), plain_item("test:th_pot", 10));
+    c.items
+        .insert("test:th_pot".into(), plain_item("test:th_pot", 10));
     c.thieving_locations.insert(
         "cat".into(),
         ThievingLocation {
@@ -1890,16 +2236,28 @@ fn thieving_advisor_all_remaining_lines() {
     prof.set_skill_level("MelvorBase:Thieving", 5);
     prof.set_skill_level("MelvorBase:Hitpoints", 20);
     let mut lo = SkillLoadout::default();
-    lo.potion = Some(ConsumableSlotConfig::new("test:th_pot", DepletionMode::SelfSustain));
+    lo.potion = Some(ConsumableSlotConfig::new(
+        "test:th_pot",
+        DepletionMode::SelfSustain,
+    ));
 
     let adv = evaluate_thieving_advisory(&c, &prof, &lo, &rec, 0.90);
     assert!(!adv.meets_threshold);
-    assert!(adv.suggestions.iter().any(|s| s.status_label == "Unlock Thieving Distraction"));
+    assert!(
+        adv.suggestions
+            .iter()
+            .any(|s| s.status_label == "Unlock Thieving Distraction")
+    );
 
     // With threshold = 0.0 (threshold already met, <100% success) -> hits L487
     let adv_100 = evaluate_thieving_advisory(&c, &prof, &lo, &rec, 0.0);
     assert!(adv_100.meets_threshold);
-    assert!(adv_100.suggestions.iter().any(|s| s.status_label == "Reaches 100% safe (no food)"));
+    assert!(
+        adv_100
+            .suggestions
+            .iter()
+            .any(|s| s.status_label == "Reaches 100% safe (no food)")
+    );
 }
 
 #[test]
@@ -1913,12 +2271,18 @@ fn seeds_matrix_all_remaining_lines() {
     ] {
         add_skill(&mut c, id, name);
     }
-    c.currencies.insert("test:alt_curr".into(), currency("test:alt_curr"));
-    c.items.insert("test:seed_a".into(), plain_item("test:seed_a", 5));
-    c.items.insert("test:seed_b".into(), plain_item("test:seed_b", 5));
-    c.items.insert("test:crop_a".into(), plain_item("test:crop_a", 20));
-    c.items.insert("test:crop_b".into(), plain_item("test:crop_b", 20));
-    c.items.insert("test:junk".into(), plain_item("test:junk", 1));
+    c.currencies
+        .insert("test:alt_curr".into(), currency("test:alt_curr"));
+    c.items
+        .insert("test:seed_a".into(), plain_item("test:seed_a", 5));
+    c.items
+        .insert("test:seed_b".into(), plain_item("test:seed_b", 5));
+    c.items
+        .insert("test:crop_a".into(), plain_item("test:crop_a", 20));
+    c.items
+        .insert("test:crop_b".into(), plain_item("test:crop_b", 20));
+    c.items
+        .insert("test:junk".into(), plain_item("test:junk", 1));
     c.items.insert(
         "test:pouch".into(),
         item(
@@ -1949,30 +2313,68 @@ fn seeds_matrix_all_remaining_lines() {
     );
 
     let mk_farm = |id: &str, seed: &str, lvl: u32, crop: &str| {
-        let mut r = simple_farming_recipe(id, "test:cat", seed, crop, vec![req_level("MelvorBase:Farming", lvl)]);
-        r.ingredients.items.push(ItemQty { item_id: "test:zero_ing".into(), quantity: 0 });
-        r.ingredients.items.push(ItemQty { item_id: "test:missing_item".into(), quantity: 1 });
+        let mut r = simple_farming_recipe(
+            id,
+            "test:cat",
+            seed,
+            crop,
+            vec![req_level("MelvorBase:Farming", lvl)],
+        );
+        r.ingredients.items.push(ItemQty {
+            item_id: "test:zero_ing".into(),
+            quantity: 0,
+        });
+        r.ingredients.items.push(ItemQty {
+            item_id: "test:missing_item".into(),
+            quantity: 1,
+        });
         r
     };
-    c.farming_recipes.insert("test:f_high".into(), mk_farm("test:f_high", "test:seed_a", 20, "test:crop_a"));
-    c.farming_recipes.insert("test:f_low".into(), mk_farm("test:f_low", "test:seed_a", 5, "test:crop_a"));
-    c.farming_recipes.insert("test:f_b".into(), mk_farm("test:f_b", "test:seed_b", 1, "test:crop_b"));
+    c.farming_recipes.insert(
+        "test:f_high".into(),
+        mk_farm("test:f_high", "test:seed_a", 20, "test:crop_a"),
+    );
+    c.farming_recipes.insert(
+        "test:f_low".into(),
+        mk_farm("test:f_low", "test:seed_a", 5, "test:crop_a"),
+    );
+    c.farming_recipes.insert(
+        "test:f_b".into(),
+        mk_farm("test:f_b", "test:seed_b", 1, "test:crop_b"),
+    );
 
     let mut sp_non_gp = shop_unlock("test:sp_non_gp", 0);
-    sp_non_gp.costs.currencies = vec![CurrencyQty { currency_id: "test:alt_curr".into(), quantity: 5 }];
-    sp_non_gp.provides.items.push(ItemQty { item_id: "test:seed_a".into(), quantity: 1 });
+    sp_non_gp.costs.currencies = vec![CurrencyQty {
+        currency_id: "test:alt_curr".into(),
+        quantity: 5,
+    }];
+    sp_non_gp.provides.items.push(ItemQty {
+        item_id: "test:seed_a".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_non_gp.id.clone(), sp_non_gp);
 
     let mut sp_locked = shop_unlock("test:sp_locked", 10);
     sp_locked.default_buy_limit = 0;
-    sp_locked.requirements.push(req_level("MelvorBase:Farming", 99));
-    sp_locked.provides.items.push(ItemQty { item_id: "test:seed_a".into(), quantity: 1 });
+    sp_locked
+        .requirements
+        .push(req_level("MelvorBase:Farming", 99));
+    sp_locked.provides.items.push(ItemQty {
+        item_id: "test:seed_a".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_locked.id.clone(), sp_locked);
 
     let mut sp_pouch = shop_unlock("test:sp_pouch", 100);
     sp_pouch.default_buy_limit = 0;
-    sp_pouch.provides.items.push(ItemQty { item_id: "test:junk".into(), quantity: 0 });
-    sp_pouch.provides.items.push(ItemQty { item_id: "test:pouch".into(), quantity: 1 });
+    sp_pouch.provides.items.push(ItemQty {
+        item_id: "test:junk".into(),
+        quantity: 0,
+    });
+    sp_pouch.provides.items.push(ItemQty {
+        item_id: "test:pouch".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_pouch.id.clone(), sp_pouch);
 
     c.thieving_recipes.insert(
@@ -2008,26 +2410,49 @@ fn seeds_matrix_all_remaining_lines() {
     );
 
     let mut e_locked = enemy("test:e_locked", 10, 5, 5, 5.0, 2000.0);
-    e_locked.requirements.push(req_level("MelvorBase:Attack", 99));
-    e_locked.drops.fixed_items.push(ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 });
+    e_locked
+        .requirements
+        .push(req_level("MelvorBase:Attack", 99));
+    e_locked.drops.fixed_items.push(ItemRange {
+        item_id: "test:seed_b".into(),
+        min_quantity: 1,
+        max_quantity: 1,
+    });
     let mut e_ok = enemy("test:e_ok", 10, 5, 5, 5.0, 2000.0);
     e_ok.drops = DropPool {
-        fixed_items: vec![ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 }],
+        fixed_items: vec![ItemRange {
+            item_id: "test:seed_b".into(),
+            min_quantity: 1,
+            max_quantity: 1,
+        }],
         item_tables: vec![DropTable {
             chance: 1.0,
-            table: vec![WeightedItemDrop { item_id: "test:pouch".into(), min_quantity: 1, max_quantity: 1, weight: 1.0 }],
+            table: vec![WeightedItemDrop {
+                item_id: "test:pouch".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+                weight: 1.0,
+            }],
         }],
         ..Default::default()
     };
     let mut e_lethal = enemy("test:e_lethal", 20, 80, 99, 400.0, 1000.0);
-    e_lethal.drops.fixed_items.push(ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 });
+    e_lethal.drops.fixed_items.push(ItemRange {
+        item_id: "test:seed_b".into(),
+        min_quantity: 1,
+        max_quantity: 1,
+    });
     c.enemies.insert(e_locked.id.clone(), e_locked);
     c.enemies.insert(e_ok.id.clone(), e_ok);
     c.enemies.insert(e_lethal.id.clone(), e_lethal);
 
     c.combat_areas.insert(
         "test:ca".into(),
-        combat_area("test:ca", vec!["test:missing_enemy", "test:e_locked", "test:e_ok"], 0),
+        combat_area(
+            "test:ca",
+            vec!["test:missing_enemy", "test:e_locked", "test:e_ok"],
+            0,
+        ),
     );
 
     let mut dg_locked = dungeon(
@@ -2035,11 +2460,17 @@ fn seeds_matrix_all_remaining_lines() {
         vec!["test:e_ok"],
         0,
         DropPool {
-            fixed_items: vec![ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 }],
+            fixed_items: vec![ItemRange {
+                item_id: "test:seed_b".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+            }],
             ..Default::default()
         },
     );
-    dg_locked.unlock_requirements.push(req_level("MelvorBase:Attack", 99));
+    dg_locked
+        .unlock_requirements
+        .push(req_level("MelvorBase:Attack", 99));
     c.dungeons.insert(dg_locked.id.clone(), dg_locked);
 
     let dg_lethal = dungeon(
@@ -2047,7 +2478,11 @@ fn seeds_matrix_all_remaining_lines() {
         vec!["test:e_lethal"],
         0,
         DropPool {
-            fixed_items: vec![ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 }],
+            fixed_items: vec![ItemRange {
+                item_id: "test:seed_b".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+            }],
             ..Default::default()
         },
     );
@@ -2058,13 +2493,20 @@ fn seeds_matrix_all_remaining_lines() {
         vec![],
         0,
         DropPool {
-            fixed_items: vec![ItemRange { item_id: "test:seed_b".into(), min_quantity: 1, max_quantity: 1 }],
+            fixed_items: vec![ItemRange {
+                item_id: "test:seed_b".into(),
+                min_quantity: 1,
+                max_quantity: 1,
+            }],
             ..Default::default()
         },
     );
     dg_empty.waves.push(mi2_data::DungeonWave {
         count: 1,
-        enemies: vec![mi2_data::DungeonWaveEnemy { enemy_id: "test:missing_e".into(), weight: 1.0 }],
+        enemies: vec![mi2_data::DungeonWaveEnemy {
+            enemy_id: "test:missing_e".into(),
+            weight: 1.0,
+        }],
     });
     c.dungeons.insert(dg_empty.id.clone(), dg_empty);
     c.acquisition_index = AcquisitionIndex::build(&c);
@@ -2074,16 +2516,28 @@ fn seeds_matrix_all_remaining_lines() {
     prof.owned_pool.set_currency(GP, 50_000);
 
     let all_seeds = list_farming_seeds(&c, &prof);
-    let seed_a = all_seeds.iter().find(|s| s.item_id == "test:seed_a").expect("seed_a listed");
+    let seed_a = all_seeds
+        .iter()
+        .find(|s| s.item_id == "test:seed_a")
+        .expect("seed_a listed");
     assert_eq!(seed_a.farming_level, 5);
 
     let tok = SimJobToken::new();
     let req = SeedFinderRequest {
         profile: prof,
         targets: vec![
-            SeedTargetQty { item_id: "test:seed_a".into(), quantity: 3 },
-            SeedTargetQty { item_id: "test:seed_a".into(), quantity: 2 },
-            SeedTargetQty { item_id: "test:seed_b".into(), quantity: 5 },
+            SeedTargetQty {
+                item_id: "test:seed_a".into(),
+                quantity: 3,
+            },
+            SeedTargetQty {
+                item_id: "test:seed_a".into(),
+                quantity: 2,
+            },
+            SeedTargetQty {
+                item_id: "test:seed_b".into(),
+                quantity: 5,
+            },
         ],
         use_bank_stock: true,
         include_locked: false,
@@ -2092,11 +2546,18 @@ fn seeds_matrix_all_remaining_lines() {
     };
     let rep = plan_seed_finder(&c, &req, None, &tok).expect("plan_seed_finder succeeds");
     assert!(!rep.steps.is_empty());
-    assert!(rep.seed_summaries.iter().all(|s| s.unobtainable_reason.is_none()));
+    assert!(
+        rep.seed_summaries
+            .iter()
+            .all(|s| s.unobtainable_reason.is_none())
+    );
 
     let cancel = SimJobToken::new();
     cancel.cancel();
-    assert!(matches!(plan_seed_finder(&c, &req, None, &cancel), Err(SimError::Cancelled)));
+    assert!(matches!(
+        plan_seed_finder(&c, &req, None, &cancel),
+        Err(SimError::Cancelled)
+    ));
 }
 
 #[test]
@@ -2140,14 +2601,33 @@ fn quests_matrix_all_remaining_lines() {
     );
     c.items.insert(
         "test:weird_weapon".into(),
-        combat_weapon("test:weird_weapon", 10, "test:WeirdW", false, "MelvorBase:MeleeStrengthBonus", 10.0, 0.0, None, None),
+        combat_weapon(
+            "test:weird_weapon",
+            10,
+            "test:WeirdW",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            10.0,
+            0.0,
+            None,
+            None,
+        ),
     );
-    for id in ["test:log", "test:ore", "test:plank", "test:hide", "test:crop", "test:seed"] {
+    for id in [
+        "test:log",
+        "test:ore",
+        "test:plank",
+        "test:hide",
+        "test:crop",
+        "test:seed",
+    ] {
         c.items.insert(id.into(), plain_item(id, 10));
     }
 
-    c.woodcutting_recipes
-        .insert("test:wc".into(), simple_wc_recipe("test:wc", "test:log", 15.0, 1000.0));
+    c.woodcutting_recipes.insert(
+        "test:wc".into(),
+        simple_wc_recipe("test:wc", "test:log", 15.0, 1000.0),
+    );
     c.mining_recipes.insert(
         "test:mine".into(),
         MiningRecipe {
@@ -2159,7 +2639,10 @@ fn quests_matrix_all_remaining_lines() {
             base_experience: 15.0,
             base_interval: 1000.0,
             base_product_chance: 1.0,
-            product: ItemQty { item_id: "test:ore".into(), quantity: 1 },
+            product: ItemQty {
+                item_id: "test:ore".into(),
+                quantity: 1,
+            },
             random_products_per_hit: vec![],
             bar_item: None,
             stone_item: None,
@@ -2179,7 +2662,10 @@ fn quests_matrix_all_remaining_lines() {
             base_experience: 15.0,
             base_interval: 1000.0,
             ingredients: CostBundle {
-                items: vec![ItemQty { item_id: "test:log".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "test:log".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
             products: vec![],
@@ -2190,7 +2676,14 @@ fn quests_matrix_all_remaining_lines() {
     );
     c.artisan_recipes.insert(
         "test:art".into(),
-        simple_artisan_recipe("test:art", "MelvorBase:Crafting", "test:log", "test:plank", 25.0, 1000.0),
+        simple_artisan_recipe(
+            "test:art",
+            "MelvorBase:Crafting",
+            "test:log",
+            "test:plank",
+            25.0,
+            1000.0,
+        ),
     );
     c.hunting_animals.insert(
         "test:hunt".into(),
@@ -2227,7 +2720,8 @@ fn quests_matrix_all_remaining_lines() {
         },
     );
     simple_agility_course(&mut c, "test:agil", "test:obs", "test:tech", 10.0);
-    c.farming_categories.insert("test:fc".into(), simple_farming_category("test:fc"));
+    c.farming_categories
+        .insert("test:fc".into(), simple_farming_category("test:fc"));
     c.farming_plots.insert(
         "test:fp".into(),
         FarmingPlot {
@@ -2274,8 +2768,19 @@ fn quests_matrix_all_remaining_lines() {
     let e_medium = enemy("test:e_med", 30, 15, 15, 25.0, 2000.0);
     c.enemies.insert(e_lethal.id.clone(), e_lethal);
     c.enemies.insert(e_medium.id.clone(), e_medium);
-    c.dungeons.insert("test:dg_lethal".into(), dungeon("test:dg_lethal", vec!["test:e_lethal"], 0, DropPool::default()));
-    c.dungeons.insert("test:dg_med".into(), dungeon("test:dg_med", vec!["test:e_med"], 0, DropPool::default()));
+    c.dungeons.insert(
+        "test:dg_lethal".into(),
+        dungeon(
+            "test:dg_lethal",
+            vec!["test:e_lethal"],
+            0,
+            DropPool::default(),
+        ),
+    );
+    c.dungeons.insert(
+        "test:dg_med".into(),
+        dungeon("test:dg_med", vec!["test:e_med"], 0, DropPool::default()),
+    );
 
     c.quests.insert(
         "test:q_ignored".into(),
@@ -2286,7 +2791,12 @@ fn quests_matrix_all_remaining_lines() {
             category: None,
             step_count: 1,
             ignore_completion: true,
-            steps: vec![QuestStep { id: "s0".into(), description: None, completed_description: None, tasks: vec![] }],
+            steps: vec![QuestStep {
+                id: "s0".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![],
+            }],
             visual_required: Default::default(),
             visual_recommended: Default::default(),
             rewards: QuestRewards::default(),
@@ -2311,14 +2821,20 @@ fn quests_matrix_all_remaining_lines() {
                     id: "t0".into(),
                     goals: vec![],
                     condition_goals: vec![],
-                    cost_items: vec![ItemQty { item_id: "test:hide".into(), quantity: 2 }],
+                    cost_items: vec![ItemQty {
+                        item_id: "test:hide".into(),
+                        quantity: 2,
+                    }],
                     cost_currencies: vec![],
                 }],
             }],
             visual_required: Default::default(),
             visual_recommended: Default::default(),
             rewards: QuestRewards::default(),
-            requirements: vec![req_level("MelvorBase:Hunting", 20), req_level("MelvorBase:Crafting", 20)],
+            requirements: vec![
+                req_level("MelvorBase:Hunting", 20),
+                req_level("MelvorBase:Crafting", 20),
+            ],
             display_requirements: vec![],
         },
     );
@@ -2439,7 +2955,8 @@ fn quests_matrix_all_remaining_lines() {
     prof.active_quest_steps.insert("test:q_prog".into(), 1);
     prof.active_quest_steps.insert("test:q_prog_safe".into(), 1);
     let mut clo = SkillLoadout::default();
-    clo.equipment.insert("MelvorBase:Weapon".into(), "test:weird_weapon".into());
+    clo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:weird_weapon".into());
     prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo);
 
     let tok = SimJobToken::new();
@@ -2454,9 +2971,16 @@ fn quests_matrix_all_remaining_lines() {
     )
     .expect("plan_quest_progression succeeds");
     assert_eq!(rep.total_quests, 3, "ignored quest must be excluded");
-    let qp = rep.quests.iter().find(|q| q.quest_id == "test:q_prog").expect("q_prog present");
+    let qp = rep
+        .quests
+        .iter()
+        .find(|q| q.quest_id == "test:q_prog")
+        .expect("q_prog present");
     assert_eq!(qp.status, QuestStatus::InProgress);
-    assert_eq!(rep.next_recommended_quest_id.as_deref(), Some("test:q_prog_safe"));
+    assert_eq!(
+        rep.next_recommended_quest_id.as_deref(),
+        Some("test:q_prog_safe")
+    );
 }
 
 // ============================================================================
@@ -2477,24 +3001,66 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
     add_rank(&mut c, "MelvorBase:Attack", "at_r1", 0.50);
 
     // Items: melee sword, magic staff, bow + wrong ammo, effect weapon + combat_effect helm, air rune, food
-    c.items.insert("test:food".into(), food_item("test:food", 10, 80));
-    c.items.insert("test:air_rune".into(), plain_item("test:air_rune", 2));
-    c.items.insert("test:reward_item".into(), plain_item("test:reward_item", 10));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 10, 80));
+    c.items
+        .insert("test:air_rune".into(), plain_item("test:air_rune", 2));
+    c.items.insert(
+        "test:reward_item".into(),
+        plain_item("test:reward_item", 10),
+    );
     c.items.insert(
         "test:sword".into(),
-        combat_weapon("test:sword", 20, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 25.0, 0.0, None, None),
+        combat_weapon(
+            "test:sword",
+            20,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            25.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:staff".into(),
-        combat_weapon("test:staff", 20, "MelvorBase:Staff", false, "MelvorBase:MagicStrengthBonus", 30.0, 0.0, None, None),
+        combat_weapon(
+            "test:staff",
+            20,
+            "MelvorBase:Staff",
+            false,
+            "MelvorBase:MagicStrengthBonus",
+            30.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:bow".into(),
-        combat_weapon("test:bow", 20, "MelvorBase:Bow", true, "MelvorBase:RangedStrengthBonus", 25.0, 0.0, Some("MelvorBase:Arrow"), None),
+        combat_weapon(
+            "test:bow",
+            20,
+            "MelvorBase:Bow",
+            true,
+            "MelvorBase:RangedStrengthBonus",
+            25.0,
+            0.0,
+            Some("MelvorBase:Arrow"),
+            None,
+        ),
     );
     c.items.insert(
         "test:bolt_ammo".into(),
-        equip_item("test:bolt_ammo", 2, "MelvorBase:Ammo", None, None, Some("MelvorBase:Bolt")),
+        equip_item(
+            "test:bolt_ammo",
+            2,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("MelvorBase:Bolt"),
+        ),
     );
 
     // Effect attack + combat_effect helm (mastery/gear/effects.rs:35, 41, 93, 143)
@@ -2514,11 +3080,27 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
             })],
         },
     );
-    let mut burn_sword = combat_weapon("test:burn_sword", 30, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 20.0, 0.0, None, None);
-    burn_sword.capabilities.equipment.as_mut().unwrap().attacks.push(AttackChance {
-        attack_id: "test:burn_atk".into(),
-        chance: 0.5,
-    });
+    let mut burn_sword = combat_weapon(
+        "test:burn_sword",
+        30,
+        "MelvorBase:Melee",
+        false,
+        "MelvorBase:MeleeStrengthBonus",
+        20.0,
+        0.0,
+        None,
+        None,
+    );
+    burn_sword
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .attacks
+        .push(AttackChance {
+            attack_id: "test:burn_atk".into(),
+            chance: 0.5,
+        });
     c.items.insert(burn_sword.id.clone(), burn_sword);
 
     let helm_bonuses = ModifierBundle {
@@ -2532,7 +3114,14 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
     };
     c.items.insert(
         "test:burn_helm".into(),
-        equip_item("test:burn_helm", 30, "MelvorBase:Head", None, Some(helm_bonuses), None),
+        equip_item(
+            "test:burn_helm",
+            30,
+            "MelvorBase:Head",
+            None,
+            Some(helm_bonuses),
+            None,
+        ),
     );
 
     // Two magic spells so mastery/gear.rs:348-370 compares max hit and picks bolt_strong
@@ -2548,7 +3137,10 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
                 book: "MelvorBase:Standard".into(),
                 element: "MelvorBase:Air".into(),
                 stats: st,
-                rune_costs: vec![ItemQty { item_id: "test:air_rune".into(), quantity: 1 }],
+                rune_costs: vec![ItemQty {
+                    item_id: "test:air_rune".into(),
+                    quantity: 1,
+                }],
                 unlock_requirements: vec![],
                 attack_override: None,
             },
@@ -2576,8 +3168,14 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
                 component: vec![comp_mod("MelvorBase:Combat", "FlatProtectionRating", 5.0)],
                 combat_effect: vec![],
             }),
-            cost: CurrencyQty { currency_id: "MelvorBase:PrayerPoints".into(), quantity: 6 },
-            consumes_on: Some(TypedData { kind: "MelvorBase:PlayerAttack".into(), data: json!({}) }),
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".into(),
+                quantity: 6,
+            },
+            consumes_on: Some(TypedData {
+                kind: "MelvorBase:PlayerAttack".into(),
+                data: json!({}),
+            }),
             unlock_requirements: vec![],
         },
     );
@@ -2585,7 +3183,9 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
     // Enemies: safe, locked (mastery.rs:2660), lethal (matchup.rs:330-331, 533), plus slayer master with lethal only (matchup.rs:254-255)
     let e_safe = enemy("test:e_safe", 25, 10, 10, 10.0, 2000.0);
     let mut e_locked = enemy("test:e_locked", 20, 10, 10, 10.0, 2000.0);
-    e_locked.requirements.push(req_level("MelvorBase:Attack", 99));
+    e_locked
+        .requirements
+        .push(req_level("MelvorBase:Attack", 99));
     let e_lethal = enemy("test:e_lethal", 50, 99, 99, 500.0, 1000.0);
     c.enemies.insert(e_safe.id.clone(), e_safe);
     c.enemies.insert(e_locked.id.clone(), e_locked);
@@ -2593,7 +3193,11 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
 
     c.combat_areas.insert(
         "test:ca_safe".into(),
-        combat_area("test:ca_safe", vec!["test:missing_e", "test:e_locked", "test:e_safe"], 0),
+        combat_area(
+            "test:ca_safe",
+            vec!["test:missing_e", "test:e_locked", "test:e_safe"],
+            0,
+        ),
     );
     c.combat_areas.insert(
         "test:ca_lethal".into(),
@@ -2620,8 +3224,14 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
             }],
             custom_description: None,
             rewards: MasteryGuildBonusRewards {
-                items: vec![ItemQty { item_id: "test:reward_item".into(), quantity: 2 }],
-                currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 100 }],
+                items: vec![ItemQty {
+                    item_id: "test:reward_item".into(),
+                    quantity: 2,
+                }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 100,
+                }],
                 bonuses: None,
             },
         },
@@ -2826,23 +3436,45 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
     add_autoeat_shop(&mut c, &mut prof, 0.40);
     c.acquisition_index = AcquisitionIndex::build(&c);
     c.acquisition_index = AcquisitionIndex::build(&c);
-    for id in ["test:sword", "test:staff", "test:bow", "test:burn_sword", "test:burn_helm"] {
+    for id in [
+        "test:sword",
+        "test:staff",
+        "test:bow",
+        "test:burn_sword",
+        "test:burn_helm",
+    ] {
         prof.owned_pool.set_bank_quantity(id, 1);
     }
-    for (id, qty) in [("test:food", 500), ("test:air_rune", 500), ("test:bolt_ammo", 500), ("test:reward_item", 1)] {
+    for (id, qty) in [
+        ("test:food", 500),
+        ("test:air_rune", 500),
+        ("test:bolt_ammo", 500),
+        ("test:reward_item", 1),
+    ] {
         prof.owned_pool.set_bank_quantity(id, qty);
         prof.owned_pool.set_consumable_quantity(id, qty);
     }
     prof.owned_pool.set_currency("MelvorBase:PrayerPoints", 0); // 0 PP so prayer cost sample fails cleanly -> matchup.rs:357-363
     // Equip staff WITHOUT a magic_spell so mastery/gear.rs:348-370 auto-selects bolt_strong!
     let mut clo = SkillLoadout::default();
-    clo.equipment.insert("MelvorBase:Weapon".into(), "test:staff".into());
-    clo.equipment.insert("MelvorBase:Ammo".into(), "test:bolt_ammo".into());
-    clo.ammo = Some(ConsumableSlotConfig::new("test:bolt_ammo", DepletionMode::SelfSustain));
-    clo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::SelfSustain));
-    prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo.clone());
+    clo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:staff".into());
+    clo.equipment
+        .insert("MelvorBase:Ammo".into(), "test:bolt_ammo".into());
+    clo.ammo = Some(ConsumableSlotConfig::new(
+        "test:bolt_ammo",
+        DepletionMode::SelfSustain,
+    ));
+    clo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::SelfSustain,
+    ));
+    prof.skill_loadouts
+        .insert("MelvorBase:Combat".into(), clo.clone());
     // Per-enemy override for e_lethal (mastery.rs:2749)
-    prof.slayer_preferences.enemy_loadouts.insert("test:e_lethal".into(), clo);
+    prof.slayer_preferences
+        .enemy_loadouts
+        .insert("test:e_lethal".into(), clo);
     // Mark parent_done complete (L4513) and r1_a unlocked (L4561)
     prof.mastery_guild_task_progress
         .entry("MelvorBase:Magic".into())
@@ -2884,7 +3516,8 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
 
     // With ample runes, t_magic becomes Ready (confirming mastery/gear.rs:348-370 picked bolt_strong!)
     prof.owned_pool.set_bank_quantity("test:air_rune", 5_000);
-    prof.owned_pool.set_consumable_quantity("test:air_rune", 5_000);
+    prof.owned_pool
+        .set_consumable_quantity("test:air_rune", 5_000);
     let rep = plan_mastery_rush(
         &c,
         &MasteryRushRequest {
@@ -2899,7 +3532,11 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
         &tok,
     )
     .expect("Magic mastery rush succeeds");
-    let t_magic = rep.all_tasks.iter().find(|t| t.task_id == "test:t_magic").expect("t_magic present");
+    let t_magic = rep
+        .all_tasks
+        .iter()
+        .find(|t| t.task_id == "test:t_magic")
+        .expect("t_magic present");
     assert_eq!(
         t_magic.status,
         MasteryTaskStatus::Ready,
@@ -2908,9 +3545,17 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
         t_magic.detail,
         t_magic.lock_reason
     );
-    assert!(rep.all_tasks.iter().all(|t| t.task_id != "test:t_linked_done" || t.remaining_progress <= 0.0));
+    assert!(
+        rep.all_tasks
+            .iter()
+            .all(|t| t.task_id != "test:t_linked_done" || t.remaining_progress <= 0.0)
+    );
 
-    for sk in ["MelvorBase:Ranged", "MelvorBase:Prayer", "MelvorBase:Attack"] {
+    for sk in [
+        "MelvorBase:Ranged",
+        "MelvorBase:Prayer",
+        "MelvorBase:Attack",
+    ] {
         let r = plan_mastery_rush(
             &c,
             &MasteryRushRequest {
@@ -2942,7 +3587,12 @@ fn mastery_combat_gear_magic_prayers_effects_and_matchup_matrix() {
         &tok,
     )
     .expect("Magic mastery rush without locked succeeds");
-    assert!(rep_no_locked.all_tasks.iter().all(|t| t.status != MasteryTaskStatus::Locked));
+    assert!(
+        rep_no_locked
+            .all_tasks
+            .iter()
+            .all(|t| t.status != MasteryTaskStatus::Locked)
+    );
 }
 
 #[test]
@@ -2965,26 +3615,64 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
     c.mastery_guild_categories.insert("easy".into(), easy_cat());
     c.recipe_categories.insert(
         "test:hcat".into(),
-        RecipeCategory { id: "test:hcat".into(), display_name: "HerbCat".into(), icon: String::new(), requirements: vec![], display_requirements: vec![] },
+        RecipeCategory {
+            id: "test:hcat".into(),
+            display_name: "HerbCat".into(),
+            icon: String::new(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
     );
     c.woodcutting_recipe_categories.insert(
         "test:wcat".into(),
-        RecipeCategory { id: "test:wcat".into(), display_name: "WoodCat".into(), icon: String::new(), requirements: vec![], display_requirements: vec![] },
+        RecipeCategory {
+            id: "test:wcat".into(),
+            display_name: "WoodCat".into(),
+            icon: String::new(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
     );
     c.mining_recipe_categories.insert(
         "test:mcat".into(),
-        RecipeCategory { id: "test:mcat".into(), display_name: "MineCat".into(), icon: String::new(), requirements: vec![], display_requirements: vec![] },
+        RecipeCategory {
+            id: "test:mcat".into(),
+            display_name: "MineCat".into(),
+            icon: String::new(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
     );
     c.recipe_subcategories.insert(
         "test:subcat".into(),
-        RecipeSubcategory { id: "test:subcat".into(), display_name: "SubCat".into(), icon: String::new(), requirements: vec![], display_requirements: vec![] },
+        RecipeSubcategory {
+            id: "test:subcat".into(),
+            display_name: "SubCat".into(),
+            icon: String::new(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
     );
 
     for id in [
-        "test:ore", "test:gem", "test:stone", "test:essence", "test:bar",
-        "test:fish", "test:hide", "test:rare_hide", "test:surv_item", "test:bait",
-        "test:log", "test:ash", "test:fm_ev_item", "test:herb", "test:pot",
-        "test:star_dust", "test:plank", "test:pack_ing",
+        "test:ore",
+        "test:gem",
+        "test:stone",
+        "test:essence",
+        "test:bar",
+        "test:fish",
+        "test:hide",
+        "test:rare_hide",
+        "test:surv_item",
+        "test:bait",
+        "test:log",
+        "test:ash",
+        "test:fm_ev_item",
+        "test:herb",
+        "test:pot",
+        "test:star_dust",
+        "test:plank",
+        "test:pack_ing",
     ] {
         c.items.insert(id.into(), plain_item(id, 10));
     }
@@ -3001,7 +3689,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             base_experience: 20.0,
             base_interval: 1000.0,
             base_product_chance: 1.0,
-            product: ItemQty { item_id: "test:ore".into(), quantity: 2 },
+            product: ItemQty {
+                item_id: "test:ore".into(),
+                quantity: 2,
+            },
             random_products_per_hit: vec![chance_item("test:gem", 1, 0.2)],
             bar_item: Some("test:bar".into()),
             stone_item: Some("test:stone".into()),
@@ -3041,16 +3732,46 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
         },
     );
     for (tid, goal) in [
-        ("test:m_any_rock", json!({"Type": "MelvorBase:MiningMineRock", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_fish", json!({"Type": "MelvorBase:FishingFishRecipe", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_fm", json!({"Type": "MelvorBase:FiremakingBurnRecipe", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_cook", json!({"Type": "MelvorBase:CookingCookRecipe", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_art", json!({"Type": "MelvorBase:ArtisanCreateRecipe", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_step", json!({"Type": "MelvorBase:ArtisanCompleteStep", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_herb", json!({"Type": "MelvorBase:HerbloreBrewPotionGroup", "Data": {"MaxProgress": 5}})),
-        ("test:m_herb_cat", json!({"Type": "MelvorBase:HerbloreBrewPotionCategory", "Data": {"Category": "test:hcat", "MaxProgress": 5}})),
-        ("test:m_any_hunt", json!({"Type": "MelvorBase:HuntingTrapAnimal", "Data": {"MaxProgress": 5}})),
-        ("test:m_any_farm", json!({"Type": "MelvorBase:FarmingHarvestRecipe", "Data": {"MaxProgress": 5}})),
+        (
+            "test:m_any_rock",
+            json!({"Type": "MelvorBase:MiningMineRock", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_fish",
+            json!({"Type": "MelvorBase:FishingFishRecipe", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_fm",
+            json!({"Type": "MelvorBase:FiremakingBurnRecipe", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_cook",
+            json!({"Type": "MelvorBase:CookingCookRecipe", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_art",
+            json!({"Type": "MelvorBase:ArtisanCreateRecipe", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_step",
+            json!({"Type": "MelvorBase:ArtisanCompleteStep", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_herb",
+            json!({"Type": "MelvorBase:HerbloreBrewPotionGroup", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_herb_cat",
+            json!({"Type": "MelvorBase:HerbloreBrewPotionCategory", "Data": {"Category": "test:hcat", "MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_hunt",
+            json!({"Type": "MelvorBase:HuntingTrapAnimal", "Data": {"MaxProgress": 5}}),
+        ),
+        (
+            "test:m_any_farm",
+            json!({"Type": "MelvorBase:FarmingHarvestRecipe", "Data": {"MaxProgress": 5}}),
+        ),
     ] {
         c.mastery_guild_tasks.insert(
             tid.into(),
@@ -3082,8 +3803,18 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             fish_chance: 1.0,
             junk_item: None,
             random_products: vec![
-                WeightedItemDrop { item_id: "test:fish".into(), min_quantity: 1, max_quantity: 1, weight: 0.0 },
-                WeightedItemDrop { item_id: "test:fish".into(), min_quantity: 1, max_quantity: 1, weight: 5.0 },
+                WeightedItemDrop {
+                    item_id: "test:fish".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 0.0,
+                },
+                WeightedItemDrop {
+                    item_id: "test:fish".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 5.0,
+                },
             ],
             special_products: vec![],
             requirements: vec![],
@@ -3140,7 +3871,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             base_trap_success_chance: 1.0,
             products: vec![chance_item("test:hide", 1, 1.0)],
             surveying_products: vec![chance_item("test:surv_item", 1, 0.5)],
-            rare_species: vec![WeightedSpeciesRef { species_id: "test:sp_rare".into(), weight: 1.0 }],
+            rare_species: vec![WeightedSpeciesRef {
+                species_id: "test:sp_rare".into(),
+                weight: 1.0,
+            }],
             base_rare_species_chance: 0.25,
             enable_trapless: true,
             trapless_bonuses: vec![],
@@ -3183,7 +3917,9 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             category: "easy".into(),
             custom_description: None,
             goal: None,
-            condition_goal: Some(json!({"Type": "MelvorBase:HuntingJournalLevel", "Data": {"Level": 1, "Count": 1}})),
+            condition_goal: Some(
+                json!({"Type": "MelvorBase:HuntingJournalLevel", "Data": {"Level": 1, "Count": 1}}),
+            ),
             has_trigger_goal: false,
             linked_task: None,
         },
@@ -3201,7 +3937,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             base_experience: 20.0,
             base_interval: 1000.0,
             ingredients: CostBundle {
-                items: vec![ItemQty { item_id: "test:log".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "test:log".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
             products: vec![chance_item("test:ash", 1, 1.0)],
@@ -3217,7 +3956,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             display_name: "Spark".into(),
             icon: String::new(),
             chance: 0.5,
-            reward: Some(ItemQty { item_id: "test:fm_ev_item".into(), quantity: 1 }),
+            reward: Some(ItemQty {
+                item_id: "test:fm_ev_item".into(),
+                quantity: 1,
+            }),
             requirements: vec![],
             category: Some("test:fmcat".into()),
         },
@@ -3254,7 +3996,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             base_stirring_interval: 500.0,
             base_bottling_interval: 500.0,
             ingredients: CostBundle {
-                items: vec![ItemQty { item_id: "test:herb".into(), quantity: 1 }],
+                items: vec![ItemQty {
+                    item_id: "test:herb".into(),
+                    quantity: 1,
+                }],
                 currencies: vec![],
             },
             products: vec![chance_item("test:pot", 1, 1.0)],
@@ -3314,7 +4059,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             event_type: "Table".into(),
             chance: 0.2,
             requirements: vec![req_level("MelvorBase:Astrology", 99)],
-            events: vec![WeightedEventRef { event_id: "test:aev_ok".into(), weight: 1.0 }],
+            events: vec![WeightedEventRef {
+                event_id: "test:aev_ok".into(),
+                weight: 1.0,
+            }],
         },
     );
     c.astrology_table_events.insert(
@@ -3326,7 +4074,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             event_type: "Table".into(),
             chance: 0.2,
             requirements: vec![],
-            events: vec![WeightedEventRef { event_id: "test:aev_ok".into(), weight: 0.0 }],
+            events: vec![WeightedEventRef {
+                event_id: "test:aev_ok".into(),
+                weight: 0.0,
+            }],
         },
     );
     c.astrology_table_events.insert(
@@ -3338,7 +4089,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
             event_type: "Table".into(),
             chance: 0.3,
             requirements: vec![],
-            events: vec![WeightedEventRef { event_id: "test:aev_ok".into(), weight: 1.0 }],
+            events: vec![WeightedEventRef {
+                event_id: "test:aev_ok".into(),
+                weight: 1.0,
+            }],
         },
     );
     c.astrology_constellations.insert(
@@ -3396,7 +4150,8 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
     simple_agility_course(&mut c, "test:agil", "test:obs", "test:tech", 10.0);
     if let Some(p) = c.agility_course_paths.get_mut("test:agil_path") {
         p.obstacles.push("test:missing_obs".into());
-        p.random_obstacle_products.push(chance_item("test:ash", 1, 0.2));
+        p.random_obstacle_products
+            .push(chance_item("test:ash", 1, 0.2));
     }
     c.mastery_guild_tasks.insert(
         "test:agil_cond".into(),
@@ -3434,11 +4189,21 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
     // 8. Artisan Crafting supplied by a shop pack yielding 10 items per buy -> mastery/supplies.rs:1060-1068
     let mut sp_pack = shop_unlock("test:sp_pack", 50);
     sp_pack.default_buy_limit = 0;
-    sp_pack.provides.items.push(ItemQty { item_id: "test:pack_ing".into(), quantity: 10 });
+    sp_pack.provides.items.push(ItemQty {
+        item_id: "test:pack_ing".into(),
+        quantity: 10,
+    });
     c.shop_purchases.insert(sp_pack.id.clone(), sp_pack);
     c.artisan_recipes.insert(
         "test:craft_pack".into(),
-        simple_artisan_recipe("test:craft_pack", "MelvorBase:Crafting", "test:pack_ing", "test:plank", 20.0, 1000.0),
+        simple_artisan_recipe(
+            "test:craft_pack",
+            "MelvorBase:Crafting",
+            "test:pack_ing",
+            "test:plank",
+            20.0,
+            1000.0,
+        ),
     );
     c.mastery_guild_tasks.insert(
         "test:craft_t1".into(),
@@ -3464,7 +4229,10 @@ fn mastery_skills_analytical_payout_supplies_and_training_matrix() {
         prof.owned_pool.set_consumable_quantity(id, qty);
     }
     let mut hlo = SkillLoadout::default();
-    hlo.bait = Some(ConsumableSlotConfig::new("test:bait", DepletionMode::Deplete));
+    hlo.bait = Some(ConsumableSlotConfig::new(
+        "test:bait",
+        DepletionMode::Deplete,
+    ));
     prof.skill_loadouts.insert("MelvorBase:Hunting".into(), hlo);
     // Active astrology bonus event with 1 charge -> expires during sample -> mastery.rs:503-505, 580
     prof.active_astrology_bonus_event = Some(ActiveAstrologyBonusEvent {
@@ -3541,58 +4309,87 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
     ] {
         add_skill(&mut c, id, name);
     }
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:food".into(), food_item("test:food", 10, 50));
-    c.items.insert("test:hide".into(), plain_item("test:hide", 20));
-    c.items.insert("test:tb_tool".into(), item("test:tb_tool", 10, ItemCapabilities {
-        toolbelt: Some(ToolbeltCapability {
-            fits_in_slot: "test:Tool".into(),
-            requirements: vec![],
-            bonuses: Some(ModifierBundle {
-                global: vec![],
-                component: vec![comp_mod("MelvorBase:SkillAction", "PercentActionInterval", -0.1)],
-                combat_effect: vec![],
-            }),
-            can_equip_quantity: false,
-            consumes_on: vec![],
-        }),
-        ..Default::default()
-    }));
-    c.toolbelt_slots.insert("test:tb_slot".into(), ToolbeltSlot {
-        id: "test:tb_slot".into(),
-        display_name: "Tool".into(),
-        skill_id: Some("MelvorBase:Woodcutting".into()),
-        fits_type: "test:Tool".into(),
-        unlock_requirements: vec![],
-    });
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 10, 50));
+    c.items
+        .insert("test:hide".into(), plain_item("test:hide", 20));
+    c.items.insert(
+        "test:tb_tool".into(),
+        item(
+            "test:tb_tool",
+            10,
+            ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "test:Tool".into(),
+                    requirements: vec![],
+                    bonuses: Some(ModifierBundle {
+                        global: vec![],
+                        component: vec![comp_mod(
+                            "MelvorBase:SkillAction",
+                            "PercentActionInterval",
+                            -0.1,
+                        )],
+                        combat_effect: vec![],
+                    }),
+                    can_equip_quantity: false,
+                    consumes_on: vec![],
+                }),
+                ..Default::default()
+            },
+        ),
+    );
+    c.toolbelt_slots.insert(
+        "test:tb_slot".into(),
+        ToolbeltSlot {
+            id: "test:tb_slot".into(),
+            display_name: "Tool".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            fits_type: "test:Tool".into(),
+            unlock_requirements: vec![],
+        },
+    );
     // Equipment with combat_effect (planner/upgrades.rs:1393)
-    c.items.insert("test:ce_helm".into(), equip_item(
-        "test:ce_helm",
-        20,
-        "MelvorBase:Head",
-        None,
-        Some(ModifierBundle {
-            global: vec![],
-            component: vec![],
-            combat_effect: vec![json!({"Character": {"Component": "Player"}, "Chance": 0.25})],
-        }),
-        None,
-    ));
+    c.items.insert(
+        "test:ce_helm".into(),
+        equip_item(
+            "test:ce_helm",
+            20,
+            "MelvorBase:Head",
+            None,
+            Some(ModifierBundle {
+                global: vec![],
+                component: vec![],
+                combat_effect: vec![json!({"Character": {"Component": "Player"}, "Chance": 0.25})],
+            }),
+            None,
+        ),
+    );
 
     // Hunting animal without trap_type (upgrades.rs:791, 877) and with trap_type & 2 traps (L890-904)
-    let mk_trap = |id: &str| item(id, 10, ItemCapabilities {
-        hunting_trap: Some(HuntingTrapCapability {
-            trap_type: "test:Snare".into(),
-            trap_bonuses: vec![],
-            fail_bonuses: vec![],
-        }),
-        ..Default::default()
-    });
+    let mk_trap = |id: &str| {
+        item(
+            id,
+            10,
+            ItemCapabilities {
+                hunting_trap: Some(HuntingTrapCapability {
+                    trap_type: "test:Snare".into(),
+                    trap_bonuses: vec![],
+                    fail_bonuses: vec![],
+                }),
+                ..Default::default()
+            },
+        )
+    };
     c.items.insert("test:trap_a".into(), mk_trap("test:trap_a"));
     c.items.insert("test:trap_b".into(), mk_trap("test:trap_b"));
     let mut sp_trap_a = shop_unlock("test:sp_trap_a", 5);
     sp_trap_a.default_buy_limit = 0;
-    sp_trap_a.provides.items.push(ItemQty { item_id: "test:trap_a".into(), quantity: 1 });
+    sp_trap_a.provides.items.push(ItemQty {
+        item_id: "test:trap_a".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_trap_a.id.clone(), sp_trap_a);
 
     let mk_hunt = |id: &str, tt: Option<&str>, reqs: Vec<Requirement>| HuntingAnimal {
@@ -3624,124 +4421,186 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
         trapless_bonuses: vec![],
         trapless_requirements: vec![
             req_level("MelvorBase:Hunting", 5),
-            Requirement { is_or: false, kind: RequirementKind::Level { skill_id: "MelvorBase:Woodcutting".into(), level: 15 } },
-            Requirement { is_or: true, kind: RequirementKind::Level { skill_id: "MelvorBase:Woodcutting".into(), level: 20 } },
+            Requirement {
+                is_or: false,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 15,
+                },
+            },
+            Requirement {
+                is_or: true,
+                kind: RequirementKind::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 20,
+                },
+            },
         ],
         requirements: reqs,
         display_requirements: vec![],
     };
-    c.hunting_animals.insert("test:h_notrap".into(), mk_hunt("test:h_notrap", None, vec![]));
-    c.hunting_animals.insert("test:h_trapped".into(), mk_hunt("test:h_trapped", Some("test:Snare"), vec![]));
-    c.hunting_animals.insert("test:h_locked".into(), mk_hunt("test:h_locked", None, vec![req_level("MelvorBase:Hunting", 99)]));
+    c.hunting_animals.insert(
+        "test:h_notrap".into(),
+        mk_hunt("test:h_notrap", None, vec![]),
+    );
+    c.hunting_animals.insert(
+        "test:h_trapped".into(),
+        mk_hunt("test:h_trapped", Some("test:Snare"), vec![]),
+    );
+    c.hunting_animals.insert(
+        "test:h_locked".into(),
+        mk_hunt(
+            "test:h_locked",
+            None,
+            vec![req_level("MelvorBase:Hunting", 99)],
+        ),
+    );
 
     // Astrology constellations for upgrades.rs:371, 377, 447, 461, 1473, 1519, 1524, 1528, 1549, 1554
-    c.astrology_nodes.insert("test:mn1".into(), AstrologyNode {
-        id: "test:mn1".into(),
-        display_name: "MN1".into(),
-        node_type: "Minor".into(),
-        description: None,
-        bonuses: Some(ModifierBundle {
-            global: vec![GlobalModifier { stat_group: "MelvorBase:SkillExperience".into(), value: 0.1, condition: None, scaling: None }],
-            component: vec![],
-            combat_effect: vec![],
-        }),
-        unlock_requirements: vec![],
-    });
-    c.astrology_nodes.insert("test:mj1".into(), AstrologyNode {
-        id: "test:mj1".into(),
-        display_name: "MJ1".into(),
-        node_type: "Major".into(),
-        description: None,
-        bonuses: Some(ModifierBundle {
-            global: vec![GlobalModifier { stat_group: "MelvorBase:SkillExperience".into(), value: 0.2, condition: None, scaling: None }],
-            component: vec![],
-            combat_effect: vec![],
-        }),
-        unlock_requirements: vec![],
-    });
-    c.astrology_nodes.insert("test:mj_locked".into(), AstrologyNode {
-        id: "test:mj_locked".into(),
-        display_name: "MJ Locked".into(),
-        node_type: "Major".into(),
-        description: None,
-        bonuses: None,
-        unlock_requirements: vec![req_level("MelvorBase:Astrology", 99)],
-    });
-    c.astrology_constellations.insert("test:c_locked".into(), AstrologyConstellation {
-        id: "test:c_locked".into(),
-        display_name: "Locked".into(),
-        icon: String::new(),
-        category: None,
-        base_experience: 10.0,
-        base_interval: 1000.0,
-        base_knowledge: 5.0,
-        minor_node_unlock_knowledge: vec![10],
-        minor_nodes: vec!["test:mn1".into()],
-        minor_nodes_per_major_node: 1,
-        major_nodes: vec!["test:mj1".into()],
-        star_nodes: vec![],
-        events: vec![],
-        entities: vec![],
-        per_minor_node_bonuses: None,
-        requirements: vec![req_level("MelvorBase:Astrology", 99)],
-        secondary_requirements: vec![],
-        display_requirements: vec![],
-    });
-    c.astrology_constellations.insert("test:c_zero_k".into(), AstrologyConstellation {
-        id: "test:c_zero_k".into(),
-        display_name: "ZeroK".into(),
-        icon: String::new(),
-        category: None,
-        base_experience: 10.0,
-        base_interval: 1000.0,
-        base_knowledge: 0.0, // L1473
-        minor_node_unlock_knowledge: vec![10],
-        minor_nodes: vec!["test:mn1".into()],
-        minor_nodes_per_major_node: 0, // L1519
-        major_nodes: vec!["test:mj1".into()],
-        star_nodes: vec![],
-        events: vec![],
-        entities: vec![],
-        per_minor_node_bonuses: None,
-        requirements: vec![],
-        secondary_requirements: vec![],
-        display_requirements: vec![],
-    });
-    c.astrology_constellations.insert("test:c_edge".into(), AstrologyConstellation {
-        id: "test:c_edge".into(),
-        display_name: "Edge".into(),
-        icon: String::new(),
-        category: None,
-        base_experience: 10.0,
-        base_interval: 1000.0,
-        base_knowledge: 5.0,
-        minor_node_unlock_knowledge: vec![10],
-        minor_nodes: vec!["test:mn1".into()],
-        minor_nodes_per_major_node: 1,
-        major_nodes: vec!["test:mj_missing".into(), "test:mj1".into(), "test:mj_locked".into()],
-        star_nodes: vec![],
-        events: vec![],
-        entities: vec![],
-        per_minor_node_bonuses: None,
-        requirements: vec![],
-        secondary_requirements: vec![],
-        display_requirements: vec![],
-    });
+    c.astrology_nodes.insert(
+        "test:mn1".into(),
+        AstrologyNode {
+            id: "test:mn1".into(),
+            display_name: "MN1".into(),
+            node_type: "Minor".into(),
+            description: None,
+            bonuses: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "MelvorBase:SkillExperience".into(),
+                    value: 0.1,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: vec![],
+                combat_effect: vec![],
+            }),
+            unlock_requirements: vec![],
+        },
+    );
+    c.astrology_nodes.insert(
+        "test:mj1".into(),
+        AstrologyNode {
+            id: "test:mj1".into(),
+            display_name: "MJ1".into(),
+            node_type: "Major".into(),
+            description: None,
+            bonuses: Some(ModifierBundle {
+                global: vec![GlobalModifier {
+                    stat_group: "MelvorBase:SkillExperience".into(),
+                    value: 0.2,
+                    condition: None,
+                    scaling: None,
+                }],
+                component: vec![],
+                combat_effect: vec![],
+            }),
+            unlock_requirements: vec![],
+        },
+    );
+    c.astrology_nodes.insert(
+        "test:mj_locked".into(),
+        AstrologyNode {
+            id: "test:mj_locked".into(),
+            display_name: "MJ Locked".into(),
+            node_type: "Major".into(),
+            description: None,
+            bonuses: None,
+            unlock_requirements: vec![req_level("MelvorBase:Astrology", 99)],
+        },
+    );
+    c.astrology_constellations.insert(
+        "test:c_locked".into(),
+        AstrologyConstellation {
+            id: "test:c_locked".into(),
+            display_name: "Locked".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 5.0,
+            minor_node_unlock_knowledge: vec![10],
+            minor_nodes: vec!["test:mn1".into()],
+            minor_nodes_per_major_node: 1,
+            major_nodes: vec!["test:mj1".into()],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![req_level("MelvorBase:Astrology", 99)],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.astrology_constellations.insert(
+        "test:c_zero_k".into(),
+        AstrologyConstellation {
+            id: "test:c_zero_k".into(),
+            display_name: "ZeroK".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 0.0, // L1473
+            minor_node_unlock_knowledge: vec![10],
+            minor_nodes: vec!["test:mn1".into()],
+            minor_nodes_per_major_node: 0, // L1519
+            major_nodes: vec!["test:mj1".into()],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.astrology_constellations.insert(
+        "test:c_edge".into(),
+        AstrologyConstellation {
+            id: "test:c_edge".into(),
+            display_name: "Edge".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            base_knowledge: 5.0,
+            minor_node_unlock_knowledge: vec![10],
+            minor_nodes: vec!["test:mn1".into()],
+            minor_nodes_per_major_node: 1,
+            major_nodes: vec![
+                "test:mj_missing".into(),
+                "test:mj1".into(),
+                "test:mj_locked".into(),
+            ],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
 
     let mut prof = PlayerProfile::default();
     set_all_levels(&c, &mut prof, 10);
     prof.equipped_items.insert("test:ce_helm".into(), 1); // upgrades.rs:165
-    prof.equipped_toolbelt_items.insert("test:tb_tool".into(), 1); // upgrades.rs:169
+    prof.equipped_toolbelt_items
+        .insert("test:tb_tool".into(), 1); // upgrades.rs:169
     prof.owned_pool.set_bank_quantity("test:food", 50);
     prof.owned_pool.set_consumable_quantity("test:food", 50);
     let mut clo = SkillLoadout::default();
-    clo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::Deplete));
+    clo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::Deplete,
+    ));
     prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo);
     let mut ast_state = AstrologyConstellationState::default();
     ast_state.knowledge = 100.0;
     ast_state.unlocked_minor_nodes.insert("test:mn1".into());
     ast_state.unlocked_major_nodes.insert("test:mj1".into());
-    prof.astrology_constellations.insert("test:c_edge".into(), ast_state);
+    prof.astrology_constellations
+        .insert("test:c_edge".into(), ast_state);
 
     // Direct UpgradeCandidate::apply error/idempotent branches (upgrades.rs:371, 377, 447, 461)
     let mk_astro_cand = |cid: &str, mj: Option<&str>| UpgradeCandidate {
@@ -3755,17 +4614,62 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
         },
         target_skill_ids: BTreeSet::new(),
     };
-    assert!(mk_astro_cand("test:no_const", None).apply(&c, &mut prof.clone()).is_err()); // L371
-    assert!(mk_astro_cand("test:c_locked", None).apply(&c, &mut prof.clone()).is_err()); // L377
-    assert!(mk_astro_cand("test:c_edge", Some("test:mj1")).apply(&c, &mut prof.clone()).is_ok()); // L447
-    assert!(mk_astro_cand("test:c_edge", Some("test:mj_locked")).apply(&c, &mut prof.clone()).is_err()); // L461
+    assert!(
+        mk_astro_cand("test:no_const", None)
+            .apply(&c, &mut prof.clone())
+            .is_err()
+    ); // L371
+    assert!(
+        mk_astro_cand("test:c_locked", None)
+            .apply(&c, &mut prof.clone())
+            .is_err()
+    ); // L377
+    assert!(
+        mk_astro_cand("test:c_edge", Some("test:mj1"))
+            .apply(&c, &mut prof.clone())
+            .is_ok()
+    ); // L447
+    assert!(
+        mk_astro_cand("test:c_edge", Some("test:mj_locked"))
+            .apply(&c, &mut prof.clone())
+            .is_err()
+    ); // L461
 
     // discover_upgrades across Hunting, Combat, Astrology
-    let up_notrap = discover_upgrades(&c, &prof, &ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id: "test:h_notrap".into() }), &BTreeSet::new());
-    let up_trapped = discover_upgrades(&c, &prof, &ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id: "test:h_trapped".into() }), &BTreeSet::new());
-    let up_locked = discover_upgrades(&c, &prof, &ChainTarget::SkillAction(SkillActionTarget::Hunting { animal_id: "test:h_locked".into() }), &BTreeSet::new());
-    let up_combat = discover_upgrades(&c, &prof, &ChainTarget::Combat(CombatTarget::Enemy("test:e".into())), &BTreeSet::new());
-    assert!(up_locked.is_empty(), "locked animal must not yield upgrades: {up_locked:?}");
+    let up_notrap = discover_upgrades(
+        &c,
+        &prof,
+        &ChainTarget::SkillAction(SkillActionTarget::Hunting {
+            animal_id: "test:h_notrap".into(),
+        }),
+        &BTreeSet::new(),
+    );
+    let up_trapped = discover_upgrades(
+        &c,
+        &prof,
+        &ChainTarget::SkillAction(SkillActionTarget::Hunting {
+            animal_id: "test:h_trapped".into(),
+        }),
+        &BTreeSet::new(),
+    );
+    let up_locked = discover_upgrades(
+        &c,
+        &prof,
+        &ChainTarget::SkillAction(SkillActionTarget::Hunting {
+            animal_id: "test:h_locked".into(),
+        }),
+        &BTreeSet::new(),
+    );
+    let up_combat = discover_upgrades(
+        &c,
+        &prof,
+        &ChainTarget::Combat(CombatTarget::Enemy("test:e".into())),
+        &BTreeSet::new(),
+    );
+    assert!(
+        up_locked.is_empty(),
+        "locked animal must not yield upgrades: {up_locked:?}"
+    );
     assert!(up_notrap.iter().all(|u| !u.id.is_empty()));
     assert!(up_trapped.iter().all(|u| !u.id.is_empty()));
     assert!(up_combat.iter().all(|u| !u.id.is_empty()));
@@ -3779,10 +4683,16 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
         complete: true,
         ..Default::default()
     };
-    assert!(matches!(bad_sched.apply_timed(&c, ok_step.clone()), Err(SimError::InvalidSchedule(_)))); // L163
+    assert!(matches!(
+        bad_sched.apply_timed(&c, ok_step.clone()),
+        Err(SimError::InvalidSchedule(_))
+    )); // L163
 
     let mut tiny_sched = Ledger::new(prof.clone(), AfkSchedule::Repeating(vec![1e-12]));
-    assert!(matches!(tiny_sched.apply_timed(&c, ok_step.clone()), Err(SimError::InvalidSchedule(_)))); // L167-169
+    assert!(matches!(
+        tiny_sched.apply_timed(&c, ok_step.clone()),
+        Err(SimError::InvalidSchedule(_))
+    )); // L167-169
 
     let mut neg_ledger = Ledger::new(prof.clone(), AfkSchedule::Continuous);
     let neg_step = TimedStep {
@@ -3792,7 +4702,10 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
         complete: true,
         ..Default::default()
     };
-    assert!(matches!(neg_ledger.apply_timed(&c, neg_step), Err(SimError::InvalidSchedule(_)))); // L1129-1131
+    assert!(matches!(
+        neg_ledger.apply_timed(&c, neg_step),
+        Err(SimError::InvalidSchedule(_))
+    )); // L1129-1131
 
     // SingleWindow where hours <= cap (L214), plus zero currencies_spent/outputs/xp (L1239, 1276, 1310), plus passive slots.is_empty() (L1033-1036)
     let mut cap_ledger = Ledger::new(
@@ -3812,8 +4725,14 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
     };
     edge_step.currencies_spent.insert(GP.into(), 0);
     edge_step.outputs.insert("test:log".into(), 0);
-    edge_step.xp_by_skill.insert("MelvorBase:Woodcutting".into(), 0.0);
-    assert!(cap_ledger.apply_timed(&c, edge_step).expect("apply_timed succeeds"));
+    edge_step
+        .xp_by_skill
+        .insert("MelvorBase:Woodcutting".into(), 0.0);
+    assert!(
+        cap_ledger
+            .apply_timed(&c, edge_step)
+            .expect("apply_timed succeeds")
+    );
 
     // Overflow finish time (L225/229/1040-1042)
     let mut big_ledger = Ledger::new(
@@ -3830,13 +4749,24 @@ fn planner_ledger_and_upgrades_direct_edge_cases() {
         complete: true,
         ..Default::default()
     };
-    assert!(matches!(big_ledger.apply_timed(&c, huge_step), Err(SimError::InvalidSchedule(_))));
+    assert!(matches!(
+        big_ledger.apply_timed(&c, huge_step),
+        Err(SimError::InvalidSchedule(_))
+    ));
 
     // Ledger::apply_chain cancelled (L1138)
     let cancel = SimJobToken::new();
     cancel.cancel();
-    let req = ChainRequest::new(prof, ChainTarget::Item { item_id: "test:log".into() });
-    assert!(matches!(neg_ledger.apply_chain(&c, &req, None, 1, &cancel), Err(SimError::Cancelled)));
+    let req = ChainRequest::new(
+        prof,
+        ChainTarget::Item {
+            item_id: "test:log".into(),
+        },
+    );
+    assert!(matches!(
+        neg_ledger.apply_chain(&c, &req, None, 1, &cancel),
+        Err(SimError::Cancelled)
+    ));
 }
 
 #[test]
@@ -3850,22 +4780,53 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
     ] {
         add_skill(&mut c, id, name);
     }
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:food".into(), food_item("test:food", 5, 100));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 5, 100));
     c.items.insert(
         "test:arrow".into(),
-        equip_item("test:arrow", 2, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow")),
+        equip_item(
+            "test:arrow",
+            2,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("MelvorBase:Arrow"),
+        ),
     );
     c.items.insert(
         "test:sword".into(),
-        combat_weapon("test:sword", 20, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 30.0, 0.0, None, None),
+        combat_weapon(
+            "test:sword",
+            20,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            30.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     c.items.insert(
         "test:bow".into(),
-        combat_weapon("test:bow", 20, "MelvorBase:Bow", true, "MelvorBase:RangedStrengthBonus", 30.0, 0.0, Some("MelvorBase:Arrow"), None),
+        combat_weapon(
+            "test:bow",
+            20,
+            "MelvorBase:Bow",
+            true,
+            "MelvorBase:RangedStrengthBonus",
+            30.0,
+            0.0,
+            Some("MelvorBase:Arrow"),
+            None,
+        ),
     );
-    c.woodcutting_recipes
-        .insert("test:wc".into(), simple_wc_recipe("test:wc", "test:log", 50.0, 1000.0));
+    c.woodcutting_recipes.insert(
+        "test:wc".into(),
+        simple_wc_recipe("test:wc", "test:log", 50.0, 1000.0),
+    );
 
     // Agility course with shortcut_costs -> planner/purchases.rs:35, 42, 50, 332-336, 579-593, 734-744
     simple_agility_course(&mut c, "test:agil", "test:obs", "test:tech", 10.0);
@@ -3873,7 +4834,10 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
         obs.base_interval = 4000.0;
         obs.shortcut_costs = Some(CostBundle {
             items: vec![],
-            currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }],
+            currencies: vec![CurrencyQty {
+                currency_id: GP.into(),
+                quantity: 10,
+            }],
         });
     }
     if let Some(path) = c.agility_course_paths.get_mut("test:agil_path") {
@@ -3923,7 +4887,11 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
             damage: 5,
             perception: 100.0,
             base_currency_loot_chance: 1.0,
-            currency_reward: Some(CurrencyRange { currency_id: GP.into(), min_quantity: 10, max_quantity: 10 }),
+            currency_reward: Some(CurrencyRange {
+                currency_id: GP.into(),
+                min_quantity: 10,
+                max_quantity: 10,
+            }),
             base_common_loot_chance: 0.0,
             common_drop_table: vec![],
             base_rare_loot_chance: 0.0,
@@ -3945,59 +4913,97 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
         component: vec![area_mod],
         combat_effect: vec![],
     });
-    c.shop_purchases.insert(sp_other_area.id.clone(), sp_other_area);
+    c.shop_purchases
+        .insert(sp_other_area.id.clone(), sp_other_area);
 
     // Prayers with PercentEvasionRating, PercentDamageTaken, PercentMaxHit (planner/combat.rs:1729-1735)
-    c.prayer_slots.insert("test:ps".into(), PrayerSlot {
-        id: "test:ps".into(),
-        fits_type: "MelvorBase:Standard".into(),
-        unlock_requirements: vec![],
-    });
-    c.prayers.insert("test:pr_mix".into(), Prayer {
-        id: "test:pr_mix".into(),
-        display_name: "Mix Prayer".into(),
-        icon: String::new(),
-        fits_in_slot: "MelvorBase:Standard".into(),
-        bonuses: Some(ModifierBundle {
-            global: vec![],
-            component: vec![
-                comp_mod("MelvorBase:Combat", "PercentEvasionRating", 0.1),
-                comp_mod("MelvorBase:Combat", "PercentDamageTaken", -0.1),
-                comp_mod("MelvorBase:Combat", "PercentMaxHit", 0.1),
-            ],
-            combat_effect: vec![],
-        }),
-        cost: CurrencyQty { currency_id: "MelvorBase:PrayerPoints".into(), quantity: 2 },
-        consumes_on: Some(TypedData { kind: "MelvorBase:PlayerAttack".into(), data: json!({}) }),
-        unlock_requirements: vec![],
-    });
+    c.prayer_slots.insert(
+        "test:ps".into(),
+        PrayerSlot {
+            id: "test:ps".into(),
+            fits_type: "MelvorBase:Standard".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    c.prayers.insert(
+        "test:pr_mix".into(),
+        Prayer {
+            id: "test:pr_mix".into(),
+            display_name: "Mix Prayer".into(),
+            icon: String::new(),
+            fits_in_slot: "MelvorBase:Standard".into(),
+            bonuses: Some(ModifierBundle {
+                global: vec![],
+                component: vec![
+                    comp_mod("MelvorBase:Combat", "PercentEvasionRating", 0.1),
+                    comp_mod("MelvorBase:Combat", "PercentDamageTaken", -0.1),
+                    comp_mod("MelvorBase:Combat", "PercentMaxHit", 0.1),
+                ],
+                combat_effect: vec![],
+            }),
+            cost: CurrencyQty {
+                currency_id: "MelvorBase:PrayerPoints".into(),
+                quantity: 2,
+            },
+            consumes_on: Some(TypedData {
+                kind: "MelvorBase:PlayerAttack".into(),
+                data: json!({}),
+            }),
+            unlock_requirements: vec![],
+        },
+    );
 
     // Enemies: easy mob, locked mob (combat.rs:582-585), 4 immune mobs for dungeon (>3 immune -> combat.rs:1443), dark area (combat.rs:853)
     let e_easy = enemy("test:e_easy", 15, 5, 5, 5.0, 2000.0);
     let mut e_locked = enemy("test:e_locked", 15, 5, 5, 5.0, 2000.0);
-    e_locked.requirements.push(req_level("MelvorBase:Attack", 99));
+    e_locked
+        .requirements
+        .push(req_level("MelvorBase:Attack", 99));
     c.enemies.insert(e_easy.id.clone(), e_easy);
     c.enemies.insert(e_locked.id.clone(), e_locked);
 
-    c.combat_passives.insert("test:imm".into(), CombatPassive {
-        id: "test:imm".into(),
-        display_name: "Imm".into(),
-        modifiers: ModifierBundle {
-            global: vec![],
-            component: vec![comp_mod("MelvorBase:DamageImmunity", "FlatDamageImmunity", 1.0)],
-            combat_effect: vec![],
+    c.combat_passives.insert(
+        "test:imm".into(),
+        CombatPassive {
+            id: "test:imm".into(),
+            display_name: "Imm".into(),
+            modifiers: ModifierBundle {
+                global: vec![],
+                component: vec![comp_mod(
+                    "MelvorBase:DamageImmunity",
+                    "FlatDamageImmunity",
+                    1.0,
+                )],
+                combat_effect: vec![],
+            },
         },
-    });
+    );
     for i in 0..4 {
         let mut ei = enemy(&format!("test:e_imm_{i}"), 20, 5, 5, 5.0, 2000.0);
         ei.passives.push("test:imm".into());
         c.enemies.insert(ei.id.clone(), ei);
     }
-    c.combat_areas.insert("test:area_easy".into(), combat_area("test:area_easy", vec!["test:e_easy"], 0));
-    c.combat_areas.insert("test:area_dark".into(), combat_area("test:area_dark", vec!["test:e_easy"], 25));
+    c.combat_areas.insert(
+        "test:area_easy".into(),
+        combat_area("test:area_easy", vec!["test:e_easy"], 0),
+    );
+    c.combat_areas.insert(
+        "test:area_dark".into(),
+        combat_area("test:area_dark", vec!["test:e_easy"], 25),
+    );
     c.dungeons.insert(
         "test:dg_imm4".into(),
-        dungeon("test:dg_imm4", vec!["test:e_imm_0", "test:e_imm_1", "test:e_imm_2", "test:e_imm_3"], 0, DropPool::default()),
+        dungeon(
+            "test:dg_imm4",
+            vec![
+                "test:e_imm_0",
+                "test:e_imm_1",
+                "test:e_imm_2",
+                "test:e_imm_3",
+            ],
+            0,
+            DropPool::default(),
+        ),
     );
 
     let mut prof = PlayerProfile::default();
@@ -4005,7 +5011,8 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
     add_autoeat_shop(&mut c, &mut prof, 0.40);
     c.acquisition_index = AcquisitionIndex::build(&c);
     prof.owned_pool.set_currency(GP, 50_000);
-    prof.owned_pool.set_currency("MelvorBase:PrayerPoints", 5_000);
+    prof.owned_pool
+        .set_currency("MelvorBase:PrayerPoints", 5_000);
     prof.owned_pool.set_bank_quantity("test:sword", 1);
     prof.owned_pool.set_bank_quantity("test:bow", 1);
     prof.owned_pool.set_bank_quantity("test:food", 500);
@@ -4013,67 +5020,163 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
     prof.owned_pool.set_bank_quantity("test:arrow", 500);
     prof.owned_pool.set_consumable_quantity("test:arrow", 500);
     let mut clo = SkillLoadout::default();
-    clo.equipment.insert("MelvorBase:Weapon".into(), "test:sword".into());
+    clo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword".into());
     clo.attack_stance = Some("MelvorBase:Stab".into());
-    clo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::Deplete));
+    clo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::Deplete,
+    ));
     clo.prayers.insert("test:ps".into(), "test:pr_mix".into());
-    prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo.clone());
+    prof.skill_loadouts
+        .insert("MelvorBase:Combat".into(), clo.clone());
     // Extra enemy loadout for an enemy NOT in the target fight (combat.rs:228)
-    prof.slayer_preferences.enemy_loadouts.insert("test:e_locked".into(), clo);
+    prof.slayer_preferences
+        .enemy_loadouts
+        .insert("test:e_locked".into(), clo);
 
     let runner = SimRunner::new(Arc::new(c), prof.clone());
     let tok = SimJobToken::new();
 
     // 1. Validation errors in plan_route (search.rs:707, 911-912, 1013; mod.rs:931, 933; next.rs:606)
-    assert!(plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Item { item_id: "test:missing".into(), quantity: 0, final_bank: false },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).is_err());
-    let already_lv = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Level { skill_id: "MelvorBase:Woodcutting".into(), level: 5, pin: None },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("already at target level succeeds");
-    assert!(already_lv.fastest.is_some());
-    assert!(plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Level {
-            skill_id: "MelvorBase:Woodcutting".into(),
-            level: 12,
-            pin: Some(ChainTarget::SkillAction(SkillActionTarget::Thieving { recipe_id: "test:trec".into() })),
+    assert!(
+        plan_route(
+            &runner,
+            &PlannerRequest {
+                profile: prof.clone(),
+                goal: Goal::Item {
+                    item_id: "test:missing".into(),
+                    quantity: 0,
+                    final_bank: false
+                },
+                max_upgrades: 1,
+                setup_hours: 1.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok
+        )
+        .is_err()
+    );
+    let already_lv = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Level {
+                skill_id: "MelvorBase:Woodcutting".into(),
+                level: 5,
+                pin: None,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).is_err());
-    assert!(plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Level { skill_id: "MelvorBase:Woodcutting".into(), level: 12, pin: None },
-        max_upgrades: 1, setup_hours: -1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).is_err());
+        &tok,
+    )
+    .expect("already at target level succeeds");
+    assert!(already_lv.fastest.is_some());
+    assert!(
+        plan_route(
+            &runner,
+            &PlannerRequest {
+                profile: prof.clone(),
+                goal: Goal::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 12,
+                    pin: Some(ChainTarget::SkillAction(SkillActionTarget::Thieving {
+                        recipe_id: "test:trec".into()
+                    })),
+                },
+                max_upgrades: 1,
+                setup_hours: 1.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok
+        )
+        .is_err()
+    );
+    assert!(
+        plan_route(
+            &runner,
+            &PlannerRequest {
+                profile: prof.clone(),
+                goal: Goal::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 12,
+                    pin: None
+                },
+                max_upgrades: 1,
+                setup_hours: -1.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok
+        )
+        .is_err()
+    );
     let mut bad_prof = prof.clone();
     bad_prof.afk_schedule = AfkSchedule::Repeating(vec![]);
     assert!(matches!(
-        plan_route(&runner, &PlannerRequest {
-            profile: bad_prof,
-            goal: Goal::Level { skill_id: "MelvorBase:Woodcutting".into(), level: 12, pin: None },
-            max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-        }, &tok),
+        plan_route(
+            &runner,
+            &PlannerRequest {
+                profile: bad_prof,
+                goal: Goal::Level {
+                    skill_id: "MelvorBase:Woodcutting".into(),
+                    level: 12,
+                    pin: None
+                },
+                max_upgrades: 1,
+                setup_hours: 1.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok
+        ),
         Err(SimError::InvalidSchedule(_))
     ));
     let empty_runner = SimRunner::new(Arc::new(GameCatalog::default()), PlayerProfile::default());
-    assert!(plan_route(&empty_runner, &PlannerRequest {
-        profile: PlayerProfile::default(),
-        goal: Goal::Next {},
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).is_err());
+    assert!(
+        plan_route(
+            &empty_runner,
+            &PlannerRequest {
+                profile: PlayerProfile::default(),
+                goal: Goal::Next {},
+                max_upgrades: 1,
+                setup_hours: 1.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok
+        )
+        .is_err()
+    );
 
     // 2. Agility shortcut & Thieving distraction & Combat skill level (search.rs:1140-1146, shop.rs:102, purchases.rs:332-336, 579-593, 734-744, 797-803)
-    for (sk, lv) in [("MelvorBase:Agility", 12), ("MelvorBase:Thieving", 12), ("MelvorBase:Attack", 12)] {
-        let rep = plan_route(&runner, &PlannerRequest {
-            profile: prof.clone(),
-            goal: Goal::Level { skill_id: sk.into(), level: lv, pin: None },
-            max_upgrades: 2, setup_hours: 2.0, excluded_skills: BTreeSet::new(), deep: false,
-        }, &tok).unwrap_or_else(|e| panic!("Level route failed for {sk}: {e:?}"));
+    for (sk, lv) in [
+        ("MelvorBase:Agility", 12),
+        ("MelvorBase:Thieving", 12),
+        ("MelvorBase:Attack", 12),
+    ] {
+        let rep = plan_route(
+            &runner,
+            &PlannerRequest {
+                profile: prof.clone(),
+                goal: Goal::Level {
+                    skill_id: sk.into(),
+                    level: lv,
+                    pin: None,
+                },
+                max_upgrades: 2,
+                setup_hours: 2.0,
+                excluded_skills: BTreeSet::new(),
+                deep: false,
+            },
+            &tok,
+        )
+        .unwrap_or_else(|e| panic!("Level route failed for {sk}: {e:?}"));
         assert!(rep.fastest.is_some(), "expected fastest route for {sk}");
     }
     let train_opts = combat_training_options(runner.catalog(), &prof, "MelvorBase:Attack");
@@ -4082,41 +5185,89 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
     // 3. Goal::Combat with prayers + other-area shop bonus + non-continuous AFK schedule (supplies.rs:1066-1069, ledger.rs:365, 378)
     let mut sched_prof = prof.clone();
     sched_prof.afk_schedule = AfkSchedule::Repeating(vec![1.0, 2.0]);
-    let cb_rep = plan_route(&runner, &PlannerRequest {
-        profile: sched_prof.clone(),
-        goal: Goal::Combat {
-            target: CombatTarget::EnemyInArea { enemy_id: "test:e_easy".into(), area_id: "test:area_easy".into() },
-            duration_hours: Some(0.5),
-            loadout_override: None,
-            fighting_slayer_task: false,
+    let cb_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: sched_prof.clone(),
+            goal: Goal::Combat {
+                target: CombatTarget::EnemyInArea {
+                    enemy_id: "test:e_easy".into(),
+                    area_id: "test:area_easy".into(),
+                },
+                duration_hours: Some(0.5),
+                loadout_override: None,
+                fighting_slayer_task: false,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("Goal::Combat with prayer succeeds");
+        &tok,
+    )
+    .expect("Goal::Combat with prayer succeeds");
     assert!(cb_rep.fastest.is_some());
 
     // 4. plan_combat_block error/edge cases (combat.rs:578, 582-585, 853, 1443, 1564-1567)
-    assert!(plan_combat_block(runner.catalog(), &prof, &CombatBlockRequest {
-        target: CombatTarget::Enemy("test:unknown".into()),
-        duration_hours: Some(0.25),
-        ..Default::default()
-    }, &tok).is_err());
-    assert!(plan_combat_block(runner.catalog(), &prof, &CombatBlockRequest {
-        target: CombatTarget::Enemy("test:e_locked".into()),
-        duration_hours: Some(0.25),
-        ..Default::default()
-    }, &tok).is_err());
-    let dark_plan = plan_combat_block(runner.catalog(), &prof, &CombatBlockRequest {
-        target: CombatTarget::EnemyInArea { enemy_id: "test:e_easy".into(), area_id: "test:area_dark".into() },
-        duration_hours: Some(0.25),
-        ..Default::default()
-    }, &tok).expect("dark area combat block succeeds");
-    assert!(!dark_plan.candidates.is_empty(), "expected dark area candidates");
-    let imm4_plan = plan_combat_block(runner.catalog(), &prof, &CombatBlockRequest {
-        target: CombatTarget::Dungeon("test:dg_imm4".into()),
-        duration_hours: Some(0.25),
-        ..Default::default()
-    }, &tok).expect("4-immune dungeon block reports immunity reasons");
-    assert!(!imm4_plan.candidates.is_empty(), "expected 4-immune dungeon candidate");
+    assert!(
+        plan_combat_block(
+            runner.catalog(),
+            &prof,
+            &CombatBlockRequest {
+                target: CombatTarget::Enemy("test:unknown".into()),
+                duration_hours: Some(0.25),
+                ..Default::default()
+            },
+            &tok
+        )
+        .is_err()
+    );
+    assert!(
+        plan_combat_block(
+            runner.catalog(),
+            &prof,
+            &CombatBlockRequest {
+                target: CombatTarget::Enemy("test:e_locked".into()),
+                duration_hours: Some(0.25),
+                ..Default::default()
+            },
+            &tok
+        )
+        .is_err()
+    );
+    let dark_plan = plan_combat_block(
+        runner.catalog(),
+        &prof,
+        &CombatBlockRequest {
+            target: CombatTarget::EnemyInArea {
+                enemy_id: "test:e_easy".into(),
+                area_id: "test:area_dark".into(),
+            },
+            duration_hours: Some(0.25),
+            ..Default::default()
+        },
+        &tok,
+    )
+    .expect("dark area combat block succeeds");
+    assert!(
+        !dark_plan.candidates.is_empty(),
+        "expected dark area candidates"
+    );
+    let imm4_plan = plan_combat_block(
+        runner.catalog(),
+        &prof,
+        &CombatBlockRequest {
+            target: CombatTarget::Dungeon("test:dg_imm4".into()),
+            duration_hours: Some(0.25),
+            ..Default::default()
+        },
+        &tok,
+    )
+    .expect("4-immune dungeon block reports immunity reasons");
+    assert!(
+        !imm4_plan.candidates.is_empty(),
+        "expected 4-immune dungeon candidate"
+    );
 
     // 5. evaluate_afk_schedule_plan covering planner/supplies/timeline.rs
     let cands = vec![
@@ -4124,7 +5275,9 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
             node_path_key: "wc".into(),
             item_id: "test:log".into(),
             activity_label: "WC".into(),
-            target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting { recipe_id: "test:wc".into() }),
+            target: ChainTarget::SkillAction(SkillActionTarget::Woodcutting {
+                recipe_id: "test:wc".into(),
+            }),
             loadout: SkillLoadout::default(),
             is_input_bounded: false,
         },
@@ -4132,7 +5285,10 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
             node_path_key: "cb".into(),
             item_id: "test:e_easy".into(),
             activity_label: "Combat".into(),
-            target: ChainTarget::Combat(CombatTarget::EnemyInArea { enemy_id: "test:e_easy".into(), area_id: "test:area_easy".into() }),
+            target: ChainTarget::Combat(CombatTarget::EnemyInArea {
+                enemy_id: "test:e_easy".into(),
+                area_id: "test:area_easy".into(),
+            }),
             loadout: prof.loadout_for_skill("MelvorBase:Combat"),
             is_input_bounded: true,
         },
@@ -4140,7 +5296,9 @@ fn planner_purchases_shortcuts_distractions_combat_and_timeline_matrix() {
             node_path_key: "other".into(),
             item_id: "test:log".into(),
             activity_label: "Item".into(),
-            target: ChainTarget::Item { item_id: "test:log".into() },
+            target: ChainTarget::Item {
+                item_id: "test:log".into(),
+            },
             loadout: SkillLoadout::default(),
             is_input_bounded: false,
         },
@@ -4177,103 +5335,211 @@ fn planner_next_payback_herblore_ranching_and_mastery_matrix() {
     c.mastery_guild_categories.insert("easy".into(), easy_cat());
 
     // Disabled equipment slot (account.rs:73-78) + 2 potion slots (account.rs:280-281) + shared gear across 2 skills (payback.rs:475-484)
-    c.equipment_slots.insert("MelvorBase:RingSlot2".into(), EquipmentSlot {
-        id: "MelvorBase:RingSlot2".into(),
-        display_name: "Ring2".into(),
-        fits_type: "MelvorBase:CombatEquipment".into(),
-        unlock_requirements: vec![],
-    });
-    for ps in ["test:ps_a", "test:ps_b"] {
-        c.toolbelt_slots.insert(ps.into(), ToolbeltSlot {
-            id: ps.into(),
-            display_name: ps.into(),
-            skill_id: Some("MelvorBase:Woodcutting".into()),
-            fits_type: "MelvorBase:Potion".into(),
+    c.equipment_slots.insert(
+        "MelvorBase:RingSlot2".into(),
+        EquipmentSlot {
+            id: "MelvorBase:RingSlot2".into(),
+            display_name: "Ring2".into(),
+            fits_type: "MelvorBase:CombatEquipment".into(),
             unlock_requirements: vec![],
-        });
+        },
+    );
+    for ps in ["test:ps_a", "test:ps_b"] {
+        c.toolbelt_slots.insert(
+            ps.into(),
+            ToolbeltSlot {
+                id: ps.into(),
+                display_name: ps.into(),
+                skill_id: Some("MelvorBase:Woodcutting".into()),
+                fits_type: "MelvorBase:Potion".into(),
+                unlock_requirements: vec![],
+            },
+        );
     }
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:ore".into(), plain_item("test:ore", 10));
-    c.items.insert("test:herb".into(), plain_item("test:herb", 5));
-    c.items.insert("test:pot1".into(), plain_item("test:pot1", 20));
-    c.items.insert("test:pot2".into(), plain_item("test:pot2", 40));
-    c.items.insert("test:wool".into(), plain_item("test:wool", 20));
-    c.items.insert("test:wool_byprod".into(), plain_item("test:wool_byprod", 5));
-    c.items.insert("test:treat".into(), plain_item("test:treat", 5));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:ore".into(), plain_item("test:ore", 10));
+    c.items
+        .insert("test:herb".into(), plain_item("test:herb", 5));
+    c.items
+        .insert("test:pot1".into(), plain_item("test:pot1", 20));
+    c.items
+        .insert("test:pot2".into(), plain_item("test:pot2", 40));
+    c.items
+        .insert("test:wool".into(), plain_item("test:wool", 20));
+    c.items
+        .insert("test:wool_byprod".into(), plain_item("test:wool_byprod", 5));
+    c.items
+        .insert("test:treat".into(), plain_item("test:treat", 5));
 
     let shared_xp = ModifierBundle {
-        global: vec![GlobalModifier { stat_group: "MelvorBase:SkillExperience".into(), value: 0.25, condition: None, scaling: None }],
+        global: vec![GlobalModifier {
+            stat_group: "MelvorBase:SkillExperience".into(),
+            value: 0.25,
+            condition: None,
+            scaling: None,
+        }],
         component: vec![],
         combat_effect: vec![],
     };
     // Shared nondepleting headgear giving global XP to BOTH Woodcutting & Mining -> payback.rs:475-484!
-    c.items.insert("test:shared_hat".into(), equip_item("test:shared_hat", 50, "MelvorBase:Head", None, Some(shared_xp.clone()), None));
-    c.items.insert("test:ring2_item".into(), equip_item("test:ring2_item", 50, "MelvorBase:RingSlot2", None, Some(shared_xp.clone()), None));
-    c.items.insert("test:wc_pot".into(), item("test:wc_pot", 5, ItemCapabilities {
-        toolbelt: Some(ToolbeltCapability {
-            fits_in_slot: "MelvorBase:Potion".into(),
-            requirements: vec![],
-            bonuses: Some(shared_xp.clone()),
-            can_equip_quantity: true,
-            consumes_on: vec![TypedData { kind: "MelvorBase:SkillAction".into(), data: json!({}) }],
-        }),
-        ..Default::default()
-    }));
+    c.items.insert(
+        "test:shared_hat".into(),
+        equip_item(
+            "test:shared_hat",
+            50,
+            "MelvorBase:Head",
+            None,
+            Some(shared_xp.clone()),
+            None,
+        ),
+    );
+    c.items.insert(
+        "test:ring2_item".into(),
+        equip_item(
+            "test:ring2_item",
+            50,
+            "MelvorBase:RingSlot2",
+            None,
+            Some(shared_xp.clone()),
+            None,
+        ),
+    );
+    c.items.insert(
+        "test:wc_pot".into(),
+        item(
+            "test:wc_pot",
+            5,
+            ItemCapabilities {
+                toolbelt: Some(ToolbeltCapability {
+                    fits_in_slot: "MelvorBase:Potion".into(),
+                    requirements: vec![],
+                    bonuses: Some(shared_xp.clone()),
+                    can_equip_quantity: true,
+                    consumes_on: vec![TypedData {
+                        kind: "MelvorBase:SkillAction".into(),
+                        data: json!({}),
+                    }],
+                }),
+                ..Default::default()
+            },
+        ),
+    );
     let mut sp_hat = shop_unlock("test:sp_hat", 20);
-    sp_hat.provides.items.push(ItemQty { item_id: "test:shared_hat".into(), quantity: 1 });
+    sp_hat.provides.items.push(ItemQty {
+        item_id: "test:shared_hat".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_hat.id.clone(), sp_hat);
 
-    c.woodcutting_recipes.insert("test:wc".into(), simple_wc_recipe("test:wc", "test:log", 20.0, 1000.0));
-    c.mining_recipes.insert("test:mine".into(), MiningRecipe {
-        id: "test:mine".into(),
-        display_name: "Mine".into(),
-        icon: String::new(),
-        category: None,
-        subcategory: None,
-        base_experience: 20.0,
-        base_interval: 1000.0,
-        base_product_chance: 1.0,
-        product: ItemQty { item_id: "test:ore".into(), quantity: 1 },
-        random_products_per_hit: vec![],
-        bar_item: None,
-        stone_item: None,
-        essence_item: None,
-        requirements: vec![],
-        display_requirements: vec![],
-    });
+    c.woodcutting_recipes.insert(
+        "test:wc".into(),
+        simple_wc_recipe("test:wc", "test:log", 20.0, 1000.0),
+    );
+    c.mining_recipes.insert(
+        "test:mine".into(),
+        MiningRecipe {
+            id: "test:mine".into(),
+            display_name: "Mine".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 20.0,
+            base_interval: 1000.0,
+            base_product_chance: 1.0,
+            product: ItemQty {
+                item_id: "test:ore".into(),
+                quantity: 1,
+            },
+            random_products_per_hit: vec![],
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
     simple_agility_course(&mut c, "test:agil", "test:obs", "test:tech", 10.0);
     if let Some(obs) = c.agility_obstacles.get_mut("test:obs") {
         obs.shortcut_costs = Some(CostBundle {
             items: vec![],
-            currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }],
+            currencies: vec![CurrencyQty {
+                currency_id: GP.into(),
+                quantity: 10,
+            }],
         });
     }
 
     // Astrology with minor+major nodes (account.rs:308-396, payback.rs:395-396)
-    c.astrology_nodes.insert("test:mn".into(), AstrologyNode {
-        id: "test:mn".into(), display_name: "MN".into(), node_type: "Minor".into(),
-        description: None, bonuses: Some(shared_xp.clone()), unlock_requirements: vec![],
-    });
-    c.astrology_nodes.insert("test:mj".into(), AstrologyNode {
-        id: "test:mj".into(), display_name: "MJ".into(), node_type: "Major".into(),
-        description: None, bonuses: Some(shared_xp.clone()), unlock_requirements: vec![],
-    });
-    c.astrology_constellations.insert("test:const_ok".into(), AstrologyConstellation {
-        id: "test:const_ok".into(), display_name: "ConstOk".into(), icon: String::new(),
-        category: None, base_experience: 15.0, base_interval: 1000.0, base_knowledge: 10.0,
-        minor_node_unlock_knowledge: vec![10], minor_nodes: vec!["test:mn".into()],
-        minor_nodes_per_major_node: 1, major_nodes: vec!["test:mj".into(), "test:missing_mj".into()],
-        star_nodes: vec![], events: vec![], entities: vec![], per_minor_node_bonuses: None,
-        requirements: vec![], secondary_requirements: vec![], display_requirements: vec![],
-    });
-    c.astrology_constellations.insert("test:const_zero".into(), AstrologyConstellation {
-        id: "test:const_zero".into(), display_name: "ConstZero".into(), icon: String::new(),
-        category: None, base_experience: 15.0, base_interval: 1000.0, base_knowledge: 0.0,
-        minor_node_unlock_knowledge: vec![10], minor_nodes: vec!["test:mn".into()],
-        minor_nodes_per_major_node: 1, major_nodes: vec![], star_nodes: vec![],
-        events: vec![], entities: vec![], per_minor_node_bonuses: None,
-        requirements: vec![], secondary_requirements: vec![], display_requirements: vec![],
-    });
+    c.astrology_nodes.insert(
+        "test:mn".into(),
+        AstrologyNode {
+            id: "test:mn".into(),
+            display_name: "MN".into(),
+            node_type: "Minor".into(),
+            description: None,
+            bonuses: Some(shared_xp.clone()),
+            unlock_requirements: vec![],
+        },
+    );
+    c.astrology_nodes.insert(
+        "test:mj".into(),
+        AstrologyNode {
+            id: "test:mj".into(),
+            display_name: "MJ".into(),
+            node_type: "Major".into(),
+            description: None,
+            bonuses: Some(shared_xp.clone()),
+            unlock_requirements: vec![],
+        },
+    );
+    c.astrology_constellations.insert(
+        "test:const_ok".into(),
+        AstrologyConstellation {
+            id: "test:const_ok".into(),
+            display_name: "ConstOk".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 15.0,
+            base_interval: 1000.0,
+            base_knowledge: 10.0,
+            minor_node_unlock_knowledge: vec![10],
+            minor_nodes: vec!["test:mn".into()],
+            minor_nodes_per_major_node: 1,
+            major_nodes: vec!["test:mj".into(), "test:missing_mj".into()],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.astrology_constellations.insert(
+        "test:const_zero".into(),
+        AstrologyConstellation {
+            id: "test:const_zero".into(),
+            display_name: "ConstZero".into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 15.0,
+            base_interval: 1000.0,
+            base_knowledge: 0.0,
+            minor_node_unlock_knowledge: vec![10],
+            minor_nodes: vec!["test:mn".into()],
+            minor_nodes_per_major_node: 1,
+            major_nodes: vec![],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
 
     // Woodcutting Mastery rank already earned & bonus for Goal::Next (payback.rs:537, 655, 671-672)
     add_rank(&mut c, "MelvorBase:Woodcutting", "wc_r1", 0.50);
@@ -4283,95 +5549,208 @@ fn planner_next_payback_herblore_ranching_and_mastery_matrix() {
         goal: Some(json!({"Type": "MelvorBase:WoodcuttingCutTree", "Data": {"Recipe": "test:wc", "MaxProgress": 2}})),
         condition_goal: None, has_trigger_goal: false, linked_task: None,
     });
-    c.mastery_guild_bonuses.insert("test:wc_b".into(), MasteryGuildBonus {
-        id: "test:wc_b".into(), skill_id: Some("MelvorBase:Woodcutting".into()), display_name: "WC Guild".into(),
-        requirements: vec![
-            req_level("MelvorBase:Woodcutting", 1),
-            Requirement { is_or: false, kind: RequirementKind::MasteryGuildRank { skill_id: "MelvorBase:Woodcutting".into(), rank_id: "wc_r1".into() } },
-        ],
-        custom_description: None,
-        rewards: MasteryGuildBonusRewards { items: vec![], currencies: vec![], bonuses: Some(shared_xp.clone()) },
-    });
+    c.mastery_guild_bonuses.insert(
+        "test:wc_b".into(),
+        MasteryGuildBonus {
+            id: "test:wc_b".into(),
+            skill_id: Some("MelvorBase:Woodcutting".into()),
+            display_name: "WC Guild".into(),
+            requirements: vec![
+                req_level("MelvorBase:Woodcutting", 1),
+                Requirement {
+                    is_or: false,
+                    kind: RequirementKind::MasteryGuildRank {
+                        skill_id: "MelvorBase:Woodcutting".into(),
+                        rank_id: "wc_r1".into(),
+                    },
+                },
+            ],
+            custom_description: None,
+            rewards: MasteryGuildBonusRewards {
+                items: vec![],
+                currencies: vec![],
+                bonuses: Some(shared_xp.clone()),
+            },
+        },
+    );
 
     // Herblore mastery with HerbloreBrewPotionGroup locked by ItemStatistic + Level (planner/search/herblore.rs:41-173)
     add_rank(&mut c, "MelvorBase:Herblore", "hb_r1", 0.50);
-    c.herblore_potion_groups.insert("test:pg1".into(), HerblorePotionGroup {
-        id: "test:pg1".into(), display_name: "PG1".into(), icon: String::new(),
-        category: None, requirements: vec![], display_requirements: vec![],
-    });
-    c.herblore_recipes.insert("test:hb_t1".into(), HerbloreRecipe {
-        id: "test:hb_t1".into(), display_name: "HB T1".into(), icon: String::new(),
-        category: None, subcategory: None, potion_group: Some("test:pg1".into()),
-        potency: Some("I".into()), potion_class: None,
-        base_experience: 60.0, base_preparing_interval: 250.0, base_heating_interval: 250.0,
-        base_stirring_interval: 250.0, base_bottling_interval: 250.0,
-        ingredients: CostBundle { items: vec![ItemQty { item_id: "test:herb".into(), quantity: 1 }], currencies: vec![] },
-        products: vec![chance_item("test:pot1", 1, 1.0)],
-        requirements: vec![], display_requirements: vec![],
-    });
-    c.herblore_recipes.insert("test:hb_t2".into(), HerbloreRecipe {
-        id: "test:hb_t2".into(), display_name: "HB T2".into(), icon: String::new(),
-        category: None, subcategory: None, potion_group: Some("test:pg1".into()),
-        potency: Some("II".into()), potion_class: None,
-        base_experience: 80.0, base_preparing_interval: 250.0, base_heating_interval: 250.0,
-        base_stirring_interval: 250.0, base_bottling_interval: 250.0,
-        ingredients: CostBundle { items: vec![ItemQty { item_id: "test:herb".into(), quantity: 1 }], currencies: vec![] },
-        products: vec![chance_item("test:pot2", 1, 1.0)],
-        requirements: vec![
-            Requirement {
-                is_or: false,
-                kind: RequirementKind::ItemStatistic {
-                    statistic_id: "MelvorBase:HerbloreItemGained".into(),
-                    item_id: "test:pot1".into(),
-                    value: 2.0,
-                },
+    c.herblore_potion_groups.insert(
+        "test:pg1".into(),
+        HerblorePotionGroup {
+            id: "test:pg1".into(),
+            display_name: "PG1".into(),
+            icon: String::new(),
+            category: None,
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.herblore_recipes.insert(
+        "test:hb_t1".into(),
+        HerbloreRecipe {
+            id: "test:hb_t1".into(),
+            display_name: "HB T1".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: Some("test:pg1".into()),
+            potency: Some("I".into()),
+            potion_class: None,
+            base_experience: 60.0,
+            base_preparing_interval: 250.0,
+            base_heating_interval: 250.0,
+            base_stirring_interval: 250.0,
+            base_bottling_interval: 250.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:herb".into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
             },
-            req_level("MelvorBase:Herblore", 12), // triggers herblore.rs:167-171 train_gates!
-        ],
-        display_requirements: vec![],
-    });
+            products: vec![chance_item("test:pot1", 1, 1.0)],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.herblore_recipes.insert(
+        "test:hb_t2".into(),
+        HerbloreRecipe {
+            id: "test:hb_t2".into(),
+            display_name: "HB T2".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            potion_group: Some("test:pg1".into()),
+            potency: Some("II".into()),
+            potion_class: None,
+            base_experience: 80.0,
+            base_preparing_interval: 250.0,
+            base_heating_interval: 250.0,
+            base_stirring_interval: 250.0,
+            base_bottling_interval: 250.0,
+            ingredients: CostBundle {
+                items: vec![ItemQty {
+                    item_id: "test:herb".into(),
+                    quantity: 1,
+                }],
+                currencies: vec![],
+            },
+            products: vec![chance_item("test:pot2", 1, 1.0)],
+            requirements: vec![
+                Requirement {
+                    is_or: false,
+                    kind: RequirementKind::ItemStatistic {
+                        statistic_id: "MelvorBase:HerbloreItemGained".into(),
+                        item_id: "test:pot1".into(),
+                        value: 2.0,
+                    },
+                },
+                req_level("MelvorBase:Herblore", 12), // triggers herblore.rs:167-171 train_gates!
+            ],
+            display_requirements: vec![],
+        },
+    );
     c.mastery_guild_tasks.insert("test:hb_task".into(), MasteryGuildTask {
         id: "test:hb_task".into(), skill_id: Some("MelvorBase:Herblore".into()), category: "easy".into(),
         custom_description: None,
         goal: Some(json!({"Type": "MelvorBase:HerbloreBrewPotionGroup", "Data": {"PotionGroup": "test:pg1", "Potency": "II", "MaxProgress": 2}})),
         condition_goal: None, has_trigger_goal: false, linked_task: None,
     });
-    c.mastery_guild_tasks.insert("test:hb_other".into(), MasteryGuildTask {
-        id: "test:hb_other".into(), skill_id: Some("MelvorBase:Herblore".into()), category: "easy".into(),
-        custom_description: None, goal: None, condition_goal: None, has_trigger_goal: false, linked_task: None,
-    });
+    c.mastery_guild_tasks.insert(
+        "test:hb_other".into(),
+        MasteryGuildTask {
+            id: "test:hb_other".into(),
+            skill_id: Some("MelvorBase:Herblore".into()),
+            category: "easy".into(),
+            custom_description: None,
+            goal: None,
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
 
     // Ranching mastery with locked Level & RanchingPetAnimal tasks + locked enclosure (planner/search/pens.rs:239-298, planner/mastery/passive.rs)
     add_rank(&mut c, "MelvorBase:Ranching", "rn_r1", 0.50);
-    c.ranching_lands.insert("test:land1".into(), RanchingLand {
-        id: "test:land1".into(), display_name: "Land1".into(), icon: String::new(),
-        costs: CostBundle::default(), requirements: vec![], display_requirements: vec![],
-    });
-    c.ranching_enclosures.insert("test:enc1".into(), RanchingEnclosure {
-        id: "test:enc1".into(), display_name: "Enc1".into(), icon: String::new(),
-        category: None, animals: vec!["test:goat".into()], animal_limit: 4,
-        costs: CostBundle { items: vec![], currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 10 }] },
-        upgrades_to: None, requirements: vec![req_level("MelvorBase:Woodcutting", 11)], display_requirements: vec![],
-    });
-    c.ranching_animals.insert("test:goat".into(), RanchingAnimal {
-        id: "test:goat".into(), display_name: "Goat".into(), display_name_plural: None,
-        icon: String::new(), category: None, base_experience: 40.0,
-        purchase_costs: CostBundle::default(), base_variant_interval: 60_000.0,
-        lifespan_interval: 3_600_000.0, product_interval: 300_000.0,
-        base_variant: None, variants: vec![],
-        products: vec![ItemQty { item_id: "test:wool".into(), quantity: 2 }],
-        eats: vec![],
-        treats: vec![RanchingTreat { item_id: "test:treat".into(), quantity: 1, satisfaction: 20.0 }],
-        requires_pets: true,
-        pack_satisfaction_bonuses: vec![],
-        requirements: vec![], display_requirements: vec![],
-    });
-    c.mastery_guild_tasks.insert("test:rn_pet".into(), MasteryGuildTask {
-        id: "test:rn_pet".into(), skill_id: Some("MelvorBase:Ranching".into()), category: "easy".into(),
-        custom_description: None,
-        goal: Some(json!({"Type": "MelvorBase:RanchingPetAnimal", "Data": {"MaxProgress": 1}})),
-        condition_goal: None, has_trigger_goal: false, linked_task: None,
-    });
+    c.ranching_lands.insert(
+        "test:land1".into(),
+        RanchingLand {
+            id: "test:land1".into(),
+            display_name: "Land1".into(),
+            icon: String::new(),
+            costs: CostBundle::default(),
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.ranching_enclosures.insert(
+        "test:enc1".into(),
+        RanchingEnclosure {
+            id: "test:enc1".into(),
+            display_name: "Enc1".into(),
+            icon: String::new(),
+            category: None,
+            animals: vec!["test:goat".into()],
+            animal_limit: 4,
+            costs: CostBundle {
+                items: vec![],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 10,
+                }],
+            },
+            upgrades_to: None,
+            requirements: vec![req_level("MelvorBase:Woodcutting", 11)],
+            display_requirements: vec![],
+        },
+    );
+    c.ranching_animals.insert(
+        "test:goat".into(),
+        RanchingAnimal {
+            id: "test:goat".into(),
+            display_name: "Goat".into(),
+            display_name_plural: None,
+            icon: String::new(),
+            category: None,
+            base_experience: 40.0,
+            purchase_costs: CostBundle::default(),
+            base_variant_interval: 60_000.0,
+            lifespan_interval: 3_600_000.0,
+            product_interval: 300_000.0,
+            base_variant: None,
+            variants: vec![],
+            products: vec![ItemQty {
+                item_id: "test:wool".into(),
+                quantity: 2,
+            }],
+            eats: vec![],
+            treats: vec![RanchingTreat {
+                item_id: "test:treat".into(),
+                quantity: 1,
+                satisfaction: 20.0,
+            }],
+            requires_pets: true,
+            pack_satisfaction_bonuses: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.mastery_guild_tasks.insert(
+        "test:rn_pet".into(),
+        MasteryGuildTask {
+            id: "test:rn_pet".into(),
+            skill_id: Some("MelvorBase:Ranching".into()),
+            category: "easy".into(),
+            custom_description: None,
+            goal: Some(json!({"Type": "MelvorBase:RanchingPetAnimal", "Data": {"MaxProgress": 1}})),
+            condition_goal: None,
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
     c.mastery_guild_tasks.insert("test:rn_lv".into(), MasteryGuildTask {
         id: "test:rn_lv".into(), skill_id: Some("MelvorBase:Ranching".into()), category: "easy".into(),
         custom_description: None,
@@ -4401,77 +5780,116 @@ fn planner_next_payback_herblore_ranching_and_mastery_matrix() {
     prof.owned_pool.set_consumable_quantity("test:wc_pot", 50);
     // Equip extra consumable on Woodcutting so payback.rs:118-124 strips it
     let mut wlo = SkillLoadout::default();
-    wlo.extra_consumables.insert("test:ps_a".into(), ConsumableSlotConfig::new("test:wc_pot", DepletionMode::Deplete));
-    prof.skill_loadouts.insert("MelvorBase:Woodcutting".into(), wlo);
+    wlo.extra_consumables.insert(
+        "test:ps_a".into(),
+        ConsumableSlotConfig::new("test:wc_pot", DepletionMode::Deplete),
+    );
+    prof.skill_loadouts
+        .insert("MelvorBase:Woodcutting".into(), wlo);
     prof.afk_schedule = AfkSchedule::Repeating(vec![4.0, 8.0]);
 
     let runner = SimRunner::new(Arc::new(c), prof.clone());
     let tok = SimJobToken::new();
 
     // 1. Goal::Next {} (payback.rs:118-124, 395-396, 475-484, 516, 655, 671-672; account.rs:14, 73-78, 280-281, 308-396; next.rs:423)
-    let next_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Next {},
-        max_upgrades: 2,
-        setup_hours: 4.0,
-        excluded_skills: BTreeSet::from(["MelvorBase:Combat".into()]),
-        deep: false,
-    }, &tok).expect("Goal::Next succeeds");
+    let next_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Next {},
+            max_upgrades: 2,
+            setup_hours: 4.0,
+            excluded_skills: BTreeSet::from(["MelvorBase:Combat".into()]),
+            deep: false,
+        },
+        &tok,
+    )
+    .expect("Goal::Next succeeds");
     assert!(next_rep.next.is_some());
 
     // 2. Goal::Mastery for Herblore (herblore.rs:41-173)
-    let hb_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Mastery {
-            skill_id: "MelvorBase:Herblore".into(),
-            rank_id: Some("hb_r1".into()),
-            min_thieving_success_chance: None,
+    let hb_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Herblore".into(),
+                rank_id: Some("hb_r1".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 2,
+            setup_hours: 4.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 2,
-        setup_hours: 4.0,
-        excluded_skills: BTreeSet::new(),
-        deep: false,
-    }, &tok).expect("Herblore mastery route succeeds");
+        &tok,
+    )
+    .expect("Herblore mastery route succeeds");
     assert!(hb_rep.fastest.is_some());
 
     // 3. Goal::Mastery for Ranching (pens.rs:239-298, passive.rs:486)
-    let rn_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Mastery {
-            skill_id: "MelvorBase:Ranching".into(),
-            rank_id: Some("rn_r1".into()),
-            min_thieving_success_chance: None,
+    let rn_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Ranching".into(),
+                rank_id: Some("rn_r1".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 2,
+            setup_hours: 4.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 2,
-        setup_hours: 4.0,
-        excluded_skills: BTreeSet::new(),
-        deep: false,
-    }, &tok).expect("Ranching mastery route succeeds");
+        &tok,
+    )
+    .expect("Ranching mastery route succeeds");
     assert!(rn_rep.fastest.is_some() || !rn_rep.rejected.is_empty());
 
     // 4. Goal::Mastery already unlocked (planner/mastery.rs:575) & no tasks (planner/mastery.rs:259)
     let mut done_prof = prof.clone();
-    done_prof.mastery_guild_ranks.entry("MelvorBase:Woodcutting".into()).or_default().insert("wc_r1".into());
-    let done_rep = plan_route(&runner, &PlannerRequest {
-        profile: done_prof,
-        goal: Goal::Mastery {
-            skill_id: "MelvorBase:Woodcutting".into(),
-            rank_id: Some("wc_r1".into()),
-            min_thieving_success_chance: None,
+    done_prof
+        .mastery_guild_ranks
+        .entry("MelvorBase:Woodcutting".into())
+        .or_default()
+        .insert("wc_r1".into());
+    let done_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: done_prof,
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Woodcutting".into(),
+                rank_id: Some("wc_r1".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("already unlocked mastery rank succeeds");
+        &tok,
+    )
+    .expect("already unlocked mastery rank succeeds");
     assert!(done_rep.fastest.is_some());
 
-    let no_tasks_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof,
-        goal: Goal::Mastery {
-            skill_id: "MelvorBase:Mining".into(),
-            rank_id: Some("mn_r1".into()),
-            min_thieving_success_chance: None,
+    let no_tasks_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof,
+            goal: Goal::Mastery {
+                skill_id: "MelvorBase:Mining".into(),
+                rank_id: Some("mn_r1".into()),
+                min_thieving_success_chance: None,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
         },
-        max_upgrades: 1, setup_hours: 1.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("no-tasks mastery returns clean report");
+        &tok,
+    )
+    .expect("no-tasks mastery returns clean report");
     assert!(no_tasks_rep.fastest.is_some());
 }
 
@@ -4497,41 +5915,59 @@ fn planner_circular_prereq_quest_claim_and_mastery_wide_payout_discoveries() {
     add_rank(&mut c, "MelvorBase:Mining", "m_r1", 0.50);
     add_rank(&mut c, "MelvorBase:Hunting", "h_r1", 0.50);
 
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:ore".into(), plain_item("test:ore", 10));
-    c.items.insert("test:plank".into(), plain_item("test:plank", 25));
-    c.items.insert("test:hide".into(), plain_item("test:hide", 20));
-    c.items.insert("test:rare_item".into(), plain_item("test:rare_item", 100));
-    c.items.insert("test:wide_drop".into(), plain_item("test:wide_drop", 5));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:ore".into(), plain_item("test:ore", 10));
+    c.items
+        .insert("test:plank".into(), plain_item("test:plank", 25));
+    c.items
+        .insert("test:hide".into(), plain_item("test:hide", 20));
+    c.items
+        .insert("test:rare_item".into(), plain_item("test:rare_item", 100));
+    c.items
+        .insert("test:wide_drop".into(), plain_item("test:wide_drop", 5));
 
     // Circular level prerequisites: WC tree requires Mining 15, Mining rock requires WC 15
     // -> hits planner/search.rs:623-626 ("Circular level prerequisite")
     let mut wc_circ = simple_wc_recipe("test:wc_circ", "test:log", 20.0, 1000.0);
-    wc_circ.requirements.push(req_level("MelvorBase:Mining", 15));
+    wc_circ
+        .requirements
+        .push(req_level("MelvorBase:Mining", 15));
     c.woodcutting_recipes.insert(wc_circ.id.clone(), wc_circ);
 
-    c.mining_recipes.insert("test:mine_circ".into(), MiningRecipe {
-        id: "test:mine_circ".into(),
-        display_name: "Circ Rock".into(),
-        icon: String::new(),
-        category: None,
-        subcategory: None,
-        base_experience: 20.0,
-        base_interval: 1000.0,
-        base_product_chance: 1.0,
-        product: ItemQty { item_id: "test:ore".into(), quantity: 40 }, // len > 32 for payout.rs:74!
-        random_products_per_hit: vec![],
-        bar_item: None,
-        stone_item: None,
-        essence_item: None,
-        requirements: vec![req_level("MelvorBase:Woodcutting", 15)],
-        display_requirements: vec![],
-    });
+    c.mining_recipes.insert(
+        "test:mine_circ".into(),
+        MiningRecipe {
+            id: "test:mine_circ".into(),
+            display_name: "Circ Rock".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 20.0,
+            base_interval: 1000.0,
+            base_product_chance: 1.0,
+            product: ItemQty {
+                item_id: "test:ore".into(),
+                quantity: 40,
+            }, // len > 32 for payout.rs:74!
+            random_products_per_hit: vec![],
+            bar_item: None,
+            stone_item: None,
+            essence_item: None,
+            requirements: vec![req_level("MelvorBase:Woodcutting", 15)],
+            display_requirements: vec![],
+        },
+    );
     // Wide payout (>32) mastery task (mastery/payout.rs:74) using doubling so outcomes span 0..=80
     let mut sp_dbl = shop_unlock("test:sp_dbl", 0);
     sp_dbl.provides.bonuses = Some(ModifierBundle {
         global: vec![],
-        component: vec![comp_mod("MelvorBase:SkillAction", "FlatDoublingChance", 0.5)],
+        component: vec![comp_mod(
+            "MelvorBase:SkillAction",
+            "FlatDoublingChance",
+            0.5,
+        )],
         combat_effect: vec![],
     });
     c.shop_purchases.insert(sp_dbl.id.clone(), sp_dbl);
@@ -4550,96 +5986,142 @@ fn planner_circular_prereq_quest_claim_and_mastery_wide_payout_discoveries() {
     });
 
     // Claimable quest unlocking a shop purchase that unlocks a fast Crafting recipe -> hits planner/mod.rs:821-843 & planner/purchases.rs:415
-    c.quests.insert("test:q_claim".into(), Quest {
-        id: "test:q_claim".into(),
-        display_name: "Claimable Quest".into(),
-        description: None,
-        category: None,
-        step_count: 1,
-        ignore_completion: false,
-        steps: vec![QuestStep { id: "s0".into(), description: None, completed_description: None, tasks: vec![] }],
-        visual_required: Default::default(),
-        visual_recommended: Default::default(),
-        rewards: QuestRewards {
-            items: vec![ItemQty { item_id: "test:log".into(), quantity: 50 }],
-            currencies: vec![CurrencyQty { currency_id: GP.into(), quantity: 500 }],
-            custom_rewards: None,
+    c.quests.insert(
+        "test:q_claim".into(),
+        Quest {
+            id: "test:q_claim".into(),
+            display_name: "Claimable Quest".into(),
+            description: None,
+            category: None,
+            step_count: 1,
+            ignore_completion: false,
+            steps: vec![QuestStep {
+                id: "s0".into(),
+                description: None,
+                completed_description: None,
+                tasks: vec![],
+            }],
+            visual_required: Default::default(),
+            visual_recommended: Default::default(),
+            rewards: QuestRewards {
+                items: vec![ItemQty {
+                    item_id: "test:log".into(),
+                    quantity: 50,
+                }],
+                currencies: vec![CurrencyQty {
+                    currency_id: GP.into(),
+                    quantity: 500,
+                }],
+                custom_rewards: None,
+            },
+            requirements: vec![],
+            display_requirements: vec![],
         },
-        requirements: vec![],
-        display_requirements: vec![],
-    });
+    );
     let mut sp_quest_gate = shop_unlock("test:sp_qgate", 10);
     sp_quest_gate.requirements.push(Requirement {
         is_or: false,
-        kind: RequirementKind::QuestComplete { quest_id: "test:q_claim".into() },
+        kind: RequirementKind::QuestComplete {
+            quest_id: "test:q_claim".into(),
+        },
     });
-    c.shop_purchases.insert(sp_quest_gate.id.clone(), sp_quest_gate);
-    let mut art_qgate = simple_artisan_recipe("test:art_qgate", "MelvorBase:Crafting", "test:log", "test:plank", 40.0, 500.0);
+    c.shop_purchases
+        .insert(sp_quest_gate.id.clone(), sp_quest_gate);
+    let mut art_qgate = simple_artisan_recipe(
+        "test:art_qgate",
+        "MelvorBase:Crafting",
+        "test:log",
+        "test:plank",
+        40.0,
+        500.0,
+    );
     art_qgate.requirements.push(req_shop("test:sp_qgate"));
     c.artisan_recipes.insert(art_qgate.id.clone(), art_qgate);
 
     // Hunting animal referencing an unknown species + valid rare species (mastery/training/discoveries.rs:81)
-    c.hunting_animal_species.insert("test:sp_good".into(), HuntingAnimalSpecies {
-        id: "test:sp_good".into(),
-        display_name: "Good Rare".into(),
-        icon: String::new(),
-        extra_products: vec![chance_item("test:rare_item", 1, 0.5)],
-        requirements: vec![],
-    });
-    c.hunting_animals.insert("test:fox".into(), HuntingAnimal {
-        id: "test:fox".into(),
-        display_name: "Fox".into(),
-        icon: String::new(),
-        location: "loc".into(),
-        tool: None,
-        preferred_bait: None,
-        bait_modifier_template: vec![],
-        trap_type: None,
-        base_experience: 20.0,
-        log_to_journal: true,
-        base_journal_tracking_experience: 5.0,
-        base_journal_trapping_experience: 5.0,
-        base_min_tracking_steps: 1,
-        base_max_tracking_steps: 1,
-        base_min_track_interval: 1000.0,
-        base_max_track_interval: 1000.0,
-        base_min_trap_interval: 1000.0,
-        base_max_trap_interval: 1000.0,
-        base_track_success_chance: 1.0,
-        base_trap_success_chance: 1.0,
-        products: vec![chance_item("test:hide", 1, 1.0)],
-        surveying_products: vec![],
-        rare_species: vec![
-            WeightedSpeciesRef { species_id: "test:sp_missing".into(), weight: 1.0 },
-            WeightedSpeciesRef { species_id: "test:sp_good".into(), weight: 1.0 },
-        ],
-        base_rare_species_chance: 0.25,
-        enable_trapless: false,
-        trapless_bonuses: vec![],
-        trapless_requirements: vec![],
-        requirements: vec![],
-        display_requirements: vec![],
-    });
-    c.mastery_guild_tasks.insert("test:h_disc_sp".into(), MasteryGuildTask {
-        id: "test:h_disc_sp".into(),
-        skill_id: Some("MelvorBase:Hunting".into()),
-        category: "easy".into(),
-        custom_description: None,
-        goal: None,
-        condition_goal: Some(json!({"Type": "MelvorBase:HuntingUniqueRareSpeciesFound", "Data": {"Count": 1}})),
-        has_trigger_goal: false,
-        linked_task: None,
-    });
-    c.mastery_guild_tasks.insert("test:h_disc_item".into(), MasteryGuildTask {
-        id: "test:h_disc_item".into(),
-        skill_id: Some("MelvorBase:Hunting".into()),
-        category: "easy".into(),
-        custom_description: None,
-        goal: None,
-        condition_goal: Some(json!({"Type": "MelvorBase:HuntingUniqueRareItemsFound", "Data": {"Count": 1}})),
-        has_trigger_goal: false,
-        linked_task: None,
-    });
+    c.hunting_animal_species.insert(
+        "test:sp_good".into(),
+        HuntingAnimalSpecies {
+            id: "test:sp_good".into(),
+            display_name: "Good Rare".into(),
+            icon: String::new(),
+            extra_products: vec![chance_item("test:rare_item", 1, 0.5)],
+            requirements: vec![],
+        },
+    );
+    c.hunting_animals.insert(
+        "test:fox".into(),
+        HuntingAnimal {
+            id: "test:fox".into(),
+            display_name: "Fox".into(),
+            icon: String::new(),
+            location: "loc".into(),
+            tool: None,
+            preferred_bait: None,
+            bait_modifier_template: vec![],
+            trap_type: None,
+            base_experience: 20.0,
+            log_to_journal: true,
+            base_journal_tracking_experience: 5.0,
+            base_journal_trapping_experience: 5.0,
+            base_min_tracking_steps: 1,
+            base_max_tracking_steps: 1,
+            base_min_track_interval: 1000.0,
+            base_max_track_interval: 1000.0,
+            base_min_trap_interval: 1000.0,
+            base_max_trap_interval: 1000.0,
+            base_track_success_chance: 1.0,
+            base_trap_success_chance: 1.0,
+            products: vec![chance_item("test:hide", 1, 1.0)],
+            surveying_products: vec![],
+            rare_species: vec![
+                WeightedSpeciesRef {
+                    species_id: "test:sp_missing".into(),
+                    weight: 1.0,
+                },
+                WeightedSpeciesRef {
+                    species_id: "test:sp_good".into(),
+                    weight: 1.0,
+                },
+            ],
+            base_rare_species_chance: 0.25,
+            enable_trapless: false,
+            trapless_bonuses: vec![],
+            trapless_requirements: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    c.mastery_guild_tasks.insert(
+        "test:h_disc_sp".into(),
+        MasteryGuildTask {
+            id: "test:h_disc_sp".into(),
+            skill_id: Some("MelvorBase:Hunting".into()),
+            category: "easy".into(),
+            custom_description: None,
+            goal: None,
+            condition_goal: Some(
+                json!({"Type": "MelvorBase:HuntingUniqueRareSpeciesFound", "Data": {"Count": 1}}),
+            ),
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
+    c.mastery_guild_tasks.insert(
+        "test:h_disc_item".into(),
+        MasteryGuildTask {
+            id: "test:h_disc_item".into(),
+            skill_id: Some("MelvorBase:Hunting".into()),
+            category: "easy".into(),
+            custom_description: None,
+            goal: None,
+            condition_goal: Some(
+                json!({"Type": "MelvorBase:HuntingUniqueRareItemsFound", "Data": {"Count": 1}}),
+            ),
+            has_trigger_goal: false,
+            linked_task: None,
+        },
+    );
 
     c.acquisition_index = AcquisitionIndex::build(&c);
 
@@ -4653,20 +6135,44 @@ fn planner_circular_prereq_quest_claim_and_mastery_wide_payout_discoveries() {
     let tok = SimJobToken::new();
 
     // 1. Circular level prerequisite for Woodcutting <-> Mining (search.rs:623-626)
-    let circ_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Item { item_id: "test:log".into(), quantity: 500, final_bank: false },
-        max_upgrades: 2, setup_hours: 2.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("circular prereq returns clean rejected report");
+    let circ_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Item {
+                item_id: "test:log".into(),
+                quantity: 500,
+                final_bank: false,
+            },
+            max_upgrades: 2,
+            setup_hours: 2.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        },
+        &tok,
+    )
+    .expect("circular prereq returns clean rejected report");
     assert!(circ_rep.fastest.is_none());
     assert!(!circ_rep.rejected.is_empty());
 
     // 2. Op::Claim quest reward unlocking shop purchase for Crafting (planner/mod.rs:821-843, purchases.rs:415)
-    let claim_rep = plan_route(&runner, &PlannerRequest {
-        profile: prof.clone(),
-        goal: Goal::Item { item_id: "test:plank".into(), quantity: 5, final_bank: true },
-        max_upgrades: 2, setup_hours: 2.0, excluded_skills: BTreeSet::new(), deep: false,
-    }, &tok).expect("quest claim route succeeds");
+    let claim_rep = plan_route(
+        &runner,
+        &PlannerRequest {
+            profile: prof.clone(),
+            goal: Goal::Item {
+                item_id: "test:plank".into(),
+                quantity: 5,
+                final_bank: true,
+            },
+            max_upgrades: 2,
+            setup_hours: 2.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        },
+        &tok,
+    )
+    .expect("quest claim route succeeds");
     assert!(claim_rep.fastest.is_some());
 
     // 3. Wide payout (>32) on Mining (mastery/payout.rs:74) with level 20 unlocked
@@ -4687,7 +6193,12 @@ fn planner_circular_prereq_quest_claim_and_mastery_wide_payout_discoveries() {
         &tok,
     )
     .expect("wide payout mining mastery succeeds");
-    assert!(m_rep.all_tasks.iter().any(|t| t.task_id == "test:m_wide" && t.status == MasteryTaskStatus::Ready));
+    assert!(
+        m_rep
+            .all_tasks
+            .iter()
+            .any(|t| t.task_id == "test:m_wide" && t.status == MasteryTaskStatus::Ready)
+    );
 
     // 4. Hunting discoveries with unknown species ID (mastery/training/discoveries.rs:81)
     let h_rep = plan_mastery_rush(
@@ -4714,43 +6225,110 @@ fn runner_sourcing_production_bundles_and_combat_ranking_safety_guard() {
     add_skill(&mut c, "MelvorBase:Woodcutting", "Woodcutting");
     add_skill(&mut c, "MelvorBase:Crafting", "Crafting");
 
-    c.items.insert("test:log".into(), plain_item("test:log", 10));
-    c.items.insert("test:plank".into(), plain_item("test:plank", 40));
-    c.items.insert("test:box".into(), plain_item("test:box", 100));
-    c.items.insert("test:food".into(), food_item("test:food", 10, 40));
+    c.items
+        .insert("test:log".into(), plain_item("test:log", 10));
+    c.items
+        .insert("test:plank".into(), plain_item("test:plank", 40));
+    c.items
+        .insert("test:box".into(), plain_item("test:box", 100));
+    c.items
+        .insert("test:food".into(), food_item("test:food", 10, 40));
 
     // Multi-source item graph for runner/production.rs & runner/sourcing/bundles.rs
-    c.woodcutting_recipes.insert("test:wc1".into(), simple_wc_recipe("test:wc1", "test:log", 15.0, 1000.0));
-    c.woodcutting_recipes.insert("test:wc2".into(), simple_wc_recipe("test:wc2", "test:log", 10.0, 2500.0));
+    c.woodcutting_recipes.insert(
+        "test:wc1".into(),
+        simple_wc_recipe("test:wc1", "test:log", 15.0, 1000.0),
+    );
+    c.woodcutting_recipes.insert(
+        "test:wc2".into(),
+        simple_wc_recipe("test:wc2", "test:log", 10.0, 2500.0),
+    );
     c.artisan_recipes.insert(
         "test:mk_plank".into(),
-        simple_artisan_recipe("test:mk_plank", "MelvorBase:Crafting", "test:log", "test:plank", 20.0, 1000.0),
+        simple_artisan_recipe(
+            "test:mk_plank",
+            "MelvorBase:Crafting",
+            "test:log",
+            "test:plank",
+            20.0,
+            1000.0,
+        ),
     );
-    let mut mk_box = simple_artisan_recipe("test:mk_box", "MelvorBase:Crafting", "test:plank", "test:box", 30.0, 1000.0);
-    mk_box.ingredients.items.push(ItemQty { item_id: "test:log".into(), quantity: 2 });
+    let mut mk_box = simple_artisan_recipe(
+        "test:mk_box",
+        "MelvorBase:Crafting",
+        "test:plank",
+        "test:box",
+        30.0,
+        1000.0,
+    );
+    mk_box.ingredients.items.push(ItemQty {
+        item_id: "test:log".into(),
+        quantity: 2,
+    });
     c.artisan_recipes.insert(mk_box.id.clone(), mk_box);
     let mut sp_log = shop_unlock("test:sp_log", 5);
     sp_log.default_buy_limit = 0;
-    sp_log.provides.items.push(ItemQty { item_id: "test:log".into(), quantity: 1 });
+    sp_log.provides.items.push(ItemQty {
+        item_id: "test:log".into(),
+        quantity: 1,
+    });
     c.shop_purchases.insert(sp_log.id.clone(), sp_log);
 
     // Combat ranking with safe shield base vs stronger owned 2H weapon
     c.items.insert(
         "test:sword_1h".into(),
-        combat_weapon("test:sword_1h", 20, "MelvorBase:Melee", false, "MelvorBase:MeleeStrengthBonus", 20.0, 0.0, None, None),
+        combat_weapon(
+            "test:sword_1h",
+            20,
+            "MelvorBase:Melee",
+            false,
+            "MelvorBase:MeleeStrengthBonus",
+            20.0,
+            0.0,
+            None,
+            None,
+        ),
     );
     let mut shield = equip_item("test:shield", 20, "MelvorBase:Offhand", None, None, None);
-    shield.capabilities.equipment.as_mut().unwrap().stats.stats.insert("MelvorBase:Protection".into(), 1000.0);
-    shield.capabilities.equipment.as_mut().unwrap().stats.stats.insert("MelvorBase:DamageReduction".into(), 50.0);
+    shield
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:Protection".into(), 1000.0);
+    shield
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .stats
+        .stats
+        .insert("MelvorBase:DamageReduction".into(), 50.0);
     c.items.insert(shield.id.clone(), shield);
     c.items.insert(
         "test:gs_2h".into(),
-        combat_weapon("test:gs_2h", 50, "MelvorBase:Melee", true, "MelvorBase:MeleeStrengthBonus", 120.0, 0.0, None, None),
+        combat_weapon(
+            "test:gs_2h",
+            50,
+            "MelvorBase:Melee",
+            true,
+            "MelvorBase:MeleeStrengthBonus",
+            120.0,
+            0.0,
+            None,
+            None,
+        ),
     );
 
     let e_spiky = enemy("test:e_spiky", 40, 45, 50, 90.0, 1500.0);
     c.enemies.insert(e_spiky.id.clone(), e_spiky);
-    c.combat_areas.insert("test:area_s".into(), combat_area("test:area_s", vec!["test:e_spiky"], 0));
+    c.combat_areas.insert(
+        "test:area_s".into(),
+        combat_area("test:area_s", vec!["test:e_spiky"], 0),
+    );
 
     let mut prof = PlayerProfile::default();
     set_all_levels(&c, &mut prof, 30);
@@ -4766,9 +6344,14 @@ fn runner_sourcing_production_bundles_and_combat_ranking_safety_guard() {
     prof.owned_pool.set_bank_quantity("test:food", 50);
     prof.owned_pool.set_consumable_quantity("test:food", 50);
     let mut clo = SkillLoadout::default();
-    clo.equipment.insert("MelvorBase:Weapon".into(), "test:sword_1h".into());
-    clo.equipment.insert("MelvorBase:Offhand".into(), "test:shield".into());
-    clo.food = Some(ConsumableSlotConfig::new("test:food", DepletionMode::Deplete));
+    clo.equipment
+        .insert("MelvorBase:Weapon".into(), "test:sword_1h".into());
+    clo.equipment
+        .insert("MelvorBase:Offhand".into(), "test:shield".into());
+    clo.food = Some(ConsumableSlotConfig::new(
+        "test:food",
+        DepletionMode::Deplete,
+    ));
     prof.skill_loadouts.insert("MelvorBase:Combat".into(), clo);
 
     let runner = SimRunner::new(Arc::new(c), prof.clone());
@@ -4776,11 +6359,18 @@ fn runner_sourcing_production_bundles_and_combat_ranking_safety_guard() {
 
     // Multi-source bundled sourcing in TargetQuantity and MaxFromStock
     for mode in [CalcMode::TargetQuantity(10), CalcMode::MaxFromStock] {
-        let mut req = ChainRequest::new(prof.clone(), ChainTarget::Item { item_id: "test:box".into() });
+        let mut req = ChainRequest::new(
+            prof.clone(),
+            ChainTarget::Item {
+                item_id: "test:box".into(),
+            },
+        );
         req.mode = mode;
         req.stage1_trials = 2;
         req.stage2_trials = 4;
-        let rep = runner.run_chain_two_stage(&req, &tok, |_| {}).expect("box chain succeeds");
+        let rep = runner
+            .run_chain_two_stage(&req, &tok, |_| {})
+            .expect("box chain succeeds");
         assert!(rep.wall_clock_hours >= 0.0);
     }
 

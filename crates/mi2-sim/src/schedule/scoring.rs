@@ -24,9 +24,7 @@ pub(super) struct Rank {
 
 pub(super) fn is_meaningful(root_active: f64, root_cap: f64, cycle_hours: f64) -> bool {
     let scale = 24. / cycle_hours.max(1e-9);
-    root_cap > 1e-9
-        && root_active + 1e-9 >= root_cap * 0.25
-        && root_active * scale + 1e-9 >= 0.25
+    root_cap > 1e-9 && root_active + 1e-9 >= root_cap * 0.25 && root_active * scale + 1e-9 >= 0.25
 }
 
 fn block_productive(b: &SessionBlockAssignment) -> bool {
@@ -77,8 +75,8 @@ pub(super) fn rank(
         root_xp = eval.true_target_xp_per_day * eval.cycle_hours / 24.;
     }
     let scale = 24. / eval.cycle_hours.max(1e-9);
-    let waste = (eval.idle_waste_fraction + unproductive_hours / eval.cycle_hours.max(1e-9))
-        .clamp(0., 1.);
+    let waste =
+        (eval.idle_waste_fraction + unproductive_hours / eval.cycle_hours.max(1e-9)).clamp(0., 1.);
     Metrics {
         xp: eval.true_target_xp_per_day,
         total: eval.true_total_xp_per_day,
@@ -267,9 +265,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let r = |e: &AfkScheduleEvaluation| {
-            rank(e, &req, Some(&root), &c, Some("MelvorBase:Smithing"))
-        };
+        let r =
+            |e: &AfkScheduleEvaluation| rank(e, &req, Some(&root), &c, Some("MelvorBase:Smithing"));
         assert_eq!(r(&unsplit), r(&split));
         assert!(r(&split) > r(&gather));
         assert!(r(&gather) > r(&sliver));
@@ -352,7 +349,13 @@ mod tests {
         };
         assert!(
             rank(&funded, &req, Some(&root), &c, Some("MelvorBase:Smithing"))
-                > rank(&slow_first, &req, Some(&root), &c, Some("MelvorBase:Smithing"))
+                > rank(
+                    &slow_first,
+                    &req,
+                    Some(&root),
+                    &c,
+                    Some("MelvorBase:Smithing")
+                )
         );
     }
 }

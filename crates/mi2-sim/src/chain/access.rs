@@ -184,7 +184,12 @@ fn configured_consumable_slot(
     ignore_quantity_override: bool,
 ) -> Option<(ConfiguredSlot, DepletionMode)> {
     if let Some(cfg) = loadout.potion.as_ref().filter(|p| p.item_id == item_id) {
-        if !cfg.enabled || (!ignore_quantity_override && cfg.quantity_override.is_some()) {
+        if !cfg.enabled
+            || (!ignore_quantity_override
+                && cfg.quantity_override.is_some()
+                && (cfg.depletion_mode != DepletionMode::SelfSustain
+                    || cfg.quantity_override == Some(0)))
+        {
             return None;
         }
         return Some((ConfiguredSlot::Potion, cfg.depletion_mode));
@@ -194,7 +199,12 @@ fn configured_consumable_slot(
         .iter()
         .find(|(_, c)| c.item_id == item_id)
     {
-        if !cfg.enabled || (!ignore_quantity_override && cfg.quantity_override.is_some()) {
+        if !cfg.enabled
+            || (!ignore_quantity_override
+                && cfg.quantity_override.is_some()
+                && (cfg.depletion_mode != DepletionMode::SelfSustain
+                    || cfg.quantity_override == Some(0)))
+        {
             return None;
         }
         return Some((ConfiguredSlot::Extra(slot_id.clone()), cfg.depletion_mode));
@@ -922,7 +932,7 @@ pub(super) fn thieving_status_for_chain(
     override_cfg: Option<&ChainNodeOverride>,
     probes: Option<&probes::Scope<'_>>,
 ) -> RequirementStatus {
-    if !is_goal_procurement_mode(&req.mode) {
+    if !is_goal_procurement_mode(&req.mode) && !req.no_bank_consumables {
         let all_reqs = effective_thieving_requirements_with_skill(catalog, recipe_id);
         let kind = SourceKind::Gathering {
             skill_id: THIEVING_SKILL_ID.to_string(),
@@ -1031,7 +1041,7 @@ pub(super) fn item_sources_for_chain(
     path_key: Option<&str>,
     probes: Option<&probes::Scope<'_>>,
 ) -> Vec<CandidateSource> {
-    if req.preview_locked || !is_goal_procurement_mode(&req.mode) {
+    if req.preview_locked || (!is_goal_procurement_mode(&req.mode) && !req.no_bank_consumables) {
         return catalog.acquisition_index.sources_for_item(
             item_id,
             &req.profile,
@@ -1058,7 +1068,7 @@ pub(super) fn currency_sources_for_chain(
     path_key: Option<&str>,
     probes: Option<&probes::Scope<'_>>,
 ) -> Vec<CandidateSource> {
-    if req.preview_locked || !is_goal_procurement_mode(&req.mode) {
+    if req.preview_locked || (!is_goal_procurement_mode(&req.mode) && !req.no_bank_consumables) {
         return catalog.acquisition_index.sources_for_currency(
             currency_id,
             &req.profile,

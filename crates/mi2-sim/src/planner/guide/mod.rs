@@ -281,7 +281,13 @@ where
         .validate()
         .map_err(|e| SimError::InvalidSchedule(e.to_string()))?;
 
-    let targets = normalize_targets(catalog, &req.profile, &raw_targets);
+    if !req.setup_hours.is_finite() || req.setup_hours < 0.0 {
+        return Err(SimError::InvalidTarget(
+            "setup_hours must be finite and non-negative".into(),
+        ));
+    }
+
+    let targets = normalize_targets(catalog, &req.profile, &raw_targets, &req.excluded_skills);
     let (mastery_targets, already_complete_masteries) = resolve_mastery_targets(
         catalog,
         &req.profile,
@@ -295,10 +301,18 @@ where
         catalog
             .skills
             .keys()
+            .filter(|id| {
+                !crate::planner::upgrades::excludes_training(catalog, &req.excluded_skills, id)
+            })
             .map(|id| (id.clone(), mi2_data::requirements::MAX_LIVE_SKILL_LEVEL))
             .collect()
     } else {
         raw_targets
+            .into_iter()
+            .filter(|(id, _)| {
+                !crate::planner::upgrades::excludes_training(catalog, &req.excluded_skills, id)
+            })
+            .collect()
     };
     for (sid, lvl) in &check_set {
         let cur = req.profile.skill_level(sid);
@@ -356,6 +370,7 @@ where
             skill_epochs: BTreeMap::new(),
             columns: vec![],
             passive_lane_slots: BTreeMap::new(),
+            passive_bucket_slots: BTreeMap::new(),
             active_schedule_efficiency: 1.0,
             allow_sell_surplus,
             use_bank_stock,
@@ -515,7 +530,7 @@ where
     )?;
 
     let fewer_strategy = if let Some(ref alt_state) = beam_res.fewer_switches {
-        validate::validate_campaign(
+        match validate::validate_campaign(
             runner,
             &req.profile,
             alt_state,
@@ -526,13 +541,16 @@ where
             started,
             token,
             &mut on_progress,
-        )
-        .ok()
-        .map(|(s, _)| s)
-        .filter(|alt| {
-            alt.route.completed > 0
-                && alt.route.manual_switches < fastest_strategy.route.manual_switches
-        })
+        ) {
+            Ok((s, _))
+                if s.route.completed > 0
+                    && s.route.manual_switches < fastest_strategy.route.manual_switches =>
+            {
+                Some(s)
+            }
+            Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+            _ => None,
+        }
     } else {
         None
     };

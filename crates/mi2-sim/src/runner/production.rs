@@ -2,7 +2,7 @@
 //! ingredient starts to require work from its actual share paid out of the
 //! bank, without resimulating every level or assuming a second inventory.
 use super::{ChainSimulationReport, NodeReport, SourceKind};
-use crate::chain::{is_gp_currency, SourceSelectionReason};
+use crate::chain::{SourceSelectionReason, is_gp_currency};
 use serde::{Deserialize, Serialize};
 
 /// Cumulative root work and whole-chain time and XP at an ingredient boundary.

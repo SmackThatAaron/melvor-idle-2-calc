@@ -519,7 +519,10 @@ fn count_whole_payouts_before_pricing_and_unlocking_the_next_tree() {
         );
     }
     let next = catalog.woodcutting_recipes.get_mut("B").unwrap();
-    next.requirements[0].kind = RequirementKind::Level { skill_id: skill.into(), level: 2 };
+    next.requirements[0].kind = RequirementKind::Level {
+        skill_id: skill.into(),
+        level: 2,
+    };
     let mut slow = next.clone();
     slow.requirements.clear();
     slow.id = "Slow".into();
@@ -530,7 +533,11 @@ fn count_whole_payouts_before_pricing_and_unlocking_the_next_tree() {
     assert!(report.can_reach_target);
     let steps = report.recommended_steps;
     assert_eq!(steps.len(), 2);
-    assert!((steps[0].supply_bill.actions - 1.).abs() < 1e-9, "{}", steps[0].supply_bill.actions);
+    assert!(
+        (steps[0].supply_bill.actions - 1.).abs() < 1e-9,
+        "{}",
+        steps[0].supply_bill.actions
+    );
     assert!((steps[0].xp_gained_during_step - 25.).abs() < 1e-9);
     assert_eq!(steps[0].level_after_step, Some(2));
     assert_eq!(steps[1].best_activity_name.as_deref(), Some("B"));
@@ -740,8 +747,8 @@ fn multi_tier_prep_steps_and_linked_subtraction_preserve_totals() {
     for id in ["wheat", "flour", "dough", "pancake"] {
         catalog.items.insert(id.into(), item(id));
     }
-    let make_recipe = |id: &str, rskill: &str, ing: Option<(&str, i64)>, prod: &str, ms: f64| {
-        ArtisanRecipe {
+    let make_recipe =
+        |id: &str, rskill: &str, ing: Option<(&str, i64)>, prod: &str, ms: f64| ArtisanRecipe {
             id: id.into(),
             skill_id: rskill.into(),
             display_name: id.into(),
@@ -770,8 +777,7 @@ fn multi_tier_prep_steps_and_linked_subtraction_preserve_totals() {
             requirements: vec![],
             display_requirements: vec![],
             goal_categories: vec![],
-        }
-    };
+        };
     // wheat (1s) -> flour (2s) -> dough (3s) -> pancake (4s)
     catalog.artisan_recipes.insert(
         "r_wheat".into(),
@@ -994,7 +1000,10 @@ fn non_hunting_self_sustain_consumables_are_priced_in_inputs_and_prep_steps() {
         ..Default::default()
     };
     let loadout = SkillLoadout {
-        potion: Some(ConsumableSlotConfig::new("potion", DepletionMode::SelfSustain)),
+        potion: Some(ConsumableSlotConfig::new(
+            "potion",
+            DepletionMode::SelfSustain,
+        )),
         ..Default::default()
     };
     let inputs = supplies::Inputs::from_trial(&outcome, Some(&loadout), false, false, 1.0);
@@ -1011,12 +1020,21 @@ fn non_hunting_self_sustain_consumables_are_priced_in_inputs_and_prep_steps() {
     let mut prices = supplies::Estimator::new(&catalog, &profile, true, None, &token);
     let bill = prices.quote(&inputs, 1.0).unwrap();
     assert!((bill.hours * 3600.0 - 20.0).abs() < 1e-4, "{bill:#?}");
-    assert!(bill.prep_steps.iter().any(|p| p.item_id == "potion" && p.qty_to_produce == 4));
+    assert!(
+        bill.prep_steps
+            .iter()
+            .any(|p| p.item_id == "potion" && p.qty_to_produce == 4)
+    );
 }
 
 #[test]
 fn subtract_breakdown_deducts_bank_to_craft_transition_without_double_count() {
-    let mk = |source_label: &str, kind: &str, qty_needed: u64, qty_from_bank: u64, qty_to_produce: u64, hours: f64| {
+    let mk = |source_label: &str,
+              kind: &str,
+              qty_needed: u64,
+              qty_from_bank: u64,
+              qty_to_produce: u64,
+              hours: f64| {
         MasteryPrepStep {
             item_id: "flour".into(),
             item_name: "Flour".into(),

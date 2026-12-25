@@ -151,7 +151,10 @@ fn continuous_schedule_waits_for_the_first_passive_output() {
     assert!((report.blocks[0].block_hours - 5.0 / 60.0).abs() < 1e-8);
     assert_eq!(report.blocks[0].active_hours_used, 0.0);
     assert_eq!(report.true_xp_per_day, 25.0);
-    assert_eq!(report.xp_by_skill_per_day.get("MelvorBase:Farming"), Some(&1.));
+    assert_eq!(
+        report.xp_by_skill_per_day.get("MelvorBase:Farming"),
+        Some(&1.)
+    );
     assert_eq!(report.true_total_xp_per_day, 26.);
 }
 

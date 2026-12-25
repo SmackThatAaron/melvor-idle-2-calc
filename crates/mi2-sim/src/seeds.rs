@@ -10,10 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mi2_data::profile::PlayerProfile;
-use mi2_data::requirements::{
-    Requirement, RequirementKind, evaluate_requirements_with_lookup,
-};
+use mi2_data::profile::{DepletionMode, PlayerProfile, SkillLoadout};
+use mi2_data::requirements::{Requirement, RequirementKind, evaluate_requirements_with_lookup};
 use mi2_data::{DropPool, GameCatalog};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -21,7 +19,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainTarget;
-use crate::combat::{CombatTarget, MicroBracketCache, build_encounter_summary};
+use crate::combat::tick::{
+    ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
+};
+use crate::combat::{CombatEncounterSummary, CombatSimConfig, CombatTarget, MicroBracketCache};
 use crate::mastery::{compute_analytical_combat_drops, compute_analytical_skill_rates};
 use crate::runner::{SimError, SimJobToken};
 use crate::skills::{
@@ -286,10 +287,7 @@ fn drop_pool_expected_items(pool: &DropPool) -> HashMap<String, f64> {
 
 /// Lists all plantable Farming seeds in the live catalog (excluding CompostBin crop inputs),
 /// enriched with player bank stock and cheapest GP shop cost if buyable.
-pub fn list_farming_seeds(
-    catalog: &GameCatalog,
-    profile: &PlayerProfile,
-) -> Vec<SeedCatalogEntry> {
+pub fn list_farming_seeds(catalog: &GameCatalog, profile: &PlayerProfile) -> Vec<SeedCatalogEntry> {
     // Precompute cheapest GP cost per seed from GP-only shop purchases (including openable packs)
     let mut seed_item_ids: HashSet<String> = HashSet::new();
     for r in catalog.farming_recipes.values() {
@@ -354,10 +352,10 @@ pub fn list_farming_seeds(
             continue;
         }
         let lvl = extract_farming_level(&r.requirements);
-        let cat_name = catalog
-            .farming_categories
-            .get(&r.category)
-            .map_or_else(|| short_id(&r.category).to_string(), |c| c.display_name.clone());
+        let cat_name = catalog.farming_categories.get(&r.category).map_or_else(
+            || short_id(&r.category).to_string(),
+            |c| c.display_name.clone(),
+        );
         for ing in &r.ingredients.items {
             if ing.quantity <= 0 {
                 continue;
@@ -453,6 +451,49 @@ fn project_items_to_seeds(
     seed_rates
 }
 
+fn build_seed_encounter_summary_if_can_attack(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+) -> Option<CombatEncounterSummary> {
+    let enemy = catalog.enemies.get(enemy_id)?;
+    let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
+    let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
+    let stance_id = enemy
+        .stances
+        .first()
+        .map(|s| s.stance_id.as_str())
+        .unwrap_or("MelvorBase:Stab");
+    let cfg = CombatSimConfig::default();
+    let mask = ActiveConsumableMask::initial(catalog, profile, loadout, &cfg);
+    let snap = build_fight_snapshot(
+        catalog,
+        profile,
+        loadout,
+        &mask,
+        enemy,
+        stance_id,
+        resolved_area,
+        is_dungeon,
+        &cfg,
+    );
+    let shared = &snap.shared;
+    if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
+        || (shared.player_uses_spells
+            && (shared.player_spell_id.is_none()
+                || (loadout.rune_depletion_mode == DepletionMode::Deplete
+                    && shared.player_spell_rune_costs.iter().any(|rc| {
+                        profile.owned_pool.consumable_quantity(&rc.item_id)
+                            < rc.quantity.max(1) as u64
+                    }))))
+    {
+        return None;
+    }
+    Some(summarize_snapshot(catalog, &snap))
+}
+
 fn evaluate_skill_candidate(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
@@ -463,6 +504,101 @@ fn evaluate_skill_candidate(
 ) -> HashMap<String, (f64, Option<String>)> {
     let skill_id = sa.skill_id();
     let loadout = profile.loadout_for_skill(skill_id);
+    if let SkillActionTarget::Thieving { recipe_id } = sa {
+        let Some(recipe) = catalog.thieving_recipes.get(recipe_id) else {
+            return HashMap::new();
+        };
+        let an = crate::skills::thieving::evaluate_thieving_analytical(
+            catalog, profile, &loadout, recipe,
+        );
+        let mut items_per_hr: HashMap<String, f64> = HashMap::new();
+        for (iid, &q) in &an.per_success_item_qty {
+            *items_per_hr.entry(iid.clone()).or_default() += q * an.successes_per_hr;
+        }
+        for (iid, &q) in &an.per_completion_item_qty {
+            *items_per_hr.entry(iid.clone()).or_default() += q * an.completions_per_hr;
+        }
+        return project_items_to_seeds(&items_per_hr, target_set, openable_map);
+    }
+
+    // Normalize short (< 0.5h) depleting consumables and temporary bonus events on the
+    // analytical probe copy so `stable_analytical_probe` remains true and rare seeds never
+    // collapse to noisy 0.5h Monte Carlo drop counts.
+    let mut probe_profile = profile.clone();
+    if probe_profile
+        .active_astrology_bonus_event
+        .as_ref()
+        .is_some_and(|a| a.is_activated && a.charges_left > 0 && a.charges_left < 36_000)
+    {
+        probe_profile.active_astrology_bonus_event = None;
+    }
+    if probe_profile
+        .active_rare_bonus_events
+        .get(skill_id)
+        .is_some_and(|a| a.is_activated && a.charges_left > 0 && a.charges_left < 36_000)
+    {
+        probe_profile.active_rare_bonus_events.remove(skill_id);
+    }
+    let mut probe_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+        catalog,
+        &probe_profile,
+        &loadout,
+    )
+    .into_owned();
+    let stabilize_slot = |slot: &mut mi2_data::profile::ConsumableSlotConfig| {
+        if slot.enabled && slot.depletion_mode == DepletionMode::Deplete {
+            let avail = slot
+                .quantity_override
+                .unwrap_or_else(|| profile.owned_pool.consumable_quantity(&slot.item_id));
+            if avail > 0 {
+                slot.depletion_mode = DepletionMode::Infinite;
+                slot.quantity_override = None;
+            }
+        }
+    };
+    if let Some(s) = probe_loadout.bait.as_mut() {
+        stabilize_slot(s);
+    }
+    if let Some(s) = probe_loadout.potion.as_mut() {
+        stabilize_slot(s);
+    }
+    if let Some(s) = probe_loadout.food.as_mut() {
+        stabilize_slot(s);
+    }
+    if let Some(s) = probe_loadout.trap.as_mut() {
+        stabilize_slot(s);
+    }
+    for s in probe_loadout.extra_consumables.values_mut() {
+        stabilize_slot(s);
+    }
+    for (slot_id, item_id) in &probe_loadout.toolbelt {
+        let governed = probe_loadout
+            .potion
+            .as_ref()
+            .is_some_and(|p| p.item_id == *item_id)
+            || probe_loadout.extra_consumables.contains_key(slot_id)
+            || probe_loadout
+                .extra_consumables
+                .values()
+                .any(|c| c.item_id == *item_id);
+        if governed {
+            continue;
+        }
+        let is_consumable = catalog
+            .items
+            .get(item_id)
+            .and_then(|it| it.capabilities.toolbelt.as_ref())
+            .is_some_and(|tb| !tb.consumes_on.is_empty());
+        if is_consumable {
+            let avail = probe_profile.owned_pool.consumable_quantity(item_id);
+            if avail > 0 && avail < 100_000 {
+                probe_profile
+                    .owned_pool
+                    .set_consumable_quantity(item_id, 100_000);
+            }
+        }
+    }
+
     let cfg = SkillSimConfig {
         stop_condition: StopCondition::DurationHours(0.5),
         progression_mode: ProgressionMode::FrozenSnapshot,
@@ -470,26 +606,26 @@ fn evaluate_skill_candidate(
         enforce_ingredient_stock: false,
         ignore_unlock_requirements: preview_locked,
         stop_on_death: false,
-        time_weather: Some(profile.time_weather.clone()),
+        time_weather: Some(probe_profile.time_weather.clone()),
         ..SkillSimConfig::default()
     };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_F1AD_0001_u64);
-    let res = simulate_skill_trial(catalog, profile, &loadout, sa, &cfg, &mut rng);
+    let res = simulate_skill_trial(catalog, &probe_profile, &probe_loadout, sa, &cfg, &mut rng);
     // Analytical rates can exist even when the trial rejected the target at entry.
     if res.elapsed_hours <= 0.0 {
         return HashMap::new();
     }
     let h = res.elapsed_hours;
     let (items_per_hr, _, _, _) =
-        compute_analytical_skill_rates(catalog, profile, &loadout, sa, &res, h, 1.0);
+        compute_analytical_skill_rates(catalog, &probe_profile, &probe_loadout, sa, &res, h, 1.0);
     project_items_to_seeds(&items_per_hr, target_set, openable_map)
 }
 
 fn skill_display_name(catalog: &GameCatalog, skill_id: &str) -> String {
-    catalog
-        .skills
-        .get(skill_id)
-        .map_or_else(|| short_id(skill_id).to_string(), |s| s.display_name.clone())
+    catalog.skills.get(skill_id).map_or_else(
+        || short_id(skill_id).to_string(),
+        |s| s.display_name.clone(),
+    )
 }
 
 // ==================== Exact Minimum-Time Covering LP Solver (Dual Simplex) ====================
@@ -641,7 +777,10 @@ pub fn plan_seed_finder(
 
     let profile = &req.profile;
     let lookup = catalog.acquisition_index.lookup();
-    let min_thiev_thresh = req.min_thieving_success_chance.unwrap_or(0.0).clamp(0.0, 1.0);
+    let min_thiev_thresh = req
+        .min_thieving_success_chance
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
 
     // Compute remaining needed quantity per seed (optionally subtracting current bank stock)
     let mut needed_qty: HashMap<String, u64> = HashMap::new();
@@ -776,8 +915,10 @@ pub fn plan_seed_finder(
                             let item = catalog.items.get(rsid);
                             yields.push(SeedYieldDetail {
                                 item_id: rsid.clone(),
-                                display_name: item
-                                    .map_or_else(|| short_id(rsid).to_string(), |i| i.display_name.clone()),
+                                display_name: item.map_or_else(
+                                    || short_id(rsid).to_string(),
+                                    |i| i.display_name.clone(),
+                                ),
                                 icon: item.map_or_default(|i| i.icon.clone()),
                                 rate_per_hr: 0.0,
                                 expected_quantity: obtained,
@@ -1116,13 +1257,12 @@ pub fn plan_seed_finder(
                             reasons.first().map(|u| u.description.clone())
                         }
                     };
-                    let sum = build_encounter_summary(
+                    let sum = build_seed_encounter_summary_if_can_attack(
                         catalog,
                         profile,
                         &combat_loadout,
                         enemy_id,
                         Some(area_id.as_str()),
-                        false,
                     )?;
                     let est = crate::combat::analytical_encounter_estimate(&sum);
                     if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
@@ -1206,16 +1346,16 @@ pub fn plan_seed_finder(
                         let mut wave_avg_kill_s = 0.0_f64;
                         let mut any_valid = false;
                         for we in &wave.enemies {
-                            let Some(sum) = build_encounter_summary(
+                            if !catalog.enemies.contains_key(&we.enemy_id) {
+                                continue;
+                            }
+                            let sum = build_seed_encounter_summary_if_can_attack(
                                 catalog,
                                 profile,
                                 &combat_loadout,
                                 &we.enemy_id,
                                 Some(dungeon_id.as_str()),
-                                false,
-                            ) else {
-                                continue;
-                            };
+                            )?;
                             let est = crate::combat::analytical_encounter_estimate(&sum);
                             if est.raw_dps <= 1e-6 || !est.kill_seconds.is_finite() {
                                 return None;
@@ -1244,7 +1384,20 @@ pub fn plan_seed_finder(
                     let mut loot_ctx = ModifierContext::for_combat()
                         .with_combat_area(dungeon_id.as_str());
                     loot_ctx.time_weather = Some(profile.time_weather.clone());
-                    let loot_stats = aggregate_stats(catalog, profile, &combat_loadout, &loot_ctx);
+                    loot_ctx.require_consumable_stock = true;
+                    crate::stats::populate_profile_bonus_events(
+                        &mut loot_ctx,
+                        profile,
+                        Some("MelvorBase:Combat"),
+                    );
+                    let eff_loot_loadout =
+                        crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+                            catalog,
+                            profile,
+                            &combat_loadout,
+                        );
+                    let loot_stats =
+                        aggregate_stats(catalog, profile, &eff_loot_loadout, &loot_ctx);
                     let item_double = loot_stats
                         .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
                         .clamp(0.0, 1.0);
@@ -1461,8 +1614,13 @@ pub fn plan_seed_finder(
         };
 
         let obtained = obtained_by_seed.get(sid).copied().unwrap_or(0.0);
-        let unobtainable_reason = if need_q > 0 && obtained <= 1e-6 {
-            Some(if min_thiev_thresh > 0.0 && !req.include_locked {
+        let unobtainable_reason = if need_q > 0 && obtained + 1e-3 < need_q as f64 {
+            Some(if obtained > 1e-6 {
+                format!(
+                    "Partial shortfall: only {:.0} / {need_q} obtainable from current unlocked sources or shop buy limits.",
+                    obtained.floor()
+                )
+            } else if min_thiev_thresh > 0.0 && !req.include_locked {
                 "No currently unlocked source meets your Thieving min-success filter — try enabling 'Include Locked Sources' or lowering the Thieving filter.".to_string()
             } else if !req.include_locked {
                 "No currently unlocked source drops this seed — enable 'Include Locked Sources' to preview future sources.".to_string()
@@ -1590,11 +1748,7 @@ mod tests {
         //   1.0h of Activity 0 -> 100 A, 80 B, plus 0.2h of Activity 2 -> 20 B => 1.20h total!
         //   (Or 1.25h of Activity 0 alone -> 125 A, 100 B => 1.25h, slightly slower than 1.20h!)
         let needed = vec![100.0, 100.0];
-        let rates = vec![
-            vec![100.0, 80.0],
-            vec![120.0, 0.0],
-            vec![0.0, 100.0],
-        ];
+        let rates = vec![vec![100.0, 80.0], vec![120.0, 0.0], vec![0.0, 100.0]];
         let hours = solve_min_time_covering_lp(&needed, &rates);
         let total: f64 = hours.iter().sum();
         assert!(
@@ -1628,9 +1782,11 @@ mod tests {
 
     #[test]
     fn live_catalog_seed_finder_lists_all_seeds_and_bundles_multi_seed_request() {
-        let Some(home) = std::env::var_os("HOME") else { return };
-        let cache_path = std::path::PathBuf::from(home)
-            .join(".cache/melvor-idle-2-calc/MelvorBase.json");
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let cache_path =
+            std::path::PathBuf::from(home).join(".cache/melvor-idle-2-calc/MelvorBase.json");
         if !cache_path.exists() {
             return;
         }
@@ -1756,25 +1912,29 @@ mod tests {
             catalog.items.insert(sid.into(), make_item(sid));
         }
         // Pack yields SeedB with 1/49 expected value (tests ULP floor of 49 * (1/49)).
-        catalog.items.get_mut("test:Pack").unwrap().capabilities.openable =
-            Some(OpenableCapability {
-                always_drops: vec![],
-                drop_table: vec![
-                    WeightedItemDrop {
-                        item_id: "test:SeedB".into(),
-                        min_quantity: 1,
-                        max_quantity: 1,
-                        weight: 1.0,
-                    },
-                    WeightedItemDrop {
-                        item_id: "test:SeedA".into(),
-                        min_quantity: 1,
-                        max_quantity: 1,
-                        weight: 48.0,
-                    },
-                ],
-                requirements: vec![],
-            });
+        catalog
+            .items
+            .get_mut("test:Pack")
+            .unwrap()
+            .capabilities
+            .openable = Some(OpenableCapability {
+            always_drops: vec![],
+            drop_table: vec![
+                WeightedItemDrop {
+                    item_id: "test:SeedB".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 1.0,
+                },
+                WeightedItemDrop {
+                    item_id: "test:SeedA".into(),
+                    min_quantity: 1,
+                    max_quantity: 1,
+                    weight: 48.0,
+                },
+            ],
+            requirements: vec![],
+        });
         for (rid, sid) in [("r:A", "test:SeedA"), ("r:B", "test:SeedB")] {
             catalog.farming_recipes.insert(
                 rid.into(),
@@ -2124,11 +2284,15 @@ mod tests {
         let rep2 = plan_seed_finder(&catalog, &req_no_shop, None, &SimJobToken::new())
             .expect("seed plan without shop");
         assert!(
-            rep2.steps.iter().any(|s| s.activity_id.contains("e:Lethal")),
+            rep2.steps
+                .iter()
+                .any(|s| s.activity_id.contains("e:Lethal")),
             "e:Lethal is the only SeedB source without shop"
         );
         assert!(
-            rep2.steps.iter().any(|s| s.activity_id.contains("d:Bonus") || s.activity_id.contains("e:Safe")),
+            rep2.steps
+                .iter()
+                .any(|s| s.activity_id.contains("d:Bonus") || s.activity_id.contains("e:Safe")),
             "rate_matrix must zero lethal fallback for safe-covered SeedA so safe source still runs: {:?}",
             rep2.steps
         );

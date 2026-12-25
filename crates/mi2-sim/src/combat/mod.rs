@@ -17,11 +17,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) use batch::CombatBatch;
 pub use cache::{CombatLevelBracket, MicroBracketCache, MicroBracketEntry, MicroBracketKey};
 pub use slayer::{
-    compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill,
-    compute_slayer_max_task_length, compute_slayer_min_task_length,
-};
-pub(crate) use tick::{
-    resolved_loadout_ammo_depletes, resolved_loadout_ammo_id, resolved_loadout_spell_id,
+    compute_slayer_base_xp_per_kill, compute_slayer_coins_per_kill, compute_slayer_max_task_length,
+    compute_slayer_min_task_length,
 };
 pub use tick::{
     build_encounter_summary, compute_accuracy_rating, compute_attack_interval_ms,
@@ -32,6 +29,9 @@ pub use tick::{
     compute_strength_base_max_hit, modify_accuracy_rating, modify_evasion_rating,
     modify_power_rating, modify_protection_rating, modify_spawn_interval_ms,
 };
+pub(crate) use tick::{
+    resolved_loadout_ammo_depletes, resolved_loadout_ammo_id, resolved_loadout_spell_id,
+};
 
 use cache::{apply_bootstrapped_sample_to_session, can_safely_bootstrap_next};
 use dungeon::run_dungeon_clear;
@@ -39,8 +39,8 @@ use slayer::run_slayer_master_trial;
 use tick::{
     ActiveConsumableMask, CombatSessionState, FightStaticSnapshot,
     apply_initial_imbuement_requirement, build_fight_snapshot, check_stop_condition,
-    finalize_combat_outcome, find_enemy_area, invalid_outcome,
-    merge_sample_into_outcome_borrowed, merge_sample_into_outcome_with_budget, run_enemy_encounter,
+    finalize_combat_outcome, find_enemy_area, invalid_outcome, merge_sample_into_outcome_borrowed,
+    merge_sample_into_outcome_with_budget, run_enemy_encounter,
 };
 
 use crate::skills::{LevelMilestone, ProgressionMode};
@@ -88,10 +88,16 @@ pub enum CombatStopCondition {
     DurationHours(f64),
     Kills(u64),
     DungeonClears(u64),
-    TargetItemQty { item_id: String, quantity: u64 },
+    TargetItemQty {
+        item_id: String,
+        quantity: u64,
+    },
     /// All required increments must be earned by qualifying events.
     MasteryTasks(Vec<(String, u64)>),
-    TargetLevel { skill_id: String, target_level: u32 },
+    TargetLevel {
+        skill_id: String,
+        target_level: u32,
+    },
 }
 
 /// Termination criterion for [`simulate_slayer_master_trial`].
@@ -100,12 +106,18 @@ pub enum SlayerStopCondition {
     DurationHours(f64),
     Tasks(u64),
     Kills(u64),
-    TargetItemQty { item_id: String, quantity: u64 },
+    TargetItemQty {
+        item_id: String,
+        quantity: u64,
+    },
     /// All required increments must be earned by qualifying events.
     MasteryTasks(Vec<(String, u64)>),
     TargetSlayerCoins(u64),
     TargetSlayerLevel(u32),
-    TargetSkillLevel { skill_id: String, target_level: u32 },
+    TargetSkillLevel {
+        skill_id: String,
+        target_level: u32,
+    },
 }
 
 /// Reason a combat or Slayer trial terminated.
@@ -609,7 +621,17 @@ pub fn simulate_combat_trial_with_config(
     cfg: &CombatSimConfig,
     rng: &mut Xoshiro256PlusPlus,
 ) -> CombatTrialOutcome {
-    simulate_from_start(catalog, profile, loadout, target, duration_or_kills, cache, cfg, rng, None)
+    simulate_from_start(
+        catalog,
+        profile,
+        loadout,
+        target,
+        duration_or_kills,
+        cache,
+        cfg,
+        rng,
+        None,
+    )
 }
 
 type Opening = BTreeMap<(String, String, Option<String>, bool), FightStaticSnapshot>;
@@ -1172,7 +1194,9 @@ pub(crate) fn slayer_stop_condition(stop: &CombatStopCondition) -> SlayerStopCon
     match stop {
         CombatStopCondition::DurationHours(h) => SlayerStopCondition::DurationHours(*h),
         CombatStopCondition::Kills(k) => SlayerStopCondition::Kills(*k),
-        CombatStopCondition::MasteryTasks(goals) => SlayerStopCondition::MasteryTasks(goals.clone()),
+        CombatStopCondition::MasteryTasks(goals) => {
+            SlayerStopCondition::MasteryTasks(goals.clone())
+        }
         CombatStopCondition::DungeonClears(c) => SlayerStopCondition::Tasks(*c),
         CombatStopCondition::TargetItemQty { item_id, quantity } => {
             SlayerStopCondition::TargetItemQty {

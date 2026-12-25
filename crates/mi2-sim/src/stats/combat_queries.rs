@@ -333,8 +333,8 @@ mod tests {
 
         let mut b_ctx = ctx.clone();
         b_ctx.damage_type = Some("B".to_string());
-        let expected_b =
-            aggregate_stats(&catalog, &profile, &loadout, &b_ctx).component_value(CHARACTER, "FlatPowerRating");
+        let expected_b = aggregate_stats(&catalog, &profile, &loadout, &b_ctx)
+            .component_value(CHARACTER, "FlatPowerRating");
         assert_eq!(expected_b, 0.0);
         assert_eq!(queries.damage_type("B")[0], expected_b);
     }

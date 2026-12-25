@@ -179,7 +179,40 @@ pub(super) fn presets<'a>(
                     continue;
                 }
                 used.insert(slot);
-                lo.equipment.insert(slot.clone(), item.id.clone());
+                let prev = lo.equipment.insert(slot.clone(), item.id.clone());
+                if slot == WEAPON {
+                    if let Some(prev_id) = prev.as_deref()
+                        && prev_id != item.id
+                        && !lo.equipment.contains_key(AMMO)
+                        && lo.ammo.as_ref().is_some_and(|a| a.item_id == prev_id)
+                    {
+                        lo.ammo = None;
+                    }
+                    if item
+                        .capabilities
+                        .weapon
+                        .as_ref()
+                        .and_then(|w| w.required_ammo_type.as_deref())
+                        .is_some_and(|req| eq.ammo_type.as_deref() == Some(req))
+                    {
+                        if let Some(evicted_ammo) = lo.equipment.remove(AMMO) {
+                            lo.extra_consumables
+                                .retain(|k, c| k != AMMO && c.item_id != evicted_ammo);
+                        }
+                        lo.extra_consumables.remove(AMMO);
+                        let prev_mode = lo
+                            .ammo
+                            .as_ref()
+                            .filter(|a| a.item_id == item.id)
+                            .map_or(mi2_data::profile::DepletionMode::Deplete, |a| {
+                                a.depletion_mode
+                            });
+                        lo.ammo = Some(mi2_data::profile::ConsumableSlotConfig::new(
+                            item.id.clone(),
+                            prev_mode,
+                        ));
+                    }
+                }
             }
             if used.is_empty()
                 || !stances(c, lo.equipment.get(WEAPON))
@@ -214,9 +247,23 @@ fn compatible_ammo(c: &GameCatalog, lo: &SkillLoadout, item: &mi2_data::Item) ->
     else {
         return true;
     };
+    if item
+        .capabilities
+        .equipment
+        .as_ref()
+        .and_then(|e| e.ammo_type.as_ref())
+        == Some(required)
+    {
+        return true;
+    }
     lo.equipment
         .get(AMMO)
-        .or_else(|| lo.ammo.as_ref().filter(|a| a.enabled).map(|a| &a.item_id))
+        .or_else(|| {
+            lo.ammo
+                .as_ref()
+                .filter(|a| a.enabled && lo.equipment.get(WEAPON) != Some(&a.item_id))
+                .map(|a| &a.item_id)
+        })
         .and_then(|id| c.items.get(id))
         .and_then(|i| i.capabilities.equipment.as_ref())
         .and_then(|e| e.ammo_type.as_ref())

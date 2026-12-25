@@ -4448,7 +4448,9 @@ fn combat_xp_and_loadout_contexts_do_not_leak() {
     let mut profile = PlayerProfile::default();
     profile.shop_purchases.insert("test:XPBoost".into(), 1);
     let mut loadout = SkillLoadout::default();
-    loadout.equipment.insert("MelvorBase:Weapon".into(), "test:FireSword".into());
+    loadout
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:FireSword".into());
     loadout.attack_stance = Some("MelvorBase:Stab".into());
     loadout.magic_spell = Some("test:AirSpell".into());
     loadout.magic_imbuement = Some("test:Imb".into());
@@ -4460,19 +4462,45 @@ fn combat_xp_and_loadout_contexts_do_not_leak() {
     pray_ctx.experience_skill_id = Some("MelvorBase:Prayer".into());
     let mut slayer_ctx = atk_ctx.clone();
     slayer_ctx.experience_skill_id = Some("MelvorBase:Slayer".into());
-    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &atk_ctx).compute_xp_to_add(100.0).final_value, 105.0, 1e-6));
-    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &pray_ctx).compute_xp_to_add(100.0).final_value, 100.0, 1e-6));
-    assert!(approx_eq(aggregate_stats(&catalog, &profile, &loadout, &slayer_ctx).compute_xp_to_add(100.0).final_value, 100.0, 1e-6));
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &loadout, &atk_ctx)
+            .compute_xp_to_add(100.0)
+            .final_value,
+        105.0,
+        1e-6
+    ));
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &loadout, &pray_ctx)
+            .compute_xp_to_add(100.0)
+            .final_value,
+        100.0,
+        1e-6
+    ));
+    assert!(approx_eq(
+        aggregate_stats(&catalog, &profile, &loadout, &slayer_ctx)
+            .compute_xp_to_add(100.0)
+            .final_value,
+        100.0,
+        1e-6
+    ));
 
     // 2. Melee loadout ignores leftover magic_spell and uses weapon Fire element (+15% vs Earth).
     let mut melee_ctx = ModifierContext::for_combat();
     melee_ctx.enemy_element = Some("MelvorBase:Earth".into());
     let melee_stats = aggregate_stats(&catalog, &profile, &loadout, &melee_ctx);
-    assert!(approx_eq(melee_stats.component_value("MelvorBase:Character", "PercentMaxHit"), 0.15, 1e-9));
+    assert!(approx_eq(
+        melee_stats.component_value("MelvorBase:Character", "PercentMaxHit"),
+        0.15,
+        1e-9
+    ));
 
     // 3. Enemy context ignores player's loadout.attack_stance and loadout.magic_imbuement.
     let enemy_stats = aggregate_stats(&catalog, &profile, &loadout, &ModifierContext::for_enemy());
-    assert!(approx_eq(enemy_stats.component_value("MelvorBase:Character", "FlatMaxHit"), 0.0, 1e-9));
+    assert!(approx_eq(
+        enemy_stats.component_value("MelvorBase:Character", "FlatMaxHit"),
+        0.0,
+        1e-9
+    ));
 
     // 4. ModifierContext::for_skill("Prayer" | "Slayer") also omits Combat::ExperienceGain.
     let pray_skill_ctx =
@@ -4542,7 +4570,9 @@ fn combat_xp_and_loadout_contexts_do_not_leak() {
         },
     );
     let mut magic_lo = SkillLoadout::default();
-    magic_lo.equipment.insert("MelvorBase:Weapon".into(), "test:Staff".into());
+    magic_lo
+        .equipment
+        .insert("MelvorBase:Weapon".into(), "test:Staff".into());
     magic_lo.magic_spell = Some("test:AirSpell".into());
     let mut magic_ctx = ModifierContext::for_combat();
     magic_ctx.enemy_element = Some("MelvorBase:Earth".into());

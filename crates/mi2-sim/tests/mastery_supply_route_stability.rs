@@ -157,8 +157,10 @@ fn hunting_child_catalog(trapless: bool, alt_craft: bool, trap_ms: Option<f64>) 
             display_requirements: vec![],
         },
     );
-    for (id, recipe, max_progress) in [("a_small", "craft_blocked", 5), ("b_large", "craft_final", 10)]
-    {
+    for (id, recipe, max_progress) in [
+        ("a_small", "craft_blocked", 5),
+        ("b_large", "craft_final", 10),
+    ] {
         catalog.mastery_guild_tasks.insert(
             id.into(),
             MasteryGuildTask {
@@ -194,7 +196,13 @@ fn mastery_rush_funds_larger_task_after_small_banked_hunting_child_quote() {
     for (label, trapless, alt_craft, trap_ms, expected_prep_s) in [
         ("trapless fallback", true, false, None, 75.0),
         ("competing craft source", false, true, None, 60.0),
-        ("expensive trap vs trapless", true, false, Some(100_000.), 75.0),
+        (
+            "expensive trap vs trapless",
+            true,
+            false,
+            Some(100_000.),
+            75.0,
+        ),
     ] {
         let catalog = hunting_child_catalog(trapless, alt_craft, trap_ms);
         let mut profile = PlayerProfile::default();
@@ -223,7 +231,9 @@ fn mastery_rush_funds_larger_task_after_small_banked_hunting_child_quote() {
             .recommended_steps
             .iter()
             .find(|s| s.task_id == "b_large")
-            .unwrap_or_else(|| panic!("{label}: missing b_large in {:?}", report.recommended_steps));
+            .unwrap_or_else(|| {
+                panic!("{label}: missing b_large in {:?}", report.recommended_steps)
+            });
         assert!(
             (step.estimated_hours * 3600. - (10.0 + expected_prep_s)).abs() < 1e-3,
             "{label}: expected {}s total, got {}s",
@@ -256,22 +266,40 @@ fn survey_drops_cannot_skip_the_equipped_trap() {
         let catalog = survey_catalog(trapless, craft);
         let mut profile = PlayerProfile::default();
         profile.owned_pool.set_bank_quantity("trap", available);
-        profile.owned_pool.set_consumable_quantity("trap", available);
+        profile
+            .owned_pool
+            .set_consumable_quantity("trap", available);
         let runner = SimRunner::new(Arc::new(catalog), profile.clone());
-        let mut req = ChainRequest::new(profile, ChainTarget::Item { item_id: "find".into() });
+        let mut req = ChainRequest::new(
+            profile,
+            ChainTarget::Item {
+                item_id: "find".into(),
+            },
+        );
         req.mode = CalcMode::TargetQuantity(count);
         req.stage1_trials = 2;
         req.stage2_trials = 2;
-        runner.run_chain_two_stage(&req, &SimJobToken::new(), |_| {}).unwrap()
+        runner
+            .run_chain_two_stage(&req, &SimJobToken::new(), |_| {})
+            .unwrap()
     };
     for count in [1, 2] {
         let short = run(count - 1, false, false, count);
-        assert_eq!(short.goal_completed_trials, Some(0), "missed trap for survey {count}");
+        assert_eq!(
+            short.goal_completed_trials,
+            Some(0),
+            "missed trap for survey {count}"
+        );
         let funded = run(count, false, false, count);
         assert_eq!(funded.goal_completed_trials, Some(2));
         let crafted = run(0, true, false, count);
         assert_eq!(crafted.goal_completed_trials, Some(2));
-        let traps = crafted.root.children.iter().find(|c| c.item_id == "trap").unwrap();
+        let traps = crafted
+            .root
+            .children
+            .iter()
+            .find(|c| c.item_id == "trap")
+            .unwrap();
         assert_eq!(traps.qty_produced, count as f64);
         assert_eq!(traps.actions_completed, count as f64);
         let free = run(0, false, true, count);
@@ -287,7 +315,11 @@ fn survey_reserves_the_next_setup_without_spending_it() {
     use rand_xoshiro::Xoshiro256PlusPlus;
 
     let mut catalog = survey_catalog(true, false);
-    catalog.hunting_animals.get_mut("boar").unwrap().preferred_bait = Some("bait".into());
+    catalog
+        .hunting_animals
+        .get_mut("boar")
+        .unwrap()
+        .preferred_bait = Some("bait".into());
     let slot = |id| {
         let mut cfg = ConsumableSlotConfig::new(id, DepletionMode::Deplete);
         cfg.quantity_override = Some(2);
@@ -303,9 +335,14 @@ fn survey_reserves_the_next_setup_without_spending_it() {
                 bait: slot("bait"),
                 ..Default::default()
             },
-            &SkillActionTarget::Hunting { animal_id: "boar".into() },
+            &SkillActionTarget::Hunting {
+                animal_id: "boar".into(),
+            },
             &SkillSimConfig {
-                stop_condition: StopCondition::TargetItemQty { item_id: "find".into(), quantity: 2 },
+                stop_condition: StopCondition::TargetItemQty {
+                    item_id: "find".into(),
+                    quantity: 2,
+                },
                 ..Default::default()
             },
             &mut Xoshiro256PlusPlus::seed_from_u64(42),

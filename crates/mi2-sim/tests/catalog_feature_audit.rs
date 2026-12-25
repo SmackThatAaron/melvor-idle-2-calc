@@ -302,7 +302,10 @@ fn live_catalog_feature_and_modifier_audit() {
         eprintln!("Unreferenced global groups in mi2-sim/src: {unreferenced_globals:?}");
     }
     if !unreferenced_component_names.is_empty() {
-        eprintln!("Unreferenced component stats in mi2-sim/src ({}):", unreferenced_component_names.len());
+        eprintln!(
+            "Unreferenced component stats in mi2-sim/src ({}):",
+            unreferenced_component_names.len()
+        );
         for s in &unreferenced_component_names {
             eprintln!("  - {s}");
         }

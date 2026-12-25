@@ -266,6 +266,7 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     if (typeof window !== "undefined" && typeof window.localStorage?.removeItem === "function") {
       window.localStorage.removeItem("mi2.calc.widgetLayout.v1");
       window.localStorage.removeItem("mi2.calc.widgetLayout.v2");
+      window.localStorage.removeItem("mi2.calc.widgetLayout.v3");
       window.localStorage.removeItem("mi2.calc.customWidgetLayout.v1");
       window.localStorage.removeItem("mi2.ui.displayPrefs.v1");
     }
@@ -1028,31 +1029,50 @@ describe("Draft v4 UI Redesign: Skill Rail, Settings Popover, Widget Grid & Mone
     expect(screen.queryByRole("textbox", {name:"Target quantity"})).not.toBeInTheDocument();
   });
 
-  it("upgrades the old default without overriding a later choice of Table + Chain", () => {
+  it("migrates legacy v1 and v2 layouts to Companion while keeping post-upgrade v3 choices", () => {
     const storage = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
     try {
       const original = loadWidgetLayout("osrsSplit");
+      const studio = { preset: "studio", widgets: [{ id: "methods", span: 7 }, { id: "chain", span: 5 }] } as const;
+      const custom = { preset: "custom", widgets: [{ id: "gear", span: 8, heightPx: 490 }] } as const;
       storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(original));
+      expect(loadWidgetLayout("companion").preset).toBe("companion");
+      storage.set("mi2.calc.widgetLayout.v2", JSON.stringify(studio));
+      expect(loadWidgetLayout("companion").preset).toBe("companion");
+      storage.set("mi2.calc.widgetLayout.v2", JSON.stringify(custom));
       expect(loadWidgetLayout("companion").preset).toBe("companion");
       saveWidgetLayout(original);
       expect(loadWidgetLayout("companion")).toEqual(original);
+      expect(storage.has("mi2.calc.widgetLayout.v3")).toBe(true);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("preserves a returning player's custom widgets when trying Companion", () => {
+  it("preserves legacy v1 and v2 custom layouts in loadCustomWidgetLayout without side effects", () => {
     const storage = new Map<string, string>();
-    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    const setItem = vi.fn(storage.set.bind(storage));
+    vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem });
     try {
       const companion = loadWidgetLayout("companion");
-      const custom = { preset: "custom", widgets: [{ id: "gear", span: 8, heightPx: 490 }] } as const;
-      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(custom));
-      expect(loadWidgetLayout("companion")).toEqual(custom);
+      const customV1 = { preset: "custom", widgets: [{ id: "gear", span: 8, heightPx: 490 }] } as const;
+      const customV2 = { preset: "custom", widgets: [{ id: "roi", span: 6, heightPx: 380 }] } as const;
+      storage.set("mi2.calc.widgetLayout.v1", JSON.stringify(customV1));
+      setItem.mockClear();
+      expect(loadWidgetLayout("companion")).toEqual(companion);
+      expect(loadCustomWidgetLayout()).toEqual(customV1);
+      expect(setItem).not.toHaveBeenCalled();
+
+      storage.set("mi2.calc.widgetLayout.v2", JSON.stringify(customV2));
+      setItem.mockClear();
+      expect(loadWidgetLayout("companion")).toEqual(companion);
+      expect(loadCustomWidgetLayout()).toEqual(customV2);
+      expect(setItem).not.toHaveBeenCalled();
+
       saveWidgetLayout(companion);
       expect(loadWidgetLayout()).toEqual(companion);
-      expect(loadCustomWidgetLayout()).toEqual(custom);
+      expect(loadCustomWidgetLayout()).toEqual(customV2);
     } finally {
       vi.unstubAllGlobals();
     }

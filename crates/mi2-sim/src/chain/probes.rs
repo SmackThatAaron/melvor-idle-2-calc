@@ -1,10 +1,10 @@
 //! A planner prices many graphs against one immutable catalog. Only the short,
 //! fixed-seed skill, passive and combat price checks are shared. Executing
 //! the route (and sampling loot) always runs separately on the caller's RNG.
+use rustc_hash::{FxHashMap, FxHasher};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock, RwLock};
-use rustc_hash::{FxHashMap, FxHasher};
 
 use super::ChainRequest;
 use crate::combat::{CombatTarget, CombatTrialOutcome};
@@ -24,7 +24,11 @@ const PASSIVE_ROWS_LIMIT: usize = 512;
 
 #[inline]
 fn canon_f64_bits(v: f64) -> u64 {
-    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 pub(crate) fn hash_profile_bucket(p: &PlayerProfile, h: &mut FxHasher) {
@@ -503,18 +507,24 @@ impl<T: PartialEq + Clone + FastHashKey, V, const LIMIT: usize> Rows<T, V, LIMIT
         run: impl FnOnce() -> V,
     ) -> Arc<V> {
         let hash = hash_row_key(target, loadout, preview_locked, &inputs);
-        let hit = self.0.read().unwrap().buckets.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .rev()
-                .find(|entry| {
-                    &entry.target == target
-                        && entry.preview_locked == preview_locked
-                        && entry.inputs == inputs
-                        && &entry.loadout == loadout
-                })
-                .map(|entry| Arc::clone(&entry.result))
-        });
+        let hit = self
+            .0
+            .read()
+            .unwrap()
+            .buckets
+            .get(&hash)
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|entry| {
+                        &entry.target == target
+                            && entry.preview_locked == preview_locked
+                            && entry.inputs == inputs
+                            && &entry.loadout == loadout
+                    })
+                    .map(|entry| Arc::clone(&entry.result))
+            });
         let cell = match hit {
             Some(c) => c,
             None => {
@@ -590,7 +600,8 @@ impl Price {
                     .as_ref()
                     .map(|s| s.player_snapshot.max_hitpoints as f64)
                     .unwrap_or(100.0);
-                out.final_stats.build_auto_eat_config(catalog, loadout, max_hp)
+                out.final_stats
+                    .build_auto_eat_config(catalog, loadout, max_hp)
             });
             let headroom = (ae.max_hp.max(1.0) - ae.threshold_hp()).max(1.0);
             let eff_heal = ae.auto_eat_healing().min(headroom);
@@ -733,7 +744,10 @@ fn frozen_inputs(_catalog: &GameCatalog, req: &ChainRequest, gates: &GateInputs)
     // a frozen, ingredient-free skill probe or a fight. Slayer assignments
     // bypass this cache. Keep lifetime currency statistics for actual gates.
     if !gates.unknown_gates {
-        profile.owned_pool.currencies.remove("MelvorBase:GoldPieces");
+        profile
+            .owned_pool
+            .currencies
+            .remove("MelvorBase:GoldPieces");
         profile.owned_pool.currencies.remove("MelvorBase:GP");
     }
     let mut used: BTreeSet<&str> = BTreeSet::new();
@@ -1018,21 +1032,31 @@ pub(super) fn passive(
         return Arc::new(run());
     };
     let prices = scope.passive.get_or_init(|| {
+        let mut key = scope.req.profile.clone();
+        if let Some(tw) = &scope.req.time_weather {
+            key.time_weather = tw.clone();
+        }
         BoundedProfileMap::get_or_insert::<PASSIVE_PROFILES_LIMIT>(
             &scope.book.shared.passive_profiles,
-            scope.req.profile.clone(),
+            key,
         )
     });
     let hash = hash_passive_key(demand, schedule, displace);
-    let hit = prices.0.read().unwrap().buckets.get(&hash).and_then(|bucket| {
-        bucket
-            .iter()
-            .rev()
-            .find(|row| {
-                &row.demand == demand && &row.schedule == schedule && row.displace == displace
-            })
-            .map(|row| Arc::clone(&row.result))
-    });
+    let hit = prices
+        .0
+        .read()
+        .unwrap()
+        .buckets
+        .get(&hash)
+        .and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|row| {
+                    &row.demand == demand && &row.schedule == schedule && row.displace == displace
+                })
+                .map(|row| Arc::clone(&row.result))
+        });
     let cell = match hit {
         Some(c) => c,
         None => {
@@ -1376,8 +1400,13 @@ mod tests {
         across(&catalog, &req, "Boost", true);
         across(&catalog, &req, "Mitts", true);
         let mut plain = req.clone();
-        plain.profile.skill_loadouts.entry("Cooking".into()).or_default()
-            .toolbelt.insert("Gloves".into(), "Mitts".into());
+        plain
+            .profile
+            .skill_loadouts
+            .entry("Cooking".into())
+            .or_default()
+            .toolbelt
+            .insert("Gloves".into(), "Mitts".into());
         across(&catalog, &plain, "Mitts", false);
         let mut farm = req.clone();
         farm.profile
@@ -1399,12 +1428,16 @@ mod tests {
             },
         }];
         across(&catalog, &req, "Boost", false);
-        catalog.hunting_animals.get_mut("MelvorBase:Wolf").unwrap()
-            .trapless_requirements[0].kind = RequirementKind::ToolbeltItemEquipped {
-                skill_id: "MelvorBase:Combat".into(),
-                item_id: "Mitts".into(),
-                quantity: 1,
-            };
+        catalog
+            .hunting_animals
+            .get_mut("MelvorBase:Wolf")
+            .unwrap()
+            .trapless_requirements[0]
+            .kind = RequirementKind::ToolbeltItemEquipped {
+            skill_id: "MelvorBase:Combat".into(),
+            item_id: "Mitts".into(),
+            quantity: 1,
+        };
         across(&catalog, &req, "Mitts", false);
     }
 

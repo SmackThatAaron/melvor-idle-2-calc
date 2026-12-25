@@ -106,7 +106,7 @@ fn demand(out: &SkillTrialOutcome, setup: &SkillLoadout) -> Stock {
     // A trap is charged or recorded as preserved on every attempted placement.
     // An unused trap (e.g. Trapless) needs no reserve.
     for slot in optional_slots(setup) {
-        if slot.enabled && slot.depletion_mode != DepletionMode::Deplete {
+        if slot.enabled && slot.depletion_mode == DepletionMode::SelfSustain {
             let min = need.entry(slot.item_id.clone()).or_default();
             *min = (*min).max(1);
         }
@@ -312,7 +312,7 @@ impl Batch {
         .chain(lo.extra_consumables.values_mut())
         {
             slot.quantity_override = None;
-            if finite {
+            if finite || slot.depletion_mode == DepletionMode::Infinite {
                 slot.depletion_mode = DepletionMode::Deplete;
             }
         }
@@ -520,6 +520,10 @@ impl Batch {
             return Err(MeasureErr::Calib(ledger::CalibErr::Death));
         }
         if self.finished(&pilot)
+            && !matches!(
+                self.target,
+                SkillActionTarget::Thieving { .. } | SkillActionTarget::Agility { .. }
+            )
             && self
                 .batch_demand_with_access(&pilot, &required_access)
                 .is_empty()

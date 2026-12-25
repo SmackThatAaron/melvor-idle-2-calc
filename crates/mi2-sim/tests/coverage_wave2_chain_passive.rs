@@ -39,10 +39,9 @@ use mi2_data::requirements::{Requirement, RequirementKind};
 use mi2_data::{
     ArtisanRecipe, AstrologyConstellation, AttackStance, BuryCapability, ChanceItemQty,
     CombatStatsBlock, CompostCapability, CostBundle, CurrencyQty, CurrencyRange,
-    DamageExperienceGain, DropPool, FarmingCategory, FarmingPlot, FarmingRecipe,
-    FiremakingRecipe, FoodCapability, GameCatalog, GrainMill, GrainMillRecipe, HuntingAnimal,
-    HuntingTrapCapability, Imbuement, Item, ItemCapabilities, ItemQty, ItemRange, ItemUpgrade,
-    MagicSpell,
+    DamageExperienceGain, DropPool, FarmingCategory, FarmingPlot, FarmingRecipe, FiremakingRecipe,
+    FoodCapability, GameCatalog, GrainMill, GrainMillRecipe, HuntingAnimal, HuntingTrapCapability,
+    Imbuement, Item, ItemCapabilities, ItemQty, ItemRange, ItemUpgrade, MagicSpell,
     MasteryGuildBonus, MasteryGuildBonusRewards, ModifierBundle, OpenableCapability, Prayer,
     RanchingAnimal, RanchingAnimalVariant, RanchingEnclosure, RanchingLand, RanchingTreat,
     RanchingVariantRef, ShopProvides, ShopPurchase, ThievingRecipe, ToolbeltCapability,
@@ -224,9 +223,7 @@ fn base_chain_req(profile: PlayerProfile, target: ChainTarget, mode: CalcMode) -
 }
 
 fn item_target(id: &str) -> ChainTarget {
-    ChainTarget::Item {
-        item_id: id.into(),
-    }
+    ChainTarget::Item { item_id: id.into() }
 }
 
 fn currency_target(id: &str) -> ChainTarget {
@@ -312,12 +309,17 @@ fn farming_recipe(
 
 fn simple_ranching_catalog() -> (GameCatalog, PlayerProfile) {
     let mut c = GameCatalog::default();
-    c.skills.insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
+    c.skills
+        .insert(RANCHING.into(), skill(RANCHING, "Ranching", false));
     c.currencies.insert(GP.into(), currency(GP));
-    c.items.insert("feed".into(), item("feed", 1, Default::default()));
-    c.items.insert("milk".into(), item("milk", 5, Default::default()));
-    c.items.insert("plank".into(), item("plank", 10, Default::default()));
-    c.items.insert("treat_a".into(), item("treat_a", 2, Default::default()));
+    c.items
+        .insert("feed".into(), item("feed", 1, Default::default()));
+    c.items
+        .insert("milk".into(), item("milk", 5, Default::default()));
+    c.items
+        .insert("plank".into(), item("plank", 10, Default::default()));
+    c.items
+        .insert("treat_a".into(), item("treat_a", 2, Default::default()));
 
     c.ranching_animal_variants.insert(
         "var_base".into(),
@@ -738,7 +740,8 @@ fn chain_firemaking_item_upgrade_surplus_mastery_guild_reward_and_sales_missing_
 #[test]
 fn chain_cycle_breaking_item_currency_and_pinned_override() {
     let mut c = GameCatalog::default();
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
     c.skills
@@ -788,8 +791,10 @@ fn chain_cycle_breaking_item_currency_and_pinned_override() {
             1000.0,
         ),
     );
-    c.woodcutting_recipes
-        .insert("wc_a".into(), woodcutting_recipe("wc_a", "item_a", 2000.0, 10.0));
+    c.woodcutting_recipes.insert(
+        "wc_a".into(),
+        woodcutting_recipe("wc_a", "item_a", 2000.0, 10.0),
+    );
 
     // Direct Firemaking recipe with id=SC and currency cost SC -> pushes SC into ancestor_items,
     // then expands currency child SC -> hits expand_dag_node L6712-L6752 (is_currency=true)!
@@ -859,7 +864,11 @@ fn chain_cycle_breaking_item_currency_and_pinned_override() {
     let runner = runner_for(c);
 
     // 1) Pinned override cycle detection (hits L5105-L5115 & L6224-L6229)
-    let mut pin_req = base_chain_req(p.clone(), item_target("item_a"), CalcMode::TargetQuantity(2));
+    let mut pin_req = base_chain_req(
+        p.clone(),
+        item_target("item_a"),
+        CalcMode::TargetQuantity(2),
+    );
     pin_req.use_bank_for_submaterials = false;
     pin_req.node_overrides.insert(
         "item_a".into(),
@@ -936,17 +945,26 @@ fn chain_cycle_breaking_item_currency_and_pinned_override() {
 fn chain_wallet_covered_currency_cost_with_dungeon_reward_and_best_afk_objective() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.items.insert(
         "sword1".into(),
-        sword("sword1", "MelvorBase:Weapon", "MelvorBase:Melee", 40.0, 2000.0),
+        sword(
+            "sword1",
+            "MelvorBase:Weapon",
+            "MelvorBase:Melee",
+            40.0,
+            2000.0,
+        ),
     );
     c.items
         .insert("badge".into(), item("badge", 10, Default::default()));
 
     // Weak dungeon enemy giving fixed SC reward (hits L2176-L2188 DungeonReward fixed_currencies)
-    c.items.insert("heal_food".into(), food_item("heal_food", 50, 1));
-    c.enemies.insert("gob".into(), enemy("gob", 10, 1, 1, 0.0, 3000.0));
+    c.items
+        .insert("heal_food".into(), food_item("heal_food", 50, 1));
+    c.enemies
+        .insert("gob".into(), enemy("gob", 10, 1, 1, 0.0, 3000.0));
     let mut rew = DropPool::default();
     rew.fixed_currencies.push(CurrencyRange {
         currency_id: SC.into(),
@@ -959,7 +977,15 @@ fn chain_wallet_covered_currency_cost_with_dungeon_reward_and_best_afk_objective
     // Recipe costing 10 SC (wallet has 500 SC => shortfall_u64 == 0!) + competing slower recipe
     c.artisan_recipes.insert(
         "badge_sc".into(),
-        basic_artisan("badge_sc", SMITHING, "badge", 1, vec![], vec![(SC, 10)], 2000.0),
+        basic_artisan(
+            "badge_sc",
+            SMITHING,
+            "badge",
+            1,
+            vec![],
+            vec![(SC, 10)],
+            2000.0,
+        ),
     );
     c.artisan_recipes.insert(
         "badge_sc_slow".into(),
@@ -981,7 +1007,10 @@ fn chain_wallet_covered_currency_cost_with_dungeon_reward_and_best_afk_objective
     combat_lo
         .equipment
         .insert("MelvorBase:Weapon".into(), "sword1".into());
-    combat_lo.food = Some(ConsumableSlotConfig::new("heal_food", DepletionMode::Infinite));
+    combat_lo.food = Some(ConsumableSlotConfig::new(
+        "heal_food",
+        DepletionMode::Infinite,
+    ));
     p.skill_loadouts.insert(COMBAT.into(), combat_lo);
 
     let runner = runner_for(c);
@@ -1036,12 +1065,16 @@ fn chain_slayer_self_sustain_prayer_food_and_combat_skill_fallbacks_and_root_acc
             },
         ),
     );
-    c.woodcutting_recipes
-        .insert("gather_bone".into(), woodcutting_recipe("gather_bone", "bone", 1000.0, 5.0));
+    c.woodcutting_recipes.insert(
+        "gather_bone".into(),
+        woodcutting_recipe("gather_bone", "bone", 1000.0, 5.0),
+    );
 
     c.items.insert("bread".into(), food_item("bread", 40, 2));
-    c.woodcutting_recipes
-        .insert("gather_bread".into(), woodcutting_recipe("gather_bread", "bread", 1000.0, 5.0));
+    c.woodcutting_recipes.insert(
+        "gather_bread".into(),
+        woodcutting_recipe("gather_bread", "bread", 1000.0, 5.0),
+    );
 
     // Active prayer costing 2 PrayerPoints per attack
     c.prayers.insert(
@@ -1081,7 +1114,13 @@ fn chain_slayer_self_sustain_prayer_food_and_combat_skill_fallbacks_and_root_acc
     );
     c.items.insert(
         "test_bow".into(),
-        sword("test_bow", "MelvorBase:Weapon", "CustomBowType", 35.0, 2000.0),
+        sword(
+            "test_bow",
+            "MelvorBase:Weapon",
+            "CustomBowType",
+            35.0,
+            2000.0,
+        ),
     );
     c.items.insert(
         "test_staff".into(),
@@ -1196,12 +1235,18 @@ fn chain_slayer_self_sustain_prayer_food_and_combat_skill_fallbacks_and_root_acc
     );
 
     // Moderate enemy that hits the player so food_required > 0, and dies fast
-    c.enemies
-        .insert("slay_mob".into(), enemy("slay_mob", 20, 25, 25, 20.0, 1500.0));
-    c.enemies
-        .insert("other_mob".into(), enemy("other_mob", 10, 1, 1, 0.0, 3000.0));
-    c.combat_areas
-        .insert("area_slay".into(), combat_area("area_slay", vec!["slay_mob"], 0));
+    c.enemies.insert(
+        "slay_mob".into(),
+        enemy("slay_mob", 20, 25, 25, 20.0, 1500.0),
+    );
+    c.enemies.insert(
+        "other_mob".into(),
+        enemy("other_mob", 10, 1, 1, 0.0, 3000.0),
+    );
+    c.combat_areas.insert(
+        "area_slay".into(),
+        combat_area("area_slay", vec!["slay_mob"], 0),
+    );
     c.slayer_masters.insert(
         "master1".into(),
         cov_fixtures::slayer_master("master1", vec!["area_slay"], vec![]),
@@ -1216,7 +1261,10 @@ fn chain_slayer_self_sustain_prayer_food_and_combat_skill_fallbacks_and_root_acc
     let mut lo = SkillLoadout::default();
     lo.equipment
         .insert("MelvorBase:Offhand".into(), "offhand_dagger".into());
-    lo.food = Some(ConsumableSlotConfig::new("bread", DepletionMode::SelfSustain));
+    lo.food = Some(ConsumableSlotConfig::new(
+        "bread",
+        DepletionMode::SelfSustain,
+    ));
     lo.prayers
         .insert("MelvorBase:PrayerSlot1".into(), "pray_might".into());
     lo.prayer_depletion_mode = DepletionMode::SelfSustain;
@@ -1348,9 +1396,12 @@ fn chain_slayer_self_sustain_prayer_food_and_combat_skill_fallbacks_and_root_acc
 fn chain_max_from_stock_combat_dungeon_passive_shortages_and_openables() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-    c.skills.insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
     c.currencies.insert(PRAYER_PTS.into(), currency(PRAYER_PTS));
@@ -1376,16 +1427,20 @@ fn chain_max_from_stock_combat_dungeon_passive_shortages_and_openables() {
         max_quantity: 1,
     });
     c.enemies.insert("mfs_mob".into(), mob);
-    c.combat_areas
-        .insert("mfs_area".into(), combat_area("mfs_area", vec!["mfs_mob"], 0));
+    c.combat_areas.insert(
+        "mfs_area".into(),
+        combat_area("mfs_area", vec!["mfs_mob"], 0),
+    );
     let mut drew = DropPool::default();
     drew.fixed_items.push(ItemRange {
         item_id: "gem".into(),
         min_quantity: 2,
         max_quantity: 2,
     });
-    c.dungeons
-        .insert("mfs_dung".into(), dungeon("mfs_dung", vec!["mfs_mob"], 0, drew));
+    c.dungeons.insert(
+        "mfs_dung".into(),
+        dungeon("mfs_dung", vec!["mfs_mob"], 0, drew),
+    );
 
     // Farming setup for MaxFromStock passive root (compost + deplete toolbelt consumable)
     c.items
@@ -1470,8 +1525,10 @@ fn chain_max_from_stock_combat_dungeon_passive_shortages_and_openables() {
             },
         ),
     );
-    c.woodcutting_recipes
-        .insert("gather_snare".into(), woodcutting_recipe("gather_snare", "snare", 2000.0, 5.0));
+    c.woodcutting_recipes.insert(
+        "gather_snare".into(),
+        woodcutting_recipe("gather_snare", "snare", 2000.0, 5.0),
+    );
     c.hunting_animals.insert(
         "rabbit".into(),
         HuntingAnimal {
@@ -1679,7 +1736,10 @@ fn chain_max_from_stock_combat_dungeon_passive_shortages_and_openables() {
     // 4) Trapless Hunting (chain/stock.rs L85-L94)
     let mut p_trapless = p.clone();
     let mut hlo = SkillLoadout::default();
-    hlo.trap = Some(ConsumableSlotConfig::new("snare", DepletionMode::SelfSustain));
+    hlo.trap = Some(ConsumableSlotConfig::new(
+        "snare",
+        DepletionMode::SelfSustain,
+    ));
     hlo.trapless_enabled = true;
     p_trapless.skill_loadouts.insert(HUNTING.into(), hlo);
     let mfs_trapless = run_chain(
@@ -1699,7 +1759,10 @@ fn chain_max_from_stock_combat_dungeon_passive_shortages_and_openables() {
     // 5) MaxFromStock on Hunting with SelfSustain trap, 0 snares, non-convertible trap source -> L881-L884
     let mut p_notrap = p.clone();
     let mut hlo2 = SkillLoadout::default();
-    hlo2.trap = Some(ConsumableSlotConfig::new("snare", DepletionMode::SelfSustain));
+    hlo2.trap = Some(ConsumableSlotConfig::new(
+        "snare",
+        DepletionMode::SelfSustain,
+    ));
     hlo2.trapless_enabled = false;
     p_notrap.skill_loadouts.insert(HUNTING.into(), hlo2);
     let mfs_notrap = run_chain(
@@ -1771,15 +1834,29 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
     c.currencies.insert(PRAYER_PTS.into(), currency(PRAYER_PTS));
-    c.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+    c.skills
+        .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
 
     c.items.insert(
         "shortbow".into(),
-        sword("shortbow", "MelvorBase:Weapon", "MelvorBase:Bow", 60.0, 1500.0),
+        sword(
+            "shortbow",
+            "MelvorBase:Weapon",
+            "MelvorBase:Bow",
+            60.0,
+            1500.0,
+        ),
     );
     c.items.insert(
         "arrow".into(),
-        equip_item("arrow", 1, "MelvorBase:Ammo", None, None, Some("MelvorBase:Arrow")),
+        equip_item(
+            "arrow",
+            1,
+            "MelvorBase:Ammo",
+            None,
+            None,
+            Some("MelvorBase:Arrow"),
+        ),
     );
     c.items.insert("cake".into(), food_item("cake", 50, 1));
     c.items
@@ -1811,8 +1888,10 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
         max_quantity: 1,
     });
     c.enemies.insert("proj_mob".into(), mob);
-    c.combat_areas
-        .insert("proj_area".into(), combat_area("proj_area", vec!["proj_mob"], 0));
+    c.combat_areas.insert(
+        "proj_area".into(),
+        combat_area("proj_area", vec!["proj_mob"], 0),
+    );
     c.slayer_masters.insert(
         "proj_master".into(),
         cov_fixtures::slayer_master("proj_master", vec!["proj_area"], vec![]),
@@ -1823,8 +1902,10 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
         min_quantity: 1,
         max_quantity: 1,
     });
-    c.dungeons
-        .insert("proj_dung".into(), dungeon("proj_dung", vec!["proj_mob"], 0, drew));
+    c.dungeons.insert(
+        "proj_dung".into(),
+        dungeon("proj_dung", vec!["proj_mob"], 0, drew),
+    );
 
     // Thieving currency source with a Deplete toolbelt consumable -> hits chain/order.rs L420-L425
     c.toolbelt_slots.insert(
@@ -1924,7 +2005,11 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
     // 1) Large SlayerCoins order (> QUOTE_LIMIT=500) -> hits chain/order.rs L156, L192, L226-L228, L258-L260, L266
     let sc_rep = run_chain(
         &runner,
-        &base_chain_req(p.clone(), currency_target(SC), CalcMode::TargetQuantity(5_000)),
+        &base_chain_req(
+            p.clone(),
+            currency_target(SC),
+            CalcMode::TargetQuantity(5_000),
+        ),
         &SimJobToken::new(),
     )
     .expect("large slayer coins projection");
@@ -1943,8 +2028,8 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
             ..Default::default()
         },
     );
-    let dung_rep = run_chain(&runner, &dung_req, &SimJobToken::new())
-        .expect("large dungeon loot projection");
+    let dung_rep =
+        run_chain(&runner, &dung_req, &SimJobToken::new()).expect("large dungeon loot projection");
     assert!(dung_rep.output_quantity >= 1_200.0);
 
     // 3) Large GP currency order via Thieving with Deplete gloves -> hits chain/order.rs L420-L425
@@ -1957,8 +2042,8 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
             ..Default::default()
         },
     );
-    let gp_rep = run_chain(&runner, &gp_req, &SimJobToken::new())
-        .expect("large thieving GP projection");
+    let gp_rep =
+        run_chain(&runner, &gp_req, &SimJobToken::new()).expect("large thieving GP projection");
     assert!(gp_rep.output_quantity >= 3_000.0);
 }
 
@@ -1971,9 +2056,12 @@ fn chain_order_projection_slayer_dungeon_and_skill_currency_income() {
 fn chain_slots_ranching_blockers_displacement_and_thieving_access() {
     let (mut c, mut p) = simple_ranching_catalog();
     add_combat_foundation(&mut c);
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
-    c.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
 
     // Second animal ("sheep") requiring a locked enclosure (for chain/slots.rs L84, L118, L121-L122)
     c.items
@@ -2357,11 +2445,15 @@ fn passive_repeating_schedule_offline_cap_fast_forward_builders_and_partition_wa
     // Repeating schedule with offline cap smaller than blocks + long grow time spanning multiple cycles
     // Hits passive.rs L492-L506 (active_wall_hours_under_schedule) & L642-L706 (advance_passive_timer fast-forward!)
     let mut c = GameCatalog::default();
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
     c.currencies.insert(GP.into(), currency(GP));
-    c.items.insert("s1".into(), item("s1", 1, Default::default()));
-    c.items.insert("p1".into(), item("p1", 5, Default::default()));
-    c.items.insert("p2".into(), item("p2", 5, Default::default()));
+    c.items
+        .insert("s1".into(), item("s1", 1, Default::default()));
+    c.items
+        .insert("p1".into(), item("p1", 5, Default::default()));
+    c.items
+        .insert("p2".into(), item("p2", 5, Default::default()));
     c.farming_categories
         .insert("cat1".into(), farming_category("cat1", true, true));
     c.farming_plots
@@ -2462,7 +2554,8 @@ fn passive_repeating_schedule_offline_cap_fast_forward_builders_and_partition_wa
 #[test]
 fn passive_farming_unwatered_fallback_compost_depletion_rollback_and_consumes_on_filters() {
     let mut c = GameCatalog::default();
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
     c.currencies.insert(GP.into(), currency(GP));
     c.items
         .insert("seed".into(), item("seed", 1, Default::default()));
@@ -2610,7 +2703,8 @@ fn passive_farming_unwatered_fallback_compost_depletion_rollback_and_consumes_on
         },
     );
     let mut flo = SkillLoadout::default();
-    flo.toolbelt.insert("slot_open".into(), "plant_charm".into());
+    flo.toolbelt
+        .insert("slot_open".into(), "plant_charm".into());
     flo.toolbelt
         .insert("slot_locked".into(), "plant_charm".into());
     flo.extra_consumables.insert(
@@ -2635,7 +2729,10 @@ fn passive_farming_unwatered_fallback_compost_depletion_rollback_and_consumes_on
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
     let out = simulate_passive_trial(&c, &p, &plan, &mut rng);
     assert!(out.products.get("crop").copied().unwrap_or(0) >= 25);
-    assert_eq!(out.consumables_consumed.get("plant_charm").copied(), Some(3));
+    assert_eq!(
+        out.consumables_consumed.get("plant_charm").copied(),
+        Some(3)
+    );
     assert_eq!(out.automation_items_consumed.get("wine").copied(), Some(4));
 
     // 2) BonusesWhenGrown recipe with target_quantity > 0 and no duration cap -> L4250-L4253 warning
@@ -2728,7 +2825,13 @@ fn passive_ranching_pet_xp_consumable_breeding_and_repair_exhaustion_halt() {
     p_broken.owned_pool.set_bank_quantity("plank", 0);
     p_broken.owned_pool.set_bank_quantity("feed", 0);
     p_broken.owned_pool.set_currency(GP, 0);
-    p_broken.ranching.enclosures.get_mut("land1").unwrap().animals[0].count = 1;
+    p_broken
+        .ranching
+        .enclosures
+        .get_mut("land1")
+        .unwrap()
+        .animals[0]
+        .count = 1;
     p_broken.ranching.snapshot = Some(RanchingSnapshot {
         maintenance_ticks: Some(1),
         food_ticks: Some(1),
@@ -2758,10 +2861,10 @@ fn passive_ranching_pet_xp_consumable_breeding_and_repair_exhaustion_halt() {
         )]),
     });
     let d_halt = vec![
-        PassiveDemand::ranching("cow", Some("milk".into()), 100)
-            .with_assume_infinite_inputs(false),
+        PassiveDemand::ranching("cow", Some("milk".into()), 100).with_assume_infinite_inputs(false),
     ];
-    let plan_halt = partition_passive_slots(&c, &p_broken, &d_halt, &AfkSchedule::Continuous, false);
+    let plan_halt =
+        partition_passive_slots(&c, &p_broken, &d_halt, &AfkSchedule::Continuous, false);
     let out_halt = simulate_passive_trial(&c, &p_broken, &plan_halt, &mut rng);
     assert!(
         out_halt
@@ -2789,11 +2892,23 @@ fn schedule_slayer_enemy_kits_shop_fees_prayer_and_consumable_labels() {
     // Weapon + Staff + Spell + Imbuement + Food + Consumable equipment
     c.items.insert(
         "s_sword".into(),
-        sword("s_sword", "MelvorBase:Weapon", "MelvorBase:Melee", 45.0, 2000.0),
+        sword(
+            "s_sword",
+            "MelvorBase:Weapon",
+            "MelvorBase:Melee",
+            45.0,
+            2000.0,
+        ),
     );
     c.items.insert(
         "s_staff".into(),
-        sword("s_staff", "MelvorBase:Weapon", "MelvorBase:Staff", 45.0, 2000.0),
+        sword(
+            "s_staff",
+            "MelvorBase:Weapon",
+            "MelvorBase:Staff",
+            45.0,
+            2000.0,
+        ),
     );
     c.items
         .insert("air_rune".into(), item("air_rune", 1, Default::default()));
@@ -2956,7 +3071,10 @@ fn schedule_slayer_enemy_kits_shop_fees_prayer_and_consumable_labels() {
     default_lo
         .equipment
         .insert("MelvorBase:Head".into(), "ring_charge".into());
-    default_lo.food = Some(ConsumableSlotConfig::new("fish", DepletionMode::SelfSustain));
+    default_lo.food = Some(ConsumableSlotConfig::new(
+        "fish",
+        DepletionMode::SelfSustain,
+    ));
     default_lo
         .prayers
         .insert("MelvorBase:PrayerSlot1".into(), "pray_atk".into());
@@ -2972,7 +3090,10 @@ fn schedule_slayer_enemy_kits_shop_fees_prayer_and_consumable_labels() {
     e2_lo.magic_spell = Some("wind_bolt".into());
     e2_lo.magic_imbuement = Some("fire_imbue".into());
     e2_lo.rune_depletion_mode = DepletionMode::Deplete;
-    e2_lo.food = Some(ConsumableSlotConfig::new("fish", DepletionMode::SelfSustain));
+    e2_lo.food = Some(ConsumableSlotConfig::new(
+        "fish",
+        DepletionMode::SelfSustain,
+    ));
     p.slayer_preferences
         .enemy_loadouts
         .insert("slay_e2".into(), e2_lo);
@@ -3009,8 +3130,10 @@ fn schedule_continuous_balanced_blocks_handoffs_shop_merging_and_cancellation() 
     let mut c = GameCatalog::default();
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.currencies.insert(GP.into(), currency(GP));
     c.currencies.insert(SC.into(), currency(SC));
 
@@ -3242,11 +3365,9 @@ fn schedule_continuous_balanced_blocks_handoffs_shop_merging_and_cancellation() 
     // 2) Repeating schedule with 9 blocks (> 8) -> hits schedule.rs L3025-L3027!
     let mut req_rep9 = req_cont.clone();
     req_rep9.afk_schedule = Some(AfkSchedule::Repeating(vec![2.0; 9]));
-    let rep9 = run_chain(&runner, &req_rep9, &SimJobToken::new()).expect("repeating 9-block handoff");
-    assert_eq!(
-        rep9.afk_schedule_report.as_ref().unwrap().blocks.len(),
-        9
-    );
+    let rep9 =
+        run_chain(&runner, &req_rep9, &SimJobToken::new()).expect("repeating 9-block handoff");
+    assert_eq!(rep9.afk_schedule_report.as_ref().unwrap().blocks.len(), 9);
 
     // 3) Ready-at-t=0 Farming crop feeding brew_tonic -> hits schedule.rs L2677-L2682!
     let mut req_t0 = base_chain_req(p, item_target("tonic"), CalcMode::AfkSchedule);
@@ -3273,14 +3394,22 @@ fn schedule_continuous_balanced_blocks_handoffs_shop_merging_and_cancellation() 
 fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
-    c.skills.insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(HUNTING.into(), skill(HUNTING, "Hunting", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
 
     c.items.insert(
         "blade".into(),
-        sword("blade", "MelvorBase:Weapon", "MelvorBase:Melee", 50.0, 2000.0),
+        sword(
+            "blade",
+            "MelvorBase:Weapon",
+            "MelvorBase:Melee",
+            50.0,
+            2000.0,
+        ),
     );
     c.items.insert("meat".into(), food_item("meat", 40, 2));
     c.items
@@ -3330,8 +3459,10 @@ fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
     c.combat_areas.insert("boar_woods".into(), area);
 
     // Hunting animal producing 2 hides per catch (units_per_action > 1 -> batch_scale_for_demand L3878-L3886)
-    c.woodcutting_recipes
-        .insert("wc_wood".into(), woodcutting_recipe("wc_wood", "wood", 1000.0, 10.0));
+    c.woodcutting_recipes.insert(
+        "wc_wood".into(),
+        woodcutting_recipe("wc_wood", "wood", 1000.0, 10.0),
+    );
     c.artisan_recipes.insert(
         "craft_trap".into(),
         basic_artisan(
@@ -3403,7 +3534,10 @@ fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
     let mut clo = SkillLoadout::default();
     clo.equipment
         .insert("MelvorBase:Weapon".into(), "blade".into());
-    clo.food = Some(ConsumableSlotConfig::new("meat", DepletionMode::SelfSustain));
+    clo.food = Some(ConsumableSlotConfig::new(
+        "meat",
+        DepletionMode::SelfSustain,
+    ));
     p.skill_loadouts.insert(COMBAT.into(), clo);
 
     let runner = runner_for(c);
@@ -3428,7 +3562,10 @@ fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
     let mut p_dep = p.clone();
     p_dep.owned_pool.set_bank_quantity("box_trap", 2_000);
     let mut hlo_dep = SkillLoadout::default();
-    hlo_dep.trap = Some(ConsumableSlotConfig::new("box_trap", DepletionMode::Deplete));
+    hlo_dep.trap = Some(ConsumableSlotConfig::new(
+        "box_trap",
+        DepletionMode::Deplete,
+    ));
     p_dep.skill_loadouts.insert(HUNTING.into(), hlo_dep);
     let hunt_dep = run_chain(
         &runner,
@@ -3447,7 +3584,10 @@ fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
     // 3) Hunting with Infinite trap in MaxFromStock (chain/stock.rs L444) + node override on hide
     let mut p_inf = p;
     let mut hlo_inf = SkillLoadout::default();
-    hlo_inf.trap = Some(ConsumableSlotConfig::new("box_trap", DepletionMode::Infinite));
+    hlo_inf.trap = Some(ConsumableSlotConfig::new(
+        "box_trap",
+        DepletionMode::Infinite,
+    ));
     p_inf.skill_loadouts.insert(HUNTING.into(), hlo_inf.clone());
     p_inf.owned_pool.set_bank_quantity("wood", 5);
     let mut cloak_req = base_chain_req(p_inf, item_target("cloak"), CalcMode::TargetQuantity(2));
@@ -3473,7 +3613,8 @@ fn chain_combat_area_reward_self_food_drop_and_hunting_bank_projection() {
 fn chain_stock_pricing_mix_preserved_refunds_and_passive_max_from_stock_byproduct() {
     let (mut c, mut p) = simple_ranching_catalog();
     add_combat_foundation(&mut c);
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
     c.currencies.insert(SC.into(), currency(SC));
@@ -3498,10 +3639,14 @@ fn chain_stock_pricing_mix_preserved_refunds_and_passive_max_from_stock_byproduc
     for id in ["ore_a", "ore_b", "bar", "flux", "plate"] {
         c.items.insert(id.into(), item(id, 10, Default::default()));
     }
-    c.woodcutting_recipes
-        .insert("mine_a".into(), woodcutting_recipe("mine_a", "ore_a", 5000.0, 5.0));
-    c.woodcutting_recipes
-        .insert("mine_b".into(), woodcutting_recipe("mine_b", "ore_b", 5000.0, 5.0));
+    c.woodcutting_recipes.insert(
+        "mine_a".into(),
+        woodcutting_recipe("mine_a", "ore_a", 5000.0, 5.0),
+    );
+    c.woodcutting_recipes.insert(
+        "mine_b".into(),
+        woodcutting_recipe("mine_b", "ore_b", 5000.0, 5.0),
+    );
     c.artisan_recipes.insert(
         "smelt_a".into(),
         basic_artisan(
@@ -3677,7 +3822,8 @@ fn chain_stock_pricing_mix_preserved_refunds_and_passive_max_from_stock_byproduc
 #[test]
 fn passive_shared_consumable_sync_depletion_and_ranching_repair_lag() {
     let (mut c, mut p) = simple_ranching_catalog();
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
     c.items
         .insert("s1".into(), item("s1", 1, Default::default()));
     c.items
@@ -3757,7 +3903,10 @@ fn passive_shared_consumable_sync_depletion_and_ranching_repair_lag() {
     let out = simulate_passive_trial(&c, &p, &plan, &mut rng);
     assert!(out.products.get("c1").copied().unwrap_or(0) >= 2);
     assert!(out.products.get("c2").copied().unwrap_or(0) >= 2);
-    assert_eq!(out.consumables_consumed.get("shared_charm").copied(), Some(1));
+    assert_eq!(
+        out.consumables_consumed.get("shared_charm").copied(),
+        Some(1)
+    );
 
     // 2) Ranching with manual_checkin_lag_hours > 0 and maintenance decaying across 75% threshold -> hits passive.rs L6602-L6603!
     p.ranching.manual_checkin_lag_hours = 0.5;
@@ -3781,8 +3930,10 @@ fn passive_shared_consumable_sync_depletion_and_ranching_repair_lag() {
 fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling() {
     let mut c = GameCatalog::default();
     add_combat_foundation(&mut c);
-    c.skills.insert(FARMING.into(), skill(FARMING, "Farming", false));
-    c.skills.insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
+    c.skills
+        .insert(FARMING.into(), skill(FARMING, "Farming", false));
+    c.skills
+        .insert(SMITHING.into(), skill(SMITHING, "Smithing", false));
     c.skills
         .insert(WOODCUTTING.into(), skill(WOODCUTTING, "Woodcutting", false));
 
@@ -3797,8 +3948,10 @@ fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling()
         ),
     );
     c.items.insert("berry".into(), food_item("berry", 15, 1));
-    c.items.insert("seed".into(), item("seed", 1, Default::default()));
-    c.items.insert("herb".into(), item("herb", 5, Default::default()));
+    c.items
+        .insert("seed".into(), item("seed", 1, Default::default()));
+    c.items
+        .insert("herb".into(), item("herb", 5, Default::default()));
     c.items
         .insert("spice".into(), item("spice", 3, Default::default()));
     c.items
@@ -3807,7 +3960,8 @@ fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling()
         .insert("rare_cat".into(), item("rare_cat", 50, Default::default()));
     c.items
         .insert("stew".into(), item("stew", 25, Default::default()));
-    c.items.insert("wood".into(), item("wood", 2, Default::default()));
+    c.items
+        .insert("wood".into(), item("wood", 2, Default::default()));
 
     // Toolbelt consumable with consumes_on (NOT put in extra_consumables -> hits schedule.rs L374-L377,
     // and also sold in shop -> hits schedule/production.rs L313-L315!)
@@ -3906,8 +4060,10 @@ fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling()
         ),
     );
     // Recipe with an unproducible catalyst for start_reserve shortfall (schedule.rs L2267-L2274)
-    c.woodcutting_recipes
-        .insert("wc_wood".into(), woodcutting_recipe("wc_wood", "wood", 2000.0, 10.0));
+    c.woodcutting_recipes.insert(
+        "wc_wood".into(),
+        woodcutting_recipe("wc_wood", "wood", 2000.0, 10.0),
+    );
     c.artisan_recipes.insert(
         "craft_rare".into(),
         basic_artisan(
@@ -3929,8 +4085,10 @@ fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling()
         max_quantity: 10,
     });
     c.enemies.insert("brute".into(), brute);
-    c.combat_areas
-        .insert("brute_area".into(), combat_area("brute_area", vec!["brute"], 0));
+    c.combat_areas.insert(
+        "brute_area".into(),
+        combat_area("brute_area", vec!["brute"], 0),
+    );
 
     let mut p = PlayerProfile::default();
     set_all_levels(&c, &mut p, 40);
@@ -4045,7 +4203,8 @@ fn schedule_errors_targets_halting_deplete_stochastic_passive_and_shop_scaling()
 #[test]
 fn chain_slots_empty_and_displace_pens_and_access_or_toolbelt_and_exhausted_shop() {
     let (mut c, mut p) = simple_ranching_catalog();
-    c.skills.insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
+    c.skills
+        .insert(THIEVING.into(), skill(THIEVING, "Thieving", false));
 
     // Items & OR-group toolbelt requirements on Thieving
     c.items
@@ -4254,7 +4413,13 @@ fn chain_slots_empty_and_displace_pens_and_access_or_toolbelt_and_exhausted_shop
 
     // 2) chain/slots.rs L87 (displace_global_buffs=true) & L108 (empty pen with 0 feed & 0 GP -> shortfall!)
     let mut p_empty = p.clone();
-    p_empty.ranching.enclosures.get_mut("land1").unwrap().animals.clear();
+    p_empty
+        .ranching
+        .enclosures
+        .get_mut("land1")
+        .unwrap()
+        .animals
+        .clear();
     p_empty.owned_pool.set_bank_quantity("feed", 0);
     p_empty.owned_pool.set_currency(GP, 0);
     let mut req_empty = base_chain_req(
@@ -4267,12 +4432,14 @@ fn chain_slots_empty_and_displace_pens_and_access_or_toolbelt_and_exhausted_shop
     );
     req_empty.displace_global_buffs = Some(false);
     req_empty.use_bank_for_submaterials = false;
-    let rep_empty = run_chain(&runner, &req_empty, &SimJobToken::new()).expect("empty pen shortfall");
+    let rep_empty =
+        run_chain(&runner, &req_empty, &SimJobToken::new()).expect("empty pen shortfall");
     // No enclosure blocker because pen1 is empty & compatible (L108 returns None)
     assert!(!rep_empty.warnings.iter().any(|w| w.contains("Build ")));
 
     let mut req_disp = req_empty;
     req_disp.displace_global_buffs = Some(true);
-    let rep_disp = run_chain(&runner, &req_disp, &SimJobToken::new()).expect("displace=true shortfall");
+    let rep_disp =
+        run_chain(&runner, &req_disp, &SimJobToken::new()).expect("displace=true shortfall");
     assert!(!rep_disp.warnings.iter().any(|w| w.contains("Build ")));
 }

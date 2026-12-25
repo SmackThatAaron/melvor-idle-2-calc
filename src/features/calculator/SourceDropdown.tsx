@@ -14,7 +14,7 @@ import { createPortal } from "react-dom";
 import { GameIcon } from "../../components/GameIcon";
 import { formatCompact, formatHours, formatNumber, formatSignedDelta } from "../../lib/format";
 import { getSourceIconUrl } from "../../lib/gameIcons";
-import { previewAlternatives } from "../../lib/ipc";
+import { cancelSim, previewAlternatives } from "../../lib/ipc";
 import type {
   AlternativePreview,
   CatalogIndexDto,
@@ -96,51 +96,72 @@ export function SourceDropdown({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const isMountedRef = useRef(true);
+  const loadingRef = useRef(false);
   const previewSeqRef = useRef(0);
   const panelId = useId();
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
+      const wasLoading = loadingRef.current;
       isMountedRef.current = false;
+      loadingRef.current = false;
       previewSeqRef.current += 1;
+      if (wasLoading) {
+        void cancelSim("alternatives").catch(() => {});
+      }
     };
   }, []);
 
   const loadAlternatives = useCallback(async () => {
     const seq = ++previewSeqRef.current;
+    loadingRef.current = true;
     setLoading(true);
     setError(null);
     try {
       const res = await previewAlternatives(chainRequest, node.node_path);
       if (!isMountedRef.current || seq !== previewSeqRef.current) return;
+      loadingRef.current = false;
       setAlternatives(res);
       setLoading(false);
     } catch (err) {
       if (!isMountedRef.current || seq !== previewSeqRef.current) return;
+      loadingRef.current = false;
       setLoading(false);
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancel/i.test(msg)) return;
+      setError(msg);
     }
   }, [chainRequest, node.node_path]);
 
   // Clear cached/in-flight alternatives whenever node path or chainRequest changes
   useEffect(() => {
+    const wasLoading = loadingRef.current;
     previewSeqRef.current += 1;
+    loadingRef.current = false;
     setAlternatives(null);
     setLoading(false);
     setError(null);
     setOpen(false);
+    if (wasLoading) {
+      void cancelSim("alternatives").catch(() => {});
+    }
   }, [node.node_path_key, chainRequest]);
 
   // Reset transient state cleanly when closed & keep portaled panel viewport-aware
   useEffect(() => {
     if (!open) {
+      const wasLoading = loadingRef.current;
       previewSeqRef.current += 1;
+      loadingRef.current = false;
       setAlternatives(null);
       setLoading(false);
       setError(null);
       setFilterText("");
       setFixedStyle(null);
+      if (wasLoading) {
+        void cancelSim("alternatives").catch(() => {});
+      }
       return;
     }
 
@@ -428,7 +449,15 @@ export function SourceDropdown({
                   {cannotReplenish(alt.source_kind) && (
                     <small className="block text-amber-300">{stockWarning}</small>
                   )}
-                  {!alt.blocked_reason && compactLabel && <div className="source-total">{formatCompact(alt.true_net_gp_per_hr * alt.denominator_hours)} GP total · {formatCompact(alt.true_net_gp_per_hr)} GP/hr</div>}
+                  {!alt.blocked_reason && compactLabel && (
+                    <div className="source-total">
+                      {alt.denominator_hours <= 1e-9
+                        ? alt.net_gp_total != null && Number.isFinite(alt.net_gp_total)
+                          ? `${formatCompact(alt.net_gp_total)} GP total · Instant`
+                          : "Instant"
+                        : `${formatCompact(alt.true_net_gp_per_hr * alt.denominator_hours)} GP total · ${formatCompact(alt.true_net_gp_per_hr)} GP/hr`}
+                    </div>
+                  )}
                   {/* Inline Live Delta Pills */}
                   {alt.blocked_reason ? (
                     <small className="block text-amber-300">{alt.blocked_reason}</small>

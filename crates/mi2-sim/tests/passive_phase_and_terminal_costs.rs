@@ -1,4 +1,6 @@
-use mi2_data::profile::{AfkSchedule, FarmingPlotAssignment, PlayerProfile, RanchingEnclosureAssignment};
+use mi2_data::profile::{
+    AfkSchedule, FarmingPlotAssignment, PlayerProfile, RanchingEnclosureAssignment,
+};
 use mi2_data::{
     CostBundle, CurrencyQty, FarmingCategory, FarmingPlot, FarmingRecipe, GameCatalog,
     GrainMillRecipe, ItemQty, RanchingAnimal, RanchingEnclosure, RanchingTreat,
@@ -174,13 +176,8 @@ fn run_at(
     ranching: RanchContinuation,
     elapsed_hours: f64,
 ) -> PassiveTrialOutcome {
-    let mut plan = partition_passive_slots(
-        catalog,
-        profile,
-        &[demand],
-        &profile.afk_schedule,
-        false,
-    );
+    let mut plan =
+        partition_passive_slots(catalog, profile, &[demand], &profile.afk_schedule, false);
     plan.ranching = ranching;
     simulate_passive_trial_at(
         catalog,
@@ -251,7 +248,10 @@ fn farming_repeating_schedule_phase_continuity_split_vs_unsplit() {
     );
     assert!((b2.passive_wall_hours - 10.0).abs() < 1e-9);
     assert!(b2.ingredients_consumed.is_empty());
-    assert_eq!(b1.products["fruit"] + b2.products["fruit"], unsplit.products["fruit"]);
+    assert_eq!(
+        b1.products["fruit"] + b2.products["fruit"],
+        unsplit.products["fruit"]
+    );
     assert_eq!(b2.successor_plots, unsplit.successor_plots);
 }
 
@@ -397,7 +397,10 @@ fn ranching_24h_boundary_does_not_refresh_treats_and_preserves_continuation() {
         b1.ingredients_consumed["log"] + b2.ingredients_consumed["log"],
         unsplit.ingredients_consumed["log"]
     );
-    assert_eq!(b1.products["Meat"] + b2.products["Meat"], unsplit.products["Meat"]);
+    assert_eq!(
+        b1.products["Meat"] + b2.products["Meat"],
+        unsplit.products["Meat"]
+    );
     assert_eq!(
         b1.ranching_animal_minutes_alive["Pig"] + b2.ranching_animal_minutes_alive["Pig"],
         unsplit.ranching_animal_minutes_alive["Pig"]
@@ -448,7 +451,10 @@ fn ranching_24h_lifespan_collision_does_not_double_charge_treats() {
     let b2 = run_at(&catalog, &profile, dur(24.0), b1.successor_ranching, 24.0);
     assert_eq!(b2.direct_gp_cost, 10);
     assert_eq!(b2.ingredients_consumed["apple"], 2);
-    assert_eq!(b1.products["Meat"] + b2.products["Meat"], unsplit.products["Meat"]);
+    assert_eq!(
+        b1.products["Meat"] + b2.products["Meat"],
+        unsplit.products["Meat"]
+    );
     assert_eq!(b2.successor_ranching, unsplit.successor_ranching);
 }
 
@@ -472,7 +478,10 @@ fn ranching_continuous_repair_lag_and_offline_cap_terminal_split_match_unsplit()
         b2.ingredients_consumed["log"],
         unsplit30.ingredients_consumed["log"]
     );
-    assert_eq!(b1.products["Meat"] + b2.products["Meat"], unsplit30.products["Meat"]);
+    assert_eq!(
+        b1.products["Meat"] + b2.products["Meat"],
+        unsplit30.products["Meat"]
+    );
     assert_eq!(b2.successor_ranching, unsplit30.successor_ranching);
 
     // 2) Continuous (lag=1h) pending manual rebuy across nonzero elapsed_hours (saved.manual offset).
@@ -482,7 +491,13 @@ fn ranching_continuous_repair_lag_and_offline_cap_terminal_split_match_unsplit()
     let unsplit10 = run_at(&short_cat, &lag_profile, dur(10.0), Default::default(), 0.0);
     let lag1 = run_at(&short_cat, &lag_profile, dur(6.0), Default::default(), 0.0);
     assert_eq!(lag1.direct_gp_cost, 10);
-    let lag2 = run_at(&short_cat, &lag_profile, dur(4.0), lag1.successor_ranching, 6.0);
+    let lag2 = run_at(
+        &short_cat,
+        &lag_profile,
+        dur(4.0),
+        lag1.successor_ranching,
+        6.0,
+    );
     assert_eq!(lag2.direct_gp_cost, 10);
     assert_eq!(
         lag1.products["Meat"] + lag2.products["Meat"],
@@ -496,10 +511,22 @@ fn ranching_continuous_repair_lag_and_offline_cap_terminal_split_match_unsplit()
     // 3) Scheduled mid-block manual death (auto_buy=false, lifespan=6h on Repeating([8, 16])):
     // batch 2 resuming at t=6h waits for the t=8h check-in rather than rebuying immediately at t=6h.
     let sched_manual = ranch_profile(AfkSchedule::Repeating(vec![8.0, 16.0]), false);
-    let unsplit_sched = run_at(&short_cat, &sched_manual, dur(10.0), Default::default(), 0.0);
+    let unsplit_sched = run_at(
+        &short_cat,
+        &sched_manual,
+        dur(10.0),
+        Default::default(),
+        0.0,
+    );
     let sm1 = run_at(&short_cat, &sched_manual, dur(6.0), Default::default(), 0.0);
     assert_eq!(sm1.direct_gp_cost, 10);
-    let sm2 = run_at(&short_cat, &sched_manual, dur(4.0), sm1.successor_ranching, 6.0);
+    let sm2 = run_at(
+        &short_cat,
+        &sched_manual,
+        dur(4.0),
+        sm1.successor_ranching,
+        6.0,
+    );
     assert_eq!(sm2.direct_gp_cost, 10);
     assert_eq!(
         sm1.products["Meat"] + sm2.products["Meat"],
@@ -523,7 +550,13 @@ fn ranching_continuous_repair_lag_and_offline_cap_terminal_split_match_unsplit()
 
     let cap1 = run_at(&catalog, &cap_profile, dur(48.0), Default::default(), 0.0);
     assert_eq!(cap1.ingredients_consumed["apple"], 2);
-    let cap2 = run_at(&catalog, &cap_profile, dur(24.0), cap1.successor_ranching, 48.0);
+    let cap2 = run_at(
+        &catalog,
+        &cap_profile,
+        dur(24.0),
+        cap1.successor_ranching,
+        48.0,
+    );
     assert_eq!(cap2.ingredients_consumed["apple"], 2);
     assert_eq!(
         cap1.products["Meat"] + cap2.products["Meat"],
@@ -642,23 +675,40 @@ fn live_catalog_ranching_24h_boundary_and_repeating_phase_split_match_unsplit() 
     let b2 = run_at(&catalog, &profile, dur(24.0), b1.successor_ranching, 24.0);
 
     // Each treat is consumed once at t=0 (batch 1) and once at t=24h (batch 2), never at t=48h.
-    let limit = catalog.ranching_enclosures[&profile.ranching.enclosures.values().next().unwrap().enclosure_id].animal_limit as u64;
+    let limit = catalog.ranching_enclosures[&profile
+        .ranching
+        .enclosures
+        .values()
+        .next()
+        .unwrap()
+        .enclosure_id]
+        .animal_limit as u64;
     for treat in &animal.treats {
         let per_cycle = limit * treat.quantity.max(1) as u64;
         assert_eq!(
-            b1.ingredients_consumed.get(&treat.item_id).copied().unwrap_or(0),
+            b1.ingredients_consumed
+                .get(&treat.item_id)
+                .copied()
+                .unwrap_or(0),
             per_cycle,
             "24h batch must not charge future-cycle treat {}",
             treat.item_id
         );
         assert_eq!(
-            b2.ingredients_consumed.get(&treat.item_id).copied().unwrap_or(0),
+            b2.ingredients_consumed
+                .get(&treat.item_id)
+                .copied()
+                .unwrap_or(0),
             per_cycle,
             "continued 24..48h batch must refresh deferred treat {}",
             treat.item_id
         );
         assert_eq!(
-            unsplit48.ingredients_consumed.get(&treat.item_id).copied().unwrap_or(0),
+            unsplit48
+                .ingredients_consumed
+                .get(&treat.item_id)
+                .copied()
+                .unwrap_or(0),
             2 * per_cycle,
             "unsplit 48h must charge exactly 2 treat cycles for {}",
             treat.item_id
@@ -668,7 +718,10 @@ fn live_catalog_ranching_24h_boundary_and_repeating_phase_split_match_unsplit() 
         b1.ranching_animal_minutes_alive[animal_id] + b2.ranching_animal_minutes_alive[animal_id],
         unsplit48.ranching_animal_minutes_alive[animal_id]
     );
-    assert_eq!(b1.direct_gp_cost + b2.direct_gp_cost, unsplit48.direct_gp_cost);
+    assert_eq!(
+        b1.direct_gp_cost + b2.direct_gp_cost,
+        unsplit48.direct_gp_cost
+    );
 }
 
 #[test]
@@ -680,19 +733,31 @@ fn finite_farming_pays_only_for_needed_parallel_plantings() {
         quantity: 13,
     });
     let mut profile = PlayerProfile::default();
-    profile.farming.unlocked_plots.extend(["A".into(), "B".into()]);
+    profile
+        .farming
+        .unlocked_plots
+        .extend(["A".into(), "B".into()]);
     // Ten fruit per plot. The third harvest needs one automated replant.
-    for (target, slots, seeds, wine, hours) in [
-        (4, 1, 3, 13, 6.),
-        (11, 2, 6, 26, 6.),
-        (21, 2, 9, 52, 12.),
-    ] {
+    for (target, slots, seeds, wine, hours) in
+        [(4, 1, 3, 13, 6.), (11, 2, 6, 26, 6.), (21, 2, 9, 52, 12.)]
+    {
         let demand = PassiveDemand::farming("tree", target)
             .with_automated(true)
             .with_water(false);
-        let plan = partition_passive_slots(&catalog, &profile, &[demand], &AfkSchedule::Continuous, false);
+        let plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[demand],
+            &AfkSchedule::Continuous,
+            false,
+        );
         assert_eq!(plan.allocations[0].assigned_slots.len(), slots);
-        let out = simulate_passive_trial(&catalog, &profile, &plan, &mut Xoshiro256PlusPlus::seed_from_u64(7));
+        let out = simulate_passive_trial(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(7),
+        );
         assert_eq!(out.ingredients_consumed["seed"], seeds);
         assert_eq!(out.automation_items_consumed["wine"], wine);
         assert_eq!(out.passive_wall_hours, hours);
@@ -707,18 +772,34 @@ fn live_one_sandwich_tomatoes_need_one_planting() {
     let catalog = mi2_data::load_catalog_from_str(&json, "", Default::default()).unwrap();
     let mut profile = PlayerProfile::default();
     profile.set_skill_level("MelvorBase:Farming", 63);
-    profile.owned_pool.set_bank_quantity("MelvorBase:TomatoSeed", 6);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:TomatoSeed", 6);
     for n in 1..=5 {
-        profile.farming.unlocked_plots.insert(format!("MelvorBase:Allotment{n}"));
+        profile
+            .farming
+            .unlocked_plots
+            .insert(format!("MelvorBase:Allotment{n}"));
     }
     for target in [1, 4] {
         let demand = PassiveDemand::farming("MelvorBase:Tomato", target)
             .with_automated(false)
             .with_water(false)
             .with_assume_infinite_inputs(false);
-        let plan = partition_passive_slots(&catalog, &profile, &[demand], &AfkSchedule::Continuous, false);
+        let plan = partition_passive_slots(
+            &catalog,
+            &profile,
+            &[demand],
+            &AfkSchedule::Continuous,
+            false,
+        );
         assert_eq!(plan.allocations[0].assigned_slots.len(), 1);
-        let out = simulate_passive_trial(&catalog, &profile, &plan, &mut Xoshiro256PlusPlus::seed_from_u64(42));
+        let out = simulate_passive_trial(
+            &catalog,
+            &profile,
+            &plan,
+            &mut Xoshiro256PlusPlus::seed_from_u64(42),
+        );
         assert_eq!(out.ingredients_consumed["MelvorBase:TomatoSeed"], 3);
         assert!(out.products["MelvorBase:Tomato"] >= target);
         assert_eq!(out.passive_wall_hours, 6.);
@@ -732,13 +813,27 @@ fn shared_plot_reservations_do_not_charge_for_spare_plots() {
     spare.id = "C".into();
     catalog.farming_plots.insert("C".into(), spare);
     let mut profile = PlayerProfile::default();
-    profile.farming.unlocked_plots.extend(["A".into(), "B".into(), "C".into()]);
+    profile
+        .farming
+        .unlocked_plots
+        .extend(["A".into(), "B".into(), "C".into()]);
     let demands = [
         PassiveDemand::farming("tree", 4).with_demand_id("first"),
         PassiveDemand::farming("tree", 9).with_demand_id("second"),
     ];
-    let plan = partition_passive_slots(&catalog, &profile, &demands, &AfkSchedule::Continuous, false);
-    let out = simulate_passive_trial(&catalog, &profile, &plan, &mut Xoshiro256PlusPlus::seed_from_u64(7));
+    let plan = partition_passive_slots(
+        &catalog,
+        &profile,
+        &demands,
+        &AfkSchedule::Continuous,
+        false,
+    );
+    let out = simulate_passive_trial(
+        &catalog,
+        &profile,
+        &plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(7),
+    );
     assert_eq!(out.ingredients_consumed["seed"], 6);
     assert_eq!(out.products["fruit"], 20);
     assert_eq!(out.passive_wall_hours, 2.);

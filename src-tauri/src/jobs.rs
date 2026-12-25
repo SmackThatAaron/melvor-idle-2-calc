@@ -765,6 +765,17 @@ pub(crate) fn rewrite_ranking_icons(catalog: &GameCatalog, rows: &mut [SkillRank
                 rewrite_icon_field(catalog, &mut step.icon);
             }
         }
+        if let Some(adv) = row.thieving_advisory.as_mut() {
+            for sug in &mut adv.suggestions {
+                if let Some(icon) = sug.icon.take() {
+                    if let Some(url) = resolve_icon_url(&catalog.icon_manifest, &icon) {
+                        sug.icon = Some(url);
+                    } else if icon.starts_with("mi2icon://") {
+                        sug.icon = Some(icon);
+                    }
+                }
+            }
+        }
     }
 }
 

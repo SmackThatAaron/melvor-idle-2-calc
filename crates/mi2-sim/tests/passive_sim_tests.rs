@@ -3719,7 +3719,9 @@ fn test_wave_c1_ranching_animal_fed_unconditional_grazing_and_starving() {
     demand_starve.assume_infinite_inputs = false;
     let mut p_starve = make_p(2, DepletionMode::Deplete);
     // Fund the chicken, leaving zero Grain to exercise the starving feed tick.
-    p_starve.owned_pool.set_currency("MelvorBase:GoldPieces", 500);
+    p_starve
+        .owned_pool
+        .set_currency("MelvorBase:GoldPieces", 500);
     let plan_starve = partition_passive_slots(
         &catalog,
         &p_starve,

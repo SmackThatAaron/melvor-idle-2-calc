@@ -252,25 +252,52 @@ fn funded_harvest_uses_real_wine_and_falls_back_at_the_next_check_in() {
     };
     let (mut c, mut profile) = fixture(FarmingCrop::Growing { ticks_left: 54_000 });
     for name in ["fruit", "seed", "wine"] {
-        c.items.insert(name.into(), Item {
-            id: name.into(), display_name: name.into(), display_name_plural: None,
-            description: None, icon: String::new(), capabilities: Default::default(),
-            sells_for: CurrencyQty { currency_id: "GP".into(), quantity: 1 },
-            bank_tags: vec![], ignore_completion: false,
-        });
+        c.items.insert(
+            name.into(),
+            Item {
+                id: name.into(),
+                display_name: name.into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                capabilities: Default::default(),
+                sells_for: CurrencyQty {
+                    currency_id: "GP".into(),
+                    quantity: 1,
+                },
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
     }
     c.acquisition_index = AcquisitionIndex::build(&c);
-    profile.farming.plot_assignments.get_mut("B").unwrap().auto_harvest = true;
+    profile
+        .farming
+        .plot_assignments
+        .get_mut("B")
+        .unwrap()
+        .auto_harvest = true;
     profile.owned_pool.set_bank_quantity("seed", 3);
     for (wine, finish, left) in [(0, 8., 0), (2, 8., 2), (3, 0.25, 0), (5, 0.25, 2)] {
         profile.owned_pool.set_bank_quantity("wine", wine);
-        let mut request = ChainRequest::new(profile.clone(), ChainTarget::Item { item_id: "fruit".into() });
+        let mut request = ChainRequest::new(
+            profile.clone(),
+            ChainTarget::Item {
+                item_id: "fruit".into(),
+            },
+        );
         request.mode = CalcMode::TargetQuantity(10);
         request.fund_gp = true;
         let mut ledger = Ledger::new(profile.clone(), AfkSchedule::Repeating(vec![8.]));
-        let result = ledger.apply_chain(&c, &request, None, 42, &SimJobToken::new()).unwrap();
+        let result = ledger
+            .apply_chain(&c, &request, None, 42, &SimJobToken::new())
+            .unwrap();
         assert!(result.complete, "stock {wine}: {result:?}");
-        assert!((ledger.elapsed_hours - finish).abs() < 1e-8, "stock {wine}: {:?}", ledger.steps);
+        assert!(
+            (ledger.elapsed_hours - finish).abs() < 1e-8,
+            "stock {wine}: {:?}",
+            ledger.steps
+        );
         assert_eq!(ledger.profile.owned_pool.bank_quantity("wine"), left);
         assert_eq!(ledger.profile.owned_pool.bank_quantity("seed"), 3);
         assert_eq!(ledger.profile.owned_pool.bank_quantity("fruit"), 10);
@@ -289,6 +316,9 @@ fn saved_growth_covers_a_small_order_but_does_not_delay_a_larger_one() {
             AfkSchedule::Continuous,
             hours,
         );
-        assert_eq!(out.ingredients_consumed.get("seed").copied().unwrap_or(0), seeds);
+        assert_eq!(
+            out.ingredients_consumed.get("seed").copied().unwrap_or(0),
+            seeds
+        );
     }
 }

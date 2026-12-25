@@ -795,7 +795,11 @@ pub fn build_catalog_index(
         })
         .collect();
     skills.sort_by_key(|s| {
-        catalog.skill_sidebar_order.iter().position(|id| id == &s.id).unwrap_or(usize::MAX)
+        catalog
+            .skill_sidebar_order
+            .iter()
+            .position(|id| id == &s.id)
+            .unwrap_or(usize::MAX)
     });
 
     let mut currencies: Vec<CurrencySummaryDto> = catalog
@@ -1838,7 +1842,7 @@ pub fn build_catalog_index(
             book: s.book.clone(),
             element: s.element.clone(),
             rune_costs: s.rune_costs.clone(),
-            unlock_requirements: s.unlock_requirements.clone(),
+            unlock_requirements: catalog.effective_magic_spell_requirements(s),
         })
         .collect();
 

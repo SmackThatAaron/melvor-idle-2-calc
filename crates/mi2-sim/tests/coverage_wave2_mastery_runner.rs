@@ -198,7 +198,9 @@ fn add_autoeat_tier(c: &mut GameCatalog, profile: &mut PlayerProfile, thresh: f6
         ..Default::default()
     });
     c.shop_purchases.insert(sp.id.clone(), sp);
-    profile.shop_purchases.insert("MelvorBase:AutoEat1".into(), 1);
+    profile
+        .shop_purchases
+        .insert("MelvorBase:AutoEat1".into(), 1);
 }
 
 fn farming_category(id: &str, name: &str) -> FarmingCategory {
@@ -341,7 +343,9 @@ fn runner_token_accessors_and_default_profile() {
     p.set_skill_level("MelvorBase:Woodcutting", 12);
     let mut runner = SimRunner::new(Arc::clone(&c), p);
     assert_eq!(
-        runner.default_profile().skill_level("MelvorBase:Woodcutting"),
+        runner
+            .default_profile()
+            .skill_level("MelvorBase:Woodcutting"),
         12
     );
 
@@ -349,7 +353,9 @@ fn runner_token_accessors_and_default_profile() {
     p2.set_skill_level("MelvorBase:Woodcutting", 45);
     runner.set_default_profile(p2);
     assert_eq!(
-        runner.default_profile().skill_level("MelvorBase:Woodcutting"),
+        runner
+            .default_profile()
+            .skill_level("MelvorBase:Woodcutting"),
         45
     );
 
@@ -564,7 +570,10 @@ fn runner_upgrade_roi_combat_slot_conflict_and_thieving_heist_bonuses() {
     set_all_levels(&c, &mut profile, 40);
     profile.owned_pool.set_currency(GP, 10_000);
     profile.owned_pool.owned_items.insert("Test:Sword1H".into());
-    profile.owned_pool.owned_items.insert("Test:ShieldOH".into());
+    profile
+        .owned_pool
+        .owned_items
+        .insert("Test:ShieldOH".into());
     let mut combat_lo = SkillLoadout::default();
     combat_lo
         .equipment
@@ -811,7 +820,9 @@ fn runner_combat_rankings_22_contenders_best_afk_safety_guard_and_ammo_lab() {
         "Test:Shark",
         DepletionMode::Deplete,
     ));
-    profile.skill_loadouts.insert("MelvorBase:Combat".into(), lo);
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), lo);
     profile.afk_schedule = AfkSchedule::SingleWindow {
         hours: 8.0,
         offline_cap_hours: None,
@@ -936,7 +947,8 @@ fn runner_chain_step_identities_downstream_expansion_and_preview_alternatives() 
         ("Test:GemCraft", 250),
         ("Test:SeedGrain", 2),
     ] {
-        c.items.insert(id.into(), item(id, sell, Default::default()));
+        c.items
+            .insert(id.into(), item(id, sell, Default::default()));
     }
     let weapon = weapon_item(
         "Test:Blade",
@@ -1376,7 +1388,14 @@ fn runner_chain_step_identities_downstream_expansion_and_preview_alternatives() 
     profile.owned_pool.set_currency(GP, 50_000);
     profile.owned_pool.owned_items.insert("Test:Blade".into());
     profile.farming.unlocked_plots.insert("Test:Plot1".into());
-    add_ranching_land_and_pen(&mut c, &mut profile, "Test:Land1", "Test:Pen1", vec!["Test:Cow"], 2);
+    add_ranching_land_and_pen(
+        &mut c,
+        &mut profile,
+        "Test:Land1",
+        "Test:Pen1",
+        vec!["Test:Cow"],
+        2,
+    );
     let mut clo = SkillLoadout::default();
     clo.equipment
         .insert("MelvorBase:Weapon".into(), "Test:Blade".into());
@@ -1525,7 +1544,8 @@ fn runner_treats_five_missing_and_hunting_trap_advice_and_bundles() {
     let mut treats = Vec::new();
     for i in 1..=5 {
         let tid = format!("Test:Treat{i}");
-        c.items.insert(tid.clone(), item(&tid, 5, Default::default()));
+        c.items
+            .insert(tid.clone(), item(&tid, 5, Default::default()));
         let mut sp = shop_unlock(&format!("Test:BuyTreat{i}"), 10);
         sp.default_buy_limit = 0;
         sp.provides.items.push(ItemQty {
@@ -1539,8 +1559,10 @@ fn runner_treats_five_missing_and_hunting_trap_advice_and_bundles() {
             satisfaction: 0.15,
         });
     }
-    c.items
-        .insert("Test:Wool".into(), item("Test:Wool", 20, Default::default()));
+    c.items.insert(
+        "Test:Wool".into(),
+        item("Test:Wool", 20, Default::default()),
+    );
     c.ranching_animals.insert(
         "Test:Sheep".into(),
         RanchingAnimal {
@@ -1582,11 +1604,15 @@ fn runner_treats_five_missing_and_hunting_trap_advice_and_bundles() {
         },
     );
     c.items.insert(snare.id.clone(), snare);
-    c.items
-        .insert("Test:Hide".into(), item("Test:Hide", 30, Default::default()));
+    c.items.insert(
+        "Test:Hide".into(),
+        item("Test:Hide", 30, Default::default()),
+    );
     let mut buy_snare = shop_unlock("Test:BuySnare", 50);
     buy_snare.default_buy_limit = 0;
-    buy_snare.requirements.push(req_level("MelvorBase:Hunting", 90));
+    buy_snare
+        .requirements
+        .push(req_level("MelvorBase:Hunting", 90));
     buy_snare.provides.items.push(ItemQty {
         item_id: "Test:Snare".into(),
         quantity: 1,
@@ -1697,8 +1723,10 @@ fn runner_treats_five_missing_and_hunting_trap_advice_and_bundles() {
         },
     );
 
-    c.items
-        .insert("Test:GoldLog".into(), item("Test:GoldLog", 100, Default::default()));
+    c.items.insert(
+        "Test:GoldLog".into(),
+        item("Test:GoldLog", 100, Default::default()),
+    );
     c.woodcutting_recipes.insert(
         "Test:CutGold".into(),
         WoodcuttingRecipe {
@@ -1818,12 +1846,13 @@ fn mastery_thieving_same_area_and_below_threshold_advisories() {
         "MelvorBase:Thieving".into(),
         skill("MelvorBase:Thieving", "Thieving", false),
     );
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     add_rank(&mut c, "MelvorBase:Thieving", "Test:TRank1", 50.0);
 
-    c.items
-        .insert("Test:CoinBag".into(), item("Test:CoinBag", 10, Default::default()));
+    c.items.insert(
+        "Test:CoinBag".into(),
+        item("Test:CoinBag", 10, Default::default()),
+    );
     c.items.insert(
         "Test:NeighborLoot".into(),
         item("Test:NeighborLoot", 20, Default::default()),
@@ -2065,8 +2094,7 @@ fn mastery_fishing_priority_astrology_bonuses_meta_tasks_and_payouts() {
     ] {
         c.skills.insert(id.into(), skill(id, name, false));
     }
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     for s in [
         "MelvorBase:Fishing",
         "MelvorBase:Astrology",
@@ -2336,10 +2364,7 @@ fn mastery_fishing_priority_astrology_bonuses_meta_tasks_and_payouts() {
             minor_nodes_per_major_node: 1,
             major_nodes: vec!["Test:Maj1".into(), "Test:Maj2".into()],
             star_nodes: vec![],
-            events: vec![
-                "Test:AstroBonusOpen".into(),
-                "Test:AstroBonusLocked".into(),
-            ],
+            events: vec!["Test:AstroBonusOpen".into(), "Test:AstroBonusLocked".into()],
             entities: vec![],
             per_minor_node_bonuses: None,
             requirements: vec![],
@@ -2533,7 +2558,9 @@ fn mastery_fishing_priority_astrology_bonuses_meta_tasks_and_payouts() {
     let c = finalize_catalog(c);
     let mut profile = PlayerProfile::default();
     set_all_levels(&c, &mut profile, 30);
-    profile.shop_purchases.insert("Test:SuperheatPick".into(), 1);
+    profile
+        .shop_purchases
+        .insert("Test:SuperheatPick".into(), 1);
     profile.shop_purchases.insert("Test:DoubleBonus".into(), 1);
     profile
         .mastery_guild_task_progress
@@ -2696,14 +2723,19 @@ fn mastery_combat_dungeons_magic_spells_effects_and_matchup_diagnostics() {
     add_combat_foundation(&mut c);
     set_typed_combat_slots(&mut c);
     c.currencies.insert(PRAYER_PTS.into(), currency(PRAYER_PTS));
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
-    for sid in ["MelvorBase:Magic", "MelvorBase:Strength", "MelvorBase:Slayer"] {
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
+    for sid in [
+        "MelvorBase:Magic",
+        "MelvorBase:Strength",
+        "MelvorBase:Slayer",
+    ] {
         add_rank(&mut c, sid, &format!("Test:Rank_{sid}"), 50.0);
     }
 
-    c.items
-        .insert("Test:AirRune".into(), item("Test:AirRune", 1, Default::default()));
+    c.items.insert(
+        "Test:AirRune".into(),
+        item("Test:AirRune", 1, Default::default()),
+    );
     let staff = weapon_item(
         "Test:AirStaff",
         50,
@@ -2814,8 +2846,10 @@ fn mastery_combat_dungeons_magic_spells_effects_and_matchup_diagnostics() {
     };
     c.magic_spells
         .insert("Test:WeakBolt".into(), make_spell("Test:WeakBolt", 10.0));
-    c.magic_spells
-        .insert("Test:StrongBlast".into(), make_spell("Test:StrongBlast", 45.0));
+    c.magic_spells.insert(
+        "Test:StrongBlast".into(),
+        make_spell("Test:StrongBlast", 45.0),
+    );
 
     c.prayer_slots.insert(
         "MelvorBase:PrayerSlot1".into(),
@@ -2885,9 +2919,19 @@ fn mastery_combat_dungeons_magic_spells_effects_and_matchup_diagnostics() {
     );
     c.dungeons.insert(
         "Test:OpenDungeon".into(),
-        dungeon("Test:OpenDungeon", vec!["Test:DungBoss"], 0, DropPool::default()),
+        dungeon(
+            "Test:OpenDungeon",
+            vec!["Test:DungBoss"],
+            0,
+            DropPool::default(),
+        ),
     );
-    let mut locked_d = dungeon("Test:LockedDungeon", vec!["Test:DungBoss"], 0, DropPool::default());
+    let mut locked_d = dungeon(
+        "Test:LockedDungeon",
+        vec!["Test:DungBoss"],
+        0,
+        DropPool::default(),
+    );
     locked_d
         .unlock_requirements
         .push(req_level("MelvorBase:Magic", 99));
@@ -3284,8 +3328,7 @@ fn mastery_supplies_pack_change_and_wave1a_combat_pilot_death_repro() {
         "MelvorBase:Woodcutting".into(),
         skill("MelvorBase:Woodcutting", "Woodcutting", false),
     );
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     add_rank(&mut c, "MelvorBase:Crafting", "Test:CraftRank1", 50.0);
 
     for (id, sell) in [
@@ -3296,7 +3339,8 @@ fn mastery_supplies_pack_change_and_wave1a_combat_pilot_death_repro() {
         ("Test:FragileCraft", 50),
         ("Test:GpLog", 500),
     ] {
-        c.items.insert(id.into(), item(id, sell, Default::default()));
+        c.items
+            .insert(id.into(), item(id, sell, Default::default()));
     }
     c.woodcutting_recipes.insert(
         "Test:CutGpLog".into(),
@@ -3668,12 +3712,13 @@ fn mastery_hunting_discoveries_edge_cases() {
         "MelvorBase:Hunting".into(),
         skill("MelvorBase:Hunting", "Hunting", false),
     );
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     add_rank(&mut c, "MelvorBase:Hunting", "Test:HuntRank", 50.0);
 
-    c.items
-        .insert("Test:Pelt".into(), item("Test:Pelt", 10, Default::default()));
+    c.items.insert(
+        "Test:Pelt".into(),
+        item("Test:Pelt", 10, Default::default()),
+    );
     c.items.insert(
         "Test:RelicTooth".into(),
         item("Test:RelicTooth", 50, Default::default()),
@@ -3949,8 +3994,10 @@ fn optimizer_coupled_1h_ranged_offhand_ammo_def_seeds_toolbelt_and_dungeon() {
     let charm_weak = make_charm("Test:CharmWeak", -0.05);
     let charm_strong = make_charm("Test:CharmStrong", -0.35);
 
-    c.items
-        .insert("Test:OakLog".into(), item("Test:OakLog", 20, Default::default()));
+    c.items.insert(
+        "Test:OakLog".into(),
+        item("Test:OakLog", 20, Default::default()),
+    );
     c.woodcutting_recipes.insert(
         "Test:CutOak".into(),
         WoodcuttingRecipe {
@@ -4092,8 +4139,14 @@ fn optimizer_coupled_1h_ranged_offhand_ammo_def_seeds_toolbelt_and_dungeon() {
     assert!(res.recommended_xp_per_hr > res.baseline_xp_per_hr);
 
     let mut prof_no_oh = profile.clone();
-    prof_no_oh.owned_pool.owned_items.remove("Test:RangedShield");
-    prof_no_oh.owned_pool.owned_items.remove("Test:DefHalberd2H");
+    prof_no_oh
+        .owned_pool
+        .owned_items
+        .remove("Test:RangedShield");
+    prof_no_oh
+        .owned_pool
+        .owned_items
+        .remove("Test:DefHalberd2H");
     let mut lo_ammo_only_eq = SkillLoadout::default();
     lo_ammo_only_eq
         .equipment
@@ -4234,8 +4287,10 @@ fn quests_serde_categories_ranching_herblore_enemy_styles_and_unknown_goal() {
         },
     );
 
-    c.items
-        .insert("Test:HealPot".into(), item("Test:HealPot", 30, Default::default()));
+    c.items.insert(
+        "Test:HealPot".into(),
+        item("Test:HealPot", 30, Default::default()),
+    );
     c.herblore_recipes.insert(
         "Test:BrewHeal".into(),
         HerbloreRecipe {
@@ -4971,10 +5026,7 @@ fn thieving_advisor_toolbelt_locked_gear_missing_distraction_and_needs_food_badg
         adv_high.suggestions
     );
     assert!(
-        !adv_high
-            .suggestions
-            .iter()
-            .any(|s| s.id == "Test:TbSneak"),
+        !adv_high.suggestions.iter().any(|s| s.id == "Test:TbSneak"),
         "currently equipped toolbelt item must not be suggested"
     );
 
@@ -5102,7 +5154,9 @@ fn runner_combat_ranking_safety_guard_and_upgrade_roi_bare_enemy() {
         "Test:GuardShark",
         DepletionMode::Deplete,
     ));
-    profile.skill_loadouts.insert("MelvorBase:Combat".into(), lo);
+    profile
+        .skill_loadouts
+        .insert("MelvorBase:Combat".into(), lo);
 
     let c = Arc::new(finalize_catalog(c));
     let runner = SimRunner::new(Arc::clone(&c), profile.clone());
@@ -5172,8 +5226,7 @@ fn mastery_training_equip_reequip_astrology_guards_and_payout_caps() {
     ] {
         c.skills.insert(id.into(), skill(id, name, false));
     }
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     for s in [
         "MelvorBase:Astrology",
         "MelvorBase:Fishing",
@@ -5192,7 +5245,13 @@ fn mastery_training_equip_reequip_astrology_guards_and_payout_caps() {
             unlock_requirements: vec![],
         },
     );
-    let hat = armor_item("Test:AstroHat", 10, "MelvorBase:Head", BTreeMap::new(), None);
+    let hat = armor_item(
+        "Test:AstroHat",
+        10,
+        "MelvorBase:Head",
+        BTreeMap::new(),
+        None,
+    );
     c.items.insert(hat.id.clone(), hat);
     c.mastery_guild_tasks.insert(
         "Test:EquipHatTask".into(),
@@ -5241,26 +5300,27 @@ fn mastery_training_equip_reequip_astrology_guards_and_payout_caps() {
             },
         );
     }
-    let make_const = |id: &str, base_k: f64, per_maj: u32, thresh: Vec<i64>| AstrologyConstellation {
-        id: id.into(),
-        display_name: id.into(),
-        icon: String::new(),
-        category: None,
-        base_experience: 10.0,
-        base_interval: 2000.0,
-        base_knowledge: base_k,
-        minor_node_unlock_knowledge: thresh,
-        minor_nodes: vec!["Test:NMin1".into(), "Test:NMin2".into()],
-        minor_nodes_per_major_node: per_maj,
-        major_nodes: vec!["Test:NMaj1".into()],
-        star_nodes: vec![],
-        events: vec![],
-        entities: vec![],
-        per_minor_node_bonuses: None,
-        requirements: vec![],
-        secondary_requirements: vec![],
-        display_requirements: vec![],
-    };
+    let make_const =
+        |id: &str, base_k: f64, per_maj: u32, thresh: Vec<i64>| AstrologyConstellation {
+            id: id.into(),
+            display_name: id.into(),
+            icon: String::new(),
+            category: None,
+            base_experience: 10.0,
+            base_interval: 2000.0,
+            base_knowledge: base_k,
+            minor_node_unlock_knowledge: thresh,
+            minor_nodes: vec!["Test:NMin1".into(), "Test:NMin2".into()],
+            minor_nodes_per_major_node: per_maj,
+            major_nodes: vec!["Test:NMaj1".into()],
+            star_nodes: vec![],
+            events: vec![],
+            entities: vec![],
+            per_minor_node_bonuses: None,
+            requirements: vec![],
+            secondary_requirements: vec![],
+            display_requirements: vec![],
+        };
     c.astrology_constellations.insert(
         "Test:ConstZeroPerMajor".into(),
         make_const("Test:ConstZeroPerMajor", 10.0, 0, vec![10, 20]),
@@ -5293,7 +5353,12 @@ fn mastery_training_equip_reequip_astrology_guards_and_payout_caps() {
     // 3. Payout caps in mastery/payout.rs:
     //    - Fishing roll with hi - lo > 1024 (L146) and roll with amount > 4096 (L160)
     //    - Multi-product Artisan with wide batch sizes causing size > 17 (L224)
-    for id in ["Test:WideFish", "Test:HugeFish", "Test:SmallCraft", "Test:BigCraft"] {
+    for id in [
+        "Test:WideFish",
+        "Test:HugeFish",
+        "Test:SmallCraft",
+        "Test:BigCraft",
+    ] {
         c.items.insert(id.into(), item(id, 1, Default::default()));
     }
     c.fishing_locations.insert(
@@ -5407,7 +5472,10 @@ fn mastery_training_equip_reequip_astrology_guards_and_payout_caps() {
     let c = finalize_catalog(c);
     let mut profile = PlayerProfile::default();
     set_all_levels(&c, &mut profile, 20);
-    profile.owned_pool.owned_items.insert("Test:AstroHat".into());
+    profile
+        .owned_pool
+        .owned_items
+        .insert("Test:AstroHat".into());
     let mut alo = SkillLoadout::default();
     alo.equipment
         .insert("MelvorBase:Head".into(), "Test:AstroHat".into());
@@ -5502,8 +5570,7 @@ fn mastery_hunts_zero_weight_and_ranching_multi_enclosure() {
     ] {
         c.skills.insert(id.into(), skill(id, name, false));
     }
-    c.mastery_guild_categories
-        .insert("easy".into(), easy_cat());
+    c.mastery_guild_categories.insert("easy".into(), easy_cat());
     add_rank(&mut c, "MelvorBase:Hunting", "Test:HRank", 50.0);
     add_rank(&mut c, "MelvorBase:Ranching", "Test:RRank", 50.0);
 
@@ -5598,8 +5665,10 @@ fn mastery_hunts_zero_weight_and_ranching_multi_enclosure() {
         requirements: vec![],
         display_requirements: vec![],
     };
-    c.ranching_animals
-        .insert("Test:RCow".into(), make_animal("Test:RCow", "Test:MilkProd"));
+    c.ranching_animals.insert(
+        "Test:RCow".into(),
+        make_animal("Test:RCow", "Test:MilkProd"),
+    );
     c.ranching_animals
         .insert("Test:RHen".into(), make_animal("Test:RHen", "Test:EggProd"));
 
@@ -5744,7 +5813,8 @@ fn runner_production_boundaries_and_stock_projection_edge_cases() {
         ("Test:FinNoSupply", 40),
         ("Test:UnobtainableMat", 5),
     ] {
-        c.items.insert(id.into(), item(id, sell, Default::default()));
+        c.items
+            .insert(id.into(), item(id, sell, Default::default()));
     }
     // Woodcutting source with side-drop IngB so crafting with IngA + IngB hits side-drop / partial bank boundaries!
     c.woodcutting_recipes.insert(

@@ -158,8 +158,13 @@ export function UpgradeRoiWidget({
   const runEval = useCallback(
     async (forceRefresh = false) => {
       if (!target || !catalog || !currentCacheKey) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("upgrade_roi").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle(null);
         setError(null);
@@ -176,9 +181,13 @@ export function UpgradeRoiWidget({
       };
       const exact = getCachedUpgradeRoi(currentCacheKey);
       if (!forceRefresh && exact && exact.profileId === profile.id) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
         loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("upgrade_roi").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle({
           cacheKey: currentCacheKey,
@@ -203,9 +212,13 @@ export function UpgradeRoiWidget({
       }
 
       if (!forceRefresh && isKeyComputingInBackground(currentCacheKey)) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = currentCacheKey;
         loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("upgrade_roi").catch(() => {});
+        }
         releaseForegroundSlot();
         setLoading(true);
         setError(null);
@@ -224,6 +237,7 @@ export function UpgradeRoiWidget({
       try {
         const res = await evaluateUpgradeRoi(req);
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
+        loadingRef.current = false;
         const stored = setCachedUpgradeRoi(currentCacheKey, profile.id, res);
         setReportBundle({
           cacheKey: currentCacheKey,
@@ -231,6 +245,7 @@ export function UpgradeRoiWidget({
           report: res,
           cachedAtMs: stored.savedAtMs,
         });
+        setLoading(false);
       } catch (err) {
         if (!isMountedRef.current || seq !== reqSeqRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -261,8 +276,13 @@ export function UpgradeRoiWidget({
       if (bucket !== "roi" || key !== currentCacheKey) return;
       const hit = getCachedUpgradeRoi(currentCacheKey);
       if (hit && hit.profileId === profile.id && isMountedRef.current) {
+        const wasLoading = loadingRef.current;
         reqSeqRef.current += 1;
         attachedBgKeyRef.current = null;
+        loadingRef.current = false;
+        if (wasLoading) {
+          void cancelSim("upgrade_roi").catch(() => {});
+        }
         releaseForegroundSlot();
         setReportBundle({
           cacheKey: currentCacheKey,

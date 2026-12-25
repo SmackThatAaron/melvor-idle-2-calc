@@ -239,7 +239,7 @@ enum Op {
     },
     BulkRaw {
         items: Vec<String>,
-        span_ops: Vec<Op>,
+        target: Stock,
     },
     Gate {
         skill: String,
@@ -652,14 +652,20 @@ impl Context<'_> {
                     } => {
                         use rand_core::SeedableRng;
                         let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
-                        let out = upgrades::simulate_study_to_knowledge(
+                        let out = upgrades::simulate_study_to_knowledge_with_token(
                             self.catalog(),
                             &p.ledger.profile,
                             constellation_id,
                             *target_knowledge,
                             (self.req.setup_hours - p.current_setup_hours()).max(0.),
                             &mut rng,
+                            Some(self.token),
                         );
+                        if out.stop_reason == crate::skills::StopReason::Cancelled
+                            || self.token.is_cancelled()
+                        {
+                            return Err(SimError::Cancelled);
+                        }
                         supplies::carry_progress(&mut p.ledger.profile, &out);
                         ledger::credit_tasks(
                             self.catalog(),
@@ -756,38 +762,9 @@ impl Context<'_> {
                 });
                 p.bulk_offset += 1;
             }
-            Op::BulkRaw { items, span_ops } => {
-                let base_seed = seed.wrapping_sub(p.ops.len().saturating_sub(p.bulk_offset) as u64);
-                let step_start = p.ledger.steps.len();
-                let probe = search::run_ops(self, p, span_ops, base_seed)?;
-                let mut target = Stock::new();
-                for s in &probe.ledger.steps[step_start..] {
-                    let step = &s.step;
-                    if step.passive_hours != 0.0
-                        || !step.inputs.is_empty()
-                        || matches!(
-                            step.skill_id.as_str(),
-                            "MelvorBase:Combat"
-                                | "MelvorBase:Thieving"
-                                | "MelvorBase:Agility"
-                                | "MelvorBase:Hunting"
-                        )
-                    {
-                        continue;
-                    }
-                    for id in items {
-                        if let Some(&qty) = step.outputs.get(id)
-                            && qty > 0
-                        {
-                            *target.entry(id.clone()).or_default() += qty;
-                        }
-                    }
-                }
-                for (id, qty) in &mut target {
-                    *qty = self.balance(&p.ledger.profile, id).saturating_add(*qty);
-                }
+            Op::BulkRaw { items, target } => {
                 if !target.is_empty() {
-                    self.procure_in_order(p, items, &target, seed)?;
+                    self.procure_in_order(p, items, target, seed)?;
                 }
                 p.bulk_offset += 1;
             }

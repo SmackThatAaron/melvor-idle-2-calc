@@ -22,9 +22,8 @@ use crate::chain::{
     ActiveBuffSummary, ActivityDropSummary, CalcMode, ChainRequest, ChainSimulationReport,
     ChainTarget, ChainTrialSample, DistributionSummary, MetricDelta, NodeReport, ObjectiveMetric,
     RateDenominator, aggregate_chain_trials, compute_distribution_summary,
-    estimate_bank_craft_limit, find_plan_node_by_path, is_gp_currency,
-    item_opportunity_value_gp, simulate_chain_trial,
-    source_can_produce_item, probes::ProbeBook, resolve_dag_plan_with_probes,
+    estimate_bank_craft_limit, find_plan_node_by_path, is_gp_currency, item_opportunity_value_gp,
+    probes::ProbeBook, resolve_dag_plan_with_probes, simulate_chain_trial, source_can_produce_item,
 };
 use crate::combat::tick::{
     ActiveConsumableMask, build_fight_snapshot, find_enemy_area, summarize_snapshot,
@@ -48,9 +47,9 @@ use crate::stats::{
 };
 use crate::thieving_advisor::{ThievingSafetyAdvisory, evaluate_thieving_advisory};
 
-pub(crate) mod ranking_cache;
 mod hunting;
 mod production;
+pub(crate) mod ranking_cache;
 pub use production::TrainingPoint;
 mod sourcing;
 mod treats;
@@ -225,6 +224,8 @@ pub struct AlternativePreview {
     pub effective_target_xp_per_hr: f64,
     pub total_combined_xp_per_hr: f64,
     pub true_net_gp_per_hr: f64,
+    #[serde(default)]
+    pub net_gp_total: f64,
     pub death_probability: f64,
     pub delta: MetricDelta,
 }
@@ -805,12 +806,19 @@ impl SimRunner {
         } else {
             std::borrow::Cow::Borrowed(&req.profile)
         };
-        let probes = self.cache.prices.checkout(&self.catalog, &probe_profile, token);
+        let probes = self
+            .cache
+            .prices
+            .checkout(&self.catalog, &probe_profile, token);
         let stage1_target = req.stage1_trials.clamp(1, MAX_SIM_TRIALS);
         let stage2_target = req.stage2_trials.clamp(stage1_target, MAX_SIM_TRIALS);
         let job_id = token.generation();
         let sourcing::InitialPass {
-            mut plan, mut all_samples, mut route_note, materials, mut treats,
+            mut plan,
+            mut all_samples,
+            mut route_note,
+            materials,
+            mut treats,
         } = self.initial_pass(req, token, &probes)?;
         let mut stage1_report = aggregate_chain_trials(&self.catalog, req, &plan, &all_samples, 1);
         mark_blocked_rate(&self.catalog, req, &mut stage1_report);
@@ -823,7 +831,8 @@ impl SimRunner {
 
         if matches!(req.mode, CalcMode::AfkSchedule) && stage2_target == stage1_target {
             let sched = req.effective_afk_schedule();
-            stage1_report.afk_schedule_report = Some(optimize_afk_schedule_for_chain(self, req, &sched, token)?);
+            stage1_report.afk_schedule_report =
+                Some(optimize_afk_schedule_for_chain(self, req, &sched, token)?);
         }
 
         on_progress(SimProgressEvent::Stage1Complete {
@@ -874,11 +883,12 @@ impl SimRunner {
             return Err(SimError::Cancelled);
         }
 
-        if !materials.retained(self, req, token, &mut plan, &mut all_samples)? {
-            route_note = Some("Kept the better ingredient route after comparing the full orders across all trials.".into());
-        }
         if let Some(check) = &mut treats {
             check.verify(self, req, token, &mut plan, &mut all_samples)?;
+        }
+        if !materials.retained(self, req, token, &mut plan, &mut all_samples)? {
+            treats = None;
+            route_note = Some("Kept the better ingredient route after comparing the full orders across all trials.".into());
         }
         let mut final_report = aggregate_chain_trials(&self.catalog, req, &plan, &all_samples, 2);
         mark_blocked_rate(&self.catalog, req, &mut final_report);
@@ -891,7 +901,8 @@ impl SimRunner {
 
         if matches!(req.mode, CalcMode::AfkSchedule) {
             let sched = req.effective_afk_schedule();
-            final_report.afk_schedule_report = Some(optimize_afk_schedule_for_chain(self, req, &sched, token)?);
+            final_report.afk_schedule_report =
+                Some(optimize_afk_schedule_for_chain(self, req, &sched, token)?);
         }
 
         // Final guard so a cancelled job NEVER emits Stage2Complete
@@ -959,7 +970,12 @@ impl SimRunner {
                 .entry(item_id.clone())
                 .or_default()
                 .source_id = Some(candidate.source_id.clone());
-            let Ok(mut other) = resolve_dag_plan_with_probes(&self.catalog, &probe, Some(&self.cache), Some(probes)) else {
+            let Ok(mut other) = resolve_dag_plan_with_probes(
+                &self.catalog,
+                &probe,
+                Some(&self.cache),
+                Some(probes),
+            ) else {
                 continue;
             };
             if other.nodes[other.root_idx].source_id != candidate.source_id {
@@ -968,8 +984,10 @@ impl SimRunner {
             // Pinned alternatives and automatic recovery must price the same
             // underlying ingredients. A crop whose first seed source failed
             // can still be grown with a different unlocked seed source.
-            if matches!(other.nodes[other.root_idx].source_kind,
-                SourceKind::Recipe { .. } | SourceKind::Passive { .. }) {
+            if matches!(
+                other.nodes[other.root_idx].source_kind,
+                SourceKind::Recipe { .. } | SourceKind::Passive { .. }
+            ) {
                 let mut samples = Vec::with_capacity(2);
                 self.run_trial_range_chunked(&probe, &other, 0..2, 2, token, &mut samples, None)?;
                 self.compare_materials(&probe, token, probes, &mut other, &mut samples)?;
@@ -979,13 +997,18 @@ impl SimRunner {
             let trials = if sourcing::risky(&other) { 8u64 } else { 2 };
             let mut hours = 0.;
             for i in 0..trials {
-                let salt = 0x6814_a851_2989_4e42u64
-                    .wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let salt =
+                    0x6814_a851_2989_4e42u64.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 if token.is_cancelled() {
                     return Err(SimError::Cancelled);
                 }
                 let s = simulate_chain_trial(
-                    &self.catalog, &probe, &other, Some(&self.cache), req.seed ^ salt, false,
+                    &self.catalog,
+                    &probe,
+                    &other,
+                    Some(&self.cache),
+                    req.seed ^ salt,
+                    false,
                 );
                 if s.incomplete || s.died || s.xp_goal_unmet || s.lethal_oneshot_warning {
                     hours = f64::INFINITY;
@@ -1090,7 +1113,10 @@ impl SimRunner {
         } else {
             std::borrow::Cow::Borrowed(&req.profile)
         };
-        let probes = self.cache.prices.checkout(&self.catalog, &probe_profile, token);
+        let probes = self
+            .cache
+            .prices
+            .checkout(&self.catalog, &probe_profile, token);
         let preview_trials = req.stage1_trials.clamp(1, 150);
         let mut base_req = req.clone();
         base_req.stage1_trials = preview_trials;
@@ -1197,6 +1223,10 @@ impl SimRunner {
                         effective_target_xp_per_hr: baseline_report.effective_target_xp_per_hr,
                         total_combined_xp_per_hr: baseline_report.total_combined_xp_per_hr,
                         true_net_gp_per_hr: baseline_report.true_net_gp_per_hr,
+                        net_gp_total: baseline_report.output_gp + baseline_report.byproduct_gp
+                            - baseline_report.direct_gp
+                            - baseline_report.banked_gp
+                            - baseline_report.gp_non_self_farmed_consumables,
                         death_probability: baseline_report.death_probability,
                         delta: MetricDelta::default(),
                     }));
@@ -1237,6 +1267,10 @@ impl SimRunner {
                     effective_target_xp_per_hr: alt_report.effective_target_xp_per_hr,
                     total_combined_xp_per_hr: alt_report.total_combined_xp_per_hr,
                     true_net_gp_per_hr: alt_report.true_net_gp_per_hr,
+                    net_gp_total: alt_report.output_gp + alt_report.byproduct_gp
+                        - alt_report.direct_gp
+                        - alt_report.banked_gp
+                        - alt_report.gp_non_self_farmed_consumables,
                     death_probability: alt_report.death_probability,
                     delta,
                 }))
@@ -1399,7 +1433,10 @@ impl SimRunner {
         };
 
         // Route exclusions and guild projections belong to this job.
-        let probes = self.cache.prices.checkout(&self.catalog, &scan_profile, token);
+        let probes = self
+            .cache
+            .prices
+            .checkout(&self.catalog, &scan_profile, token);
         let effective_include_craft_ups = options.include_craft_ups
             && !(skill_id.is_some()
                 && matches!(objective, ObjectiveMetric::EffectiveTargetXpPerHr));
@@ -1454,21 +1491,19 @@ impl SimRunner {
         };
 
         // Precompute Best Owned gear/consumables per non-combat skill ONCE per scan
-        let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> = if options
-            .optimize_owned_gear
-            && !non_combat_candidates.is_empty()
-        {
-            self.precompute_owned_skill_loadouts(
-                &scan_profile,
-                &non_combat_candidates,
-                objective,
-                options.use_bank_stock,
-                Some(&ranking_scan),
-                token,
-            )?
-        } else {
-            BTreeMap::new()
-        };
+        let owned_skill_loadouts: BTreeMap<String, (SkillLoadout, usize)> =
+            if options.optimize_owned_gear && !non_combat_candidates.is_empty() {
+                self.precompute_owned_skill_loadouts(
+                    &scan_profile,
+                    &non_combat_candidates,
+                    objective,
+                    options.use_bank_stock,
+                    Some(&ranking_scan),
+                    token,
+                )?
+            } else {
+                BTreeMap::new()
+            };
 
         let completed = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1589,6 +1624,7 @@ impl SimRunner {
                         cand,
                         options.optimize_owned_gear,
                         options.use_bank_stock,
+                        options.preview_locked,
                     ) {
                         cached.rank_score = compute_combat_screen_rank_score(&cached, objective);
                         cached
@@ -1599,13 +1635,16 @@ impl SimRunner {
                             objective,
                             combat_presets,
                             &kept_items,
+                            options.optimize_owned_gear,
                             options.use_bank_stock,
+                            options.preview_locked,
                             token,
                         )?;
                         ranking_scan.put_combat_screen(
                             cand,
                             options.optimize_owned_gear,
                             options.use_bank_stock,
+                            options.preview_locked,
                             row.clone(),
                         );
                         row
@@ -1624,14 +1663,14 @@ impl SimRunner {
             if stream_batches && !screened_combat.is_empty() {
                 let mut preview = screened_combat.clone();
                 preview.sort_by(|a, b| {
-                    compare_rankings(b, a, objective)
-                        .then_with(|| a.target_id.cmp(&b.target_id))
+                    compare_rankings(b, a, objective).then_with(|| a.target_id.cmp(&b.target_id))
                 });
                 on_batch(preview);
             }
 
             // Pick Top-20 contenders: union of Top 15 GP/hr, Top 15 XP/hr, Top 5 KPH (non-lethal)
-            let first_locked = screened_combat.partition_point(|r| r.requirement_status.is_unlocked());
+            let first_locked =
+                screened_combat.partition_point(|r| r.requirement_status.is_unlocked());
             let mut contender_indices =
                 select_top_combat_contenders(&screened_combat[..first_locked], 20);
             if first_locked < screened_combat.len() && contender_indices.len() < 20 {
@@ -1694,8 +1733,7 @@ impl SimRunner {
             }
             if stream_batches && !refined_batch.is_empty() {
                 refined_batch.sort_by(|a, b| {
-                    compare_rankings(b, a, objective)
-                        .then_with(|| a.target_id.cmp(&b.target_id))
+                    compare_rankings(b, a, objective).then_with(|| a.target_id.cmp(&b.target_id))
                 });
                 on_batch(refined_batch);
             }
@@ -1713,8 +1751,7 @@ impl SimRunner {
         }
 
         all_rows.sort_by(|a, b| {
-            compare_rankings(b, a, objective)
-                .then_with(|| a.target_id.cmp(&b.target_id))
+            compare_rankings(b, a, objective).then_with(|| a.target_id.cmp(&b.target_id))
         });
 
         ranking_scan.publish(token)?;
@@ -1889,17 +1926,20 @@ impl SimRunner {
         let baseline = eval_chain(&req.profile, true, &base_probes)?;
         let target_label = baseline.root.display_name.clone();
         let root_skill = baseline.root.skill_id.clone();
-        let root_loadout = baseline.root.loadout_used.clone().unwrap_or_else(|| {
-            match &req.target {
-                ChainTarget::Combat(
-                    CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
-                ) => req.profile.loadout_for_enemy(eid),
-                _ => root_skill
-                    .as_deref()
-                    .map(|s| req.profile.loadout_for_skill(s))
-                    .unwrap_or_default(),
-            }
-        });
+        let root_loadout =
+            baseline
+                .root
+                .loadout_used
+                .clone()
+                .unwrap_or_else(|| match &req.target {
+                    ChainTarget::Combat(
+                        CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. },
+                    ) => req.profile.loadout_for_enemy(eid),
+                    _ => root_skill
+                        .as_deref()
+                        .map(|s| req.profile.loadout_for_skill(s))
+                        .unwrap_or_default(),
+                });
 
         // Build a fast stat-probe ModifierContext matching the root activity so we can eliminate
         // unrelated upgrades in microseconds before running full Monte Carlo.
@@ -2062,7 +2102,10 @@ impl SimRunner {
         };
 
         let has_non_gp_currency = |costs: &mi2_data::CostBundle| {
-            costs.currencies.iter().any(|c| c.quantity > 0 && !is_gp_currency(&c.currency_id))
+            costs
+                .currencies
+                .iter()
+                .any(|c| c.quantity > 0 && !is_gp_currency(&c.currency_id))
         };
 
         // Evaluate purchase gates before crediting ownership, including category/display gates.
@@ -2449,8 +2492,7 @@ impl SimRunner {
                     continue;
                 }
                 scratch.mastery_guild_bonuses.insert(bonus.id.clone());
-                let up_stats =
-                    aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
                 let differs = stats_differ(&base_stats, &up_stats);
                 let up = differs.then(|| scratch.clone());
                 scratch.mastery_guild_bonuses.remove(&bonus.id);
@@ -2492,8 +2534,7 @@ impl SimRunner {
                     continue;
                 }
                 scratch.owned_pets.insert(pet.id.clone());
-                let up_stats =
-                    aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
+                let up_stats = aggregate_stats(&self.catalog, &scratch, &root_loadout, &probe_ctx);
                 let differs = stats_differ(&base_stats, &up_stats);
                 let up = differs.then(|| scratch.clone());
                 scratch.owned_pets.remove(&pet.id);
@@ -2573,26 +2614,47 @@ impl SimRunner {
                             &lookup,
                         )
                         .is_unlocked()
-                        && let Some((slot_id, _)) =
-                            self.catalog.toolbelt_slots.iter().find(|(sid, sd)| {
-                                !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
-                                    .contains(&sid.as_str())
-                                    && (sid.as_str() == tb.fits_in_slot
-                                        || sd.fits_type == tb.fits_in_slot)
-                                    && sd
-                                        .skill_id
-                                        .as_deref()
-                                        .is_none_or(|sk| sk == loadout_slot_key.as_str())
-                                    && evaluate_requirements_with_lookup(
-                                        &sd.unlock_requirements,
-                                        &req.profile,
-                                        &lookup,
-                                    )
-                                    .is_unlocked()
-                            })
                     {
-                        up_loadout.toolbelt.insert(slot_id.clone(), item.id.clone());
-                        placed = true;
+                        let matches_slot = |sid: &String, sd: &mi2_data::ToolbeltSlot| {
+                            !mi2_data::availability::DISABLED_EQUIPMENT_SLOTS
+                                .contains(&sid.as_str())
+                                && (sid.as_str() == tb.fits_in_slot
+                                    || sd.fits_type == tb.fits_in_slot)
+                                && sd
+                                    .skill_id
+                                    .as_deref()
+                                    .is_none_or(|sk| sk == loadout_slot_key.as_str())
+                                && evaluate_requirements_with_lookup(
+                                    &sd.unlock_requirements,
+                                    &req.profile,
+                                    &lookup,
+                                )
+                                .is_unlocked()
+                        };
+                        let slot_id = self
+                            .catalog
+                            .toolbelt_slots
+                            .iter()
+                            .find(|(sid, sd)| {
+                                !up_loadout.toolbelt.contains_key(*sid) && matches_slot(sid, sd)
+                            })
+                            .or_else(|| {
+                                self.catalog
+                                    .toolbelt_slots
+                                    .iter()
+                                    .find(|(sid, sd)| matches_slot(sid, sd))
+                            })
+                            .map(|(sid, _)| sid.clone());
+                        if let Some(slot_id) = slot_id {
+                            crate::optimizer::equip_toolbelt_safely(
+                                &self.catalog,
+                                &mut up_loadout,
+                                &slot_id,
+                                &item.id,
+                                &root_loadout,
+                            );
+                            placed = true;
+                        }
                     }
                 }
                 let mut combat_stat_score = 0.0_f64;
@@ -2623,42 +2685,15 @@ impl SimRunner {
                         })
                         .map(|sd| sd.id.clone());
                     if let Some(slot_id) = target_slot {
-                        // Clear any conflicting slots occupied by this item or previously occupying `slot_id`
-                        let mut remove_slots: Vec<String> = Vec::new();
-                        for (existing_slot, existing_id) in &up_loadout.equipment {
-                            if *existing_slot == slot_id
-                                || eq.occupies_slots.iter().any(|occ| occ == existing_slot)
-                            {
-                                remove_slots.push(existing_slot.clone());
-                                continue;
-                            }
-                            if let Some(ex_eq) = self
-                                .catalog
-                                .items
-                                .get(existing_id)
-                                .and_then(|it| it.capabilities.equipment.as_ref())
-                                && ex_eq.occupies_slots.iter().any(|occ| occ == &slot_id)
-                            {
-                                remove_slots.push(existing_slot.clone());
-                            }
-                        }
-                        let prev_weapon = up_loadout.equipment.get("MelvorBase:Weapon").cloned();
-                        let weapon_changed = slot_id == "MelvorBase:Weapon"
-                            || remove_slots.iter().any(|s| s == "MelvorBase:Weapon");
-                        for s in remove_slots {
-                            up_loadout.equipment.remove(&s);
-                        }
                         if is_combat_target {
                             combat_stat_score =
                                 eq.stats.stats.values().map(|v| v.abs()).sum::<f64>()
-                                    + eq
-                                        .stats
+                                    + eq.stats
                                         .power_ratings
                                         .values()
                                         .map(|v| v.abs())
                                         .sum::<f64>()
-                                    + eq
-                                        .stats
+                                    + eq.stats
                                         .protection_ratings
                                         .values()
                                         .map(|v| v.abs())
@@ -2669,15 +2704,13 @@ impl SimRunner {
                                         0.0
                                     };
                         }
-                        up_loadout.equipment.insert(slot_id, item.id.clone());
-                        if weapon_changed {
-                            crate::optimizer::reconcile_attack_stance(
-                                &self.catalog,
-                                &mut up_loadout,
-                                &root_loadout,
-                                prev_weapon.as_deref(),
-                            );
-                        }
+                        crate::optimizer::equip_item_safely(
+                            &self.catalog,
+                            &mut up_loadout,
+                            &slot_id,
+                            &item.id,
+                            &root_loadout,
+                        );
                         placed = true;
                     }
                 }
@@ -2695,11 +2728,10 @@ impl SimRunner {
                 }
 
                 // Require at least one currently unlocked non-bank acquisition source!
-                let sources = self.catalog.acquisition_index.sources_for_item(
-                    &item.id,
-                    &req.profile,
-                    false,
-                );
+                let sources =
+                    self.catalog
+                        .acquisition_index
+                        .sources_for_item(&item.id, &req.profile, false);
                 let unlocked_sources: Vec<_> = sources
                     .iter()
                     .filter(|s| {
@@ -2889,9 +2921,12 @@ impl SimRunner {
                     craft_req.no_bank_consumables = !req.use_bank_stock;
                     craft_req.stage1_trials = 4;
                     craft_req.stage2_trials = 4;
-                    if let Ok(craft_plan) =
-                        resolve_dag_plan_with_probes(&self.catalog, &craft_req, Some(&self.cache), Some(&base_probes))
-                    {
+                    if let Ok(craft_plan) = resolve_dag_plan_with_probes(
+                        &self.catalog,
+                        &craft_req,
+                        Some(&self.cache),
+                        Some(&base_probes),
+                    ) {
                         let mut c_samples = Vec::with_capacity(4);
                         for t in 0..4 {
                             c_samples.push(simulate_chain_trial(
@@ -3523,7 +3558,9 @@ impl SimRunner {
                             }
                             let replay;
                             let run = if actual.food_exhausted
-                                || window.food_starting_quantity.is_some_and(|held| held == 0 || held < actual.food_required)
+                                || window
+                                    .food_starting_quantity
+                                    .is_some_and(|held| held == 0 || held < actual.food_required)
                             {
                                 replay = simulate(&stocked);
                                 &replay
@@ -3546,9 +3583,8 @@ impl SimRunner {
                                 // end. Account for that separately from a
                                 // preserved batch needed at a prior heal.
                                 let spent = run.starting_food_spent();
-                                let held = required
-                                    .max(run.food_required)
-                                    .max(spent.saturating_add(1));
+                                let held =
+                                    required.max(run.food_required).max(spent.saturating_add(1));
                                 (held, spent)
                             } else {
                                 (u64::MAX, 0)
@@ -4357,8 +4393,8 @@ impl SimRunner {
                     ObjectiveMetric::TrueNetGpPerHr => AutoEquipGoal::MaxNetGpPerHr,
                     _ => AutoEquipGoal::BestCombatSafeAutoEat,
                 };
-                let ae_opt = if let Some(cached) = ranking_scan
-                    .and_then(|s| s.get_auto_equip_combat(ct, goal, use_bank_stock))
+                let ae_opt = if let Some(cached) =
+                    ranking_scan.and_then(|s| s.get_auto_equip_combat(ct, goal, use_bank_stock))
                 {
                     cached
                 } else {
@@ -4376,12 +4412,7 @@ impl SimRunner {
                         Err(_) => None,
                     };
                     if let Some(scan) = ranking_scan {
-                        scan.put_auto_equip_combat(
-                            ct.clone(),
-                            goal,
-                            use_bank_stock,
-                            res.clone(),
-                        );
+                        scan.put_auto_equip_combat(ct.clone(), goal, use_bank_stock, res.clone());
                     }
                     res
                 };
@@ -4389,7 +4420,9 @@ impl SimRunner {
                     && !res.slot_diffs.is_empty()
                     && (res.delta_net_gp_per_hr > 1.0
                         || res.delta_xp_per_hr > 1.0
-                        || res.delta_death_probability < -0.001)
+                        || res.delta_death_probability < -0.001
+                        || (res.baseline_lethal_oneshot_warning
+                            && !res.recommended_lethal_oneshot_warning))
                 {
                     let style = detect_combat_style_label(&self.catalog, &res.recommended_loadout);
                     let swaps = res.slot_diffs.len();
@@ -4727,7 +4760,10 @@ impl SimRunner {
                         false,
                         token,
                     )?;
-                    if best.as_ref().is_none_or(|b| hunting::prefer(&row, b, objective)) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| hunting::prefer(&row, b, objective))
+                    {
                         best = Some(row);
                     }
                 }
@@ -4824,7 +4860,10 @@ impl SimRunner {
         // A finite trap supply must not disable independent bait or potion
         // acquisition. The rate trial caps actual traps if they run out.
         req.use_bank_for_submaterials = use_bank_stock
-            && matches!(target, ChainTarget::SkillAction(SkillActionTarget::Hunting { .. }));
+            && matches!(
+                target,
+                ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
+            );
         req.no_bank_consumables = !use_bank_stock;
         req.fund_gp = req.use_bank_for_submaterials;
         // Always include both active and passive sub-material wall-clock hours in ranking
@@ -4846,8 +4885,9 @@ impl SimRunner {
         req.stage1_trials = n_trials;
         req.stage2_trials = n_trials;
 
-        let mut plan = resolve_dag_plan_with_probes(&self.catalog, &req, Some(&self.cache), Some(probes))
-            .map_err(SimError::InvalidTarget)?;
+        let mut plan =
+            resolve_dag_plan_with_probes(&self.catalog, &req, Some(&self.cache), Some(probes))
+                .map_err(SimError::InvalidTarget)?;
 
         // Upfront Thieving safety check: avoid noisy short-trial deaths when missing food/Auto-Eat
         // or when max damage exceeds the Auto-Eat safe max hit.
@@ -4943,12 +4983,22 @@ impl SimRunner {
                 req.use_bank_for_submaterials = true;
                 req.mode = CalcMode::TargetQuantity(limit.outputs.min(QUOTE_LIMIT));
                 req.fund_gp = true;
-                plan = resolve_dag_plan_with_probes(&self.catalog, &req, Some(&self.cache), Some(probes))
-                    .map_err(SimError::InvalidTarget)?;
+                plan = resolve_dag_plan_with_probes(
+                    &self.catalog,
+                    &req,
+                    Some(&self.cache),
+                    Some(probes),
+                )
+                .map_err(SimError::InvalidTarget)?;
             }
             samples.clear();
             self.preview_trials(
-                &req, token, probes, &mut plan, &mut samples, req.stage1_trials,
+                &req,
+                token,
+                probes,
+                &mut plan,
+                &mut samples,
+                req.stage1_trials,
             )?;
             self.compare_materials(&req, token, probes, &mut plan, &mut samples)?;
             self.compare_treats(&req, token, probes, &mut plan, &mut samples)?;
@@ -4958,7 +5008,10 @@ impl SimRunner {
             // removes at least one input from this sizing pass. All bills
             // and source selections still apply in the actual simulation.
             let Some(limit) = &bank_limit else { break };
-            if !samples.iter().any(|s| s.node_samples.iter().any(|n| n.qty_from_bank > 0.)) {
+            if !samples
+                .iter()
+                .any(|s| s.node_samples.iter().any(|n| n.qty_from_bank > 0.))
+            {
                 bank_limit = None;
                 // Keep a failed minimum order for its concrete shortage.
                 if samples.iter().all(|s| s.output_quantity <= 0.) {
@@ -4969,9 +5022,9 @@ impl SimRunner {
             } else {
                 break;
             }
-            if bank_limit.as_ref().is_some_and(|next|
+            if bank_limit.as_ref().is_some_and(|next| {
                 req.mode == CalcMode::TargetQuantity(next.outputs.min(QUOTE_LIMIT))
-            ) {
+            }) {
                 break;
             }
             if bank_limit.is_none() {
@@ -4980,8 +5033,13 @@ impl SimRunner {
                 req.mode = CalcMode::SteadyState;
                 req.use_bank_for_submaterials = false;
                 req.fund_gp = false;
-                plan = resolve_dag_plan_with_probes(&self.catalog, &req, Some(&self.cache), Some(probes))
-                    .map_err(SimError::InvalidTarget)?;
+                plan = resolve_dag_plan_with_probes(
+                    &self.catalog,
+                    &req,
+                    Some(&self.cache),
+                    Some(probes),
+                )
+                .map_err(SimError::InvalidTarget)?;
             }
         }
         let rep = aggregate_chain_trials(&self.catalog, &req, &plan, &samples, 1);
@@ -4997,7 +5055,8 @@ impl SimRunner {
             && (limit.needs_projection(&self.catalog, &req.profile, &rep) || sourcing::risky(&plan))
         {
             self.project_bank_lifetime(&req, limit.outputs, limit.conversions, probes, token)?
-        } else if rep.output_quantity > 0. && !cap_at_batch
+        } else if rep.output_quantity > 0.
+            && !cap_at_batch
             && let Some((full, traps)) = plan.hunt_projection(&self.catalog, &req, &samples)
         {
             let projection = self.project_stock_window(&req, full, traps, probes, token)?;
@@ -5026,16 +5085,24 @@ impl SimRunner {
         let sustainable_hours = sustain.sustainable_hours;
         let uses_bank_stock = sustain.uses_bank_stock && !unobtainable;
         let blocked_reason = unobtainable.then(|| ranking_shortfall(&self.catalog, &req, &rep));
-        let stock_estimate = projection.confirmed.as_ref()
-            .filter(|p| !unobtainable && p.root.actions_completed > 0.
-                && (p.root.actions_completed - rep.root.actions_completed).abs() > 1e-9)
+        let stock_estimate = projection
+            .confirmed
+            .as_ref()
+            .filter(|p| {
+                !unobtainable
+                    && p.root.actions_completed > 0.
+                    && (p.root.actions_completed - rep.root.actions_completed).abs() > 1e-9
+            })
             .map(|p| StockEstimate::from_report(p, &rep));
         let mut training_breaks = Vec::new();
         if uses_bank_stock && projection.warning.is_none() {
             training_breaks = production::boundaries(&rep, &cand.skill_id);
             if stock_estimate.as_ref().is_some_and(|s| !s.before_restock) {
-                training_breaks.extend(production::boundaries(lifetime, &cand.skill_id)
-                    .into_iter().filter(|p| p.actions > rep.root.actions_completed + 1e-9));
+                training_breaks.extend(
+                    production::boundaries(lifetime, &cand.skill_id)
+                        .into_iter()
+                        .filter(|p| p.actions > rep.root.actions_completed + 1e-9),
+                );
             }
         }
 
@@ -5315,7 +5382,14 @@ impl SimRunner {
                         }
                     }
                 }
-                match optimize_afk_schedule_for_plan(self, &sreq, &plan, eval_schedule, false, token) {
+                match optimize_afk_schedule_for_plan(
+                    self,
+                    &sreq,
+                    &plan,
+                    eval_schedule,
+                    false,
+                    token,
+                ) {
                     Ok(srep) => {
                         afk_xp_per_day = Some(srep.true_xp_per_day);
                         afk_net_gp_per_day = Some(srep.true_net_gp_per_day);
@@ -5332,7 +5406,10 @@ impl SimRunner {
             }
         }
 
-        let eff_death_prob = rep.death_probability.max(afk_max_death_prob).max(projection.death_probability);
+        let eff_death_prob = rep
+            .death_probability
+            .max(afk_max_death_prob)
+            .max(projection.death_probability);
         let is_endless = is_endless && !lethal_hit && eff_death_prob <= 0.001;
 
         let rank_score = if unobtainable {
@@ -5353,8 +5430,11 @@ impl SimRunner {
                     let day_xp = afk_xp_per_day.unwrap_or(effective_target_xp_per_hr * 24.0);
                     let day_gp = afk_net_gp_per_day.unwrap_or(true_net_gp_per_hr * 24.0);
                     afk_utility(
-                        day_xp, day_gp, afk_idle_waste_fraction.unwrap_or(0.),
-                        eff_death_prob, lethal_hit,
+                        day_xp,
+                        day_gp,
+                        afk_idle_waste_fraction.unwrap_or(0.),
+                        eff_death_prob,
+                        lethal_hit,
                     )
                 }
             }
@@ -5429,55 +5509,58 @@ impl SimRunner {
                     && n.loadout.extra_consumables.is_empty()
             });
 
-        Ok((SkillRankingRow {
-            training_breaks,
-            calculator_settings: Some(RankingCalculatorSettings::from(&req)),
-            blocked_reason,
-            stock_warning: projection.warning,
-            stock_estimate,
-            target,
-            skill_id: cand.skill_id.clone(),
-            target_id: cand.target_id.clone(),
-            display_name: cand.display_name.clone(),
-            icon: cand.icon.clone(),
-            requirement_status: cand.requirement_status.clone(),
-            true_net_gp_per_hr,
-            effective_target_xp_per_hr,
-            total_combined_xp_per_hr,
-            combat_xp_per_hr,
-            step_only_xp_per_hr,
-            step_only_gp_per_hr,
-            kills_per_hr,
-            actions_per_hr,
-            death_probability: eff_death_prob,
-            lethal_oneshot_warning: lethal_hit,
-            active_hours: rep.active_hours,
-            passive_wall_hours: rep.passive_wall_hours,
-            afk_xp_per_day,
-            afk_net_gp_per_day,
-            afk_idle_waste_fraction,
-            afk_stall_warning,
-            is_endless,
-            sustainable_hours,
-            bank_limited_actions,
-            bank_target_xp,
-            uses_bank_stock,
-            drops: row_drops,
-            active_buffs: rep.active_buffs,
-            auto_selected_badge,
-            loadout_node_key: loadout_override
-                .as_ref()
-                .map(|_| rep.root.node_path_key.clone()),
-            recommended_loadout: loadout_override,
-            chain_steps,
-            craft_up_options: Vec::new(),
-            is_best_stop: false,
-            best_stop_label: None,
-            best_stop_delta_gp_per_hr: None,
-            best_stop_target: None,
-            thieving_advisory,
-            rank_score,
-        }, bank_independent))
+        Ok((
+            SkillRankingRow {
+                training_breaks,
+                calculator_settings: Some(RankingCalculatorSettings::from(&req)),
+                blocked_reason,
+                stock_warning: projection.warning,
+                stock_estimate,
+                target,
+                skill_id: cand.skill_id.clone(),
+                target_id: cand.target_id.clone(),
+                display_name: cand.display_name.clone(),
+                icon: cand.icon.clone(),
+                requirement_status: cand.requirement_status.clone(),
+                true_net_gp_per_hr,
+                effective_target_xp_per_hr,
+                total_combined_xp_per_hr,
+                combat_xp_per_hr,
+                step_only_xp_per_hr,
+                step_only_gp_per_hr,
+                kills_per_hr,
+                actions_per_hr,
+                death_probability: eff_death_prob,
+                lethal_oneshot_warning: lethal_hit,
+                active_hours: rep.active_hours,
+                passive_wall_hours: rep.passive_wall_hours,
+                afk_xp_per_day,
+                afk_net_gp_per_day,
+                afk_idle_waste_fraction,
+                afk_stall_warning,
+                is_endless,
+                sustainable_hours,
+                bank_limited_actions,
+                bank_target_xp,
+                uses_bank_stock,
+                drops: row_drops,
+                active_buffs: rep.active_buffs,
+                auto_selected_badge,
+                loadout_node_key: loadout_override
+                    .as_ref()
+                    .map(|_| rep.root.node_path_key.clone()),
+                recommended_loadout: loadout_override,
+                chain_steps,
+                craft_up_options: Vec::new(),
+                is_best_stop: false,
+                best_stop_label: None,
+                best_stop_delta_gp_per_hr: None,
+                best_stop_target: None,
+                thieving_advisory,
+                rank_score,
+            },
+            bank_independent,
+        ))
     }
 
     /// Stage-1 intelligent Combat screener:
@@ -5496,7 +5579,9 @@ impl SimRunner {
         objective: ObjectiveMetric,
         presets: &[OwnedCombatPreset],
         kept_items: &BTreeSet<String>,
+        optimize_owned_gear: bool,
         use_bank_stock: bool,
+        preview_locked: bool,
         token: &SimJobToken,
     ) -> Result<SkillRankingRow, SimError> {
         let ChainTarget::Combat(ref ct) = cand.target else {
@@ -5507,6 +5592,7 @@ impl SimRunner {
             cancel_token: Some(token.clone()),
             progression_mode: ProgressionMode::FrozenSnapshot,
             stop_on_death: true,
+            ignore_unlock_requirements: preview_locked && !cand.requirement_status.is_unlocked(),
             max_duration_hours: match ct {
                 CombatTarget::Dungeon(_) => 0.5,
                 CombatTarget::SlayerMaster(_) => 1.0,
@@ -5518,25 +5604,38 @@ impl SimRunner {
         };
 
         // 1. Instant analytical safety + DPS screen across owned Combat presets
-        let enemy_override_loadout = (presets.len() == 1
-            && presets[0].is_equipped_baseline
-            && presets[0].style_label == "Equipped")
-            .then(|| match ct {
-                CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. } => {
-                    Some(profile.loadout_for_enemy(eid))
-                }
-                _ => None,
-            })
-            .flatten();
+        let enemy_override_preset = match ct {
+            CombatTarget::Enemy(eid) | CombatTarget::EnemyInArea { enemy_id: eid, .. }
+                if profile.slayer_preferences.enemy_loadouts.contains_key(eid) =>
+            {
+                Some(OwnedCombatPreset {
+                    style_label: "Equipped",
+                    is_equipped_baseline: true,
+                    loadout: profile.loadout_for_enemy(eid),
+                    swaps: 0,
+                })
+            }
+            _ => None,
+        };
+        let candidate_presets: Vec<&OwnedCombatPreset> = if let Some(ref ov) = enemy_override_preset
+        {
+            if !optimize_owned_gear {
+                vec![ov]
+            } else {
+                std::iter::once(ov).chain(presets.iter()).collect()
+            }
+        } else {
+            presets.iter().collect()
+        };
         let mut best_preset_idx: Option<usize> = None;
         let mut best_preset_score = f64::NEG_INFINITY;
         let mut all_lethal = !matches!(ct, CombatTarget::SlayerMaster(_));
 
-        for (p_idx, preset) in presets.iter().enumerate() {
+        for (p_idx, preset) in candidate_presets.iter().enumerate() {
             if token.is_cancelled() {
                 return Err(SimError::Cancelled);
             }
-            let screen_lo = enemy_override_loadout.as_ref().unwrap_or(&preset.loadout);
+            let screen_lo = &preset.loadout;
             let (is_lethal, dps_score) = match ct {
                 CombatTarget::Enemy(eid) => analytical_enemy_preset_score(
                     &self.catalog,
@@ -5554,13 +5653,9 @@ impl SimRunner {
                     Some(area_id),
                     &cfg,
                 ),
-                CombatTarget::Dungeon(did) => analytical_dungeon_preset_score(
-                    &self.catalog,
-                    profile,
-                    screen_lo,
-                    did,
-                    &cfg,
-                ),
+                CombatTarget::Dungeon(did) => {
+                    analytical_dungeon_preset_score(&self.catalog, profile, screen_lo, did, &cfg)
+                }
                 CombatTarget::SlayerMaster(_) => (false, 100.0 - p_idx as f64),
             };
             if !is_lethal {
@@ -5577,7 +5672,10 @@ impl SimRunner {
             return Ok(SkillRankingRow {
                 training_breaks: Vec::new(),
                 calculator_settings: None,
-                blocked_reason: Some("Every tested setup risks a lethal hit. Check armour, style and Auto-Eat.".into()),
+                blocked_reason: Some(
+                    "Every tested setup risks a lethal hit. Check armour, style and Auto-Eat."
+                        .into(),
+                ),
                 stock_warning: None,
                 stock_estimate: None,
                 target: cand.target.clone(),
@@ -5623,8 +5721,8 @@ impl SimRunner {
             });
         }
 
-        let chosen = &presets[best_preset_idx.unwrap_or(0)];
-        let raw_loadout = enemy_override_loadout.as_ref().unwrap_or(&chosen.loadout);
+        let chosen = candidate_presets[best_preset_idx.unwrap_or(0)];
+        let raw_loadout = &chosen.loadout;
         let sanitized_loadout;
         let loadout = if !use_bank_stock {
             let mut lo = raw_loadout.clone();
@@ -5692,345 +5790,346 @@ impl SimRunner {
         };
         let is_ammo_infinite = |aid: &str| is_ammo_slot_infinite(loadout, aid);
         let empty_food_map: BTreeMap<String, u64> = BTreeMap::new();
-        let mut check_unobtainable = |food_consumed: u64,
-                                      food_consumed_by_item: &BTreeMap<String, u64>,
-                                      ammo_consumed: u64,
-                                      ammo_consumed_by_item: &BTreeMap<String, u64>,
-                                      runes_consumed: &BTreeMap<String, u64>,
-                                      consumables_consumed: &BTreeMap<String, u64>,
-                                      prayer_non_inf: bool,
-                                      prayer_is_self_sustain: bool,
-                                      active_loadouts: &[&SkillLoadout]| {
-            let needs_repeatable_item = |item_id: &str, non_inf: bool, is_ss: bool| {
-                if !use_bank_stock {
-                    non_inf
-                } else {
-                    is_ss && profile.owned_pool.consumable_quantity(item_id) == 0
-                }
-            };
-            let needs_repeatable_currency = |curr_id: &str, non_inf: bool, is_ss: bool| {
-                if !use_bank_stock {
-                    non_inf
-                } else {
-                    is_ss && profile.owned_pool.currency(curr_id) <= 0
-                }
-            };
-            let food_item_non_inf = |fid: &str| {
-                let any_named = active_loadouts
-                    .iter()
-                    .any(|lo| lo.food.as_ref().is_some_and(|f| f.enabled && f.item_id == fid));
-                if any_named {
-                    active_loadouts.iter().any(|lo| {
-                        lo.food.as_ref().is_some_and(|f| {
-                            f.enabled
-                                && f.item_id == fid
-                                && f.depletion_mode != DepletionMode::Infinite
+        let mut check_unobtainable =
+            |food_consumed: u64,
+             food_consumed_by_item: &BTreeMap<String, u64>,
+             ammo_consumed: u64,
+             ammo_consumed_by_item: &BTreeMap<String, u64>,
+             runes_consumed: &BTreeMap<String, u64>,
+             consumables_consumed: &BTreeMap<String, u64>,
+             prayer_non_inf: bool,
+             prayer_is_self_sustain: bool,
+             active_loadouts: &[&SkillLoadout]| {
+                let needs_repeatable_item = |item_id: &str, non_inf: bool, is_ss: bool| {
+                    if !use_bank_stock {
+                        non_inf
+                    } else {
+                        is_ss && profile.owned_pool.consumable_quantity(item_id) == 0
+                    }
+                };
+                let needs_repeatable_currency = |curr_id: &str, non_inf: bool, is_ss: bool| {
+                    if !use_bank_stock {
+                        non_inf
+                    } else {
+                        is_ss && profile.owned_pool.currency(curr_id) <= 0
+                    }
+                };
+                let food_item_non_inf = |fid: &str| {
+                    let any_named = active_loadouts.iter().any(|lo| {
+                        lo.food
+                            .as_ref()
+                            .is_some_and(|f| f.enabled && f.item_id == fid)
+                    });
+                    if any_named {
+                        active_loadouts.iter().any(|lo| {
+                            lo.food.as_ref().is_some_and(|f| {
+                                f.enabled
+                                    && f.item_id == fid
+                                    && f.depletion_mode != DepletionMode::Infinite
+                            })
                         })
-                    })
-                } else {
-                    !is_food_infinite
-                }
-            };
-            let food_item_is_self_sustain = |fid: &str| {
-                let any_named = active_loadouts
-                    .iter()
-                    .any(|lo| lo.food.as_ref().is_some_and(|f| f.enabled && f.item_id == fid));
-                if any_named {
-                    active_loadouts.iter().any(|lo| {
-                        lo.food.as_ref().is_some_and(|f| {
-                            f.enabled
-                                && f.item_id == fid
-                                && f.depletion_mode == DepletionMode::SelfSustain
+                    } else {
+                        !is_food_infinite
+                    }
+                };
+                let food_item_is_self_sustain = |fid: &str| {
+                    let any_named = active_loadouts.iter().any(|lo| {
+                        lo.food
+                            .as_ref()
+                            .is_some_and(|f| f.enabled && f.item_id == fid)
+                    });
+                    if any_named {
+                        active_loadouts.iter().any(|lo| {
+                            lo.food.as_ref().is_some_and(|f| {
+                                f.enabled
+                                    && f.item_id == fid
+                                    && f.depletion_mode == DepletionMode::SelfSustain
+                            })
                         })
+                    } else {
+                        is_food_self_sustain
+                    }
+                };
+                let uses_aid = |lo: &SkillLoadout, aid: &str| {
+                    lo.ammo
+                        .as_ref()
+                        .is_some_and(|a| a.enabled && a.item_id == aid)
+                        || lo
+                            .extra_consumables
+                            .values()
+                            .any(|c| c.enabled && c.item_id == aid)
+                        || crate::combat::resolved_loadout_ammo_id(&self.catalog, lo).as_deref()
+                            == Some(aid)
+                };
+                let ammo_item_non_inf = |aid: &str| {
+                    let any_uses = active_loadouts.iter().any(|lo| uses_aid(lo, aid));
+                    if any_uses {
+                        active_loadouts
+                            .iter()
+                            .any(|lo| uses_aid(lo, aid) && !is_ammo_slot_infinite(lo, aid))
+                    } else {
+                        !is_ammo_infinite(aid)
+                    }
+                };
+                let ammo_item_is_self_sustain = |aid: &str| {
+                    let any_uses = active_loadouts.iter().any(|lo| uses_aid(lo, aid));
+                    if any_uses {
+                        active_loadouts
+                            .iter()
+                            .any(|lo| uses_aid(lo, aid) && is_ammo_slot_self_sustain(lo, aid))
+                    } else {
+                        is_ammo_slot_self_sustain(loadout, aid)
+                    }
+                };
+                let is_lo_cons_inf = |lo: &SkillLoadout, cid: &str| {
+                    lo.potion.as_ref().is_some_and(|p| {
+                        p.enabled && p.item_id == cid && p.depletion_mode == DepletionMode::Infinite
+                    }) || lo.extra_consumables.values().any(|c| {
+                        c.enabled && c.item_id == cid && c.depletion_mode == DepletionMode::Infinite
                     })
-                } else {
-                    is_food_self_sustain
-                }
-            };
-            let uses_aid = |lo: &SkillLoadout, aid: &str| {
-                lo.ammo
-                    .as_ref()
-                    .is_some_and(|a| a.enabled && a.item_id == aid)
-                    || lo
-                        .extra_consumables
-                        .values()
-                        .any(|c| c.enabled && c.item_id == aid)
-                    || crate::combat::resolved_loadout_ammo_id(&self.catalog, lo).as_deref()
-                        == Some(aid)
-            };
-            let ammo_item_non_inf = |aid: &str| {
-                let any_uses = active_loadouts.iter().any(|lo| uses_aid(lo, aid));
-                if any_uses {
-                    active_loadouts
+                };
+                let is_lo_cons_ss = |lo: &SkillLoadout, cid: &str| {
+                    lo.potion.as_ref().is_some_and(|p| {
+                        p.enabled
+                            && p.item_id == cid
+                            && p.depletion_mode == DepletionMode::SelfSustain
+                    }) || lo.extra_consumables.values().any(|c| {
+                        c.enabled
+                            && c.item_id == cid
+                            && c.depletion_mode == DepletionMode::SelfSustain
+                    })
+                };
+                let lo_matches_cons = |lo: &SkillLoadout, cid: &str| {
+                    lo.potion
+                        .as_ref()
+                        .is_some_and(|p| p.enabled && p.item_id == cid)
+                        || lo
+                            .extra_consumables
+                            .values()
+                            .any(|c| c.enabled && c.item_id == cid)
+                        || lo.toolbelt.values().any(|id| id == cid)
+                        || lo.equipment.values().any(|id| id == cid)
+                };
+                let cons_item_non_inf = |cid: &str| {
+                    let matching: Vec<&&SkillLoadout> = active_loadouts
                         .iter()
-                        .any(|lo| uses_aid(lo, aid) && !is_ammo_slot_infinite(lo, aid))
-                } else {
-                    !is_ammo_infinite(aid)
-                }
-            };
-            let ammo_item_is_self_sustain = |aid: &str| {
-                let any_uses = active_loadouts.iter().any(|lo| uses_aid(lo, aid));
-                if any_uses {
-                    active_loadouts
+                        .filter(|lo| lo_matches_cons(lo, cid))
+                        .collect();
+                    if matching.is_empty() {
+                        !is_lo_cons_inf(loadout, cid)
+                    } else {
+                        matching.iter().any(|lo| !is_lo_cons_inf(lo, cid))
+                    }
+                };
+                let cons_item_is_self_sustain = |cid: &str| {
+                    let matching: Vec<&&SkillLoadout> = active_loadouts
                         .iter()
-                        .any(|lo| uses_aid(lo, aid) && is_ammo_slot_self_sustain(lo, aid))
-                } else {
-                    is_ammo_slot_self_sustain(loadout, aid)
-                }
-            };
-            let is_lo_cons_inf = |lo: &SkillLoadout, cid: &str| {
-                lo.potion.as_ref().is_some_and(|p| {
-                    p.enabled && p.item_id == cid && p.depletion_mode == DepletionMode::Infinite
-                }) || lo.extra_consumables.values().any(|c| {
-                    c.enabled && c.item_id == cid && c.depletion_mode == DepletionMode::Infinite
-                })
-            };
-            let is_lo_cons_ss = |lo: &SkillLoadout, cid: &str| {
-                lo.potion.as_ref().is_some_and(|p| {
-                    p.enabled && p.item_id == cid && p.depletion_mode == DepletionMode::SelfSustain
-                }) || lo.extra_consumables.values().any(|c| {
-                    c.enabled && c.item_id == cid && c.depletion_mode == DepletionMode::SelfSustain
-                })
-            };
-            let lo_matches_cons = |lo: &SkillLoadout, cid: &str| {
-                lo.potion
-                    .as_ref()
-                    .is_some_and(|p| p.enabled && p.item_id == cid)
-                    || lo
-                        .extra_consumables
-                        .values()
-                        .any(|c| c.enabled && c.item_id == cid)
-                    || lo.toolbelt.values().any(|id| id == cid)
-                    || lo.equipment.values().any(|id| id == cid)
-            };
-            let cons_item_non_inf = |cid: &str| {
-                let matching: Vec<&&SkillLoadout> = active_loadouts
-                    .iter()
-                    .filter(|lo| lo_matches_cons(lo, cid))
-                    .collect();
-                if matching.is_empty() {
-                    !is_lo_cons_inf(loadout, cid)
-                } else {
-                    matching.iter().any(|lo| !is_lo_cons_inf(lo, cid))
-                }
-            };
-            let cons_item_is_self_sustain = |cid: &str| {
-                let matching: Vec<&&SkillLoadout> = active_loadouts
-                    .iter()
-                    .filter(|lo| lo_matches_cons(lo, cid))
-                    .collect();
-                if matching.is_empty() {
-                    is_lo_cons_ss(loadout, cid)
-                } else {
-                    matching.iter().any(|lo| is_lo_cons_ss(lo, cid))
-                }
-            };
-            let loadout_uses_rune = |lo: &SkillLoadout, rid: &str| {
-                let spell_uses = crate::combat::resolved_loadout_spell_id(
-                    &self.catalog,
-                    Some(profile),
-                    lo,
-                    false,
-                )
-                .as_deref()
-                .and_then(|sid| self.catalog.magic_spells.get(sid))
-                .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == rid));
-                let imb_uses = lo
-                    .magic_imbuement
+                        .filter(|lo| lo_matches_cons(lo, cid))
+                        .collect();
+                    if matching.is_empty() {
+                        is_lo_cons_ss(loadout, cid)
+                    } else {
+                        matching.iter().any(|lo| is_lo_cons_ss(lo, cid))
+                    }
+                };
+                let loadout_uses_rune = |lo: &SkillLoadout, rid: &str| {
+                    let spell_uses = crate::combat::resolved_loadout_spell_id(
+                        &self.catalog,
+                        Some(profile),
+                        lo,
+                        false,
+                    )
                     .as_deref()
-                    .and_then(|iid| self.catalog.imbuements.get(iid))
-                    .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == rid));
-                spell_uses || imb_uses
-            };
-            let rune_item_non_inf = |rid: &str| {
-                let matching: Vec<&&SkillLoadout> = active_loadouts
-                    .iter()
-                    .filter(|lo| loadout_uses_rune(lo, rid))
-                    .collect();
-                if matching.is_empty() {
-                    active_loadouts
-                        .iter()
-                        .any(|lo| lo.rune_depletion_mode != DepletionMode::Infinite)
-                } else {
-                    matching
-                        .iter()
-                        .any(|lo| lo.rune_depletion_mode != DepletionMode::Infinite)
-                }
-            };
-            let rune_item_is_self_sustain = |rid: &str| {
-                let matching: Vec<&&SkillLoadout> = active_loadouts
-                    .iter()
-                    .filter(|lo| loadout_uses_rune(lo, rid))
-                    .collect();
-                if matching.is_empty() {
-                    active_loadouts
-                        .iter()
-                        .any(|lo| lo.rune_depletion_mode == DepletionMode::SelfSustain)
-                } else {
-                    matching
-                        .iter()
-                        .any(|lo| lo.rune_depletion_mode == DepletionMode::SelfSustain)
-                }
-            };
-
-            let food_non_inf = if !food_consumed_by_item.is_empty() {
-                food_consumed_by_item
-                    .iter()
-                    .any(|(fid, &q)| q > 0 && food_item_non_inf(fid))
-            } else {
-                food_consumed > 0 && !is_food_infinite
-            };
-            let ammo_non_inf = if !ammo_consumed_by_item.is_empty() {
-                ammo_consumed_by_item
-                    .iter()
-                    .any(|(aid, &q)| q > 0 && ammo_item_non_inf(aid))
-            } else {
-                ammo_consumed > 0
-                    && resolved_ammo
+                    .and_then(|sid| self.catalog.magic_spells.get(sid))
+                    .is_some_and(|sp| sp.rune_costs.iter().any(|rc| rc.item_id == rid));
+                    let imb_uses = lo
+                        .magic_imbuement
                         .as_deref()
-                        .is_none_or(ammo_item_non_inf)
+                        .and_then(|iid| self.catalog.imbuements.get(iid))
+                        .is_some_and(|im| im.rune_costs.iter().any(|rc| rc.item_id == rid));
+                    spell_uses || imb_uses
+                };
+                let rune_item_non_inf = |rid: &str| {
+                    let matching: Vec<&&SkillLoadout> = active_loadouts
+                        .iter()
+                        .filter(|lo| loadout_uses_rune(lo, rid))
+                        .collect();
+                    if matching.is_empty() {
+                        active_loadouts
+                            .iter()
+                            .any(|lo| lo.rune_depletion_mode != DepletionMode::Infinite)
+                    } else {
+                        matching
+                            .iter()
+                            .any(|lo| lo.rune_depletion_mode != DepletionMode::Infinite)
+                    }
+                };
+                let rune_item_is_self_sustain = |rid: &str| {
+                    let matching: Vec<&&SkillLoadout> = active_loadouts
+                        .iter()
+                        .filter(|lo| loadout_uses_rune(lo, rid))
+                        .collect();
+                    if matching.is_empty() {
+                        active_loadouts
+                            .iter()
+                            .any(|lo| lo.rune_depletion_mode == DepletionMode::SelfSustain)
+                    } else {
+                        matching
+                            .iter()
+                            .any(|lo| lo.rune_depletion_mode == DepletionMode::SelfSustain)
+                    }
+                };
+
+                let food_non_inf = if !food_consumed_by_item.is_empty() {
+                    food_consumed_by_item
+                        .iter()
+                        .any(|(fid, &q)| q > 0 && food_item_non_inf(fid))
+                } else {
+                    food_consumed > 0 && !is_food_infinite
+                };
+                let ammo_non_inf = if !ammo_consumed_by_item.is_empty() {
+                    ammo_consumed_by_item
+                        .iter()
+                        .any(|(aid, &q)| q > 0 && ammo_item_non_inf(aid))
+                } else {
+                    ammo_consumed > 0 && resolved_ammo.as_deref().is_none_or(ammo_item_non_inf)
+                };
+                let runes_non_inf = runes_consumed
+                    .iter()
+                    .any(|(rid, &q)| q > 0 && rune_item_non_inf(rid));
+                let cons_non_inf = consumables_consumed
+                    .iter()
+                    .any(|(cid, &q)| q > 0 && cons_item_non_inf(cid));
+                if food_non_inf || ammo_non_inf || runes_non_inf || cons_non_inf || prayer_non_inf {
+                    consumed_any_input = true;
+                }
+                // Active non-Infinite passive-bonus food requires a renewable source even when 0 units are eaten.
+                for lo in active_loadouts {
+                    if let Some(f) = lo
+                        .food
+                        .as_ref()
+                        .filter(|f| f.enabled && f.depletion_mode != DepletionMode::Infinite)
+                        && crate::chain::food_has_passive_bonuses(&self.catalog, &f.item_id)
+                    {
+                        if !use_bank_stock || f.depletion_mode == DepletionMode::SelfSustain {
+                            consumed_any_input = true;
+                        }
+                        if (!use_bank_stock
+                            || (f.depletion_mode == DepletionMode::SelfSustain
+                                && profile.owned_pool.consumable_quantity(&f.item_id) == 0))
+                            && unobtainable_consumable.is_none()
+                            && !reach_cache.has_repeatable_item_source(
+                                &self.catalog,
+                                profile,
+                                &f.item_id,
+                            )
+                        {
+                            unobtainable_consumable = Some(format!(
+                                "No unlocked renewable source for food `{}`.",
+                                f.item_id
+                            ));
+                        }
+                    }
+                }
+                if unobtainable_consumable.is_some() {
+                    return;
+                }
+                if !food_consumed_by_item.is_empty() {
+                    for (fid, &q) in food_consumed_by_item {
+                        if q > 0
+                            && needs_repeatable_item(
+                                fid,
+                                food_item_non_inf(fid),
+                                food_item_is_self_sustain(fid),
+                            )
+                            && !reach_cache.has_repeatable_item_source(&self.catalog, profile, fid)
+                        {
+                            unobtainable_consumable =
+                                Some(format!("No unlocked renewable source for food `{fid}`."));
+                            return;
+                        }
+                    }
+                } else if let Some(f) = loadout.food.as_ref().filter(|f| f.enabled)
+                    && food_consumed > 0
+                    && needs_repeatable_item(&f.item_id, !is_food_infinite, is_food_self_sustain)
+                    && !reach_cache.has_repeatable_item_source(&self.catalog, profile, &f.item_id)
+                {
+                    unobtainable_consumable = Some(format!(
+                        "No unlocked renewable source for food `{}`.",
+                        f.item_id
+                    ));
+                    return;
+                }
+                if !ammo_consumed_by_item.is_empty() {
+                    for (aid, &q) in ammo_consumed_by_item {
+                        if q > 0
+                            && needs_repeatable_item(
+                                aid,
+                                ammo_item_non_inf(aid),
+                                ammo_item_is_self_sustain(aid),
+                            )
+                            && !reach_cache.has_repeatable_item_source(&self.catalog, profile, aid)
+                        {
+                            unobtainable_consumable =
+                                Some(format!("No unlocked renewable source for ammo `{aid}`."));
+                            return;
+                        }
+                    }
+                } else if ammo_consumed > 0
+                    && let Some(aid) = resolved_ammo.as_deref()
+                    && needs_repeatable_item(
+                        aid,
+                        ammo_item_non_inf(aid),
+                        ammo_item_is_self_sustain(aid),
+                    )
+                    && !reach_cache.has_repeatable_item_source(&self.catalog, profile, aid)
+                {
+                    unobtainable_consumable =
+                        Some(format!("No unlocked renewable source for ammo `{aid}`."));
+                    return;
+                }
+                for (rid, &q) in runes_consumed {
+                    if q > 0
+                        && needs_repeatable_item(
+                            rid,
+                            rune_item_non_inf(rid),
+                            rune_item_is_self_sustain(rid),
+                        )
+                        && !reach_cache.has_repeatable_item_source(&self.catalog, profile, rid)
+                    {
+                        unobtainable_consumable =
+                            Some(format!("No unlocked renewable source for rune `{rid}`."));
+                        return;
+                    }
+                }
+                for (cid, &q) in consumables_consumed {
+                    if q > 0
+                        && needs_repeatable_item(
+                            cid,
+                            cons_item_non_inf(cid),
+                            cons_item_is_self_sustain(cid),
+                        )
+                        && !reach_cache.has_repeatable_item_source(&self.catalog, profile, cid)
+                    {
+                        unobtainable_consumable = Some(format!(
+                            "No unlocked renewable source for consumable `{cid}`."
+                        ));
+                        return;
+                    }
+                }
+                if needs_repeatable_currency(
+                    "MelvorBase:PrayerPoints",
+                    prayer_non_inf,
+                    prayer_is_self_sustain,
+                ) && !reach_cache.has_repeatable_currency_source(
+                    &self.catalog,
+                    profile,
+                    "MelvorBase:PrayerPoints",
+                ) {
+                    unobtainable_consumable =
+                        Some("No unlocked renewable source for Prayer Points.".to_string());
+                }
             };
-            let runes_non_inf = runes_consumed
-                .iter()
-                .any(|(rid, &q)| q > 0 && rune_item_non_inf(rid));
-            let cons_non_inf = consumables_consumed
-                .iter()
-                .any(|(cid, &q)| q > 0 && cons_item_non_inf(cid));
-            if food_non_inf || ammo_non_inf || runes_non_inf || cons_non_inf || prayer_non_inf {
-                consumed_any_input = true;
-            }
-            // Active non-Infinite passive-bonus food requires a renewable source even when 0 units are eaten.
-            for lo in active_loadouts {
-                if let Some(f) = lo
-                    .food
-                    .as_ref()
-                    .filter(|f| f.enabled && f.depletion_mode != DepletionMode::Infinite)
-                    && crate::chain::food_has_passive_bonuses(&self.catalog, &f.item_id)
-                {
-                    if !use_bank_stock || f.depletion_mode == DepletionMode::SelfSustain {
-                        consumed_any_input = true;
-                    }
-                    if (!use_bank_stock
-                        || (f.depletion_mode == DepletionMode::SelfSustain
-                            && profile.owned_pool.consumable_quantity(&f.item_id) == 0))
-                        && unobtainable_consumable.is_none()
-                        && !reach_cache.has_repeatable_item_source(
-                            &self.catalog,
-                            profile,
-                            &f.item_id,
-                        )
-                    {
-                        unobtainable_consumable = Some(format!(
-                            "No unlocked renewable source for food `{}`.",
-                            f.item_id
-                        ));
-                    }
-                }
-            }
-            if unobtainable_consumable.is_some() {
-                return;
-            }
-            if !food_consumed_by_item.is_empty() {
-                for (fid, &q) in food_consumed_by_item {
-                    if q > 0
-                        && needs_repeatable_item(
-                            fid,
-                            food_item_non_inf(fid),
-                            food_item_is_self_sustain(fid),
-                        )
-                        && !reach_cache.has_repeatable_item_source(&self.catalog, profile, fid)
-                    {
-                        unobtainable_consumable = Some(format!(
-                            "No unlocked renewable source for food `{fid}`."
-                        ));
-                        return;
-                    }
-                }
-            } else if let Some(f) = loadout.food.as_ref().filter(|f| f.enabled)
-                && food_consumed > 0
-                && needs_repeatable_item(&f.item_id, !is_food_infinite, is_food_self_sustain)
-                && !reach_cache.has_repeatable_item_source(&self.catalog, profile, &f.item_id)
-            {
-                unobtainable_consumable = Some(format!(
-                    "No unlocked renewable source for food `{}`.",
-                    f.item_id
-                ));
-                return;
-            }
-            if !ammo_consumed_by_item.is_empty() {
-                for (aid, &q) in ammo_consumed_by_item {
-                    if q > 0
-                        && needs_repeatable_item(
-                            aid,
-                            ammo_item_non_inf(aid),
-                            ammo_item_is_self_sustain(aid),
-                        )
-                        && !reach_cache.has_repeatable_item_source(&self.catalog, profile, aid)
-                    {
-                        unobtainable_consumable = Some(format!(
-                            "No unlocked renewable source for ammo `{aid}`."
-                        ));
-                        return;
-                    }
-                }
-            } else if ammo_consumed > 0
-                && let Some(aid) = resolved_ammo.as_deref()
-                && needs_repeatable_item(
-                    aid,
-                    ammo_item_non_inf(aid),
-                    ammo_item_is_self_sustain(aid),
-                )
-                && !reach_cache.has_repeatable_item_source(&self.catalog, profile, aid)
-            {
-                unobtainable_consumable = Some(format!(
-                    "No unlocked renewable source for ammo `{aid}`."
-                ));
-                return;
-            }
-            for (rid, &q) in runes_consumed {
-                if q > 0
-                    && needs_repeatable_item(
-                        rid,
-                        rune_item_non_inf(rid),
-                        rune_item_is_self_sustain(rid),
-                    )
-                    && !reach_cache.has_repeatable_item_source(&self.catalog, profile, rid)
-                {
-                    unobtainable_consumable = Some(format!(
-                        "No unlocked renewable source for rune `{rid}`."
-                    ));
-                    return;
-                }
-            }
-            for (cid, &q) in consumables_consumed {
-                if q > 0
-                    && needs_repeatable_item(
-                        cid,
-                        cons_item_non_inf(cid),
-                        cons_item_is_self_sustain(cid),
-                    )
-                    && !reach_cache.has_repeatable_item_source(&self.catalog, profile, cid)
-                {
-                    unobtainable_consumable = Some(format!(
-                        "No unlocked renewable source for consumable `{cid}`."
-                    ));
-                    return;
-                }
-            }
-            if needs_repeatable_currency(
-                "MelvorBase:PrayerPoints",
-                prayer_non_inf,
-                prayer_is_self_sustain,
-            ) && !reach_cache.has_repeatable_currency_source(
-                &self.catalog,
-                profile,
-                "MelvorBase:PrayerPoints",
-            ) {
-                unobtainable_consumable = Some(
-                    "No unlocked renewable source for Prayer Points.".to_string(),
-                );
-            }
-        };
 
         // 2. Fast kill-bounded tick-accurate Combat MC (6 trials)
         let n_trials: usize = if matches!(ct, CombatTarget::SlayerMaster(_)) {
@@ -6050,13 +6149,17 @@ impl SimRunner {
 
         let mut loot_ctx = ModifierContext::for_combat();
         loot_ctx.time_weather = Some(profile.time_weather.clone());
+        loot_ctx.require_consumable_stock = true;
+        populate_profile_bonus_events(&mut loot_ctx, profile, Some("MelvorBase:Combat"));
         match ct {
             CombatTarget::Enemy(eid) => {
+                loot_ctx.enemy_id = Some(eid.clone());
                 if let Some(aid) = find_enemy_area(&self.catalog, eid) {
                     loot_ctx = loot_ctx.with_combat_area(aid);
                 }
             }
-            CombatTarget::EnemyInArea { area_id, .. } => {
+            CombatTarget::EnemyInArea { enemy_id, area_id } => {
+                loot_ctx.enemy_id = Some(enemy_id.clone());
                 loot_ctx = loot_ctx.with_combat_area(area_id);
             }
             CombatTarget::Dungeon(did) => {
@@ -6066,7 +6169,12 @@ impl SimRunner {
                 loot_ctx = loot_ctx.with_fighting_slayer_task(true);
             }
         }
-        let loot_stats = aggregate_stats(&self.catalog, profile, loadout, &loot_ctx);
+        let eff_loot_loadout = crate::skills::thieving::strip_zero_stock_bare_toolbelt_consumables(
+            &self.catalog,
+            profile,
+            loadout,
+        );
+        let loot_stats = aggregate_stats(&self.catalog, profile, &eff_loot_loadout, &loot_ctx);
         let loot_mults = (
             1.0 + loot_stats
                 .component_value("MelvorBase:CombatLoot", "ItemDoublingChance")
@@ -6261,12 +6369,31 @@ impl SimRunner {
         }
         let net_gp_hr = (loot_gp_hr_sum - cons_gp_hr_sum) * inv_n;
 
-        let badge = if !chosen.is_equipped_baseline && chosen.swaps > 0 {
+        let is_chosen_baseline = if enemy_override_preset.is_some() {
+            best_preset_idx == Some(0)
+        } else {
+            chosen.is_equipped_baseline
+        };
+        let effective_swaps = if let Some(ref ov) = enemy_override_preset {
+            if is_chosen_baseline {
+                0
+            } else {
+                crate::optimizer::count_loadout_swaps(&ov.loadout, &chosen.loadout).max(1)
+            }
+        } else {
+            chosen.swaps
+        };
+        let badge = if !is_chosen_baseline && effective_swaps > 0 {
+            let badge_style = if chosen.style_label == "Equipped" {
+                detect_combat_style_label(&self.catalog, &chosen.loadout)
+            } else {
+                chosen.style_label
+            };
             Some(format!(
                 "{} · Best Owned ({} swap{})",
-                chosen.style_label,
-                chosen.swaps,
-                if chosen.swaps == 1 { "" } else { "s" }
+                badge_style,
+                effective_swaps,
+                if effective_swaps == 1 { "" } else { "s" }
             ))
         } else {
             None
@@ -6317,8 +6444,8 @@ impl SimRunner {
             drops: Vec::new(),
             active_buffs: Vec::new(),
             auto_selected_badge: badge,
-            loadout_node_key: (!chosen.is_equipped_baseline).then(|| cand.target_id.clone()),
-            recommended_loadout: if chosen.is_equipped_baseline {
+            loadout_node_key: (!is_chosen_baseline).then(|| cand.target_id.clone()),
+            recommended_loadout: if is_chosen_baseline {
                 None
             } else {
                 Some(loadout.clone())
@@ -6338,7 +6465,8 @@ impl SimRunner {
 }
 
 fn compute_combat_screen_rank_score(row: &SkillRankingRow, objective: ObjectiveMetric) -> f64 {
-    if row.blocked_reason.is_some() || row.lethal_oneshot_warning || row.death_probability >= 0.999 {
+    if row.blocked_reason.is_some() || row.lethal_oneshot_warning || row.death_probability >= 0.999
+    {
         -1e12
     } else {
         match objective {
@@ -6359,7 +6487,11 @@ fn compute_combat_screen_rank_score(row: &SkillRankingRow, objective: ObjectiveM
 
 /// Apply the same availability check to an opened rate quote as to its
 /// ranking. Keep partial work in the report for inspection.
-fn mark_blocked_rate(catalog: &GameCatalog, req: &ChainRequest, report: &mut ChainSimulationReport) {
+fn mark_blocked_rate(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    report: &mut ChainSimulationReport,
+) {
     if matches!(req.mode, CalcMode::SteadyState) {
         let profile: std::borrow::Cow<'_, PlayerProfile> = if req.no_bank_consumables {
             std::borrow::Cow::Owned(crate::chain::sanitize_profile_for_no_bank(
@@ -6387,41 +6519,61 @@ fn mark_blocked_rate(catalog: &GameCatalog, req: &ChainRequest, report: &mut Cha
 
 /// Prefer the most specific short input. A failed smelt can invalidate
 /// every parent above it, even when the finishing recipe is unlocked.
-fn ranking_shortfall(catalog: &GameCatalog, req: &ChainRequest, report: &ChainSimulationReport) -> String {
+fn ranking_shortfall(
+    catalog: &GameCatalog,
+    req: &ChainRequest,
+    report: &ChainSimulationReport,
+) -> String {
     fn missing(node: &NodeReport) -> Option<&NodeReport> {
         node.children.iter().find_map(|child| {
-            missing(child).or_else(|| {
-                (child.qty_demanded > child.qty_produced + 1e-9).then_some(child)
-            })
+            missing(child)
+                .or_else(|| (child.qty_demanded > child.qty_produced + 1e-9).then_some(child))
         })
     }
-    if !req.preview_locked && let Some(gate) = report.root.requirement_status.unmet().first() {
+    if !req.preview_locked
+        && let Some(gate) = report.root.requirement_status.unmet().first()
+    {
         return gate.description.clone();
     }
     fn dangerous_step(node: &NodeReport) -> Option<&NodeReport> {
-        node.children.iter().filter_map(dangerous_step)
+        node.children
+            .iter()
+            .filter_map(dangerous_step)
             .chain((node.death_probability > 0.).then_some(node))
             .max_by(|a, b| a.death_probability.total_cmp(&b.death_probability))
     }
-    if report.death_probability > 0. && let Some(step) = dangerous_step(&report.root) {
+    if report.death_probability > 0.
+        && let Some(step) = dangerous_step(&report.root)
+    {
         let advice = if step.skill_id.as_deref() == Some("MelvorBase:Thieving") {
             "Check stealth, food and Auto-Eat, or change the source."
         } else {
             "Check style, damage reduction and food, or change the source."
         };
-        return format!("Deaths interrupted {} while obtaining {}. {advice}", step.source_label, step.display_name);
+        return format!(
+            "Deaths interrupted {} while obtaining {}. {advice}",
+            step.source_label, step.display_name
+        );
     }
     if let Some(n) = missing(&report.root) {
-        if !req.preview_locked && let Some(gate) = n.requirement_status.unmet().first() {
+        if !req.preview_locked
+            && let Some(gate) = n.requirement_status.unmet().first()
+        {
             return format!("{} is locked. {}", n.display_name, gate.description);
         }
         if let Some(reason) = crate::chain::slots::shortfall(catalog, req, n) {
             return reason;
         }
         let reason = if matches!(n.source_kind, SourceKind::UseBankStock) {
-            format!("Insufficient {}. No selected source replaced the shortfall.", n.display_name)
+            format!(
+                "Insufficient {}. No selected source replaced the shortfall.",
+                n.display_name
+            )
         } else {
-            format!("{} did not supply enough {}.", n.source_label, n.display_name)
+            format!(
+                "{} did not supply enough {}.",
+                n.source_label, n.display_name
+            )
         };
         return hunting::trap_advice(catalog, req, &report.root, reason);
     }
@@ -6431,11 +6583,20 @@ fn ranking_shortfall(catalog: &GameCatalog, req: &ChainRequest, report: &ChainSi
     if let Some(reason) = crate::chain::slots::shortfall(catalog, req, &report.root) {
         return reason;
     }
-    if matches!(req.target, ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })) {
+    if matches!(
+        req.target,
+        ChainTarget::SkillAction(SkillActionTarget::Hunting { .. })
+    ) {
         if report.root.active_hours > 0. {
-            return "No successful catches in these trials. Check trap success and supplies.".into();
+            return "No successful catches in these trials. Check trap success and supplies."
+                .into();
         }
-        return hunting::trap_advice(catalog, req, &report.root, "Check the trap and its supplies.".into());
+        return hunting::trap_advice(
+            catalog,
+            req,
+            &report.root,
+            "Check the trap and its supplies.".into(),
+        );
     }
     "No completed action. Check inputs, equipment and unlocks in the supply chain.".into()
 }
@@ -6688,13 +6849,14 @@ fn analyze_chain_sustainability(
                 .items
                 .is_empty();
         let root_has_external_item_child = rep.root.children.iter().any(|c| {
-            let is_curr =
-                is_gp_currency(&c.item_id) || catalog.currencies.contains_key(&c.item_id);
+            let is_curr = is_gp_currency(&c.item_id) || catalog.currencies.contains_key(&c.item_id);
             !is_curr && c.qty_demanded > c.qty_from_side_drops + 1e-9
         });
-        let root_consumes_non_infinite_item = rep.root.consumables.iter().any(|c| {
-            c.depletion_mode != DepletionMode::Infinite && c.total_consumed > 1e-9
-        });
+        let root_consumes_non_infinite_item = rep
+            .root
+            .consumables
+            .iter()
+            .any(|c| c.depletion_mode != DepletionMode::Infinite && c.total_consumed > 1e-9);
         if root_has_item_ingredients
             || root_has_external_item_child
             || root_consumes_non_infinite_item
@@ -6721,14 +6883,17 @@ pub(crate) struct RankingCandidate {
     pub(crate) requirement_status: RequirementStatus,
 }
 
-fn build_encounter_summary_with_cfg(
+fn build_snapshot_and_summary_with_cfg(
     catalog: &GameCatalog,
     profile: &PlayerProfile,
     loadout: &SkillLoadout,
     enemy_id: &str,
     area_id: Option<&str>,
     cfg: &CombatSimConfig,
-) -> Option<CombatEncounterSummary> {
+) -> Option<(
+    crate::combat::tick::FightStaticSnapshot,
+    CombatEncounterSummary,
+)> {
     let enemy = catalog.enemies.get(enemy_id)?;
     let resolved_area = area_id.or_else(|| find_enemy_area(catalog, enemy_id));
     let is_dungeon = resolved_area.is_some_and(|aid| catalog.dungeons.contains_key(aid));
@@ -6749,7 +6914,20 @@ fn build_encounter_summary_with_cfg(
         is_dungeon,
         cfg,
     );
-    Some(summarize_snapshot(catalog, &snap))
+    let sum = summarize_snapshot(catalog, &snap);
+    Some((snap, sum))
+}
+
+fn build_encounter_summary_with_cfg(
+    catalog: &GameCatalog,
+    profile: &PlayerProfile,
+    loadout: &SkillLoadout,
+    enemy_id: &str,
+    area_id: Option<&str>,
+    cfg: &CombatSimConfig,
+) -> Option<CombatEncounterSummary> {
+    build_snapshot_and_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)
+        .map(|(_, s)| s)
 }
 
 fn is_worse_encounter(
@@ -6855,9 +7033,11 @@ fn compare_rankings(
         return by_score();
     }
     // A short combat screen has no scheduled supply or stall estimate.
-    let scheduled = |r: &SkillRankingRow| r.afk_xp_per_day.is_some() || r.afk_net_gp_per_day.is_some();
+    let scheduled =
+        |r: &SkillRankingRow| r.afk_xp_per_day.is_some() || r.afk_net_gp_per_day.is_some();
     let safe = |r: &SkillRankingRow| !r.lethal_oneshot_warning && r.death_probability == 0.;
-    scheduled(a).cmp(&scheduled(b))
+    scheduled(a)
+        .cmp(&scheduled(b))
         .then_with(|| safe(a).cmp(&safe(b)))
         .then_with(|| b.death_probability.total_cmp(&a.death_probability))
         .then_with(|| b.lethal_oneshot_warning.cmp(&a.lethal_oneshot_warning))
@@ -7292,23 +7472,39 @@ fn annotate_craft_up_chains(rows: &mut [SkillRankingRow]) {
 }
 
 fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &'static str {
-    if let Some(stance_id) = loadout.attack_stance.as_deref()
-        && let Some(stance) = catalog.attack_stances.get(stance_id)
+    let style_for_stance = |stance_id: &str| -> Option<&'static str> {
+        let stance = catalog.attack_stances.get(stance_id)?;
+        match stance.combat_style.as_str() {
+            "MelvorBase:Magic" => Some("Magic"),
+            "MelvorBase:Ranged" => Some("Ranged"),
+            "MelvorBase:Melee" => Some("Melee"),
+            _ => None,
+        }
+    };
+    let weapon_cap = loadout
+        .equipment
+        .get("MelvorBase:Weapon")
+        .and_then(|wid| catalog.items.get(wid))
+        .and_then(|it| it.capabilities.weapon.as_ref());
+    if let Some(wp) = weapon_cap
+        && let Some(wt) = catalog.weapon_types.get(&wp.weapon_type)
+        && !wt.stances.is_empty()
     {
-        if stance.combat_style == "MelvorBase:Magic" {
-            return "Magic";
-        }
-        if stance.combat_style == "MelvorBase:Ranged" {
-            return "Ranged";
-        }
-        if stance.combat_style == "MelvorBase:Melee" {
-            return "Melee";
+        let effective_stance = loadout
+            .attack_stance
+            .as_deref()
+            .filter(|s| wt.stances.iter().any(|allowed| allowed == s))
+            .or_else(|| wt.stances.first().map(String::as_str));
+        if let Some(label) = effective_stance.and_then(style_for_stance) {
+            return label;
         }
     }
-    if let Some(wid) = loadout.equipment.get("MelvorBase:Weapon")
-        && let Some(it) = catalog.items.get(wid)
-        && let Some(wp) = &it.capabilities.weapon
+    if let Some(stance_id) = loadout.attack_stance.as_deref()
+        && let Some(label) = style_for_stance(stance_id)
     {
+        return label;
+    }
+    if let Some(wp) = weapon_cap {
         let wt = wp.weapon_type.to_ascii_lowercase();
         if wt.contains("staff")
             || wt.contains("wand")
@@ -7317,7 +7513,13 @@ fn detect_combat_style_label(catalog: &GameCatalog, loadout: &SkillLoadout) -> &
         {
             return "Magic";
         }
-        if wt.contains("bow") || wt.contains("ranged") || wt.contains("throw") {
+        if wt.contains("bow")
+            || wt.contains("ranged")
+            || wt.contains("throw")
+            || wt.contains("javelin")
+            || wt.contains("dart")
+            || wt.contains("knife")
+        {
             return "Ranged";
         }
     }
@@ -7332,13 +7534,25 @@ fn analytical_enemy_preset_score(
     area_id: Option<&str>,
     cfg: &CombatSimConfig,
 ) -> (bool, f64) {
-    let Some(sum) =
-        build_encounter_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)
+    let Some((snap, sum)) =
+        build_snapshot_and_summary_with_cfg(catalog, profile, loadout, enemy_id, area_id, cfg)
     else {
         return (true, f64::NEG_INFINITY);
     };
     if sum.lethal_oneshot_warning {
         return (true, f64::NEG_INFINITY);
+    }
+    let shared = &snap.shared;
+    if (shared.player_required_ammo_type.is_some() && shared.player_ammo_item_id.is_none())
+        || (shared.player_uses_spells
+            && (shared.player_spell_id.is_none()
+                || (loadout.rune_depletion_mode == DepletionMode::Deplete
+                    && shared.player_spell_rune_costs.iter().any(|rc| {
+                        profile.owned_pool.consumable_quantity(&rc.item_id)
+                            < rc.quantity.max(1) as u64
+                    }))))
+    {
+        return (false, 0.0);
     }
     let est = crate::combat::analytical_encounter_estimate(&sum);
     (false, est.effective_dps)
@@ -7356,6 +7570,7 @@ fn analytical_dungeon_preset_score(
     };
     let mut dps_sum = 0.0;
     let mut wave_count = 0usize;
+    let mut zero_dps = false;
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for wave in &d.waves {
         for we in &wave.enemies {
@@ -7374,14 +7589,17 @@ fn analytical_dungeon_preset_score(
                 return (true, f64::NEG_INFINITY);
             }
             if dps <= 0.0 {
-                return (false, 0.0);
+                zero_dps = true;
+            } else {
+                dps_sum += dps;
             }
-            dps_sum += dps;
             wave_count += 1;
         }
     }
     if wave_count == 0 {
         (true, f64::NEG_INFINITY)
+    } else if zero_dps {
+        (false, 0.0)
     } else {
         (false, dps_sum / wave_count as f64)
     }
@@ -7539,7 +7757,9 @@ fn screened_slayer_gp(
             gross += qty as f64;
         }
     }
-    let costs = r.charges(food, ammo).into_iter()
+    let costs = r
+        .charges(food, ammo)
+        .into_iter()
         .map(|(id, qty)| qty as f64 * value(&id))
         .sum();
     (gross, costs)
@@ -7699,10 +7919,11 @@ mod slayer_screen_tests {
     }
 
     #[test]
-    fn analyze_chain_sustainability_blocks_zero_stock_deplete_and_ignores_blocked_slayer_override() {
+    fn analyze_chain_sustainability_blocks_zero_stock_deplete_and_ignores_blocked_slayer_override()
+    {
         use super::*;
-        use mi2_data::SlayerMaster;
         use mi2_data::CombatArea;
+        use mi2_data::SlayerMaster;
 
         let mk_enemy = |id: &str| mi2_data::Enemy {
             id: id.into(),
@@ -7759,8 +7980,12 @@ mod slayer_screen_tests {
                 reward_currency: "MelvorBase:SlayerCoins".into(),
             },
         );
-        catalog.enemies.insert("e:Blocked".into(), mk_enemy("e:Blocked"));
-        catalog.enemies.insert("e:Active".into(), mk_enemy("e:Active"));
+        catalog
+            .enemies
+            .insert("e:Blocked".into(), mk_enemy("e:Blocked"));
+        catalog
+            .enemies
+            .insert("e:Active".into(), mk_enemy("e:Active"));
 
         let mut profile = PlayerProfile::default();
         profile
@@ -7852,15 +8077,8 @@ mod slayer_screen_tests {
             ..Default::default()
         };
         profile.owned_pool.set_bank_quantity("i:Pot", 100);
-        let sus_shared = analyze_chain_sustainability(
-            &catalog,
-            &profile,
-            &shared_rep,
-            None,
-            true,
-            true,
-            false,
-        );
+        let sus_shared =
+            analyze_chain_sustainability(&catalog, &profile, &shared_rep, None, true, true, false);
         assert_eq!(
             sus_shared.sustainable_hours,
             Some(1.0),
@@ -7888,15 +8106,8 @@ mod slayer_screen_tests {
                     is_or: false,
                 }],
             });
-        let sus_locked_block_off = analyze_chain_sustainability(
-            &catalog,
-            &profile,
-            &shared_rep,
-            None,
-            true,
-            true,
-            false,
-        );
+        let sus_locked_block_off =
+            analyze_chain_sustainability(&catalog, &profile, &shared_rep, None, true, true, false);
         let expected_override = 100.0 / 60.0;
         assert!(
             sus_locked_block_off
@@ -7905,15 +8116,8 @@ mod slayer_screen_tests {
             "preview_locked=false must keep e:Blocked in pool when block slot is locked (expected {expected_override}, got {:?})",
             sus_locked_block_off.sustainable_hours
         );
-        let sus_locked_block_on = analyze_chain_sustainability(
-            &catalog,
-            &profile,
-            &shared_rep,
-            None,
-            true,
-            true,
-            true,
-        );
+        let sus_locked_block_on =
+            analyze_chain_sustainability(&catalog, &profile, &shared_rep, None, true, true, true);
         assert_eq!(
             sus_locked_block_on.sustainable_hours,
             Some(1.0),
@@ -8027,7 +8231,9 @@ mod slayer_screen_tests {
                 false,
             );
             assert!(
-                sus_pot.unobtainable && !sus_pot.is_endless && sus_pot.sustainable_hours == Some(0.0),
+                sus_pot.unobtainable
+                    && !sus_pot.is_endless
+                    && sus_pot.sustainable_hours == Some(0.0),
                 "allow_bank={allow_bank}: explicit Deplete potion on Passive node with 0 stock must still block: unobtainable={} is_endless={} hours={:?}",
                 sus_pot.unobtainable,
                 sus_pot.is_endless,
