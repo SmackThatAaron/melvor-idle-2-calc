@@ -92,6 +92,11 @@ pub fn extract_game_bundle(
         return Ok(cached);
     }
 
+    if let Ok(meta) = fs::symlink_metadata(&icons_dir)
+        && (meta.file_type().is_symlink() || meta.file_type().is_file())
+    {
+        fs::remove_file(&icons_dir)?;
+    }
     fs::create_dir_all(&icons_dir)?;
 
     let melvor_base_bytes = archive.read_entry(MELVOR_BASE_ENTRY_PATH)?;
@@ -186,7 +191,11 @@ fn try_load_cached_bundle(
     en_gb_po_path: &Path,
     icons_dir: &Path,
 ) -> Option<ExtractedBundle> {
-    if !melvor_base_path.is_file() || !en_gb_po_path.is_file() {
+    if !fs::symlink_metadata(manifest_path).is_ok_and(|m| m.file_type().is_file())
+        || !fs::symlink_metadata(melvor_base_path).is_ok_and(|m| m.file_type().is_file())
+        || !fs::symlink_metadata(en_gb_po_path).is_ok_and(|m| m.file_type().is_file())
+        || !fs::symlink_metadata(icons_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
         return None;
     }
     let manifest_bytes = fs::read(manifest_path).ok()?;
@@ -201,7 +210,7 @@ fn try_load_cached_bundle(
             return None;
         }
         let disk_path = icons_dir.join(&filename);
-        if !disk_path.is_file() {
+        if !fs::symlink_metadata(&disk_path).is_ok_and(|m| m.file_type().is_file()) {
             return None;
         }
         icon_manifest.insert(res_path, disk_path);
@@ -242,6 +251,9 @@ fn collect_referenced_icon_paths(melvor_base_text: &str) -> BTreeSet<String> {
 }
 
 fn prune_orphaned_icons(icons_dir: &Path, active_icons: &HashMap<String, String>) {
+    if !fs::symlink_metadata(icons_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
     let active_files: HashSet<&str> = active_icons.values().map(String::as_str).collect();
     let Ok(entries) = fs::read_dir(icons_dir) else {
         return;

@@ -47,16 +47,16 @@ pub fn decode_ctex_payload(bytes: &[u8]) -> Result<DecodedIcon, PckError> {
         return Err(PckError::InvalidCtex("missing GST2 magic header".into()));
     }
 
-    let version = read_u32_le(bytes, 4);
+    let version = read_u32_le(bytes, 4)?;
     if version != GST2_VERSION_1 {
         return Err(PckError::InvalidCtex(format!(
             "unsupported GST2 version: {version}"
         )));
     }
 
-    let width = read_u32_le(bytes, 8);
-    let height = read_u32_le(bytes, 12);
-    let data_fmt = read_u32_le(bytes, 36);
+    let width = read_u32_le(bytes, 8)?;
+    let height = read_u32_le(bytes, 12)?;
+    let data_fmt = read_u32_le(bytes, 36)?;
 
     // Check data_fmt before reading offset 52..56: raw textures (`data_fmt == 0`) do not store a
     // compressed payload length at offset 52 and must return UnsupportedCtexFormat rather than InvalidCtex.
@@ -71,7 +71,7 @@ pub fn decode_ctex_payload(bytes: &[u8]) -> Result<DecodedIcon, PckError> {
         )));
     }
 
-    let payload_len = read_u32_le(bytes, 52) as usize;
+    let payload_len = read_u32_le(bytes, 52)? as usize;
     let payload_end = GST2_COMPRESSED_HEADER_LEN
         .checked_add(payload_len)
         .ok_or_else(|| PckError::InvalidCtex("payload length overflow".into()))?;
@@ -115,6 +115,14 @@ pub fn decode_ctex_payload(bytes: &[u8]) -> Result<DecodedIcon, PckError> {
     }
 }
 
-fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, PckError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| PckError::InvalidCtex("header offset overflow".into()))?;
+    let bytes: [u8; 4] = buf
+        .get(offset..end)
+        .ok_or_else(|| PckError::InvalidCtex("truncated GST2 header".into()))?
+        .try_into()
+        .map_err(|_| PckError::InvalidCtex("truncated GST2 header".into()))?;
+    Ok(u32::from_le_bytes(bytes))
 }

@@ -19,6 +19,7 @@ const MAX_PATH_BYTES: usize = 64 * 1024;
 const MAX_ENTRY_COUNT: u32 = 2_000_000;
 const INITIAL_CAPACITY_CAP: usize = 65_536;
 const MIN_DIR_ENTRY_BYTES: u64 = 41; // 4-byte path_len + >=1-byte path + 36-byte metadata
+pub const MAX_ENTRY_READ_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const MELVOR_BASE_ENTRY_PATH: &str = "Data/Packages/MelvorBase.json";
 pub const EN_GB_PO_ENTRY_PATH: &str = "Locale/en_GB.po";
@@ -88,18 +89,18 @@ impl PckArchive {
             return Err(PckError::InvalidMagic);
         }
 
-        let format_version = read_u32_le(&hdr, 4);
+        let format_version = read_u32_le(&hdr, 4)?;
         if format_version != SUPPORTED_PCK_FORMAT {
             return Err(PckError::UnsupportedFormat(format_version));
         }
 
-        let flags = read_u32_le(&hdr, 20);
+        let flags = read_u32_le(&hdr, 20)?;
         if (flags & PACK_DIR_ENCRYPTED) != 0 {
             return Err(PckError::EncryptedArchive);
         }
 
-        let file_base = read_u64_le(&hdr, 24);
-        let dir_base = read_u64_le(&hdr, 32);
+        let file_base = read_u64_le(&hdr, 24)?;
+        let dir_base = read_u64_le(&hdr, 32)?;
 
         // Godot 4 PCK format v4 unconditionally computes `file_base` relative to `pck_start`.
         let base = pck_start
@@ -169,11 +170,11 @@ impl PckArchive {
 
             let mut meta = [0u8; 36];
             reader.read_exact(&mut meta)?;
-            let rel_offset = read_u64_le(&meta, 0);
-            let size = read_u64_le(&meta, 8);
+            let rel_offset = read_u64_le(&meta, 0)?;
+            let size = read_u64_le(&meta, 8)?;
             let mut md5 = [0u8; 16];
             md5.copy_from_slice(&meta[16..32]);
-            let entry_flags = read_u32_le(&meta, 32);
+            let entry_flags = read_u32_le(&meta, 32)?;
 
             if (entry_flags & ENTRY_FLAG_REMOVED) != 0 {
                 if let Some(old_idx) = index.remove(&normalized_path) {
@@ -248,6 +249,12 @@ impl PckArchive {
         if (entry.flags & ENTRY_FLAG_ENCRYPTED) != 0 {
             return Err(PckError::EncryptedArchive);
         }
+        if entry.size > MAX_ENTRY_READ_BYTES {
+            return Err(PckError::CorruptArchive(format!(
+                "entry '{}' size {} exceeds safety limit of {MAX_ENTRY_READ_BYTES} bytes",
+                entry.path, entry.size
+            )));
+        }
 
         let size_usize = usize::try_from(entry.size).map_err(|_| {
             PckError::CorruptArchive(format!("entry '{}' too large for memory", entry.path))
@@ -292,8 +299,12 @@ impl PckArchive {
 
 fn locate_pck_start(file: &mut File, file_len: u64) -> Result<u64, PckError> {
     // 1. Check embedded PCK footer at EOF: trailing 12 bytes `<Q4s` (`pck_size`, `b"GDPC"`).
-    if let Some(pck_start) = try_read_footer_before(file, file_len, file_len)? {
-        return Ok(pck_start);
+    //    Treat a corrupt/false-positive trailing `GDPC` as a non-match so standalone `.pck`
+    //    files or PE sections can still be located cleanly.
+    match try_read_footer_before(file, file_len, file_len) {
+        Ok(Some(pck_start)) => return Ok(pck_start),
+        Ok(None) | Err(PckError::CorruptArchive(_)) => {}
+        Err(err) => return Err(err),
     }
 
     // 2. Check Windows PE header (`MZ` -> `PE\0\0`) for:
@@ -327,7 +338,7 @@ fn try_read_footer_before(
     if &footer[8..12] != PCK_MAGIC {
         return Ok(None);
     }
-    let pck_size = read_u64_le(&footer, 0);
+    let pck_size = read_u64_le(&footer, 0)?;
     let pck_start = end_offset
         .checked_sub(12)
         .and_then(|v| v.checked_sub(pck_size))
@@ -355,7 +366,7 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
         return Ok(None);
     }
 
-    let e_lfanew = read_u32_le(&dos_hdr, 0x3C) as u64;
+    let e_lfanew = read_u32_le(&dos_hdr, 0x3C)? as u64;
     let coff_offset = match e_lfanew.checked_add(4) {
         Some(v) if v.checked_add(20).is_some_and(|end| end <= file_len) => v,
         _ => return Ok(None),
@@ -368,8 +379,8 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
         return Ok(None);
     }
 
-    let num_sections = read_u16_le(&pe_and_coff, 6) as usize;
-    let opt_hdr_size = read_u16_le(&pe_and_coff, 20) as u64;
+    let num_sections = read_u16_le(&pe_and_coff, 6)? as usize;
+    let opt_hdr_size = read_u16_le(&pe_and_coff, 20)? as u64;
     let opt_offset = coff_offset + 20;
     let sec_table_offset = match opt_offset.checked_add(opt_hdr_size) {
         Some(v) if v <= file_len => v,
@@ -391,8 +402,8 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
         let name_end = sec[0..8].iter().position(|&b| b == 0).unwrap_or(8);
         let name = &sec[0..name_end];
         if name.eq_ignore_ascii_case(b"pck") || name.eq_ignore_ascii_case(b".pck") {
-            let raw_size = read_u32_le(&sec, 16) as u64;
-            let raw_ptr = read_u32_le(&sec, 20) as u64;
+            let raw_size = read_u32_le(&sec, 16)? as u64;
+            let raw_ptr = read_u32_le(&sec, 20)? as u64;
             if raw_size >= 40
                 && raw_ptr.checked_add(40).is_some_and(|end| end <= file_len)
                 && has_gdpc_magic_at(file, raw_ptr, file_len)?
@@ -426,8 +437,8 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
                 file.seek(SeekFrom::Start(opt_offset + cert_rel))?;
                 let mut cert_entry = [0u8; 8];
                 file.read_exact(&mut cert_entry)?;
-                let cert_offset = read_u32_le(&cert_entry, 0) as u64;
-                let cert_size = read_u32_le(&cert_entry, 4) as u64;
+                let cert_offset = read_u32_le(&cert_entry, 0)? as u64;
+                let cert_size = read_u32_le(&cert_entry, 4)? as u64;
                 if cert_offset >= 12
                     && cert_size > 0
                     && cert_offset
@@ -451,10 +462,10 @@ fn try_locate_pe_pck(file: &mut File, file_len: u64) -> Result<Option<u64>, PckE
                                 break;
                             }
                         }
-                        if let Some(pck_start) =
-                            try_read_footer_before(file, candidate_end, file_len)?
-                        {
-                            return Ok(Some(pck_start));
+                        match try_read_footer_before(file, candidate_end, file_len) {
+                            Ok(Some(pck_start)) => return Ok(Some(pck_start)),
+                            Ok(None) | Err(PckError::CorruptArchive(_)) => {}
+                            Err(err) => return Err(err),
                         }
                     }
                     if let Some(pck_start) = scan_trailing_gdpc_footer(file, cert_offset, file_len)?
@@ -496,8 +507,10 @@ fn scan_trailing_gdpc_footer(
     for pos in (0..=buf.len() - 4).rev() {
         if &buf[pos..pos + 4] == PCK_MAGIC {
             let candidate_end = window_start + (pos as u64) + 4;
-            if let Ok(Some(pck_start)) = try_read_footer_before(file, candidate_end, file_len) {
-                return Ok(Some(pck_start));
+            match try_read_footer_before(file, candidate_end, file_len) {
+                Ok(Some(pck_start)) => return Ok(Some(pck_start)),
+                Ok(None) | Err(PckError::CorruptArchive(_)) => {}
+                Err(err) => return Err(err),
             }
         }
     }
@@ -514,16 +527,40 @@ fn has_gdpc_magic_at(file: &mut File, offset: u64, file_len: u64) -> Result<bool
     Ok(&magic == PCK_MAGIC)
 }
 
-fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
+fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, PckError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| PckError::CorruptArchive("header offset overflow".into()))?;
+    let bytes: [u8; 2] = buf
+        .get(offset..end)
+        .ok_or_else(|| PckError::CorruptArchive("unexpected truncated header".into()))?
+        .try_into()
+        .map_err(|_| PckError::CorruptArchive("unexpected truncated header".into()))?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
-fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, PckError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| PckError::CorruptArchive("header offset overflow".into()))?;
+    let bytes: [u8; 4] = buf
+        .get(offset..end)
+        .ok_or_else(|| PckError::CorruptArchive("unexpected truncated header".into()))?
+        .try_into()
+        .map_err(|_| PckError::CorruptArchive("unexpected truncated header".into()))?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_u64_le(buf: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap())
+fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, PckError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| PckError::CorruptArchive("header offset overflow".into()))?;
+    let bytes: [u8; 8] = buf
+        .get(offset..end)
+        .ok_or_else(|| PckError::CorruptArchive("unexpected truncated header".into()))?
+        .try_into()
+        .map_err(|_| PckError::CorruptArchive("unexpected truncated header".into()))?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 pub(crate) fn bytes_to_lower_hex(bytes: &[u8]) -> String {

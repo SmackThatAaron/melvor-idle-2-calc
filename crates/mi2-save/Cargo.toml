@@ -16,4 +16,5 @@ thiserror.workspace = true
 [dev-dependencies]
 brotli.workspace = true
 mi2-pck = { path = "../mi2-pck" }
+proptest = "1"
 tempfile.workspace = true

@@ -34,6 +34,17 @@ OTA_REMOTE_DIR="${MI2_OTA_REMOTE_DIR:-/opt/stacks/melvor-calc-updater/releases}"
 OTA_BASE_URL="${MI2_OTA_BASE_URL:-https://melvor.ardynt.net}"
 OTA_CONTAINER="${MI2_OTA_CONTAINER:-melvor-calc-updater}"
 
+if ! python3 - "$OTA_BASE_URL" <<'PY'
+import re, sys
+url = sys.argv[1]
+if not re.fullmatch(r'https?://[^\s;"\'\\{}\x00-\x1f\x7f]+', url):
+    sys.exit(1)
+PY
+then
+  echo "ERROR: Invalid OTA_BASE_URL '$OTA_BASE_URL' (must be http(s):// with no whitespace, ';', quotes, backslashes, braces '{}', or control characters)" >&2
+  exit 1
+fi
+
 WITH_WINDOWS=0
 WINDOWS_DIR=""
 WITH_MACOS=0
@@ -58,6 +69,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --windows-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 1; }
       WINDOWS_DIR="$2"
       shift 2
       ;;
@@ -66,6 +78,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --macos-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 1; }
       MACOS_DIR="$2"
       shift 2
       ;;
@@ -74,6 +87,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --linux-dir)
+      [[ $# -ge 2 ]] || { echo "ERROR: $1 requires an argument" >&2; exit 1; }
       LINUX_DIR="$2"
       SKIP_LINUX_BUILD=1
       shift 2
@@ -135,7 +149,7 @@ if [[ ("$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR") || ("$WITH_MACOS" -eq 1 && -z
 fi
 
 if [[ -n "$NEW_VERSION" ]]; then
-  if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+  if [[ ! "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
     echo "ERROR: Invalid semver version '$NEW_VERSION' (expected e.g. 0.1.2)" >&2
     exit 1
   fi
@@ -171,6 +185,10 @@ PY
 fi
 
 VERSION="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "ERROR: Invalid semver version '$VERSION' in src-tauri/tauri.conf.json" >&2
+  exit 1
+fi
 if [[ -z "$RELEASE_NOTES" ]]; then
   RELEASE_NOTES="$(git log -1 --pretty=%s 2>/dev/null || echo "Melvor Idle 2 Calculator v${VERSION}")"
 fi
@@ -188,10 +206,11 @@ trap cleanup EXIT
 # 1. Linux AppImage (signed)
 if [[ "$SKIP_LINUX_BUILD" -eq 0 ]]; then
   echo "==> Building signed Linux AppImage for v${VERSION}..."
-  export NO_STRIP=true
-  export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_PATH")"
-  export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
-  npx tauri build --bundles appimage
+  NO_STRIP=true \
+    TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_PATH")" \
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+    npx tauri build --bundles appimage
+  unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 fi
 
 BUNDLE_DIR="${LINUX_DIR:-$REPO_ROOT/target/release/bundle/appimage}"
@@ -224,7 +243,7 @@ if [[ "$WITH_WINDOWS" -eq 1 && -z "$WINDOWS_DIR" ]]; then
   verify_git_clean_and_pushed
   LOCAL_HEAD="$(git rev-parse HEAD)"
   BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
-  DISPATCH_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  DISPATCH_UTC="$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
   echo "==> Triggering GitHub Actions build-windows.yml for v${VERSION} (${LOCAL_HEAD} on ${BRANCH_NAME})..."
   gh workflow run build-windows.yml --ref "$BRANCH_NAME"
   RUN_ID=""
@@ -285,7 +304,7 @@ if [[ "$WITH_MACOS" -eq 1 && -z "$MACOS_DIR" ]]; then
   verify_git_clean_and_pushed
   LOCAL_HEAD="$(git rev-parse HEAD)"
   BRANCH_NAME="$(git rev-parse --abbrev-ref HEAD)"
-  DISPATCH_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  DISPATCH_UTC="$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
   echo "==> Triggering GitHub Actions build-macos.yml for v${VERSION} (${LOCAL_HEAD} on ${BRANCH_NAME})..."
   gh workflow run build-macos.yml --ref "$BRANCH_NAME"
   MAC_RUN_ID=""
@@ -310,13 +329,19 @@ if [[ "$WITH_MACOS" -eq 1 && -z "$MACOS_DIR" ]]; then
 fi
 
 if [[ -n "$MACOS_DIR" ]]; then
-  MAC_DMG_SRC="$(find "$MACOS_DIR" -maxdepth 2 -type f -name "*_${VERSION}_*.dmg" -print -quit)"
-  MAC_UPDATER_SRC="$(find "$MACOS_DIR" -maxdepth 2 -type f -name "*.app.tar.gz" -print -quit)"
-  MAC_SIG_SRC="${MAC_UPDATER_SRC}.sig"
-  if [[ -z "$MAC_DMG_SRC" || ! -f "$MAC_DMG_SRC" || -z "$MAC_UPDATER_SRC" || ! -f "$MAC_UPDATER_SRC" || ! -f "$MAC_SIG_SRC" ]]; then
-    echo "ERROR: Signed macOS artifacts (*.dmg + *.app.tar.gz + .sig) not found in $MACOS_DIR" >&2
+  MAC_DMG_MATCHES=()
+  while IFS= read -r -d '' _match; do
+    MAC_DMG_MATCHES+=("$_match")
+  done < <(find "$MACOS_DIR" -maxdepth 2 -type f -name "*_${VERSION}_*.dmg" -print0)
+  if [[ "${#MAC_DMG_MATCHES[@]}" -eq 0 ]]; then
+    echo "ERROR: Signed macOS DMG (*_${VERSION}_*.dmg) not found in $MACOS_DIR" >&2
     exit 1
   fi
+  if [[ "${#MAC_DMG_MATCHES[@]}" -gt 1 ]]; then
+    echo "ERROR: Multiple matching macOS DMGs (*_${VERSION}_*.dmg) found in $MACOS_DIR (${#MAC_DMG_MATCHES[@]}); narrow --macos-dir." >&2
+    exit 1
+  fi
+  MAC_DMG_SRC="${MAC_DMG_MATCHES[0]}"
   MAC_DMG_BASE="$(basename "$MAC_DMG_SRC")"
   if [[ "$MAC_DMG_BASE" == *universal* ]]; then
     MAC_ARCH="universal"
@@ -327,6 +352,55 @@ if [[ -n "$MACOS_DIR" ]]; then
   else
     MAC_ARCH="x86_64"
     MACOS_PLATFORMS="darwin-x86_64"
+  fi
+  MAC_DMG_STEM="${MAC_DMG_BASE%.dmg}"
+  MAC_UPDATER_MATCHES=()
+  while IFS= read -r -d '' _match; do
+    MAC_UPDATER_MATCHES+=("$_match")
+  done < <(
+    find "$MACOS_DIR" -maxdepth 2 -type f \
+      \( -name "${MAC_DMG_STEM}.app.tar.gz" -o -name "*_${VERSION}_*${MAC_ARCH}*.app.tar.gz" \) \
+      -print0
+  )
+  if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 0 ]]; then
+    MAC_UPDATER_MATCHES=()
+    while IFS= read -r -d '' _match; do
+      MAC_UPDATER_MATCHES+=("$_match")
+    done < <(find "$MACOS_DIR" -maxdepth 2 -type f -name "*.app.tar.gz" -print0)
+    if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 1 ]]; then
+      MAC_UPDATER_BASE="$(basename "${MAC_UPDATER_MATCHES[0]}")"
+      if [[ "$MAC_UPDATER_BASE" =~ _[0-9]+\.[0-9]+\.[0-9]+ && "$MAC_UPDATER_BASE" != *"_${VERSION}_"* ]]; then
+        echo "ERROR: macOS updater bundle '${MAC_UPDATER_BASE}' does not match v${VERSION} in $MACOS_DIR" >&2
+        exit 1
+      fi
+      MAC_UPDATER_LOWER="$(printf '%s' "$MAC_UPDATER_BASE" | tr '[:upper:]' '[:lower:]')"
+      MAC_UPDATER_ARCH=""
+      if [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])universal([._-]|$) ]]; then
+        MAC_UPDATER_ARCH="universal"
+      elif [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])(aarch64|arm64)([._-]|$) ]]; then
+        MAC_UPDATER_ARCH="aarch64"
+      elif [[ "$MAC_UPDATER_LOWER" =~ (^|[._-])(x86_64|x64)([._-]|$) ]]; then
+        MAC_UPDATER_ARCH="x86_64"
+      fi
+      if [[ -n "$MAC_UPDATER_ARCH" && "$MAC_UPDATER_ARCH" != "$MAC_ARCH" ]]; then
+        echo "ERROR: macOS updater bundle '${MAC_UPDATER_BASE}' architecture '${MAC_UPDATER_ARCH}' does not match DMG architecture '${MAC_ARCH}' in $MACOS_DIR" >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [[ "${#MAC_UPDATER_MATCHES[@]}" -eq 0 ]]; then
+    echo "ERROR: Signed macOS updater bundle (*.app.tar.gz) not found in $MACOS_DIR" >&2
+    exit 1
+  fi
+  if [[ "${#MAC_UPDATER_MATCHES[@]}" -gt 1 ]]; then
+    echo "ERROR: Multiple matching macOS updater bundles (*.app.tar.gz) found in $MACOS_DIR (${#MAC_UPDATER_MATCHES[@]}); narrow --macos-dir." >&2
+    exit 1
+  fi
+  MAC_UPDATER_SRC="${MAC_UPDATER_MATCHES[0]}"
+  MAC_SIG_SRC="${MAC_UPDATER_SRC}.sig"
+  if [[ -z "$MAC_DMG_SRC" || ! -f "$MAC_DMG_SRC" || -z "$MAC_UPDATER_SRC" || ! -f "$MAC_UPDATER_SRC" || ! -f "$MAC_SIG_SRC" ]]; then
+    echo "ERROR: Signed macOS artifacts (*.dmg + *.app.tar.gz + .sig) not found in $MACOS_DIR" >&2
+    exit 1
   fi
   MACOS_LOCAL_UPLOAD=1
   MACOS_DMG_ARTIFACT="MelvorIdle2Calculator_${VERSION}_${MAC_ARCH}.dmg"
@@ -525,7 +599,7 @@ PY
     WIN_SHA256="$HYDRATED_SHA256"
     WIN_SIZE_MIB="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.1f} MiB")' "$HYDRATED_BYTES")"
     WIN_REL_PATH="/releases/v${VERSION}/${WIN_ARTIFACT}"
-    WIN_URL="$PRESERVED_WIN_URL"
+    WIN_URL="${OTA_BASE_URL}${WIN_REL_PATH}"
     echo "INFO: Hydrated preserved same-version Windows artifact (${WIN_ARTIFACT}, ${WIN_SIZE_MIB}) for index.html." >&2
   else
     SKIP_INDEX_UPLOAD=1
@@ -561,12 +635,17 @@ PY
     MACOS_DMG_REL_PATH="/releases/v${VERSION}/${MACOS_DMG_ARTIFACT}"
     MACOS_UPDATER_REL_PATH="/releases/v${VERSION}/${MACOS_UPDATER_ARTIFACT}"
     MACOS_DMG_URL="${OTA_BASE_URL}${MACOS_DMG_REL_PATH}"
-    MACOS_UPDATER_URL="$PRESERVED_MAC_UPDATER_URL"
+    MACOS_UPDATER_URL="${OTA_BASE_URL}${MACOS_UPDATER_REL_PATH}"
     echo "INFO: Hydrated preserved same-version macOS artifact (${MACOS_DMG_ARTIFACT}, ${MACOS_SIZE_MIB}) for index.html." >&2
   else
     SKIP_INDEX_UPLOAD=1
     echo "WARNING: Failed to hydrate preserved macOS artifact metadata from remote; will skip index.html upload." >&2
   fi
+fi
+
+if [[ -z "$WIN_ARTIFACT" || -z "$MACOS_DMG_ARTIFACT" ]]; then
+  SKIP_INDEX_UPLOAD=1
+  echo "WARNING: Partial-platform publish missing Windows or macOS artifact metadata; skipping index.html upload to preserve existing platform cards." >&2
 fi
 
 # 4. Generate direct download redirect files for nginx (/download/linux, /download/windows, /download/macos)
@@ -933,7 +1012,7 @@ PY
 fi
 
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
-REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
+REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && chmod 755 '${OTA_REMOTE_DIR}/releases' '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
 scp -q "$REPO_ROOT/src-tauri/icons/128x128@2x.png" "${OTA_SSH_HOST}:${REMOTE_STAGE}/assets/icon.png"
 
 UPLOAD_FILES=(

@@ -429,6 +429,23 @@ pub fn parse_requirements(
         .collect()
 }
 
+fn parse_u32_value(val: &serde_json::Value) -> Option<u32> {
+    if let Some(v) = val.as_u64() {
+        return Some(u32::try_from(v).unwrap_or(u32::MAX));
+    }
+    if let Some(v) = val.as_f64()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return Some(if v >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            v.trunc() as u32
+        });
+    }
+    None
+}
+
 fn parse_single_requirement(
     raw: &RawTypedData,
     path: &str,
@@ -462,12 +479,8 @@ fn parse_single_requirement(
             .unwrap_or_default()
             .to_string()
     };
-    let u32_field = |k: &str, default: u32| -> u32 {
-        data.get(k)
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(default)
-    };
+    let u32_field =
+        |k: &str, default: u32| -> u32 { data.get(k).and_then(parse_u32_value).unwrap_or(default) };
     let f64_field = |k: &str| -> f64 {
         data.get(k)
             .and_then(serde_json::Value::as_f64)
@@ -489,10 +502,7 @@ fn parse_single_requirement(
         "MelvorBase:QuestStepActive" => RequirementKind::QuestStepActive {
             quest_id: str_field("Quest"),
             step: u32_field("Step", 0),
-            task: data
-                .get("Task")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok()),
+            task: data.get("Task").and_then(parse_u32_value),
             goal_id_incomplete: data
                 .get("GoalIdIncomplete")
                 .and_then(serde_json::Value::as_str)
@@ -924,10 +934,13 @@ fn eval_single(
             if active_matches {
                 None
             } else {
-                let mut description =
-                    format!("Active quest {} step {}", lookup.label(quest_id), step + 1);
+                let mut description = format!(
+                    "Active quest {} step {}",
+                    lookup.label(quest_id),
+                    u64::from(*step) + 1
+                );
                 if let Some(task_idx) = task {
-                    description.push_str(&format!(" task {}", task_idx + 1));
+                    description.push_str(&format!(" task {}", u64::from(*task_idx) + 1));
                 }
                 if let Some(gid) = goal_id_incomplete {
                     description.push_str(&format!(" (goal `{gid}` incomplete)"));
@@ -982,15 +995,15 @@ fn eval_single(
                     format!(
                         "Active quest {} step {} task {}",
                         lookup.label(quest_id),
-                        step + 1,
-                        task + 1
+                        u64::from(*step) + 1,
+                        u64::from(*task) + 1
                     )
                 } else {
                     format!(
                         "Active quest {} step {} task {} goal `{goal_id}`",
                         lookup.label(quest_id),
-                        step + 1,
-                        task + 1
+                        u64::from(*step) + 1,
+                        u64::from(*task) + 1
                     )
                 };
                 Some(UnmetRequirement {
@@ -1675,7 +1688,10 @@ fn is_mastery_rank_met(
     let Some((req_skill, req_pct)) = lookup.mastery_rank_thresholds.get(required_rank_id) else {
         return false;
     };
-    if *req_pct <= 0.0 {
+    if !req_pct.is_finite() || *req_pct < 0.0 {
+        return false;
+    }
+    if *req_pct == 0.0 {
         return true;
     }
     let Some(unlocked_ranks) = profile.mastery_guild_ranks.get(skill_id) else {
@@ -1686,7 +1702,7 @@ fn is_mastery_rank_met(
             .mastery_rank_thresholds
             .get(owned_rank_id)
             .is_some_and(|(owned_skill, owned_pct)| {
-                owned_skill == req_skill && *owned_pct >= *req_pct
+                owned_skill == req_skill && owned_pct.is_finite() && *owned_pct >= *req_pct
             })
     })
 }

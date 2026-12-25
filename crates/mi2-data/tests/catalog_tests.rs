@@ -20,6 +20,21 @@ static REAL_BUNDLE: OnceLock<Option<SharedRealBundle>> = OnceLock::new();
 fn real_catalog() -> Option<&'static SharedRealBundle> {
     REAL_BUNDLE
         .get_or_init(|| {
+            if let Some(base_path) = std::env::var_os("MI2_BASE_JSON") {
+                let path = std::path::PathBuf::from(base_path);
+                if path.is_file() {
+                    let json = std::fs::read_to_string(&path).expect("read MI2_BASE_JSON");
+                    let po = path
+                        .parent()
+                        .map(|d| d.join("en_GB.po"))
+                        .filter(|p| p.is_file())
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .unwrap_or_default();
+                    let catalog = load_catalog_from_str(&json, &po, HashMap::new())
+                        .expect("load GameCatalog from MI2_BASE_JSON");
+                    return Some(SharedRealBundle { catalog });
+                }
+            }
             let install = detect_melvor_install(None).ok()?;
             let tempdir = TempDir::new().expect("failed to create temp dir for bundle extraction");
             let bundle = extract_game_bundle(&install, tempdir.path())

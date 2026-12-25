@@ -1,7 +1,8 @@
 pub mod decoder;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,11 @@ pub use crate::decoder::{
     MAX_SUPPORTED_SAVE_VERSION, MIN_SUPPORTED_SAVE_VERSION, SaveError, SaveHeaderPreview,
     decode_save_bytes, decode_save_header,
 };
+
+/// Maximum compressed `.sav` file size accepted by [`import_save_file`] (64 MiB).
+pub const MAX_COMPRESSED_SAVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum compressed prefix read per save file during discovery header previews (512 KiB).
+const MAX_HEADER_PEEK_BYTES: u64 = 512 * 1024;
 
 /// Result of importing a local Melvor Idle 2 `.sav` file into a [`PlayerProfile`].
 #[derive(Debug, Clone)]
@@ -133,9 +139,13 @@ pub fn discover_local_saves_in_roots(roots: &[PathBuf]) -> Vec<DiscoveredSave> {
                     .and_then(|m| m.modified().ok())
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                let header = fs::read(&path)
-                    .ok()
-                    .and_then(|b| decode_save_header(&b).ok());
+                let header = File::open(&path).ok().and_then(|file| {
+                    let mut buf = Vec::new();
+                    file.take(MAX_HEADER_PEEK_BYTES)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    decode_save_header(&buf).ok()
+                });
 
                 discovered.push(DiscoveredSave {
                     path,
@@ -203,7 +213,20 @@ fn resolve_candidate_save_dirs(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Imports a local Melvor Idle 2 `.sav` file strictly read-only into a [`PlayerProfile`].
 pub fn import_save_file(path: &Path, catalog: &GameCatalog) -> Result<SaveImportResult, SaveError> {
-    let bytes = fs::read(path)?;
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_COMPRESSED_SAVE_BYTES {
+        return Err(SaveError::CorruptData(format!(
+            "compressed save file exceeds safety limit of {MAX_COMPRESSED_SAVE_BYTES} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_COMPRESSED_SAVE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_COMPRESSED_SAVE_BYTES {
+        return Err(SaveError::CorruptData(format!(
+            "compressed save file exceeds safety limit of {MAX_COMPRESSED_SAVE_BYTES} bytes"
+        )));
+    }
     let mut result = import_save_bytes(&bytes, catalog)?;
     result.profile.source_save_path = Some(path.to_string_lossy().to_string());
     Ok(result)
@@ -1227,7 +1250,7 @@ fn derive_mastery_guild_unlocks(
                 .mastery_guild_categories
                 .get(&task.category)
                 .map_or(0, |c| c.base_points);
-            total_points += pts;
+            total_points = total_points.saturating_add(pts.max(0));
 
             let saved = saved_for_skill.and_then(|m| m.get(&task.id));
             let active_goal_ok = if task.goal.is_some() {
@@ -1278,13 +1301,20 @@ fn derive_mastery_guild_unlocks(
                     );
             }
             if is_completed {
-                earned_points += pts;
+                earned_points = earned_points.saturating_add(pts.max(0));
             }
         }
 
         if let Some(ranks) = ranks_by_skill.get(skill_id) {
             for rank in ranks {
-                let req_pts = ((total_points as f64) * rank.point_percent_required).ceil() as i64;
+                if !rank.point_percent_required.is_finite() || rank.point_percent_required < 0.0 {
+                    continue;
+                }
+                let req_pts_f = ((total_points as f64) * rank.point_percent_required).ceil();
+                if !req_pts_f.is_finite() || req_pts_f > (i64::MAX as f64) {
+                    continue;
+                }
+                let req_pts = req_pts_f as i64;
                 if earned_points >= req_pts {
                     profile.unlock_mastery_guild_rank((*skill_id).to_string(), rank.id.clone());
                 }

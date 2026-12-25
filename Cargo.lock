@@ -1875,6 +1875,7 @@ version = "0.1.17"
 dependencies = [
  "dirs 6.0.0",
  "mi2-pck",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1887,6 +1888,7 @@ version = "0.1.17"
 dependencies = [
  "dirs 6.0.0",
  "md-5",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1903,6 +1905,7 @@ dependencies = [
  "dirs 6.0.0",
  "mi2-data",
  "mi2-pck",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

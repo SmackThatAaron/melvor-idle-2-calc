@@ -9,6 +9,22 @@ use crate::requirements::{
     append_condition_group, evaluate_requirements_with_lookup,
 };
 
+fn sanitize_chance(c: f64) -> f64 {
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_weight(w: f64) -> f64 {
+    if w.is_finite() && w > 0.0 { w } else { 0.0 }
+}
+
+fn avg_item_qty(min_qty: i64, max_qty: i64) -> f64 {
+    0.5 * (min_qty.max(0) as f64 + max_qty.max(0) as f64)
+}
+
 fn merge_expected_qty(existing: Option<f64>, incoming: Option<f64>) -> Option<f64> {
     match (existing, incoming) {
         (Some(a), Some(b)) => Some(a + b),
@@ -202,13 +218,13 @@ impl AcquisitionIndex {
             for extra in &r.random_products_per_hit {
                 push_item(
                     &extra.item_id,
-                    make_src(extra.quantity as f64 * extra.chance * base_hits),
+                    make_src(extra.quantity as f64 * sanitize_chance(extra.chance) * base_hits),
                 );
             }
             for extra in &r.random_products_per_cut {
                 push_item(
                     &extra.item_id,
-                    make_src(extra.quantity as f64 * extra.chance),
+                    make_src(extra.quantity as f64 * sanitize_chance(extra.chance)),
                 );
             }
         }
@@ -236,7 +252,9 @@ impl AcquisitionIndex {
             for extra in &r.random_products_per_hit {
                 push_item(
                     &extra.item_id,
-                    make_src(Some(extra.quantity as f64 * extra.chance * expected_hits)),
+                    make_src(Some(
+                        extra.quantity as f64 * sanitize_chance(extra.chance) * expected_hits,
+                    )),
                 );
             }
             if let Some(bar) = &r.bar_item {
@@ -259,7 +277,12 @@ impl AcquisitionIndex {
         // 3. Fishing
         for (id, r) in &catalog.fishing_recipes {
             let reqs = catalog.effective_fishing_recipe_requirements(r);
-            let total_weight: f64 = r.random_products.iter().map(|p| p.weight).sum();
+            let fish_chance = sanitize_chance(r.fish_chance);
+            let total_weight: f64 = r
+                .random_products
+                .iter()
+                .map(|p| sanitize_weight(p.weight))
+                .sum();
             let make_src = |qty: Option<f64>| IndexedSource {
                 source_id: format!("gather:MelvorBase:Fishing:{id}"),
                 kind: SourceKind::Gathering {
@@ -274,22 +297,28 @@ impl AcquisitionIndex {
             };
             for prod in &r.random_products {
                 let p_drop = if total_weight > 0.0 {
-                    r.fish_chance * (prod.weight / total_weight)
+                    fish_chance * (sanitize_weight(prod.weight) / total_weight)
                 } else {
                     0.0
                 };
-                let avg_qty = 0.5 * (prod.min_quantity + prod.max_quantity) as f64;
+                if p_drop <= 0.0 {
+                    continue;
+                }
+                let avg_qty = avg_item_qty(prod.min_quantity, prod.max_quantity);
                 push_item(&prod.item_id, make_src(Some(p_drop * avg_qty)));
             }
             for sp in &r.special_products {
-                push_item(&sp.item_id, make_src(Some(sp.quantity as f64 * sp.chance)));
+                push_item(
+                    &sp.item_id,
+                    make_src(Some(sp.quantity as f64 * sanitize_chance(sp.chance))),
+                );
             }
             // Guaranteed fish spots still name a junk item in the catalog.
             // The game's fish and reroll bonuses can only shrink this chance.
             if let Some(junk) = &r.junk_item
-                && r.fish_chance < 1.0
+                && fish_chance < 1.0
             {
-                push_item(junk, make_src(Some(1.0 - r.fish_chance)));
+                push_item(junk, make_src(Some(1.0 - fish_chance)));
             }
         }
 
@@ -312,7 +341,9 @@ impl AcquisitionIndex {
                         },
                         label: format!("{skill_label}: {}", r.display_name),
                         skill_id: Some(r.skill_id.clone()),
-                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        expected_quantity_per_action: Some(
+                            prod.quantity as f64 * sanitize_chance(prod.chance),
+                        ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
@@ -334,7 +365,9 @@ impl AcquisitionIndex {
                         },
                         label: format!("Cooking: {}", r.display_name),
                         skill_id: Some("MelvorBase:Cooking".to_string()),
-                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        expected_quantity_per_action: Some(
+                            prod.quantity as f64 * sanitize_chance(prod.chance),
+                        ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
@@ -356,7 +389,9 @@ impl AcquisitionIndex {
                         },
                         label: format!("Herblore: {}", r.display_name),
                         skill_id: Some("MelvorBase:Herblore".to_string()),
-                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        expected_quantity_per_action: Some(
+                            prod.quantity as f64 * sanitize_chance(prod.chance),
+                        ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
@@ -378,7 +413,9 @@ impl AcquisitionIndex {
                         },
                         label: format!("Firemaking: {}", r.display_name),
                         skill_id: Some("MelvorBase:Firemaking".to_string()),
-                        expected_quantity_per_action: Some(prod.quantity as f64 * prod.chance),
+                        expected_quantity_per_action: Some(
+                            prod.quantity as f64 * sanitize_chance(prod.chance),
+                        ),
                         requirements: reqs.clone(),
                         any_of_requirement_groups: Vec::new(),
                     },
@@ -411,7 +448,7 @@ impl AcquisitionIndex {
                 let scaled_qty = ((reward.quantity as f64) * (r.base_interval / 1000.0))
                     .trunc()
                     .max(1.0);
-                let expected = scaled_qty * ev.chance;
+                let expected = scaled_qty * sanitize_chance(ev.chance);
                 if ev.requirements.is_empty() {
                     push_item(
                         &reward.item_id,
@@ -452,21 +489,30 @@ impl AcquisitionIndex {
 
         // 8. Alternative Reward Modes (SacrificialAnvil, AstralOfferings)
         for (id, rm) in &catalog.sacrificial_anvil_reward_modes {
-            let total_w: f64 = rm.collectables.iter().map(|c| c.weight).sum();
-            let total_mode_w =
-                rm.bonus_xp_weight + rm.bonus_sale_value_weight + rm.collectable_weight;
+            let total_w: f64 = rm
+                .collectables
+                .iter()
+                .map(|c| sanitize_weight(c.weight))
+                .sum();
+            let bonus_xp_w = sanitize_weight(rm.bonus_xp_weight);
+            let bonus_sale_w = sanitize_weight(rm.bonus_sale_value_weight);
+            let collectable_w = sanitize_weight(rm.collectable_weight);
+            let total_mode_w = bonus_xp_w + bonus_sale_w + collectable_w;
             let coll_prob = if total_mode_w > 0.0 {
-                rm.collectable_weight / total_mode_w
+                collectable_w / total_mode_w
             } else {
                 0.0
             };
             for c in &rm.collectables {
                 let p = if total_w > 0.0 {
-                    coll_prob * (c.weight / total_w)
+                    coll_prob * (sanitize_weight(c.weight) / total_w)
                 } else {
                     0.0
                 };
-                let avg = 0.5 * (c.min_quantity + c.max_quantity) as f64;
+                if p <= 0.0 {
+                    continue;
+                }
+                let avg = avg_item_qty(c.min_quantity, c.max_quantity);
                 push_item(
                     &c.item_id,
                     IndexedSource {
@@ -534,21 +580,32 @@ impl AcquisitionIndex {
                 any_of_requirement_groups: Vec::new(),
             };
             for p in a.products.iter().chain(a.surveying_products.iter()) {
-                push_item(&p.item_id, make_src(p.quantity as f64 * p.chance));
+                push_item(
+                    &p.item_id,
+                    make_src(p.quantity as f64 * sanitize_chance(p.chance)),
+                );
             }
-            let total_sp_w: f64 = a.rare_species.iter().map(|s| s.weight).sum();
+            let total_sp_w: f64 = a
+                .rare_species
+                .iter()
+                .map(|s| sanitize_weight(s.weight))
+                .sum();
+            let base_rare_chance = sanitize_chance(a.base_rare_species_chance);
             for sp_ref in &a.rare_species {
                 if let Some(sp) = catalog.hunting_animal_species.get(&sp_ref.species_id) {
                     let sp_prob = if total_sp_w > 0.0 {
-                        a.base_rare_species_chance * (sp_ref.weight / total_sp_w)
+                        base_rare_chance * (sanitize_weight(sp_ref.weight) / total_sp_w)
                     } else {
                         0.0
                     };
+                    if sp_prob <= 0.0 {
+                        continue;
+                    }
                     if sp.requirements.is_empty() {
                         for ep in &sp.extra_products {
                             push_item(
                                 &ep.item_id,
-                                make_src(sp_prob * ep.chance * ep.quantity as f64),
+                                make_src(sp_prob * sanitize_chance(ep.chance) * ep.quantity as f64),
                             );
                         }
                     } else {
@@ -569,7 +626,7 @@ impl AcquisitionIndex {
                                     ),
                                     skill_id: Some("MelvorBase:Hunting".to_string()),
                                     expected_quantity_per_action: Some(
-                                        sp_prob * ep.chance * ep.quantity as f64,
+                                        sp_prob * sanitize_chance(ep.chance) * ep.quantity as f64,
                                     ),
                                     requirements: sp_reqs.clone(),
                                     any_of_requirement_groups: Vec::new(),
@@ -628,7 +685,7 @@ impl AcquisitionIndex {
                 let mut tier_sum: BTreeMap<&str, f64> = BTreeMap::new();
                 for item in &timed.items {
                     *tier_sum.entry(item.item_id.as_str()).or_insert(0.0) +=
-                        item.quantity as f64 * timed.chance;
+                        item.quantity as f64 * sanitize_chance(timed.chance);
                 }
                 for (item_id, expected) in tier_sum {
                     timed_max_by_item
@@ -671,7 +728,7 @@ impl AcquisitionIndex {
                                 ),
                                 skill_id: Some("MelvorBase:Agility".to_string()),
                                 expected_quantity_per_action: Some(
-                                    prod.quantity as f64 * prod.chance,
+                                    prod.quantity as f64 * sanitize_chance(prod.chance),
                                 ),
                                 requirements: reqs.clone(),
                                 any_of_requirement_groups: Vec::new(),
@@ -701,58 +758,83 @@ impl AcquisitionIndex {
                 |table: &[crate::WeightedItemDrop],
                  table_chance: f64,
                  push: &mut dyn FnMut(&str, IndexedSource)| {
-                    let total_w: f64 = table.iter().map(|d| d.weight).sum();
+                    let total_w: f64 = table.iter().map(|d| sanitize_weight(d.weight)).sum();
                     for row in table {
                         let p = if total_w > 0.0 {
-                            table_chance * (row.weight / total_w)
+                            table_chance * (sanitize_weight(row.weight) / total_w)
                         } else {
                             0.0
                         };
-                        let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                        if p <= 0.0 {
+                            continue;
+                        }
+                        let avg = avg_item_qty(row.min_quantity, row.max_quantity);
                         push(&row.item_id, make_src(Some(p * avg)));
                     }
                 };
             let stages = r.stages.max(1) as f64;
             add_weighted_table(
                 &r.common_drop_table,
-                r.base_common_loot_chance * stages,
+                sanitize_chance(r.base_common_loot_chance) * stages,
                 &mut push_item,
             );
             add_weighted_table(
                 &r.rare_drop_table,
-                r.base_rare_loot_chance * stages,
+                sanitize_chance(r.base_rare_loot_chance) * stages,
                 &mut push_item,
             );
             add_weighted_table(&r.completion_drop_table, 1.0, &mut push_item);
             if let Some(curr) = &r.currency_reward {
-                let avg = 0.5 * (curr.min_quantity + curr.max_quantity) as f64;
+                let avg = avg_item_qty(curr.min_quantity, curr.max_quantity);
                 push_currency(
                     &curr.currency_id,
-                    make_src(Some(r.base_currency_loot_chance * avg * stages)),
+                    make_src(Some(
+                        sanitize_chance(r.base_currency_loot_chance) * avg * stages,
+                    )),
                 );
             }
         }
 
         // 12. Astrology Item Events (propagating AstrologyTableEvent chance * weight/total and table.requirements)
+        const MAX_ASTRO_EVENT_DEPTH: usize = 32;
+        const MAX_ASTRO_ROUTES_PER_ROOT: usize = 256;
+        const MAX_ASTRO_VISITS_PER_ROOT: usize = 4_096;
+
         struct AstroEventRoute {
             constellation_id: Option<String>,
             trigger_chance: f64,
             table_reqs: Vec<Requirement>,
         }
+        struct AstroTraversalBudget {
+            visits: usize,
+            routes_emitted: usize,
+        }
+        #[allow(clippy::too_many_arguments)]
         fn collect_astro_item_routes(
             catalog: &GameCatalog,
             event_id: &str,
             constellation_id: Option<&str>,
             inherited_chance: Option<f64>,
             table_reqs: &[Requirement],
+            depth: usize,
+            budget: &mut AstroTraversalBudget,
             visited: &mut BTreeSet<String>,
             out: &mut HashMap<String, Vec<AstroEventRoute>>,
         ) {
+            if depth > MAX_ASTRO_EVENT_DEPTH
+                || budget.visits >= MAX_ASTRO_VISITS_PER_ROOT
+                || budget.routes_emitted >= MAX_ASTRO_ROUTES_PER_ROOT
+            {
+                return;
+            }
+            budget.visits += 1;
             if !visited.insert(event_id.to_string()) {
                 return;
             }
-            if let Some(ev) = catalog.astrology_item_events.get(event_id) {
-                let trigger_chance = inherited_chance.unwrap_or(ev.chance);
+            if let Some(ev) = catalog.astrology_item_events.get(event_id)
+                && budget.routes_emitted < MAX_ASTRO_ROUTES_PER_ROOT
+            {
+                let trigger_chance = sanitize_chance(inherited_chance.unwrap_or(ev.chance));
                 out.entry(event_id.to_string())
                     .or_default()
                     .push(AstroEventRoute {
@@ -760,21 +842,37 @@ impl AcquisitionIndex {
                         trigger_chance,
                         table_reqs: table_reqs.to_vec(),
                     });
+                budget.routes_emitted += 1;
             }
-            if let Some(table) = catalog.astrology_table_events.get(event_id) {
-                let total_w: f64 = table.events.iter().map(|r| r.weight).sum();
+            if depth < MAX_ASTRO_EVENT_DEPTH
+                && budget.visits < MAX_ASTRO_VISITS_PER_ROOT
+                && budget.routes_emitted < MAX_ASTRO_ROUTES_PER_ROOT
+                && let Some(table) = catalog.astrology_table_events.get(event_id)
+            {
+                let total_w: f64 = table.events.iter().map(|r| sanitize_weight(r.weight)).sum();
                 if total_w > 0.0 {
-                    let base_chance = inherited_chance.unwrap_or(table.chance);
+                    let base_chance = sanitize_chance(inherited_chance.unwrap_or(table.chance));
                     let mut next_reqs = table_reqs.to_vec();
                     append_condition_group(&mut next_reqs, &table.requirements);
                     for row in &table.events {
-                        let child_chance = base_chance * (row.weight / total_w);
+                        if budget.visits >= MAX_ASTRO_VISITS_PER_ROOT
+                            || budget.routes_emitted >= MAX_ASTRO_ROUTES_PER_ROOT
+                        {
+                            break;
+                        }
+                        let row_w = sanitize_weight(row.weight);
+                        if row_w <= 0.0 {
+                            continue;
+                        }
+                        let child_chance = base_chance * (row_w / total_w);
                         collect_astro_item_routes(
                             catalog,
                             &row.event_id,
                             constellation_id,
                             Some(child_chance),
                             &next_reqs,
+                            depth + 1,
+                            budget,
                             visited,
                             out,
                         );
@@ -790,24 +888,36 @@ impl AcquisitionIndex {
         for global_ev in &catalog.astrology_global_events {
             if all_constellation_ids.is_empty() {
                 let mut visited = BTreeSet::new();
+                let mut budget = AstroTraversalBudget {
+                    visits: 0,
+                    routes_emitted: 0,
+                };
                 collect_astro_item_routes(
                     catalog,
                     global_ev,
                     None,
                     None,
                     &[],
+                    0,
+                    &mut budget,
                     &mut visited,
                     &mut astro_routes,
                 );
             } else {
                 for cid in &all_constellation_ids {
                     let mut visited = BTreeSet::new();
+                    let mut budget = AstroTraversalBudget {
+                        visits: 0,
+                        routes_emitted: 0,
+                    };
                     collect_astro_item_routes(
                         catalog,
                         global_ev,
                         Some(cid),
                         None,
                         &[],
+                        0,
+                        &mut budget,
                         &mut visited,
                         &mut astro_routes,
                     );
@@ -817,12 +927,18 @@ impl AcquisitionIndex {
         for (cid, c) in &catalog.astrology_constellations {
             for ev_id in &c.events {
                 let mut visited = BTreeSet::new();
+                let mut budget = AstroTraversalBudget {
+                    visits: 0,
+                    routes_emitted: 0,
+                };
                 collect_astro_item_routes(
                     catalog,
                     ev_id,
                     Some(cid),
                     None,
                     &[],
+                    0,
+                    &mut budget,
                     &mut visited,
                     &mut astro_routes,
                 );
@@ -857,10 +973,14 @@ impl AcquisitionIndex {
                     let (_, tbl_reqs) = any_of.remove(0);
                     append_condition_group(&mut direct_reqs, &tbl_reqs);
                 }
-                best_chance = per_constellation_chance.values().copied().reduce(f64::max);
+                best_chance = per_constellation_chance
+                    .values()
+                    .copied()
+                    .map(sanitize_chance)
+                    .reduce(f64::max);
             }
 
-            let effective_chance = best_chance.unwrap_or(ev.chance);
+            let effective_chance = best_chance.unwrap_or_else(|| sanitize_chance(ev.chance));
             push_item(
                 &ev.item_id,
                 IndexedSource {
@@ -963,7 +1083,7 @@ impl AcquisitionIndex {
             }
             if let Some(rewards) = &area.rewards {
                 for fi in &rewards.fixed_items {
-                    let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                    let avg = avg_item_qty(fi.min_quantity, fi.max_quantity);
                     push_item(
                         &fi.item_id,
                         IndexedSource {
@@ -980,14 +1100,18 @@ impl AcquisitionIndex {
                     );
                 }
                 for tb in &rewards.item_tables {
-                    let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                    let total_w: f64 = tb.table.iter().map(|r| sanitize_weight(r.weight)).sum();
+                    let table_chance = sanitize_chance(tb.chance);
                     for row in &tb.table {
                         let p = if total_w > 0.0 {
-                            tb.chance * (row.weight / total_w)
+                            table_chance * (sanitize_weight(row.weight) / total_w)
                         } else {
                             0.0
                         };
-                        let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                        if p <= 0.0 {
+                            continue;
+                        }
+                        let avg = avg_item_qty(row.min_quantity, row.max_quantity);
                         push_item(
                             &row.item_id,
                             IndexedSource {
@@ -1005,7 +1129,7 @@ impl AcquisitionIndex {
                     }
                 }
                 for fc in &rewards.fixed_currencies {
-                    let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                    let avg = avg_item_qty(fc.min_quantity, fc.max_quantity);
                     push_currency(
                         &fc.currency_id,
                         IndexedSource {
@@ -1041,7 +1165,7 @@ impl AcquisitionIndex {
                 }
             }
             for fi in &dungeon.rewards.fixed_items {
-                let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                let avg = avg_item_qty(fi.min_quantity, fi.max_quantity);
                 push_item(
                     &fi.item_id,
                     IndexedSource {
@@ -1058,14 +1182,18 @@ impl AcquisitionIndex {
                 );
             }
             for tb in &dungeon.rewards.item_tables {
-                let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                let total_w: f64 = tb.table.iter().map(|r| sanitize_weight(r.weight)).sum();
+                let table_chance = sanitize_chance(tb.chance);
                 for row in &tb.table {
                     let p = if total_w > 0.0 {
-                        tb.chance * (row.weight / total_w)
+                        table_chance * (sanitize_weight(row.weight) / total_w)
                     } else {
                         0.0
                     };
-                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let avg = avg_item_qty(row.min_quantity, row.max_quantity);
                     push_item(
                         &row.item_id,
                         IndexedSource {
@@ -1083,7 +1211,7 @@ impl AcquisitionIndex {
                 }
             }
             for fc in &dungeon.rewards.fixed_currencies {
-                let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                let avg = avg_item_qty(fc.min_quantity, fc.max_quantity);
                 push_currency(
                     &fc.currency_id,
                     IndexedSource {
@@ -1122,23 +1250,27 @@ impl AcquisitionIndex {
                 any_of_requirement_groups: any_of.clone(),
             };
             for fi in &enemy.drops.fixed_items {
-                let avg = 0.5 * (fi.min_quantity + fi.max_quantity) as f64;
+                let avg = avg_item_qty(fi.min_quantity, fi.max_quantity);
                 push_item(&fi.item_id, make_src(avg));
             }
             for tb in &enemy.drops.item_tables {
-                let total_w: f64 = tb.table.iter().map(|r| r.weight).sum();
+                let total_w: f64 = tb.table.iter().map(|r| sanitize_weight(r.weight)).sum();
+                let table_chance = sanitize_chance(tb.chance);
                 for row in &tb.table {
                     let p = if total_w > 0.0 {
-                        tb.chance * (row.weight / total_w)
+                        table_chance * (sanitize_weight(row.weight) / total_w)
                     } else {
                         0.0
                     };
-                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let avg = avg_item_qty(row.min_quantity, row.max_quantity);
                     push_item(&row.item_id, make_src(p * avg));
                 }
             }
             for fc in &enemy.drops.fixed_currencies {
-                let avg = 0.5 * (fc.min_quantity + fc.max_quantity) as f64;
+                let avg = avg_item_qty(fc.min_quantity, fc.max_quantity);
                 push_currency(&fc.currency_id, make_src(avg));
             }
         }
@@ -1221,14 +1353,21 @@ impl AcquisitionIndex {
                 for always in &openable.always_drops {
                     push_item(&always.item_id, make_src(always.quantity as f64));
                 }
-                let total_w: f64 = openable.drop_table.iter().map(|d| d.weight).sum();
+                let total_w: f64 = openable
+                    .drop_table
+                    .iter()
+                    .map(|d| sanitize_weight(d.weight))
+                    .sum();
                 for row in &openable.drop_table {
                     let p = if total_w > 0.0 {
-                        row.weight / total_w
+                        sanitize_weight(row.weight) / total_w
                     } else {
                         0.0
                     };
-                    let avg = 0.5 * (row.min_quantity + row.max_quantity) as f64;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let avg = avg_item_qty(row.min_quantity, row.max_quantity);
                     push_item(&row.item_id, make_src(p * avg));
                 }
             }

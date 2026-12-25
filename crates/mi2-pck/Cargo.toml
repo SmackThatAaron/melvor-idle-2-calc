@@ -17,4 +17,5 @@ thiserror.workspace = true
 winreg.workspace = true
 
 [dev-dependencies]
+proptest = "1"
 tempfile.workspace = true
