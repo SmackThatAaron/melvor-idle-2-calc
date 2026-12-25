@@ -2982,6 +2982,11 @@ fn precompute_skill_activity_rates(
                     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
                     let res =
                         simulate_skill_trial(catalog, profile, &loadout, sa, &sim_cfg, &mut rng);
+                    if res.stop_reason == crate::skills::StopReason::Cancelled
+                        || token.is_cancelled()
+                    {
+                        return Err(SimError::Cancelled);
+                    }
                     let h = res.elapsed_hours.max(1e-6);
 
                     let mut inputs =
@@ -3184,6 +3189,9 @@ fn precompute_skill_activity_rates(
                     }
                     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
                     let res = simulate_passive_trial(catalog, profile, &plan, &mut rng);
+                    if token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
                     let h = res.passive_wall_hours.max(1e-6);
                     let mut items_per_hr: BTreeMap<String, f64> = BTreeMap::new();
                     let mut value_per_hr = 0.0;

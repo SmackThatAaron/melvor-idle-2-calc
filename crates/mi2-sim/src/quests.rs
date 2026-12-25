@@ -1202,7 +1202,11 @@ impl<'a> QuestPlanCache<'a> {
             None
         };
         let key = (sa.clone(), item_filter.map(str::to_owned), cache_scope);
-        let cached = self.eta_cache.lock().unwrap().get(&key).copied();
+        let cached = self
+            .eta_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).copied());
         let entry = match cached {
             Some(v) => v,
             None => {
@@ -1222,7 +1226,16 @@ impl<'a> QuestPlanCache<'a> {
                     item_filter.map_or(res.actions_completed, |id| res.total_produced(id));
                 let val = (completed > 0 && res.deaths == 0 && res.elapsed_hours > 0.0)
                     .then_some((res.elapsed_hours, completed));
-                self.eta_cache.lock().unwrap().insert(key, val);
+                let mut guard = match self.eta_cache.lock() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let mut g = e.into_inner();
+                        g.clear();
+                        self.eta_cache.clear_poison();
+                        g
+                    }
+                };
+                guard.insert(key, val);
                 val
             }
         };

@@ -781,7 +781,7 @@ pub(super) fn buy(ctx: &Context<'_>, p: &mut Path, c: &Purchase, seed: u64) -> R
         });
         p.acquiring.remove(&key);
         funding.map_err(|e| match e {
-            SimError::Cancelled => e,
+            SimError::Cancelled | SimError::UnsafeRoute(_) => e,
             _ => invalid(format!("Cannot fund {}. {e}", step.label)),
         })?;
         if !entry.owned(&p.ledger.profile) {
@@ -1378,6 +1378,149 @@ mod tests {
                 .iter()
                 .any(|s| s.step.skill_id == mining),
             "required setup must still override excluded_skills and pick faster Mining source"
+        );
+    }
+
+    #[test]
+    fn buy_preserves_unsafe_route_error_from_funding_chain() {
+        let gp = "MelvorBase:GoldPieces";
+        let combat = "MelvorBase:Combat";
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            gp.into(),
+            mi2_data::Currency {
+                id: gp.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.skills.insert(
+            combat.into(),
+            mi2_data::Skill {
+                id: combat.into(),
+                display_name: "Combat".into(),
+                icon: String::new(),
+                category: None,
+                is_combat: true,
+                requirements: vec![],
+            },
+        );
+        catalog
+            .items
+            .insert("test:Trophy".into(), test_item("test:Trophy", gp));
+        catalog.attacks.insert(
+            "test:Oneshot".into(),
+            mi2_data::Attack {
+                id: "test:Oneshot".into(),
+                display_name: "Oneshot".into(),
+                damage_type: Some("MelvorBase:Normal".into()),
+                hits: vec![serde_json::json!({
+                    "Count": 1,
+                    "Interval": 1,
+                    "Damage": [{
+                        "Character": "Attacker",
+                        "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": 99_999 } }
+                    }]
+                })],
+                is_avoidable: false,
+                pre_hit_effects: vec![],
+                on_hit_effects: vec![],
+            },
+        );
+        catalog.enemies.insert(
+            "test:Deadly".into(),
+            mi2_data::Enemy {
+                id: "test:Deadly".into(),
+                display_name: "Deadly".into(),
+                icon: String::new(),
+                levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 1000)]),
+                stats: mi2_data::CombatStatsBlock {
+                    stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                    ..Default::default()
+                },
+                damage_type: None,
+                element: None,
+                stances: vec![],
+                drops: mi2_data::DropPool {
+                    fixed_items: vec![mi2_data::ItemRange {
+                        item_id: "test:Trophy".into(),
+                        min_quantity: 1,
+                        max_quantity: 1,
+                    }],
+                    ..Default::default()
+                },
+                attacks: vec![mi2_data::AttackChance {
+                    attack_id: "test:Oneshot".into(),
+                    chance: 1.0,
+                }],
+                passives: vec![],
+                requirements: vec![],
+                display_requirements: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.combat_areas.insert(
+            "test:Arena".into(),
+            mi2_data::CombatArea {
+                id: "test:Arena".into(),
+                display_name: "Arena".into(),
+                icon: String::new(),
+                category: "MelvorBase:Combat".into(),
+                difficulty: None,
+                darkness: 0,
+                enemies: vec!["test:Deadly".into()],
+                passives: vec![],
+                effect: None,
+                rewards: None,
+                unlock_requirements: vec![],
+                display_requirements: vec![],
+            },
+        );
+        let mut shop = test_shop("test:UnsafeUnlock", vec![], None);
+        shop.costs.items.push(ItemQty {
+            item_id: "test:Trophy".into(),
+            quantity: 1,
+        });
+        catalog.shop_purchases.insert(shop.id.clone(), shop);
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+
+        let mut profile = PlayerProfile::default();
+        profile.set_skill_level("MelvorBase:Hitpoints", 10);
+        let runner = SimRunner::new(catalog.clone().into(), profile.clone());
+        let req = PlannerRequest {
+            profile: profile.clone(),
+            goal: Goal::Item {
+                item_id: "test:Trophy".into(),
+                quantity: 1,
+                final_bank: false,
+            },
+            max_upgrades: 1,
+            setup_hours: 1.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        let plan = Purchase {
+            id: "shop:test:UnsafeUnlock".into(),
+            label: "UnsafeUnlock".into(),
+            levels: BTreeMap::new(),
+            claims: BTreeSet::new(),
+            steps: vec![Entry::Shop("test:UnsafeUnlock".into(), 1)],
+            distraction: None,
+            required: false,
+        };
+        let mut path = Path::new(&req);
+        let err = buy(&ctx, &mut path, &plan, 0).expect_err("fatal funding must fail");
+        assert!(
+            matches!(err, SimError::UnsafeRoute(_)),
+            "expected SimError::UnsafeRoute, got {err:?}"
         );
     }
 }

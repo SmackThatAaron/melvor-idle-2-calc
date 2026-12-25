@@ -95,18 +95,15 @@ impl Projections {
             return Err(SimError::Cancelled);
         }
         let hash = hash_projection_key(skill, threshold, profile);
-        let hit =
-            self.snapshots
-                .read()
-                .unwrap()
-                .buckets
-                .get(&hash)
-                .and_then(|bucket| {
-                    bucket.iter().rev().find(|e| {
-                        e.skill == skill && e.threshold == threshold && e.profile == *profile
-                    })
-                })
-                .map(|e| Arc::clone(&e.rates));
+        let hit = self.snapshots.read().ok().and_then(|guard| {
+            guard.buckets.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|e| e.skill == skill && e.threshold == threshold && e.profile == *profile)
+                    .map(|e| Arc::clone(&e.rates))
+            })
+        });
         let unfiltered = if let Some(rates) = hit {
             rates
         } else {
@@ -114,7 +111,20 @@ impl Projections {
             let rates = Arc::new(precompute_skill_activity_rates(
                 catalog, profile, skill, threshold, cache, token,
             )?);
-            let mut map = self.snapshots.write().unwrap();
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
+            let mut map = match self.snapshots.write() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.buckets.clear();
+                    g.fifo.clear();
+                    g.next_seq = 0;
+                    self.snapshots.clear_poison();
+                    g
+                }
+            };
             if let Some(existing) = map.buckets.get(&hash).and_then(|bucket| {
                 bucket
                     .iter()
@@ -183,6 +193,54 @@ mod tests {
         assert!(!Arc::ptr_eq(&changed, &measure(&profile, 0.).unwrap()));
         token.cancel();
         assert!(matches!(measure(&profile, 0.), Err(SimError::Cancelled)));
+
+        // Cancelling an uncached projection must not poison `snapshots` for later uncancelled calls.
+        profile.set_shop_purchase("uncached_after_cancel", 1);
+        assert!(matches!(
+            cache.rates(&catalog, &profile, "test", 0., None, &token),
+            Err(SimError::Cancelled)
+        ));
+        let fresh_token = SimJobToken::new();
+        let recovered = cache
+            .rates(&catalog, &profile, "test", 0., None, &fresh_token)
+            .expect("cancelled call must not poison snapshot cache");
+        assert!(Arc::ptr_eq(
+            &recovered,
+            &cache
+                .rates(&catalog, &profile, "test", 0., None, &fresh_token)
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn snapshots_recovers_from_poisoned_rwlock_and_resets_state() {
+        let catalog = GameCatalog::default();
+        let profile = PlayerProfile::default();
+        let cache = Projections::default();
+        let token = SimJobToken::new();
+
+        // Populate once so buckets/fifo/next_seq are non-empty.
+        let _ = cache
+            .rates(&catalog, &profile, "test", 0., None, &token)
+            .unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = cache.snapshots.write().unwrap();
+            guard.next_seq = 999;
+            panic!("intentional poison");
+        }));
+        assert!(cache.snapshots.is_poisoned());
+
+        let recovered = cache
+            .rates(&catalog, &profile, "test", 0., None, &token)
+            .expect("poisoned snapshots lock must recover cleanly");
+        assert!(!cache.snapshots.is_poisoned());
+        assert_eq!(cache.snapshots.read().unwrap().next_seq, 1);
+        assert!(Arc::ptr_eq(
+            &recovered,
+            &cache
+                .rates(&catalog, &profile, "test", 0., None, &token)
+                .unwrap()
+        ));
     }
 
     #[test]

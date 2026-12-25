@@ -172,11 +172,13 @@ impl Clock {
                 "AFK blocks must have a representable duration".into(),
             ));
         }
-        Ok(Self {
-            blocks,
-            cycle,
-            cap: effective_offline_cap_hours(schedule, profile),
-        })
+        let cap = effective_offline_cap_hours(schedule, profile);
+        if cap.is_some_and(|c| !c.is_finite() || c <= TIME_EPSILON) {
+            return Err(SimError::InvalidSchedule(
+                "Offline cap must have a representable duration".into(),
+            ));
+        }
+        Ok(Self { blocks, cycle, cap })
     }
 
     /// Index and bounds of the check-in interval containing the given time.
@@ -218,6 +220,7 @@ impl Clock {
             return time + remaining;
         }
         let work_per_cycle = self.blocks.iter().map(|&hours| hours.min(cap)).sum::<f64>();
+        let mut no_progress_windows: usize = 0;
         while remaining > TIME_EPSILON {
             let (index, start, end) = self.interval(time);
             if time <= start + TIME_EPSILON && remaining > work_per_cycle + TIME_EPSILON {
@@ -235,12 +238,27 @@ impl Clock {
                     check_ins.insert_range(index + 1, last_index);
                     remaining -= cycles * work_per_cycle;
                     time = next_time;
+                    no_progress_windows = 0;
                     continue;
                 }
             }
-            let available = (end.min(start + cap) - time).max(0.0);
+            let window_len = (end - start).max(0.0);
+            let window_cap = window_len.min(cap);
+            let spent_in_window = (time - start).max(0.0);
+            let available = (window_cap - spent_in_window).max(0.0);
             if remaining <= available + TIME_EPSILON {
                 return time + remaining;
+            }
+            if available <= 0.0 && time <= start + TIME_EPSILON {
+                return f64::INFINITY;
+            }
+            if available > 0.0 {
+                no_progress_windows = 0;
+            } else {
+                no_progress_windows = no_progress_windows.saturating_add(1);
+                if no_progress_windows > self.blocks.len() {
+                    return f64::INFINITY;
+                }
             }
             remaining -= available;
             let next_index = index.saturating_add(1);
@@ -362,20 +380,26 @@ impl Plans {
     }
 
     pub(super) fn get_calibration(&self, hash: u64, key: &CalibKey) -> Option<CalibValue> {
-        self.calibrations
-            .lock()
-            .unwrap()
-            .get(&hash)
-            .and_then(|bucket| {
+        self.calibrations.lock().ok().and_then(|guard| {
+            guard.get(&hash).and_then(|bucket| {
                 bucket
                     .iter()
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.clone())
             })
+        })
     }
 
     pub(super) fn put_calibration(&self, hash: u64, key: CalibKey, value: CalibValue) {
-        let mut map = self.calibrations.lock().unwrap();
+        let mut map = match self.calibrations.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.calibrations.clear_poison();
+                g
+            }
+        };
         let bucket = map.entry(hash).or_default();
         if !bucket.iter().any(|(k, _)| k == &key) {
             bucket.push((key, value));
@@ -383,9 +407,25 @@ impl Plans {
     }
 
     pub(super) fn take_hazards(&self) -> BTreeSet<String> {
-        let mut hazards = std::mem::take(&mut *self.hazards.lock().unwrap());
+        let mut hazards = {
+            let mut guard = match self.hazards.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    self.hazards.clear_poison();
+                    e.into_inner()
+                }
+            };
+            std::mem::take(&mut *guard)
+        };
         if let Some(plans) = self.optional.get() {
-            hazards.append(&mut plans.hazards.lock().unwrap());
+            let mut opt_guard = match plans.hazards.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    plans.hazards.clear_poison();
+                    e.into_inner()
+                }
+            };
+            hazards.append(&mut opt_guard);
         }
         hazards
     }
@@ -402,13 +442,8 @@ impl Plans {
 
     fn entry(&self, req: &ChainRequest) -> PlanCell {
         let hash = hash_chain_request_bucket(req);
-        if let Some(cell) = self
-            .entries
-            .read()
-            .unwrap()
-            .buckets
-            .get(&hash)
-            .and_then(|bucket| {
+        if let Ok(guard) = self.entries.read()
+            && let Some(cell) = guard.buckets.get(&hash).and_then(|bucket| {
                 bucket
                     .iter()
                     .rev()
@@ -420,7 +455,17 @@ impl Plans {
         {
             return cell;
         }
-        let mut entries = self.entries.write().unwrap();
+        let mut entries = match self.entries.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.buckets.clear();
+                g.fifo.clear();
+                g.next_seq = 0;
+                self.entries.clear_poison();
+                g
+            }
+        };
         if let Some((_, _, value)) = entries.buckets.get(&hash).and_then(|bucket| {
             bucket
                 .iter()
@@ -457,33 +502,43 @@ impl Plans {
         req: &ChainRequest,
         cache: Option<&MicroBracketCache>,
     ) -> Result<Arc<ResolvedDagPlan>, SimError> {
+        let cancelled = || self.probes.is_cancelled();
+        if cancelled() {
+            return Err(SimError::Cancelled);
+        }
         // Drop the index lock before doing any work on the graph.
-        self.entry(req)
-            .get_or_init(|| {
-                let mut plan =
-                    resolve_dag_plan_with_probes(catalog, req, cache, Some(&self.probes))?;
-                // A combat drop as an ingredient has no independently checked
-                // block or stock order. Only a validated Op::Block may recommend
-                // a fight, including when it would be the first preparation step.
-                if self.next_step
-                    && let Some(node) = plan.nodes.iter().find(|node| {
-                        matches!(
-                            node.source_kind,
-                            SourceKind::CombatDrop { .. }
-                                | SourceKind::DungeonReward { .. }
-                                | SourceKind::CombatAreaReward { .. }
-                                | SourceKind::SlayerMaster { .. }
-                        )
-                    })
-                {
-                    return Err(format!(
-                        "{} needs a separate combat supply check",
-                        node.source_label
-                    ));
-                }
-                plan.nodes[plan.root_idx].use_bank_first = false;
-                Ok(Arc::new(plan))
-            })
+        let cell = self.entry(req);
+        if let Some(cached) = cell.get() {
+            return cached.clone().map_err(SimError::InvalidTarget);
+        }
+        let computed = (|| {
+            let mut plan = resolve_dag_plan_with_probes(catalog, req, cache, Some(&self.probes))?;
+            // A combat drop as an ingredient has no independently checked
+            // block or stock order. Only a validated Op::Block may recommend
+            // a fight, including when it would be the first preparation step.
+            if self.next_step
+                && let Some(node) = plan.nodes.iter().find(|node| {
+                    matches!(
+                        node.source_kind,
+                        SourceKind::CombatDrop { .. }
+                            | SourceKind::DungeonReward { .. }
+                            | SourceKind::CombatAreaReward { .. }
+                            | SourceKind::SlayerMaster { .. }
+                    )
+                })
+            {
+                return Err(format!(
+                    "{} needs a separate combat supply check",
+                    node.source_label
+                ));
+            }
+            plan.nodes[plan.root_idx].use_bank_first = false;
+            Ok(Arc::new(plan))
+        })();
+        if cancelled() {
+            return Err(SimError::Cancelled);
+        }
+        cell.get_or_init(|| computed)
             .clone()
             .map_err(SimError::InvalidTarget)
     }
@@ -892,7 +947,13 @@ impl Ledger {
         };
         let mut danger = None;
         if sample.died || sample.lethal_oneshot_warning {
-            let mut hazards = plans.hazards.lock().unwrap();
+            let mut hazards = match plans.hazards.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    plans.hazards.clear_poison();
+                    e.into_inner()
+                }
+            };
             for (node, draw) in plan.nodes.iter().zip(&sample.node_samples) {
                 if !draw.died && !draw.lethal_oneshot_warning {
                     continue;
@@ -3273,5 +3334,109 @@ mod tests {
         assert!(!future_ledger.apply_timed(&catalog, fee).unwrap());
         assert_eq!(future_ledger.profile.owned_pool.currency(SC), 0);
         assert!(future_ledger.steps.is_empty());
+    }
+
+    #[test]
+    fn clock_work_handles_precision_loss_caps_without_hanging() {
+        let mut profile = PlayerProfile::default();
+        // Trigger 1: tiny cap below TIME_EPSILON is rejected cleanly by Clock::new
+        // (both on the schedule and via profile.offline_cap_hours).
+        let tiny_cap = AfkSchedule::SingleWindow {
+            hours: 4.0,
+            offline_cap_hours: Some(TIME_EPSILON * 0.5),
+        };
+        assert!(Clock::new(&tiny_cap, &profile).is_err());
+
+        profile.offline_cap_hours = Some(TIME_EPSILON * 0.5);
+        let profile_cap = AfkSchedule::SingleWindow {
+            hours: 4.0,
+            offline_cap_hours: None,
+        };
+        assert!(Clock::new(&profile_cap, &profile).is_err());
+        profile.offline_cap_hours = None;
+
+        // Triggers 2 & 3: large remaining time where `start + cap == start` in f64 must finish
+        // immediately via relative window_cap arithmetic (never spinning ~10^15 iterations).
+        for (hours, cap, remaining) in [(24.0, 1e-4, 1e7), (24.0, 1.0, 1e15 + 0.5)] {
+            let sched = AfkSchedule::SingleWindow {
+                hours,
+                offline_cap_hours: Some(cap),
+            };
+            let clock = Clock::new(&sched, &profile).expect("valid schedule");
+            let mut check_ins = CheckIns::default();
+            let done = clock.work(0.0, remaining, &mut check_ins);
+            assert!(
+                done.is_finite() || done == f64::INFINITY,
+                "Clock::work must terminate for ({hours}, {cap}, {remaining}), got {done}"
+            );
+            if (hours, cap, remaining) == (24.0, 1e-4, 1e7) {
+                assert!(
+                    done.is_finite() && done > 2.3e12,
+                    "expected large finite completion time for (24.0, 1e-4, 1e7), got {done}"
+                );
+            }
+            if (hours, cap, remaining) == (24.0, 1.0, 1e15 + 0.5) {
+                assert_eq!(
+                    clock.work(1e18, 10.0, &mut check_ins),
+                    f64::INFINITY,
+                    "expected end <= time guard to return INFINITY at 1e18"
+                );
+            }
+        }
+
+        // Also cover non-finite offline cap rejected by Clock::new.
+        profile.shop_purchases.clear();
+        let inf_cap = AfkSchedule::SingleWindow {
+            hours: 24.0,
+            offline_cap_hours: Some(f64::INFINITY),
+        };
+        assert!(Clock::new(&inf_cap, &profile).is_err());
+    }
+
+    #[test]
+    fn plans_get_propagates_cancelled_without_poisoning_cell() {
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "MelvorBase:Log".into(),
+            Item {
+                id: "MelvorBase:Log".into(),
+                display_name: "Log".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let token = SimJobToken::new();
+        let book = crate::chain::probes::ProbeBook::for_job(&token);
+        let plans = Plans::for_job_with_probes(
+            &crate::planner::Goal::Item {
+                item_id: "MelvorBase:Log".into(),
+                quantity: 1,
+                final_bank: false,
+            },
+            book,
+        );
+        let req = ChainRequest::new(
+            PlayerProfile::default(),
+            ChainTarget::Item {
+                item_id: "MelvorBase:Log".into(),
+            },
+        );
+        token.cancel();
+        assert!(matches!(
+            plans.get(&catalog, &req, None),
+            Err(SimError::Cancelled)
+        ));
+        assert!(
+            plans.entry(&req).get().is_none(),
+            "cancelled Plans::get must not poison the shared OnceLock cell"
+        );
     }
 }

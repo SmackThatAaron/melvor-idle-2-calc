@@ -123,7 +123,9 @@ fn set_stock(profile: &mut PlayerProfile, catalog: &GameCatalog, stock: &Stock) 
     for (id, &n) in stock {
         if is_currency(catalog, profile, id) {
             let key = ledger::currency_balance_key(profile, id);
-            profile.owned_pool.set_currency(key, n as i64);
+            profile
+                .owned_pool
+                .set_currency(key, n.min(i64::MAX as u64) as i64);
         } else {
             profile.owned_pool.set_bank_quantity(id, n);
             profile.owned_pool.set_consumable_quantity(id, n);
@@ -1204,7 +1206,33 @@ impl Context<'_> {
                 })
                 .collect()
         };
+        let currencies_gained = rounded(&c.validation.average_currency_looted, false);
         let mut currencies_spent = rounded(&c.validation.average_currency_consumed, true);
+        if let CombatTarget::SlayerMaster(mid) = target
+            && let Some(master) = self.catalog().slayer_masters.get(mid)
+        {
+            let reward_id = &master.reward_currency;
+            if !reward_id.is_empty()
+                && reward_id != PRAYER
+                && let Some(&avg_spent) = c.validation.average_currency_consumed.get(reward_id)
+            {
+                let avg_looted = c
+                    .validation
+                    .average_currency_looted
+                    .get(reward_id)
+                    .copied()
+                    .unwrap_or(0.0);
+                let bal = self.balance(&p.ledger.profile, reward_id);
+                if avg_spent.is_finite()
+                    && avg_looted.is_finite()
+                    && bal as f64 + avg_looted + 1e-9 >= avg_spent
+                    && let Some(spent) = currencies_spent.get_mut(reward_id)
+                {
+                    let gained = currencies_gained.get(reward_id).copied().unwrap_or(0);
+                    *spent = (*spent).min(bal.saturating_add(gained));
+                }
+            }
+        }
         if c.validation.average_prayer_points > 0. {
             currencies_spent.insert(
                 PRAYER.into(),
@@ -1226,7 +1254,7 @@ impl Context<'_> {
             active_hours: hours,
             inputs: rounded(&c.validation.average_items_consumed, true),
             outputs: rounded(&c.validation.average_items_looted, false),
-            currencies_gained: rounded(&c.validation.average_currency_looted, false),
+            currencies_gained,
             currencies_spent,
             xp_by_skill: c.validation.average_xp_by_skill.clone(),
             actions: c.validation.average_kills.round() as u64,
@@ -1819,6 +1847,135 @@ mod tests {
         eprintln!(
             "Independent hunt holdout: {successful}/512, order {:?}, mean {:?}, validation {}/{}",
             buf.recommended, buf.mean, buf.covered, buf.trials
+        );
+    }
+
+    #[test]
+    fn set_stock_clamps_currency_above_i64_max() {
+        const GOLD: &str = "MelvorBase:GoldPieces";
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            GOLD.into(),
+            mi2_data::Currency {
+                id: GOLD.into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        let mut profile = PlayerProfile::default();
+        let mut stock = Stock::new();
+        stock.insert(GOLD.into(), (i64::MAX as u64) + 100);
+        set_stock(&mut profile, &catalog, &stock);
+        assert_eq!(profile.owned_pool.currency(GOLD), i64::MAX);
+    }
+
+    #[test]
+    fn context_block_clamps_solvent_fractional_slayer_currency_rounding() {
+        const SC: &str = "MelvorBase:SlayerCoins";
+        let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            SC.into(),
+            mi2_data::Currency {
+                id: SC.into(),
+                display_name: "Slayer Coins".into(),
+                display_name_short: "SC".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
+        catalog.slayer_masters.insert(
+            "MelvorBase:Master".into(),
+            mi2_data::SlayerMaster {
+                id: "MelvorBase:Master".into(),
+                display_name: "Master".into(),
+                icon: String::new(),
+                areas: vec![],
+                unlock_requirements: vec![],
+                base_task_length: 10,
+                reroll_cost: mi2_data::CurrencyQty {
+                    currency_id: SC.into(),
+                    quantity: 0,
+                },
+                block_slots: vec![],
+                block_cost: mi2_data::CurrencyQty {
+                    currency_id: SC.into(),
+                    quantity: 0,
+                },
+                reward_currency: SC.into(),
+            },
+        );
+        let target = CombatTarget::SlayerMaster("MelvorBase:Master".into());
+        let profile = PlayerProfile::default();
+        let req = PlannerRequest {
+            profile: profile.clone(),
+            goal: Goal::Combat {
+                target: target.clone(),
+                duration_hours: Some(1.0),
+                loadout_override: None,
+                fighting_slayer_task: true,
+            },
+            max_upgrades: 0,
+            setup_hours: 0.0,
+            excluded_skills: BTreeSet::new(),
+            deep: false,
+        };
+        let runner = SimRunner::new(std::sync::Arc::new(catalog), profile);
+        let ctx = Context {
+            runner: &runner,
+            req: &req,
+            token: &SimJobToken::new(),
+            plans: ledger::Plans::for_goal(&req.goal),
+        };
+        let mut cand = combat::CombatBlockCandidate {
+            duration_hours: Some(1.0),
+            label: "Master".into(),
+            loadout: SkillLoadout::default(),
+            mean_stock: combat::CombatSupplyVector::default(),
+            recommended_stock: combat::CombatSupplyVector::default(),
+            additional_stock: combat::CombatSupplyVector::default(),
+            calibration: combat::CombatBlockSample::default(),
+            validation: combat::CombatBlockSample::default(),
+            used_final_holdout: false,
+            actionable_reasons: vec![],
+            feasible: true,
+        };
+        cand.validation.coverage = 1.0;
+        cand.validation.covered = 100;
+        cand.validation.trials = 100;
+        // Exact 0.5-coin tie: floor(49.5)=49 < ceil(49.5)=50, yet unrounded block is solvent.
+        cand.validation
+            .average_currency_looted
+            .insert(SC.into(), 49.5);
+        cand.validation
+            .average_currency_consumed
+            .insert(SC.into(), 49.5);
+        let mut path = Path::new(&req);
+        assert!(
+            ctx.block(&mut path, &cand, &target, 1.0, Some(0), 0)
+                .is_ok(),
+            "solvent fractional Slayer currency tie must not be falsely rejected"
+        );
+
+        // Genuine deficit (49.0 looted vs 50.0 spent with 0 balance) must still fail.
+        let mut deficit = cand;
+        deficit
+            .validation
+            .average_currency_looted
+            .insert(SC.into(), 49.0);
+        deficit
+            .validation
+            .average_currency_consumed
+            .insert(SC.into(), 50.0);
+        let mut deficit_path = Path::new(&req);
+        let err = ctx
+            .block(&mut deficit_path, &deficit, &target, 1.0, Some(0), 0)
+            .expect_err("genuine deficit must fail");
+        assert!(
+            err.to_string()
+                .contains("Combat supplies unavailable after prep"),
+            "got {err:?}"
         );
     }
 }

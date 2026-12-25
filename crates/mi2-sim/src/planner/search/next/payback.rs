@@ -221,13 +221,25 @@ fn gross_for(
         };
         let now = &ctx.req.profile;
         let old_key = (id.to_owned(), usize::MAX, 0u32, 0u64, n, SCREEN_SEED);
-        let cached = pace_cache.lock().unwrap().get(&old_key).copied();
+        let cached = pace_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&old_key).copied());
         let old = match cached {
             Some(cached) => cached,
             None => {
                 let measured = pace(ctx, now, &setup(now, batch), &batch.target, n, SCREEN_SEED);
                 if !ctx.token.is_cancelled() {
-                    pace_cache.lock().unwrap().insert(old_key, measured);
+                    let mut map = match pace_cache.lock() {
+                        Ok(g) => g,
+                        Err(e) => {
+                            let mut g = e.into_inner();
+                            g.clear();
+                            pace_cache.clear_poison();
+                            g
+                        }
+                    };
+                    map.insert(old_key, measured);
                 }
                 measured
             }
@@ -272,13 +284,22 @@ fn gross_for(
             };
             let old = if refine || level != tier.level {
                 let key = (id.to_owned(), i, level, from.to_bits(), n, seed);
-                let cached = pace_cache.lock().unwrap().get(&key).copied();
+                let cached = pace_cache.lock().ok().and_then(|g| g.get(&key).copied());
                 let value = match cached {
                     Some(v) => v,
                     None => {
                         let v = pace(ctx, &reference, &base_lo, &tier.target, n, seed);
                         if !ctx.token.is_cancelled() {
-                            pace_cache.lock().unwrap().insert(key, v);
+                            let mut map = match pace_cache.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    let mut g = e.into_inner();
+                                    g.clear();
+                                    pace_cache.clear_poison();
+                                    g
+                                }
+                            };
+                            map.insert(key, v);
                         }
                         v
                     }

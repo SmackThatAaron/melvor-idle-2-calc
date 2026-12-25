@@ -1020,8 +1020,8 @@ pub fn run_mastery_on_ledger(
                 // `rank_id` (`points_needed == 0`), `mastery_path` returns immediately without
                 // writing the rank ID into `mastery_guild_ranks`. Verify via the authoritative
                 // mastery evaluator and claim every honestly earned rank up to `rank_id`!
-                if !out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id)
-                    && let Ok(report) = crate::mastery::plan_mastery_with_handoff_cost(
+                if !out.ledger.profile.has_mastery_guild_rank(skill_id, rank_id) {
+                    let report = match crate::mastery::plan_mastery_with_handoff_cost(
                         runner.catalog(),
                         &crate::mastery::MasteryRushRequest {
                             profile: out.ledger.profile.clone(),
@@ -1037,59 +1037,66 @@ pub fn run_mastery_on_ledger(
                         &ctx.plans.probes,
                         &out.ranching,
                         out.ready(),
-                    )
-                    && let Some(target_summary) = report.target_rank.as_ref()
-                    && (target_summary.unlocked || report.points_needed == 0)
-                {
-                    let max_pct = target_summary.point_percent_required;
-                    for r in &report.all_ranks {
-                        if r.point_percent_required <= max_pct
-                            && (r.unlocked || report.earned_points >= r.required_points)
-                        {
-                            let already_unlocked =
-                                out.ledger.profile.has_mastery_guild_rank(skill_id, &r.id);
-                            out.ledger
-                                .profile
-                                .unlock_mastery_guild_rank(skill_id, &r.id);
-                            for bonus in runner.catalog().mastery_guild_bonuses.values() {
-                                if bonus.requirements.iter().any(|req_item| {
-                                    matches!(
-                                        &req_item.kind,
-                                        mi2_data::requirements::RequirementKind::MasteryGuildRank {
-                                            skill_id: bs,
-                                            rank_id: br,
-                                        } if bs == skill_id && br == &r.id
+                    ) {
+                        Ok(report) => Some(report),
+                        Err(SimError::Cancelled) => return Err(SimError::Cancelled),
+                        Err(_) => None,
+                    };
+                    if let Some(report) = report
+                        && let Some(target_summary) = report.target_rank.as_ref()
+                        && (target_summary.unlocked || report.points_needed == 0)
+                    {
+                        let max_pct = target_summary.point_percent_required;
+                        for r in &report.all_ranks {
+                            if r.point_percent_required <= max_pct
+                                && (r.unlocked || report.earned_points >= r.required_points)
+                            {
+                                let already_unlocked =
+                                    out.ledger.profile.has_mastery_guild_rank(skill_id, &r.id);
+                                out.ledger
+                                    .profile
+                                    .unlock_mastery_guild_rank(skill_id, &r.id);
+                                for bonus in runner.catalog().mastery_guild_bonuses.values() {
+                                    if bonus.requirements.iter().any(|req_item| {
+                                        matches!(
+                                            &req_item.kind,
+                                            mi2_data::requirements::RequirementKind::MasteryGuildRank {
+                                                skill_id: bs,
+                                                rank_id: br,
+                                            } if bs == skill_id && br == &r.id
+                                        )
+                                    }) && mi2_data::requirements::evaluate_requirements(
+                                        &bonus.requirements,
+                                        &out.ledger.profile,
+                                        runner.catalog(),
                                     )
-                                }) && mi2_data::requirements::evaluate_requirements(
-                                    &bonus.requirements,
-                                    &out.ledger.profile,
-                                    runner.catalog(),
-                                )
-                                .is_unlocked()
-                                    && out
-                                        .ledger
-                                        .profile
-                                        .mastery_guild_bonuses
-                                        .insert(bonus.id.clone())
-                                    && !already_unlocked
-                                {
-                                    for it in &bonus.rewards.items {
-                                        let pool = &mut out.ledger.profile.owned_pool;
-                                        let n = pool
-                                            .bank_quantity(&it.item_id)
-                                            .saturating_add(it.quantity.max(0) as u64);
-                                        pool.set_bank_quantity(&it.item_id, n);
-                                        if pool.consumable_quantities.contains_key(&it.item_id) {
-                                            pool.set_consumable_quantity(&it.item_id, n);
+                                    .is_unlocked()
+                                        && out
+                                            .ledger
+                                            .profile
+                                            .mastery_guild_bonuses
+                                            .insert(bonus.id.clone())
+                                        && !already_unlocked
+                                    {
+                                        for it in &bonus.rewards.items {
+                                            let pool = &mut out.ledger.profile.owned_pool;
+                                            let n = pool
+                                                .bank_quantity(&it.item_id)
+                                                .saturating_add(it.quantity.max(0) as u64);
+                                            pool.set_bank_quantity(&it.item_id, n);
+                                            if pool.consumable_quantities.contains_key(&it.item_id)
+                                            {
+                                                pool.set_consumable_quantity(&it.item_id, n);
+                                            }
                                         }
-                                    }
-                                    for c in &bonus.rewards.currencies {
-                                        let pool = &mut out.ledger.profile.owned_pool;
-                                        pool.set_currency(
-                                            &c.currency_id,
-                                            pool.currency(&c.currency_id)
-                                                .saturating_add(c.quantity),
-                                        );
+                                        for c in &bonus.rewards.currencies {
+                                            let pool = &mut out.ledger.profile.owned_pool;
+                                            pool.set_currency(
+                                                &c.currency_id,
+                                                pool.currency(&c.currency_id)
+                                                    .saturating_add(c.quantity),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1111,7 +1118,11 @@ pub fn run_mastery_on_ledger(
                     return Ok(out.ledger);
                 }
                 let new_hazards = ctx.plans.take_hazards();
-                let new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+                let new_fights = ctx
+                    .plans
+                    .failed_fights
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner());
                 let prev_a = avoided.len();
                 let prev_f = guild.excluded.len();
                 avoided.extend(new_hazards);
@@ -1121,6 +1132,9 @@ pub fn run_mastery_on_ledger(
                     }
                 }
                 if avoided.len() == prev_a && guild.excluded.len() == prev_f {
+                    if token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
                     return Err(invalid(format!(
                         "Mastery replay for {skill_id} did not satisfy rank {rank_id} cleanly"
                     )));
@@ -1129,7 +1143,11 @@ pub fn run_mastery_on_ledger(
             Err(SimError::Cancelled) => return Err(SimError::Cancelled),
             Err(err) => {
                 let new_hazards = ctx.plans.take_hazards();
-                let new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+                let new_fights = ctx
+                    .plans
+                    .failed_fights
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner());
                 let prev_a = avoided.len();
                 let prev_f = guild.excluded.len();
                 avoided.extend(new_hazards);
@@ -1190,7 +1208,11 @@ pub fn plan_route(
     let mut new_hazards = ctx.plans.take_hazards();
     let fight_checks = ctx.plans.fight_checks;
     let mut guild = ctx.plans.probes.guild;
-    let mut new_fights = ctx.plans.failed_fights.into_inner().unwrap();
+    let mut new_fights = ctx
+        .plans
+        .failed_fights
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     let mut avoided = BTreeSet::new();
     for _ in 0..if req.deep { 6 } else { 3 } {
         if report.fastest.is_some() {
@@ -1222,7 +1244,11 @@ pub fn plan_route(
         retry.check()?;
         let mut alternative = search::search(&retry)?;
         new_hazards = retry.plans.take_hazards();
-        new_fights = retry.plans.failed_fights.into_inner().unwrap();
+        new_fights = retry
+            .plans
+            .failed_fights
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         alternative.evaluated += report.evaluated;
         for reason in alternative.rejected.drain(..) {
             if !report.rejected.contains(&reason) {

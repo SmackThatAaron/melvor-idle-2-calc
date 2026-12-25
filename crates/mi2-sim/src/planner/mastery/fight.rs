@@ -422,22 +422,22 @@ impl Task {
         req.trials = req.trials.max(planned_blocks.saturating_mul(20)).min(256);
         let store = &ctx.plans.fight_checks.0;
         let hash = hash_fight_check(planned_blocks, &self.skill, &stop, &req, profile);
-        let previous = store
-            .read()
-            .unwrap()
-            .buckets
-            .get(&hash)
-            .and_then(|bucket| {
-                bucket.iter().rev().find(|q| {
-                    q.blocks == planned_blocks
-                        && q.skill == self.skill
-                        && q.stop == stop
-                        && q.req == req
-                        && q.profile == *profile
-                        && q.candidate.recommended_stock.covers(minimum)
-                })
+        let previous = store.read().ok().and_then(|guard| {
+            guard.buckets.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|q| {
+                        q.blocks == planned_blocks
+                            && q.skill == self.skill
+                            && q.stop == stop
+                            && q.req == req
+                            && q.profile == *profile
+                            && q.candidate.recommended_stock.covers(minimum)
+                    })
+                    .map(|q| q.candidate.clone())
             })
-            .map(|q| q.candidate.clone());
+        });
         let mut choice = if let Some(previous) = previous {
             previous
         } else {
@@ -455,7 +455,17 @@ impl Task {
                 .into_iter()
                 .next()
                 .ok_or_else(|| invalid(format!("{} has no available setup", self.label)))?;
-            let mut st = store.write().unwrap();
+            let mut st = match store.write() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.buckets.clear();
+                    g.fifo.clear();
+                    g.next_seq = 0;
+                    store.clear_poison();
+                    g
+                }
+            };
             while st.fifo.len() >= FIGHT_CHECKS_LIMIT {
                 if let Some((old_hash, old_seq)) = st.fifo.pop_front()
                     && let Some(bucket) = st.buckets.get_mut(&old_hash)
@@ -506,7 +516,13 @@ impl Context<'_> {
             &req.target,
             req.loadout_override.as_ref(),
         );
-        let mut failed = self.plans.failed_fights.lock().unwrap();
+        let mut failed = match self.plans.failed_fights.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.plans.failed_fights.clear_poison();
+                e.into_inner()
+            }
+        };
         if !failed.contains(&fight) {
             failed.push(fight);
         }

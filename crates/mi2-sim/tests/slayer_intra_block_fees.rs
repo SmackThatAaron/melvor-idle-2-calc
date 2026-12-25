@@ -843,3 +843,90 @@ fn food_purchase_changes_the_starting_wallet_for_slayer_task_selection() {
             .currencies_spent
     );
 }
+
+#[test]
+fn mastery_rush_slayer_master_uses_fee_deficits_instead_of_gross_fees() {
+    use mi2_sim::mastery::{MasteryRushRequest, plan_mastery_rush};
+    const SKILL: &str = "MelvorBase:Slayer";
+    const TASK_ID: &str = "test:CompleteSlayerTasksRush";
+    const RANK_ID: &str = "test:SlayerNoviceRush";
+
+    let build = |reroll_cost: i64, starting_sc: i64| {
+        let (mut catalog, mut profile) = synthetic_slayer_fixture(500);
+        profile.owned_pool.set_currency(SC, starting_sc);
+        if let Some(m) = catalog.slayer_masters.get_mut(MASTER) {
+            m.reroll_cost.quantity = reroll_cost;
+        }
+        catalog.mastery_guild_tasks.insert(
+            TASK_ID.into(),
+            MasteryGuildTask {
+                id: TASK_ID.into(),
+                skill_id: Some(SKILL.into()),
+                category: "Novice".into(),
+                custom_description: Some("Complete 6 Synthetic Master tasks".into()),
+                goal: None,
+                condition_goal: Some(json!({
+                    "Type": "MelvorBase:SlayerMasterStatistic",
+                    "Data": {
+                        "Master": MASTER,
+                        "Statistic": "MelvorBase:SlayerMasterTasksCompleted",
+                        "Value": 6
+                    }
+                })),
+                has_trigger_goal: false,
+                linked_task: None,
+            },
+        );
+        catalog.mastery_guild_ranks.insert(
+            RANK_ID.into(),
+            MasteryGuildRank {
+                id: RANK_ID.into(),
+                skill_id: Some(SKILL.into()),
+                display_name: "Novice".into(),
+                point_percent_required: 1.0,
+            },
+        );
+        catalog.acquisition_index = AcquisitionIndex::build(&catalog);
+        let req = MasteryRushRequest {
+            profile,
+            skill_id: SKILL.into(),
+            target_rank_id: Some(RANK_ID.into()),
+            use_bank_stock: true,
+            include_locked: true,
+            min_thieving_success_chance: None,
+        };
+        plan_mastery_rush(&catalog, &req, None, &SimJobToken::new()).unwrap()
+    };
+
+    // Self-funding (reroll_cost = 5 SC << gross SC earned, with 500 SC in bank so rerolls/extends
+    // execute immediately): must require ZERO upfront SC.
+    let self_funded = build(5, 500);
+    let self_task = self_funded
+        .all_tasks
+        .iter()
+        .find(|t| t.task_id == TASK_ID)
+        .expect("task present");
+    let self_has_sc_input = self_task.bank_inputs.iter().any(|i| i.item_id == SC)
+        || self_task.prep_steps.iter().any(|s| s.item_id == SC);
+    assert!(
+        !self_has_sc_input,
+        "self-funding Slayer Master must not demand upfront Slayer Coins: inputs={:?} prep={:?}",
+        self_task.bank_inputs, self_task.prep_steps
+    );
+
+    // Deficit control (reroll_cost = 500_000 SC >> gross SC earned, funded from bank so the
+    // reroll/extension actually executes in run_slayer_with_debits): must still surface SC deficit.
+    let deficit = build(500_000, 500_000);
+    let def_task = deficit
+        .all_tasks
+        .iter()
+        .find(|t| t.task_id == TASK_ID)
+        .expect("task present");
+    let def_has_sc_input = def_task.bank_inputs.iter().any(|i| i.item_id == SC)
+        || def_task.prep_steps.iter().any(|s| s.item_id == SC);
+    assert!(
+        def_has_sc_input,
+        "deficit Slayer Master must still surface net Slayer Coin requirement: inputs={:?} prep={:?}",
+        def_task.bank_inputs, def_task.prep_steps
+    );
+}

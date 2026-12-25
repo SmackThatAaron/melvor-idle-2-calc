@@ -279,8 +279,18 @@ impl Context<'_> {
                             continue;
                         }
                         if let Some(&spent) = res.ingredients_consumed.get(id) {
-                            let left = available.owned_pool.bank_quantity(id).saturating_sub(spent);
-                            available.to_mut().owned_pool.set_bank_quantity(id, left);
+                            let cur = available
+                                .owned_pool
+                                .consumable_quantities
+                                .get(id)
+                                .copied()
+                                .unwrap_or_else(|| available.owned_pool.bank_quantity(id));
+                            let left = cur.saturating_sub(spent);
+                            let pool = &mut available.to_mut().owned_pool;
+                            pool.set_bank_quantity(id, left);
+                            if pool.consumable_quantities.contains_key(id) {
+                                pool.set_consumable_quantity(id, left);
+                            }
                             *bank_only.entry(id.clone()).or_default() += spent;
                         }
                     }
@@ -309,7 +319,7 @@ impl Context<'_> {
                 // A byproduct from an earlier preparation pass may be
                 // used, but must never become a new procurement target.
                 let finite = bank_only.get(&id).copied().unwrap_or(0);
-                let n = n - finite + finite.min(p.ledger.profile.owned_pool.bank_quantity(&id));
+                let n = n - finite + finite.min(self.balance(&p.ledger.profile, &id));
                 let held = order.entry(id).or_default();
                 *held = (*held).max(n);
             }

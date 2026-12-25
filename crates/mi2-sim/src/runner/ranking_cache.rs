@@ -134,24 +134,44 @@ impl std::fmt::Debug for RankingCache {
 impl RankingCache {
     pub(crate) fn clear(&self) {
         // Detach the generation. In-flight scans can only write to their old Arc.
-        *self.0.lock().unwrap() = None;
+        let mut current = match self.0.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.0.clear_poison();
+                e.into_inner()
+            }
+        };
+        *current = None;
     }
 
     pub(super) fn scan(&self, catalog: &Arc<GameCatalog>, profile: &PlayerProfile) -> Scan {
-        let mut current = self.0.lock().unwrap();
+        let mut current = match self.0.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                *g = None;
+                self.0.clear_poison();
+                g
+            }
+        };
         let catalog = catalog.identity.downgrade();
         if current
             .as_ref()
             .is_none_or(|s| !s.catalog.ptr_eq(&catalog) || s.profile != *profile)
         {
             *current = Some(Scope {
-                catalog,
+                catalog: catalog.clone(),
                 profile: profile.clone(),
                 rows: Default::default(),
                 aux: Default::default(),
             });
         }
-        let scope = current.as_ref().unwrap();
+        let scope = current.get_or_insert_with(|| Scope {
+            catalog,
+            profile: profile.clone(),
+            rows: Default::default(),
+            aux: Default::default(),
+        });
         Scan {
             rows: Arc::clone(&scope.rows),
             aux: Arc::clone(&scope.aux),
@@ -170,7 +190,7 @@ pub(super) struct Scan {
 
 impl Scan {
     fn lookup(&self, key: &Key) -> Option<SkillRankingRow> {
-        let rows = self.rows.read().unwrap();
+        let rows = self.rows.read().ok()?;
         let bucket = rows.entries.get(&key.candidate.target_id)?;
         if let Some(hit) = bucket.iter().find(|r| r.key == *key) {
             return Some(hit.row.clone());
@@ -212,12 +232,7 @@ impl Scan {
             skill_id: skill_id.to_owned(),
             rep_target_id: rep_target_id.to_owned(),
         };
-        self.aux
-            .read()
-            .unwrap()
-            .owned_skill_loadouts
-            .get(&k)
-            .cloned()
+        self.aux.read().ok()?.owned_skill_loadouts.get(&k).cloned()
     }
 
     pub(super) fn put_owned_skill_loadout(
@@ -234,11 +249,14 @@ impl Scan {
             skill_id,
             rep_target_id,
         };
-        self.pending_aux
-            .lock()
-            .unwrap()
-            .owned_skill_loadouts
-            .insert(k, val);
+        let mut pending = match self.pending_aux.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.pending_aux.clear_poison();
+                e.into_inner()
+            }
+        };
+        pending.owned_skill_loadouts.insert(k, val);
     }
 
     pub(super) fn get_combat_presets(
@@ -247,7 +265,7 @@ impl Scan {
     ) -> Option<Arc<Vec<OwnedCombatPreset>>> {
         self.aux
             .read()
-            .unwrap()
+            .ok()?
             .combat_presets
             .get(&use_bank_stock)
             .cloned()
@@ -258,11 +276,14 @@ impl Scan {
         use_bank_stock: bool,
         presets: Arc<Vec<OwnedCombatPreset>>,
     ) {
-        self.pending_aux
-            .lock()
-            .unwrap()
-            .combat_presets
-            .insert(use_bank_stock, presets);
+        let mut pending = match self.pending_aux.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.pending_aux.clear_poison();
+                e.into_inner()
+            }
+        };
+        pending.combat_presets.insert(use_bank_stock, presets);
     }
 
     pub(super) fn get_combat_screen(
@@ -281,7 +302,7 @@ impl Scan {
         };
         self.aux
             .read()
-            .unwrap()
+            .ok()?
             .combat_screens
             .get(&k)
             .and_then(|bucket| {
@@ -307,7 +328,13 @@ impl Scan {
             use_bank_stock,
             preview_locked: preview_locked && !cand.requirement_status.is_unlocked(),
         };
-        let mut pending = self.pending_aux.lock().unwrap();
+        let mut pending = match self.pending_aux.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.pending_aux.clear_poison();
+                e.into_inner()
+            }
+        };
         let bucket = pending.combat_screens.entry(k).or_default();
         if !bucket.iter().any(|e| e.candidate == *cand) {
             bucket.push(CombatScreenEntry {
@@ -325,7 +352,7 @@ impl Scan {
     ) -> Option<Option<AutoEquipResult>> {
         self.aux
             .read()
-            .unwrap()
+            .ok()?
             .auto_equip_combat
             .get(&(target.clone(), goal, use_bank_stock))
             .cloned()
@@ -338,9 +365,14 @@ impl Scan {
         use_bank_stock: bool,
         res: Option<AutoEquipResult>,
     ) {
-        self.pending_aux
-            .lock()
-            .unwrap()
+        let mut pending = match self.pending_aux.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                self.pending_aux.clear_poison();
+                e.into_inner()
+            }
+        };
+        pending
             .auto_equip_combat
             .insert((target, goal, use_bank_stock), res);
     }
@@ -365,7 +397,13 @@ impl Scan {
                 row: row.clone(),
                 bank_independent,
             };
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = match self.pending.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    self.pending.clear_poison();
+                    e.into_inner()
+                }
+            };
             if pending.len() == LIMIT {
                 pending.pop_front();
             }
@@ -375,15 +413,34 @@ impl Scan {
     }
 
     pub(super) fn publish(self, token: &SimJobToken) -> Result<(), SimError> {
-        let mut rows = self.rows.write().unwrap();
-        let mut aux = self.aux.write().unwrap();
+        let mut rows = match self.rows.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                *g = Rows::default();
+                self.rows.clear_poison();
+                g
+            }
+        };
+        let mut aux = match self.aux.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                *g = AuxCaches::default();
+                self.aux.clear_poison();
+                g
+            }
+        };
         if token.is_cancelled() {
             return Err(SimError::Cancelled);
         }
-        for entry in self.pending.into_inner().unwrap() {
+        for entry in self.pending.into_inner().unwrap_or_else(|e| e.into_inner()) {
             rows.insert(entry);
         }
-        let pending_aux = self.pending_aux.into_inner().unwrap();
+        let pending_aux = self
+            .pending_aux
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         for (k, v) in pending_aux.owned_skill_loadouts {
             aux.owned_skill_loadouts.entry(k).or_insert(v);
         }
@@ -689,5 +746,34 @@ mod tests {
         });
         assert_eq!(rows.entries.len(), LIMIT);
         assert!(!rows.entries.contains_key(&cand.target_id));
+    }
+
+    #[test]
+    fn ranking_cache_recovers_from_poisoned_locks_on_clear_and_scan() {
+        let cache = RankingCache::default();
+        let catalog = Arc::new(GameCatalog::default());
+        let profile = PlayerProfile::default();
+
+        // Poison outer mutex, inner rows RwLock, and aux RwLock intentionally.
+        let initial_scan = cache.scan(&catalog, &profile);
+        let rows_ref = Arc::clone(&initial_scan.rows);
+        let aux_ref = Arc::clone(&initial_scan.aux);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = rows_ref.write().unwrap();
+            panic!("poison rows");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = aux_ref.write().unwrap();
+            panic!("poison aux");
+        }));
+        assert!(initial_scan.publish(&SimJobToken::new()).is_ok());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = cache.0.lock().unwrap();
+            panic!("poison root");
+        }));
+        cache.clear();
+        let fresh_scan = cache.scan(&catalog, &profile);
+        assert!(fresh_scan.publish(&SimJobToken::new()).is_ok());
     }
 }

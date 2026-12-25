@@ -97,7 +97,9 @@ impl<'a> Batches<'a> {
             first_attempt,
         };
         let profile = self.profile;
-        if let Some(cached) = self.shared.0.read().unwrap().get(&key) {
+        if let Ok(guard) = self.shared.0.read()
+            && let Some(cached) = guard.get(&key)
+        {
             return cached.clone();
         }
         // Never hold any lock across nested Rayon parallel trials.
@@ -134,7 +136,16 @@ impl<'a> Batches<'a> {
         for trial in trials {
             let Some(out) = trial else {
                 if !token.is_cancelled() {
-                    self.shared.0.write().unwrap().insert(key, None);
+                    let mut map = match self.shared.0.write() {
+                        Ok(g) => g,
+                        Err(e) => {
+                            let mut g = e.into_inner();
+                            g.clear();
+                            self.shared.0.clear_poison();
+                            g
+                        }
+                    };
+                    map.insert(key, None);
                 }
                 return None;
             };
@@ -170,11 +181,16 @@ impl<'a> Batches<'a> {
         batch.journal /= trial_count as f64;
         batch.hours /= trial_count as f64;
         if !token.is_cancelled() {
-            self.shared
-                .0
-                .write()
-                .unwrap()
-                .insert(key, Some(batch.clone()));
+            let mut map = match self.shared.0.write() {
+                Ok(g) => g,
+                Err(e) => {
+                    let mut g = e.into_inner();
+                    g.clear();
+                    self.shared.0.clear_poison();
+                    g
+                }
+            };
+            map.insert(key, Some(batch.clone()));
         }
         Some(batch)
     }

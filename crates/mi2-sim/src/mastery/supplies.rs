@@ -768,40 +768,74 @@ pub(super) struct Orders {
 
 impl Orders {
     fn get_order(&self, key: Order) -> Price {
-        if let Some(cell) = self.orders.read().unwrap().get(&key) {
+        if let Ok(guard) = self.orders.read()
+            && let Some(cell) = guard.get(&key)
+        {
             return Arc::clone(cell);
         }
-        let mut map = self.orders.write().unwrap();
+        let mut map = match self.orders.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.orders.clear_poison();
+                g
+            }
+        };
         Arc::clone(map.entry(key).or_default())
     }
 
     fn get_sample(&self, key: &Pilot) -> Option<Option<Bill>> {
-        self.samples.read().unwrap().get(key).cloned()
+        self.samples.read().ok().and_then(|g| g.get(key).cloned())
     }
 
     fn put_sample(&self, key: Pilot, val: Option<Bill>) {
-        self.samples.write().unwrap().insert(key, val);
+        let mut map = match self.samples.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.samples.clear_poison();
+                g
+            }
+        };
+        map.insert(key, val);
     }
 
     fn get_route(&self, id: &str) -> Option<Route> {
-        match self.routes.read().unwrap().get(id)? {
+        let guard = self.routes.read().ok()?;
+        match guard.get(id)? {
             SharedRoute::Stable(p) => Some(Route::Stable(Box::new((**p).clone()))),
             SharedRoute::Competing => Some(Route::Competing),
         }
     }
 
     fn set_route_stable(&self, id: &str, plan: &crate::chain::ResolvedDagPlan) {
-        let mut map = self.routes.write().unwrap();
+        let mut map = match self.routes.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.routes.clear_poison();
+                g
+            }
+        };
         if !matches!(map.get(id), Some(SharedRoute::Competing)) {
             map.insert(id.to_owned(), SharedRoute::Stable(Arc::new(plan.clone())));
         }
     }
 
     fn set_route_competing(&self, id: &str) {
-        self.routes
-            .write()
-            .unwrap()
-            .insert(id.to_owned(), SharedRoute::Competing);
+        let mut map = match self.routes.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.routes.clear_poison();
+                g
+            }
+        };
+        map.insert(id.to_owned(), SharedRoute::Competing);
     }
 
     pub(super) fn get_hunting_trial(
@@ -809,21 +843,27 @@ impl Orders {
         key: &HuntingTrialKey,
     ) -> Option<Option<SkillTrialOutcome>> {
         let hash = hash_hunting_trial_key(key);
-        self.hunting_trials
-            .read()
-            .unwrap()
-            .get(&hash)
-            .and_then(|bucket| {
+        self.hunting_trials.read().ok().and_then(|guard| {
+            guard.get(&hash).and_then(|bucket| {
                 bucket
                     .iter()
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.clone())
             })
+        })
     }
 
     pub(super) fn put_hunting_trial(&self, key: HuntingTrialKey, val: Option<SkillTrialOutcome>) {
         let hash = hash_hunting_trial_key(&key);
-        let mut map = self.hunting_trials.write().unwrap();
+        let mut map = match self.hunting_trials.write() {
+            Ok(g) => g,
+            Err(e) => {
+                let mut g = e.into_inner();
+                g.clear();
+                self.hunting_trials.clear_poison();
+                g
+            }
+        };
         let bucket = map.entry(hash).or_default();
         if !bucket.iter().any(|(k, _)| k == &key) {
             bucket.push((key, val));
@@ -1485,20 +1525,34 @@ impl<'a> Estimator<'a> {
         // Starting a pen after gathering requires another interaction.
         // The funded planner replays individual deliveries and offline caps.
         if let Some(start) = inputs.ranch_start
+            && start.is_finite()
+            && bill.hours.is_finite()
             && bill.hours > 0.
             && !self.profile.afk_schedule.is_continuous()
         {
             let blocks = self.profile.afk_schedule.block_hours();
             let cycle = blocks.iter().sum::<f64>();
-            let ready = start + bill.hours;
-            let mut check = (ready / cycle).floor() * cycle;
-            for block in blocks {
-                if check + 1e-9 >= ready {
-                    break;
+            if !blocks.is_empty()
+                && cycle.is_finite()
+                && cycle > 1e-9
+                && blocks.iter().all(|b| b.is_finite() && *b > 0.0)
+            {
+                let ready = start + bill.hours;
+                if ready.is_finite() {
+                    let mut check = (ready / cycle).floor() * cycle;
+                    if check.is_finite() {
+                        for block in blocks {
+                            if check + 1e-9 >= ready {
+                                break;
+                            }
+                            check += block;
+                        }
+                        if check.is_finite() && (check - start).is_finite() {
+                            bill.hours = bill.hours.max(check - start);
+                        }
+                    }
                 }
-                check += block;
             }
-            bill.hours = bill.hours.max(check - start);
         }
         Some(bill)
     }

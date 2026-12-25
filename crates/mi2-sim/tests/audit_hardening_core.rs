@@ -3002,3 +3002,922 @@ fn hunting_deep_branch_does_not_poison_unpriced_trap_for_depth0_sibling() {
         );
     }
 }
+
+#[test]
+fn c2_duplicate_bare_toolbelt_items_do_not_double_stack_or_double_consume() {
+    let mut catalog = GameCatalog::default();
+    catalog.skills.insert(
+        "MelvorBase:Woodcutting".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Woodcutting".into(),
+            display_name: "Woodcutting".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: vec![],
+        },
+    );
+    for slot_id in ["MelvorBase:Utility1", "MelvorBase:Utility2"] {
+        catalog.toolbelt_slots.insert(
+            slot_id.into(),
+            ToolbeltSlot {
+                id: slot_id.into(),
+                display_name: slot_id.into(),
+                skill_id: Some("MelvorBase:Woodcutting".into()),
+                fits_type: "MelvorBase:Utility".into(),
+                unlock_requirements: vec![],
+            },
+        );
+    }
+    let mut ring = make_item("MelvorBase:FlatBonusRing");
+    ring.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:Utility".into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            global: vec![],
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:SkillAction".into(),
+                    name: "FlatXP".into(),
+                },
+                value: 25.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: vec![],
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![],
+    });
+    catalog.items.insert(ring.id.clone(), ring);
+
+    let mut charm = make_item("MelvorBase:FiniteCharm");
+    charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:Utility".into(),
+        requirements: vec![],
+        bonuses: Some(ModifierBundle {
+            global: vec![],
+            component: vec![ComponentModifier {
+                stat: StatKey {
+                    stats_type: "MelvorBase:SkillAction".into(),
+                    name: "FlatXP".into(),
+                },
+                value: 10.0,
+                local_context: None,
+                from_context: None,
+                condition: None,
+                scaling: None,
+            }],
+            combat_effect: vec![],
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:ActionComplete".into(),
+            data: serde_json::json!({}),
+        }],
+    });
+    catalog.items.insert(charm.id.clone(), charm);
+    catalog
+        .items
+        .insert("MelvorBase:OakLog".into(), make_item("MelvorBase:OakLog"));
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:OakTree".into(),
+        mi2_data::WoodcuttingRecipe {
+            id: "MelvorBase:OakTree".into(),
+            display_name: "Oak Tree".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 10.0,
+            base_interval: 1000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:OakLog".into(),
+                quantity: 1,
+            },
+            base_max_health: 1,
+            random_products_per_hit: vec![],
+            random_products_per_cut: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:FlatBonusRing", 1);
+    profile
+        .owned_pool
+        .set_bank_quantity("MelvorBase:FiniteCharm", 5);
+    let mut static_loadout = SkillLoadout::default();
+    static_loadout.toolbelt.insert(
+        "MelvorBase:Utility1".into(),
+        "MelvorBase:FlatBonusRing".into(),
+    );
+    static_loadout.toolbelt.insert(
+        "MelvorBase:Utility2".into(),
+        "MelvorBase:FlatBonusRing".into(),
+    );
+    let ctx = mi2_sim::stats::ModifierContext::for_skill("MelvorBase:Woodcutting");
+    let st = mi2_sim::stats::aggregate_stats(&catalog, &profile, &static_loadout, &ctx);
+    assert!(
+        (st.component_value("MelvorBase:SkillAction", "FlatXP") - 25.0).abs() < 1e-9,
+        "duplicate static toolbelt item must apply once, got {}",
+        st.component_value("MelvorBase:SkillAction", "FlatXP")
+    );
+
+    let mut cons_loadout = SkillLoadout::default();
+    cons_loadout.toolbelt.insert(
+        "MelvorBase:Utility1".into(),
+        "MelvorBase:FiniteCharm".into(),
+    );
+    cons_loadout.toolbelt.insert(
+        "MelvorBase:Utility2".into(),
+        "MelvorBase:FiniteCharm".into(),
+    );
+    let target = SkillActionTarget::Woodcutting {
+        recipe_id: "MelvorBase:OakTree".into(),
+    };
+    let cfg = SkillSimConfig {
+        stop_condition: StopCondition::Actions(10),
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        enforce_ingredient_stock: true,
+        ..Default::default()
+    };
+    let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(42);
+    let out = simulate_skill_trial(&catalog, &profile, &cons_loadout, &target, &cfg, &mut rng);
+    let spent = out
+        .consumables_consumed
+        .get("MelvorBase:FiniteCharm")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        spent <= 5,
+        "duplicate bare toolbelt consumable must never consume more than owned stock 5 (spent {spent})"
+    );
+}
+
+#[test]
+fn c2_hours_to_ticks_and_nan_xp_sanitization() {
+    let mut catalog = GameCatalog::default();
+    catalog.skills.insert(
+        "MelvorBase:Woodcutting".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Woodcutting".into(),
+            display_name: "Woodcutting".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: vec![],
+        },
+    );
+    catalog
+        .items
+        .insert("MelvorBase:OakLog".into(), make_item("MelvorBase:OakLog"));
+    catalog.woodcutting_recipes.insert(
+        "MelvorBase:OakTree".into(),
+        mi2_data::WoodcuttingRecipe {
+            id: "MelvorBase:OakTree".into(),
+            display_name: "Oak Tree".into(),
+            icon: String::new(),
+            category: None,
+            subcategory: None,
+            base_experience: 100.0,
+            base_interval: 1000.0,
+            product: ItemQty {
+                item_id: "MelvorBase:OakLog".into(),
+                quantity: 1,
+            },
+            base_max_health: 1,
+            random_products_per_hit: vec![],
+            random_products_per_cut: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+        },
+    );
+    let target = SkillActionTarget::Woodcutting {
+        recipe_id: "MelvorBase:OakTree".into(),
+    };
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_progress("MelvorBase:Woodcutting", 1, f64::NAN);
+
+    // Trigger A: max_duration_hours = +Inf must NOT collapse max_ticks to 0.
+    let cfg_inf = SkillSimConfig {
+        stop_condition: StopCondition::Actions(3),
+        max_duration_hours: f64::INFINITY,
+        progression_mode: ProgressionMode::Dynamic,
+        ..Default::default()
+    };
+    let out_inf = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &cfg_inf,
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(1),
+    );
+    assert_eq!(out_inf.actions_completed, 3);
+    let end_wc_level = out_inf
+        .final_skill_levels
+        .get("MelvorBase:Woodcutting")
+        .copied()
+        .unwrap_or(1);
+    assert!(
+        end_wc_level > 1,
+        "NaN skill XP must be sanitized so Dynamic leveling still advances (got Lv {end_wc_level})",
+    );
+
+    // Trigger B: DurationHours(+Inf) stops at max_duration_hours safety cap, not 0 ticks.
+    let cfg_dur_inf = SkillSimConfig {
+        stop_condition: StopCondition::DurationHours(f64::INFINITY),
+        max_duration_hours: 1.0 / 3600.0 * 5.0,
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..Default::default()
+    };
+    let out_dur = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &cfg_dur_inf,
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(2),
+    );
+    assert!(out_dur.actions_completed >= 1);
+    assert_eq!(
+        out_dur.stop_reason,
+        mi2_sim::skills::StopReason::MaxDurationSafetyCap
+    );
+
+    // Trigger C: max_duration_hours = NaN falls back to default 10,000h cap, not 1 second.
+    let cfg_nan = SkillSimConfig {
+        stop_condition: StopCondition::Actions(5),
+        max_duration_hours: f64::NAN,
+        progression_mode: ProgressionMode::FrozenSnapshot,
+        ..Default::default()
+    };
+    let out_nan = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &cfg_nan,
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(3),
+    );
+    assert_eq!(out_nan.actions_completed, 5);
+
+    // +Inf skill XP must be sanitized via working_profile so FrozenSnapshot stops do not
+    // immediately terminate at 0 actions.
+    let mut inf_xp_profile = PlayerProfile::default();
+    inf_xp_profile.set_skill_progress("MelvorBase:Woodcutting", 1, f64::INFINITY);
+    let out_target_xp = simulate_skill_trial(
+        &catalog,
+        &inf_xp_profile,
+        &SkillLoadout::default(),
+        &target,
+        &SkillSimConfig {
+            stop_condition: StopCondition::TargetSkillXp {
+                skill_id: None,
+                target_xp: 25.0,
+            },
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..Default::default()
+        },
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(4),
+    );
+    assert!(
+        out_target_xp.actions_completed > 0,
+        "+Inf skill XP must not halt TargetSkillXp at 0 actions"
+    );
+    assert_eq!(
+        out_target_xp.stop_reason,
+        mi2_sim::skills::StopReason::TargetXpReached
+    );
+
+    let out_target_lvl = simulate_skill_trial(
+        &catalog,
+        &inf_xp_profile,
+        &SkillLoadout::default(),
+        &target,
+        &SkillSimConfig {
+            stop_condition: StopCondition::TargetLevel {
+                skill_id: None,
+                target_level: 2,
+            },
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..Default::default()
+        },
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(5),
+    );
+    assert!(
+        out_target_lvl.actions_completed > 0,
+        "+Inf skill XP must not halt TargetLevel at 0 actions"
+    );
+    assert_eq!(
+        out_target_lvl.stop_reason,
+        mi2_sim::skills::StopReason::TargetLevelReached
+    );
+
+    let out_nan_target = simulate_skill_trial(
+        &catalog,
+        &profile,
+        &SkillLoadout::default(),
+        &target,
+        &SkillSimConfig {
+            stop_condition: StopCondition::TargetSkillXp {
+                skill_id: None,
+                target_xp: f64::NAN,
+            },
+            progression_mode: ProgressionMode::FrozenSnapshot,
+            ..Default::default()
+        },
+        &mut rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(6),
+    );
+    assert_eq!(
+        out_nan_target.stop_reason,
+        mi2_sim::skills::StopReason::InvalidTarget
+    );
+}
+
+#[test]
+fn c2_non_finite_weights_day_segment_overflow_and_thieving_advisory_nan() {
+    let make_flat_stealth_mod =
+        |value: f64, condition: Option<mi2_data::TypedData>| mi2_data::ComponentModifier {
+            stat: mi2_data::StatKey {
+                stats_type: "MelvorBase:ThievingAction".into(),
+                name: "FlatStealth".into(),
+            },
+            value,
+            local_context: None,
+            from_context: None,
+            condition,
+            scaling: None,
+        };
+    let weather_cond = |id: &str| {
+        Some(mi2_data::TypedData {
+            kind: "MelvorBase:Weather".into(),
+            data: serde_json::json!({ "Weather": id }),
+        })
+    };
+    let day_cond = |id: &str| {
+        Some(mi2_data::TypedData {
+            kind: "MelvorBase:DaySegment".into(),
+            data: serde_json::json!({ "DaySegment": id }),
+        })
+    };
+
+    let mut catalog = GameCatalog::default();
+    catalog.day_segments.insert(
+        "MelvorBase:BadMin".into(),
+        mi2_data::DaySegment {
+            id: "MelvorBase:BadMin".into(),
+            display_name: "BadMin".into(),
+            icon: String::new(),
+            start_time: i64::MIN,
+        },
+    );
+    catalog.day_segments.insert(
+        "MelvorBase:Day".into(),
+        mi2_data::DaySegment {
+            id: "MelvorBase:Day".into(),
+            display_name: "Day".into(),
+            icon: String::new(),
+            start_time: 100,
+        },
+    );
+    catalog.weather_types.insert(
+        "MelvorBase:InfWeather".into(),
+        mi2_data::WeatherType {
+            id: "MelvorBase:InfWeather".into(),
+            display_name: "Inf".into(),
+            weight: f64::INFINITY,
+        },
+    );
+    catalog.weather_types.insert(
+        "MelvorBase:Clear".into(),
+        mi2_data::WeatherType {
+            id: "MelvorBase:Clear".into(),
+            display_name: "Clear".into(),
+            weight: 1.0,
+        },
+    );
+    catalog.skills.insert(
+        "MelvorBase:Thieving".into(),
+        mi2_data::Skill {
+            id: "MelvorBase:Thieving".into(),
+            display_name: "Thieving".into(),
+            icon: String::new(),
+            category: None,
+            is_combat: false,
+            requirements: vec![],
+        },
+    );
+    for (slot_id, slot_name) in [("MelvorBase:Ring", "Ring"), ("MelvorBase:Helmet", "Helmet")] {
+        catalog.equipment_slots.insert(
+            slot_id.into(),
+            mi2_data::EquipmentSlot {
+                id: slot_id.into(),
+                display_name: slot_name.into(),
+                fits_type: slot_name.into(),
+                unlock_requirements: vec![],
+            },
+        );
+    }
+    catalog.items.insert(
+        "test:WeatherRing".into(),
+        mi2_data::Item {
+            id: "test:WeatherRing".into(),
+            display_name: "Weather Ring".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                equipment: Some(mi2_data::EquipmentCapability {
+                    equipment_type: "Ring".into(),
+                    occupies_slots: vec!["MelvorBase:Ring".into()],
+                    requirements: vec![],
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(mi2_data::ModifierBundle {
+                        global: vec![
+                            mi2_data::GlobalModifier {
+                                stat_group: "GlobalFlatXpGained".into(),
+                                value: 5.0,
+                                condition: None,
+                                scaling: None,
+                            },
+                            mi2_data::GlobalModifier {
+                                stat_group: "GlobalFlatXpGained".into(),
+                                value: f64::NAN,
+                                condition: None,
+                                scaling: None,
+                            },
+                        ],
+                        component: vec![
+                            make_flat_stealth_mod(20.0, weather_cond("MelvorBase:Clear")),
+                            make_flat_stealth_mod(100.0, weather_cond("MelvorBase:InfWeather")),
+                            make_flat_stealth_mod(12.0, day_cond("MelvorBase:Day")),
+                            make_flat_stealth_mod(f64::NAN, None),
+                        ],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: vec![],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        },
+    );
+    catalog.items.insert(
+        "test:AdvisorHelm".into(),
+        mi2_data::Item {
+            id: "test:AdvisorHelm".into(),
+            display_name: "Advisor Helm".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                equipment: Some(mi2_data::EquipmentCapability {
+                    equipment_type: "Helmet".into(),
+                    occupies_slots: vec!["MelvorBase:Helmet".into()],
+                    requirements: vec![],
+                    stats: CombatStatsBlock::default(),
+                    bonuses: Some(mi2_data::ModifierBundle {
+                        component: vec![
+                            make_flat_stealth_mod(40.0, weather_cond("MelvorBase:Clear")),
+                            make_flat_stealth_mod(30.0, day_cond("MelvorBase:Day")),
+                            make_flat_stealth_mod(f64::NAN, None),
+                        ],
+                        ..Default::default()
+                    }),
+                    can_equip_quantity: false,
+                    attacks: vec![],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        },
+    );
+
+    let mut profile = PlayerProfile::default();
+    profile
+        .owned_pool
+        .owned_items
+        .insert("test:WeatherRing".into());
+    profile
+        .owned_pool
+        .owned_items
+        .insert("test:AdvisorHelm".into());
+    let loadout = SkillLoadout {
+        equipment: BTreeMap::from([("MelvorBase:Ring".into(), "test:WeatherRing".into())]),
+        ..Default::default()
+    };
+    let ctx = mi2_sim::stats::ModifierContext::for_skill("MelvorBase:Thieving");
+    let st = mi2_sim::stats::aggregate_stats(&catalog, &profile, &loadout, &ctx);
+    let flat_stealth = st.component_value("MelvorBase:ThievingAction", "FlatStealth");
+    assert!(
+        flat_stealth.is_finite() && flat_stealth > 20.0 && flat_stealth < 33.0,
+        "expected finite FlatStealth from Clear (20) + Day (~11.99), ignoring InfWeather/NaN, got {flat_stealth}"
+    );
+    assert!(
+        (st.global("GlobalFlatXpGained").final_value - 5.0).abs() < 1e-9,
+        "expected finite GlobalFlatXpGained == 5.0 ignoring NaN global mod, got {}",
+        st.global("GlobalFlatXpGained").final_value
+    );
+    assert!(
+        (st.component_value("MelvorBase:Experience", "FlatXPGained") - 5.0).abs() < 1e-9,
+        "expected attached FlatXPGained == 5.0 ignoring NaN global mod, got {}",
+        st.component_value("MelvorBase:Experience", "FlatXPGained")
+    );
+
+    let recipe = mi2_data::ThievingRecipe {
+        id: "MelvorBase:DummyTarget".into(),
+        display_name: "Dummy".into(),
+        icon: String::new(),
+        category: "MelvorBase:Town".into(),
+        recipe_type: None,
+        base_experience: 10.0,
+        base_interval: 3000.0,
+        stages: 1,
+        damage: 0,
+        perception: 200.0,
+        base_currency_loot_chance: 0.0,
+        currency_reward: None,
+        base_common_loot_chance: 0.0,
+        common_drop_table: vec![],
+        base_rare_loot_chance: 0.0,
+        rare_drop_table: vec![],
+        completion_drop_table: vec![],
+        heist_bonuses: vec![],
+        requirements: vec![],
+        access_requirements: vec![],
+        display_requirements: vec![],
+    };
+    let adv = mi2_sim::thieving_advisor::evaluate_thieving_advisory(
+        &catalog,
+        &profile,
+        &loadout,
+        &recipe,
+        f64::NAN,
+    );
+    assert!(!adv.summary_badge.contains("NaN"));
+    let helm_sugg = adv
+        .suggestions
+        .iter()
+        .find(|s| s.id == "test:AdvisorHelm")
+        .expect("AdvisorHelm must be suggested when stealth < perception");
+    assert!(
+        helm_sugg.estimated_stealth_gain.is_finite() && helm_sugg.estimated_stealth_gain > 40.0,
+        "expected finite helm stealth gain > 40, got {}",
+        helm_sugg.estimated_stealth_gain
+    );
+
+    let adv_inf = mi2_sim::thieving_advisor::evaluate_thieving_advisory(
+        &catalog,
+        &profile,
+        &loadout,
+        &recipe,
+        f64::INFINITY,
+    );
+    assert!(
+        !adv_inf.meets_threshold,
+        "+Inf threshold must clamp to 1.0, never 0.0"
+    );
+
+    // Degenerate all-Inf weather weights: aggregate_stats and thieving_advisor must agree on
+    // uniform 1/N weighting.
+    let mut deg_catalog = catalog.clone();
+    deg_catalog.weather_types.clear();
+    for wid in ["MelvorBase:InfA", "MelvorBase:InfB"] {
+        deg_catalog.weather_types.insert(
+            wid.into(),
+            mi2_data::WeatherType {
+                id: wid.into(),
+                display_name: wid.into(),
+                weight: f64::INFINITY,
+            },
+        );
+    }
+    deg_catalog
+        .items
+        .get_mut("test:WeatherRing")
+        .unwrap()
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .bonuses = Some(mi2_data::ModifierBundle {
+        component: vec![make_flat_stealth_mod(20.0, weather_cond("MelvorBase:InfA"))],
+        ..Default::default()
+    });
+    deg_catalog
+        .items
+        .get_mut("test:AdvisorHelm")
+        .unwrap()
+        .capabilities
+        .equipment
+        .as_mut()
+        .unwrap()
+        .bonuses = Some(mi2_data::ModifierBundle {
+        component: vec![make_flat_stealth_mod(40.0, weather_cond("MelvorBase:InfA"))],
+        ..Default::default()
+    });
+    let deg_st = mi2_sim::stats::aggregate_stats(&deg_catalog, &profile, &loadout, &ctx);
+    let deg_stealth = deg_st.component_value("MelvorBase:ThievingAction", "FlatStealth");
+    assert!(
+        (deg_stealth - 10.0).abs() < 1e-9,
+        "expected uniform 0.5 weight * 20 = 10 in aggregate_stats, got {deg_stealth}"
+    );
+    let deg_adv = mi2_sim::thieving_advisor::evaluate_thieving_advisory(
+        &deg_catalog,
+        &profile,
+        &loadout,
+        &recipe,
+        1.0,
+    );
+    let deg_helm = deg_adv
+        .suggestions
+        .iter()
+        .find(|s| s.id == "test:AdvisorHelm")
+        .expect("AdvisorHelm suggestion under uniform fallback");
+    assert!(
+        (deg_helm.estimated_stealth_gain - 20.0).abs() < 1e-9,
+        "expected uniform 0.5 weight * 40 = 20 in thieving_advisor, got {}",
+        deg_helm.estimated_stealth_gain
+    );
+}
+
+#[test]
+fn c2_schedule_combat_cancellation_returns_cancelled() {
+    let mut catalog = GameCatalog::default();
+    let fixed_attack = |id: &str, dmg: i64| Attack {
+        id: id.into(),
+        display_name: id.into(),
+        damage_type: Some("MelvorBase:Normal".into()),
+        hits: vec![serde_json::json!({
+            "Count": 1,
+            "Interval": 1,
+            "Damage": [{
+                "Character": "Attacker",
+                "Formula": { "Type": "MelvorBase:Fixed", "Data": { "Damage": dmg } }
+            }]
+        })],
+        is_avoidable: false,
+        pre_hit_effects: vec![],
+        on_hit_effects: vec![],
+    };
+    catalog
+        .attacks
+        .insert("test:PlayerHit".into(), fixed_attack("test:PlayerHit", 35));
+    catalog
+        .attacks
+        .insert("test:EnemyPoke".into(), fixed_attack("test:EnemyPoke", 60));
+    catalog.attack_stances.insert(
+        "MelvorBase:Stab".into(),
+        mi2_data::AttackStance {
+            id: "MelvorBase:Stab".into(),
+            display_name: "Stab".into(),
+            icon: String::new(),
+            combat_style: "MelvorBase:Melee".into(),
+            accuracy_stat: "MelvorBase:StabAttackBonus".into(),
+            evasion_stat: "MelvorBase:StabDefenceBonus".into(),
+            bonuses: None,
+            experience_gain: vec![],
+        },
+    );
+    catalog.weapon_types.insert(
+        "test:SwordType".into(),
+        mi2_data::WeaponType {
+            id: "test:SwordType".into(),
+            display_name: "Sword".into(),
+            stances: vec!["MelvorBase:Stab".into()],
+        },
+    );
+    catalog.equipment_slots.insert(
+        "MelvorBase:Weapon".into(),
+        mi2_data::EquipmentSlot {
+            id: "MelvorBase:Weapon".into(),
+            display_name: "Weapon".into(),
+            fits_type: "MelvorBase:Weapon".into(),
+            unlock_requirements: vec![],
+        },
+    );
+    catalog.items.insert(
+        "test:Sword".into(),
+        mi2_data::Item {
+            id: "test:Sword".into(),
+            display_name: "Test Sword".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                equipment: Some(mi2_data::EquipmentCapability {
+                    equipment_type: "MelvorBase:Weapon".into(),
+                    occupies_slots: vec!["MelvorBase:Weapon".into()],
+                    requirements: vec![],
+                    stats: CombatStatsBlock {
+                        stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 1000.0)]),
+                        ..CombatStatsBlock::default()
+                    },
+                    bonuses: None,
+                    can_equip_quantity: false,
+                    attacks: vec![AttackChance {
+                        attack_id: "test:PlayerHit".into(),
+                        chance: 1.0,
+                    }],
+                    ammo_type: None,
+                    consumes_on: vec![],
+                }),
+                weapon: Some(mi2_data::WeaponCapability {
+                    weapon_type: "test:SwordType".into(),
+                    damage_type: "MelvorBase:Normal".into(),
+                    elements: vec!["MelvorBase:Neutral".into()],
+                    required_ammo_type: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        },
+    );
+    catalog.items.insert(
+        "test:Food".into(),
+        mi2_data::Item {
+            id: "test:Food".into(),
+            display_name: "Test Food".into(),
+            display_name_plural: None,
+            description: None,
+            icon: String::new(),
+            sells_for: mi2_data::CurrencyQty {
+                currency_id: "MelvorBase:GoldPieces".into(),
+                quantity: 1,
+            },
+            capabilities: mi2_data::ItemCapabilities {
+                food: Some(mi2_data::FoodCapability {
+                    base_healing: 50,
+                    bonuses: None,
+                    bonuses_component: None,
+                }),
+                ..Default::default()
+            },
+            bank_tags: vec![],
+            ignore_completion: false,
+        },
+    );
+    catalog.shop_purchases.insert(
+        "test:AutoEat".into(),
+        mi2_data::ShopPurchase {
+            id: "test:AutoEat".into(),
+            display_name: "Auto-Eat".into(),
+            icon: String::new(),
+            subcategory: String::new(),
+            description: None,
+            allow_bulk_purchase: false,
+            default_buy_limit: 1,
+            requirements: vec![],
+            display_requirements: vec![],
+            costs: Default::default(),
+            provides: mi2_data::ShopProvides {
+                bonuses: Some(mi2_data::ModifierBundle {
+                    component: vec![
+                        mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Threshold".into(),
+                            },
+                            value: 0.4,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                        mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Efficiency".into(),
+                            },
+                            value: 1.0,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                        mi2_data::ComponentModifier {
+                            stat: mi2_data::StatKey {
+                                stats_type: "MelvorBase:AutoEat".into(),
+                                name: "Limit".into(),
+                            },
+                            value: 0.8,
+                            local_context: None,
+                            from_context: None,
+                            condition: None,
+                            scaling: None,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        },
+    );
+    catalog.enemies.insert(
+        "test:Enemy".into(),
+        Enemy {
+            id: "test:Enemy".into(),
+            display_name: "Test Enemy".into(),
+            icon: String::new(),
+            levels: BTreeMap::from([("MelvorBase:Hitpoints".into(), 50)]),
+            stats: CombatStatsBlock {
+                stats: BTreeMap::from([("MelvorBase:AttackInterval".into(), 500.0)]),
+                ..CombatStatsBlock::default()
+            },
+            damage_type: Some("MelvorBase:Normal".into()),
+            element: None,
+            stances: vec![],
+            drops: DropPool::default(),
+            attacks: vec![AttackChance {
+                attack_id: "test:EnemyPoke".into(),
+                chance: 1.0,
+            }],
+            passives: vec![],
+            requirements: vec![],
+            display_requirements: vec![],
+            ignore_completion: false,
+        },
+    );
+    let mut profile = PlayerProfile::default();
+    profile.set_skill_level("MelvorBase:Hitpoints", 20);
+    profile.set_skill_level("MelvorBase:Attack", 40);
+    profile.set_skill_level("MelvorBase:Strength", 40);
+    profile.set_shop_purchase("test:AutoEat", 1);
+    profile.owned_pool.owned_items.insert("test:Sword".into());
+    // 0 food in bank causes Pass A (stop_on_death: true) to die quickly, entering long Pass B.
+    let loadout = SkillLoadout {
+        equipment: BTreeMap::from([("MelvorBase:Weapon".into(), "test:Sword".into())]),
+        attack_stance: Some("MelvorBase:Stab".into()),
+        food: Some(mi2_data::profile::ConsumableSlotConfig::new(
+            "test:Food",
+            DepletionMode::Deplete,
+        )),
+        ..Default::default()
+    };
+    let step = mi2_sim::schedule::ScheduleStepCandidate {
+        node_path_key: "combat:test:Enemy".into(),
+        item_id: String::new(),
+        activity_label: "Test Enemy".into(),
+        target: ChainTarget::Combat(CombatTarget::Enemy("test:Enemy".into())),
+        loadout,
+        is_input_bounded: true,
+    };
+    let sched = AfkSchedule::SingleWindow {
+        hours: 5000.0,
+        offline_cap_hours: None,
+    };
+    let token = SimJobToken::new();
+    let cancel_handle = token.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cancel_handle.cancel();
+    });
+    let started = std::time::Instant::now();
+    let res = mi2_sim::schedule::evaluate_afk_schedule_plan(
+        &catalog,
+        &profile,
+        &sched,
+        &[step],
+        None,
+        4,
+        1,
+        None,
+        &token,
+    );
+    let elapsed = started.elapsed();
+    canceller.join().expect("canceller thread");
+    assert!(
+        matches!(res, Err(mi2_sim::runner::SimError::Cancelled)),
+        "mid-flight Pass B combat cancellation must return Cancelled, got {res:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "cancellation took too long: {elapsed:?}"
+    );
+}

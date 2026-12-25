@@ -422,35 +422,66 @@ fn project_items_to_seeds(
     items_per_hr: &HashMap<String, f64>,
     target_set: &HashSet<String>,
     openable_map: &HashMap<String, (String, HashMap<String, f64>)>,
-) -> HashMap<String, (f64, Option<String>)> {
-    let mut seed_rates: HashMap<String, (f64, Option<String>)> = HashMap::new();
-    for (iid, &rate) in items_per_hr {
+) -> BTreeMap<String, (f64, Option<String>)> {
+    let mut item_entries: Vec<(&String, f64)> = items_per_hr.iter().map(|(k, &v)| (k, v)).collect();
+    item_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    type SeedRateAcc = (f64, bool, Option<(f64, String)>);
+    let mut seed_rates: BTreeMap<String, SeedRateAcc> = BTreeMap::new();
+    for (iid, rate) in item_entries {
         if rate <= 1e-9 || !rate.is_finite() {
             continue;
         }
         if target_set.contains(iid) {
             seed_rates
                 .entry(iid.clone())
-                .and_modify(|(r, via)| {
+                .and_modify(|(r, is_direct, best_container)| {
                     *r += rate;
-                    *via = None; // Direct drop takes precedence over container label
+                    *is_direct = true; // Direct drop takes precedence over container label
+                    *best_container = None;
                 })
-                .or_insert((rate, None));
+                .or_insert((rate, true, None));
         }
         if let Some((container_name, evs)) = openable_map.get(iid) {
-            for (sid, &ev) in evs {
+            let mut ev_entries: Vec<(&String, f64)> = evs.iter().map(|(k, &v)| (k, v)).collect();
+            ev_entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (sid, ev) in ev_entries {
                 let srate = rate * ev;
                 if srate <= 1e-9 || !srate.is_finite() {
                     continue;
                 }
                 seed_rates
                     .entry(sid.clone())
-                    .and_modify(|(r, _)| *r += srate)
-                    .or_insert((srate, Some(container_name.clone())));
+                    .and_modify(|(r, is_direct, best_container)| {
+                        *r += srate;
+                        if !*is_direct {
+                            let replace = match best_container {
+                                None => true,
+                                Some((best_r, best_name)) => {
+                                    srate > *best_r
+                                        || (srate == *best_r && container_name < best_name)
+                                }
+                            };
+                            if replace {
+                                *best_container = Some((srate, container_name.clone()));
+                            }
+                        }
+                    })
+                    .or_insert((srate, false, Some((srate, container_name.clone()))));
             }
         }
     }
     seed_rates
+        .into_iter()
+        .map(|(sid, (total, is_direct, best_container))| {
+            let via = if is_direct {
+                None
+            } else {
+                best_container.map(|(_, name)| name)
+            };
+            (sid, (total, via))
+        })
+        .collect()
 }
 
 fn build_seed_encounter_summary_if_can_attack(
@@ -503,12 +534,12 @@ fn evaluate_skill_candidate(
     preview_locked: bool,
     target_set: &HashSet<String>,
     openable_map: &HashMap<String, (String, HashMap<String, f64>)>,
-) -> HashMap<String, (f64, Option<String>)> {
+) -> BTreeMap<String, (f64, Option<String>)> {
     let skill_id = sa.skill_id();
     let loadout = profile.loadout_for_skill(skill_id);
     if let SkillActionTarget::Thieving { recipe_id } = sa {
         let Some(recipe) = catalog.thieving_recipes.get(recipe_id) else {
-            return HashMap::new();
+            return BTreeMap::new();
         };
         let an = crate::skills::thieving::evaluate_thieving_analytical(
             catalog, profile, &loadout, recipe,
@@ -611,12 +642,12 @@ fn evaluate_skill_candidate(
         time_weather: Some(probe_profile.time_weather.clone()),
         ..SkillSimConfig::default()
     };
-    let run_probe = |cand_loadout: &SkillLoadout| -> HashMap<String, (f64, Option<String>)> {
+    let run_probe = |cand_loadout: &SkillLoadout| -> BTreeMap<String, (f64, Option<String>)> {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_F1AD_0001_u64);
         let res = simulate_skill_trial(catalog, &probe_profile, cand_loadout, sa, &cfg, &mut rng);
         // Analytical rates can exist even when the trial rejected the target at entry.
         if res.elapsed_hours <= 0.0 {
-            return HashMap::new();
+            return BTreeMap::new();
         }
         let h = res.elapsed_hours;
         let (items_per_hr, _, _, _) =
@@ -626,7 +657,7 @@ fn evaluate_skill_candidate(
 
     if let SkillActionTarget::Hunting { animal_id } = sa {
         let Some(animal) = catalog.hunting_animals.get(animal_id) else {
-            return HashMap::new();
+            return BTreeMap::new();
         };
         let trapless_unlocked = animal.enable_trapless
             && (preview_locked
@@ -692,7 +723,7 @@ fn evaluate_skill_candidate(
                     candidates.push(lo);
                 }
             }
-            let mut best_rates = HashMap::new();
+            let mut best_rates = BTreeMap::new();
             let mut best_total = 0.0_f64;
             for setup in candidates {
                 let mut cand_loadout = probe_loadout.clone();
@@ -860,7 +891,8 @@ pub fn plan_seed_finder(
         if !requested_qty.contains_key(&t.item_id) {
             requested_order.push(t.item_id.clone());
         }
-        *requested_qty.entry(t.item_id.clone()).or_insert(0) += t.quantity;
+        let entry = requested_qty.entry(t.item_id.clone()).or_insert(0);
+        *entry = entry.saturating_add(t.quantity);
     }
 
     if requested_order.is_empty() {
@@ -979,7 +1011,8 @@ pub fn plan_seed_finder(
                     buys_needed = buys_needed.min(avail);
                 }
                 if buys_needed > 0 {
-                    *shop_bought.entry(sp.id.clone()).or_default() += buys_needed;
+                    let bought_entry = shop_bought.entry(sp.id.clone()).or_default();
+                    *bought_entry = bought_entry.saturating_add(buys_needed);
                     let gp_each: f64 = sp
                         .costs
                         .currencies
@@ -1336,7 +1369,7 @@ pub fn plan_seed_finder(
                         is_lethal,
                         safety_warning,
                         thieving_advisory,
-                        seed_rates,
+                        seed_rates: seed_rates.into_iter().collect(),
                     })
                 }
                 RawCand::Enemy {
@@ -1407,7 +1440,7 @@ pub fn plan_seed_finder(
                             None
                         },
                         thieving_advisory: None,
-                        seed_rates,
+                        seed_rates: seed_rates.into_iter().collect(),
                     })
                 }
                 RawCand::Dungeon {
@@ -1539,7 +1572,7 @@ pub fn plan_seed_finder(
                             None
                         },
                         thieving_advisory: None,
-                        seed_rates,
+                        seed_rates: seed_rates.into_iter().collect(),
                     })
                 }
             }
@@ -2396,5 +2429,91 @@ mod tests {
                 .is_some_and(|n| !n.contains("Lethal")),
             "best_single for safe-covered SeedA must not pick lethal source: {seed_a_summary:?}"
         );
+    }
+
+    #[test]
+    fn project_items_to_seeds_picks_deterministic_via_container_and_requests_saturate() {
+        let targets: HashSet<String> = ["s:Main".into(), "s:Tied".into()].into_iter().collect();
+        for _ in 0..20 {
+            let mut items = HashMap::new();
+            items.insert("c:Low".into(), 1.0);
+            items.insert("c:High".into(), 10.0);
+            items.insert("c:TieA".into(), 5.0);
+            items.insert("c:TieZ".into(), 5.0);
+            let mut openables: HashMap<String, (String, HashMap<String, f64>)> = HashMap::new();
+            openables.insert(
+                "c:Low".into(),
+                (
+                    "Low Nest".into(),
+                    [("s:Main".into(), 1.0)].into_iter().collect(),
+                ),
+            );
+            openables.insert(
+                "c:High".into(),
+                (
+                    "High Nest".into(),
+                    [("s:Main".into(), 1.0)].into_iter().collect(),
+                ),
+            );
+            openables.insert(
+                "c:TieA".into(),
+                (
+                    "Alpha Nest".into(),
+                    [("s:Tied".into(), 1.0)].into_iter().collect(),
+                ),
+            );
+            openables.insert(
+                "c:TieZ".into(),
+                (
+                    "Zeta Nest".into(),
+                    [("s:Tied".into(), 1.0)].into_iter().collect(),
+                ),
+            );
+            let projected = project_items_to_seeds(&items, &targets, &openables);
+            assert_eq!(projected["s:Main"].1.as_deref(), Some("High Nest"));
+            assert!((projected["s:Main"].0 - 11.0).abs() < 1e-9);
+            assert_eq!(projected["s:Tied"].1.as_deref(), Some("Alpha Nest"));
+            assert!((projected["s:Tied"].0 - 10.0).abs() < 1e-9);
+        }
+
+        // Duplicate SeedFinderRequest targets summing past u64::MAX must saturate, never panic/wrap.
+        let mut catalog = GameCatalog::default();
+        catalog.items.insert(
+            "test:SeedA".into(),
+            mi2_data::Item {
+                id: "test:SeedA".into(),
+                display_name: "SeedA".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "MelvorBase:GoldPieces".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        let req = SeedFinderRequest {
+            profile: PlayerProfile::default(),
+            targets: vec![
+                SeedTargetQty {
+                    item_id: "test:SeedA".into(),
+                    quantity: u64::MAX,
+                },
+                SeedTargetQty {
+                    item_id: "test:SeedA".into(),
+                    quantity: 5,
+                },
+            ],
+            use_bank_stock: false,
+            allow_shop_purchases: false,
+            include_locked: false,
+            min_thieving_success_chance: None,
+        };
+        let rep = plan_seed_finder(&catalog, &req, None, &SimJobToken::new())
+            .expect("saturating target sum must not panic");
+        assert_eq!(rep.seed_summaries[0].requested_quantity, u64::MAX);
     }
 }

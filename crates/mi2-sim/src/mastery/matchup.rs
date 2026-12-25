@@ -467,8 +467,8 @@ pub(super) fn measure(
     let hours = profile
         .afk_schedule
         .block_hours()
-        .first()
-        .copied()
+        .into_iter()
+        .find(|h| h.is_finite() && *h > 0.0)
         .unwrap_or(1.0)
         .clamp(0.05, 720.0);
     let cfg = CombatSimConfig {
@@ -549,7 +549,7 @@ pub(super) fn measure(
         for (id, n) in out.mastery_increments {
             *rate.combat_counters.entry(id).or_default() += n as f64;
         }
-        for (id, n) in draw.paid.into_iter().chain(draw.fees) {
+        for (id, n) in draw.paid.into_iter().chain(draw.fee_deficits) {
             *rate.inputs.per_hour.entry(id).or_default() += n as f64;
         }
         for (id, n) in held {
@@ -569,6 +569,9 @@ pub(super) fn measure(
                 *rate.items_per_hr.entry(id).or_default() += n as f64;
             }
         }
+    }
+    if !(elapsed.is_finite() && elapsed > 0.0) {
+        return Ok(None);
     }
     for value in rate
         .combat_counters
@@ -827,5 +830,128 @@ mod tests {
         }
         assert_eq!(counts, [17, 17]);
         assert_eq!(blocked, 33);
+    }
+
+    #[test]
+    fn measure_with_nan_schedule_and_subnormal_ranch_quote_stay_finite() {
+        let mut profile = PlayerProfile::default();
+        profile.afk_schedule = mi2_data::profile::AfkSchedule::Repeating(vec![f64::NAN, 0.0]);
+        let mut catalog = GameCatalog::default();
+        let target = CombatTarget::Enemy("missing".into());
+        let res = measure(
+            &catalog,
+            &profile,
+            "MelvorBase:Attack",
+            &target,
+            None,
+            1,
+            None,
+            &SimJobToken::new(),
+        );
+        assert!(res.expect("measure should succeed").is_none());
+
+        // `supplies::Estimator::quote` with subnormal 1e-310 schedule and bill.hours > 0
+        // must stay finite when entering the ranch_start check-in alignment block.
+        catalog.items.insert(
+            "test:Part".into(),
+            mi2_data::Item {
+                id: "test:Part".into(),
+                display_name: "Test Part".into(),
+                display_name_plural: None,
+                description: None,
+                icon: String::new(),
+                sells_for: mi2_data::CurrencyQty {
+                    currency_id: "GP".into(),
+                    quantity: 1,
+                },
+                capabilities: Default::default(),
+                bank_tags: vec![],
+                ignore_completion: false,
+            },
+        );
+        catalog.artisan_recipes.insert(
+            "test:MakePart".into(),
+            mi2_data::ArtisanRecipe {
+                id: "test:MakePart".into(),
+                skill_id: "MelvorBase:Smithing".into(),
+                display_name: "Make Part".into(),
+                icon: String::new(),
+                category: None,
+                subcategory: None,
+                base_experience: 1.0,
+                base_interval: 1000.0,
+                steps: 1,
+                ingredients: Default::default(),
+                products: vec![mi2_data::ChanceItemQty {
+                    item_id: "test:Part".into(),
+                    quantity: 1,
+                    chance: 1.0,
+                    is_collectable: false,
+                }],
+                requirements: vec![],
+                display_requirements: vec![],
+                goal_categories: vec![],
+            },
+        );
+        catalog.acquisition_index = mi2_data::acquisition::AcquisitionIndex::build(&catalog);
+        // `supplies::Estimator::quote` with valid schedule and huge/infinite `ranch_start`
+        // enters the check-in alignment block with bill.hours > 0 and stays finite (avoiding
+        // `1e307 / 0.01 -> +Inf` overflow).
+        let valid_sched_profile = PlayerProfile {
+            afk_schedule: mi2_data::profile::AfkSchedule::SingleWindow {
+                hours: 0.01,
+                offline_cap_hours: None,
+            },
+            ..Default::default()
+        };
+        let token = SimJobToken::new();
+        let mut valid_est =
+            super::supplies::Estimator::new(&catalog, &valid_sched_profile, false, None, &token);
+        let bill = valid_est
+            .quote(
+                &super::supplies::Inputs {
+                    per_hour: BTreeMap::from([("test:Part".into(), 10.0)]),
+                    ranch_start: Some(1e307),
+                    ..Default::default()
+                },
+                1.0,
+            )
+            .expect("artisan bill");
+        assert!(bill.hours.is_finite() && bill.hours > 0.0);
+
+        let inf_bill = valid_est
+            .quote(
+                &super::supplies::Inputs {
+                    per_hour: BTreeMap::from([("test:Part".into(), 10.0)]),
+                    ranch_start: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+                1.0,
+            )
+            .expect("infinite ranch_start bill");
+        assert!(inf_bill.hours.is_finite() && inf_bill.hours > 0.0);
+
+        // Subnormal 1e-310 schedule fails Clock::new cleanly without panicking or hanging.
+        let sub_profile = PlayerProfile {
+            afk_schedule: mi2_data::profile::AfkSchedule::SingleWindow {
+                hours: 1e-310,
+                offline_cap_hours: None,
+            },
+            ..Default::default()
+        };
+        let mut sub_est =
+            super::supplies::Estimator::new(&catalog, &sub_profile, false, None, &token);
+        assert!(
+            sub_est
+                .quote(
+                    &super::supplies::Inputs {
+                        per_hour: BTreeMap::from([("test:Part".into(), 10.0)]),
+                        ranch_start: Some(0.0),
+                        ..Default::default()
+                    },
+                    1.0,
+                )
+                .is_none()
+        );
     }
 }

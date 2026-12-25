@@ -790,6 +790,9 @@ pub fn evaluate_afk_schedule_plan(
         .map(|(k, v)| (k, v * day_scale))
         .collect();
 
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
     Ok(AfkScheduleEvaluation {
         blocks: block_reports,
         cycle_hours,
@@ -1401,6 +1404,9 @@ fn simulate_single_block(
                         false,
                     );
                     let res = &draw.result;
+                    if res.stop_reason == CombatStopReason::Cancelled || token.is_cancelled() {
+                        return Err(SimError::Cancelled);
+                    }
                     let depleted_any = any_deplete_consumable_exhausted(
                         catalog,
                         Some(&ledgers.states[0].profile),
@@ -1446,7 +1452,7 @@ fn simulate_single_block(
                         }
                         // Replay the same draw. Rerolling only depleted trials replaces the expensive tail.
                         let mut rng_u = Xoshiro256PlusPlus::seed_from_u64(trial_seed);
-                        Some(fight::Draw::run(
+                        let res_u_draw = fight::Draw::run(
                             catalog,
                             block_profile,
                             &inf_loadout,
@@ -1456,11 +1462,20 @@ fn simulate_single_block(
                             &cfg_unbounded,
                             &mut rng_u,
                             true,
-                        ))
+                        );
+                        if res_u_draw.result.stop_reason == CombatStopReason::Cancelled
+                            || token.is_cancelled()
+                        {
+                            return Err(SimError::Cancelled);
+                        }
+                        Some(res_u_draw)
                     };
                     Ok((draw, res_u))
                 })
                 .collect::<Result<Vec<_>, SimError>>()?;
+            if token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
 
             for ((draw, res_u_opt), change) in combat_results.into_iter().zip(&mut changes) {
                 let res = &draw.result;
@@ -1971,6 +1986,9 @@ fn profile_step_fast(
                 true,
             );
             let res = &draw.result;
+            if res.stop_reason == CombatStopReason::Cancelled || token.is_cancelled() {
+                return Err(SimError::Cancelled);
+            }
             let h = res.elapsed_hours.max(1e-6);
             let mut gp = 0.0;
             for (iid, &q) in &res.items_looted {
@@ -3095,6 +3113,9 @@ pub(crate) fn optimize_afk_schedule_for_plan(
             total_xp_cycle,
         );
 
+        if token.is_cancelled() {
+            return Err(SimError::Cancelled);
+        }
         Ok(AfkScheduleEvaluation {
             blocks: block_reports,
             cycle_hours: eval_cycle_hours,
@@ -3194,6 +3215,9 @@ pub(crate) fn optimize_afk_schedule_for_plan(
         best_eval.true_total_xp_per_day - baseline_eval.true_total_xp_per_day;
     let net_gp_per_day_gain = best_eval.true_net_gp_per_day - baseline_eval.true_net_gp_per_day;
 
+    if token.is_cancelled() {
+        return Err(SimError::Cancelled);
+    }
     Ok(AfkScheduleReport {
         schedule: schedule.clone(),
         offline_cap_hours: offline_cap,
