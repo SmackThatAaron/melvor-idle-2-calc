@@ -15,6 +15,16 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.20",
+    date: "2026-12-25",
+    title: "Ranching DLL parity fix & full-workspace verified hardening release",
+    highlights: [
+      "Restored exact GamesByMalcs.Melvor2.dll ActiveRanchingAnimal.UpdateHunger() parity: Ranching feed ticks fire AnimalFed before FoodPreservationChance/TryConsumeFood and debit unmodified Recipe.Eats quantities (matching live game behavior and passive_audit).",
+      "Includes all Cycle 2 hardening sweep fixes across lock poison recovery, cancellation safety, non-finite stat/XP/weight sanitization, Slayer fee deficits & fractional rounding, deterministic Seed Finder & schema warnings, planner clock bounds, foreground simulation slot arbitration, localStorage validation, and release CI workflows.",
+      "Updated simCache to v44 so cached results from earlier simulator builds are invalidated cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.19",
     date: "2026-12-25",
     title: "Cycle 2 hardening sweep: lock poison recovery, cancellation safety, stat/XP/weight sanitization, planner/Slayer accuracy & UI/CI hardening",
