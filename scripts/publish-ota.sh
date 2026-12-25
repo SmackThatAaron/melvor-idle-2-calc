@@ -212,6 +212,7 @@ LINUX_REL_PATH="/releases/v${VERSION}/${LINUX_ARTIFACT}"
 LINUX_URL="${OTA_BASE_URL}${LINUX_REL_PATH}"
 
 # 2. Windows NSIS Installer (via --with-windows or --windows-dir; or explicit --allow-linux-only)
+WIN_LOCAL_UPLOAD=0
 WIN_ARTIFACT=""
 WIN_SIG_PATH=""
 WIN_SHA256=""
@@ -254,6 +255,7 @@ if [[ -n "$WINDOWS_DIR" ]]; then
     echo "ERROR: Signed Windows installer (*-setup.exe + .sig) not found in $WINDOWS_DIR" >&2
     exit 1
   fi
+  WIN_LOCAL_UPLOAD=1
   WIN_ARTIFACT="MelvorIdle2Calculator_${VERSION}_x64-setup.exe"
   cp "$WIN_EXE_SRC" "$TMP_DIR/$WIN_ARTIFACT"
   cp "$WIN_SIG_SRC" "$TMP_DIR/${WIN_ARTIFACT}.sig"
@@ -266,6 +268,7 @@ if [[ -n "$WINDOWS_DIR" ]]; then
 fi
 
 # 2b. macOS DMG + signed updater bundle (.app.tar.gz + .sig)
+MACOS_LOCAL_UPLOAD=0
 MACOS_DMG_ARTIFACT=""
 MACOS_UPDATER_ARTIFACT=""
 MACOS_SIG_PATH=""
@@ -325,6 +328,7 @@ if [[ -n "$MACOS_DIR" ]]; then
     MAC_ARCH="x86_64"
     MACOS_PLATFORMS="darwin-x86_64"
   fi
+  MACOS_LOCAL_UPLOAD=1
   MACOS_DMG_ARTIFACT="MelvorIdle2Calculator_${VERSION}_${MAC_ARCH}.dmg"
   MACOS_UPDATER_ARTIFACT="MelvorIdle2Calculator_${VERSION}_${MAC_ARCH}.app.tar.gz"
   cp "$MAC_DMG_SRC" "$TMP_DIR/$MACOS_DMG_ARTIFACT"
@@ -423,6 +427,148 @@ manifest = {
 pathlib.Path(out_path).write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
+hydrate_remote_artifact() {
+  local release_dir="$1"
+  local candidate="$2"
+  local fallback_glob="${3:-}"
+  ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" \
+    "RELEASE_DIR='${release_dir}' CANDIDATE='${candidate}' FALLBACK_GLOB='${fallback_glob}' sh -eu" <<'REMOTE_SH' 2>/dev/null || true
+if [ ! -d "$RELEASE_DIR" ]; then
+  exit 1
+fi
+TARGET=""
+if [ -n "$CANDIDATE" ] && [ -f "$RELEASE_DIR/$CANDIDATE" ]; then
+  TARGET="$CANDIDATE"
+elif [ -n "$FALLBACK_GLOB" ]; then
+  for p in "$RELEASE_DIR"/$FALLBACK_GLOB; do
+    if [ -f "$p" ]; then
+      base="${p##*/}"
+      case "$base" in
+        *universal*) TARGET="$base"; break ;;
+      esac
+      if [ -z "$TARGET" ]; then
+        TARGET="$base"
+      fi
+    fi
+  done
+fi
+if [ -z "$TARGET" ] || [ ! -f "$RELEASE_DIR/$TARGET" ]; then
+  exit 1
+fi
+FILE_PATH="$RELEASE_DIR/$TARGET"
+BYTES="$(stat -c '%s' "$FILE_PATH" 2>/dev/null || stat -f '%z' "$FILE_PATH" 2>/dev/null || wc -c < "$FILE_PATH" | tr -d '[:space:]')"
+SHA=""
+if [ -f "${FILE_PATH}.sha256" ]; then
+  SHA="$(awk 'NR==1 {print $1; exit}' "${FILE_PATH}.sha256" 2>/dev/null || true)"
+fi
+if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA="$(sha256sum "$FILE_PATH" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA="$(shasum -a 256 "$FILE_PATH" | awk '{print $1}')"
+  else
+    exit 1
+  fi
+fi
+printf '%s\n%s\n%s\n' "$TARGET" "$BYTES" "$SHA"
+REMOTE_SH
+}
+
+SKIP_INDEX_UPLOAD=0
+PRESERVED_WIN_URL=""
+PRESERVED_MAC_UPDATER_URL=""
+if [[ -z "$WIN_ARTIFACT" || -z "$MACOS_DMG_ARTIFACT" ]]; then
+  {
+    IFS= read -r PRESERVED_WIN_URL || true
+    IFS= read -r PRESERVED_MAC_UPDATER_URL || true
+  } < <(python3 - "$TMP_DIR/latest.json" "$WIN_ARTIFACT" "$MACOS_DMG_ARTIFACT" <<'PY'
+import json, pathlib, sys
+latest_path, win_art, mac_art = sys.argv[1:]
+manifest = json.loads(pathlib.Path(latest_path).read_text())
+plats = manifest.get("platforms") or {}
+win_url = ""
+if not win_art:
+    entry = plats.get("windows-x86_64")
+    if isinstance(entry, dict) and isinstance(entry.get("url"), str):
+        win_url = entry["url"].strip()
+mac_url = ""
+if not mac_art:
+    for plat in ("darwin-aarch64", "darwin-x86_64"):
+        entry = plats.get(plat)
+        if isinstance(entry, dict) and isinstance(entry.get("url"), str) and entry["url"].strip():
+            mac_url = entry["url"].strip()
+            break
+print(win_url)
+print(mac_url)
+PY
+  )
+fi
+
+if [[ -z "$WIN_ARTIFACT" && -n "$PRESERVED_WIN_URL" ]]; then
+  CANDIDATE_WIN_ART="$(python3 - "$PRESERVED_WIN_URL" <<'PY'
+import posixpath, sys, urllib.parse
+print(posixpath.basename(urllib.parse.urlparse(sys.argv[1]).path))
+PY
+  )"
+  HYDRATED_NAME=""
+  HYDRATED_BYTES=""
+  HYDRATED_SHA256=""
+  if [[ "$CANDIDATE_WIN_ART" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    {
+      IFS= read -r HYDRATED_NAME || true
+      IFS= read -r HYDRATED_BYTES || true
+      IFS= read -r HYDRATED_SHA256 || true
+    } < <(hydrate_remote_artifact "${OTA_REMOTE_DIR}/releases/v${VERSION}" "$CANDIDATE_WIN_ART" "")
+  fi
+  if [[ "$HYDRATED_NAME" =~ ^[A-Za-z0-9._-]+$ && "$HYDRATED_BYTES" =~ ^[0-9]+$ && "$HYDRATED_BYTES" -gt 0 && "$HYDRATED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    WIN_ARTIFACT="$HYDRATED_NAME"
+    WIN_SHA256="$HYDRATED_SHA256"
+    WIN_SIZE_MIB="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.1f} MiB")' "$HYDRATED_BYTES")"
+    WIN_REL_PATH="/releases/v${VERSION}/${WIN_ARTIFACT}"
+    WIN_URL="$PRESERVED_WIN_URL"
+    echo "INFO: Hydrated preserved same-version Windows artifact (${WIN_ARTIFACT}, ${WIN_SIZE_MIB}) for index.html." >&2
+  else
+    SKIP_INDEX_UPLOAD=1
+    echo "WARNING: Failed to hydrate preserved Windows artifact metadata from remote; will skip index.html upload." >&2
+  fi
+fi
+
+if [[ -z "$MACOS_DMG_ARTIFACT" && -n "$PRESERVED_MAC_UPDATER_URL" ]]; then
+  CANDIDATE_MAC_UPDATER="$(python3 - "$PRESERVED_MAC_UPDATER_URL" <<'PY'
+import posixpath, sys, urllib.parse
+print(posixpath.basename(urllib.parse.urlparse(sys.argv[1]).path))
+PY
+  )"
+  CANDIDATE_MAC_DMG=""
+  if [[ "$CANDIDATE_MAC_UPDATER" == *.app.tar.gz ]]; then
+    CANDIDATE_MAC_DMG="${CANDIDATE_MAC_UPDATER%.app.tar.gz}.dmg"
+  fi
+  HYDRATED_NAME=""
+  HYDRATED_BYTES=""
+  HYDRATED_SHA256=""
+  if [[ "$CANDIDATE_MAC_UPDATER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    {
+      IFS= read -r HYDRATED_NAME || true
+      IFS= read -r HYDRATED_BYTES || true
+      IFS= read -r HYDRATED_SHA256 || true
+    } < <(hydrate_remote_artifact "${OTA_REMOTE_DIR}/releases/v${VERSION}" "$CANDIDATE_MAC_DMG" "*.dmg")
+  fi
+  if [[ "$HYDRATED_NAME" =~ ^[A-Za-z0-9._-]+\.dmg$ && "$HYDRATED_BYTES" =~ ^[0-9]+$ && "$HYDRATED_BYTES" -gt 0 && "$HYDRATED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    MACOS_DMG_ARTIFACT="$HYDRATED_NAME"
+    MACOS_UPDATER_ARTIFACT="$CANDIDATE_MAC_UPDATER"
+    MACOS_SHA256="$HYDRATED_SHA256"
+    MACOS_SIZE_MIB="$(python3 -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.1f} MiB")' "$HYDRATED_BYTES")"
+    MACOS_DMG_REL_PATH="/releases/v${VERSION}/${MACOS_DMG_ARTIFACT}"
+    MACOS_UPDATER_REL_PATH="/releases/v${VERSION}/${MACOS_UPDATER_ARTIFACT}"
+    MACOS_DMG_URL="${OTA_BASE_URL}${MACOS_DMG_REL_PATH}"
+    MACOS_UPDATER_URL="$PRESERVED_MAC_UPDATER_URL"
+    echo "INFO: Hydrated preserved same-version macOS artifact (${MACOS_DMG_ARTIFACT}, ${MACOS_SIZE_MIB}) for index.html." >&2
+  else
+    SKIP_INDEX_UPLOAD=1
+    echo "WARNING: Failed to hydrate preserved macOS artifact metadata from remote; will skip index.html upload." >&2
+  fi
+fi
+
 # 4. Generate direct download redirect files for nginx (/download/linux, /download/windows, /download/macos)
 echo "return 302 ${LINUX_URL};" > "$TMP_DIR/download-linux.conf"
 if [[ -n "$WIN_URL" ]]; then
@@ -433,6 +579,7 @@ if [[ -n "$MACOS_DMG_URL" ]]; then
 fi
 
 # 5. Generate public Download Landing Page (index.html)
+if [[ "$SKIP_INDEX_UPLOAD" -eq 0 ]]; then
 python3 - "$TMP_DIR/index.html" "$VERSION" "$RELEASE_NOTES" "$PUB_DATE" \
   "$LINUX_ARTIFACT" "$LINUX_REL_PATH" "$LINUX_SIZE_MIB" "$LINUX_SHA256" \
   "$WIN_ARTIFACT" "$WIN_REL_PATH" "$WIN_SIZE_MIB" "$WIN_SHA256" \
@@ -783,6 +930,7 @@ page = f"""<!doctype html>
 """
 pathlib.Path(out_path).write_text(page)
 PY
+fi
 
 echo "==> Publishing v${VERSION} to ${OTA_SSH_HOST}:${OTA_REMOTE_DIR}..."
 REMOTE_STAGE="$(ssh -o ConnectTimeout=10 "$OTA_SSH_HOST" "mkdir -p '${OTA_REMOTE_DIR}/releases/v${VERSION}' '${OTA_REMOTE_DIR}/assets' && d=\$(mktemp -d '${OTA_REMOTE_DIR}/.stage-v${VERSION}.XXXXXX') && mkdir -p \"\$d/releases\" \"\$d/root\" \"\$d/assets\" && printf '%s\n' \"\$d\"")"
@@ -793,14 +941,14 @@ UPLOAD_FILES=(
   "$TMP_DIR/${LINUX_ARTIFACT}.sig"
   "$TMP_DIR/${LINUX_ARTIFACT}.sha256"
 )
-if [[ -n "$WIN_ARTIFACT" ]]; then
+if [[ "$WIN_LOCAL_UPLOAD" -eq 1 ]]; then
   UPLOAD_FILES+=(
     "$TMP_DIR/$WIN_ARTIFACT"
     "$TMP_DIR/${WIN_ARTIFACT}.sig"
     "$TMP_DIR/${WIN_ARTIFACT}.sha256"
   )
 fi
-if [[ -n "$MACOS_DMG_ARTIFACT" ]]; then
+if [[ "$MACOS_LOCAL_UPLOAD" -eq 1 ]]; then
   UPLOAD_FILES+=(
     "$TMP_DIR/$MACOS_DMG_ARTIFACT"
     "$TMP_DIR/${MACOS_DMG_ARTIFACT}.sha256"
@@ -849,9 +997,13 @@ PY
 ROOT_FILES=(
   "$TMP_DIR/latest.json"
   "$TMP_DIR/changelog.json"
-  "$TMP_DIR/index.html"
   "$TMP_DIR/download-linux.conf"
 )
+if [[ "$SKIP_INDEX_UPLOAD" -eq 0 ]]; then
+  ROOT_FILES+=("$TMP_DIR/index.html")
+else
+  echo "WARNING: Skipping index.html upload to preserve existing remote download page." >&2
+fi
 if [[ -f "$TMP_DIR/download-windows.conf" ]]; then
   ROOT_FILES+=("$TMP_DIR/download-windows.conf")
 fi

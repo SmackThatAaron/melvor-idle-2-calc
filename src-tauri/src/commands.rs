@@ -231,6 +231,7 @@ fn build_background_pool() -> Arc<rayon::ThreadPool> {
     let bg_threads = if cores >= 4 { (cores / 2).max(1) } else { 1 };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(bg_threads)
+        .stack_size(crate::WORKER_STACK_SIZE)
         .thread_name(|i| format!("mi2-rayon-bg-{i}"))
         .build()
         .expect("failed to build background Rayon thread pool");
@@ -1083,9 +1084,28 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let handle = std::thread::Builder::new()
+            .name("mi2-cmd-worker".to_string())
+            .stack_size(crate::WORKER_STACK_SIZE)
+            .spawn(f)
+            .map_err(|e| format!("failed to spawn command worker thread: {e}"))?;
+        match handle.join() {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    format!("command worker panicked: {s}")
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    format!("command worker panicked: {s}")
+                } else {
+                    "command worker panicked unexpectedly".to_string()
+                };
+                Err(msg)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("background task panicked or was cancelled: {e}"))?
 }
 
 #[tauri::command(rename_all = "snake_case")]

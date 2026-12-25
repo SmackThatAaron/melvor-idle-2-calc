@@ -79,7 +79,7 @@ function parseRanchUnlock(
 
 function buildEnclosureUpgradeGraph(
   strategy: GuideStrategy,
-  catalog?: Pick<CatalogIndexDto, "ranching_enclosures"> | null,
+  catalog?: Partial<Pick<CatalogIndexDto, "ranching_enclosures">> | null,
 ): Map<string, Set<string>> {
   const graph = new Map<string, Set<string>>();
   const addEdge = (fromId: string, toId: string) => {
@@ -144,10 +144,43 @@ function enclosureSatisfiesTarget(
   return false;
 }
 
+function isMasteryRankSatisfied(
+  profile: PlayerProfile,
+  skillId: string | null,
+  rankId: string,
+  masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
+): boolean {
+  const targetRank = masteryRanks?.find((r) => r.id === rankId);
+  const resolvedSkillId = skillId ?? targetRank?.skill_id ?? null;
+
+  const owned = resolvedSkillId
+    ? (profile.mastery_guild_ranks[resolvedSkillId] ?? [])
+    : Object.values(profile.mastery_guild_ranks).flat();
+
+  if (owned.includes(rankId)) return true;
+  if (!masteryRanks || !targetRank || !resolvedSkillId) return false;
+  if (targetRank.skill_id && targetRank.skill_id !== resolvedSkillId) return false;
+  if (!Number.isFinite(targetRank.point_percent_required)) return false;
+  if (targetRank.point_percent_required <= 0) return true;
+
+  for (const ownedId of owned) {
+    const ownedRank = masteryRanks.find((r) => r.id === ownedId);
+    if (
+      ownedRank &&
+      (!ownedRank.skill_id || ownedRank.skill_id === resolvedSkillId) &&
+      ownedRank.point_percent_required >= targetRank.point_percent_required
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isUnlockSatisfied(
   u: UnlockMilestone,
   profile: PlayerProfile,
   enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
+  masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
 ): boolean {
   if (u.id.startsWith("shop:")) {
     // Format: shop:<purchase_id>:<count>
@@ -164,9 +197,11 @@ function isUnlockSatisfied(
   }
   if (u.id.startsWith("guild:")) {
     const rankId = u.id.slice("guild:".length);
-    return Object.values(profile.mastery_guild_ranks).some((ranks) =>
-      ranks.includes(rankId),
-    );
+    const targetRank = masteryRanks?.find((r) => r.id === rankId);
+    const inferredSkillId =
+      targetRank?.skill_id ??
+      (targetRank && u.affected_skills.length === 1 ? u.affected_skills[0] : null);
+    return isMasteryRankSatisfied(profile, inferredSkillId, rankId, masteryRanks);
   }
   if (u.id.startsWith("quest:")) {
     const qid = u.id.slice("quest:".length);
@@ -250,16 +285,21 @@ function isPhaseDone(
   phase: GuidePhase,
   profile: PlayerProfile,
   enclosureUpgrades: ReadonlyMap<string, ReadonlySet<string>>,
+  masteryRanks?: CatalogIndexDto["mastery_guild_ranks"],
 ): boolean {
   const checkpoints = Object.entries(phase.target_checkpoints);
   const advances = Object.entries(phase.skills_advanced);
   const unlocks = phase.unlocks_gained;
 
   if (phase.kind === "Mastery" && unlocks.length > 0) {
-    return unlocks.every((u) => isUnlockSatisfied(u, profile, enclosureUpgrades));
+    return unlocks.every((u) =>
+      isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
+    );
   }
   if (unlocks.length > 0 && checkpoints.length === 0 && advances.length === 0) {
-    return unlocks.every((u) => isUnlockSatisfied(u, profile, enclosureUpgrades));
+    return unlocks.every((u) =>
+      isUnlockSatisfied(u, profile, enclosureUpgrades, masteryRanks),
+    );
   }
   if (checkpoints.length > 0) {
     return checkpoints.every(
@@ -398,7 +438,9 @@ export function syncGuideWithProfile(
   profile: PlayerProfile,
   pinnedRecord: PinnedGuideRecord | null,
   masteryTargets: Record<string, string> = {},
-  catalog?: Pick<CatalogIndexDto, "ranching_enclosures"> | null,
+  catalog?: Partial<
+    Pick<CatalogIndexDto, "ranching_enclosures" | "mastery_guild_ranks">
+  > | null,
 ): GuideSyncState {
   const phaseStatus: Record<string, PhaseSyncStatus> = {};
   let completedPhases = 0;
@@ -410,15 +452,16 @@ export function syncGuideWithProfile(
   const levelsMet = Object.entries(targets).every(
     ([sid, lvl]) => (profile.skills[sid]?.level ?? 1) >= lvl,
   );
+  const masteryRanks = catalog?.mastery_guild_ranks;
   const masteriesMet = Object.entries(masteryTargets).every(([sid, rankId]) =>
-    (profile.mastery_guild_ranks[sid] ?? []).includes(rankId),
+    isMasteryRankSatisfied(profile, sid, rankId, masteryRanks),
   );
   const allTargetsReached =
     (hasLevelTargets || hasMasteryTargets) && levelsMet && masteriesMet;
 
   const enclosureUpgrades = buildEnclosureUpgradeGraph(strategy, catalog);
   const rawDone = strategy.macro_phases.map((p) =>
-    isPhaseDone(p, profile, enclosureUpgrades),
+    isPhaseDone(p, profile, enclosureUpgrades, masteryRanks),
   );
   let seenLaterDone = allTargetsReached;
   const effectiveDone = new Array<boolean>(rawDone.length).fill(false);

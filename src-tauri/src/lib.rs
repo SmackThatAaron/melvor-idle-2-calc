@@ -9,6 +9,8 @@ use tauri::Emitter;
 
 use crate::commands::{AppPaths, AppState};
 
+pub const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 pub fn run() {
     // Reserve one logical core for WebView/UI/compositor responsiveness on 4+ core machines.
     let cores = std::thread::available_parallelism()
@@ -17,6 +19,7 @@ pub fn run() {
     let fg_threads = if cores >= 4 { cores - 1 } else { cores };
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(fg_threads)
+        .stack_size(WORKER_STACK_SIZE)
         .thread_name(|i| format!("mi2-rayon-fg-{i}"))
         .build_global();
 
@@ -38,6 +41,7 @@ pub fn run() {
             let state = Arc::clone(&startup_state);
             let _ = std::thread::Builder::new()
                 .name("mi2-startup-sync".to_string())
+                .stack_size(WORKER_STACK_SIZE)
                 .spawn(move || {
                     let _ = state.initialize_on_startup();
                     let latest = state.get_sync_status_core();

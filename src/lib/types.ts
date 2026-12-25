@@ -3040,8 +3040,7 @@ function evaluateSingleRequirement(
     if (
       cur === 0 &&
       k.ItemStatistic.statistic_id === "MelvorBase:BankItemFound" &&
-      (profile.discovered_items.includes(k.ItemStatistic.item_id) ||
-        isItemOwnedInPool(profile.owned_pool, k.ItemStatistic.item_id))
+      profile.discovered_items.includes(k.ItemStatistic.item_id)
     ) {
       cur = 1;
     }

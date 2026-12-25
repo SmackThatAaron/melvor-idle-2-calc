@@ -2325,3 +2325,27 @@ fn list_farming_seeds_clears_unresolved_and_missing_artwork_icons() {
         "missing_artwork icon must be cleared to empty string"
     );
 }
+
+#[test]
+fn worker_stack_size_is_8mib_and_bg_pool_handles_deep_stack() {
+    assert_eq!(mi2_tauri::WORKER_STACK_SIZE, 8 * 1024 * 1024);
+
+    fn recurse_stack(depth: u8) -> u8 {
+        let mut buf = [0u8; 64 * 1024];
+        buf[usize::from(depth)] = depth;
+        let viewed = std::hint::black_box(buf.as_slice());
+        if depth == 0 {
+            viewed[0]
+        } else {
+            let child = recurse_stack(depth - 1);
+            child.wrapping_add(viewed[usize::from(depth)])
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state = AppState::new(temp_app_paths(&tmp));
+    // 49 frames * 64 KiB = ~3.1 MiB of live stack, safely inside the 8 MiB worker stack.
+    let checksum = state.bg_pool().install(|| recurse_stack(48));
+    let expected = (0u8..=48u8).fold(0u8, u8::wrapping_add);
+    assert_eq!(checksum, expected);
+}

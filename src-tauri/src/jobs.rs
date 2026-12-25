@@ -472,7 +472,9 @@ impl JobCoordinator {
         ctrl.wait_emit_barrier();
         let job_id = token.generation();
 
-        let builder = thread::Builder::new().name(format!("mi2-sim-chain-{job_id}"));
+        let builder = thread::Builder::new()
+            .name(format!("mi2-sim-chain-{job_id}"))
+            .stack_size(crate::WORKER_STACK_SIZE);
         let worker = move || {
             if token.is_cancelled() {
                 return JobOutcome::Cancelled;
@@ -623,7 +625,9 @@ impl JobCoordinator {
         ctrl.wait_emit_barrier();
         let job_id = token.generation();
 
-        let builder = thread::Builder::new().name(format!("mi2-sim-rankings-{job_id}"));
+        let builder = thread::Builder::new()
+            .name(format!("mi2-sim-rankings-{job_id}"))
+            .stack_size(crate::WORKER_STACK_SIZE);
         let worker = move || {
             if token.is_cancelled() {
                 return JobOutcome::Cancelled;

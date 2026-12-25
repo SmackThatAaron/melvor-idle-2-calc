@@ -1025,25 +1025,35 @@ export function RankingsView({
   // our key (e.g. user clicked Cancel on prewarm), launch it cleanly in the foreground or settle.
   useEffect(() => {
     if (!catalog) return;
+    let active = true;
     const expectedKey = requestKey;
-    return subscribeBackgroundSimKey((activeBgKey) => {
+    const unsubscribe = subscribeBackgroundSimKey((activeBgKey) => {
       if (
         attachedToBackgroundKeyRef.current === expectedKey &&
         activeBgKey !== expectedKey &&
         isScanningRef.current
       ) {
         attachedToBackgroundKeyRef.current = null;
+        const seq = launchSeqRef.current;
         queueMicrotask(() => {
           if (
-            isMountedRef.current &&
-            isScanningRef.current &&
-            getCachedRankings(expectedKey) === null
+            !active ||
+            !isMountedRef.current ||
+            !isScanningRef.current ||
+            seq !== launchSeqRef.current ||
+            requestKeyRef.current !== expectedKey ||
+            getCachedRankings(expectedKey) !== null
           ) {
-            void launchRankings(rankingRequest);
+            return;
           }
+          void launchRankings(rankingRequest);
         });
       }
     });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [catalog, requestKey, rankingRequest, launchRankings]);
 
   const stopLocalScanState = useCallback(() => {

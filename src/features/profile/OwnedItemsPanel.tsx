@@ -214,6 +214,12 @@ export function OwnedItemsPanel({
 
   const displayedItems = filteredItems.slice(0, visibleLimit);
 
+  const withDiscoveredItem = (itemId: string): string[] => {
+    const existing = profile.discovered_items ?? [];
+    if (existing.includes(itemId)) return existing;
+    return Array.from(new Set([...existing, itemId])).sort();
+  };
+
   const setOwnedItem = (itemId: string, owned: boolean) => {
     const set = new Set(profile.owned_pool.owned_items);
     const nextBank = { ...profile.owned_pool.bank_quantities };
@@ -222,6 +228,7 @@ export function OwnedItemsPanel({
       set.add(itemId);
       onChangeProfile({
         ...profile,
+        discovered_items: withDiscoveredItem(itemId),
         owned_pool: {
           ...profile.owned_pool,
           owned_items: Array.from(set).sort(),
@@ -261,6 +268,7 @@ export function OwnedItemsPanel({
     }
     onChangeProfile({
       ...profile,
+      ...(qty > 0 ? { discovered_items: withDiscoveredItem(itemId) } : {}),
       owned_pool: {
         ...profile.owned_pool,
         consumable_quantities: next,
@@ -281,6 +289,7 @@ export function OwnedItemsPanel({
     }
     onChangeProfile({
       ...profile,
+      ...(qty > 0 ? { discovered_items: withDiscoveredItem(itemId) } : {}),
       owned_pool: {
         ...profile.owned_pool,
         bank_quantities: nextBank,
