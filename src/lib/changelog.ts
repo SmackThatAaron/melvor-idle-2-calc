@@ -15,6 +15,17 @@ const LAST_SEEN_VERSION_KEY = "mi2.lastSeenAppVersion.v1";
  */
 export const BUILTIN_RELEASE_NOTES: ReleaseNoteEntry[] = [
   {
+    version: "0.1.19",
+    date: "2026-12-25",
+    title: "Cycle 2 hardening sweep: lock poison recovery, cancellation safety, stat/XP/weight sanitization, planner/Slayer accuracy & UI/CI hardening",
+    highlights: [
+      "Simulator concurrency & cancellation hardening: replaced all remaining production lock unwraps with clean poison recovery and coupled state resets across probes, caches, planner, quests, and mastery; fixed swallowed mid-trial cancellations in Mastery projections and AFK Schedule combat replay; and prevented cancelled route plans from poisoning shared OnceLock cells.",
+      "Stats, skills, Slayer, Seed Finder & planner accuracy: deduplicated bare toolbelt items across multi-slot toolbelts, sanitized non-finite XP, modifiers, clamps, weather/day weights, and durations consistently across skills, stats, and Thieving advisory, switched Mastery Rush Slayer fee pricing from gross fees to net fee deficits, fixed fractional Slayer currency rounding and Ranching treat reservation syncing, preserved UnsafeRoute errors through shop funding, made Seed Finder container attribution and schema warnings deterministic, and bounded planner clock precision-loss loops.",
+      "Frontend, cache & release CI hardening: eliminated foreground simulation slot leaks in CombatLabView and LoadoutBuilder, validated persisted route history, pinned guides, and planner cache entries against malformed localStorage data, replaced unguarded JSON.parse in PlannerView encounter selection, tightened GitHub release workflow permissions, tag-version checks, and Windows NSIS artifact staging, and made scripts/coverage-report.sh Bash 3.2-compatible.",
+      "Updated simCache to v43 so cached results from earlier simulator builds are invalidated cleanly on upgrade.",
+    ],
+  },
+  {
     version: "0.1.18",
     date: "2026-12-25",
     title: "Codebase hardening sweep: parser/symlink security, hunting DAG & passive accuracy, startup panic recovery & race fixes",

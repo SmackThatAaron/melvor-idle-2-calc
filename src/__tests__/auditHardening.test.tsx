@@ -2141,7 +2141,7 @@ describe("W4 frontend audit hardening regressions", () => {
       catalog,
     );
     localStorage.setItem(
-      "mi2.simCache.v42.planner",
+      "mi2.simCache.v43.planner",
       JSON.stringify([{ key: cacheKey, profileId: profile.id, savedAtMs: Date.now(), value: null }]),
     );
     expect(lookupPlanner(cacheKey, profile)).toBeNull();
