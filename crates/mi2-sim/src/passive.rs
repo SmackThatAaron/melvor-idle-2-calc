@@ -1828,28 +1828,15 @@ fn compute_ranching_variant_stats(
         })
         .collect();
 
+    // Per `GamesByMalcs.Melvor2.dll` (`ActiveRanchingAnimal.UpdateHunger()` ->
+    // `TryConsumeFood(Recipe.Eats)` -> `GetFoodConsumptionTransaction(items)`), the live
+    // game debits unmodified `Recipe.Eats` rather than `Stats.Eats` (`FlatEatsQuantity` /
+    // `PercentEatsQuantity`). Matches `passive_audit.rs` and `catalog_feature_audit.rs`.
     let eats_costs = animal
         .eats
         .iter()
         .filter(|food| food.quantity > 0)
-        .map(|food| {
-            let item_ctx = ctx.clone().with_item(&food.item_id);
-            let [flat_eats, pct_eats] = component_values(
-                catalog,
-                profile,
-                loadout,
-                &item_ctx,
-                "MelvorBase:RanchingAction",
-                ["FlatEatsQuantity", "PercentEatsQuantity"],
-            );
-            let raw = (food.quantity as f64 + flat_eats) * (1.0 + pct_eats);
-            let qty = if raw.is_finite() {
-                raw.trunc().max(1.0) as u64
-            } else {
-                food.quantity.max(1) as u64
-            };
-            (food.item_id.clone(), qty)
-        })
+        .map(|food| (food.item_id.clone(), food.quantity as u64))
         .collect();
 
     let pct_ing = stats.component_value("MelvorBase:RanchingAction", "PercentIngredientCost");
@@ -7365,29 +7352,10 @@ fn simulate_ranching_allocation(
             if enclosures[e_idx].next_food_time <= next_t + TIME_EPS {
                 let animal_len = enclosures[e_idx].animals.len();
                 for a_idx in 0..animal_len {
-                    {
-                        let enc = &mut enclosures[e_idx];
-                        let a = &mut enc.animals[a_idx];
-                        let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
-                        if roll_chance(rng, vstats.food_preservation_chance) {
-                            // Preserved: hunger unchanged per DLL
-                        } else if try_consume_from_stock(
-                            demand.assume_infinite_inputs,
-                            stock,
-                            &vstats.eats_costs,
-                        ) {
-                            for (item_id, qty) in &vstats.eats_costs {
-                                add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
-                            }
-                            a.hunger = 1.0;
-                        } else {
-                            a.hunger = (a.hunger - 0.1).max(0.0);
-                        }
-                    }
-
                     // Per DLL `ActiveRanchingAnimal.UpdateHunger()`: `AnimalFed` (`GiantHoneycomb`)
-                    // fires UNCONDITIONALLY on every food timer tick for every active animal —
-                    // even grazing animals with empty `Eats` and even when food consumption fails!
+                    // fires BEFORE `RollChance(Stats.FoodPreservationChance)` and
+                    // `TryConsumeFood(Recipe.Eats)` — unconditionally on every food timer tick
+                    // for every active animal, even grazing animals with empty `Eats`.
                     if consumables.fire(
                         "MelvorBase:RanchingAnimalFed",
                         None,
@@ -7401,6 +7369,24 @@ fn simulate_ranching_allocation(
                         rng,
                     ) {
                         rebuild_ranching_stats(&mut enclosures, consumables);
+                    }
+
+                    let enc = &mut enclosures[e_idx];
+                    let a = &mut enc.animals[a_idx];
+                    let vstats = &enc.variant_stats[variant_index(a.variant_id.as_deref())];
+                    if roll_chance(rng, vstats.food_preservation_chance) {
+                        // Preserved: hunger unchanged per DLL
+                    } else if try_consume_from_stock(
+                        demand.assume_infinite_inputs,
+                        stock,
+                        &vstats.eats_costs,
+                    ) {
+                        for (item_id, qty) in &vstats.eats_costs {
+                            add_u64(&mut outcome.ingredients_consumed, item_id, *qty);
+                        }
+                        a.hunger = 1.0;
+                    } else {
+                        a.hunger = (a.hunger - 0.1).max(0.0);
                     }
                 }
                 let food_interval = enclosures[e_idx].enclosure_stats.food_interval_hours;

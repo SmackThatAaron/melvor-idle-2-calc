@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn ranching_has_stocked_inputs_honors_eats_modifiers_and_live_hunger() {
+    fn ranching_has_stocked_inputs_honors_base_eats_purchase_discounts_and_live_hunger() {
         use mi2_data::profile::{
             ConsumableSlotConfig, DepletionMode, RanchingAnimalSlot, RanchingAnimalSnapshot,
             RanchingEnclosureAssignment, RanchingLandSnapshot, RanchingSnapshot, SkillLoadout,
@@ -1417,6 +1417,16 @@ mod tests {
         use serde_json::json;
 
         let mut catalog = GameCatalog::default();
+        catalog.currencies.insert(
+            "MelvorBase:GoldPieces".into(),
+            mi2_data::Currency {
+                id: "MelvorBase:GoldPieces".into(),
+                display_name: "GP".into(),
+                display_name_short: "GP".into(),
+                icon: String::new(),
+                display_priority: 0,
+            },
+        );
         catalog.skills.insert(
             "MelvorBase:Ranching".into(),
             Skill {
@@ -1467,21 +1477,38 @@ mod tests {
             requirements: vec![],
             bonuses: Some(ModifierBundle {
                 global: vec![],
-                component: vec![ComponentModifier {
-                    stat: StatKey {
-                        stats_type: "MelvorBase:RanchingAction".into(),
-                        name: "PercentEatsQuantity".into(),
+                component: vec![
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:RanchingAction".into(),
+                            name: "PercentEatsQuantity".into(),
+                        },
+                        value: -0.10,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                            "Animal": null,
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
                     },
-                    value: -0.10,
-                    local_context: Some(json!({
-                        "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
-                        "Animal": null,
-                        "Item": null
-                    })),
-                    from_context: None,
-                    condition: None,
-                    scaling: None,
-                }],
+                    ComponentModifier {
+                        stat: StatKey {
+                            stats_type: "MelvorBase:RanchingAction".into(),
+                            name: "PercentIngredientCost".into(),
+                        },
+                        value: -0.50,
+                        local_context: Some(json!({
+                            "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                            "Animal": null,
+                            "Item": null
+                        })),
+                        from_context: None,
+                        condition: None,
+                        scaling: None,
+                    },
+                ],
                 combat_effect: vec![],
             }),
             can_equip_quantity: true,
@@ -1525,7 +1552,13 @@ mod tests {
                 icon: String::new(),
                 category: None,
                 base_experience: 10.0,
-                purchase_costs: CostBundle::default(),
+                purchase_costs: CostBundle {
+                    items: vec![],
+                    currencies: vec![mi2_data::CurrencyQty {
+                        currency_id: "MelvorBase:GoldPieces".into(),
+                        quantity: 10,
+                    }],
+                },
                 base_variant_interval: 0.0,
                 lifespan_interval: 36_000_000.0,
                 product_interval: 3_600_000.0,
@@ -1579,35 +1612,50 @@ mod tests {
             )
         };
 
-        // (a) -10% PercentEatsQuantity reduces Bee eats from 2 -> 1; 1 Leaf in bank must count as stocked.
-        let mut mod_profile = base_profile();
-        mod_profile.owned_pool.set_bank_quantity("test:Leaf", 1);
-        mod_profile
-            .owned_pool
-            .set_bank_quantity("test:Honeycomb", 1);
-        mod_profile.skill_loadouts.insert(
-            "MelvorBase:Ranching".into(),
-            SkillLoadout {
-                toolbelt: BTreeMap::from([("test:RanchUtil".into(), "test:Honeycomb".into())]),
-                extra_consumables: BTreeMap::from([(
-                    "test:RanchUtil".into(),
-                    ConsumableSlotConfig::new("test:Honeycomb", DepletionMode::SelfSustain),
-                )]),
-                ..Default::default()
-            },
-        );
-        let mod_plan = make_plan(&mod_profile);
+        // (a) Per DLL UpdateHunger(), -10% PercentEatsQuantity does NOT lower base Recipe.Eats = 2,
+        // so 1 Leaf + 10 GP with Honeycomb is NOT considered stocked.
+        let with_honeycomb = |leaves: u64, gp: i64| {
+            let mut p = base_profile();
+            p.owned_pool.set_bank_quantity("test:Leaf", leaves);
+            p.owned_pool.set_currency("MelvorBase:GoldPieces", gp);
+            p.owned_pool.set_bank_quantity("test:Honeycomb", 1);
+            p.skill_loadouts.insert(
+                "MelvorBase:Ranching".into(),
+                SkillLoadout {
+                    toolbelt: BTreeMap::from([("test:RanchUtil".into(), "test:Honeycomb".into())]),
+                    extra_consumables: BTreeMap::from([(
+                        "test:RanchUtil".into(),
+                        ConsumableSlotConfig::new("test:Honeycomb", DepletionMode::SelfSustain),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            p
+        };
+        let short_feed_profile = with_honeycomb(1, 10);
+        let short_feed_plan = make_plan(&short_feed_profile);
         assert!(
-            engine.has_stocked_inputs(&catalog, &mod_profile, &target, &mod_plan),
-            "R1-B-6: 1 Leaf with -10% PercentEatsQuantity (2 -> 1) must be considered stocked"
+            !engine.has_stocked_inputs(&catalog, &short_feed_profile, &target, &short_feed_plan),
+            "PercentEatsQuantity must NOT lower base Recipe.Eats = 2 per DLL UpdateHunger()"
         );
-        // Without Honeycomb, 1 Leaf is insufficient for base eats = 2.
+
+        // (b) -50% PercentIngredientCost discounts purchase_costs from 10 -> 5 GP, so 2 Leaves + 5 GP
+        // IS stocked with Honeycomb, and NOT stocked without Honeycomb.
+        let discounted_profile = with_honeycomb(2, 5);
+        let discounted_plan = make_plan(&discounted_profile);
+        assert!(
+            engine.has_stocked_inputs(&catalog, &discounted_profile, &target, &discounted_plan),
+            "2 Leaves + 5 GP with -50% PercentIngredientCost (10 -> 5 GP) must be stocked"
+        );
         let mut no_mod_profile = base_profile();
-        no_mod_profile.owned_pool.set_bank_quantity("test:Leaf", 1);
+        no_mod_profile.owned_pool.set_bank_quantity("test:Leaf", 2);
+        no_mod_profile
+            .owned_pool
+            .set_currency("MelvorBase:GoldPieces", 5);
         let no_mod_plan = make_plan(&no_mod_profile);
         assert!(
             !engine.has_stocked_inputs(&catalog, &no_mod_profile, &target, &no_mod_plan),
-            "R1-B-6: 1 Leaf without PercentEatsQuantity modifier must NOT satisfy base eats=2"
+            "2 Leaves + 5 GP without PercentIngredientCost modifier must NOT satisfy 10 GP cost"
         );
 
         // (b) Already-housed animal with hunger > 0.0 and 0 feed returns true; hunger == 0.0 returns false.

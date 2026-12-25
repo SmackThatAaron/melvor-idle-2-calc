@@ -329,11 +329,11 @@ fn make_ranching_profile() -> PlayerProfile {
 }
 
 #[test]
-fn test_h2_passive_1_ranching_eats_quantity_modifiers_and_mid_trial_depletion() {
+fn test_h2_passive_1_ranching_update_hunger_dll_parity_and_animal_fed_depletion() {
     let catalog = make_bee_ranching_catalog();
     let schedule = AfkSchedule::Continuous;
 
-    // 3.5h -> 3 hourly feed ticks (at t = 1h, 2h, 3h) for 1 Bee with base eats = 2 Flowers.
+    // 3.5h -> 3 hourly feed ticks (at t = 1h, 2h, 3h) for 1 Bee with base Recipe.Eats = 2 Flowers.
     let demand = PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 0)
         .with_duration_hours(3.5)
         .with_demand_id("bee_feed");
@@ -363,7 +363,8 @@ fn test_h2_passive_1_ranching_eats_quantity_modifiers_and_mid_trial_depletion() 
         "2-feed Bee without GiantHoneycomb must consume 6 Flowers across 3 feed ticks"
     );
 
-    // 2. Infinite GiantHoneycomb (-10% PercentEatsQuantity): trunc(2 * 0.9) = 1 Flower/tick -> 3 Flowers.
+    // 2. Infinite GiantHoneycomb (-10% PercentEatsQuantity): per DLL UpdateHunger() ->
+    // TryConsumeFood(Recipe.Eats), live Melvor 2 still debits unmodified Recipe.Eats = 6 Flowers.
     let mut inf_prof = make_ranching_profile();
     let mut inf_lo = SkillLoadout::default();
     inf_lo.toolbelt.insert(
@@ -396,11 +397,11 @@ fn test_h2_passive_1_ranching_eats_quantity_modifiers_and_mid_trial_depletion() 
             .get("MelvorBase:Flower")
             .copied()
             .unwrap_or(0),
-        3,
-        "H2-PASSIVE-1: GiantHoneycomb (-10% PercentEatsQuantity) must truncate 2-feed Bee to 1 Flower/tick"
+        6,
+        "DLL UpdateHunger() parity: PercentEatsQuantity must not modify base Recipe.Eats"
     );
 
-    // 3. Mid-trial depletion: Deplete GiantHoneycomb with stock = 1 -> tick 1 eats 1, depletes, ticks 2 & 3 eat 2 each = 5 total.
+    // 3. Deplete GiantHoneycomb (stock = 1): consumes 1 Honeycomb on tick 1 and 6 Flowers total.
     let mut dep_prof = make_ranching_profile();
     dep_prof
         .owned_pool
@@ -444,41 +445,179 @@ fn test_h2_passive_1_ranching_eats_quantity_modifiers_and_mid_trial_depletion() 
             .get("MelvorBase:Flower")
             .copied()
             .unwrap_or(0),
-        5,
-        "H2-PASSIVE-1: mid-trial GiantHoneycomb depletion must transition 2-feed Bee from 1 Flower/tick back to 2 Flowers/tick (1 + 2 + 2 = 5)"
+        6,
+        "DLL UpdateHunger() parity: Deplete GiantHoneycomb still consumes base Recipe.Eats = 6"
     );
 
-    // 4. Finite feed stock = 1 with Infinite GiantHoneycomb: Bee can afford tick 1 (1 Flower) instead of starving/halting.
-    let mut finite_demand =
-        PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 10)
-            .with_duration_hours(1.5)
-            .with_demand_id("bee_finite_one_flower");
-    finite_demand.assume_infinite_inputs = false;
-    let mut finite_prof = inf_prof.clone();
-    finite_prof
-        .owned_pool
-        .set_bank_quantity("MelvorBase:Flower", 1);
-    let finite_plan = partition_passive_slots(
-        &catalog,
-        &finite_prof,
-        std::slice::from_ref(&finite_demand),
+    // 4. AnimalFed fires BEFORE FoodPreservationChance / TryConsumeFood per DLL UpdateHunger().
+    let mut pres_catalog = catalog.clone();
+    let mut pres_charm = make_item("MelvorBase:FeedPreserver");
+    pres_charm.capabilities.toolbelt = Some(ToolbeltCapability {
+        fits_in_slot: "MelvorBase:RanchingUtility".to_string(),
+        requirements: Vec::new(),
+        bonuses: Some(ModifierBundle {
+            global: Vec::new(),
+            component: vec![comp_mod(
+                "MelvorBase:RanchingAction",
+                "FoodPreservationChance",
+                1.0,
+                Some(json!({
+                    "Component": { "Entity": "MelvorBase:Ranching", "Component": "Passive" },
+                    "Animal": null,
+                    "Item": null
+                })),
+            )],
+            combat_effect: Vec::new(),
+        }),
+        can_equip_quantity: true,
+        consumes_on: vec![TypedData {
+            kind: "MelvorBase:RanchingAnimalFed".to_string(),
+            data: json!({ "Chance": 1.0 }),
+        }],
+    });
+    pres_catalog.items.insert(pres_charm.id.clone(), pres_charm);
+
+    let mut pres_inf_prof = make_ranching_profile();
+    let mut pres_inf_lo = SkillLoadout::default();
+    pres_inf_lo.toolbelt.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        "MelvorBase:FeedPreserver".to_string(),
+    );
+    pres_inf_lo.extra_consumables.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:FeedPreserver", DepletionMode::Infinite),
+    );
+    pres_inf_prof
+        .skill_loadouts
+        .insert("MelvorBase:Ranching".to_string(), pres_inf_lo);
+    let pres_inf_plan = partition_passive_slots(
+        &pres_catalog,
+        &pres_inf_prof,
+        std::slice::from_ref(&demand),
         &schedule,
         false,
     );
-    let finite_out = simulate_passive_trial(
-        &catalog,
-        &finite_prof,
-        &finite_plan,
-        &mut Xoshiro256PlusPlus::seed_from_u64(102),
+    let pres_inf_out = simulate_passive_trial(
+        &pres_catalog,
+        &pres_inf_prof,
+        &pres_inf_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(101),
     );
     assert_eq!(
-        finite_out
+        pres_inf_out
             .ingredients_consumed
             .get("MelvorBase:Flower")
             .copied()
             .unwrap_or(0),
-        1,
-        "H2-PASSIVE-1: Bee with 1 Flower and active GiantHoneycomb must feed on tick 1 without false starvation/halt"
+        0,
+        "Infinite +100% FoodPreservationChance must preserve all 3 feed ticks"
+    );
+
+    let mut pres_dep_prof = make_ranching_profile();
+    pres_dep_prof
+        .owned_pool
+        .set_consumable_quantity("MelvorBase:FeedPreserver", 1);
+    let mut pres_dep_lo = SkillLoadout::default();
+    pres_dep_lo.toolbelt.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        "MelvorBase:FeedPreserver".to_string(),
+    );
+    pres_dep_lo.extra_consumables.insert(
+        "MelvorBase:RanchingUtility1".to_string(),
+        ConsumableSlotConfig::new("MelvorBase:FeedPreserver", DepletionMode::Deplete),
+    );
+    pres_dep_prof
+        .skill_loadouts
+        .insert("MelvorBase:Ranching".to_string(), pres_dep_lo);
+    let pres_dep_plan = partition_passive_slots(
+        &pres_catalog,
+        &pres_dep_prof,
+        std::slice::from_ref(&demand),
+        &schedule,
+        false,
+    );
+    let pres_dep_out = simulate_passive_trial(
+        &pres_catalog,
+        &pres_dep_prof,
+        &pres_dep_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(101),
+    );
+    assert_eq!(
+        pres_dep_out
+            .consumables_consumed
+            .get("MelvorBase:FeedPreserver")
+            .copied()
+            .unwrap_or(0),
+        1
+    );
+    assert_eq!(
+        pres_dep_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        6,
+        "DLL UpdateHunger() parity: AnimalFed depletes the single charge BEFORE FoodPreservationChance roll"
+    );
+
+    // 5. Finite feed stock = 1 cannot afford base Recipe.Eats = 2; stock = 2 feeds tick 1.
+    let mut finite_demand =
+        PassiveDemand::ranching("MelvorBase:Bee", Some("MelvorBase:Honey".to_string()), 10)
+            .with_duration_hours(1.5)
+            .with_demand_id("bee_finite_stock");
+    finite_demand.assume_infinite_inputs = false;
+    let mut short_prof = inf_prof.clone();
+    short_prof
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Flower", 1);
+    let short_plan = partition_passive_slots(
+        &catalog,
+        &short_prof,
+        std::slice::from_ref(&finite_demand),
+        &schedule,
+        false,
+    );
+    let short_out = simulate_passive_trial(
+        &catalog,
+        &short_prof,
+        &short_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(102),
+    );
+    assert_eq!(
+        short_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "1 Flower cannot afford unmodified Recipe.Eats = 2 even with GiantHoneycomb"
+    );
+
+    let mut two_prof = inf_prof;
+    two_prof
+        .owned_pool
+        .set_bank_quantity("MelvorBase:Flower", 2);
+    let two_plan = partition_passive_slots(
+        &catalog,
+        &two_prof,
+        std::slice::from_ref(&finite_demand),
+        &schedule,
+        false,
+    );
+    let two_out = simulate_passive_trial(
+        &catalog,
+        &two_prof,
+        &two_plan,
+        &mut Xoshiro256PlusPlus::seed_from_u64(102),
+    );
+    assert_eq!(
+        two_out
+            .ingredients_consumed
+            .get("MelvorBase:Flower")
+            .copied()
+            .unwrap_or(0),
+        2,
+        "2 Flowers feeds tick 1 for unmodified Recipe.Eats = 2"
     );
 }
 
