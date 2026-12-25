@@ -1185,16 +1185,26 @@ export function PlannerView({
                     Encounter
                     <select
                       value={JSON.stringify(goal.Combat.target)}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const candidates = [
+                          ...("EnemyInArea" in goal.Combat.target
+                            ? [goal.Combat.target]
+                            : []),
+                          ...fights.map((f) => f.target),
+                        ];
+                        const matched = candidates.find(
+                          (t) => JSON.stringify(t) === e.target.value,
+                        );
+                        if (!matched) return;
                         select({
                           Combat: {
                             ...goal.Combat,
-                            target: JSON.parse(e.target.value),
+                            target: matched,
                             loadout_override: null,
                             fighting_slayer_task: false,
                           },
-                        })
-                      }
+                        });
+                      }}
                     >
                       {"EnemyInArea" in goal.Combat.target && (
                         <option value={JSON.stringify(goal.Combat.target)}>

@@ -8,6 +8,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -40,7 +43,7 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build --bundles nsis
 
       - name: Stage signed installer artifacts
@@ -50,6 +53,12 @@ jobs:
           $nsisDir = "target\release\bundle\nsis"
           Get-ChildItem -Path $nsisDir -Filter "*-setup.exe*" | Copy-Item -Destination dist-win\
           Get-ChildItem -Path dist-win | Format-Table Name, Length
+          if (-not (Get-ChildItem -Path dist-win -File -Filter "*-setup.exe")) {
+            throw "Missing *-setup.exe in dist-win"
+          }
+          if (-not (Get-ChildItem -Path dist-win -File -Filter "*-setup.exe.sig")) {
+            throw "Missing *-setup.exe.sig in dist-win"
+          }
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4

@@ -8,6 +8,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   build-macos:
     runs-on: macos-latest
@@ -40,7 +43,7 @@ jobs:
           CI: "true"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx tauri build --target universal-apple-darwin --bundles app,dmg
 
       - name: Stage signed macOS artifacts

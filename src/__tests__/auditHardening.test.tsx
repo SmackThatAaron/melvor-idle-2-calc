@@ -5,13 +5,26 @@ import { App } from "../App";
 import { CalculatorView } from "../features/calculator/CalculatorView";
 import { SkillMethodsWidget } from "../features/calculator/SkillMethodsWidget";
 import { SourceDropdown } from "../features/calculator/SourceDropdown";
+import { CombatLabView } from "../features/combat/CombatLabView";
 import { GuideResults } from "../features/planner/GuideResults";
+import { PlannerView } from "../features/planner/PlannerView";
+import { LoadoutBuilder } from "../features/profile/LoadoutBuilder";
 import { MasteryRushPanel } from "../features/rankings/MasteryRushPanel";
 import { isMasteryRankSatisfied, syncGuideWithProfile } from "../lib/guideSync";
-import type { GuideReport, GuideStrategy, PlannerReport } from "../lib/planner";
 import {
+  loadPinnedGuide,
+  rememberedRoutes,
+  type GuideReport,
+  type GuideStrategy,
+  type PlannerReport,
+} from "../lib/planner";
+import {
+  buildCombatLabCacheKey,
+  buildPlannerCacheKey,
   buildRankingsCacheKey,
   clearSimCache,
+  lookupPlanner,
+  setCachedCombatLab,
   setCachedRankings,
 } from "../lib/simCache";
 import {
@@ -1726,5 +1739,435 @@ describe("W4 frontend audit hardening regressions", () => {
     unmount();
     expect(hasActiveForegroundSim()).toBe(false);
     expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "alternatives" });
+  });
+
+  it("C2-FE-1: CombatLabView releases foreground sim slot on cancelGeneration, exact cache hit, and unmount", async () => {
+    resetSimScheduler();
+    clearSimCache();
+    const catalog = makeCatalog();
+    catalog.enemies = [
+      {
+        id: "MelvorBase:Goblin",
+        display_name: "Goblin",
+        icon: "",
+        attack_level: 1,
+        strength_level: 1,
+        defence_level: 1,
+        ranged_level: 1,
+        magic_level: 1,
+        hitpoints: 50,
+        combat_level: 2,
+        attack_interval_ms: 2000,
+        max_hit: 5,
+        attack_style: "MelvorBase:Melee",
+        is_boss: false,
+        area_ids: ["MelvorBase:Forest"],
+        requirements: [],
+        unlock_requirements: [],
+      } as unknown as CatalogIndexDto["enemies"][number],
+      {
+        id: "MelvorBase:Rat",
+        display_name: "Rat",
+        icon: "",
+        attack_level: 1,
+        strength_level: 1,
+        defence_level: 1,
+        ranged_level: 1,
+        magic_level: 1,
+        hitpoints: 40,
+        combat_level: 1,
+        attack_interval_ms: 2000,
+        max_hit: 4,
+        attack_style: "MelvorBase:Melee",
+        is_boss: false,
+        area_ids: ["MelvorBase:Forest"],
+        requirements: [],
+        unlock_requirements: [],
+      } as unknown as CatalogIndexDto["enemies"][number],
+    ];
+    const profile = createDefaultProfile("c2-combat", "Combat Hero", catalog);
+    const pendingCombat = new Promise<never>(() => {});
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "run_combat_lab") return pendingCombat;
+      if (cmd === "cancel_sim") return Promise.resolve({ channel: "combat_lab", new_generation: 1 });
+      return Promise.resolve(null);
+    });
+
+    const emptyDist: DistributionSummary = {
+      mean: 0,
+      p50: 0,
+      p10: 0,
+      p90: 0,
+      min: 0,
+      max: 0,
+      sample_count: 0,
+      histogram: [],
+    };
+    const cachedReport = {
+      target: { Enemy: "MelvorBase:Rat" },
+      trials_completed: 250,
+      loadout_used: createEmptySkillLoadout(),
+      encounter_summary: null,
+      dungeon_waves: [],
+      kills_per_hr: 100,
+      dungeon_clears_per_hr: 0,
+      death_probability: 0,
+      survival_probability: 1,
+      lethal_oneshot_warning: false,
+      food_exhaustion_death_rate: 0,
+      auto_eat_triggers_per_hr: 0,
+      food_per_hr: 0,
+      food_gp_cost_per_hr: 0,
+      prayer_points_per_hr: 0,
+      runes_per_hr: {},
+      total_runes_per_hr: 0,
+      ammo_per_hr: 0,
+      consumable_gp_cost_per_hr: 0,
+      gross_loot_gp_per_hr: 0,
+      net_gp_per_hr: 0,
+      xp_per_hr: {},
+      total_xp_per_hr: 0,
+      slayer_coins_per_hr: 0,
+      effects_applied_per_hr: {},
+      kills_per_hr_dist: emptyDist,
+      food_per_hr_dist: emptyDist,
+      net_gp_per_hr_dist: emptyDist,
+      final_stats: {
+        global_stats: {},
+        component_stats: {},
+        auto_eat_threshold: { stat_key: "auto_eat_threshold", final_value: 0.4, clamped_from: null, contributions: [] },
+        auto_eat_limit: { stat_key: "auto_eat_limit", final_value: 0.8, clamped_from: null, contributions: [] },
+        auto_eat_efficiency: { stat_key: "auto_eat_efficiency", final_value: 1, clamped_from: null, contributions: [] },
+        unmodeled_modifiers: [],
+      },
+      slayer_per_enemy: {},
+    };
+    const cachedKey = buildCombatLabCacheKey(
+      {
+        profile,
+        target: { Enemy: "MelvorBase:Rat" },
+        loadout_override: null,
+        duration_hours: 1,
+        trials: 250,
+        progression_mode: "FrozenSnapshot",
+        fighting_slayer_task: false,
+        slayer_master_id: null,
+        time_weather: profile.time_weather,
+      },
+      catalog,
+    );
+    setCachedCombatLab(cachedKey, profile.id, cachedReport as never);
+
+    const commonProps = {
+      catalog,
+      profile,
+      syncStatus: { synced: true, message: "Synced" } as SyncStatusDto,
+      previewLocked: false,
+      trialDepth: 2000 as const,
+      onSelectTarget: () => {},
+      onChangeProfile: () => {},
+      onSaveProfile: async () => {},
+      onOpenCalculator: () => {},
+    };
+
+    const goblinTarget = { Enemy: "MelvorBase:Goblin" as const };
+    const ratTarget = { Enemy: "MelvorBase:Rat" as const };
+
+    // 1. cancelGeneration releases foreground slot while run_combat_lab stays pending.
+    const { rerender, unmount } = render(
+      <CombatLabView {...commonProps} selectedTarget={goblinTarget} cancelGeneration={0} />,
+    );
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_combat_lab", expect.anything());
+    });
+    expect(hasActiveForegroundSim()).toBe(true);
+
+    rerender(
+      <CombatLabView {...commonProps} selectedTarget={goblinTarget} cancelGeneration={1} />,
+    );
+    await waitFor(() => {
+      expect(hasActiveForegroundSim()).toBe(false);
+    });
+
+    // 2. Switching to an exact cached target releases slot even while prior request stalls.
+    unmount();
+    mockInvoke.mockClear();
+    const { rerender: rerender2, unmount: unmountCache } = render(
+      <CombatLabView {...commonProps} selectedTarget={goblinTarget} cancelGeneration={0} />,
+    );
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_combat_lab", expect.anything());
+    });
+    expect(hasActiveForegroundSim()).toBe(true);
+    mockInvoke.mockClear();
+    rerender2(
+      <CombatLabView {...commonProps} selectedTarget={ratTarget} cancelGeneration={0} />,
+    );
+    await waitFor(() => {
+      expect(hasActiveForegroundSim()).toBe(false);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "combat_lab" });
+    expect(mockInvoke).not.toHaveBeenCalledWith("run_combat_lab", expect.anything());
+    unmountCache();
+
+    // 3. Unmount releases slot immediately while request stays pending.
+    mockInvoke.mockClear();
+    const { unmount: unmount2 } = render(
+      <CombatLabView {...commonProps} selectedTarget={goblinTarget} cancelGeneration={0} />,
+    );
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_combat_lab", expect.anything());
+    });
+    expect(hasActiveForegroundSim()).toBe(true);
+    unmount2();
+    expect(hasActiveForegroundSim()).toBe(false);
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "combat_lab" });
+  });
+
+  it("C2-FE-2: LoadoutBuilder Reset Override cancels in-flight auto_equip, releases slot, and clears Undo banner", async () => {
+    resetSimScheduler();
+    const catalog = makeCatalog();
+    catalog.enemies = [
+      {
+        id: "MelvorBase:Goblin",
+        display_name: "Goblin",
+        icon: "",
+        attack_level: 1,
+        strength_level: 1,
+        defence_level: 1,
+        ranged_level: 1,
+        magic_level: 1,
+        hitpoints: 50,
+        combat_level: 2,
+        attack_interval_ms: 2000,
+        max_hit: 5,
+        attack_style: "MelvorBase:Melee",
+        is_boss: false,
+        area_ids: [],
+        requirements: [],
+        unlock_requirements: [],
+      } as unknown as CatalogIndexDto["enemies"][number],
+    ];
+    const baseProfile = createDefaultProfile("c2-loadout", "Loadout Hero", catalog);
+    const profile: PlayerProfile = {
+      ...baseProfile,
+      slayer_preferences: {
+        ...baseProfile.slayer_preferences,
+        enemy_loadouts: {
+          "MelvorBase:Goblin": createEmptySkillLoadout(),
+        },
+      },
+    };
+    const autoEquipDeferred = createDeferred<AutoEquipResult>();
+    const onChangeProfile = vi.fn();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "run_auto_equip") return autoEquipDeferred.promise;
+      if (cmd === "cancel_sim") return Promise.resolve({ channel: "auto_equip", new_generation: 1 });
+      return Promise.resolve(null);
+    });
+
+    render(
+      <LoadoutBuilder
+        catalog={catalog}
+        profile={profile}
+        previewLocked={false}
+        onChangeProfile={onChangeProfile}
+      />,
+    );
+
+    // Switch to Combat skill context and select Goblin override.
+    const skillSelect = screen.getByRole("combobox", { name: /Skill/i });
+    fireEvent.change(skillSelect, { target: { value: "MelvorBase:Combat" } });
+    const enemySelect = await screen.findByLabelText("Per-Enemy Combat Override");
+    fireEvent.change(enemySelect, { target: { value: "MelvorBase:Goblin" } });
+
+    const autoBtn = screen.getByRole("button", { name: /Auto-Equip/i });
+    fireEvent.click(autoBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_auto_equip", expect.anything());
+    });
+    expect(hasActiveForegroundSim()).toBe(true);
+
+    // Reset Override must cancel auto_equip and release the foreground slot immediately.
+    const resetBtn = screen.getByRole("button", { name: "Reset Override" });
+    fireEvent.click(resetBtn);
+    expect(hasActiveForegroundSim()).toBe(false);
+    expect(mockInvoke).toHaveBeenCalledWith("cancel_sim", { channel: "auto_equip" });
+    expect(onChangeProfile).toHaveBeenCalled();
+
+    // Even if the stale promise resolves later, no Undo banner appears.
+    await act(async () => {
+      autoEquipDeferred.resolve({
+        loadout: createEmptySkillLoadout(),
+        rationale: "Stale override",
+        goal: "MaxXpPerHr",
+        score: 1,
+        warnings: [],
+        recommended_lethal_oneshot_warning: false,
+      } as unknown as AutoEquipResult);
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+
+    // Also verify completed Auto-Equip Undo banner is cleared when Reset Override is clicked.
+    const completedDeferred = createDeferred<AutoEquipResult>();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "run_auto_equip") return completedDeferred.promise;
+      if (cmd === "cancel_sim") return Promise.resolve({ channel: "auto_equip", new_generation: 2 });
+      return Promise.resolve(null);
+    });
+    fireEvent.click(autoBtn);
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("run_auto_equip", expect.anything());
+    });
+    await act(async () => {
+      completedDeferred.resolve({
+        recommended_loadout: createEmptySkillLoadout(),
+        baseline_score: 100,
+        recommended_score: 200,
+        delta_score: 100,
+        score_unit: "XP/hr",
+        slot_diffs: [],
+        warnings: [],
+        recommended_lethal_oneshot_warning: false,
+      } as unknown as AutoEquipResult);
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("button", { name: /Undo/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset Override" }));
+    expect(screen.queryByRole("button", { name: /Undo/i })).not.toBeInTheDocument();
+  });
+
+  it("C2-FE-3 & C2-FE-4: PlannerView Encounter select avoids JSON.parse crash and planner/simCache reject corrupt persisted shapes", () => {
+    clearSimCache();
+    localStorage.clear();
+    const catalog = makeCatalog();
+    catalog.enemies = [
+      {
+        id: "MelvorBase:Goblin",
+        display_name: "Goblin",
+        icon: "",
+        attack_level: 1,
+        strength_level: 1,
+        defence_level: 1,
+        ranged_level: 1,
+        magic_level: 1,
+        hitpoints: 50,
+        combat_level: 2,
+        attack_interval_ms: 2000,
+        max_hit: 5,
+        attack_style: "MelvorBase:Melee",
+        is_boss: false,
+        area_ids: [],
+        requirements: [],
+        unlock_requirements: [],
+      } as unknown as CatalogIndexDto["enemies"][number],
+    ];
+    const profile = createDefaultProfile("c2-corrupt", "Corrupt Hero", catalog);
+
+    // Corrupt route history entries must be filtered out instead of crashing PlannerView.
+    localStorage.setItem(
+      `mi2.route.v1.${profile.id}`,
+      JSON.stringify([
+        { goal: { Item: null }, max_upgrades: 2, setup_hours: 4, excluded_skills: [] },
+        { goal: { Combat: { target: null } }, max_upgrades: 2, setup_hours: 4, excluded_skills: [] },
+        { goal: { Item: { item_id: "MelvorBase:Log", quantity: 0, final_bank: false } }, max_upgrades: 1, setup_hours: 2, excluded_skills: [] },
+        { goal: { Item: { item_id: "MelvorBase:Log", quantity: 5, final_bank: false } }, max_upgrades: 1, setup_hours: 2, excluded_skills: [] },
+      ]),
+    );
+    const routes = rememberedRoutes(profile.id);
+    expect(routes).toHaveLength(1);
+    expect(routes[0].goal).toEqual({
+      Item: { item_id: "MelvorBase:Log", quantity: 5, final_bank: false },
+    });
+
+    // Corrupt pinned guide entries missing settings fields or guide maps must return null.
+    localStorage.setItem(
+      `mi2.activeGuide.v1.${profile.id}`,
+      JSON.stringify({ version: 1, report: { guide: {} } }),
+    );
+    expect(loadPinnedGuide(profile.id)).toBeNull();
+    localStorage.setItem(
+      `mi2.activeGuide.v1.${profile.id}`,
+      JSON.stringify({
+        version: 1,
+        settings: {
+          goal: { Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true } },
+        },
+        report: { guide: {} },
+      }),
+    );
+    expect(loadPinnedGuide(profile.id)).toBeNull();
+    localStorage.setItem(
+      `mi2.activeGuide.v1.${profile.id}`,
+      JSON.stringify({
+        version: 1,
+        settings: {
+          goal: { Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true } },
+          excluded_skills: [],
+          max_upgrades: 10,
+          setup_hours: 120,
+        },
+        report: { guide: {} },
+      }),
+    );
+    expect(loadPinnedGuide(profile.id)).toBeNull();
+    const validPinned = {
+      version: 1,
+      savedAtMs: Date.now(),
+      settings: {
+        goal: { Guide: { targets: {}, allow_sell_surplus: true, use_bank_stock: true } },
+        excluded_skills: [],
+        max_upgrades: 10,
+        setup_hours: 120,
+      },
+      report: { guide: { targets: {}, already_complete: {} } },
+      baselineLevels: {},
+      baselineBank: {},
+    };
+    localStorage.setItem(`mi2.activeGuide.v1.${profile.id}`, JSON.stringify(validPinned));
+    expect(loadPinnedGuide(profile.id)).toEqual(validPinned);
+
+    // Corrupt planner cache entry with null value must return null instead of throwing TypeError.
+    const cacheKey = buildPlannerCacheKey(
+      {
+        goal: { Level: { skill_id: "MelvorBase:Woodcutting", level: 10 } },
+        max_upgrades: 0,
+        setup_hours: 0,
+        excluded_skills: [],
+        profile,
+        deep: false,
+      },
+      catalog,
+    );
+    localStorage.setItem(
+      "mi2.simCache.v42.planner",
+      JSON.stringify([{ key: cacheKey, profileId: profile.id, savedAtMs: Date.now(), value: null }]),
+    );
+    expect(lookupPlanner(cacheKey, profile)).toBeNull();
+
+    // PlannerView Encounter <select> must ignore malformed value without throwing SyntaxError.
+    render(
+      <PlannerView
+        catalog={catalog}
+        profile={profile}
+        activeSkill="MelvorBase:Combat"
+        initialGoal={{
+          Combat: {
+            target: { Enemy: "MelvorBase:Goblin" },
+            duration_hours: 1,
+            loadout_override: null,
+            fighting_slayer_task: false,
+          },
+        }}
+        onSchedule={() => {}}
+        cancelGeneration={0}
+      />,
+    );
+    const encounterSelect = screen.getByLabelText("Encounter");
+    expect(() => {
+      fireEvent.change(encounterSelect, { target: { value: "{bad-json" } });
+    }).not.toThrow();
+    expect(encounterSelect).toHaveValue(JSON.stringify({ Enemy: "MelvorBase:Goblin" }));
   });
 });

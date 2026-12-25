@@ -368,6 +368,88 @@ export function canonicalSettings(settings: PlannerSettings): PlannerSettings {
 
 const routeSignature = (s: PlannerSettings) => stableStringify(canonicalSettings(s));
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isValidCombatTarget(target: unknown): target is CombatTarget {
+  if (!isRecord(target)) return false;
+  if ("Enemy" in target) return typeof target.Enemy === "string" && target.Enemy.length > 0;
+  if ("Dungeon" in target) return typeof target.Dungeon === "string" && target.Dungeon.length > 0;
+  if ("SlayerMaster" in target) {
+    return typeof target.SlayerMaster === "string" && target.SlayerMaster.length > 0;
+  }
+  if ("EnemyInArea" in target) {
+    const inner = target.EnemyInArea;
+    return (
+      isRecord(inner) &&
+      typeof inner.enemy_id === "string" &&
+      inner.enemy_id.length > 0 &&
+      typeof inner.area_id === "string" &&
+      inner.area_id.length > 0
+    );
+  }
+  return false;
+}
+
+export function isValidPlannerGoal(goal: unknown): goal is PlannerGoal {
+  if (!isRecord(goal)) return false;
+  if ("Next" in goal) return isRecord(goal.Next);
+  if ("Guide" in goal) {
+    const g = goal.Guide;
+    return (
+      isRecord(g) &&
+      isRecord(g.targets) &&
+      typeof g.allow_sell_surplus === "boolean" &&
+      typeof g.use_bank_stock === "boolean"
+    );
+  }
+  if ("Level" in goal) {
+    const lv = goal.Level;
+    return (
+      isRecord(lv) &&
+      typeof lv.skill_id === "string" &&
+      lv.skill_id.length > 0 &&
+      Number.isInteger(lv.level) &&
+      (lv.level as number) >= 1 &&
+      (lv.level as number) <= MAX_LIVE_SKILL_LEVEL
+    );
+  }
+  if ("Item" in goal) {
+    const it = goal.Item;
+    return (
+      isRecord(it) &&
+      typeof it.item_id === "string" &&
+      it.item_id.length > 0 &&
+      Number.isInteger(it.quantity) &&
+      (it.quantity as number) >= 1 &&
+      typeof it.final_bank === "boolean"
+    );
+  }
+  if ("Mastery" in goal) {
+    const m = goal.Mastery;
+    return isRecord(m) && typeof m.skill_id === "string" && m.skill_id.length > 0;
+  }
+  if ("Combat" in goal) {
+    const c = goal.Combat;
+    return isRecord(c) && isValidCombatTarget(c.target);
+  }
+  return false;
+}
+
+function isValidPlannerSettings(s: unknown): s is PlannerSettings {
+  return (
+    isRecord(s) &&
+    isValidPlannerGoal(s.goal) &&
+    Array.isArray(s.excluded_skills) &&
+    s.excluded_skills.every((sk) => typeof sk === "string") &&
+    Number.isInteger(s.max_upgrades) &&
+    (s.max_upgrades as number) >= 0 &&
+    Number.isFinite(s.setup_hours) &&
+    (s.setup_hours as number) >= 0
+  );
+}
+
 const historyKey = (id: string) => "mi2.route.v1." + id;
 export function rememberedRoutes(id: string): PlannerSettings[] {
   try {
@@ -375,18 +457,11 @@ export function rememberedRoutes(id: string): PlannerSettings[] {
     const seen = new Set<string>();
     return Array.isArray(items)
       ? items
-          .filter(
-            (s) =>
-              s?.goal &&
-              (!("Level" in s.goal) ||
-                (Number.isInteger(s.goal.Level?.level) &&
-                  s.goal.Level.level >= 1 &&
-                  s.goal.Level.level <= MAX_LIVE_SKILL_LEVEL)) &&
-              Array.isArray(s.excluded_skills) &&
-              Number.isInteger(s.max_upgrades) &&
-              Number.isFinite(s.setup_hours),
-          )
-          .map(({ nextSettingsVersion, ...settings }) => {
+          .filter(isValidPlannerSettings)
+          .map((item) => {
+            const { nextSettingsVersion, ...settings } = item as PlannerSettings & {
+              nextSettingsVersion?: number;
+            };
             // Legacy Next entries always stored zero limits, regardless of the draft.
             if ("Next" in settings.goal && !nextSettingsVersion &&
                 settings.max_upgrades === 0 && settings.setup_hours === 0)
@@ -394,7 +469,7 @@ export function rememberedRoutes(id: string): PlannerSettings[] {
             return settings;
           })
           .filter((settings) => {
-            const key = routeSignature(settings as PlannerSettings);
+            const key = routeSignature(settings);
             if (seen.has(key)) return false;
             seen.add(key);
             return true;
@@ -479,7 +554,17 @@ export function loadPinnedGuide(profileId: string): PinnedGuideRecord | null {
     const raw = localStorage.getItem(pinnedGuideKey(profileId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PinnedGuideRecord;
-    if (parsed?.version !== 1 || !parsed.report?.guide) return null;
+    if (
+      parsed?.version !== 1 ||
+      !isRecord(parsed.report) ||
+      !isRecord(parsed.report.guide) ||
+      !isRecord(parsed.report.guide.targets) ||
+      !isRecord(parsed.report.guide.already_complete) ||
+      !isValidPlannerSettings(parsed.settings) ||
+      !("Guide" in parsed.settings.goal)
+    ) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;

@@ -1,5 +1,5 @@
 import { AlertTriangle, RotateCcw, Sparkles, Wand2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ItemStats } from "../../components/ItemStats";
 import { foodStats } from "../../lib/itemStats";
@@ -146,13 +146,13 @@ export function LoadoutBuilder({
   const profileRef = useRef(profile);
   profileRef.current = profile;
 
-  const releaseAutoEquipSlot = () => {
+  const releaseAutoEquipSlot = useCallback(() => {
     const rel = autoEquipReleaseRef.current;
     if (rel) {
       autoEquipReleaseRef.current = null;
       rel();
     }
-  };
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -182,8 +182,7 @@ export function LoadoutBuilder({
     Boolean(catalog.skills.find((s) => s.id === selectedSkillId)?.is_combat);
   const loadoutSkillKey = isCombatContext ? "MelvorBase:Combat" : selectedSkillId;
 
-  // Cancel any in-flight Auto-Equip response whenever the active profile, skill, enemy, or target changes.
-  useEffect(() => {
+  const resetAutoEquipState = useCallback(() => {
     const wasAutoEquipping = autoEquippingRef.current;
     requestSeqRef.current += 1;
     autoEquippingRef.current = false;
@@ -195,7 +194,12 @@ export function LoadoutBuilder({
     if (wasAutoEquipping) {
       void cancelSim("auto_equip").catch(() => {});
     }
-  }, [profile.id, loadoutSkillKey, enemyOverrideId, selectedTargetKey]);
+  }, [releaseAutoEquipSlot]);
+
+  // Cancel any in-flight Auto-Equip response whenever the active profile, skill, enemy, or target changes.
+  useEffect(() => {
+    resetAutoEquipState();
+  }, [profile.id, loadoutSkillKey, enemyOverrideId, selectedTargetKey, resetAutoEquipState]);
 
   const activeLoadout: SkillLoadout = useMemo(() => {
     if (isCombatContext && enemyOverrideId) {
@@ -1017,8 +1021,7 @@ export function LoadoutBuilder({
                       <button
                         type="button"
                         onClick={() => {
-                          requestSeqRef.current += 1;
-                          setAutoEquipping(false);
+                          resetAutoEquipState();
                           const latestProfile = profileRef.current;
                           const next = { ...latestProfile.slayer_preferences.enemy_loadouts };
                           delete next[enemyOverrideId];

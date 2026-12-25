@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify:
@@ -45,6 +45,29 @@ jobs:
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+
+      - name: Verify tag matches workspace versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VER" <<'PY'
+          import json, re, sys
+          tag = sys.argv[1]
+          pkg = json.load(open("package.json"))["version"]
+          tauri = json.load(open("src-tauri/tauri.conf.json"))["version"]
+          cargo_text = open("Cargo.toml").read()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_text)
+          cargo = m.group(1) if m else ""
+          if not (tag == pkg == tauri == cargo):
+              print(
+                  f"Version mismatch: tag={tag!r} package.json={pkg!r} "
+                  f"tauri.conf.json={tauri!r} Cargo.toml={cargo!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"Verified matching version: {tag}")
+          PY
 
       - name: Run Clippy with warnings denied
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -115,7 +138,6 @@ jobs:
         env:
           CI: ${{ matrix.platform == 'macos-latest' && 'true' || '' }}
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NO_STRIP: ${{ matrix.platform == 'ubuntu-22.04' && 'true' || '' }}
@@ -148,52 +170,99 @@ jobs:
           Copy-Item $binPath "dist-portable/melvor-idle-2-calc.exe"
           Compress-Archive -Path "dist-portable/melvor-idle-2-calc.exe" -DestinationPath "dist-portable/melvor-idle-2-calc-windows-x86_64-portable.zip" -Force
 
+      - name: Stage and verify Linux portable artifacts
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          rm -rf dist-release && mkdir -p dist-release
+          for src in target/release/bundle/appimage src-tauri/target/release/bundle/appimage; do
+            if [ -d "$src" ]; then
+              find "$src" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.sig' \) -exec cp -v {} dist-release/ \;
+            fi
+          done
+          for src in target/release/bundle/deb src-tauri/target/release/bundle/deb; do
+            if [ -d "$src" ]; then
+              find "$src" -maxdepth 1 -type f -name '*.deb' -exec cp -v {} dist-release/ \;
+            fi
+          done
+          cp -v dist-portable/melvor-idle-2-calc-linux-x86_64-portable.tar.gz dist-release/
+          ls -lh dist-release/
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.AppImage' -print -quit)"
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.AppImage.sig' -print -quit)"
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.deb' -print -quit)"
+          test -f dist-release/melvor-idle-2-calc-linux-x86_64-portable.tar.gz
+
       - name: Upload Linux portable artifacts
         if: matrix.platform == 'ubuntu-22.04'
         uses: actions/upload-artifact@v4
         with:
           name: melvor-idle-2-calc-linux-x86_64
-          path: |
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/appimage/*.sig
-            target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            src-tauri/target/release/bundle/appimage/*.sig
-            src-tauri/target/release/bundle/deb/*.deb
-            dist-portable/melvor-idle-2-calc-linux-x86_64-portable.tar.gz
-          if-no-files-found: ignore
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Stage and verify Windows portable artifacts
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist-release
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          foreach ($src in @("target\release\bundle\nsis", "src-tauri\target\release\bundle\nsis")) {
+            if (Test-Path $src) {
+              Get-ChildItem -Path $src -File -Filter "*-setup.exe*" | Copy-Item -Destination dist-release\
+            }
+          }
+          Copy-Item "dist-portable\melvor-idle-2-calc-windows-x86_64-portable.zip" dist-release\
+          Get-ChildItem -Path dist-release | Format-Table Name, Length
+          $exe = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe"
+          $sig = Get-ChildItem -Path dist-release -File -Filter "*-setup.exe.sig"
+          if (-not $exe) { throw "Missing *-setup.exe in dist-release" }
+          if (-not $sig) { throw "Missing *-setup.exe.sig in dist-release" }
+          if (-not (Test-Path "dist-release\melvor-idle-2-calc-windows-x86_64-portable.zip")) {
+            throw "Missing portable Windows zip in dist-release"
+          }
 
       - name: Upload Windows portable artifacts
         if: matrix.platform == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
           name: melvor-idle-2-calc-windows-x86_64
-          path: |
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/nsis/*.sig
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/nsis/*.sig
-            dist-portable/melvor-idle-2-calc-windows-x86_64-portable.zip
-          if-no-files-found: ignore
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Stage and verify macOS universal artifacts
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          rm -rf dist-release && mkdir -p dist-release
+          for src in target/universal-apple-darwin/release/bundle/dmg src-tauri/target/universal-apple-darwin/release/bundle/dmg; do
+            if [ -d "$src" ]; then
+              find "$src" -maxdepth 1 -type f -name '*.dmg' -exec cp -v {} dist-release/ \;
+            fi
+          done
+          for src in target/universal-apple-darwin/release/bundle/macos src-tauri/target/universal-apple-darwin/release/bundle/macos; do
+            if [ -d "$src" ]; then
+              find "$src" -maxdepth 1 -type f \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) -exec cp -v {} dist-release/ \;
+            fi
+          done
+          ls -lh dist-release/
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.dmg' -print -quit)"
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.app.tar.gz' -print -quit)"
+          test -n "$(find dist-release -maxdepth 1 -type f -name '*.app.tar.gz.sig' -print -quit)"
 
       - name: Upload macOS universal artifacts
         if: matrix.platform == 'macos-latest'
         uses: actions/upload-artifact@v4
         with:
           name: melvor-idle-2-calc-macos-universal
-          path: |
-            target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
-            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
-          if-no-files-found: ignore
+          path: dist-release/*
+          if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs: build-portable
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     steps:
       - name: Download Linux artifacts

@@ -286,6 +286,15 @@ export function CombatLabView({
   const targetSelectId = useId();
   const areaSelectId = useId();
 
+  const combatReleaseRef = useRef<ForegroundReleaseFn | null>(null);
+  const releaseCombatSlot = useCallback(() => {
+    const rel = combatReleaseRef.current;
+    if (rel) {
+      combatReleaseRef.current = null;
+      rel();
+    }
+  }, []);
+
   const autoEquipReleaseRef = useRef<ForegroundReleaseFn | null>(null);
   const releaseAutoEquipSlot = useCallback(() => {
     const rel = autoEquipReleaseRef.current;
@@ -305,6 +314,7 @@ export function CombatLabView({
       isAutoEquippingRef.current = false;
       runSeqRef.current += 1;
       autoEquipSeqRef.current += 1;
+      releaseCombatSlot();
       releaseAutoEquipSlot();
       if (wasRunning) {
         void cancelSim("combat_lab").catch(() => {});
@@ -313,7 +323,7 @@ export function CombatLabView({
         void cancelSim("auto_equip").catch(() => {});
       }
     };
-  }, [releaseAutoEquipSlot]);
+  }, [releaseCombatSlot, releaseAutoEquipSlot]);
 
   // Keep picker category synced when selectedTarget changes externally (e.g. from CalculatorView)
   useEffect(() => {
@@ -343,10 +353,11 @@ export function CombatLabView({
     autoEquipSeqRef.current += 1;
     isRunningRef.current = false;
     isAutoEquippingRef.current = false;
+    releaseCombatSlot();
     releaseAutoEquipSlot();
     setIsRunning(false);
     setIsAutoEquipping(false);
-  }, [cancelGeneration, releaseAutoEquipSlot]);
+  }, [cancelGeneration, releaseCombatSlot, releaseAutoEquipSlot]);
 
   const combatRequest = useMemo<CombatLabRequest | null>(() => {
     if (!selectedTarget) return null;
@@ -394,6 +405,7 @@ export function CombatLabView({
         const wasRunning = isRunningRef.current;
         runSeqRef.current += 1;
         isRunningRef.current = false;
+        releaseCombatSlot();
         setIsRunning(false);
         setErrorBundle(null);
         setReportBundle({
@@ -427,6 +439,9 @@ export function CombatLabView({
 
       const seq = ++runSeqRef.current;
       const release = acquireForegroundSim();
+      const prevRelease = combatReleaseRef.current;
+      combatReleaseRef.current = release;
+      prevRelease?.();
       isRunningRef.current = true;
       setIsRunning(true);
       setErrorBundle(null);
@@ -456,10 +471,13 @@ export function CombatLabView({
           message: msg,
         });
       } finally {
+        if (combatReleaseRef.current === release) {
+          combatReleaseRef.current = null;
+        }
         release();
       }
     },
-    [],
+    [releaseCombatSlot],
   );
 
   useEffect(() => {
@@ -467,6 +485,7 @@ export function CombatLabView({
       const wasRunning = isRunningRef.current;
       runSeqRef.current += 1;
       isRunningRef.current = false;
+      releaseCombatSlot();
       setIsRunning(false);
       if (wasRunning) {
         void cancelSim("combat_lab").catch(() => {});
@@ -474,7 +493,7 @@ export function CombatLabView({
       return;
     }
     void executeCombatLab(combatRequest);
-  }, [combatRequest, executeCombatLab]);
+  }, [combatRequest, executeCombatLab, releaseCombatSlot]);
 
   const handleAutoEquipSafeCombat = useCallback(async () => {
     if (!selectedTarget) return;

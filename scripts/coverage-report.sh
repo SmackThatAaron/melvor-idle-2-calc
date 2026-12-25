@@ -5,7 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 SYSROOT="$(rustc --print sysroot)"
-LLVM_BIN="$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin"
 LLVM_PROFDATA="$LLVM_BIN/llvm-profdata"
 LLVM_COV="$LLVM_BIN/llvm-cov"
 
@@ -69,7 +70,10 @@ collect_objects() {
     joined="$(IFS=,; echo "${SELECTED_TESTS[*]}")"
     only_csv="mi2_sim,${joined}"
   fi
-  mapfile -t FOUND < <(python3 - "$ROOT" "$DEPS_DIR" "$BUILD_DIR" "$only_csv" <<'PY'
+  FOUND=()
+  while IFS= read -r _line; do
+    [[ -n "$_line" ]] && FOUND+=("$_line")
+  done < <(python3 - "$ROOT" "$DEPS_DIR" "$BUILD_DIR" "$only_csv" <<'PY'
 import os, sys
 root, deps_dir, build_dir, only_csv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 only = set(only_csv.split(",")) if only_csv else None
@@ -115,7 +119,7 @@ for stem in sorted(by_stem):
     print(by_stem[stem][1])
 PY
   )
-  for exe in "${FOUND[@]}"; do
+  for exe in ${FOUND[@]+"${FOUND[@]}"}; do
     OBJECTS+=(--object "$exe")
   done
   if [[ "${#OBJECTS[@]}" -lt 2 ]]; then
@@ -132,7 +136,7 @@ if [[ "$HOTSPOTS" -eq 1 ]]; then
     exit 1
   fi
   collect_objects
-  python3 - "$OUT_DIR/summary.json" "$ROOT/crates/mi2-sim/src/" "$LLVM_COV" "$OUT_DIR/coverage.profdata" "$HOTSPOT_LIMIT" "$FIRST_OBJ" "${REST_OBJS[@]}" <<'PY'
+  python3 - "$OUT_DIR/summary.json" "$ROOT/crates/mi2-sim/src/" "$LLVM_COV" "$OUT_DIR/coverage.profdata" "$HOTSPOT_LIMIT" "$FIRST_OBJ" ${REST_OBJS[@]+"${REST_OBJS[@]}"} <<'PY'
 import json, subprocess, sys
 
 summary_path, prefix, llvm_cov, profdata, limit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
@@ -268,7 +272,7 @@ echo "==> Generating coverage summary (lowest line coverage first)"
   --summary-only \
   --instr-profile="$OUT_DIR/coverage.profdata" \
   --ignore-filename-regex='(/\.cargo/|/tests/|/examples/|/rustc/)' \
-  "$FIRST_OBJ" "${REST_OBJS[@]}" > "$OUT_DIR/summary.json"
+  "$FIRST_OBJ" ${REST_OBJS[@]+"${REST_OBJS[@]}"} > "$OUT_DIR/summary.json"
 
 python3 - "$OUT_DIR/summary.json" "$ROOT/crates/mi2-sim/src/" <<'PY'
 import json, sys
@@ -310,6 +314,6 @@ if [[ "${#SELECTED_TESTS[@]}" -eq 0 ]]; then
     --output-dir="$OUT_DIR/html" \
     --instr-profile="$OUT_DIR/coverage.profdata" \
     --ignore-filename-regex='(/\.cargo/|/tests/|/examples/|/rustc/)' \
-    "$FIRST_OBJ" "${REST_OBJS[@]}" >/dev/null
+    "$FIRST_OBJ" ${REST_OBJS[@]+"${REST_OBJS[@]}"} >/dev/null
   echo "==> Done. Open target/coverage/html/index.html for line/branch drill-down."
 fi

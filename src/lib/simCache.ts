@@ -1213,7 +1213,18 @@ export function lookupPlanner(
 ): { report: PlannerReport; stale: boolean } | null {
   const hit = getOrPriorFromBucket<StoredRoute>("planner", key, profile.id);
   if (!hit) return null;
-  const { report, balances } = hit.entry.value;
+  const val = hit.entry.value;
+  if (
+    !val ||
+    typeof val !== "object" ||
+    !val.report ||
+    typeof val.report !== "object" ||
+    !val.balances ||
+    typeof val.balances !== "object"
+  ) {
+    return null;
+  }
+  const { report, balances } = val;
   const stale =
     hit.isPrior ||
     Object.entries(balances).some(
